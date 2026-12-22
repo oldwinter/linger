@@ -5166,7 +5166,8 @@ const bridgeBytecode =
         let remainingDelay = spec.delayMs;
         while (remainingDelay > 0) {
           const step = Math.min(2000, remainingDelay);
-          await sleepMs(owner, step);
+          const slept = await sleepMs(owner, step);
+          if (slept === false) break;
           remainingDelay -= step;
         }
         current = surfaceKind === 'desktop'
@@ -13147,6 +13148,35 @@ function pump() {
 }
 async function receive(message) {
   if (dead) return;
+  if (message.type === "interrupt_sleep") {
+    if (
+      active &&
+      sleepTimer !== null &&
+      waiting < 0 &&
+      message.execution === execution
+    ) {
+      const sleepId = waiting;
+      clearSleepTimer();
+      waiting = 0;
+      evaluate(
+        "__uiBridge.reply(" +
+          JSON.stringify(JSON.stringify({ id: sleepId, value: false })) +
+          ")",
+      );
+      pump();
+    }
+    return;
+  }
+  if (message.type === "invalidate_windows") {
+    if (Array.isArray(message.windows) && message.windows.length > 0 && guest) {
+      evaluate(
+        "__uiBridge.invalidateWindows(" +
+          JSON.stringify(JSON.stringify(message.windows)) +
+          ")",
+      );
+    }
+    return;
+  }
   if (message.type === "reset") {
     if (active || waiting) throw new Error("Invalid UI reset while active");
     if (process.memoryUsage().rss > limits.rssBytes)

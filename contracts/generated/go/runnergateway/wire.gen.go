@@ -1090,6 +1090,7 @@ type ByokConfigInput struct {
 	Protocol      string  `json:"protocol"`
 	APIKey        string  `json:"api_key,omitempty"`
 	ModelID       string  `json:"model_id,omitempty"`
+	DisplayName   *string `json:"display_name,omitempty"`
 	ContextWindow *uint64 `json:"context_window,omitempty"`
 	Concurrency   *uint64 `json:"concurrency,omitempty"`
 	ReuseSavedKey *bool   `json:"reuse_saved_key,omitempty"`
@@ -1111,6 +1112,7 @@ type ByokSummary struct {
 	Path          string  `json:"path,omitempty"`
 	Endpoint      string  `json:"endpoint,omitempty"`
 	ModelID       string  `json:"model_id,omitempty"`
+	DisplayName   string  `json:"display_name,omitempty"`
 	ContextWindow *uint64 `json:"context_window,omitempty"`
 	Concurrency   *uint64 `json:"concurrency,omitempty"`
 	KeySaved      bool    `json:"key_saved"`
@@ -3408,6 +3410,7 @@ type LocalSpeechRuntime struct {
 	KeepLoadedSeconds    int64   `json:"keep_loaded_seconds"`
 	IdleRemainingSeconds *uint64 `json:"idle_remaining_seconds,omitempty"`
 	ActiveSessions       uint64  `json:"active_sessions"`
+	VadDetector          string  `json:"vad_detector,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalSpeechRuntime.
@@ -4221,6 +4224,7 @@ type RunnerHeartbeat struct {
 	HostRamTotalBytes        *uint64                   `json:"host_ram_total_bytes,omitempty"`
 	HostRamAvailableBytes    *uint64                   `json:"host_ram_available_bytes,omitempty"`
 	HostMemoryPressurePolicy *HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	DshExtensionsSupported   *bool                     `json:"dsh_extensions_supported,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHeartbeat.
@@ -4235,13 +4239,17 @@ func (RunnerHeartbeat) RequiredFields() []string {
 
 // RunnerRuntimeDiagnostics mirrors the RunnerRuntimeDiagnostics schema shape.
 type RunnerRuntimeDiagnostics struct {
-	Type               string              `json:"type"`
-	ProtocolVersion    string              `json:"protocol_version"`
-	RunnerID           string              `json:"runner_id"`
-	SentAt             string              `json:"sent_at"`
-	Revision           uint64              `json:"revision"`
-	RuntimeDiagnostics []RuntimeDiagnostic `json:"runtime_diagnostics"`
-	WindowsGitBash     *bool               `json:"windows_git_bash,omitempty"`
+	Type                   string              `json:"type"`
+	ProtocolVersion        string              `json:"protocol_version"`
+	RunnerID               string              `json:"runner_id"`
+	SentAt                 string              `json:"sent_at"`
+	Revision               uint64              `json:"revision"`
+	RuntimeDiagnostics     []RuntimeDiagnostic `json:"runtime_diagnostics"`
+	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
+	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
+	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.
@@ -5297,6 +5305,8 @@ type ModelInvoke struct {
 	StreamDeltas              *bool             `json:"stream_deltas,omitempty"`
 	ExpectedSessionInstanceID string            `json:"expected_session_instance_id,omitempty"`
 	QueueWaitMs               *uint64           `json:"queue_wait_ms,omitempty"`
+	Temperature               *float64          `json:"temperature,omitempty"`
+	MaxTokens                 *uint64           `json:"max_tokens,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ModelInvoke.

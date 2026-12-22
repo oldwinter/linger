@@ -12,6 +12,7 @@ import (
 	"time"
 
 	bench "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	localmodelspkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	multimodalpkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	telemetrypkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
@@ -128,6 +129,13 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 	}
 	if code, msg, ok := classifyAutoReviewError(err); ok {
 		return code, msg, false
+	}
+	var dshErr *dshplugins.Error
+	if errors.As(err, &dshErr) {
+		return dshErr.Code, dshErr.Message, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "LOCAL_AI_CONTROL_EXPIRED", "The local AI control request expired; try again.", true
 	}
 	return "LOCAL_AI_CONTROL_INVALID", err.Error(), false
 }
@@ -469,10 +477,11 @@ func (c *LocalAiController) executeLocalBenchmarkCancel(rawPayload json.RawMessa
 
 func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
 	var req struct {
-		Query  string `json:"query"`
-		Hub    string `json:"hub"`
-		Format string `json:"format"`
-		Limit  int    `json:"limit"`
+		Query    string `json:"query"`
+		Hub      string `json:"hub"`
+		Format   string `json:"format"`
+		Modality string `json:"modality"`
+		Limit    int    `json:"limit"`
 	}
 	if len(rawPayload) > 0 {
 		if err := json.Unmarshal(rawPayload, &req); err != nil {
@@ -490,6 +499,10 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = "auto"
+	}
+	modality := strings.ToLower(strings.TrimSpace(req.Modality))
+	if modality == "" {
+		modality = "all"
 	}
 
 	c.mu.RLock()
@@ -559,6 +572,7 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 		Hub:                  hub,
 		Query:                query,
 		Format:               format,
+		Modality:             modality,
 		Limit:                req.Limit,
 		RegionFile:           regionFile,
 		LegacyRegionFile:     legacyRegionFile,
@@ -583,7 +597,7 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 			case "invalid_request":
 				return nil, &HubSearchControlError{Code: "HUB_SEARCH_INVALID", Message: hubErr.Message}
 			case "hub_airgap_blocked":
-				return nil, &HubSearchControlError{Code: "HUB_SEARCH_AIRGAP_BLOCKED", Message: hubErr.Message}
+				return nil, &HubSearchControlError{Code: "AIRGAP_BLOCKED", Message: hubErr.Message}
 			case "hub_private_address_blocked":
 				return nil, &HubSearchControlError{Code: "HUB_SEARCH_NETWORK_BLOCKED", Message: hubErr.Message}
 			case "hub_timeout":

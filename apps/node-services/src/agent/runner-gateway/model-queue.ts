@@ -1,7 +1,9 @@
 import {
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
+  isFastBackgroundCall,
   isModelCallKind,
+  isOfflineBatchModelCall,
   RunPriority,
   type ModelLease,
   type ModelLeaseResult,
@@ -169,6 +171,11 @@ interface EndpointCooldownGate {
   halfOpenLeaseId?: symbol;
 }
 
+/** Maximum consecutive fast-background (`triage`) admissions allowed ahead of
+ * an older waiting offline batch task before guaranteeing a batch turn so
+ * continuous overlapping triage cannot starve `memory` / `wiki` / `agent_memory`. */
+const MAX_FAST_LANE_STREAK_BEFORE_BATCH = 4;
+
 interface EndpointState {
   readonly key: string;
   readonly endpoint: ModelEndpoint;
@@ -181,6 +188,8 @@ interface EndpointState {
   suspended: number;
   /** Active units that are not yieldable background calls. */
   activeNonBackground: number;
+  /** Consecutive fast-background (`triage`) admissions while an older offline batch waiter waited. */
+  fastLaneStreak: number;
   /** Active foreground interactive leases (chat / approval / live voice). */
   readonly activeInteractiveLeases: Set<symbol>;
   /** Active yieldable background leases carrying a batchKey, with admit time. */
@@ -553,9 +562,17 @@ export class ModelQueue {
       : locality;
   }
 
+  #endpointModelIdentity(endpoint: ModelEndpoint): string | undefined {
+    if (endpoint.runtimeType === "dsh") {
+      const normalized = normalizeDshModelId(endpoint.model);
+      return normalized || undefined;
+    }
+    return normalizeLocalPiModel(endpoint.model);
+  }
+
   #waiterLocality(endpoint: ModelEndpoint, enqueuedAt: number) {
     return {
-      model: normalizeLocalPiModel(endpoint.model),
+      model: this.#endpointModelIdentity(endpoint),
       enqueuedAt,
     };
   }
@@ -580,10 +597,11 @@ export class ModelQueue {
         get active() {
           return this.places.activeLeases.size;
         },
-        model: normalizeLocalPiModel(endpoint.model),
+        model: this.#endpointModelIdentity(endpoint),
         locality: this.#locality(endpoint),
         suspended: 0,
         activeNonBackground: 0,
+        fastLaneStreak: 0,
         activeInteractiveLeases: new Set(),
         activeBatchLeases: new Map(),
         occupancy: new Occupancy(this.now()),
@@ -1014,19 +1032,46 @@ export class ModelQueue {
     probeCap?: number,
   ) {
     let earliestTakeoverDeadline = Infinity;
+    let hasWaitingOfflineBatch = false;
+    let hasEligibleOfflineBatch = false;
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;
+      if (
+        isOfflineBatchModelCall(waiter.kind) &&
+        !shouldDeferForHostPressure(
+          this.hostAdmission,
+          this.#endpoints.values(),
+          state.endpoint,
+          waiter,
+          now,
+        )
+      ) {
+        hasWaitingOfflineBatch = true;
+      }
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
+      if (isOfflineBatchModelCall(waiter.kind)) {
+        hasEligibleOfflineBatch = true;
+      }
       earliestTakeoverDeadline = Math.min(
         earliestTakeoverDeadline,
         this.#waiterLocalityDeadlineAt(state, waiter),
       );
     }
+    // Once the fast lane hits its aging streak while an offline batch waiter is
+    // waiting (even on multi-slot endpoints where active >= softLimit prevents
+    // immediate batch admission), stop refilling the fast lane so active slots
+    // drain below softLimit and the aged batch waiter cannot starve.
+    const deferFastBackgroundForBatch =
+      state.fastLaneStreak >= MAX_FAST_LANE_STREAK_BEFORE_BATCH &&
+      (hasEligibleOfflineBatch || hasWaitingOfflineBatch);
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;
+      if (deferFastBackgroundForBatch && isFastBackgroundCall(waiter.kind)) {
+        continue;
+      }
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
       if (
@@ -1254,6 +1299,29 @@ export class ModelQueue {
         next.botId,
         (this.#botActive.get(next.botId) ?? 0) + 1,
       );
+    }
+    if (isOfflineBatchModelCall(next.kind)) {
+      state.fastLaneStreak = 0;
+    } else if (isFastBackgroundCall(next.kind)) {
+      const hasOlderOfflineBatch = state.waiting.some(
+        (waiter) =>
+          waiter !== next &&
+          !isWaiterAborted(waiter) &&
+          isOfflineBatchModelCall(waiter.kind) &&
+          waiter.seq < next.seq,
+      );
+      if (hasOlderOfflineBatch) {
+        state.fastLaneStreak += 1;
+      } else if (
+        !state.waiting.some(
+          (waiter) =>
+            waiter !== next &&
+            !isWaiterAborted(waiter) &&
+            isOfflineBatchModelCall(waiter.kind),
+        )
+      ) {
+        state.fastLaneStreak = 0;
+      }
     }
     if (isBackgroundModelCall(next.kind) && next.batchKey) {
       state.activeBatchLeases.set(leaseId, {
@@ -1578,6 +1646,14 @@ export class ModelQueue {
         return;
       }
       if (
+        isFastBackgroundCall(waiter.kind) &&
+        state.fastLaneStreak < MAX_FAST_LANE_STREAK_BEFORE_BATCH &&
+        excess >= 0
+      ) {
+        this.onInteractiveWait(state.endpoint, priority, excess + 1);
+        return;
+      }
+      if (
         !isBackgroundModelCall(waiter.kind) &&
         state.activeNonBackground === 0 &&
         excess > 0
@@ -1615,4 +1691,7 @@ export class ModelQueue {
     }
   }
 }
-import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
+import {
+  normalizeDshModelId,
+  normalizeLocalPiModel,
+} from "@linger/service-kit/local-pi-model";

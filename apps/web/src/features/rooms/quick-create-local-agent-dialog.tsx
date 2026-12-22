@@ -84,6 +84,7 @@ const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 };
 
 export function QuickCreateLocalAgentDialog({

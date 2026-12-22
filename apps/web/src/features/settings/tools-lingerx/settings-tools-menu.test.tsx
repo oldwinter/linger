@@ -198,6 +198,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
       "Interface widgets",
       "Connectors & Webhooks",
       "Credential Vault",
+      "DeepSeek Extensions",
     ]);
     expect(
       within(subnav).getByRole("link", { name: "Computer use" }),
@@ -215,7 +216,9 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     const subnav = await screen.findByTestId("settings-tools-subnav");
     const first = within(subnav).getByRole("link", { name: "Computer use" });
     const second = within(subnav).getByRole("link", { name: "Browser" });
-    const last = within(subnav).getByRole("link", { name: "Credential Vault" });
+    const last = within(subnav).getByRole("link", {
+      name: "DeepSeek Extensions",
+    });
 
     first.focus();
     fireEvent.keyDown(first, { key: "ArrowDown" });

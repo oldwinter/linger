@@ -292,16 +292,22 @@ func (l *Lease) Release() {
 
 // ArbiterStatus is a concurrency-safe diagnostic snapshot of MemoryArbiter state.
 type ArbiterStatus struct {
-	SafeBudgetBytes       uint64   `json:"safe_budget_bytes"`
-	HostTotalMemoryBytes  uint64   `json:"host_total_memory_bytes"`
-	PinnedBytes           uint64   `json:"pinned_bytes"`
-	LoadedLLMBytes        uint64   `json:"loaded_llm_bytes"`
-	ActiveMultimodalBytes uint64   `json:"active_multimodal_bytes"`
-	YieldedToModality     string   `json:"yielded_to_modality,omitempty"`
-	YieldedModels         []string `json:"yielded_models,omitempty"`
-	ActiveLeases          int      `json:"active_leases"`
-	ExclusiveActive       bool     `json:"exclusive_active"`
-	QueuedWaiters         int      `json:"queued_waiters"`
+	SafeBudgetBytes         uint64   `json:"safe_budget_bytes"`
+	HostTotalMemoryBytes    uint64   `json:"host_total_memory_bytes"`
+	PinnedBytes             uint64   `json:"pinned_bytes"`
+	LoadedLLMBytes          uint64   `json:"loaded_llm_bytes"`
+	ActiveMultimodalBytes   uint64   `json:"active_multimodal_bytes"`
+	ActiveModality          string   `json:"active_modality,omitempty"`
+	ONNXResidentBytes       uint64   `json:"onnx_resident_bytes,omitempty"`
+	AudioResidentBytes      uint64   `json:"audio_resident_bytes,omitempty"`
+	ONNXActiveModels        []string `json:"onnx_active_models,omitempty"`
+	AudioActiveModels       []string `json:"audio_active_models,omitempty"`
+	ResidentMemoryEstimated bool     `json:"resident_memory_estimated,omitempty"`
+	YieldedToModality       string   `json:"yielded_to_modality,omitempty"`
+	YieldedModels           []string `json:"yielded_models,omitempty"`
+	ActiveLeases            int      `json:"active_leases"`
+	ExclusiveActive         bool     `json:"exclusive_active"`
+	QueuedWaiters           int      `json:"queued_waiters"`
 }
 
 type arbiterWaiter struct {
@@ -529,8 +535,10 @@ func (a *MemoryArbiter) Status() ArbiterStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	activeCount := 0
+	activeModality := ""
 	if a.activeLeaseID != "" {
 		activeCount = 1
+		activeModality = string(a.activeModality)
 	}
 	return ArbiterStatus{
 		SafeBudgetBytes:       a.safeBudgetBytes,
@@ -538,6 +546,7 @@ func (a *MemoryArbiter) Status() ArbiterStatus {
 		PinnedBytes:           a.lastPinnedBytes,
 		LoadedLLMBytes:        a.lastLoadedLLMBytes,
 		ActiveMultimodalBytes: a.activeMultimodalBytes,
+		ActiveModality:        activeModality,
 		YieldedToModality:     a.yieldedToModality,
 		YieldedModels:         slices.Clone(a.yieldedModels),
 		ActiveLeases:          activeCount,

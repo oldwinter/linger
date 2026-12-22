@@ -38,6 +38,13 @@ export interface ByokParsedUrl {
 export interface ParseByokUrlOptions {
   readonly preserveEmptyEndpointForUrl?: string;
   readonly preserveProtocol?: ByokProtocol;
+  readonly preserveSaved?: {
+    readonly baseUrl: string;
+    readonly endpoint: string;
+    readonly fullUrl: string;
+    readonly path: string;
+    readonly protocol?: ByokProtocol;
+  };
 }
 
 /** Trims surrounding whitespace and trailing slashes from a full BYOK URL. */
@@ -87,6 +94,62 @@ export function parseByokFullUrl(
   if (parsed.search || parsed.hash) return null;
 
   const rawPathname = parsed.pathname.replace(/\/+$/u, "");
+
+  // When the displayed full URL matches the already-saved BYOK URL verbatim,
+  // reuse the stored (base_url, path, endpoint, protocol) tuple without
+  // re-splitting empty or custom endpoints.
+  if (
+    options?.preserveSaved &&
+    normalized === normalizeByokFullUrl(options.preserveSaved.fullUrl)
+  ) {
+    const savedBase = normalizeByokBaseUrl(options.preserveSaved.baseUrl);
+    const savedPath = normalizeByokPath(options.preserveSaved.path);
+    const savedEndpoint = normalizeByokPath(options.preserveSaved.endpoint);
+    let savedOrigin: string;
+    try {
+      savedOrigin = savedBase ? new URL(savedBase).origin : "";
+    } catch {
+      savedOrigin = "";
+    }
+    if (
+      savedBase &&
+      savedOrigin === parsed.origin &&
+      validByokPath(savedPath) &&
+      validByokPath(savedEndpoint)
+    ) {
+      return {
+        baseUrl: savedBase,
+        endpoint: savedEndpoint,
+        explicitEndpoint: true,
+        origin: parsed.origin,
+        path: savedPath,
+        protocol:
+          options.preserveSaved.protocol ??
+          options.preserveProtocol ??
+          (isAnthropicHostname(parsed.hostname) ? "anthropic" : "openai-chat"),
+        runtime: "pi",
+      };
+    }
+  }
+
+  if (
+    options?.preserveEmptyEndpointForUrl &&
+    normalized === normalizeByokFullUrl(options.preserveEmptyEndpointForUrl)
+  ) {
+    if (!validByokPath(rawPathname)) return null;
+    return {
+      baseUrl: parsed.origin,
+      endpoint: "",
+      explicitEndpoint: true,
+      origin: parsed.origin,
+      path: rawPathname,
+      protocol:
+        options.preserveProtocol ??
+        (isAnthropicHostname(parsed.hostname) ? "anthropic" : "openai-chat"),
+      runtime: "pi",
+    };
+  }
+
   const matchedSuffix = protocolEntries.find(([, suffix]) =>
     rawPathname.endsWith(suffix),
   );
@@ -99,16 +162,6 @@ export function parseByokFullUrl(
   if (matchedSuffix) {
     [protocol, endpoint] = matchedSuffix;
     path = rawPathname.slice(0, -endpoint.length);
-    explicitEndpoint = true;
-  } else if (
-    options?.preserveEmptyEndpointForUrl &&
-    normalized === options.preserveEmptyEndpointForUrl
-  ) {
-    path = rawPathname;
-    endpoint = "";
-    protocol =
-      options.preserveProtocol ??
-      (isAnthropicHostname(parsed.hostname) ? "anthropic" : "openai-chat");
     explicitEndpoint = true;
   } else {
     path = rawPathname || DEFAULT_BYOK_PATH;

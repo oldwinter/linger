@@ -124,7 +124,7 @@ In your sponsor's Direct Room TeamHub creates the Agent at once without adding i
 In a Room your sponsor is not in, the sponsor first approves a confirmation card; TeamHub then creates the Agent and sends you the result, or the denial and its reason.
 ",
     "schema": "exit 0
-{"command":["agent","create"],"description":"Create a General Agent of your sponsor; it joins this Room when your sponsor is a member.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","prompt"],"properties":{"name":{"type":"string","minLength":1,"maxLength":120,"description":"Stable role-oriented display name."},"prompt":{"type":"string","minLength":1,"maxLength":50000,"description":"Complete standalone working instructions for the new Agent."},"description":{"description":"Optional Human-facing description of the Agent.","type":"string","maxLength":1000},"template_id":{"description":"Optional built-in Agent template ID from teamhub agent templates.","type":"string","minLength":1,"maxLength":80,"pattern":"^[a-z0-9][a-z0-9-]{0,79}$"},"runtime_type":{"description":"Optional explicit local runtime harness override; omit to inherit from the initiating Agent or Linger.","type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes"]},"model":{"description":"Optional explicit model ID override; omit to inherit from the initiating Agent or Linger.","type":"string","minLength":1,"maxLength":120},"reasoning_effort":{"description":"Optional explicit thinking effort override; omit to inherit from the initiating Agent or Linger.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false,"description":"A new General Agent for the current Human sponsor; omitted runtime settings inherit from the initiating Agent, else Linger, else Computer default."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["applied","confirmation_pending"],"description":"applied: TeamHub made the change now. confirmation_pending: it waits for the sponsor's card."},"actor_id":{"description":"The created or changed Agent, when applied.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"room_id":{"description":"When applied, the Room a created Agent joined; when pending, the Room holding the card.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The confirmation card message, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"interaction_id":{"description":"The confirmation interaction, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"runtime":{"description":"Effective runtime, model, and reasoning effort bound to a newly created Agent.","type":"object","required":["runtime_type","model"],"properties":{"runtime_type":{"type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes"],"description":"Effective local runtime harness bound to the created Agent."},"model":{"type":"string","minLength":1,"maxLength":120,"description":"Effective model ID bound to the created Agent."},"reasoning_effort":{"description":"Effective thinking effort bound to the created Agent, when supported.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false}},"additionalProperties":false,"description":"Result of creating or changing a General Agent."},"cli":{"usage":["teamhub agent create [flags]"],"arguments":[],"options":{"--name":{"description":"Stable role-oriented Agent name."},"--description":{"description":"Optional Human-facing description."},"--template":{"description":"Optional built-in Agent template ID from teamhub agent templates."},"--runtime":{"description":"Optional explicit local runtime harness (e.g. antigravity, claude, codex, pi); omit to inherit."},"--model":{"description":"Optional explicit model ID; omit to inherit from the initiating Agent or Linger."},"--reasoning-effort":{"description":"Optional explicit thinking effort (e.g. low, medium, high, xhigh); omit to inherit."},"--prompt":{"description":"Complete working prompt; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--prompt-file":{"description":"Read the UTF-8 prompt from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["In a Room your sponsor is in, the new Agent joins it at once; wake it there with an Agent reference.","In your sponsor's Direct Room TeamHub creates the Agent at once without adding it to that chat; the sponsor finds it in their own chat with it.","In a Room your sponsor is not in, the sponsor first approves a confirmation card; TeamHub then creates the Agent and sends you the result, or the denial and its reason."]}}
+{"command":["agent","create"],"description":"Create a General Agent of your sponsor; it joins this Room when your sponsor is a member.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","prompt"],"properties":{"name":{"type":"string","minLength":1,"maxLength":120,"description":"Stable role-oriented display name."},"prompt":{"type":"string","minLength":1,"maxLength":50000,"description":"Complete standalone working instructions for the new Agent."},"description":{"description":"Optional Human-facing description of the Agent.","type":"string","maxLength":1000},"template_id":{"description":"Optional built-in Agent template ID from teamhub agent templates.","type":"string","minLength":1,"maxLength":80,"pattern":"^[a-z0-9][a-z0-9-]{0,79}$"},"runtime_type":{"description":"Optional explicit local runtime harness override; omit to inherit from the initiating Agent or Linger.","type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes","dsh"]},"model":{"description":"Optional explicit model ID override; omit to inherit from the initiating Agent or Linger.","type":"string","minLength":1,"maxLength":120},"reasoning_effort":{"description":"Optional explicit thinking effort override; omit to inherit from the initiating Agent or Linger.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false,"description":"A new General Agent for the current Human sponsor; omitted runtime settings inherit from the initiating Agent, else Linger, else Computer default."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["applied","confirmation_pending"],"description":"applied: TeamHub made the change now. confirmation_pending: it waits for the sponsor's card."},"actor_id":{"description":"The created or changed Agent, when applied.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"room_id":{"description":"When applied, the Room a created Agent joined; when pending, the Room holding the card.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The confirmation card message, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"interaction_id":{"description":"The confirmation interaction, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"runtime":{"description":"Effective runtime, model, and reasoning effort bound to a newly created Agent.","type":"object","required":["runtime_type","model"],"properties":{"runtime_type":{"type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes","dsh"],"description":"Effective local runtime harness bound to the created Agent."},"model":{"type":"string","minLength":1,"maxLength":120,"description":"Effective model ID bound to the created Agent."},"reasoning_effort":{"description":"Effective thinking effort bound to the created Agent, when supported.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false}},"additionalProperties":false,"description":"Result of creating or changing a General Agent."},"cli":{"usage":["teamhub agent create [flags]"],"arguments":[],"options":{"--name":{"description":"Stable role-oriented Agent name."},"--description":{"description":"Optional Human-facing description."},"--template":{"description":"Optional built-in Agent template ID from teamhub agent templates."},"--runtime":{"description":"Optional explicit local runtime harness (e.g. antigravity, claude, codex, pi); omit to inherit."},"--model":{"description":"Optional explicit model ID; omit to inherit from the initiating Agent or Linger."},"--reasoning-effort":{"description":"Optional explicit thinking effort (e.g. low, medium, high, xhigh); omit to inherit."},"--prompt":{"description":"Complete working prompt; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--prompt-file":{"description":"Read the UTF-8 prompt from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["In a Room your sponsor is in, the new Agent joins it at once; wake it there with an Agent reference.","In your sponsor's Direct Room TeamHub creates the Agent at once without adding it to that chat; the sponsor finds it in their own chat with it.","In a Room your sponsor is not in, the sponsor first approves a confirmation card; TeamHub then creates the Agent and sends you the result, or the denial and its reason."]}}
 ",
   },
   "agent dispatch": {
@@ -389,7 +389,7 @@ Options:
 A change of only --name or --description applies at once. A prompt change applies at once only to an uninitialized Agent in this Room; otherwise the sponsor approves a confirmation card in the chat, and TeamHub then applies it and sends you the result, or the denial and its reason.
 ",
     "schema": "exit 0
-{"command":["agent","update"],"description":"Change the name, description or prompt of yourself or another General Agent of the sponsor.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"actor_id":{"description":"Agent Actor ID to change; omit it to change yourself.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"name":{"description":"New display name.","type":"string","minLength":1,"maxLength":120},"description":{"description":"New Human-facing description.","type":"string","maxLength":1000},"prompt":{"description":"New complete working instructions.","type":"string","minLength":1,"maxLength":50000}},"additionalProperties":false,"description":"Changes to one General Agent of the current Human sponsor; omitted fields are kept."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["applied","confirmation_pending"],"description":"applied: TeamHub made the change now. confirmation_pending: it waits for the sponsor's card."},"actor_id":{"description":"The created or changed Agent, when applied.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"room_id":{"description":"When applied, the Room a created Agent joined; when pending, the Room holding the card.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The confirmation card message, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"interaction_id":{"description":"The confirmation interaction, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"runtime":{"description":"Effective runtime, model, and reasoning effort bound to a newly created Agent.","type":"object","required":["runtime_type","model"],"properties":{"runtime_type":{"type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes"],"description":"Effective local runtime harness bound to the created Agent."},"model":{"type":"string","minLength":1,"maxLength":120,"description":"Effective model ID bound to the created Agent."},"reasoning_effort":{"description":"Effective thinking effort bound to the created Agent, when supported.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false}},"additionalProperties":false,"description":"Result of creating or changing a General Agent."},"cli":{"usage":["teamhub agent update [flags]"],"arguments":[],"options":{"--agent-id":{"description":"Agent Actor ID to change; omit it to change yourself."},"--name":{"description":"New Agent name."},"--description":{"description":"New Human-facing description."},"--prompt":{"description":"Complete working prompt; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--prompt-file":{"description":"Read the UTF-8 prompt from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A change of only --name or --description applies at once. A prompt change applies at once only to an uninitialized Agent in this Room; otherwise the sponsor approves a confirmation card in the chat, and TeamHub then applies it and sends you the result, or the denial and its reason."]}}
+{"command":["agent","update"],"description":"Change the name, description or prompt of yourself or another General Agent of the sponsor.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"actor_id":{"description":"Agent Actor ID to change; omit it to change yourself.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"name":{"description":"New display name.","type":"string","minLength":1,"maxLength":120},"description":{"description":"New Human-facing description.","type":"string","maxLength":1000},"prompt":{"description":"New complete working instructions.","type":"string","minLength":1,"maxLength":50000}},"additionalProperties":false,"description":"Changes to one General Agent of the current Human sponsor; omitted fields are kept."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["applied","confirmation_pending"],"description":"applied: TeamHub made the change now. confirmation_pending: it waits for the sponsor's card."},"actor_id":{"description":"The created or changed Agent, when applied.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"room_id":{"description":"When applied, the Room a created Agent joined; when pending, the Room holding the card.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"The confirmation card message, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"interaction_id":{"description":"The confirmation interaction, when pending.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"runtime":{"description":"Effective runtime, model, and reasoning effort bound to a newly created Agent.","type":"object","required":["runtime_type","model"],"properties":{"runtime_type":{"type":"string","enum":["codex","claude","pi","antigravity","gemini","cursor","opencode","hermes","dsh"],"description":"Effective local runtime harness bound to the created Agent."},"model":{"type":"string","minLength":1,"maxLength":120,"description":"Effective model ID bound to the created Agent."},"reasoning_effort":{"description":"Effective thinking effort bound to the created Agent, when supported.","type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false}},"additionalProperties":false,"description":"Result of creating or changing a General Agent."},"cli":{"usage":["teamhub agent update [flags]"],"arguments":[],"options":{"--agent-id":{"description":"Agent Actor ID to change; omit it to change yourself."},"--name":{"description":"New Agent name."},"--description":{"description":"New Human-facing description."},"--prompt":{"description":"Complete working prompt; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--prompt-file":{"description":"Read the UTF-8 prompt from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A change of only --name or --description applies at once. A prompt change applies at once only to an uninitialized Agent in this Room; otherwise the sponsor approves a confirmation card in the chat, and TeamHub then applies it and sends you the result, or the denial and its reason."]}}
 ",
   },
   "alchemy flashback act": {
@@ -4513,6 +4513,43 @@ teamhub message unpin msg_123 --room-id room_123 --json
 {"command":["message","unpin"],"description":"Remove one message from the Room's Pinned list (idempotent; defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["message_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room_id","message_id","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"message_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}},"cli":{"usage":["<message-id> [--room-id <room-id>] [flags]"],"arguments":["<message-id>  ID of the pinned message to unpin."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: unpinning a message that is not pinned succeeds without error."]}}
 ",
   },
+  "models accel get": {
+    "help": "exit 0
+teamhub models accel get [flags]
+Read GPU hardware acceleration settings and active execution provider on your bound Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models accel get --json
+",
+    "schema": "exit 0
+{"command":["models","accel","get"],"description":"Read GPU hardware acceleration settings and active execution provider on your bound Computer.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","enabled","detected_backend","effective_backend","device_label"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"enabled":{"type":"boolean"},"detected_backend":{"type":"string"},"effective_backend":{"type":"string"},"device_label":{"type":"string"},"available_providers":{"type":"array","items":{"type":"string"}},"voice_use_gpu_synced":{"type":"boolean"}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models accel set": {
+    "help": "exit 0
+teamhub models accel set --enabled <true|false>
+Enable or disable GPU hardware acceleration on your bound Computer (synced with VoiceSettings.use_gpu).
+
+Options:
+  --enabled <value>  Set true to enable GPU acceleration or false for CPU.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models accel set --enabled true --json
+teamhub models accel set --enabled false --json
+",
+    "schema": "exit 0
+{"command":["models","accel","set"],"description":"Enable or disable GPU hardware acceleration on your bound Computer (synced with VoiceSettings.use_gpu).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","enabled","detected_backend","effective_backend","device_label"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"enabled":{"type":"boolean"},"detected_backend":{"type":"string"},"effective_backend":{"type":"string"},"device_label":{"type":"string"},"available_providers":{"type":"array","items":{"type":"string"}},"voice_use_gpu_synced":{"type":"boolean"}}},"cli":{"usage":["--enabled <true|false>"],"arguments":[],"options":{"--enabled":{"description":"Set true to enable GPU acceleration or false for CPU."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
   "models byok list": {
     "help": "exit 0
 teamhub models byok list [--limit <1-100>]
@@ -4572,6 +4609,121 @@ teamhub models cancel qwen3-4b:Q4_K_M --json
 ",
     "schema": "exit 0
 {"command":["models","cancel"],"description":"Cancel an in-progress local model download or load job.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":1,"maxLength":160}}},"output_schema":{"type":"object","additionalProperties":false,"required":["applied","computer_id","model_id","action"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"model_id":{"type":"string"},"action":{"type":"string"}}},"cli":{"usage":["<model-id> [flags]"],"arguments":["<model-id>  Local model ID whose active job to cancel."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models custom import": {
+    "help": "exit 0
+teamhub models custom import <dir> [--category <cat>] [--name <label>] [--model-id <custom-id>]
+Register an existing local weights directory in non-destructive read-only reference mode (removing never deletes your files).
+
+Arguments:
+  <dir>  Absolute path to an existing local weights directory.
+
+Options:
+  --category <value>  Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other.
+  --name <value>  Optional display name.
+  --model-id <value>  Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
+Examples:
+teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+",
+    "schema": "exit 0
+{"command":["models","custom","import"],"description":"Register an existing local weights directory in non-destructive read-only reference mode (removing never deletes your files).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["local_path"],"properties":{"local_path":{"type":"string","minLength":1,"maxLength":4096},"category":{"enum":["llm","vlm","embedding","reranker","asr","tts","ocr","image","video","other"]},"name":{"type":"string","maxLength":128},"model_id":{"type":"string","maxLength":80}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","accepted","model"],"properties":{"computer_id":{"type":"string"},"accepted":{"type":"boolean"},"model":{"type":"object"}}},"cli":{"usage":["<dir> [--category <cat>] [--name <label>] [--model-id <custom-id>]"],"arguments":["<dir>  Absolute path to an existing local weights directory."],"options":{"--category":{"description":"Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other."},"--name":{"description":"Optional display name."},"--model-id":{"description":"Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory."]}}
+",
+  },
+  "models custom install": {
+    "help": "exit 0
+teamhub models custom install <owner/repo> [--source auto|huggingface|modelscope] [--category <cat>] [--name <label>] [--model-id <custom-id>] [--reason <text>]
+Request Sponsor confirmation (exit 6) to download and register a custom HuggingFace or ModelScope model.
+
+Arguments:
+  <owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID.
+
+Options:
+  --source <value>  Hub source: auto, huggingface, or modelscope.
+  --category <value>  Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other.
+  --name <value>  Optional display name.
+  --model-id <value>  Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models custom install BAAI/bge-m3-onnx --category embedding --json
+",
+    "schema": "exit 0
+{"command":["models","custom","install"],"description":"Request Sponsor confirmation (exit 6) to download and register a custom HuggingFace or ModelScope model.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["repo_id"],"properties":{"repo_id":{"type":"string","minLength":3,"maxLength":256},"source":{"enum":["huggingface","modelscope","auto"]},"category":{"enum":["llm","vlm","embedding","reranker","asr","tts","ocr","image","video","other"]},"name":{"type":"string","maxLength":128},"model_id":{"type":"string","maxLength":80},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<owner/repo> [--source auto|huggingface|modelscope] [--category <cat>] [--name <label>] [--model-id <custom-id>] [--reason <text>]"],"arguments":["<owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID."],"options":{"--source":{"description":"Hub source: auto, huggingface, or modelscope."},"--category":{"description":"Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other."},"--name":{"description":"Optional display name."},"--model-id":{"description":"Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$."},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models custom list": {
+    "help": "exit 0
+teamhub models custom list [flags]
+List user-registered custom local models (remote installs and read-only local directory imports).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models custom list --json
+",
+    "schema": "exit 0
+{"command":["models","custom","list"],"description":"List user-registered custom local models (remote installs and read-only local directory imports).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","models"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"models":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models custom probe": {
+    "help": "exit 0
+teamhub models custom probe <owner/repo> [--source auto|huggingface|modelscope]
+Probe a HuggingFace or ModelScope repository to detect weight format, category, engine, disk size, and memory fit.
+
+Arguments:
+  <owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID.
+
+Options:
+  --source <value>  Repository hub source: auto (default), huggingface, or modelscope.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Blocked with AIRGAP_BLOCKED when Air-Gapped Mode is enabled.
+Examples:
+teamhub models custom probe BAAI/bge-m3-onnx --json
+",
+    "schema": "exit 0
+{"command":["models","custom","probe"],"description":"Probe a HuggingFace or ModelScope repository to detect weight format, category, engine, disk size, and memory fit.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["repo_id"],"properties":{"repo_id":{"type":"string","minLength":3,"maxLength":256},"source":{"enum":["huggingface","modelscope","auto"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","repo_id","source","suggested_id","detected_format","suggested_category","suggested_engine","estimated_disk_bytes","file_count","has_weights"],"properties":{"computer_id":{"type":"string"},"repo_id":{"type":"string"},"source":{"type":"string"},"suggested_id":{"type":"string"},"suggested_name":{"type":"string"},"detected_format":{"type":"string"},"suggested_category":{"type":"string"},"suggested_engine":{"type":"string"},"estimated_disk_bytes":{"type":"integer","minimum":0},"estimated_peak_bytes":{"type":"integer","minimum":0},"file_count":{"type":"integer","minimum":0},"has_weights":{"type":"boolean"},"fit":{"type":"string"}}},"cli":{"usage":["<owner/repo> [--source auto|huggingface|modelscope]"],"arguments":["<owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID."],"options":{"--source":{"description":"Repository hub source: auto (default), huggingface, or modelscope."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Blocked with AIRGAP_BLOCKED when Air-Gapped Mode is enabled."]}}
+",
+  },
+  "models custom remove": {
+    "help": "exit 0
+teamhub models custom remove <custom-model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove a managed custom model or unregister a local directory import.
+
+Arguments:
+  <custom-model-id>  Custom model ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+For local directory imports, only the registry entry is removed; your original folder is never deleted.
+Examples:
+teamhub models custom remove custom-baai-bge-m3-onnx --json
+",
+    "schema": "exit 0
+{"command":["models","custom","remove"],"description":"Request Sponsor confirmation (exit 6) to remove a managed custom model or unregister a local directory import.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["model_id"],"properties":{"model_id":{"type":"string","minLength":8,"maxLength":80},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<custom-model-id> [--reason <text>]"],"arguments":["<custom-model-id>  Custom model ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$."],"options":{"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6).","For local directory imports, only the registry entry is removed; your original folder is never deleted."]}}
 ",
   },
   "models download": {
@@ -4761,7 +4913,7 @@ Examples:
 teamhub models magpie takeover --runtimes claude,codex --fallback-policy local_omlx --json
 ",
     "schema": "exit 0
-{"command":["models","magpie","takeover"],"description":"Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"runtimes":{"type":"array","items":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]}},"port":{"type":"integer","minimum":1024,"maximum":65535},"fallback_policy":{"enum":["fail_fast","local_omlx","direct"]},"default_model_id":{"type":"string","minLength":1,"maxLength":256},"set_pi_default":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]"],"arguments":[],"options":{"--runtimes":{"description":"Comma-separated runtimes to take over."},"--port":{"description":"Gateway port (1024-65535)."},"--fallback-policy":{"description":"Fallback policy: fail_fast, local_omlx, or direct."},"--default-model-id":{"description":"Default model ID served by Magpie gateway."},"--set-pi-default":{"description":"Also point built-in Pi runtime to Magpie.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+{"command":["models","magpie","takeover"],"description":"Request Sponsor confirmation (exit 6) for Magpie local gateway runtime takeover.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"runtimes":{"type":"array","items":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes","dsh"]}},"port":{"type":"integer","minimum":1024,"maximum":65535},"fallback_policy":{"enum":["fail_fast","local_omlx","direct"]},"default_model_id":{"type":"string","minLength":1,"maxLength":256},"set_pi_default":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["[--runtimes claude,codex] [--port <1024-65535>] [--fallback-policy fail_fast|local_omlx|direct] [--default-model-id <id>] [--set-pi-default] [--reason <text>]"],"arguments":[],"options":{"--runtimes":{"description":"Comma-separated runtimes to take over."},"--port":{"description":"Gateway port (1024-65535)."},"--fallback-policy":{"description":"Fallback policy: fail_fast, local_omlx, or direct."},"--default-model-id":{"description":"Default model ID served by Magpie gateway."},"--set-pi-default":{"description":"Also point built-in Pi runtime to Magpie.","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
 ",
   },
   "models mirror get": {
@@ -4818,6 +4970,72 @@ teamhub models mirror set cn --json
 ",
     "schema": "exit 0
 {"command":["models","mirror","set"],"description":"Set the Local Computer's model download mirror preference (auto, cn, or global).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["preference"],"properties":{"preference":{"enum":["auto","cn","global"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","preference","env_forced"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"preference":{"enum":["auto","cn","global"]},"env_forced":{"type":"boolean"},"effective_region":{"type":"string"},"method":{"type":"string"}}},"cli":{"usage":["<auto|cn|global> [flags]"],"arguments":["<preference>  One of auto, cn, or global."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "models multimodal install": {
+    "help": "exit 0
+teamhub models multimodal install <target-id> [--type engine|model] [--reason <text>]
+Request Sponsor confirmation (exit 6) to install a managed multimodal engine or built-in model.
+
+Arguments:
+  <target-id>  Engine ID (e.g. sherpa-onnx, onnx-runtime) or built-in model ID (e.g. lx-kokoro-v1.1-multi, pp-ocrv6-medium).
+
+Options:
+  --type <value>  Optional explicit target type: engine or model.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models multimodal install lx-kokoro-v1.1-multi --json
+teamhub models multimodal install sherpa-onnx --type engine --json
+",
+    "schema": "exit 0
+{"command":["models","multimodal","install"],"description":"Request Sponsor confirmation (exit 6) to install a managed multimodal engine or built-in model.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["target_id"],"properties":{"target_id":{"type":"string","minLength":1,"maxLength":80},"target_type":{"enum":["engine","model"]},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<target-id> [--type engine|model] [--reason <text>]"],"arguments":["<target-id>  Engine ID (e.g. sherpa-onnx, onnx-runtime) or built-in model ID (e.g. lx-kokoro-v1.1-multi, pp-ocrv6-medium)."],"options":{"--type":{"description":"Optional explicit target type: engine or model."},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+",
+  },
+  "models multimodal list": {
+    "help": "exit 0
+teamhub models multimodal list [flags]
+List managed multimodal engines (oMLX, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio), built-in models, and live ONNX/Audio resident memory.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models multimodal list --json
+",
+    "schema": "exit 0
+{"command":["models","multimodal","list"],"description":"List managed multimodal engines (oMLX, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio), built-in models, and live ONNX/Audio resident memory.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","online","available","engines","models"],"properties":{"computer_id":{"type":"string"},"online":{"type":"boolean"},"available":{"type":"boolean"},"onnx_resident_bytes":{"type":"integer","minimum":0},"audio_resident_bytes":{"type":"integer","minimum":0},"engines":{"type":"array","items":{"type":"object"}},"models":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "models multimodal remove": {
+    "help": "exit 0
+teamhub models multimodal remove <target-id> [--type engine|model] [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove an installed multimodal engine or built-in model.
+
+Arguments:
+  <target-id>  Managed multimodal engine ID or built-in model ID.
+
+Options:
+  --type <value>  Optional explicit target type: engine or model.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models multimodal remove lx-kokoro-v1.1-multi --json
+",
+    "schema": "exit 0
+{"command":["models","multimodal","remove"],"description":"Request Sponsor confirmation (exit 6) to remove an installed multimodal engine or built-in model.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["target_id"],"properties":{"target_id":{"type":"string","minLength":1,"maxLength":80},"target_type":{"enum":["engine","model"]},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<target-id> [--type engine|model] [--reason <text>]"],"arguments":["<target-id>  Managed multimodal engine ID or built-in model ID."],"options":{"--type":{"description":"Optional explicit target type: engine or model."},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
 ",
   },
   "models refresh": {
@@ -4886,7 +5104,7 @@ Request Sponsor confirmation (exit 6) to switch the Computer's model inference s
 
 Options:
   --mode <value>  Target model source mode: local, subscription, or byok.
-  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes, dsh).
   --model <value>  Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
   --effort <value>  Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh).
   --on-busy <value>  How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate.
@@ -4910,7 +5128,7 @@ teamhub models switch --mode subscription --runtime claude --on-busy skip --json
 teamhub models switch --mode local --local-model-id qwen3-4b:Q4_K_M --json
 ",
     "schema": "exit 0
-{"command":["models","switch"],"description":"Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["local","subscription","byok"]},"runtime":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes"]},"local_model_id":{"type":"string","minLength":1,"maxLength":160},"model":{"type":"string","minLength":1,"maxLength":256},"model_id":{"type":"string","minLength":1,"maxLength":256},"reasoning_effort":{"type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"agent_scope":{"enum":["all","follow_default","selected"]},"agent_ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":128}},"on_busy":{"enum":["defer","skip","terminate"]},"force_terminate":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Target model source mode: local, subscription, or byok."},"--runtime":{"description":"Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes)."},"--model":{"description":"Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI)."},"--effort":{"description":"Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh)."},"--on-busy":{"description":"How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate."},"--scope":{"description":"Optional Agent target scope: all (default), follow_default, or selected."},"--agent-ids":{"description":"Comma-separated Agent actor IDs to target when --scope selected."},"--local-model-id":{"description":"Target local model ID when --mode local."},"--model-id":{"description":"Backward-compatible alias for --model."},"--force-terminate":{"description":"Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.","Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.","Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
+{"command":["models","switch"],"description":"Request Sponsor confirmation (exit 6) to switch the Computer's model inference source (local, subscription, or saved BYOK).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["local","subscription","byok"]},"runtime":{"enum":["claude","codex","pi","antigravity","gemini","cursor","opencode","hermes","dsh"]},"local_model_id":{"type":"string","minLength":1,"maxLength":160},"model":{"type":"string","minLength":1,"maxLength":256},"model_id":{"type":"string","minLength":1,"maxLength":256},"reasoning_effort":{"type":"string","minLength":1,"maxLength":20,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"agent_scope":{"enum":["all","follow_default","selected"]},"agent_ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1,"maxLength":128}},"on_busy":{"enum":["defer","skip","terminate"]},"force_terminate":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["--mode local|subscription|byok [--runtime <rt>] [--model <id>] [--effort <level>] [--on-busy defer|skip|terminate] [--scope all|follow_default|selected] [--agent-ids <id1,id2>] [--local-model-id <id>] [--force-terminate] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Target model source mode: local, subscription, or byok."},"--runtime":{"description":"Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes, dsh)."},"--model":{"description":"Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI)."},"--effort":{"description":"Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh)."},"--on-busy":{"description":"How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate."},"--scope":{"description":"Optional Agent target scope: all (default), follow_default, or selected."},"--agent-ids":{"description":"Comma-separated Agent actor IDs to target when --scope selected."},"--local-model-id":{"description":"Target local model ID when --mode local."},"--model-id":{"description":"Backward-compatible alias for --model."},"--force-terminate":{"description":"Backward-compatible alias for --on-busy terminate (terminates active Agent runs during the switch).","boolean":true},"--reason":{"description":"Optional rationale shown on the confirmation card."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Never accepts --api-key on CLI; BYOK mode strictly reuses the Computer's saved BYOK configuration after SSRF validation.","Defaults to --on-busy defer so active turns are never interrupted unless --on-busy terminate or --force-terminate is explicitly requested.","Always requires Sponsor approval via cli_action_confirmation (exit code 6)."]}}
 ",
   },
   "models unload": {
@@ -10924,7 +11142,7 @@ Request Sponsor confirmation (exit 6) to switch the Computer's model inference s
 
 Options:
   --mode <value>  Target model source mode: local, subscription, or byok.
-  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes).
+  --runtime <value>  Optional runtime harness (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes, dsh).
   --model <value>  Optional target model ID override for subscription or BYOK mode (reuses saved BYOK key; plaintext API keys are never accepted on CLI).
   --effort <value>  Optional thinking effort level validated against the Runtime model catalog (for example low, medium, high, xhigh).
   --on-busy <value>  How to handle busy Agents: defer (default, switch idle now and apply to busy Agents after their current turn), skip, or terminate.
@@ -11032,6 +11250,164 @@ Options:
 Always requires Sponsor approval via cli_action_confirmation (exit code 6).
 Examples:
 teamhub models magpie restore --json
+
+teamhub models accel get [flags]
+Read GPU hardware acceleration settings and active execution provider on your bound Computer.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models accel get --json
+
+teamhub models accel set --enabled <true|false>
+Enable or disable GPU hardware acceleration on your bound Computer (synced with VoiceSettings.use_gpu).
+
+Options:
+  --enabled <value>  Set true to enable GPU acceleration or false for CPU.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub models accel set --enabled true --json
+teamhub models accel set --enabled false --json
+
+teamhub models multimodal list [flags]
+List managed multimodal engines (oMLX, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio), built-in models, and live ONNX/Audio resident memory.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models multimodal list --json
+
+teamhub models multimodal install <target-id> [--type engine|model] [--reason <text>]
+Request Sponsor confirmation (exit 6) to install a managed multimodal engine or built-in model.
+
+Arguments:
+  <target-id>  Engine ID (e.g. sherpa-onnx, onnx-runtime) or built-in model ID (e.g. lx-kokoro-v1.1-multi, pp-ocrv6-medium).
+
+Options:
+  --type <value>  Optional explicit target type: engine or model.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models multimodal install lx-kokoro-v1.1-multi --json
+teamhub models multimodal install sherpa-onnx --type engine --json
+
+teamhub models multimodal remove <target-id> [--type engine|model] [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove an installed multimodal engine or built-in model.
+
+Arguments:
+  <target-id>  Managed multimodal engine ID or built-in model ID.
+
+Options:
+  --type <value>  Optional explicit target type: engine or model.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models multimodal remove lx-kokoro-v1.1-multi --json
+
+teamhub models custom list [flags]
+List user-registered custom local models (remote installs and read-only local directory imports).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub models custom list --json
+
+teamhub models custom probe <owner/repo> [--source auto|huggingface|modelscope]
+Probe a HuggingFace or ModelScope repository to detect weight format, category, engine, disk size, and memory fit.
+
+Arguments:
+  <owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID.
+
+Options:
+  --source <value>  Repository hub source: auto (default), huggingface, or modelscope.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Blocked with AIRGAP_BLOCKED when Air-Gapped Mode is enabled.
+Examples:
+teamhub models custom probe BAAI/bge-m3-onnx --json
+
+teamhub models custom install <owner/repo> [--source auto|huggingface|modelscope] [--category <cat>] [--name <label>] [--model-id <custom-id>] [--reason <text>]
+Request Sponsor confirmation (exit 6) to download and register a custom HuggingFace or ModelScope model.
+
+Arguments:
+  <owner/repo>  Safe HuggingFace or ModelScope owner/name repository ID.
+
+Options:
+  --source <value>  Hub source: auto, huggingface, or modelscope.
+  --category <value>  Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other.
+  --name <value>  Optional display name.
+  --model-id <value>  Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+Examples:
+teamhub models custom install BAAI/bge-m3-onnx --category embedding --json
+
+teamhub models custom import <dir> [--category <cat>] [--name <label>] [--model-id <custom-id>]
+Register an existing local weights directory in non-destructive read-only reference mode (removing never deletes your files).
+
+Arguments:
+  <dir>  Absolute path to an existing local weights directory.
+
+Options:
+  --category <value>  Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other.
+  --name <value>  Optional display name.
+  --model-id <value>  Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
+Examples:
+teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+
+teamhub models custom remove <custom-model-id> [--reason <text>]
+Request Sponsor confirmation (exit 6) to remove a managed custom model or unregister a local directory import.
+
+Arguments:
+  <custom-model-id>  Custom model ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$.
+
+Options:
+  --reason <value>  Optional rationale shown on the confirmation card.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation (exit code 6).
+For local directory imports, only the registry entry is removed; your original folder is never deleted.
+Examples:
+teamhub models custom remove custom-baai-bge-m3-onnx --json
 ",
   "notion": "exit 0
 notion common operations.

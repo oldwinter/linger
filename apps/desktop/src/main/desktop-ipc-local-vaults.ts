@@ -9,13 +9,17 @@ import {
   type CredentialVaultIpcTarget,
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
+import { registerAssistantWorkspacesIpcHandlers } from "./desktop-ipc-assistant-workspaces.js";
 import {
   registerResourceManagerIpcHandlers,
   type ResourceSnapshotObserver,
 } from "./desktop-ipc-resource-manager.js";
 import { registerStorageManagerIpcHandlers } from "./desktop-ipc-storage-manager.js";
 import { registerUnifiedGatewayIpcHandlers } from "./desktop-ipc-unified-gateway.js";
+import { registerLocalModelsUxIpcHandlers } from "./desktop-ipc-local-models-ux.js";
+import type { AssistantWorkspacesBridge } from "./assistant-workspaces.js";
 import type { FileOrganizerBridge } from "./file-organizer.js";
+import type { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
 import type { ResourceManagerBridge } from "./resource-manager.js";
@@ -29,7 +33,9 @@ export interface DesktopLocalVaultsIpcHost {
   readonly openKitchen?: OpenKitchenBridge;
   readonly resourceManager?: ResourceManagerBridge;
   readonly storageManager?: StorageManagerBridge;
+  readonly assistantWorkspaces?: AssistantWorkspacesBridge;
   readonly unifiedGateway?: UnifiedGatewayBridge;
+  readonly localModelsUx?: LocalModelsUxBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
   readonly recheckRuntimeHealth?: () => Promise<DesktopRuntimeHealthRecheckResult>;
@@ -238,17 +244,29 @@ export function registerLocalVaultsIpcHandlers(
     rejectForbiddenKeys,
     host.storageManager,
   );
+  const disposeAssistantWorkspaces = registerAssistantWorkspacesIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.assistantWorkspaces,
+  );
   const disposeUnifiedGateway = registerUnifiedGatewayIpcHandlers(
     handleMainOrGateway,
     rejectForbiddenKeys,
     host.unifiedGateway,
+  );
+  const disposeLocalModelsUx = registerLocalModelsUxIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.localModelsUx,
   );
   return () => {
     host.fileOrganizer?.close();
     disposeOpenKitchen();
     disposeResources();
     disposeStorageManager();
+    disposeAssistantWorkspaces();
     disposeUnifiedGateway();
+    disposeLocalModelsUx();
   };
 }
 

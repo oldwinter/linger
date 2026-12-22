@@ -411,6 +411,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
         "byok_concurrency",
+        "byok_display_name",
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
@@ -426,6 +427,10 @@ export const runnerGatewayEnvelopeSchema = {
         "runtime_health",
         "host_memory_pressure_policy",
         "compaction_token_details",
+        "dsh_runtime",
+        "model_response_telemetry",
+        "dsh_extensions",
+        "model_response_truncation",
       ],
     },
     ReasoningEffort: {
@@ -465,6 +470,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         status: {
@@ -717,7 +723,7 @@ export const runnerGatewayEnvelopeSchema = {
     RuntimeDiagnostics: {
       type: "array",
       minItems: 1,
-      maxItems: 8,
+      maxItems: 9,
       items: {
         $ref: "#/$defs/RuntimeDiagnostic",
       },
@@ -904,6 +910,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         status: {
@@ -1305,6 +1312,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         kind: {
@@ -1996,6 +2004,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             kind: {
@@ -2039,6 +2048,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             items: {
@@ -2087,6 +2097,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             skill_name: {
@@ -2147,6 +2158,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             skill_name: {
@@ -2444,6 +2456,13 @@ export const runnerGatewayEnvelopeSchema = {
           minLength: 1,
           maxLength: 256,
         },
+        display_name: {
+          description:
+            "Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.",
+          type: "string",
+          minLength: 0,
+          maxLength: 64,
+        },
         context_window: {
           type: "integer",
           minimum: 1,
@@ -2488,6 +2507,12 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           maxLength: 256,
         },
+        display_name: {
+          description:
+            "Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.",
+          type: "string",
+          maxLength: 64,
+        },
         context_window: {
           type: "integer",
           minimum: 1,
@@ -2525,6 +2550,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         runtime_model: {
@@ -2727,6 +2753,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             local_model_id: {
@@ -3881,8 +3908,20 @@ export const runnerGatewayEnvelopeSchema = {
         "local_media_models",
         "local_media_manage",
         "local_ocr",
+        "local_custom_models_list",
+        "local_custom_models_probe",
+        "local_custom_models_install",
+        "local_custom_models_remove",
         "hardware_accel_get",
         "hardware_accel_set",
+        "dsh_settings_get",
+        "dsh_settings_set",
+        "dsh_extensions_list",
+        "dsh_extensions_set_enabled",
+        "dsh_extensions_install",
+        "dsh_extensions_uninstall",
+        "dsh_extensions_probe",
+        "dsh_extensions_refresh_market",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -7314,6 +7353,10 @@ export const runnerGatewayEnvelopeSchema = {
         active_sessions: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        vad_detector: {
+          type: "string",
+          enum: ["silero", "rms_fallback", "unknown"],
+        },
       },
     },
     LocalSpeechUnavailableReason: {
@@ -8767,6 +8810,7 @@ export const runnerGatewayEnvelopeSchema = {
               "cursor",
               "opencode",
               "hermes",
+              "dsh",
             ],
           },
         },
@@ -8939,6 +8983,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
           $ref: "#/$defs/HostMemoryPressurePolicy",
         },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
       },
     },
     RunnerRuntimeDiagnostics: {
@@ -8974,6 +9023,32 @@ export const runnerGatewayEnvelopeSchema = {
         windows_git_bash: {
           description:
             "Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.",
+          type: "boolean",
+        },
+        active_operations: {
+          description:
+            "Active Operations withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          type: "array",
+          items: {
+            $ref: "#/$defs/ActiveOperation",
+          },
+        },
+        agent_runners: {
+          description:
+            "Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          type: "array",
+          items: {
+            $ref: "#/$defs/AgentRunnerSnapshot",
+          },
+        },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
+        byok_display_name: {
+          description:
+            "Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.",
           type: "boolean",
         },
       },
@@ -9315,6 +9390,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         model: {
@@ -9996,6 +10072,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         session_id: {
@@ -10147,6 +10224,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         host_access: {
@@ -10292,6 +10370,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
       },
@@ -10629,6 +10708,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         execution_context_key: {
@@ -10724,6 +10804,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         execution_context_key: {
@@ -10799,6 +10880,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         model: {
@@ -10877,6 +10959,20 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.",
           $ref: "#/$defs/NonNegativeInteger",
+        },
+        temperature: {
+          description:
+            "Optional explicit sampling temperature in [0.0, 2.0] for local and compatible Runtimes. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          type: "number",
+          minimum: 0,
+          maximum: 2,
+        },
+        max_tokens: {
+          description:
+            "Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          type: "integer",
+          minimum: 1,
+          maximum: 131072,
         },
       },
     },
@@ -11601,6 +11697,41 @@ export const runnerGatewayEnvelopeSchema = {
                 },
               },
             },
+            engine: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+            },
+            prompt_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            decode_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            tokens_per_second: {
+              type: "number",
+              minimum: 0,
+            },
+            kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            cumulative_kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            kv_degraded_reason: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+            },
+            truncated_reason: {
+              enum: ["max_tokens"],
+            },
           },
         },
         {
@@ -11955,6 +12086,7 @@ export const runnerGatewayEnvelopeSchema = {
               "cursor",
               "opencode",
               "hermes",
+              "dsh",
               "unknown",
             ],
           },
@@ -12071,6 +12203,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         runtime_version: {

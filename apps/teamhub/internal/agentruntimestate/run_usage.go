@@ -172,7 +172,7 @@ func canonicalProviderForRuntime(runtimeType string) string {
 		return "openai"
 	case "claude":
 		return "anthropic"
-	case "antigravity", "pi", "gemini", "cursor", "opencode", "hermes":
+	case "antigravity", "pi", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return strings.TrimSpace(runtimeType)
 	default:
 		return "unknown"
@@ -419,7 +419,7 @@ func validRunUsageProvider(runtimeType, provider string) bool {
 		return provider == "antigravity" || provider == "unknown"
 	case "pi":
 		return provider == "pi" || provider == "unknown"
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		return provider == runtimeType || provider == "unknown"
 	default:
 		return provider == "unknown"

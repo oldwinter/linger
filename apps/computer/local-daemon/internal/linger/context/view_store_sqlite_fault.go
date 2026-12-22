@@ -27,6 +27,16 @@ func sqliteResultCode(err error) (int, bool) {
 	return sqliteErr.Code(), true
 }
 
+func isSQLiteLockError(err error) bool {
+	code, ok := sqliteResultCode(err)
+	if !ok {
+		return false
+	}
+	primary := code & 0xff
+	// SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes.
+	return primary == 5 || primary == 6
+}
+
 // storageFault keeps evidence of a SQLite failure before the Worker is
 // reclaimed, and drops the pooled connection when a fresh one can clear the
 // fault. It reports whether the caller may retry a read once.

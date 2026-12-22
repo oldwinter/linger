@@ -619,6 +619,10 @@ func (s appLocalHealthRouteStore) UpdateSystemRoute(
 			effort := httpapi.SystemModelReasoningEffort(strings.TrimSpace(route.RuntimeReasoningEffort))
 			req.RuntimeReasoningEffort = &effort
 		}
+		if route.RuntimeTemperature != nil {
+			temp := *route.RuntimeTemperature
+			req.RuntimeTemperature = &temp
+		}
 	}
 	updated, err := s.app.agents.UpdateSystemModelRoute(
 		ctx,
@@ -650,6 +654,10 @@ func systemRouteItemToRecord(item httpapi.SystemModelRouteItem) localhealth.Syst
 		if item.Configured.RuntimeReasoningEffort != nil {
 			rec.RuntimeReasoningEffort = string(*item.Configured.RuntimeReasoningEffort)
 		}
+		if item.Configured.RuntimeTemperature != nil {
+			temp := *item.Configured.RuntimeTemperature
+			rec.RuntimeTemperature = &temp
+		}
 	} else if item.Effective != nil {
 		rec.ComputerID = item.Effective.ComputerId
 		rec.LocalRuntimeType = string(item.Effective.LocalRuntimeType)
@@ -658,6 +666,10 @@ func systemRouteItemToRecord(item httpapi.SystemModelRouteItem) localhealth.Syst
 		}
 		if item.Effective.RuntimeReasoningEffort != nil {
 			rec.RuntimeReasoningEffort = string(*item.Effective.RuntimeReasoningEffort)
+		}
+		if item.Effective.RuntimeTemperature != nil {
+			temp := *item.Effective.RuntimeTemperature
+			rec.RuntimeTemperature = &temp
 		}
 	}
 	return rec

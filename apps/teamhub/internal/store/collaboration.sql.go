@@ -492,7 +492,7 @@ const getMessageForAccount = `-- name: GetMessageForAccount :one
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone,
+       m.reply_to_message_id, m.mention_everyone, m.continues,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -544,6 +544,7 @@ type GetMessageForAccountRow struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
 	MentionEveryone      bool               `json:"mention_everyone"`
+	Continues            bool               `json:"continues"`
 	HasCard              bool               `json:"has_card"`
 	AuthorKind           string             `json:"author_kind"`
 	AuthorDisplayName    string             `json:"author_display_name"`
@@ -572,6 +573,7 @@ func (q *Queries) GetMessageForAccount(ctx context.Context, arg GetMessageForAcc
 		&i.CreatedAt,
 		&i.ReplyToMessageID,
 		&i.MentionEveryone,
+		&i.Continues,
 		&i.HasCard,
 		&i.AuthorKind,
 		&i.AuthorDisplayName,
@@ -919,6 +921,109 @@ func (q *Queries) HumanRoomNameTaken(ctx context.Context, arg HumanRoomNameTaken
 	return column_1, err
 }
 
+const listMessageReplyTelemetry = `-- name: ListMessageReplyTelemetry :many
+WITH requested AS (
+    SELECT message.id AS message_id,
+           message.local_run_id AS run_id
+    FROM messages message
+    LEFT JOIN message_cards card
+      ON card.message_id = message.id
+    WHERE message.room_id = $1::text
+      AND message.id = ANY($2::text[])
+      AND message.message_kind = 'conversation'
+      AND message.continues = false
+      AND card.message_id IS NULL
+      AND message.local_run_id IS NOT NULL
+),
+latest_reply_per_run AS (
+    SELECT DISTINCT ON (candidate.local_run_id)
+           candidate.local_run_id AS run_id,
+           candidate.id AS final_message_id
+    FROM messages candidate
+    LEFT JOIN message_cards card
+      ON card.message_id = candidate.id
+    WHERE candidate.local_run_id IN (SELECT DISTINCT run_id FROM requested)
+      AND candidate.message_kind = 'conversation'
+      AND candidate.continues = false
+      AND card.message_id IS NULL
+    ORDER BY candidate.local_run_id,
+             candidate.created_at DESC,
+             candidate.room_seq DESC NULLS LAST,
+             candidate.id DESC
+)
+SELECT req.message_id::text AS message_id,
+       req.run_id::text AS run_id,
+       run.status::text AS run_status,
+       run.created_at AS run_created_at,
+       run.started_at AS run_started_at,
+       run.finished_at AS run_finished_at,
+       run.usage AS run_usage,
+       latest_usage.payload AS usage_event_payload
+FROM requested req
+JOIN latest_reply_per_run winner
+  ON winner.run_id = req.run_id
+ AND winner.final_message_id = req.message_id
+JOIN agent_local_runs run
+  ON run.run_id = req.run_id
+LEFT JOIN LATERAL (
+    SELECT event.payload
+    FROM agent_runtime_status_events event
+    WHERE event.local_run_id = req.run_id
+      AND event.event_type = 'usage.updated'
+    ORDER BY event.event_ordinal DESC
+    LIMIT 1
+) latest_usage ON true
+`
+
+type ListMessageReplyTelemetryParams struct {
+	RoomID     string   `json:"room_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+type ListMessageReplyTelemetryRow struct {
+	MessageID         string             `json:"message_id"`
+	RunID             string             `json:"run_id"`
+	RunStatus         string             `json:"run_status"`
+	RunCreatedAt      pgtype.Timestamptz `json:"run_created_at"`
+	RunStartedAt      pgtype.Timestamptz `json:"run_started_at"`
+	RunFinishedAt     pgtype.Timestamptz `json:"run_finished_at"`
+	RunUsage          []byte             `json:"run_usage"`
+	UsageEventPayload []byte             `json:"usage_event_payload"`
+}
+
+// Human-only inference telemetry projected onto the single global final
+// non-continuing conversation reply of each Agent Run (across parent Room and
+// Threads), using only run-time snapshots from usage.updated and
+// agent_local_runs (never current agent_registrations).
+func (q *Queries) ListMessageReplyTelemetry(ctx context.Context, arg ListMessageReplyTelemetryParams) ([]ListMessageReplyTelemetryRow, error) {
+	rows, err := q.db.Query(ctx, listMessageReplyTelemetry, arg.RoomID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMessageReplyTelemetryRow{}
+	for rows.Next() {
+		var i ListMessageReplyTelemetryRow
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.RunID,
+			&i.RunStatus,
+			&i.RunCreatedAt,
+			&i.RunStartedAt,
+			&i.RunFinishedAt,
+			&i.RunUsage,
+			&i.UsageEventPayload,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMessagesForRoomAccount = `-- name: ListMessagesForRoomAccount :many
 WITH message_page AS (
   SELECT m.id
@@ -950,7 +1055,7 @@ WITH message_page AS (
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone,
+       m.reply_to_message_id, m.mention_everyone, m.continues,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -986,6 +1091,7 @@ type ListMessagesForRoomAccountRow struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
 	MentionEveryone      bool               `json:"mention_everyone"`
+	Continues            bool               `json:"continues"`
 	HasCard              bool               `json:"has_card"`
 	AuthorKind           string             `json:"author_kind"`
 	AuthorDisplayName    string             `json:"author_display_name"`
@@ -1025,6 +1131,7 @@ func (q *Queries) ListMessagesForRoomAccount(ctx context.Context, arg ListMessag
 			&i.CreatedAt,
 			&i.ReplyToMessageID,
 			&i.MentionEveryone,
+			&i.Continues,
 			&i.HasCard,
 			&i.AuthorKind,
 			&i.AuthorDisplayName,

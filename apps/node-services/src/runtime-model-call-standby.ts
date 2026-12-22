@@ -1,3 +1,4 @@
+import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import {
   managedPiModelSource,
   normalizeLocalPiModel,
@@ -6,13 +7,18 @@ import type {
   LocalModelsSnapshot,
   ModelInvoke,
 } from "@linger/wire-contracts/runner-gateway/types";
-import { isBackgroundModelCall, type ModelCallKind } from "./model-tasks.js";
+import {
+  isOfflineBatchModelCall,
+  isStandbyManagedCall,
+  type ModelCallKind,
+} from "./model-tasks.js";
 import type {
   LocalRuntimeType,
   SystemWorkloadKind,
 } from "./runtime-model-call-teamhub.js";
 import {
   isLocalPiModelOnStandby,
+  isLocalPiModelWakeableStandby,
   loadedLocalPiModels,
   localStandbyFingerprint,
   resolveStandbyPolicy,
@@ -43,6 +49,7 @@ const STANDBY_FALLBACK_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 export type BackgroundBreakerFailureKind =
@@ -59,6 +66,7 @@ export interface BackgroundBreakerEntry {
 
 export interface StandbyRuntimeModelInfo {
   readonly id: string;
+  readonly label?: string;
   readonly runtimeModel?: string;
   readonly contextWindow?: number;
   readonly isDefault?: boolean;
@@ -335,6 +343,9 @@ export function inferModelFamily(
 }
 
 export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
+  if (model.link === "subscription") {
+    return false;
+  }
   const idSource = managedPiModelSource(model.id?.trim().toLowerCase());
   const runtimeSource = managedPiModelSource(
     model.runtimeModel?.trim().toLowerCase(),
@@ -342,15 +353,42 @@ export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
   if (idSource === "byok" || runtimeSource === "byok") {
     return false;
   }
-  return idSource === "local" || runtimeSource === "local";
+  if (idSource === "local" || runtimeSource === "local") {
+    return true;
+  }
+  return (
+    isTrustedLocalModelTarget("pi", model.id, model.link) ||
+    isTrustedLocalModelTarget("pi", model.runtimeModel, model.link)
+  );
+}
+
+/**
+ * Verifies that a concrete final execution target has trusted local Pi
+ * provenance AND an explicitly bound local `wireModel` from the live catalog
+ * (never trusting a stale `placement.model` or letting an empty `wireModel`
+ * fall through to Pi's default/BYOK model).
+ */
+export function isTrustedLocalFinalTarget(
+  runtimeType: LocalRuntimeType,
+  model: StandbyRuntimeModelInfo | undefined,
+  wireModel: string | undefined,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  if (!model || !isLocalPiModel(model)) return false;
+  const boundWire = wireModel?.trim();
+  const modelWire = model.runtimeModel?.trim();
+  if (!boundWire || !modelWire || boundWire !== modelWire) return false;
+  return isTrustedLocalModelTarget("pi", boundWire, model.link);
 }
 
 export function isAddressableLocalPiModel(
   model: StandbyRuntimeModelInfo,
 ): boolean {
+  const runtimeModel = model.runtimeModel?.trim();
   return (
     isLocalPiModel(model) &&
-    (model.runtimeModel !== undefined || model.isDefault === true)
+    Boolean(runtimeModel) &&
+    isTrustedLocalModelTarget("pi", runtimeModel, model.link)
   );
 }
 
@@ -420,6 +458,7 @@ export function resolveStandbyFallbackTarget<
   readonly kind?: ModelCallKind;
   readonly workloadKind?: SystemWorkloadKind;
   readonly localOnly?: boolean;
+  readonly explicitRoute?: boolean;
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
   readonly isRuntimeBlocked?: (
@@ -428,12 +467,15 @@ export function resolveStandbyFallbackTarget<
     wireModel: string | undefined,
   ) => boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
+  // Explicit custom routes must never be silently substituted by another
+  // runtime via standby fallback.
+  if (options.explicitRoute) return undefined;
   if (options.currentRuntimeType !== "pi") return undefined;
-  const isBackground =
+  const isStandbyEligible =
     options.kind !== undefined
-      ? isBackgroundModelCall(options.kind)
+      ? isStandbyManagedCall(options.kind)
       : isBackgroundWorkloadKind(options.workloadKind);
-  if (!isBackground) return undefined;
+  if (!isStandbyEligible) return undefined;
   if (!options.gateway.localModelsSnapshot) return undefined;
 
   const snapshot = options.gateway.localModelsSnapshot(options.computerId);
@@ -477,6 +519,25 @@ export function resolveStandbyFallbackTarget<
   }
 
   if (options.localOnly) return undefined;
+
+  // Offline async batch work wakes a healthy standby local model on demand
+  // instead of silently spilling to cloud runtimes. Real-time triage, reactive
+  // recovery after a failed wake, and unhealthy/missing local models still fall
+  // back to ready non-Pi runtimes.
+  const isOfflineBatch =
+    options.kind !== undefined
+      ? isOfflineBatchModelCall(options.kind)
+      : options.workloadKind !== undefined &&
+        options.workloadKind !== "triage" &&
+        options.workloadKind !== "approval" &&
+        isBackgroundWorkloadKind(options.workloadKind);
+  if (
+    !options.reactive &&
+    isOfflineBatch &&
+    isLocalPiModelWakeableStandby(snapshot, targetModelRef)
+  ) {
+    return undefined;
+  }
 
   const readyCandidates: Array<{
     readonly runtimeType: LocalRuntimeType;
@@ -532,7 +593,9 @@ export function resolveStandbyFallbackTarget<
 export function isStandbyLocalOnly(
   placementRuntimeType: LocalRuntimeType,
   preference: { readonly localOnly?: boolean } | undefined,
+  explicitLocalOnly?: boolean,
 ): boolean {
+  if (explicitLocalOnly === true) return true;
   if (!preference) return false;
   return (
     preference.localOnly === true ||
@@ -564,9 +627,12 @@ export function selectStandbyFallback<
   readonly kind?: ModelCallKind;
   readonly workloadKind?: SystemWorkloadKind;
   readonly preference?: { readonly localOnly?: boolean };
+  readonly localOnly?: boolean;
+  readonly explicitRoute?: boolean;
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
+  if (options.explicitRoute) return undefined;
   return resolveStandbyFallbackTarget({
     gateway: options.gateway,
     computerId: options.computerId,
@@ -584,6 +650,7 @@ export function selectStandbyFallback<
     localOnly: isStandbyLocalOnly(
       options.placementRuntimeType,
       options.preference,
+      options.localOnly,
     ),
     ...(options.avoidFamily ? { avoidFamily: options.avoidFamily } : {}),
     ...(options.reactive ? { reactive: true } : {}),

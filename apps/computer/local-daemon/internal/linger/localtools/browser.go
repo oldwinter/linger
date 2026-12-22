@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -143,6 +144,11 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		return nil, err
 	}
 	defer releaseFocus()
+	// Re-verify human takeover AFTER acquiring all browser queue/lane/focus
+	// locks and before creating an action receipt or sending over stdio.
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
+	}
 	if resuming && !op.originalBrowserAvailable(ctx) {
 		return nil, op.stopTakeoverResume()
 	}
@@ -250,6 +256,9 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
 	}
 	op.nativeProxy.resume()
 	if op.browser == nil {
@@ -863,9 +872,50 @@ func (op *operation) activeBrowserOutput() string {
 	return op.browserOutput()
 }
 
+func (op *operation) checkHumanTakeoverBeforeBrowserSend(ctx context.Context, name string, args json.RawMessage) error {
+	if op == nil || op.manager == nil || op.manager.humanTakeover == nil {
+		return nil
+	}
+	ht := op.manager.humanTakeover
+	htOpID := op.humanTakeoverOpID()
+	htLeaseToken := op.humanTakeoverLeaseToken()
+	if op.openKitchenStopped.Load() {
+		return ErrOpenKitchenStopped
+	}
+	if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+		return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+	}
+	if ht.IsMonitorPendingStart() {
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "input monitor is still starting; retry once monitor is ready: %w", errNotSent)
+	}
+	readOnly := isOpenKitchenReadOnlyBrowserTool(name, args)
+	expectedRev, hasExpectedRev := browserHumanTakeoverRevFromContext(ctx)
+	if ht.IsPausedForLease(htLeaseToken, htOpID) || (hasExpectedRev && !readOnly && ht.LeaseRevision(htLeaseToken, htOpID) != expectedRev) {
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before browser dispatch; capture a fresh page snapshot before acting: %w", errNotSent)
+	}
+	if !readOnly {
+		if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, op.browserObservationTargetKey()); needsFresh {
+			return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+		}
+	}
+	return nil
+}
+
 func (op *operation) requestBrowserTimed(ctx context.Context, name string, args json.RawMessage, timing *browserCallTiming) (json.RawMessage, error) {
+	// Final pre-stdio guard AFTER journal.begin, pacing, and browser startup,
+	// AND re-evaluated inside mcpClient.write AFTER acquiring writeSlot right
+	// before stdin.Write so queued calls never escape pause/resume boundaries.
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
+	}
+	reqCtx := withMCPPreWriteCheck(ctx, func(method string, _ any) error {
+		if method != "tools/call" {
+			return nil
+		}
+		return op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args)
+	})
 	stdioStarted := time.Now()
-	result, err := op.browser.request(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
+	result, err := op.browser.request(reqCtx, "tools/call", map[string]any{"name": name, "arguments": args})
 	if timing != nil {
 		timing.stdioMs = time.Since(stdioStarted).Milliseconds()
 	}

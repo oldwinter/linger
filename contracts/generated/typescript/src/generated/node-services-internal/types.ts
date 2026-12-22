@@ -2293,7 +2293,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
     };
     LocalSkillCandidate: {
@@ -2326,7 +2327,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -2341,7 +2343,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       expected_package_sha256?: string;
       expires_at: components["schemas"]["Timestamp"];
@@ -2357,7 +2360,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       description: string;
       package_sha256: string;
@@ -2768,7 +2772,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     AgentReasoningEffort: string;
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
@@ -2785,6 +2790,8 @@ export interface components {
       path?: components["schemas"]["ByokUrlPath"];
       endpoint?: components["schemas"]["ByokUrlPath"];
       model_id?: string;
+      /** @description Optional user-defined alias for UI display only; empty when unset. */
+      display_name?: string;
       context_window?: number;
       key_saved: boolean;
     };
@@ -2798,6 +2805,8 @@ export interface components {
       gateway_url?: string;
       /** @description True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated. */
       direct_pi?: boolean;
+      /** @description Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe. */
+      byok_display_name_supported?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
     /** @description Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file. */
@@ -2808,6 +2817,8 @@ export interface components {
       protocol: components["schemas"]["ByokProtocol"];
       api_key?: string;
       model_id: string;
+      /** @description Optional user-defined alias for UI display only; upstream requests always send model_id. */
+      display_name?: string;
       context_window?: number;
       reuse_saved_key?: boolean;
     };
@@ -3951,8 +3962,20 @@ export interface components {
         | "local_media_models"
         | "local_media_manage"
         | "local_ocr"
+        | "local_custom_models_list"
+        | "local_custom_models_probe"
+        | "local_custom_models_install"
+        | "local_custom_models_remove"
         | "hardware_accel_get"
         | "hardware_accel_set"
+        | "dsh_settings_get"
+        | "dsh_settings_set"
+        | "dsh_extensions_list"
+        | "dsh_extensions_set_enabled"
+        | "dsh_extensions_install"
+        | "dsh_extensions_uninstall"
+        | "dsh_extensions_probe"
+        | "dsh_extensions_refresh_market"
         | "local_benchmark_start"
         | "local_benchmark_status"
         | "local_benchmark_cancel"

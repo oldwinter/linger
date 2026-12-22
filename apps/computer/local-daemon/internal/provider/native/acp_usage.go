@@ -18,7 +18,29 @@ func tokenCountPrompt(c TokenCount) int64 {
 	return max(c.Input, 0) + max(c.CacheRead, 0) + max(c.CacheWrite, 0)
 }
 
-func byorSessionCurrentModel(session acpSession) string {
+// dshConfigOptionsCurrentModel extracts the active canonical "provider/model"
+// strictly from a single ACP frame's configOptions (never falling back to an
+// earlier frame's models.currentModelId). Returns "" when missing, empty, or
+// undecodable.
+func dshConfigOptionsCurrentModel(options []acpConfigOption) string {
+	for _, option := range options {
+		if option.ID == "model" || option.Category == "model" {
+			if canonical, _, _, ok := DecodeDSHModelOptionValue(option.CurrentValue); ok {
+				return canonical
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func byorSessionCurrentModelForKind(kind string, session acpSession) string {
+	if kind == "dsh" {
+		// DeepSeek Harness active model evidence MUST come strictly from the
+		// latest frame's configOptions so an earlier session.Models.CurrentModelID
+		// can never shadow a cloud rewrite or missing model option.
+		return dshConfigOptionsCurrentModel(session.ConfigOptions)
+	}
 	if session.Models != nil {
 		if id := strings.TrimSpace(session.Models.CurrentModelID); id != "" {
 			return id
@@ -186,6 +208,20 @@ func (t *antigravityTurn) recordPromptUsage(
 			*stepTranscriptOffset = nextOffset
 		}
 		delete(last, model)
+		if result.StopReason == "max_tokens" {
+			t.mu.Lock()
+			canPreserve := t.canPreserveMaxTokensLocked()
+			toolCalls := t.promptToolCalls
+			t.mu.Unlock()
+			if canPreserve {
+				now := time.Now()
+				response := t.requests.respond(ModelResponse{Model: model, Engine: "antigravity", TruncatedReason: TruncatedReasonMaxTokens}, now)
+				if toolCalls > 0 {
+					response.Granularity = GranularityItem
+				}
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+			}
+		}
 		return result.StopReason, false, false
 	}
 	count := result.Usage.count()
@@ -220,7 +256,12 @@ func (t *antigravityTurn) recordPromptUsage(
 	contextSize := t.latestContextSize
 	toolCalls := t.promptToolCalls
 	firstItemAt := t.promptFirstItemAt
+	canPreserveMaxTokens := t.canPreserveMaxTokensLocked()
 	t.mu.Unlock()
+	truncatedReason := ""
+	if result.StopReason == "max_tokens" && canPreserveMaxTokens {
+		truncatedReason = TruncatedReasonMaxTokens
+	}
 
 	if scan.Checkpoints > 0 && !scan.LastCheckpointAt.IsZero() && !observedUsedAt.IsZero() &&
 		scan.LastCheckpointAt.Sub(observedUsedAt) > time.Second {
@@ -258,10 +299,16 @@ func (t *antigravityTurn) recordPromptUsage(
 				observedAt = prevObserved
 			}
 			prevObserved = observedAt
+			stepTruncated := ""
+			if i == len(emitSteps)-1 {
+				stepTruncated = truncatedReason
+			}
 			response := t.requests.respond(ModelResponse{
-				Model:     model,
-				MessageID: antigravityTranscriptStepMessageID(i + 1),
-				Usage:     step.Usage,
+				Model:           model,
+				MessageID:       antigravityTranscriptStepMessageID(i + 1),
+				Usage:           step.Usage,
+				Engine:          "antigravity",
+				TruncatedReason: stepTruncated,
 			}, observedAt)
 			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
 		}
@@ -282,23 +329,32 @@ func (t *antigravityTurn) recordPromptUsage(
 		}
 		last[model] = chosen
 		response := t.requests.respond(ModelResponse{
-			Model:     model,
-			MessageID: antigravityTranscriptStepMessageID(1),
-			Usage:     chosen,
+			Model:           model,
+			MessageID:       antigravityTranscriptStepMessageID(1),
+			Usage:           chosen,
+			Engine:          "antigravity",
+			TruncatedReason: truncatedReason,
 		}, now)
+		if toolCalls > 0 {
+			response.Granularity = GranularityItem
+		}
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case len(scan.Steps) == 0 && scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
-		msgID := ""
+		msgID := "usage-step-1"
 		if observedUsed > 0 {
 			msgID = "usage-verified-step-1"
 		}
-		response := t.requests.respond(ModelResponse{Model: model, MessageID: msgID, Usage: count}, now)
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: msgID, Usage: count, Engine: "antigravity", TruncatedReason: truncatedReason}, now)
+		if toolCalls > 0 {
+			response.Granularity = GranularityItem
+		}
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
 		usedCount := TokenCount{Input: observedUsed}
 		last[model] = usedCount
-		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount}, now)
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: "context-used-step-1", Usage: usedCount, Engine: "antigravity", TruncatedReason: truncatedReason}, now)
+		response.Granularity = GranularityItem
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	default:
 		// Multi-step cumulative PromptResponse.usage (or post-compaction turn)
@@ -306,6 +362,21 @@ func (t *antigravityTurn) recordPromptUsage(
 		// keep count in Outcome.Usage for totals only, omit LastUsage, and never
 		// emit a cumulative EventModelResponse.
 		delete(last, model)
+		if truncatedReason != "" {
+			response := t.requests.respond(ModelResponse{Model: model, Engine: "antigravity", TruncatedReason: truncatedReason}, now)
+			if toolCalls > 0 {
+				response.Granularity = GranularityItem
+			}
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+		}
 	}
 	return result.StopReason, true, result.Usage.nonzero()
+}
+
+func (t *antigravityTurn) canPreserveMaxTokensLocked() bool {
+	if len(t.tools) > 0 {
+		return false
+	}
+	text := t.postToolOutput.String()
+	return piHasVisibleText(text) && !piTextHasUnsafeTruncatedControl(text)
 }

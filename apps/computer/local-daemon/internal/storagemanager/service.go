@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -23,18 +24,28 @@ const (
 // Dependencies wires Local Daemon state and active-operation inspectors into
 // the Storage Manager service.
 type Dependencies struct {
-	StateDirectory          string
-	ActiveOperations        func() []ActiveOperation
-	LiveResidents           func() []LiveResident
-	ActiveToolDirs          func() []string
-	ClaimToolDirForCleanup  func(dir string) (release func(), ok bool)
-	BeforeRemoveRuntimeHome func(provider, homePath string) error
-	Logger                  *slog.Logger
-	Now                     func() time.Time
-	CacheTTL                time.Duration
-	ScanTimeout             time.Duration
-	TransientGraceWindow    time.Duration
-	MaxScanEntries          int
+	StateDirectory                       string
+	ConfigPath                           string
+	HomeDirectory                        string
+	ProtectedPaths                       []string
+	InitialDefaultAssistantWorkspaceRoot string
+	InitialAssistantWorkspaceOverrides   map[string]computerconfig.AssistantWorkspaceOverride
+	AssistantWorkspacesInstanceID        string
+	AgentContexts                        func(context.Context) ([]AgentContextSnapshot, error)
+	ActiveOperations                     func() []ActiveOperation
+	LiveResidents                        func() []LiveResident
+	AcquireAgentMigrationLock            func(agentID string) (release func(), ok bool)
+	ActiveToolDirs                       func() []string
+	ClaimToolDirForCleanup               func(dir string) (release func(), ok bool)
+	BeforeRemoveRuntimeHome              func(provider, homePath string) error
+	Logger                               *slog.Logger
+	Now                                  func() time.Time
+	CacheTTL                             time.Duration
+	ScanTimeout                          time.Duration
+	TransientGraceWindow                 time.Duration
+	MaxScanEntries                       int
+	MaxMigrationBytes                    int64
+	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
 }
@@ -58,6 +69,23 @@ type Service struct {
 	inFlight   *inFlightScan
 
 	cleanupMu sync.Mutex
+
+	awMu      sync.Mutex
+	migrateMu sync.Mutex
+
+	// Unexported test hooks for deterministic fault/race injection.
+	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
+	onMigrationChunkCopied         func(chunkBytes int64) error
+	disableHardlinkPublish         bool
+	injectConfigReadError          func() error
+	injectConfigSyncError          func() error
+	injectConfigRollbackError      func() error
+	injectStateRenameError         func() error
+	injectCrashAfterConfigMirror   bool
+	injectPostCommitSummaryError   func() error
+	afterUpdateCommitBeforeSummary func()
+	injectMigrationMetaSaveError   func() error
+	maxFolderCollisionProbes       int
 }
 
 // NewService creates a Local Daemon Storage Manager service.
@@ -76,6 +104,12 @@ func NewService(deps Dependencies) *Service {
 	}
 	if deps.MaxScanEntries <= 0 {
 		deps.MaxScanEntries = defaultMaxScanEntries
+	}
+	if deps.MaxMigrationBytes <= 0 {
+		deps.MaxMigrationBytes = defaultMaxMigrationBytes
+	}
+	if deps.MaxMigrationFiles <= 0 {
+		deps.MaxMigrationFiles = maxMigrationFiles
 	}
 	return &Service{deps: deps}
 }

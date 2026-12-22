@@ -500,6 +500,9 @@ export const createLocalComputerRouteHandlers = (options: {
         ...(body.keep_loaded_seconds === undefined
           ? {}
           : { keepLoadedSeconds: body.keep_loaded_seconds }),
+        ...(body.vad_detector === undefined
+          ? {}
+          : { vadDetector: body.vad_detector }),
         audioWavBase64: body.audio_wav_base64,
         signal: context.req.raw.signal,
       });
@@ -1154,6 +1157,14 @@ const BYOK_ADDRESS_KEYS = ["base_url", "path", "endpoint", "protocol"];
 // Never include the request body in the error; it carries the API key.
 const parseByokInput = (value: unknown): ByokConfigInput => {
   const address = isRecord(value) ? byokAddress(value) : null;
+  const rawDisplayName = isRecord(value) ? value.display_name : undefined;
+  const trimmedDisplayName =
+    typeof rawDisplayName === "string" ? rawDisplayName.trim() : undefined;
+  const displayNameValid =
+    rawDisplayName === undefined ||
+    (typeof rawDisplayName === "string" &&
+      !/[\r\n\0]/.test(rawDisplayName) &&
+      Array.from(trimmedDisplayName ?? "").length <= 64);
   if (
     !isRecord(value) ||
     !address ||
@@ -1163,12 +1174,14 @@ const parseByokInput = (value: unknown): ByokConfigInput => {
           ...BYOK_ADDRESS_KEYS,
           "api_key",
           "model_id",
+          "display_name",
           "context_window",
           "reuse_saved_key",
         ].includes(key),
     ) ||
     typeof value.model_id !== "string" ||
     !BYOK_MODEL_ID_PATTERN.test(value.model_id.trim()) ||
+    !displayNameValid ||
     (value.api_key !== undefined &&
       (typeof value.api_key !== "string" || value.api_key.length > 4096)) ||
     (value.context_window !== undefined &&
@@ -1188,6 +1201,9 @@ const parseByokInput = (value: unknown): ByokConfigInput => {
     ...address,
     ...(value.api_key !== undefined ? { api_key: value.api_key } : {}),
     model_id: value.model_id.trim(),
+    ...(trimmedDisplayName !== undefined
+      ? { display_name: trimmedDisplayName }
+      : {}),
     ...(value.context_window !== undefined
       ? { context_window: Number(value.context_window) }
       : {}),
@@ -1237,7 +1253,8 @@ const isModelSourceRuntime = (
   value === "gemini" ||
   value === "cursor" ||
   value === "opencode" ||
-  value === "hermes";
+  value === "hermes" ||
+  value === "dsh";
 
 const parseByokTestRequest = (value: unknown): ByokConfigInput => {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== "byok")) {
@@ -1518,8 +1535,20 @@ const LOCAL_AI_CONTROL_ACTION_REGISTRY = {
   local_media_models: true,
   local_media_manage: true,
   local_ocr: true,
+  local_custom_models_list: true,
+  local_custom_models_probe: true,
+  local_custom_models_install: true,
+  local_custom_models_remove: true,
   hardware_accel_get: true,
   hardware_accel_set: true,
+  dsh_settings_get: true,
+  dsh_settings_set: true,
+  dsh_extensions_list: true,
+  dsh_extensions_set_enabled: true,
+  dsh_extensions_install: true,
+  dsh_extensions_uninstall: true,
+  dsh_extensions_probe: true,
+  dsh_extensions_refresh_market: true,
   local_benchmark_start: true,
   local_benchmark_status: true,
   local_benchmark_cancel: true,
@@ -1602,12 +1631,12 @@ const localAiControlRequestError = (error: unknown): Error => {
 };
 
 const LOCAL_AI_CONTROL_400_CODES = new Set(
-  "LOCAL_AI_CONTROL_INVALID EXTGW_INVALID_REQUEST EXTGW_INVALID_PORT EXTGW_INVALID_RUNTIME INVALID_REQUEST INVALID_INPUT INVALID_TARGET ENGINE_UNKNOWN MODEL_UNKNOWN ACTION_UNSUPPORTED LOCAL_BENCHMARK_INVALID HUB_SEARCH_INVALID LOCAL_HEALTH_INVALID AUTOREVIEW_NON_LOOPBACK_ENDPOINT AUTOREVIEW_INVALID ORG_POLICY_INVALID".split(
+  "LOCAL_AI_CONTROL_INVALID EXTGW_INVALID_REQUEST EXTGW_INVALID_PORT EXTGW_INVALID_RUNTIME INVALID_REQUEST INVALID_INPUT INVALID_TARGET ENGINE_UNKNOWN MODEL_UNKNOWN ACTION_UNSUPPORTED LOCAL_BENCHMARK_INVALID HUB_SEARCH_INVALID LOCAL_HEALTH_INVALID AUTOREVIEW_NON_LOOPBACK_ENDPOINT AUTOREVIEW_INVALID ORG_POLICY_INVALID INVALID_PACKAGE_SPEC INVALID_MARKET_INDEX MANIFEST_VERSION_INVALID INVALID_CUSTOM_MODEL_ID INVALID_REPO_ID INVALID_CATEGORY INVALID_SOURCE INVALID_LOCAL_PATH LOCAL_PATH_NOT_FOUND NO_WEIGHT_FILES SYMLINK_FORBIDDEN INVALID_ENDPOINT REDIRECT_BLOCKED".split(
     " ",
   ),
 );
 const LOCAL_AI_CONTROL_409_CODES = new Set(
-  "LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED AIRGAP_BLOCKED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED ONNX_ENGINE_NOT_INSTALLED OCR_UNAVAILABLE OCR_MODEL_NOT_INSTALLED MODEL_FILES_MISSING MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS HUB_SEARCH_AIRGAP_BLOCKED".split(
+  "LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED AIRGAP_BLOCKED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED ONNX_ENGINE_NOT_INSTALLED OCR_UNAVAILABLE OCR_MODEL_NOT_INSTALLED MODEL_FILES_MISSING MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS HUB_SEARCH_AIRGAP_BLOCKED PACKAGE_MANAGER_MISSING CONFIRMATION_REQUIRED INCOMPATIBLE_RUNTIME UNSUPPORTED_PLATFORM DSH_NOT_INSTALLED PROTECTED_BUNDLE EXTENSION_NOT_INSTALLED BUILD_SCRIPTS_BLOCKED EXTENSION_UNINSTALL_FAILED EXTENSION_COMMIT_FAILED EXTENSION_STATE_CORRUPT BUILTIN_MODEL_PROTECTED CUSTOM_MODEL_EXISTS CUSTOM_REGISTRY_FULL CUSTOM_REGISTRY_TOO_LARGE CUSTOM_MODEL_CONFLICT".split(
     " ",
   ),
 );
@@ -1625,6 +1654,7 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (code === "LOCAL_HEALTH_NOT_FOUND") return 404;
   if (
     code === "HUB_SEARCH_RATE_LIMITED" ||
+    code === "IDEMPOTENCY_STORE_FULL" ||
     code === "LOCAL_MEDIA_NOT_INSTALLED"
   )
     return 503;
@@ -2539,6 +2569,12 @@ const parseLocalSpeechActionCommand = (value: unknown) => {
   };
 };
 
+const LOCAL_SPEECH_VAD_DETECTORS: ReadonlySet<unknown> = new Set([
+  "silero",
+  "rms_fallback",
+  "unknown",
+]);
+
 const parseLocalAsrTranscribeRequest = (value: unknown) => {
   if (
     !isRecord(value) ||
@@ -2552,6 +2588,7 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
           "language",
           "use_gpu",
           "keep_loaded_seconds",
+          "vad_detector",
           "audio_wav_base64",
         ].includes(key),
     ) ||
@@ -2565,7 +2602,9 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     (value.language !== undefined && !isLocalSpeechLanguage(value.language)) ||
     (value.use_gpu !== undefined && typeof value.use_gpu !== "boolean") ||
     (value.keep_loaded_seconds !== undefined &&
-      !isKeepLoadedSeconds(value.keep_loaded_seconds))
+      !isKeepLoadedSeconds(value.keep_loaded_seconds)) ||
+    (value.vad_detector !== undefined &&
+      !LOCAL_SPEECH_VAD_DETECTORS.has(value.vad_detector))
   ) {
     throw new LocalComputerHttpError(
       400,
@@ -2581,6 +2620,7 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     readonly language?: string;
     readonly use_gpu?: boolean;
     readonly keep_loaded_seconds?: number;
+    readonly vad_detector?: "silero" | "rms_fallback" | "unknown";
     readonly audio_wav_base64: string;
   };
 };

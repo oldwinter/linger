@@ -3141,6 +3141,7 @@ type SystemModelRoute struct {
 	RuntimeModel           pgtype.Text        `json:"runtime_model"`
 	RuntimeReasoningEffort pgtype.Text        `json:"runtime_reasoning_effort"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	RuntimeTemperature     pgtype.Float8      `json:"runtime_temperature"`
 }
 
 type TaskAttempt struct {

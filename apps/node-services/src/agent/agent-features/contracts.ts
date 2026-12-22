@@ -224,6 +224,8 @@ export interface RunStopHookInput {
   /** True when the Runtime reports it is returning from a prior stop block. */
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
+  readonly truncatedPartialReply?: true;
+  readonly canUseIfUnanswered?: true;
   readonly messageWriteDeclined?: true;
   readonly requiresReplyConfirmation?: true;
   /** Original inputs this Run took up so far (initial messages and applied steers). */

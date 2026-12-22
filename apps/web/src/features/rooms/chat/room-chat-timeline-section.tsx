@@ -44,6 +44,10 @@ import type { RoomChatConversationState } from "./use-room-chat-conversation-sta
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { useRoomVoiceCallSummaries } from "./voice-mode/voice-call-summary-store";
 import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
+import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/reply-telemetry-persisted-sync";
+import { withDirectRoomWireBody } from "./direct-room-message";
+import type { MessageComposition } from "./message-composer";
+import { TruncationContinueRoomBridge } from "./truncation-continue-lingerx/truncation-continue-bridge";
 
 const LazyVoiceCallSummaryCard = lazy(async () => ({
   default: (await import("./voice-mode/voice-call-summary-card"))
@@ -74,6 +78,11 @@ const LazyDirectRoomWorkItemsEmptyState = lazy(async () => ({
 const RoomActionReceiptCollector = lazy(async () => ({
   default: (await import("./action-receipt/room-action-receipt-collector"))
     .RoomActionReceiptCollector,
+}));
+
+const ReplyTelemetryCollector = lazy(async () => ({
+  default: (await import("./reply-telemetry-lingerx/reply-telemetry-collector"))
+    .ReplyTelemetryCollector,
 }));
 
 const LazySkillReferenceModal = lazy(
@@ -320,7 +329,22 @@ export function RoomChatTimelineSection({
     scrollToLatest();
   }, [scrollToLatest]);
   const { composerRef, holdReply } = interactions;
-  const { cancelMessage } = delivery;
+  const { cancelMessage, sendMessage: deliverMessage } = delivery;
+  // Route one-click Continue directly through delivery.sendMessage so it
+  // awaits server commit with its deterministic Idempotency-Key and NEVER
+  // clears or mutates the user's composer draft, attachments, or reply quote.
+  const sendContinueMessage = useCallback(
+    async (value: MessageComposition) => {
+      setAsOf(undefined);
+      const outcome = await deliverMessage({
+        ...withDirectRoomWireBody(value, room.direct_peer),
+        contextMessages: value.contextMessages ?? [],
+      });
+      if (!outcome.ok) throw outcome.error;
+      scrollToLatest();
+    },
+    [deliverMessage, room.direct_peer, scrollToLatest],
+  );
   const onQuickFollowUp = useCallback(
     (prompt: string) => {
       composerRef.current?.restoreDraft({
@@ -636,6 +660,21 @@ export function RoomChatTimelineSection({
           />
         </Suspense>
       ) : null}
+      <ReplyTelemetryPersistedBaselineSync
+        messages={presentedMessages}
+        roomId={room.id}
+      />
+      <TruncationContinueRoomBridge
+        actorDisplayNames={actions.actorDisplayNames}
+        directPeerState={actions.directPeerState}
+        members={members.items}
+        mentionOptions={mentionOptions}
+        messages={presentedMessages}
+        pendingMessages={conversation.pendingMessages}
+        room={room}
+        runStatuses={agentStreaming.runStatuses}
+        sendMessage={sendContinueMessage}
+      />
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>
           <RoomActionReceiptCollector
@@ -647,6 +686,14 @@ export function RoomChatTimelineSection({
               agentStreaming.runtimePresentationEventsByRunStatusId
             }
             tenantId={tenantId}
+          />
+          <ReplyTelemetryCollector
+            messages={presentedMessages}
+            roomId={room.id}
+            runStatuses={agentStreaming.runStatuses}
+            runtimePresentationEventsByRunStatusId={
+              agentStreaming.runtimePresentationEventsByRunStatusId
+            }
           />
         </Suspense>
       ) : null}

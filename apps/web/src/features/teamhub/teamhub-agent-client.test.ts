@@ -57,4 +57,27 @@ describe("createTeamHubAgentClient", () => {
       },
     ]);
   });
+
+  it("forwards optional AbortSignal in listTenantLocalComputers", async () => {
+    const get = vi.fn().mockResolvedValueOnce({
+      data: { items: [] },
+      response: new Response(null, { status: 200 }),
+    });
+    const client = createTeamHubAgentClient({
+      GET: get,
+    } as unknown as TeamHubApi);
+
+    const abortController = new AbortController();
+    await client.listTenantLocalComputers("tenant-1", {
+      signal: abortController.signal,
+    });
+
+    expect(get).toHaveBeenCalledWith(
+      "/v0/tenants/{tenantId}/local-computers",
+      expect.objectContaining({
+        params: { path: { tenantId: "tenant-1" } },
+        signal: abortController.signal,
+      }),
+    );
+  });
 });

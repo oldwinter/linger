@@ -220,6 +220,7 @@ describe("resolveSubscriptionStatus inventory resolution [372e538dd]", () => {
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ];
 
   const allRuntimes: readonly ModelSourceRuntime[] = [

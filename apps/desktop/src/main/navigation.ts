@@ -4,6 +4,10 @@
 import { isIP } from "node:net";
 
 import { isDesktopBrowserUrlBlocked } from "./airgap-guard.js";
+import {
+  isColdStartRecoveryActionPath,
+  isColdStartRecoveryUrl,
+} from "./cold-start-recovery-lingerx.js";
 
 import {
   isIpv6LinkLocal,
@@ -274,6 +278,18 @@ export const navigationDecision = (
   if (hasControlChars(url)) return "deny";
   if (isOfflineOrigin(url))
     return fromUrl !== undefined && isOfflineOrigin(fromUrl) ? "allow" : "deny";
+  try {
+    const parsedApp = new URL(url);
+    if (
+      parsedApp.protocol === "app:" &&
+      parsedApp.hostname === "shell" &&
+      isColdStartRecoveryActionPath(parsedApp.pathname)
+    ) {
+      return isColdStartRecoveryUrl(fromUrl) ? "allow" : "deny";
+    }
+  } catch {
+    return "deny";
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -438,10 +454,11 @@ export const permissionAllowed = (
   serverUrl: string | undefined,
 ): boolean => {
   if (!details.requestingUrl) return false;
-  // The start failure page copies raw diagnostic text from app://offline/.
+  // The start failure and cold-start recovery pages copy sanitized diagnostic text.
   if (
     permission === "clipboard-sanitized-write" &&
-    isOfflineOrigin(details.requestingUrl)
+    (isOfflineOrigin(details.requestingUrl) ||
+      isColdStartRecoveryUrl(details.requestingUrl))
   )
     return true;
   if (!serverUrl || !sameOrigin(details.requestingUrl, serverUrl)) return false;

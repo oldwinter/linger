@@ -383,6 +383,20 @@ func (s *hardwareAccelPendingStore) NextSeq(tenantID, computerID string) int64 {
 	return s.entryLocked(key).nextSeqLocked()
 }
 
+func (s *hardwareAccelPendingStore) CurrentSeq(tenantID, computerID string) int64 {
+	if s == nil {
+		return 0
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return 0
+	}
+	return entry.lastSeq
+}
+
 func (s *hardwareAccelPendingStore) ObserveSeq(tenantID, computerID string, seq int64) {
 	if s == nil || seq <= 0 {
 		return
@@ -793,7 +807,7 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
 		switch targetID {
-		case "omlx", "mflux", "mlx-video", "onnx-runtime":
+		case "omlx", "mflux", "mlx-video", "onnx-runtime", "sherpa-onnx", "mlx-audio":
 		default:
 			return false
 		}
@@ -809,7 +823,9 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 		switch targetID {
 		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b",
 			"qwen3-embedding-0.6b-onnx", "qwen3-reranker-0.6b-onnx", "pp-ocrv6-medium",
-			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b",
+			"lx-kokoro-v1.1-multi", "lx-funasr-nano-int8",
+			"lx-qwen3-asr-1.7b-8bit", "lx-qwen3-tts-0.6b-customvoice":
 		default:
 			return false
 		}
@@ -885,11 +901,25 @@ func projectLocalMultimodalStatusView(
 			PinnedBytes:           localAiNonNegInt64(rawArbiter, "pinned_bytes"),
 			LoadedLlmBytes:        localAiNonNegInt64(rawArbiter, "loaded_llm_bytes"),
 			ActiveMultimodalBytes: localAiNonNegInt64(rawArbiter, "active_multimodal_bytes"),
+			ActiveModality:        localAiOptString(rawArbiter, "active_modality", 32),
+			OnnxActiveModels:      localAiOptStringSlice(rawArbiter, "onnx_active_models", 16, 128),
+			AudioActiveModels:     localAiOptStringSlice(rawArbiter, "audio_active_models", 16, 128),
 			YieldedToModality:     localAiOptString(rawArbiter, "yielded_to_modality", 64),
 			YieldedModels:         localAiOptStringSlice(rawArbiter, "yielded_models", 64, 256),
 			ActiveLeases:          localAiNonNegInt(rawArbiter, "active_leases"),
 			ExclusiveActive:       localAiBool(rawArbiter, "exclusive_active"),
 			QueuedWaiters:         localAiNonNegInt(rawArbiter, "queued_waiters"),
+		}
+		if _, exists := rawArbiter["onnx_resident_bytes"]; exists && rawArbiter["onnx_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "onnx_resident_bytes")
+			arb.OnnxResidentBytes = &v
+		}
+		if _, exists := rawArbiter["audio_resident_bytes"]; exists && rawArbiter["audio_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "audio_resident_bytes")
+			arb.AudioResidentBytes = &v
+		}
+		if est, ok := rawArbiter["resident_memory_estimated"].(bool); ok {
+			arb.ResidentMemoryEstimated = &est
 		}
 		view.Arbiter = arb
 	}
@@ -899,6 +929,9 @@ func projectLocalMultimodalStatusView(
 	}
 	if models := projectLocalMultimodalModels(raw["managed_models"]); len(models) > 0 {
 		view.Models = &models
+	}
+	if customModels := projectLocalCustomModels(raw["custom_models"]); len(customModels) > 0 {
+		view.CustomModels = &customModels
 	}
 
 	return view
@@ -984,7 +1017,9 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		case httpapi.LocalMultimodalEngineViewIdOmlx,
 			httpapi.LocalMultimodalEngineViewIdMflux,
 			httpapi.LocalMultimodalEngineViewIdMlxVideo,
-			httpapi.LocalMultimodalEngineViewIdOnnxRuntime:
+			httpapi.LocalMultimodalEngineViewIdOnnxRuntime,
+			httpapi.LocalMultimodalEngineViewIdSherpaOnnx,
+			httpapi.LocalMultimodalEngineViewIdMlxAudio:
 		default:
 			continue
 		}
@@ -994,7 +1029,8 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 			httpapi.LocalMultimodalEngineViewModalityImage,
 			httpapi.LocalMultimodalEngineViewModalityVideo,
 			httpapi.LocalMultimodalEngineViewModalityOcr,
-			httpapi.LocalMultimodalEngineViewModalityOnnx:
+			httpapi.LocalMultimodalEngineViewModalityOnnx,
+			httpapi.LocalMultimodalEngineViewModalityAudio:
 		default:
 			continue
 		}
@@ -1066,7 +1102,9 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		case httpapi.LocalMultimodalModelViewEngineOmlx,
 			httpapi.LocalMultimodalModelViewEngineMflux,
 			httpapi.LocalMultimodalModelViewEngineMlxVideo,
-			httpapi.LocalMultimodalModelViewEngineOnnxRuntime:
+			httpapi.LocalMultimodalModelViewEngineOnnxRuntime,
+			httpapi.LocalMultimodalModelViewEngineSherpaOnnx,
+			httpapi.LocalMultimodalModelViewEngineMlxAudio:
 		default:
 			continue
 		}
@@ -1075,7 +1113,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		case httpapi.LocalMultimodalModelViewModalityRetrieval,
 			httpapi.LocalMultimodalModelViewModalityImage,
 			httpapi.LocalMultimodalModelViewModalityVideo,
-			httpapi.LocalMultimodalModelViewModalityOcr:
+			httpapi.LocalMultimodalModelViewModalityOcr,
+			httpapi.LocalMultimodalModelViewModalityAudio:
 		default:
 			continue
 		}
@@ -2014,7 +2053,18 @@ func (a *App) dispatchDaemonLocalAiControl(
 	if payload != nil {
 		body["payload"] = payload
 	}
-	resp, err := a.fetchNodeServicesJSON(ctx, http.MethodPost, path, body, localAiControlTimeout)
+	timeout := localAiControlTimeout
+	switch action {
+	case "dsh_extensions_install", "dsh_extensions_uninstall":
+		timeout = 160 * time.Second
+	case "dsh_extensions_set_enabled", "dsh_extensions_probe":
+		timeout = 45 * time.Second
+	case "dsh_extensions_refresh_market":
+		timeout = 30 * time.Second
+	case "dsh_extensions_list":
+		timeout = 20 * time.Second
+	}
+	resp, err := a.fetchNodeServicesJSON(ctx, http.MethodPost, path, body, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -2061,7 +2111,27 @@ func (a *App) fetchNodeServicesJSON(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &nodeServicesStatusError{StatusCode: resp.StatusCode}
+		statusErr := &nodeServicesStatusError{StatusCode: resp.StatusCode}
+		var errBody struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Error   *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024)); rErr == nil && len(rawErr) > 0 {
+			if json.Unmarshal(rawErr, &errBody) == nil {
+				if errBody.Error != nil {
+					statusErr.Code = strings.TrimSpace(errBody.Error.Code)
+					statusErr.Message = strings.TrimSpace(errBody.Error.Message)
+				} else {
+					statusErr.Code = strings.TrimSpace(errBody.Code)
+					statusErr.Message = strings.TrimSpace(errBody.Message)
+				}
+			}
+		}
+		return nil, statusErr
 	}
 	var decoded map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
@@ -2072,9 +2142,14 @@ func (a *App) fetchNodeServicesJSON(
 
 type nodeServicesStatusError struct {
 	StatusCode int
+	Code       string
+	Message    string
 }
 
 func (e *nodeServicesStatusError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("node services returned HTTP %d (%s): %s", e.StatusCode, e.Code, e.Message)
+	}
 	return fmt.Sprintf("node services returned HTTP %d", e.StatusCode)
 }
 
@@ -2119,6 +2194,105 @@ func defaultSavingsSnapshot(referenceModelID string) map[string]any {
 		"per_task":                []any{},
 		"updated_at":              now.Format(time.RFC3339),
 	}
+}
+
+func (a *App) getLocalComputerDshSettings(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	if !online {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, httpapi.LocalDshSettingsView{
+			ComputerId: computer.ComputerID,
+			Online:     false,
+		})
+		return
+	}
+
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_settings_get", nil)
+	if err != nil {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Failed to read DeepSeek Harness settings from this Computer")
+		return
+	}
+	view, valid := projectLocalDshSettingsView(computer.ComputerID, true, raw)
+	if !valid {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Computer returned an invalid DeepSeek Harness settings payload")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func (a *App) setLocalComputerDshSettings(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		AllowHostPlugins *bool `json:"allow_host_plugins"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid DeepSeek Harness settings payload.") || req.AllowHostPlugins == nil {
+		if req.AllowHostPlugins == nil && !c.IsAborted() && c.Writer.Status() < 400 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "allow_host_plugins boolean is required")
+		}
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusConflict, "COMPUTER_OFFLINE", "Computer must be online to update DeepSeek Harness settings")
+		return
+	}
+
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_settings_set", map[string]any{
+		"allow_host_plugins": *req.AllowHostPlugins,
+	})
+	if err != nil {
+		if isNodeServicesBadRequest(err) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid DeepSeek Harness settings update")
+			return
+		}
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Failed to save DeepSeek Harness settings on this Computer")
+		return
+	}
+	view, valid := projectLocalDshSettingsView(computer.ComputerID, true, raw)
+	if !valid {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Computer returned an invalid DeepSeek Harness settings payload")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func projectLocalDshSettingsView(computerID string, online bool, raw map[string]any) (httpapi.LocalDshSettingsView, bool) {
+	view := httpapi.LocalDshSettingsView{
+		ComputerId: computerID,
+		Online:     online,
+	}
+	if raw == nil {
+		return view, false
+	}
+	allow, ok := raw["allow_host_plugins"].(bool)
+	if !ok {
+		return view, false
+	}
+	view.AllowHostPlugins = &allow
+	if updatedRaw, ok := raw["updated_at"].(string); ok {
+		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(updatedRaw)); err == nil {
+			ts := parsed.UTC()
+			view.UpdatedAt = &ts
+		}
+	}
+	return view, true
 }
 
 func defaultPricingModels() []map[string]any {

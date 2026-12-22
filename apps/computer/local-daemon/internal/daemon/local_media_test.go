@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -633,5 +637,289 @@ func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
 	}
 	if len(omlxActions) != 1 || omlxActions[0] != "start" {
 		t.Fatalf("unexpected omlx actions: %+v", omlxActions)
+	}
+}
+
+func TestLocalMediaServiceAudioLeaseDedupStrictCancelAndHubAirgapCode(t *testing.T) {
+	stateDir := t.TempDir()
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      16 << 30,
+		PinnedBytes:          1 << 30,
+	})
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		StateDirectory: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// 1. P1-6: Active MLX Audio lease + audioMemoryProbe MUST NOT double count!
+	const qwenAsrBytes uint64 = 3_400_000_000
+	svc.SetAudioMemoryProbe(func() (uint64, []string) {
+		return qwenAsrBytes, []string{multimodal.ModelIDQwen3ASR8Bit}
+	})
+	lease, err := arb.Acquire(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityAudio,
+		ModelID:            multimodal.ModelIDQwen3ASR8Bit,
+		EstimatedPeakBytes: qwenAsrBytes,
+	})
+	if err != nil {
+		t.Fatalf("Acquire audio lease: %v", err)
+	}
+	defer lease.Release()
+
+	payload := svc.StatusPayloadContext(context.Background())
+	gotArb, ok := payload["arbiter"].(multimodal.ArbiterStatus)
+	if !ok {
+		t.Fatalf("expected multimodal.ArbiterStatus, got %T", payload["arbiter"])
+	}
+	if gotArb.AudioResidentBytes != qwenAsrBytes || gotArb.ActiveMultimodalBytes != 0 || !gotArb.ResidentMemoryEstimated {
+		t.Fatalf("expected single-counted AudioResidentBytes=%d ActiveMultimodalBytes=0 ResidentMemoryEstimated=true, got %+v", qwenAsrBytes, gotArb)
+	}
+
+	// 2. P1-1: Unknown JSON fields in RemoveCustomModel fail closed with INVALID_REQUEST.
+	if _, err := svc.RemoveCustomModel(context.Background(), json.RawMessage(`{"model_id":"custom-demo-id","bogus_cancel_typo":true}`)); err == nil {
+		t.Fatal("expected unknown field in RemoveCustomModel payload to fail closed")
+	}
+}
+
+func TestLocalAiControllerOperationIDDeduplicationAndSeqSafety(t *testing.T) {
+	stateDir := t.TempDir()
+	ctrl := NewLocalAiController("comp-idem")
+	ctrl.SetStateDir(stateDir)
+
+	var accelChangeCount int
+	var accelValues []bool
+	ctrl.SetOnHardwareAccelChange(func(enabled bool) {
+		accelChangeCount++
+		accelValues = append(accelValues, enabled)
+	})
+
+	// 1. op1 sets enabled=false with seq=100; exact replay with same operation_id returns cached result with 0 extra hook invocations.
+	rawOp1 := json.RawMessage(`{"enabled":false,"seq":100,"operation_id":"op-daemon-1"}`)
+	res1, err := ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 first execute: %v", err)
+	}
+	if enabled, _ := res1["enabled"].(bool); enabled {
+		t.Fatalf("expected enabled=false, got %+v", res1)
+	}
+	res1Replay, err := ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 replay execute: %v", err)
+	}
+	if enabled, _ := res1Replay["enabled"].(bool); enabled {
+		t.Fatalf("expected cached enabled=false, got %+v", res1Replay)
+	}
+	if accelChangeCount != 1 {
+		t.Fatalf("expected exactly 1 hardware accel change callback for deduplicated op1, got %d", accelChangeCount)
+	}
+
+	// 2. Same operation_id with different params MUST fail closed with conflict.
+	if _, err := ctrl.Execute("hardware_accel_set", json.RawMessage(`{"enabled":true,"seq":100,"operation_id":"op-daemon-1"}`)); err == nil {
+		t.Fatal("expected idempotency conflict for same operation_id with different enabled value")
+	}
+
+	// 3. op2 sets enabled=true with seq=200 -> replaying stale op1 (seq=100) MUST NOT overwrite disk or fire false callback!
+	res2, err := ctrl.Execute("hardware_accel_set", json.RawMessage(`{"enabled":true,"seq":200,"operation_id":"op-daemon-2"}`))
+	if err != nil {
+		t.Fatalf("op2 execute: %v", err)
+	}
+	if enabled, _ := res2["enabled"].(bool); !enabled {
+		t.Fatalf("expected enabled=true, got %+v", res2)
+	}
+	_, err = ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 stale replay execute: %v", err)
+	}
+	persisted := multimodal.GetHardwareAccel(stateDir)
+	if !persisted.Enabled || persisted.Seq != 200 {
+		t.Fatalf("stale op1 replay clobbered newer state! got %+v", persisted)
+	}
+	if len(accelValues) != 2 || accelValues[0] != false || accelValues[1] != true {
+		t.Fatalf("unexpected callback sequence: %v", accelValues)
+	}
+}
+
+func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *testing.T) {
+	// 1. Exact TestR3DaemonAtCapacity reproduction:
+	// Record a destructive remove receipt ("confirm-1"), fill cache to 512 AND
+	// add 20 more non-protected entries -> replaying "confirm-1" MUST hit cached
+	// receipt without re-executing destructive deletion!
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	cache := &daemonOpIdempotencyCache{
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	}
+
+	var removeExecutions atomic.Int32
+	removePayload := multimodal.CustomModelRemoveRequest{
+		ModelID: "custom-demo",
+		Mode:    "remove",
+	}
+	resRm, err := cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true, "deleted_files": true}, nil
+	})
+	if err != nil || resRm["removed"] != true {
+		t.Fatalf("initial confirm-1 remove failed: res=%+v err=%v", resRm, err)
+	}
+
+	// Fill remaining 511 slots + 25 overflow non-protected entries (total 536 sequential ops).
+	for i := 0; i < daemonOpIdemMaxEntries+24; i++ {
+		_, fillErr := cache.Execute(context.Background(), "hardware_accel_set", fmt.Sprintf("fill-%d", i), map[string]any{"enabled": true, "seq": i + 1}, func() (map[string]any, error) {
+			return map[string]any{"enabled": true, "seq": i + 1}, nil
+		})
+		if fillErr != nil {
+			t.Fatalf("fill #%d failed: %v", i, fillErr)
+		}
+	}
+
+	cache.mu.Lock()
+	if len(cache.entries) > daemonOpIdemMaxEntries {
+		t.Fatalf("cache exceeded maxEntries: %d > %d", len(cache.entries), daemonOpIdemMaxEntries)
+	}
+	cache.mu.Unlock()
+
+	// Replay confirm-1: MUST hit protected remove receipt and NEVER execute callback a second time!
+	resRmReplay, err := cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true, "deleted_files": true}, nil
+	})
+	if err != nil || resRmReplay["removed"] != true {
+		t.Fatalf("confirm-1 replay at capacity failed: res=%+v err=%v", resRmReplay, err)
+	}
+	if got := removeExecutions.Load(); got != 1 {
+		t.Fatalf("confirm-1 was evicted at capacity and re-executed destructive remove! executions=%d", got)
+	}
+
+	// 2. Exact TestR3DaemonFlood: 532 concurrent distinct IDs MUST stay strictly <= 512 during & after!
+	const floodOverflow = 20
+	const floodTotal = daemonOpIdemMaxEntries + floodOverflow
+	floodCache := &daemonOpIdempotencyCache{}
+	// Every goroutine signals reached once before release is closed: either it
+	// entered fn() (admitted=true, held in-flight until release closes) or
+	// Execute returned immediately (admitted=false). Waiting for all 532
+	// goroutines ensures the 20 overflow attempts contend against 512 actively
+	// in-flight slots instead of racing after release allows evicting completed
+	// non-protected entries.
+	reached := make(chan bool, floodTotal)
+	release := make(chan struct{})
+	var succeeded, rejected atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < floodTotal; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			admitted := false
+			_, execErr := floodCache.Execute(context.Background(), "hardware_accel_set", fmt.Sprintf("flood-%d", idx), idx, func() (map[string]any, error) {
+				admitted = true
+				reached <- true
+				<-release
+				return map[string]any{"idx": idx}, nil
+			})
+			if !admitted {
+				defer func() { reached <- false }()
+			}
+			if execErr == nil {
+				succeeded.Add(1)
+				return
+			}
+			var mmErr *multimodal.ManagerActionError
+			if errors.As(execErr, &mmErr) && mmErr.Code == "IDEMPOTENCY_STORE_FULL" {
+				rejected.Add(1)
+				return
+			}
+			t.Errorf("unexpected flood error for idx=%d: %v", idx, execErr)
+		}(i)
+	}
+	// Wait until all 532 goroutines have either occupied an in-flight slot or
+	// been rejected while all 512 slots remain actively in-flight.
+	var admittedCount, settledEarlyCount int
+	barrierTimer := time.NewTimer(10 * time.Second)
+	defer barrierTimer.Stop()
+	for i := 0; i < floodTotal; i++ {
+		select {
+		case admitted := <-reached:
+			if admitted {
+				admittedCount++
+			} else {
+				settledEarlyCount++
+			}
+		case <-barrierTimer.C:
+			close(release)
+			wg.Wait()
+			t.Fatalf("timed out waiting for flood barrier: admitted=%d settledEarly=%d total=%d", admittedCount, settledEarlyCount, floodTotal)
+		}
+	}
+	floodCache.mu.Lock()
+	inFlightLen := len(floodCache.entries)
+	floodCache.mu.Unlock()
+	if inFlightLen != daemonOpIdemMaxEntries {
+		close(release)
+		wg.Wait()
+		t.Fatalf("concurrent flood in-flight capacity mismatch: got %d, want %d", inFlightLen, daemonOpIdemMaxEntries)
+	}
+	if admittedCount != daemonOpIdemMaxEntries || settledEarlyCount != floodOverflow {
+		close(release)
+		wg.Wait()
+		t.Fatalf("expected %d admitted and %d early rejections at barrier, got admitted=%d settledEarly=%d", daemonOpIdemMaxEntries, floodOverflow, admittedCount, settledEarlyCount)
+	}
+	close(release)
+	wg.Wait()
+
+	if succeeded.Load() != daemonOpIdemMaxEntries || rejected.Load() != floodOverflow {
+		t.Fatalf("expected %d succeeded and %d IDEMPOTENCY_STORE_FULL, got succeeded=%d rejected=%d", daemonOpIdemMaxEntries, floodOverflow, succeeded.Load(), rejected.Load())
+	}
+	floodCache.mu.Lock()
+	afterLen := len(floodCache.entries)
+	floodCache.mu.Unlock()
+	if afterLen > daemonOpIdemMaxEntries {
+		t.Fatalf("cache remained over capacity after flood: %d > %d", afterLen, daemonOpIdemMaxEntries)
+	}
+
+	// 3. 128 concurrent identical IDs execute exactly once.
+	sameCache := &daemonOpIdempotencyCache{}
+	var sameCalls atomic.Int32
+	var sameWG sync.WaitGroup
+	for i := 0; i < 128; i++ {
+		sameWG.Add(1)
+		go func() {
+			defer sameWG.Done()
+			_, e := sameCache.Execute(context.Background(), "hardware_accel_set", "same-op", true, func() (map[string]any, error) {
+				time.Sleep(10 * time.Millisecond)
+				sameCalls.Add(1)
+				return map[string]any{"enabled": true}, nil
+			})
+			if e != nil {
+				t.Errorf("same-op concurrent error: %v", e)
+			}
+		}()
+	}
+	sameWG.Wait()
+	if sameCalls.Load() != 1 {
+		t.Fatalf("128 concurrent identical IDs executed %d times, want 1", sameCalls.Load())
+	}
+
+	// 4. After 15m TTL expiry, protected remove receipt expires cleanly.
+	clockMu.Lock()
+	now = now.Add(daemonOpIdemTTL + time.Second)
+	clockMu.Unlock()
+	_, err = cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true}, nil
+	})
+	if err != nil || removeExecutions.Load() != 2 {
+		t.Fatalf("expected expired receipt to re-execute cleanly after TTL, err=%v executions=%d", err, removeExecutions.Load())
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
@@ -120,6 +121,10 @@ type Options struct {
 	// LocalModelsStateDir is the shared directory holding model-source.json,
 	// byok.json, and managed pi-home/.pi/agent.
 	LocalModelsStateDir string
+	// DefaultIdleUnloadTTL records the host's startup factory-default idle
+	// unload TTL (e.g. 10m on <=24 GiB Apple Silicon macOS) so one-click
+	// parameter resets restore the true default instead of disabling unload.
+	DefaultIdleUnloadTTL time.Duration
 	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
 	// user's base environment restored when a Pi call targets a personal model.
 	BasePiAgentDir string
@@ -193,6 +198,10 @@ type Options struct {
 	// OnModeChange is invoked synchronously on reversible full <-> gateway_only
 	// transitions so the host process can suspend/resume non-model watchers.
 	OnModeChange func(mode string)
+	// LookupDSHRuntime resolves the exact DeepSeek Harness executable path,
+	// version, and environment selected by runtime discovery so extension
+	// management shares the same binary as chat and probes.
+	LookupDSHRuntime dshplugins.DSHRuntimeLookup
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -286,6 +295,9 @@ type Daemon struct {
 	// byokConcurrency holds whether the current Agent Service declared
 	// serviceFeatureByokConcurrency in its welcome.
 	byokConcurrency atomic.Bool
+	// byokDisplayName holds whether the current Agent Service declared
+	// serviceFeatureByokDisplayName in its welcome.
+	byokDisplayName atomic.Bool
 	// directPiModelSource holds whether the current Agent Service declared
 	// serviceFeatureDirectPiModelSource in its welcome.
 	directPiModelSource atomic.Bool
@@ -350,6 +362,8 @@ type Daemon struct {
 	localModelLoadingStatus atomic.Bool
 	prestartRuntimeStages   atomic.Bool
 	activityProgress        atomic.Bool
+	modelResponseTelemetry  atomic.Bool
+	modelResponseTruncation atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
@@ -421,6 +435,13 @@ type Daemon struct {
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
 	runtimeHealth atomic.Bool
+	// dshRuntime holds whether the current Agent Service declared
+	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
+	// diagnostics, registrations, and usage payloads.
+	dshRuntime atomic.Bool
+	// dshExtensions holds whether the current Agent Service declared
+	// serviceFeatureDSHExtensions in its welcome.
+	dshExtensions atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
@@ -477,6 +498,9 @@ type Daemon struct {
 	// after its off-lock MCP preparation needs no second Resolve.
 	authorityRevision uint64
 	activeOperations  map[string]*activeOperation
+	// migratingAgents tracks per-agent legacy output migrations holding an
+	// admission gate under activeMu so operations and migrations never race.
+	migratingAgents map[string]int
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
 	uncleanOperations        []OperationIdentity
@@ -492,6 +516,8 @@ type Daemon struct {
 	modelInvokeMu            sync.Mutex
 	modelInvokes             map[string]*modelInvoke
 	localModels              LocalModelLibrary
+	defaultIdleUnloadTTL     time.Duration
+	resetDefaultsMu          sync.Mutex
 	piSessionCache           piSessionCache
 	localModelsStateDir      string
 	basePiAgentDir           string
@@ -719,6 +745,9 @@ func New(options Options) (*Daemon, error) {
 		sharedArbiter = localMedia.arbiter
 	}
 	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
+	if localMedia != nil && audioProvider != nil {
+		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)
+	}
 	d := &Daemon{
 		controlPlane:                   options.ControlPlane,
 		identityStore:                  options.IdentityStore,
@@ -743,6 +772,7 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,
+		defaultIdleUnloadTTL:           options.DefaultIdleUnloadTTL,
 		localModelsStateDir:            options.LocalModelsStateDir,
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,
@@ -836,6 +866,9 @@ func New(options Options) (*Daemon, error) {
 		})
 		if d.stateDirectory != "" {
 			d.localAiControl.SetStateDir(d.stateDirectory)
+		}
+		if options.LookupDSHRuntime != nil {
+			d.localAiControl.SetDSHRuntimeLookup(options.LookupDSHRuntime)
 		}
 		if d.localMedia != nil {
 			if strings.TrimSpace(d.computerID) != "" {
@@ -974,6 +1007,17 @@ func (d *Daemon) WindowsGitBashReport() *bool {
 		return nil
 	}
 	enabled := *d.windowsGitBash
+	return &enabled
+}
+
+// ByokDisplayNameReport returns true once the connected Agent Service declares
+// the byok_display_name welcome feature so the service knows this Daemon
+// accepts optional BYOK display_name fields without relying on release versions.
+func (d *Daemon) ByokDisplayNameReport() *bool {
+	if !d.byokDisplayName.Load() {
+		return nil
+	}
+	enabled := true
 	return &enabled
 }
 

@@ -42,8 +42,14 @@ import {
   type LiveCenterModel,
 } from "../live-center-model";
 import { LiveCenterPanel } from "../live-center-panel";
-import type { LiveCenterActions } from "../use-live-center-actions";
-import type { NeedsYouInboxController } from "../use-needs-you-inbox";
+import {
+  useLiveCenterActions,
+  type LiveCenterActions,
+} from "../use-live-center-actions";
+import {
+  useNeedsYouInbox,
+  type NeedsYouInboxController,
+} from "../use-needs-you-inbox";
 import {
   LiveCenterActiveRoomRow,
   LiveCenterAttentionRoomRow,
@@ -6942,44 +6948,136 @@ describe("Activity Popover regressions (Codex Round 8)", () => {
       updated_at: "2026-12-12T10:00:00Z",
     };
 
+    let serverSnoozedUntil: string | undefined;
+    const snoozeRequests: Array<Record<string, unknown>> = [];
+    const unsnoozeRequests: Array<Record<string, unknown>> = [];
+    let inboxGetCount = 0;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
+        inboxGetCount += 1;
+        return {
+          counts: {
+            needs_you: serverSnoozedUntil ? 0 : 1,
+            snoozed: serverSnoozedUntil ? 1 : 0,
+            waiting: 0,
+          },
+          decisions: [],
+          due_tracking_items: [
+            {
+              ...baseItem,
+              snoozed: Boolean(serverSnoozedUntil),
+              ...(serverSnoozedUntil
+                ? { snoozed_until: serverSnoozedUntil }
+                : {}),
+            },
+          ],
+          generated_at: "2026-12-12T12:00:00Z",
+          herdr_terminals: [],
+          waiting_work_items: [],
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/inbox/needs-you/snooze",
+        ({ body }) => {
+          const payload = (body ?? {}) as {
+            item_id: string;
+            item_kind: string;
+            snoozed_until: string;
+          };
+          snoozeRequests.push(payload);
+          serverSnoozedUntil = payload.snoozed_until;
+          return {
+            item_id: payload.item_id,
+            item_kind: payload.item_kind,
+            snoozed_until: payload.snoozed_until,
+          };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/inbox/needs-you/unsnooze",
+        ({ body }) => {
+          const payload = (body ?? {}) as {
+            item_id: string;
+            item_kind: string;
+          };
+          unsnoozeRequests.push(payload);
+          serverSnoozedUntil = undefined;
+          return {
+            item_id: payload.item_id,
+            item_kind: payload.item_kind,
+          };
+        },
+      );
+
     const queryClient = makeQueryClient();
 
-    function Harness() {
-      const [snoozed, setSnoozed] = useState(false);
+    function ConnectedTrackingHarness() {
+      const inbox = useNeedsYouInbox(tenantId, true);
+      const actions = useLiveCenterActions({
+        canFetch: true,
+        inbox,
+        markIgnoredTask: vi.fn(),
+        queryClient,
+        refetchWorkItems: vi.fn(async () => undefined),
+        runtime,
+        tenantId,
+        unignoreTask: vi.fn(),
+      });
+      const liveItem =
+        inbox.data.due_tracking_items?.find(
+          (candidate) => candidate.id === targetId,
+        ) ?? baseItem;
+      const presentInInbox =
+        inbox.isAvailable && !inbox.isLoading && !inbox.error
+          ? Boolean(
+              inbox.data.due_tracking_items?.some(
+                (candidate) => candidate.id === targetId,
+              ),
+            )
+          : undefined;
       return (
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <MemoryRouter>
-              <TrackingPopoverView
-                item={{
-                  ...baseItem,
-                  snoozed,
-                  snoozed_until: snoozed ? "2026-12-13T10:00:00Z" : undefined,
-                }}
-                itemKey={`tracking:${targetId}`}
-                nowMs={Date.parse("2026-12-12T12:00:00Z")}
-                onClose={vi.fn()}
-                onNavigate={vi.fn()}
-                onSnooze={async () => {
-                  setSnoozed(true);
-                  await queryClient.invalidateQueries({
-                    queryKey: actionHomeFeedQueryKey(tenantId),
-                  });
-                }}
-                onUnsnooze={vi.fn(async () => setSnoozed(false))}
-                presentInInbox
-                roomsById={new Map()}
-                tenantId={tenantId}
-              />
-            </MemoryRouter>
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>
+        <TrackingPopoverView
+          item={liveItem}
+          itemKey={`tracking:${targetId}`}
+          nowMs={Date.parse("2026-12-12T12:00:00Z")}
+          onClose={vi.fn()}
+          onNavigate={vi.fn()}
+          onSnooze={
+            inbox.isAvailable && !liveItem.snoozed
+              ? actions.handleSnooze("tracking_item", liveItem.id)
+              : undefined
+          }
+          onUnsnooze={
+            inbox.isAvailable && liveItem.snoozed
+              ? actions.handleUnsnooze("tracking_item", liveItem.id)
+              : undefined
+          }
+          pending={
+            inbox.pendingKeys.has(`snooze:tracking_item:${liveItem.id}`) ||
+            inbox.pendingKeys.has(`unsnooze:tracking_item:${liveItem.id}`)
+          }
+          presentInInbox={presentInInbox}
+          roomsById={new Map()}
+          tenantId={tenantId}
+        />
       );
     }
 
-    render(<Harness />);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ConnectedTrackingHarness />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
 
-    // 1. Item #21 loads with revision 5 via limit=50
+    // Wait for real useNeedsYouInbox initial load + Item #21 revision 5 via limit=50
+    await waitFor(() => expect(inboxGetCount).toBeGreaterThanOrEqual(1));
     await waitFor(() =>
       expect(
         screen.getByTestId("activity-popover-tracking-complete"),
@@ -7024,15 +7122,25 @@ describe("Activity Popover regressions (Codex Round 8)", () => {
       screen.getByTestId("activity-popover-tracking-reschedule"),
     ).toBeDisabled();
 
-    // 5. Real Snooze triggers invalidation while limit=50 returns 503 ->
-    //    declarative notice immediately switches to snoozed copy (no "or snooze it"),
+    // 5. Real useNeedsYouInbox + useLiveCenterActions Snooze hits real POST /snooze,
+    //    triggers real inbox + action-home invalidation while limit=50 returns 503 ->
+    //    declarative notice switches to snoozed copy (no "or snooze it"),
     //    and subsequent top-20 refresh + 3 clicks emit ZERO extra GET [20, 50] and ZERO POST!
     limit50Mode = "503";
+    const inboxGetsBeforeSnooze = inboxGetCount;
     fireEvent.click(screen.getByRole("button", { name: /Snooze/i }));
     fireEvent.click(
       await screen.findByRole("button", { name: /Snooze until Tomorrow/i }),
     );
     await screen.findByRole("button", { name: /Unsnooze/i });
+
+    expect(snoozeRequests).toHaveLength(1);
+    expect(snoozeRequests[0]).toMatchObject({
+      item_id: targetId,
+      item_kind: "tracking_item",
+    });
+    expect(inboxGetCount).toBeGreaterThan(inboxGetsBeforeSnooze);
+    expect(unsnoozeRequests).toEqual([]);
 
     const snoozedNotice = screen.getByTestId(
       "activity-popover-tracking-window-limit",

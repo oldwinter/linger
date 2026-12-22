@@ -941,6 +941,24 @@ func (e AgentRuntimeCreatePlacementType) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCumulativeUsageSource.
+const (
+	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
+	AgentRuntimeCumulativeUsageSourceUsage       AgentRuntimeCumulativeUsageSource = "usage"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCumulativeUsageSource enum.
+func (e AgentRuntimeCumulativeUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeCumulativeUsageSourceContextUsed:
+		return true
+	case AgentRuntimeCumulativeUsageSourceUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -1151,6 +1169,21 @@ func (e AgentRuntimeStoppedStatusChangedEventOutcome) Valid() bool {
 	case AgentRuntimeStoppedStatusChangedEventOutcomeCompleted:
 		return true
 	case AgentRuntimeStoppedStatusChangedEventOutcomeFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeTruncatedReason.
+const (
+	AgentRuntimeTruncatedReasonMaxTokens AgentRuntimeTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTruncatedReason enum.
+func (e AgentRuntimeTruncatedReason) Valid() bool {
+	switch e {
+	case AgentRuntimeTruncatedReasonMaxTokens:
 		return true
 	default:
 		return false
@@ -6446,6 +6479,117 @@ func (e LocalComputerWorkspaceGrantMode) Valid() bool {
 	}
 }
 
+// Defines values for LocalCustomModelCategory.
+const (
+	LocalCustomModelCategoryAsr       LocalCustomModelCategory = "asr"
+	LocalCustomModelCategoryEmbedding LocalCustomModelCategory = "embedding"
+	LocalCustomModelCategoryImage     LocalCustomModelCategory = "image"
+	LocalCustomModelCategoryLlm       LocalCustomModelCategory = "llm"
+	LocalCustomModelCategoryOcr       LocalCustomModelCategory = "ocr"
+	LocalCustomModelCategoryOther     LocalCustomModelCategory = "other"
+	LocalCustomModelCategoryReranker  LocalCustomModelCategory = "reranker"
+	LocalCustomModelCategoryTts       LocalCustomModelCategory = "tts"
+	LocalCustomModelCategoryVideo     LocalCustomModelCategory = "video"
+	LocalCustomModelCategoryVlm       LocalCustomModelCategory = "vlm"
+)
+
+// Valid indicates whether the value is a known member of the LocalCustomModelCategory enum.
+func (e LocalCustomModelCategory) Valid() bool {
+	switch e {
+	case LocalCustomModelCategoryAsr:
+		return true
+	case LocalCustomModelCategoryEmbedding:
+		return true
+	case LocalCustomModelCategoryImage:
+		return true
+	case LocalCustomModelCategoryLlm:
+		return true
+	case LocalCustomModelCategoryOcr:
+		return true
+	case LocalCustomModelCategoryOther:
+		return true
+	case LocalCustomModelCategoryReranker:
+		return true
+	case LocalCustomModelCategoryTts:
+		return true
+	case LocalCustomModelCategoryVideo:
+		return true
+	case LocalCustomModelCategoryVlm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalCustomModelOrigin.
+const (
+	LocalCustomModelOriginLocalImport LocalCustomModelOrigin = "local_import"
+	LocalCustomModelOriginRemote      LocalCustomModelOrigin = "remote"
+)
+
+// Valid indicates whether the value is a known member of the LocalCustomModelOrigin enum.
+func (e LocalCustomModelOrigin) Valid() bool {
+	switch e {
+	case LocalCustomModelOriginLocalImport:
+		return true
+	case LocalCustomModelOriginRemote:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalCustomModelSource.
+const (
+	LocalCustomModelSourceAuto        LocalCustomModelSource = "auto"
+	LocalCustomModelSourceHuggingface LocalCustomModelSource = "huggingface"
+	LocalCustomModelSourceModelscope  LocalCustomModelSource = "modelscope"
+)
+
+// Valid indicates whether the value is a known member of the LocalCustomModelSource enum.
+func (e LocalCustomModelSource) Valid() bool {
+	switch e {
+	case LocalCustomModelSourceAuto:
+		return true
+	case LocalCustomModelSourceHuggingface:
+		return true
+	case LocalCustomModelSourceModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalCustomModelViewState.
+const (
+	LocalCustomModelStateAbsent      LocalCustomModelViewState = "absent"
+	LocalCustomModelStateDownloading LocalCustomModelViewState = "downloading"
+	LocalCustomModelStateFailed      LocalCustomModelViewState = "failed"
+	LocalCustomModelStateInstalled   LocalCustomModelViewState = "installed"
+	LocalCustomModelStateMissing     LocalCustomModelViewState = "missing"
+	LocalCustomModelStateRemoving    LocalCustomModelViewState = "removing"
+)
+
+// Valid indicates whether the value is a known member of the LocalCustomModelViewState enum.
+func (e LocalCustomModelViewState) Valid() bool {
+	switch e {
+	case LocalCustomModelStateAbsent:
+		return true
+	case LocalCustomModelStateDownloading:
+		return true
+	case LocalCustomModelStateFailed:
+		return true
+	case LocalCustomModelStateInstalled:
+		return true
+	case LocalCustomModelStateMissing:
+		return true
+	case LocalCustomModelStateRemoving:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalGatewayFallbackPolicy.
 const (
 	LocalGatewayFallbackPolicyDirect    LocalGatewayFallbackPolicy = "direct"
@@ -8146,6 +8290,8 @@ const (
 	LocalModelsHubSearchFormatGguf       LocalModelsHubSearchResponseFormat = "gguf"
 	LocalModelsHubSearchFormatMlx        LocalModelsHubSearchResponseFormat = "mlx"
 	LocalModelsHubSearchFormatOmlx       LocalModelsHubSearchResponseFormat = "omlx"
+	LocalModelsHubSearchFormatOnnx       LocalModelsHubSearchResponseFormat = "onnx"
+	LocalModelsHubSearchFormatSherpaOnnx LocalModelsHubSearchResponseFormat = "sherpa-onnx"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelsHubSearchResponseFormat enum.
@@ -8162,6 +8308,10 @@ func (e LocalModelsHubSearchResponseFormat) Valid() bool {
 	case LocalModelsHubSearchFormatMlx:
 		return true
 	case LocalModelsHubSearchFormatOmlx:
+		return true
+	case LocalModelsHubSearchFormatOnnx:
+		return true
+	case LocalModelsHubSearchFormatSherpaOnnx:
 		return true
 	default:
 		return false
@@ -8183,6 +8333,48 @@ func (e LocalModelsHubSearchResponseHub) Valid() bool {
 	case LocalModelsHubSearchHubHuggingface:
 		return true
 	case LocalModelsHubSearchHubModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelsHubSearchResponseModality.
+const (
+	LocalModelsHubSearchModalityAll       LocalModelsHubSearchResponseModality = "all"
+	LocalModelsHubSearchModalityAsr       LocalModelsHubSearchResponseModality = "asr"
+	LocalModelsHubSearchModalityEmbedding LocalModelsHubSearchResponseModality = "embedding"
+	LocalModelsHubSearchModalityImage     LocalModelsHubSearchResponseModality = "image"
+	LocalModelsHubSearchModalityLlm       LocalModelsHubSearchResponseModality = "llm"
+	LocalModelsHubSearchModalityOcr       LocalModelsHubSearchResponseModality = "ocr"
+	LocalModelsHubSearchModalityReranker  LocalModelsHubSearchResponseModality = "reranker"
+	LocalModelsHubSearchModalityTts       LocalModelsHubSearchResponseModality = "tts"
+	LocalModelsHubSearchModalityVideo     LocalModelsHubSearchResponseModality = "video"
+	LocalModelsHubSearchModalityVlm       LocalModelsHubSearchResponseModality = "vlm"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelsHubSearchResponseModality enum.
+func (e LocalModelsHubSearchResponseModality) Valid() bool {
+	switch e {
+	case LocalModelsHubSearchModalityAll:
+		return true
+	case LocalModelsHubSearchModalityAsr:
+		return true
+	case LocalModelsHubSearchModalityEmbedding:
+		return true
+	case LocalModelsHubSearchModalityImage:
+		return true
+	case LocalModelsHubSearchModalityLlm:
+		return true
+	case LocalModelsHubSearchModalityOcr:
+		return true
+	case LocalModelsHubSearchModalityReranker:
+		return true
+	case LocalModelsHubSearchModalityTts:
+		return true
+	case LocalModelsHubSearchModalityVideo:
+		return true
+	case LocalModelsHubSearchModalityVlm:
 		return true
 	default:
 		return false
@@ -8432,9 +8624,11 @@ func (e LocalMultimodalActionRequestTargetType) Valid() bool {
 // Defines values for LocalMultimodalEngineViewId.
 const (
 	LocalMultimodalEngineViewIdMflux       LocalMultimodalEngineViewId = "mflux"
+	LocalMultimodalEngineViewIdMlxAudio    LocalMultimodalEngineViewId = "mlx-audio"
 	LocalMultimodalEngineViewIdMlxVideo    LocalMultimodalEngineViewId = "mlx-video"
 	LocalMultimodalEngineViewIdOmlx        LocalMultimodalEngineViewId = "omlx"
 	LocalMultimodalEngineViewIdOnnxRuntime LocalMultimodalEngineViewId = "onnx-runtime"
+	LocalMultimodalEngineViewIdSherpaOnnx  LocalMultimodalEngineViewId = "sherpa-onnx"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalEngineViewId enum.
@@ -8442,11 +8636,15 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 	switch e {
 	case LocalMultimodalEngineViewIdMflux:
 		return true
+	case LocalMultimodalEngineViewIdMlxAudio:
+		return true
 	case LocalMultimodalEngineViewIdMlxVideo:
 		return true
 	case LocalMultimodalEngineViewIdOmlx:
 		return true
 	case LocalMultimodalEngineViewIdOnnxRuntime:
+		return true
+	case LocalMultimodalEngineViewIdSherpaOnnx:
 		return true
 	default:
 		return false
@@ -8455,6 +8653,7 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 
 // Defines values for LocalMultimodalEngineViewModality.
 const (
+	LocalMultimodalEngineViewModalityAudio     LocalMultimodalEngineViewModality = "audio"
 	LocalMultimodalEngineViewModalityImage     LocalMultimodalEngineViewModality = "image"
 	LocalMultimodalEngineViewModalityOcr       LocalMultimodalEngineViewModality = "ocr"
 	LocalMultimodalEngineViewModalityOnnx      LocalMultimodalEngineViewModality = "onnx"
@@ -8465,6 +8664,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalMultimodalEngineViewModality enum.
 func (e LocalMultimodalEngineViewModality) Valid() bool {
 	switch e {
+	case LocalMultimodalEngineViewModalityAudio:
+		return true
 	case LocalMultimodalEngineViewModalityImage:
 		return true
 	case LocalMultimodalEngineViewModalityOcr:
@@ -8552,9 +8753,11 @@ func (e LocalMultimodalJobStatusStatus) Valid() bool {
 // Defines values for LocalMultimodalModelViewEngine.
 const (
 	LocalMultimodalModelViewEngineMflux       LocalMultimodalModelViewEngine = "mflux"
+	LocalMultimodalModelViewEngineMlxAudio    LocalMultimodalModelViewEngine = "mlx-audio"
 	LocalMultimodalModelViewEngineMlxVideo    LocalMultimodalModelViewEngine = "mlx-video"
 	LocalMultimodalModelViewEngineOmlx        LocalMultimodalModelViewEngine = "omlx"
 	LocalMultimodalModelViewEngineOnnxRuntime LocalMultimodalModelViewEngine = "onnx-runtime"
+	LocalMultimodalModelViewEngineSherpaOnnx  LocalMultimodalModelViewEngine = "sherpa-onnx"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalModelViewEngine enum.
@@ -8562,11 +8765,15 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 	switch e {
 	case LocalMultimodalModelViewEngineMflux:
 		return true
+	case LocalMultimodalModelViewEngineMlxAudio:
+		return true
 	case LocalMultimodalModelViewEngineMlxVideo:
 		return true
 	case LocalMultimodalModelViewEngineOmlx:
 		return true
 	case LocalMultimodalModelViewEngineOnnxRuntime:
+		return true
+	case LocalMultimodalModelViewEngineSherpaOnnx:
 		return true
 	default:
 		return false
@@ -8575,6 +8782,7 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 
 // Defines values for LocalMultimodalModelViewModality.
 const (
+	LocalMultimodalModelViewModalityAudio     LocalMultimodalModelViewModality = "audio"
 	LocalMultimodalModelViewModalityImage     LocalMultimodalModelViewModality = "image"
 	LocalMultimodalModelViewModalityOcr       LocalMultimodalModelViewModality = "ocr"
 	LocalMultimodalModelViewModalityRetrieval LocalMultimodalModelViewModality = "retrieval"
@@ -8584,6 +8792,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalMultimodalModelViewModality enum.
 func (e LocalMultimodalModelViewModality) Valid() bool {
 	switch e {
+	case LocalMultimodalModelViewModalityAudio:
+		return true
 	case LocalMultimodalModelViewModalityImage:
 		return true
 	case LocalMultimodalModelViewModalityOcr:
@@ -8957,6 +9167,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -8973,6 +9184,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -9029,6 +9242,7 @@ const (
 	LocalSkillImportRequestRuntimeClaude      LocalSkillImportRequestRuntimeType = "claude"
 	LocalSkillImportRequestRuntimeCodex       LocalSkillImportRequestRuntimeType = "codex"
 	LocalSkillImportRequestRuntimeCursor      LocalSkillImportRequestRuntimeType = "cursor"
+	LocalSkillImportRequestRuntimeDsh         LocalSkillImportRequestRuntimeType = "dsh"
 	LocalSkillImportRequestRuntimeGemini      LocalSkillImportRequestRuntimeType = "gemini"
 	LocalSkillImportRequestRuntimeHermes      LocalSkillImportRequestRuntimeType = "hermes"
 	LocalSkillImportRequestRuntimeOpencode    LocalSkillImportRequestRuntimeType = "opencode"
@@ -9045,6 +9259,8 @@ func (e LocalSkillImportRequestRuntimeType) Valid() bool {
 	case LocalSkillImportRequestRuntimeCodex:
 		return true
 	case LocalSkillImportRequestRuntimeCursor:
+		return true
+	case LocalSkillImportRequestRuntimeDsh:
 		return true
 	case LocalSkillImportRequestRuntimeGemini:
 		return true
@@ -9065,6 +9281,7 @@ const (
 	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
 	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
 	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeDsh         LocalSkillScanRuntimeType = "dsh"
 	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
 	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
 	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
@@ -9081,6 +9298,8 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 	case LocalSkillScanRuntimeCodex:
 		return true
 	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeDsh:
 		return true
 	case LocalSkillScanRuntimeGemini:
 		return true
@@ -9101,6 +9320,7 @@ const (
 	LocalSkillScanRequestRuntimeClaude      LocalSkillScanRequestRuntimeType = "claude"
 	LocalSkillScanRequestRuntimeCodex       LocalSkillScanRequestRuntimeType = "codex"
 	LocalSkillScanRequestRuntimeCursor      LocalSkillScanRequestRuntimeType = "cursor"
+	LocalSkillScanRequestRuntimeDsh         LocalSkillScanRequestRuntimeType = "dsh"
 	LocalSkillScanRequestRuntimeGemini      LocalSkillScanRequestRuntimeType = "gemini"
 	LocalSkillScanRequestRuntimeHermes      LocalSkillScanRequestRuntimeType = "hermes"
 	LocalSkillScanRequestRuntimeOpencode    LocalSkillScanRequestRuntimeType = "opencode"
@@ -9117,6 +9337,8 @@ func (e LocalSkillScanRequestRuntimeType) Valid() bool {
 	case LocalSkillScanRequestRuntimeCodex:
 		return true
 	case LocalSkillScanRequestRuntimeCursor:
+		return true
+	case LocalSkillScanRequestRuntimeDsh:
 		return true
 	case LocalSkillScanRequestRuntimeGemini:
 		return true
@@ -9413,6 +9635,27 @@ func (e LocalSpeechRequestedDevice) Valid() bool {
 	case LocalSpeechRequestedDeviceCpu:
 		return true
 	case LocalSpeechRequestedDeviceGpu:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSpeechRuntimeVadDetector.
+const (
+	LocalSpeechVadDetectorRmsFallback LocalSpeechRuntimeVadDetector = "rms_fallback"
+	LocalSpeechVadDetectorSilero      LocalSpeechRuntimeVadDetector = "silero"
+	LocalSpeechVadDetectorUnknown     LocalSpeechRuntimeVadDetector = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalSpeechRuntimeVadDetector enum.
+func (e LocalSpeechRuntimeVadDetector) Valid() bool {
+	switch e {
+	case LocalSpeechVadDetectorRmsFallback:
+		return true
+	case LocalSpeechVadDetectorSilero:
+		return true
+	case LocalSpeechVadDetectorUnknown:
 		return true
 	default:
 		return false
@@ -10106,6 +10349,42 @@ func (e MessageKind) Valid() bool {
 	}
 }
 
+// Defines values for MessageReplyTelemetryGranularity.
+const (
+	Block MessageReplyTelemetryGranularity = "block"
+	Delta MessageReplyTelemetryGranularity = "delta"
+	Item  MessageReplyTelemetryGranularity = "item"
+)
+
+// Valid indicates whether the value is a known member of the MessageReplyTelemetryGranularity enum.
+func (e MessageReplyTelemetryGranularity) Valid() bool {
+	switch e {
+	case Block:
+		return true
+	case Delta:
+		return true
+	case Item:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MessageReplyTelemetryTruncatedReason.
+const (
+	MessageReplyTelemetryTruncatedReasonMaxTokens MessageReplyTelemetryTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the MessageReplyTelemetryTruncatedReason enum.
+func (e MessageReplyTelemetryTruncatedReason) Valid() bool {
+	switch e {
+	case MessageReplyTelemetryTruncatedReasonMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MobileRelayNodeKind.
 const (
 	MobileRelayNodeKindCustom   MobileRelayNodeKind = "custom"
@@ -10271,6 +10550,7 @@ const (
 	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
 	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
 	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeDsh         ModelSourceRuntime = "dsh"
 	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
 	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
 	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
@@ -10287,6 +10567,8 @@ func (e ModelSourceRuntime) Valid() bool {
 	case ModelSourceRuntimeCodex:
 		return true
 	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeDsh:
 		return true
 	case ModelSourceRuntimeGemini:
 		return true
@@ -16735,6 +17017,8 @@ const (
 	SearchLocalModelsHubParamFormatGguf       SearchLocalModelsHubParamsFormat = "gguf"
 	SearchLocalModelsHubParamFormatMlx        SearchLocalModelsHubParamsFormat = "mlx"
 	SearchLocalModelsHubParamFormatOmlx       SearchLocalModelsHubParamsFormat = "omlx"
+	SearchLocalModelsHubParamFormatOnnx       SearchLocalModelsHubParamsFormat = "onnx"
+	SearchLocalModelsHubParamFormatSherpaOnnx SearchLocalModelsHubParamsFormat = "sherpa-onnx"
 )
 
 // Valid indicates whether the value is a known member of the SearchLocalModelsHubParamsFormat enum.
@@ -16751,6 +17035,52 @@ func (e SearchLocalModelsHubParamsFormat) Valid() bool {
 	case SearchLocalModelsHubParamFormatMlx:
 		return true
 	case SearchLocalModelsHubParamFormatOmlx:
+		return true
+	case SearchLocalModelsHubParamFormatOnnx:
+		return true
+	case SearchLocalModelsHubParamFormatSherpaOnnx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SearchLocalModelsHubParamsModality.
+const (
+	SearchLocalModelsHubParamModalityAll       SearchLocalModelsHubParamsModality = "all"
+	SearchLocalModelsHubParamModalityAsr       SearchLocalModelsHubParamsModality = "asr"
+	SearchLocalModelsHubParamModalityEmbedding SearchLocalModelsHubParamsModality = "embedding"
+	SearchLocalModelsHubParamModalityImage     SearchLocalModelsHubParamsModality = "image"
+	SearchLocalModelsHubParamModalityLlm       SearchLocalModelsHubParamsModality = "llm"
+	SearchLocalModelsHubParamModalityOcr       SearchLocalModelsHubParamsModality = "ocr"
+	SearchLocalModelsHubParamModalityReranker  SearchLocalModelsHubParamsModality = "reranker"
+	SearchLocalModelsHubParamModalityTts       SearchLocalModelsHubParamsModality = "tts"
+	SearchLocalModelsHubParamModalityVideo     SearchLocalModelsHubParamsModality = "video"
+	SearchLocalModelsHubParamModalityVlm       SearchLocalModelsHubParamsModality = "vlm"
+)
+
+// Valid indicates whether the value is a known member of the SearchLocalModelsHubParamsModality enum.
+func (e SearchLocalModelsHubParamsModality) Valid() bool {
+	switch e {
+	case SearchLocalModelsHubParamModalityAll:
+		return true
+	case SearchLocalModelsHubParamModalityAsr:
+		return true
+	case SearchLocalModelsHubParamModalityEmbedding:
+		return true
+	case SearchLocalModelsHubParamModalityImage:
+		return true
+	case SearchLocalModelsHubParamModalityLlm:
+		return true
+	case SearchLocalModelsHubParamModalityOcr:
+		return true
+	case SearchLocalModelsHubParamModalityReranker:
+		return true
+	case SearchLocalModelsHubParamModalityTts:
+		return true
+	case SearchLocalModelsHubParamModalityVideo:
+		return true
+	case SearchLocalModelsHubParamModalityVlm:
 		return true
 	default:
 		return false
@@ -18278,6 +18608,9 @@ type AgentRuntimeCreatePlacement struct {
 // AgentRuntimeCreatePlacementType defines model for AgentRuntimeCreatePlacement.Type.
 type AgentRuntimeCreatePlacementType string
 
+// AgentRuntimeCumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+type AgentRuntimeCumulativeUsageSource string
+
 // AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
 type AgentRuntimeEstimatedContextBreakdown struct {
 	Estimated                bool                                        `json:"estimated"`
@@ -18395,12 +18728,17 @@ type AgentRuntimeStoppedStatusChangedEvent struct {
 // AgentRuntimeStoppedStatusChangedEventOutcome defines model for AgentRuntimeStoppedStatusChangedEvent.Outcome.
 type AgentRuntimeStoppedStatusChangedEventOutcome string
 
+// AgentRuntimeTruncatedReason defines model for AgentRuntimeTruncatedReason.
+type AgentRuntimeTruncatedReason string
+
 // AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 type AgentRuntimeTurnMetricsGranularity string
 
 // AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
 type AgentRuntimeTurnMetricsStep struct {
 	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	DecodeMs             *int64   `json:"decode_ms,omitempty"`
+	Engine               *string  `json:"engine,omitempty"`
 	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
@@ -18408,9 +18746,12 @@ type AgentRuntimeTurnMetricsStep struct {
 	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
 	Model             *string                            `json:"model,omitempty"`
+	PromptMs          *int64                             `json:"prompt_ms,omitempty"`
 	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
+	TruncatedReason   *AgentRuntimeTruncatedReason       `json:"truncated_reason,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -18425,14 +18766,20 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+
+	// CumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+	CumulativeUsageSource     *AgentRuntimeCumulativeUsageSource     `json:"cumulative_usage_source,omitempty"`
+	DecodeMs                  *int64                                 `json:"decode_ms,omitempty"`
+	Engine                    *string                                `json:"engine,omitempty"`
 	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
 	Final                     *bool                                  `json:"final,omitempty"`
 	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity      *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	IsLocal          *bool                               `json:"is_local,omitempty"`
 	KvDegradedReason *string                             `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio       *float64                            `json:"kv_hit_ratio,omitempty"`
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
@@ -18440,14 +18787,20 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
 	Model             *string                        `json:"model,omitempty"`
+	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
 	RequestCount      int32                          `json:"request_count"`
 	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
 	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
 	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
-	Type              string                         `json:"type"`
+
+	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
+	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
+	TruncatedReason    *AgentRuntimeTruncatedReason `json:"truncated_reason,omitempty"`
+	Type               string                       `json:"type"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
@@ -18768,10 +19121,19 @@ type ApplySystemModelRoutePresetRequest struct {
 	LocalRuntimeType *LocalRuntimeType `json:"local_runtime_type,omitempty"`
 
 	// Preset Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
-	Preset                 SystemModelRoutePresetKind  `json:"preset"`
+	Preset SystemModelRoutePresetKind `json:"preset"`
+
+	// ResetWorkloads Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models).
+	ResetWorkloads         *[]SystemWorkloadKind       `json:"reset_workloads,omitempty"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
-	Workloads              *[]SystemWorkloadKind       `json:"workloads,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
+
+	// WorkloadEfforts Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction.
+	WorkloadEfforts *map[string]SystemModelReasoningEffort `json:"workload_efforts,omitempty"`
+	Workloads       *[]SystemWorkloadKind                  `json:"workloads,omitempty"`
 }
 
 // ApplySystemModelRoutePresetResponse defines model for ApplySystemModelRoutePresetResponse.
@@ -19437,6 +19799,9 @@ type ByokInput struct {
 	BaseUrl       string  `json:"base_url"`
 	ContextWindow *int    `json:"context_window,omitempty"`
 
+	// DisplayName Optional user-defined alias for UI display only; upstream requests always send model_id.
+	DisplayName *string `json:"display_name,omitempty"`
+
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint ByokUrlPath `json:"endpoint"`
 	ModelId  string      `json:"model_id"`
@@ -19497,6 +19862,9 @@ type ByokSummary struct {
 	BaseUrl       *string `json:"base_url,omitempty"`
 	Configured    bool    `json:"configured"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+
+	// DisplayName Optional user-defined alias for UI display only; empty when unset.
+	DisplayName *string `json:"display_name,omitempty"`
 
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint *ByokUrlPath `json:"endpoint,omitempty"`
@@ -24446,6 +24814,7 @@ type HubSearchResult struct {
 	Compatible           bool               `json:"compatible"`
 	CompatibleEngines    *[]string          `json:"compatible_engines,omitempty"`
 	Downloads            int64              `json:"downloads"`
+	EstimatedDiskBytes   *int64             `json:"estimated_disk_bytes,omitempty"`
 	EstimatedMemoryBytes *int64             `json:"estimated_memory_bytes,omitempty"`
 	Family               *string            `json:"family,omitempty"`
 	Fit                  *HubSearchFitGrade `json:"fit,omitempty"`
@@ -24455,10 +24824,12 @@ type HubSearchResult struct {
 	IncompatibilityCode  *string            `json:"incompatibility_code,omitempty"`
 	License              *string            `json:"license,omitempty"`
 	Likes                int64              `json:"likes"`
+	Modality             *string            `json:"modality,omitempty"`
 	Owner                string             `json:"owner"`
 	PreferredEngine      *string            `json:"preferred_engine,omitempty"`
 	Quantization         *string            `json:"quantization,omitempty"`
 	RepoId               string             `json:"repo_id"`
+	SuggestedEngine      *string            `json:"suggested_engine,omitempty"`
 	Tags                 *[]string          `json:"tags,omitempty"`
 	Title                string             `json:"title"`
 	UpdatedAt            *string            `json:"updated_at,omitempty"`
@@ -25811,6 +26182,344 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalCustomModelCategory defines model for LocalCustomModelCategory.
+type LocalCustomModelCategory string
+
+// LocalCustomModelInstallRequest defines model for LocalCustomModelInstallRequest.
+type LocalCustomModelInstallRequest struct {
+	Category  *LocalCustomModelCategory `json:"category,omitempty"`
+	LocalPath *string                   `json:"local_path,omitempty"`
+	Mode      LocalCustomModelOrigin    `json:"mode"`
+	ModelId   *string                   `json:"model_id,omitempty"`
+	Name      *string                   `json:"name,omitempty"`
+	RepoId    *string                   `json:"repo_id,omitempty"`
+	Source    *LocalCustomModelSource   `json:"source,omitempty"`
+}
+
+// LocalCustomModelInstallResponse defines model for LocalCustomModelInstallResponse.
+type LocalCustomModelInstallResponse struct {
+	Accepted bool `json:"accepted"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// Model One user-registered custom local model (remote HF/ModelScope install or read-only local directory import).
+	Model  *LocalCustomModelView  `json:"model,omitempty"`
+	Models []LocalCustomModelView `json:"models"`
+}
+
+// LocalCustomModelListResponse defines model for LocalCustomModelListResponse.
+type LocalCustomModelListResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id                     `json:"computer_id"`
+	Models     []LocalCustomModelView `json:"models"`
+	Online     bool                   `json:"online"`
+}
+
+// LocalCustomModelOrigin defines model for LocalCustomModelOrigin.
+type LocalCustomModelOrigin string
+
+// LocalCustomModelProbeRequest defines model for LocalCustomModelProbeRequest.
+type LocalCustomModelProbeRequest struct {
+	RepoId string                  `json:"repo_id"`
+	Source *LocalCustomModelSource `json:"source,omitempty"`
+}
+
+// LocalCustomModelProbeResponse defines model for LocalCustomModelProbeResponse.
+type LocalCustomModelProbeResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId         Id                       `json:"computer_id"`
+	DetectedFormat     string                   `json:"detected_format"`
+	EstimatedDiskBytes int64                    `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes int64                    `json:"estimated_peak_bytes"`
+	FileCount          int                      `json:"file_count"`
+	Fit                *HubSearchFitGrade       `json:"fit,omitempty"`
+	HasWeights         bool                     `json:"has_weights"`
+	RepoId             string                   `json:"repo_id"`
+	SampleFiles        *[]string                `json:"sample_files,omitempty"`
+	Source             string                   `json:"source"`
+	SourceHost         *string                  `json:"source_host,omitempty"`
+	SuggestedCategory  LocalCustomModelCategory `json:"suggested_category"`
+	SuggestedEngine    string                   `json:"suggested_engine"`
+	SuggestedId        string                   `json:"suggested_id"`
+	SuggestedName      string                   `json:"suggested_name"`
+	WeightFileCount    int                      `json:"weight_file_count"`
+}
+
+// LocalCustomModelRemoveResponse defines model for LocalCustomModelRemoveResponse.
+type LocalCustomModelRemoveResponse struct {
+	AlreadyInstalled *bool `json:"already_installed,omitempty"`
+	Cancelled        *bool `json:"cancelled,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId   Id                     `json:"computer_id"`
+	DeletedFiles bool                   `json:"deleted_files"`
+	Id           string                 `json:"id"`
+	Models       []LocalCustomModelView `json:"models"`
+	Origin       *string                `json:"origin,omitempty"`
+	Removed      bool                   `json:"removed"`
+}
+
+// LocalCustomModelSource defines model for LocalCustomModelSource.
+type LocalCustomModelSource string
+
+// LocalCustomModelView One user-registered custom local model (remote HF/ModelScope install or read-only local directory import).
+type LocalCustomModelView struct {
+	CanRemove            bool                     `json:"can_remove"`
+	Category             LocalCustomModelCategory `json:"category"`
+	CreatedAt            *string                  `json:"created_at,omitempty"`
+	DeletesFilesOnRemove *bool                    `json:"deletes_files_on_remove,omitempty"`
+	DiskBytes            int64                    `json:"disk_bytes"`
+	Engine               string                   `json:"engine"`
+
+	// Error Structured terminal error recorded on one multimodal engine or model.
+	Error              *LocalMultimodalError `json:"error,omitempty"`
+	EstimatedDiskBytes int64                 `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes *int64                `json:"estimated_peak_bytes,omitempty"`
+	FileCount          *int                  `json:"file_count,omitempty"`
+	Format             string                `json:"format"`
+	Id                 string                `json:"id"`
+	Installed          bool                  `json:"installed"`
+
+	// Job Live progress of one active multimodal engine install or model download job.
+	Job       *LocalMultimodalJobStatus `json:"job,omitempty"`
+	LocalPath *string                   `json:"local_path,omitempty"`
+	Name      string                    `json:"name"`
+	Origin    LocalCustomModelOrigin    `json:"origin"`
+	RepoId    *string                   `json:"repo_id,omitempty"`
+	Source    *string                   `json:"source,omitempty"`
+	State     LocalCustomModelViewState `json:"state"`
+}
+
+// LocalCustomModelViewState defines model for LocalCustomModelView.State.
+type LocalCustomModelViewState string
+
+// LocalDshExtensionEntry One managed or catalog DeepSeek Harness extension entry.
+type LocalDshExtensionEntry struct {
+	AvailableVersion *string `json:"available_version,omitempty"`
+	CanUninstall     *bool   `json:"can_uninstall,omitempty"`
+
+	// Category Extension tier: builtin | connector | on_demand | custom | market.
+	Category         string    `json:"category"`
+	Description      *string   `json:"description,omitempty"`
+	DescriptionZh    *string   `json:"description_zh,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	EnginesDsh       *string   `json:"engines_dsh,omitempty"`
+	Experimental     *bool     `json:"experimental,omitempty"`
+	Icon             *string   `json:"icon,omitempty"`
+	Installed        bool      `json:"installed"`
+	InstalledVersion *string   `json:"installed_version,omitempty"`
+	LastProbeAt      *string   `json:"last_probe_at,omitempty"`
+	ManifestVersion  *int      `json:"manifest_version,omitempty"`
+	Official         *bool     `json:"official,omitempty"`
+	OverlapHint      *string   `json:"overlap_hint,omitempty"`
+	PackageName      string    `json:"package_name"`
+	Platforms        *[]string `json:"platforms,omitempty"`
+
+	// ProbeStatus Self-check status: unknown | passed | failed.
+	ProbeStatus        *string `json:"probe_status,omitempty"`
+	RollbackDiagnostic *string `json:"rollback_diagnostic,omitempty"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	SourceCommit       *string `json:"source_commit,omitempty"`
+	SourceGitPath      *string `json:"source_git_path,omitempty"`
+	SourceGitUrl       *string `json:"source_git_url,omitempty"`
+	SourceRegistry     *string `json:"source_registry,omitempty"`
+	SourceType         *string `json:"source_type,omitempty"`
+
+	// Status Extension status: enabled | disabled | checking | rolled_back | incompatible | not_installed.
+	Status  string  `json:"status"`
+	Title   string  `json:"title"`
+	TitleZh *string `json:"title_zh,omitempty"`
+}
+
+// LocalDshExtensionInstallRequest Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment.
+type LocalDshExtensionInstallRequest struct {
+	ConfirmRisks *bool   `json:"confirm_risks,omitempty"`
+	GitCommit    *string `json:"git_commit,omitempty"`
+	GitPath      *string `json:"git_path,omitempty"`
+	GitUrl       *string `json:"git_url,omitempty"`
+	PackageName  *string `json:"package_name,omitempty"`
+	Registry     *string `json:"registry,omitempty"`
+
+	// SourceType Install source: official | npm | git | market.
+	SourceType *string `json:"source_type,omitempty"`
+	Spec       *string `json:"spec,omitempty"`
+	Version    *string `json:"version,omitempty"`
+}
+
+// LocalDshExtensionInstallResponse Outcome of installing a DeepSeek Harness extension, including startup check rollback details.
+type LocalDshExtensionInstallResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id      `json:"computer_id"`
+	Diagnostic  *string `json:"diagnostic,omitempty"`
+	Enabled     bool    `json:"enabled"`
+	Installed   bool    `json:"installed"`
+	PackageName string  `json:"package_name"`
+
+	// ProbeStatus Self-check outcome: passed | failed | skipped.
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionMcpServer Secret-redacted read-only MCP service provided by an enabled DeepSeek extension.
+type LocalDshExtensionMcpServer struct {
+	Enabled                bool    `json:"enabled"`
+	Endpoint               *string `json:"endpoint,omitempty"`
+	Name                   string  `json:"name"`
+	SourceExtension        string  `json:"source_extension"`
+	SourceExtensionTitle   *string `json:"source_extension_title,omitempty"`
+	SourceExtensionTitleZh *string `json:"source_extension_title_zh,omitempty"`
+	Transport              string  `json:"transport"`
+}
+
+// LocalDshExtensionProbeRequest Run an isolated startup self-check against the managed DeepSeek Harness environment.
+type LocalDshExtensionProbeRequest struct {
+	PackageName *string `json:"package_name,omitempty"`
+}
+
+// LocalDshExtensionProbeResponse Result of an isolated DeepSeek Harness extension self-check.
+type LocalDshExtensionProbeResponse struct {
+	BridgeFailureReason *string `json:"bridge_failure_reason,omitempty"`
+	BridgeVerified      *bool   `json:"bridge_verified,omitempty"`
+	BridgeVersion       *string `json:"bridge_version,omitempty"`
+	CheckedAt           string  `json:"checked_at"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id      `json:"computer_id"`
+	Diagnostic             *string `json:"diagnostic,omitempty"`
+	DurationMs             int     `json:"duration_ms"`
+	Passed                 bool    `json:"passed"`
+	ReadOnlyBridgeVerified *bool   `json:"read_only_bridge_verified,omitempty"`
+	ReasonCode             *string `json:"reason_code,omitempty"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionSkill Read-only Skill provided by an enabled DeepSeek extension.
+type LocalDshExtensionSkill struct {
+	Description            *string `json:"description,omitempty"`
+	Name                   string  `json:"name"`
+	SourceExtension        string  `json:"source_extension"`
+	SourceExtensionTitle   *string `json:"source_extension_title,omitempty"`
+	SourceExtensionTitleZh *string `json:"source_extension_title_zh,omitempty"`
+}
+
+// LocalDshExtensionToggleRequest Enable or disable one DeepSeek Harness extension in the isolated managed environment.
+type LocalDshExtensionToggleRequest struct {
+	Enabled     bool   `json:"enabled"`
+	PackageName string `json:"package_name"`
+}
+
+// LocalDshExtensionToggleResponse Outcome of enabling or disabling a DeepSeek Harness extension, including startup check rollback details.
+type LocalDshExtensionToggleResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id      `json:"computer_id"`
+	Diagnostic  *string `json:"diagnostic,omitempty"`
+	Enabled     bool    `json:"enabled"`
+	PackageName string  `json:"package_name"`
+
+	// ProbeStatus Self-check outcome: passed | failed | skipped.
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionUninstallRequest Remove a non-core installed DeepSeek Harness extension.
+type LocalDshExtensionUninstallRequest struct {
+	PackageName string `json:"package_name"`
+}
+
+// LocalDshExtensionUninstallResponse Outcome of removing a DeepSeek Harness extension.
+type LocalDshExtensionUninstallResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id     `json:"computer_id"`
+	PackageName string `json:"package_name"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot    *LocalDshExtensionsView `json:"snapshot,omitempty"`
+	Uninstalled bool                    `json:"uninstalled"`
+}
+
+// LocalDshExtensionsView Managed DeepSeek Harness extensions view for an owned Local Computer.
+type LocalDshExtensionsView struct {
+	AllowHostPlugins  *bool                     `json:"allow_host_plugins,omitempty"`
+	BridgeReady       *bool                     `json:"bridge_ready,omitempty"`
+	BuiltinExtensions *[]LocalDshExtensionEntry `json:"builtin_extensions,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId          Id                        `json:"computer_id"`
+	ConnectorExtensions *[]LocalDshExtensionEntry `json:"connector_extensions,omitempty"`
+	DshInstalled        *bool                     `json:"dsh_installed,omitempty"`
+	DshVersion          *string                   `json:"dsh_version,omitempty"`
+	InstalledExtensions *[]LocalDshExtensionEntry `json:"installed_extensions,omitempty"`
+	ManagedProfileReady *bool                     `json:"managed_profile_ready,omitempty"`
+
+	// MarketIndex Validated DeepSeek extension catalog index summary.
+	MarketIndex             *LocalDshMarketIndexSummary   `json:"market_index,omitempty"`
+	McpServers              *[]LocalDshExtensionMcpServer `json:"mcp_servers,omitempty"`
+	Online                  bool                          `json:"online"`
+	PackageManagerAvailable *bool                         `json:"package_manager_available,omitempty"`
+	ReadOnlySweepEnforced   *bool                         `json:"read_only_sweep_enforced,omitempty"`
+	Skills                  *[]LocalDshExtensionSkill     `json:"skills,omitempty"`
+	Unsupported             *bool                         `json:"unsupported,omitempty"`
+	UpdatedAt               *string                       `json:"updated_at,omitempty"`
+}
+
+// LocalDshMarketIndexSummary Validated DeepSeek extension catalog index summary.
+type LocalDshMarketIndexSummary struct {
+	Description   *string                  `json:"description,omitempty"`
+	DescriptionZh *string                  `json:"description_zh,omitempty"`
+	IndexUrl      string                   `json:"index_url"`
+	PluginCount   int                      `json:"plugin_count"`
+	Plugins       []LocalDshExtensionEntry `json:"plugins"`
+	RefreshedAt   string                   `json:"refreshed_at"`
+	Title         string                   `json:"title"`
+	TitleZh       *string                  `json:"title_zh,omitempty"`
+}
+
+// LocalDshMarketRefreshRequest Refresh and validate an online DeepSeek extension catalog index.
+type LocalDshMarketRefreshRequest struct {
+	IndexUrl string `json:"index_url"`
+}
+
+// LocalDshMarketRefreshResponse Validated catalog index and updated DeepSeek extensions snapshot.
+type LocalDshMarketRefreshResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// MarketIndex Validated DeepSeek extension catalog index summary.
+	MarketIndex *LocalDshMarketIndexSummary `json:"market_index,omitempty"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshSettingsUpdateRequest Request body to toggle host DeepSeek Harness extension reuse on a Local Computer.
+type LocalDshSettingsUpdateRequest struct {
+	AllowHostPlugins bool `json:"allow_host_plugins"`
+}
+
+// LocalDshSettingsView DeepSeek Harness extension isolation preference for a Local Computer.
+type LocalDshSettingsView struct {
+	// AllowHostPlugins Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed.
+	AllowHostPlugins *bool `json:"allow_host_plugins,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
 // LocalGatewayFallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
 type LocalGatewayFallbackPolicy string
 
@@ -27062,17 +27771,18 @@ type LocalModelsHubSearchResponse struct {
 	Arch string `json:"arch"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId       Id                                 `json:"computer_id"`
-	Format           LocalModelsHubSearchResponseFormat `json:"format"`
-	Hub              LocalModelsHubSearchResponseHub    `json:"hub"`
-	MemoryBudget     *HubSearchMemoryBudget             `json:"memory_budget,omitempty"`
-	Online           bool                               `json:"online"`
-	Platform         string                             `json:"platform"`
-	Query            string                             `json:"query"`
-	Results          []HubSearchResult                  `json:"results"`
-	Supported        bool                               `json:"supported"`
-	SupportedFormats []string                           `json:"supported_formats"`
-	Warnings         []HubSearchWarning                 `json:"warnings"`
+	ComputerId       Id                                    `json:"computer_id"`
+	Format           LocalModelsHubSearchResponseFormat    `json:"format"`
+	Hub              LocalModelsHubSearchResponseHub       `json:"hub"`
+	MemoryBudget     *HubSearchMemoryBudget                `json:"memory_budget,omitempty"`
+	Modality         *LocalModelsHubSearchResponseModality `json:"modality,omitempty"`
+	Online           bool                                  `json:"online"`
+	Platform         string                                `json:"platform"`
+	Query            string                                `json:"query"`
+	Results          []HubSearchResult                     `json:"results"`
+	Supported        bool                                  `json:"supported"`
+	SupportedFormats []string                              `json:"supported_formats"`
+	Warnings         []HubSearchWarning                    `json:"warnings"`
 }
 
 // LocalModelsHubSearchResponseFormat defines model for LocalModelsHubSearchResponse.Format.
@@ -27080,6 +27790,9 @@ type LocalModelsHubSearchResponseFormat string
 
 // LocalModelsHubSearchResponseHub defines model for LocalModelsHubSearchResponse.Hub.
 type LocalModelsHubSearchResponseHub string
+
+// LocalModelsHubSearchResponseModality defines model for LocalModelsHubSearchResponse.Modality.
+type LocalModelsHubSearchResponseModality string
 
 // LocalModelsKitChannel Release channel selected for a localmodels kit check or update.
 type LocalModelsKitChannel string
@@ -27278,16 +27991,22 @@ type LocalMultimodalActionResponse struct {
 
 // LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
 type LocalMultimodalArbiterStatus struct {
-	ActiveLeases          int       `json:"active_leases"`
-	ActiveMultimodalBytes int64     `json:"active_multimodal_bytes"`
-	ExclusiveActive       bool      `json:"exclusive_active"`
-	HostTotalMemoryBytes  int64     `json:"host_total_memory_bytes"`
-	LoadedLlmBytes        int64     `json:"loaded_llm_bytes"`
-	PinnedBytes           int64     `json:"pinned_bytes"`
-	QueuedWaiters         int       `json:"queued_waiters"`
-	SafeBudgetBytes       int64     `json:"safe_budget_bytes"`
-	YieldedModels         *[]string `json:"yielded_models,omitempty"`
-	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
+	ActiveLeases            int       `json:"active_leases"`
+	ActiveModality          *string   `json:"active_modality,omitempty"`
+	ActiveMultimodalBytes   int64     `json:"active_multimodal_bytes"`
+	AudioActiveModels       *[]string `json:"audio_active_models,omitempty"`
+	AudioResidentBytes      *int64    `json:"audio_resident_bytes,omitempty"`
+	ExclusiveActive         bool      `json:"exclusive_active"`
+	HostTotalMemoryBytes    int64     `json:"host_total_memory_bytes"`
+	LoadedLlmBytes          int64     `json:"loaded_llm_bytes"`
+	OnnxActiveModels        *[]string `json:"onnx_active_models,omitempty"`
+	OnnxResidentBytes       *int64    `json:"onnx_resident_bytes,omitempty"`
+	PinnedBytes             int64     `json:"pinned_bytes"`
+	QueuedWaiters           int       `json:"queued_waiters"`
+	ResidentMemoryEstimated *bool     `json:"resident_memory_estimated,omitempty"`
+	SafeBudgetBytes         int64     `json:"safe_budget_bytes"`
+	YieldedModels           *[]string `json:"yielded_models,omitempty"`
+	YieldedToModality       *string   `json:"yielded_to_modality,omitempty"`
 }
 
 // LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
@@ -27426,8 +28145,9 @@ type LocalMultimodalStatusView struct {
 	Available bool                          `json:"available"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId Id                           `json:"computer_id"`
-	Engines    *[]LocalMultimodalEngineView `json:"engines,omitempty"`
+	ComputerId   Id                           `json:"computer_id"`
+	CustomModels *[]LocalCustomModelView      `json:"custom_models,omitempty"`
+	Engines      *[]LocalMultimodalEngineView `json:"engines,omitempty"`
 
 	// Image Live local mflux image generation engine status.
 	Image               *LocalMultimodalImageStatus `json:"image,omitempty"`
@@ -27794,8 +28514,14 @@ type LocalSpeechRuntime struct {
 	RequestedDevice      LocalSpeechRequestedDevice `json:"requested_device"`
 	Running              bool                       `json:"running"`
 	State                LocalSpeechRuntimeState    `json:"state"`
-	VramUsedBytes        int64                      `json:"vram_used_bytes"`
+
+	// VadDetector Active voice activity detector reported by the live voice runtime when detected.
+	VadDetector   *LocalSpeechRuntimeVadDetector `json:"vad_detector,omitempty"`
+	VramUsedBytes int64                          `json:"vram_used_bytes"`
 }
+
+// LocalSpeechRuntimeVadDetector Active voice activity detector reported by the live voice runtime when detected.
+type LocalSpeechRuntimeVadDetector string
 
 // LocalSpeechRuntimeState defines model for LocalSpeechRuntimeState.
 type LocalSpeechRuntimeState string
@@ -28302,7 +29028,8 @@ type Message struct {
 	RawMessage string `json:"raw_message"`
 
 	// Reactions Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions.
-	Reactions *[]MessageReaction `json:"reactions,omitempty"`
+	Reactions      *[]MessageReaction     `json:"reactions,omitempty"`
+	ReplyTelemetry *MessageReplyTelemetry `json:"reply_telemetry,omitempty"`
 
 	// ReplyToMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ReplyToMessageId *Id `json:"reply_to_message_id,omitempty"`
@@ -28621,6 +29348,39 @@ type MessageReactionsChangedPayload struct {
 	Reactions []MessageReaction `json:"reactions"`
 }
 
+// MessageReplyTelemetry defines model for MessageReplyTelemetry.
+type MessageReplyTelemetry struct {
+	CacheHitRatio    *float64                          `json:"cache_hit_ratio,omitempty"`
+	CacheReadTokens  *int64                            `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int64                            `json:"cache_write_tokens,omitempty"`
+	DecodeMs         *int64                            `json:"decode_ms,omitempty"`
+	DurationMs       *int64                            `json:"duration_ms,omitempty"`
+	Engine           *string                           `json:"engine,omitempty"`
+	Final            *bool                             `json:"final,omitempty"`
+	Granularity      *MessageReplyTelemetryGranularity `json:"granularity,omitempty"`
+	InputTokens      *int64                            `json:"input_tokens,omitempty"`
+	IsLocal          *bool                             `json:"is_local,omitempty"`
+	Model            *string                           `json:"model,omitempty"`
+	OutputTokens     *int64                            `json:"output_tokens,omitempty"`
+	ReasoningTokens  *int64                            `json:"reasoning_tokens,omitempty"`
+	RunId            *string                           `json:"run_id,omitempty"`
+	RuntimeType      *string                           `json:"runtime_type,omitempty"`
+	StepCount        *int32                            `json:"step_count,omitempty"`
+	TokensPerSecond  *float64                          `json:"tokens_per_second,omitempty"`
+	ToolCount        *int32                            `json:"tool_count,omitempty"`
+	TotalTokens      *int64                            `json:"total_tokens,omitempty"`
+
+	// TruncatedReason Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+	TruncatedReason *MessageReplyTelemetryTruncatedReason `json:"truncated_reason,omitempty"`
+	TtftMs          *int64                                `json:"ttft_ms,omitempty"`
+}
+
+// MessageReplyTelemetryGranularity defines model for MessageReplyTelemetry.Granularity.
+type MessageReplyTelemetryGranularity string
+
+// MessageReplyTelemetryTruncatedReason Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+type MessageReplyTelemetryTruncatedReason string
+
 // MessageSearchHit defines model for MessageSearchHit.
 type MessageSearchHit struct {
 	Message Message           `json:"message"`
@@ -28809,6 +29569,9 @@ type ModelSourceRuntime string
 type ModelSourceStatus struct {
 	// Byok Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
 	Byok ByokSummary `json:"byok"`
+
+	// ByokDisplayNameSupported Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe.
+	ByokDisplayNameSupported *bool `json:"byok_display_name_supported,omitempty"`
 
 	// DirectPi True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated.
 	DirectPi   *bool   `json:"direct_pi,omitempty"`
@@ -29014,7 +29777,10 @@ type NeedsYouInboxTrackingItem struct {
 	Id      Id                            `json:"id"`
 	Kind    NeedsYouInboxTrackingItemKind `json:"kind"`
 	Overdue bool                          `json:"overdue"`
-	Snoozed bool                          `json:"snoozed"`
+
+	// Revision Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+	Revision *int64 `json:"revision,omitempty"`
+	Snoozed  bool   `json:"snoozed"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
@@ -33127,6 +33893,7 @@ type SystemModelRouteEffective struct {
 	LocalRuntimeType       LocalRuntimeType                `json:"local_runtime_type"`
 	RuntimeModel           *string                         `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort     `json:"runtime_reasoning_effort,omitempty"`
+	RuntimeTemperature     *float64                        `json:"runtime_temperature,omitempty"`
 
 	// Source Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
 	Source SystemModelRouteSource `json:"source"`
@@ -33164,6 +33931,9 @@ type SystemModelRouteOverride struct {
 	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // SystemModelRoutePresetKind Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
@@ -34948,6 +35718,9 @@ type UpdateSystemModelRouteRequest struct {
 	Mode                   SystemModelRouteMode        `json:"mode"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // UpdateTeamBotRequest defines model for UpdateTeamBotRequest.
@@ -37919,12 +38692,18 @@ type GetLocalComputerLocalGatewayParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
+// RemoveLocalComputerCustomModelParams defines parameters for RemoveLocalComputerCustomModel.
+type RemoveLocalComputerCustomModelParams struct {
+	Cancel *bool `form:"cancel,omitempty" json:"cancel,omitempty"`
+}
+
 // SearchLocalModelsHubParams defines parameters for SearchLocalModelsHub.
 type SearchLocalModelsHubParams struct {
-	Q      *string                           `form:"q,omitempty" json:"q,omitempty"`
-	Hub    *SearchLocalModelsHubParamsHub    `form:"hub,omitempty" json:"hub,omitempty"`
-	Format *SearchLocalModelsHubParamsFormat `form:"format,omitempty" json:"format,omitempty"`
-	Limit  *int                              `form:"limit,omitempty" json:"limit,omitempty"`
+	Q        *string                             `form:"q,omitempty" json:"q,omitempty"`
+	Hub      *SearchLocalModelsHubParamsHub      `form:"hub,omitempty" json:"hub,omitempty"`
+	Format   *SearchLocalModelsHubParamsFormat   `form:"format,omitempty" json:"format,omitempty"`
+	Modality *SearchLocalModelsHubParamsModality `form:"modality,omitempty" json:"modality,omitempty"`
+	Limit    *int                                `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // SearchLocalModelsHubParamsHub defines parameters for SearchLocalModelsHub.
@@ -37932,6 +38711,9 @@ type SearchLocalModelsHubParamsHub string
 
 // SearchLocalModelsHubParamsFormat defines parameters for SearchLocalModelsHub.
 type SearchLocalModelsHubParamsFormat string
+
+// SearchLocalModelsHubParamsModality defines parameters for SearchLocalModelsHub.
+type SearchLocalModelsHubParamsModality string
 
 // ImportLocalSkillParams defines parameters for ImportLocalSkill.
 type ImportLocalSkillParams struct {
@@ -38935,6 +39717,24 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 
+// InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
+type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest
+
+// RefreshLocalComputerDshMarketJSONRequestBody defines body for RefreshLocalComputerDshMarket for application/json ContentType.
+type RefreshLocalComputerDshMarketJSONRequestBody = LocalDshMarketRefreshRequest
+
+// ProbeLocalComputerDshExtensionsJSONRequestBody defines body for ProbeLocalComputerDshExtensions for application/json ContentType.
+type ProbeLocalComputerDshExtensionsJSONRequestBody = LocalDshExtensionProbeRequest
+
+// ToggleLocalComputerDshExtensionJSONRequestBody defines body for ToggleLocalComputerDshExtension for application/json ContentType.
+type ToggleLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionToggleRequest
+
+// UninstallLocalComputerDshExtensionJSONRequestBody defines body for UninstallLocalComputerDshExtension for application/json ContentType.
+type UninstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionUninstallRequest
+
+// SetLocalComputerDshSettingsJSONRequestBody defines body for SetLocalComputerDshSettings for application/json ContentType.
+type SetLocalComputerDshSettingsJSONRequestBody = LocalDshSettingsUpdateRequest
+
 // StartLocalComputerBenchmarkRunJSONRequestBody defines body for StartLocalComputerBenchmarkRun for application/json ContentType.
 type StartLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkStartRequest
 
@@ -38958,6 +39758,12 @@ type RollbackLocalHealthTuningJSONRequestBody = RollbackLocalHealthTuningRequest
 
 // RunLocalHealthCheckupJSONRequestBody defines body for RunLocalHealthCheckup for application/json ContentType.
 type RunLocalHealthCheckupJSONRequestBody = RunLocalHealthCheckupRequest
+
+// InstallLocalComputerCustomModelJSONRequestBody defines body for InstallLocalComputerCustomModel for application/json ContentType.
+type InstallLocalComputerCustomModelJSONRequestBody = LocalCustomModelInstallRequest
+
+// ProbeLocalComputerCustomModelJSONRequestBody defines body for ProbeLocalComputerCustomModel for application/json ContentType.
+type ProbeLocalComputerCustomModelJSONRequestBody = LocalCustomModelProbeRequest
 
 // SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
 type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest

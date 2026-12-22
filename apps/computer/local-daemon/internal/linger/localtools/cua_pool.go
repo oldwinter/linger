@@ -117,6 +117,7 @@ func (c *cuaSession) closeAndPool() error {
 	if c.op != nil && c.op.manager != nil {
 		c.op.manager.clearComputerUseOperation(c.op)
 	}
+	c.unregisterSelfPID()
 	c.releaseWindowShare()
 	if c.isPooled() {
 		return nil

@@ -304,6 +304,29 @@ export const FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION = "0.84.0";
 // and close the connection.
 export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
 
+// The first release that decodes optional `temperature` (0.0-2.0) and
+// `max_tokens` (1-131072) on `execute:model_invoke`. Older Computers reject
+// unknown fields on model_invoke and close the connection, so they are omitted
+// for releases below this floor.
+export const FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION = "0.86.0";
+
+// Managed DeepSeek Harness extension control actions (`dsh_extensions_*`)
+// inside the isolated `linger-acp` profile. Gated by explicit post-welcome
+// Daemon capability advertisement (`dsh_extensions_supported`) rather than
+// daemon_version heuristics so older 0.86.0 Daemons never receive unknown
+// actions.
+const DSH_EXTENSIONS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
+  "dsh_extensions_list",
+  "dsh_extensions_set_enabled",
+  "dsh_extensions_install",
+  "dsh_extensions_uninstall",
+  "dsh_extensions_probe",
+  "dsh_extensions_refresh_market",
+]);
+
+export const isDshExtensionsControlAction = (action: string): boolean =>
+  DSH_EXTENSIONS_CONTROL_ACTIONS.has(action);
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -409,6 +432,13 @@ export const DEFAULT_LOCAL_RUNTIME_MODELS: LocalRuntimeModelCatalog = {
       allowedReasoningEffort: [],
     },
   ],
+  dsh: [
+    {
+      id: "dsh-default",
+      label: "DeepSeek Harness default",
+      allowedReasoningEffort: [],
+    },
+  ],
 };
 
 export interface LocalPlacementRequirement {
@@ -475,7 +505,9 @@ export interface LocalComputerManagement {
   streamLocalTts?(command: LocalTtsStreamCommand): Promise<LocalTtsStreamStart>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
-    readonly status?: ModelSourceStatus;
+    readonly status?: ModelSourceStatus & {
+      readonly byok_display_name_supported?: boolean;
+    };
     readonly testResult?: ByokTestResult;
     readonly modelList?: ByokModelList;
   }>;
@@ -1172,6 +1204,7 @@ export const runtimeModelCatalogForComputer = (
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ] as const) {
     const diagnostic = hello.runtime_diagnostics.find(
       ({ type }) => type === runtimeType,
@@ -1259,6 +1292,7 @@ export const validateRuntimeModelCatalog = (
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ] as const) {
     const models = catalog[runtimeType];
     const ids = new Set<string>();

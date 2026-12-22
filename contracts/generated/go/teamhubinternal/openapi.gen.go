@@ -395,6 +395,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCumulativeUsageSource.
+const (
+	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
+	AgentRuntimeCumulativeUsageSourceUsage       AgentRuntimeCumulativeUsageSource = "usage"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCumulativeUsageSource enum.
+func (e AgentRuntimeCumulativeUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeCumulativeUsageSourceContextUsed:
+		return true
+	case AgentRuntimeCumulativeUsageSourceUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -563,6 +581,7 @@ const (
 	AgentRuntimeLocalComputerRuntimesClaude      AgentRuntimeLocalComputerRuntimes = "claude"
 	AgentRuntimeLocalComputerRuntimesCodex       AgentRuntimeLocalComputerRuntimes = "codex"
 	AgentRuntimeLocalComputerRuntimesCursor      AgentRuntimeLocalComputerRuntimes = "cursor"
+	AgentRuntimeLocalComputerRuntimesDsh         AgentRuntimeLocalComputerRuntimes = "dsh"
 	AgentRuntimeLocalComputerRuntimesGemini      AgentRuntimeLocalComputerRuntimes = "gemini"
 	AgentRuntimeLocalComputerRuntimesHermes      AgentRuntimeLocalComputerRuntimes = "hermes"
 	AgentRuntimeLocalComputerRuntimesOpencode    AgentRuntimeLocalComputerRuntimes = "opencode"
@@ -579,6 +598,8 @@ func (e AgentRuntimeLocalComputerRuntimes) Valid() bool {
 	case AgentRuntimeLocalComputerRuntimesCodex:
 		return true
 	case AgentRuntimeLocalComputerRuntimesCursor:
+		return true
+	case AgentRuntimeLocalComputerRuntimesDsh:
 		return true
 	case AgentRuntimeLocalComputerRuntimesGemini:
 		return true
@@ -710,6 +731,21 @@ const (
 func (e AgentRuntimeSharedTaskScopeVersion) Valid() bool {
 	switch e {
 	case N1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeTruncatedReason.
+const (
+	MaxTokens AgentRuntimeTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTruncatedReason enum.
+func (e AgentRuntimeTruncatedReason) Valid() bool {
+	switch e {
+	case MaxTokens:
 		return true
 	default:
 		return false
@@ -902,6 +938,7 @@ const (
 	ConnectAgentRuntimeLocalComputerRequestRuntimesClaude      ConnectAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCodex       ConnectAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCursor      ConnectAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesDsh         ConnectAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesGemini      ConnectAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesHermes      ConnectAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesOpencode    ConnectAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -918,6 +955,8 @@ func (e ConnectAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true
@@ -2378,6 +2417,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -2394,6 +2434,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -2567,6 +2609,27 @@ func (e LocalSpeechRequestedDevice) Valid() bool {
 	case LocalSpeechRequestedDeviceCpu:
 		return true
 	case LocalSpeechRequestedDeviceGpu:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSpeechRuntimeVadDetector.
+const (
+	LocalSpeechVadDetectorRmsFallback LocalSpeechRuntimeVadDetector = "rms_fallback"
+	LocalSpeechVadDetectorSilero      LocalSpeechRuntimeVadDetector = "silero"
+	LocalSpeechVadDetectorUnknown     LocalSpeechRuntimeVadDetector = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalSpeechRuntimeVadDetector enum.
+func (e LocalSpeechRuntimeVadDetector) Valid() bool {
+	switch e {
+	case LocalSpeechVadDetectorRmsFallback:
+		return true
+	case LocalSpeechVadDetectorSilero:
+		return true
+	case LocalSpeechVadDetectorUnknown:
 		return true
 	default:
 		return false
@@ -3041,6 +3104,7 @@ const (
 	RuntimePermissionActionRuntimeClaude      RuntimePermissionActionRuntime = "claude"
 	RuntimePermissionActionRuntimeCodex       RuntimePermissionActionRuntime = "codex"
 	RuntimePermissionActionRuntimeCursor      RuntimePermissionActionRuntime = "cursor"
+	RuntimePermissionActionRuntimeDsh         RuntimePermissionActionRuntime = "dsh"
 	RuntimePermissionActionRuntimeGemini      RuntimePermissionActionRuntime = "gemini"
 	RuntimePermissionActionRuntimeHermes      RuntimePermissionActionRuntime = "hermes"
 	RuntimePermissionActionRuntimeOpencode    RuntimePermissionActionRuntime = "opencode"
@@ -3057,6 +3121,8 @@ func (e RuntimePermissionActionRuntime) Valid() bool {
 	case RuntimePermissionActionRuntimeCodex:
 		return true
 	case RuntimePermissionActionRuntimeCursor:
+		return true
+	case RuntimePermissionActionRuntimeDsh:
 		return true
 	case RuntimePermissionActionRuntimeGemini:
 		return true
@@ -3551,6 +3617,7 @@ const (
 	TouchAgentRuntimeLocalComputerRequestRuntimesClaude      TouchAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCodex       TouchAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCursor      TouchAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	TouchAgentRuntimeLocalComputerRequestRuntimesDsh         TouchAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	TouchAgentRuntimeLocalComputerRequestRuntimesGemini      TouchAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	TouchAgentRuntimeLocalComputerRequestRuntimesHermes      TouchAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	TouchAgentRuntimeLocalComputerRequestRuntimesOpencode    TouchAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -3567,6 +3634,8 @@ func (e TouchAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true
@@ -4723,6 +4792,9 @@ type AgentRuntimeContextRef2 struct {
 	Kind       string `json:"kind"`
 }
 
+// AgentRuntimeCumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+type AgentRuntimeCumulativeUsageSource string
+
 // AgentRuntimeDeletedResult defines model for AgentRuntimeDeletedResult.
 type AgentRuntimeDeletedResult struct {
 	Deleted bool `json:"deleted"`
@@ -5033,12 +5105,17 @@ type AgentRuntimeTaskWorktree struct {
 	Enabled    bool    `json:"enabled"`
 }
 
+// AgentRuntimeTruncatedReason defines model for AgentRuntimeTruncatedReason.
+type AgentRuntimeTruncatedReason string
+
 // AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 type AgentRuntimeTurnMetricsGranularity string
 
 // AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
 type AgentRuntimeTurnMetricsStep struct {
 	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	DecodeMs             *int64   `json:"decode_ms,omitempty"`
+	Engine               *string  `json:"engine,omitempty"`
 	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
@@ -5046,9 +5123,12 @@ type AgentRuntimeTurnMetricsStep struct {
 	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
 	Model             *string                            `json:"model,omitempty"`
+	PromptMs          *int64                             `json:"prompt_ms,omitempty"`
 	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
+	TruncatedReason   *AgentRuntimeTruncatedReason       `json:"truncated_reason,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -5063,14 +5143,20 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+
+	// CumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+	CumulativeUsageSource     *AgentRuntimeCumulativeUsageSource     `json:"cumulative_usage_source,omitempty"`
+	DecodeMs                  *int64                                 `json:"decode_ms,omitempty"`
+	Engine                    *string                                `json:"engine,omitempty"`
 	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
 	Final                     *bool                                  `json:"final,omitempty"`
 	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity      *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	IsLocal          *bool                               `json:"is_local,omitempty"`
 	KvDegradedReason *string                             `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio       *float64                            `json:"kv_hit_ratio,omitempty"`
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
@@ -5078,14 +5164,20 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
 	Model             *string                        `json:"model,omitempty"`
+	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
 	RequestCount      int32                          `json:"request_count"`
 	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
 	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
 	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
-	Type              string                         `json:"type"`
+
+	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
+	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
+	TruncatedReason    *AgentRuntimeTruncatedReason `json:"truncated_reason,omitempty"`
+	Type               string                       `json:"type"`
 }
 
 // AgentRuntimeWaitingContexts defines model for AgentRuntimeWaitingContexts.
@@ -6769,8 +6861,14 @@ type LocalSpeechRuntime struct {
 	RequestedDevice      LocalSpeechRequestedDevice `json:"requested_device"`
 	Running              bool                       `json:"running"`
 	State                LocalSpeechRuntimeState    `json:"state"`
-	VramUsedBytes        int64                      `json:"vram_used_bytes"`
+
+	// VadDetector Active voice activity detector reported by the live voice runtime when detected.
+	VadDetector   *LocalSpeechRuntimeVadDetector `json:"vad_detector,omitempty"`
+	VramUsedBytes int64                          `json:"vram_used_bytes"`
 }
+
+// LocalSpeechRuntimeVadDetector Active voice activity detector reported by the live voice runtime when detected.
+type LocalSpeechRuntimeVadDetector string
 
 // LocalSpeechRuntimeState defines model for LocalSpeechRuntimeState.
 type LocalSpeechRuntimeState string
@@ -7630,6 +7728,9 @@ type SystemModelRouteOverride struct {
 	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // TaskAttemptPolicyV1 defines model for TaskAttemptPolicyV1.

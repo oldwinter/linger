@@ -30,6 +30,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
 import { ComputeMeshSection } from "@/features/local-computer/compute-mesh-section";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
@@ -103,13 +104,13 @@ import {
   ChatVisionEmptyState,
   ChatVisionFilterBar,
   CustomModelsAnglePanel,
-  isVisionModelGroup,
   MultiAngleMultimodalPanel,
   OcrAnglePanel,
   useVoiceModelCounts,
   VoiceModelsOverviewCard,
   VoiceModelsUnifiedSection,
 } from "./multi-angle/multi-angle-sections";
+import { VadStatusCard } from "./multi-angle/vad-status-card";
 import { useAutoDownloadSource } from "./use-auto-download-source";
 import {
   MakeRoomDialog,
@@ -167,6 +168,7 @@ import {
   hostBlocker,
   joinList,
   loadCheck,
+  modelBaseName,
   modelEntries,
   poolFreeBytes,
   poolOf,
@@ -204,6 +206,21 @@ import {
   type ModelSourceStatus,
   type ModelSourceView,
 } from "./model-source-queries";
+import { EngineLogsPanel } from "./locmodel-ux-lingerx/engine-logs-panel";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import {
+  AllModelsQuickFilterBar,
+  filterGroupVariants,
+  FitsComputerEmptyState,
+  FitsComputerFilterChip,
+  isEntryMatchingFilters,
+  isGroupMatchingFilters,
+  pruneSelectedVariantsByGroup,
+  readPersistedFitsOnly,
+  resolveActiveVariantResolution,
+  writePersistedFitsOnly,
+} from "./locmodel-ux-lingerx/model-library-filters";
+import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
 
 const offlinePollIntervalMs = 5_000;
 
@@ -516,6 +533,7 @@ function ComputerModels({
   const view = query.data;
   const viewComputer = view?.computer;
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [logsPanelOpen, setLogsPanelOpen] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const reportedOffline = viewComputer
     ? viewComputer.status === "offline"
@@ -968,8 +986,10 @@ function ComputerModels({
                   canRecheck={canRecheck}
                   client={client}
                   computerId={computerId}
+                  logsOpen={logsPanelOpen}
                   onOpenDetails={() => setDialog({ kind: "advanced" })}
                   onRecheck={recheckMemory}
+                  onToggleLogs={() => setLogsPanelOpen((prev) => !prev)}
                   rechecking={refresh.isPending}
                   tenantId={tenantId}
                 />
@@ -1228,8 +1248,10 @@ function ComputerModels({
                 computer={computer}
                 dialog={dialog}
                 isLocalDesktop={isLocalDesktop}
+                logsPanelOpen={logsPanelOpen}
                 modelSourceUnavailable={modelSourceUnavailable}
                 offline={offline}
+                onCloseLogs={() => setLogsPanelOpen(false)}
                 onLocalModelIntent={() => triggerPiPrewarm("local")}
                 onRefresh={recheckMemory}
                 onSwitchToByok={status ? () => changeTab("byok") : undefined}
@@ -1327,8 +1349,10 @@ function Library({
   computer,
   dialog,
   isLocalDesktop = false,
+  logsPanelOpen = false,
   modelSourceUnavailable = false,
   offline: computerOffline,
+  onCloseLogs,
   onLocalModelIntent,
   onRefresh,
   onSwitchToByok,
@@ -1345,8 +1369,10 @@ function Library({
   computer?: InventoryComputer;
   dialog: Dialog | null;
   isLocalDesktop?: boolean;
+  logsPanelOpen?: boolean;
   modelSourceUnavailable?: boolean;
   offline: boolean;
+  onCloseLogs?: () => void;
   onLocalModelIntent?: () => void;
   onRefresh: () => void;
   onSwitchToByok?: () => void;
@@ -1453,6 +1479,23 @@ function Library({
   );
   const [selectedAngle, setSelectedAngle] = useState<LocalModelAngle>("all");
   const [visionOnly, setVisionOnly] = useState(false);
+  const [fitsComputerId, setFitsComputerId] = useState(computerId);
+  const [fitsOnly, setFitsOnly] = useState<boolean>(() =>
+    readPersistedFitsOnly(computerId),
+  );
+  const [selectedVariantByGroup, setSelectedVariantByGroup] = useState<
+    Record<string, string>
+  >({});
+  if (fitsComputerId !== computerId) {
+    setFitsComputerId(computerId);
+    setFitsOnly(readPersistedFitsOnly(computerId));
+    setSelectedVariantByGroup({});
+  }
+  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const activeFilterCriteria = {
+    fitsOnly,
+    visionOnly: applyVisionFilter,
+  };
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
@@ -1770,6 +1813,12 @@ function Library({
     dialog && "modelId" in dialog && dialog.modelId
       ? find(dialog.modelId)
       : undefined;
+  const dialogMakeRoomFilterBlocked =
+    dialog?.kind === "makeRoom" &&
+    Boolean(
+      dialogEntry &&
+      !isEntryMatchingFilters(dialogEntry, activeFilterCriteria, view),
+    );
   const dialogPool = dialogEntry
     ? poolOf(view, dialogEntry.model.pool)
     : undefined;
@@ -1798,7 +1847,25 @@ function Library({
     force = false,
   ) {
     if (!dialogEntry || dialog?.kind !== "makeRoom") return;
-    const modelId = dialogEntry.model.id;
+    // Re-verify target variant eligibility against the latest snapshot and
+    // active filters right before dispatching load/eviction so a stale dialog
+    // can never force-load an unfit variant after a snapshot refresh.
+    const latestEntry = find(dialogEntry.model.id);
+    if (
+      !latestEntry ||
+      !confirmable(latestEntry, "load") ||
+      !isEntryMatchingFilters(latestEntry, activeFilterCriteria, view)
+    ) {
+      setDialog(null);
+      showToast({
+        message: t(ux.makeRoomVariantNoLongerFitsToast, {
+          name: modelBaseName(dialogEntry.model),
+        }),
+        tone: "neutral",
+      });
+      return;
+    }
+    const modelId = latestEntry.model.id;
     const input: LocalModelActionInput = {
       action: "load",
       modelId,
@@ -1806,7 +1873,7 @@ function Library({
       ...(force ? { force } : {}),
     };
     completedSwitchKeyRef.current = null;
-    handoff.select(dialog.switchSource ? input : null, dialogEntry.model.name);
+    handoff.select(dialog.switchSource ? input : null, latestEntry.model.name);
     setPendingSwitch(
       !dialog.switchSource && canSwitchAgents && agentIds.length
         ? { agentIds, modelId }
@@ -1982,8 +2049,35 @@ function Library({
     t,
   );
 
+  const allGroupsForPruning = [
+    ...sections.myModels,
+    ...(sections.spotlight ? [sections.spotlight] : []),
+    ...sections.market,
+    ...sections.blocked,
+  ];
+  // Immediately prune stale or disqualified variant selections when a snapshot
+  // refreshes or filters tighten so expired variants can never resurrect.
+  const prunedSelectedVariants = pruneSelectedVariantsByGroup(
+    selectedVariantByGroup,
+    allGroupsForPruning,
+    activeFilterCriteria,
+    view,
+  );
+  if (
+    Object.keys(prunedSelectedVariants).length !==
+    Object.keys(selectedVariantByGroup).length
+  ) {
+    setSelectedVariantByGroup(prunedSelectedVariants);
+  }
+
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
-    const entry = group.defaultEntry;
+    const rowVariants = filterGroupVariants(group, activeFilterCriteria, view);
+    const { autoSwitchedForFit, entry } = resolveActiveVariantResolution(
+      group,
+      prunedSelectedVariants[group.key],
+      activeFilterCriteria,
+      view,
+    );
     const modelId = entry.model.id;
     const selectedForAgents = isModelSelected(entry);
     const canUseForAgents = canUseModelForAgents(entry);
@@ -1997,6 +2091,7 @@ function Library({
     return (
       <ModelRow
         assignableAgents={assignableAgents}
+        autoSwitchedForFit={autoSwitchedForFit}
         computer={computer}
         disabled={offline || readOnly || switching || busy(modelId)}
         entry={entry}
@@ -2008,6 +2103,17 @@ function Library({
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
         onRemove={() => setDialog({ kind: "remove", modelId })}
+        onSelectVariant={(nextModelId) => {
+          if (
+            !rowVariants.some((variant) => variant.model.id === nextModelId)
+          ) {
+            return;
+          }
+          setSelectedVariantByGroup((prev) => ({
+            ...prev,
+            [group.key]: nextModelId,
+          }));
+        }}
         onToggle={() =>
           setExpandedKeys((current) => {
             const next = new Set(current);
@@ -2035,7 +2141,7 @@ function Library({
         switchingForAgents={switchingModelId === modelId}
         useReplacesStart={status?.direct_pi !== true}
         variantControls={variantControls}
-        variants={group.variants}
+        variants={rowVariants}
         view={view}
       />
     );
@@ -2074,7 +2180,33 @@ function Library({
     ...(spotlightNode && sections.spotlight ? [sections.spotlight] : []),
     ...marketGroups,
   ];
-  const visionGroupCount = allChatGroups.filter(isVisionModelGroup).length;
+  const chatFilterTotalCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(group, { fitsOnly, visionOnly: false }, view),
+  ).length;
+  const chatFilterVisionCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(group, { fitsOnly, visionOnly: true }, view),
+  ).length;
+  const fitsGroupCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(
+      group,
+      { fitsOnly: true, visionOnly: applyVisionFilter },
+      view,
+    ),
+  ).length;
+  function handleChangeFitsOnly(next: boolean) {
+    writePersistedFitsOnly(computerId, next);
+    setFitsOnly(next);
+    if (next) {
+      setSelectedVariantByGroup((prev) =>
+        pruneSelectedVariantsByGroup(
+          prev,
+          allGroupsForPruning,
+          { fitsOnly: true, visionOnly: applyVisionFilter },
+          view,
+        ),
+      );
+    }
+  }
   const liveMultimodalModels = multimodalStatusQuery.data?.available
     ? (multimodalStatusQuery.data.models ?? [])
     : [];
@@ -2099,6 +2231,9 @@ function Library({
       : 1;
   const asrCount = voiceCounts.asrTotal ?? 0;
   const ttsCount = voiceCounts.ttsTotal ?? 0;
+  const liveCustomCount = multimodalStatusQuery.data?.available
+    ? (multimodalStatusQuery.data.custom_models?.length ?? 0)
+    : null;
   const angleCounts: LocalModelAngleCounts = {
     all:
       allChatGroups.length +
@@ -2106,10 +2241,11 @@ function Library({
       ttsCount +
       retrievalCount +
       ocrCount +
-      mediaCount,
+      mediaCount +
+      (liveCustomCount ?? 0),
     asr: voiceCounts.asrTotal,
     chat_vision: allChatGroups.length,
-    custom: null,
+    custom: liveCustomCount,
     media: mediaCount,
     ocr: ocrCount,
     retrieval: retrievalCount,
@@ -2122,24 +2258,32 @@ function Library({
       ((multimodalStatusQuery.data.engines?.length ?? 0) > 0 ||
         (multimodalStatusQuery.data.models?.length ?? 0) > 0),
     );
-  const filteredMyModels =
-    selectedAngle === "chat_vision" && visionOnly
-      ? sections.myModels.filter(isVisionModelGroup)
-      : sections.myModels;
-  const filteredMarketGroups =
-    selectedAngle === "chat_vision" && visionOnly
-      ? marketGroups.filter(isVisionModelGroup)
-      : marketGroups;
-  const filteredBlockedGroups =
-    selectedAngle === "chat_vision" && visionOnly
-      ? blockedGroups.filter(isVisionModelGroup)
-      : blockedGroups;
-  const filteredSpotlightNode =
-    selectedAngle === "chat_vision" && visionOnly
-      ? sections.spotlight && isVisionModelGroup(sections.spotlight)
-        ? spotlightNode
-        : null
-      : spotlightNode;
+  const matchesChatFilters = (group: ModelCardGroup) =>
+    isGroupMatchingFilters(group, activeFilterCriteria, view);
+  const failedEntryEligible = Boolean(
+    failedEntry &&
+    isEntryMatchingFilters(failedEntry, activeFilterCriteria, view),
+  );
+  const logsFailedModelId =
+    failedEntryEligible && failure
+      ? failure.modelId
+      : entries.find(
+          (item) =>
+            item.status === "failed" &&
+            isEntryMatchingFilters(item, activeFilterCriteria, view),
+        )?.model.id;
+  const filteredMyModels = sections.myModels.filter(matchesChatFilters);
+  const filteredMarketGroups = marketGroups.filter(matchesChatFilters);
+  const filteredBlockedGroups = fitsOnly
+    ? []
+    : blockedGroups.filter(matchesChatFilters);
+  const hasActiveChatFilter =
+    (selectedAngle === "chat_vision" && visionOnly) || fitsOnly;
+  const filteredSpotlightNode = hasActiveChatFilter
+    ? sections.spotlight && matchesChatFilters(sections.spotlight)
+      ? spotlightNode
+      : null
+    : spotlightNode;
   const showAllOverview = selectedAngle === "all";
   const showChatList =
     selectedAngle === "all" || selectedAngle === "chat_vision";
@@ -2232,6 +2376,18 @@ function Library({
               view={view}
             />
           ) : null}
+          <EngineLogsPanel
+            client={client}
+            computerId={computerId}
+            failedModelId={logsFailedModelId}
+            isLocalDesktop={isLocalDesktop}
+            offline={offline}
+            onClose={() => onCloseLogs?.()}
+            onResetComplete={onRefresh}
+            open={logsPanelOpen}
+            readOnly={readOnly}
+            tenantId={tenantId}
+          />
           {showAllOverview &&
           (storage.diskFreeBytes !== undefined ||
             storage.downloadedCount > 0) ? (
@@ -2409,6 +2565,14 @@ function Library({
                 />
               ) : null}
               {computerId ? (
+                <VadStatusCard
+                  compact
+                  computerId={computerId}
+                  offline={offline}
+                  tenantId={tenantId}
+                />
+              ) : null}
+              {computerId ? (
                 <LocalAiTopologyPanel
                   computerId={computerId}
                   liveMultimodalStatus={multimodalStatusQuery.data}
@@ -2491,6 +2655,7 @@ function Library({
           {selectedAngle === "custom" ? (
             <CustomModelsAnglePanel
               computerId={computerId}
+              offline={offline}
               onSwitchToByok={onSwitchToByok}
               readOnly={readOnly}
               tenantId={tenantId}
@@ -2520,39 +2685,62 @@ function Library({
                         : reason;
                     })()}
                   </span>
-                  {(failure.code === "LOCAL_MODEL_NO_ROOM" ||
-                    (failure.code === "LOCAL_MODEL_MEMORY_INSUFFICIENT" &&
-                      (failedEntry?.status === "idle" ||
-                        failedEntry?.status === "failed"))) &&
-                  failedEntry &&
-                  !offline &&
-                  !readOnly ? (
+                  {!offline && !readOnly ? (
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        disabled={busy(failure.modelId)}
-                        onClick={() => load(failedEntry)}
-                        size="compact"
-                        tone="secondary"
-                      >
-                        {t(commonMessages.retry)}
-                      </Button>
-                      {failure.refusal?.canForce === true ? (
-                        <Button
-                          disabled={busy(failure.modelId)}
-                          onClick={() =>
-                            act({
-                              action: "load",
-                              force: true,
-                              modelId: failure.modelId,
-                            })
-                          }
-                          size="compact"
-                          title={t(m.loadAnywayWarning)}
-                          tone="ghost"
-                        >
-                          {t(m.actionLoadAnyway)}
-                        </Button>
+                      {(failure.code === "LOCAL_MODEL_NO_ROOM" ||
+                        (failure.code === "LOCAL_MODEL_MEMORY_INSUFFICIENT" &&
+                          (failedEntry?.status === "idle" ||
+                            failedEntry?.status === "failed"))) &&
+                      failedEntry &&
+                      failedEntryEligible ? (
+                        <>
+                          <Button
+                            disabled={busy(failure.modelId)}
+                            onClick={() => load(failedEntry)}
+                            size="compact"
+                            tone="secondary"
+                          >
+                            {t(commonMessages.retry)}
+                          </Button>
+                          {failure.refusal?.canForce === true ? (
+                            <Button
+                              disabled={busy(failure.modelId)}
+                              onClick={() =>
+                                act({
+                                  action: "load",
+                                  force: true,
+                                  modelId: failure.modelId,
+                                })
+                              }
+                              size="compact"
+                              title={t(m.loadAnywayWarning)}
+                              tone="ghost"
+                            >
+                              {t(m.actionLoadAnyway)}
+                            </Button>
+                          ) : null}
+                        </>
                       ) : null}
+                      <ResetDefaultsActionButton
+                        client={client}
+                        computerId={computerId}
+                        disabled={busy(failure.modelId)}
+                        isLocalDesktop={isLocalDesktop}
+                        modelId={
+                          failedEntryEligible ? failure.modelId : undefined
+                        }
+                        onResetComplete={() => {
+                          setFailure(null);
+                          onRefresh();
+                        }}
+                        onRetryModel={
+                          failedEntryEligible && failedEntry
+                            ? () => load(failedEntry)
+                            : undefined
+                        }
+                        tenantId={tenantId}
+                        tone="subtle"
+                      />
                     </span>
                   ) : null}
                 </span>
@@ -2756,18 +2944,46 @@ function Library({
           ) : null}
           {showChatList ? (
             <>
-              {selectedAngle === "chat_vision" ? (
-                <ChatVisionFilterBar
-                  onChangeVisionOnly={setVisionOnly}
-                  totalCount={allChatGroups.length}
-                  visionCount={visionGroupCount}
-                  visionOnly={visionOnly}
-                />
+              {entries.length > 0 ? (
+                selectedAngle === "chat_vision" ? (
+                  <div className="mt-4 flex flex-wrap items-center gap-1.5 [&>[data-chat-vision-filter]]:mt-0">
+                    <ChatVisionFilterBar
+                      onChangeVisionOnly={setVisionOnly}
+                      totalCount={chatFilterTotalCount}
+                      visionCount={chatFilterVisionCount}
+                      visionOnly={visionOnly}
+                    />
+                    <FitsComputerFilterChip
+                      active={fitsOnly}
+                      count={fitsGroupCount}
+                      onToggle={() => handleChangeFitsOnly(!fitsOnly)}
+                    />
+                  </div>
+                ) : (
+                  <AllModelsQuickFilterBar
+                    fitsCount={fitsGroupCount}
+                    fitsOnly={fitsOnly}
+                    onChangeFitsOnly={handleChangeFitsOnly}
+                    totalCount={allChatGroups.length}
+                  />
+                )
               ) : null}
               {entries.length === 0 ? (
                 <EmptyState title={t(m.noModelsTitle)}>
                   {t(m.noModelsBody, { name })}
                 </EmptyState>
+              ) : fitsOnly &&
+                filteredMyModels.length === 0 &&
+                !filteredSpotlightNode &&
+                filteredMarketGroups.length === 0 &&
+                filteredBlockedGroups.length === 0 ? (
+                <FitsComputerEmptyState
+                  combinedWithVision={applyVisionFilter}
+                  onReset={() => {
+                    handleChangeFitsOnly(false);
+                    setVisionOnly(false);
+                  }}
+                />
               ) : selectedAngle === "chat_vision" &&
                 visionOnly &&
                 filteredMyModels.length === 0 &&
@@ -2851,7 +3067,38 @@ function Library({
       )}
 
       {dialog?.kind === "advanced" ? (
-        <AdvancedDialog onClose={() => setDialog(null)} view={view} />
+        <AdvancedDialog
+          footerSlot={
+            !readOnly ? (
+              <section className="rounded-2xl border border-border/70 bg-muted/30 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-xs font-medium text-foreground">
+                      {t(ux.resetDefaultsAdvancedTitle)}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {t(ux.resetDefaultsAdvancedDescription)}
+                    </p>
+                  </div>
+                  <ResetDefaultsActionButton
+                    client={client}
+                    computerId={computerId}
+                    disabled={offline}
+                    isLocalDesktop={isLocalDesktop}
+                    onResetComplete={() => {
+                      onRefresh();
+                      setDialog(null);
+                    }}
+                    tenantId={tenantId}
+                    tone="secondary"
+                  />
+                </div>
+              </section>
+            ) : undefined
+          }
+          onClose={() => setDialog(null)}
+          view={view}
+        />
       ) : null}
       {dialog?.kind === "updateDriver" ? (
         <UpdateDriverDialog
@@ -2868,8 +3115,15 @@ function Library({
       {dialogEntry && makeRoom ? (
         <MakeRoomDialog
           assignableAgents={canSwitchAgents ? assignableAgents : []}
+          blockedReason={
+            dialogMakeRoomFilterBlocked
+              ? t(ux.makeRoomVariantNoLongerFitsNotice)
+              : undefined
+          }
           check={makeRoom}
-          disabled={!confirmable(dialogEntry, "load")}
+          disabled={
+            !confirmable(dialogEntry, "load") || dialogMakeRoomFilterBlocked
+          }
           entry={dialogEntry}
           onClose={() => setDialog(null)}
           onConfirm={confirmLoad}

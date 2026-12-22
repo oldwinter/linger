@@ -1,0 +1,26 @@
+{
+  "deepseekHarness": {
+    "descIsolated": "默认在干净的隔离环境中运行 DeepSeek Harness，仅安全共享本机 Skill 与认证，不加载外部扩展，确保更稳定的对话与权限保护。",
+    "descLoading": "正在从这台电脑读取 DeepSeek Harness 扩展设置…",
+    "descOffline": "此电脑当前离线，暂无法确认本机 DeepSeek Harness 扩展复用状态。",
+    "descReusing": "已开启复用本机 DeepSeek 扩展，扩展会与助手同环境直接运行，不受工作区沙箱隔离。如出现启动异常或无法对话，请关闭此开关以恢复干净隔离模式。",
+    "descUnavailable": "暂时无法确认这台电脑当前的 DeepSeek Harness 扩展设置，请重试读取后再进行修改。",
+    "descriptionDsh": "DeepSeek 的编程 Agent",
+    "loadFailed": "读取这台电脑的 DeepSeek Harness 扩展设置失败，请重试。",
+    "manageExtensionsLink": "管理 DeepSeek 扩展能力",
+    "offlineHint": "此电脑离线，重新上线后将自动同步并允许调整扩展设置。",
+    "regionLabel": "DeepSeek Harness 扩展隔离",
+    "retryLoad": "重试读取",
+    "safetyHint": "提示：第三方扩展会与助手同环境直接运行，不受工作区沙箱隔离，可能影响连接稳定性；修改后将在下一次对话生效。",
+    "saveFailed": "保存 DeepSeek Harness 扩展设置失败，请稍后重试。",
+    "statusIsolated": "已隔离（默认）",
+    "statusLoading": "正在读取…",
+    "statusOffline": "离线（未确认）",
+    "statusReusing": "已复用本机扩展",
+    "statusSaving": "正在保存…",
+    "statusUnavailable": "读取失败",
+    "title": "DeepSeek Harness 扩展隔离",
+    "toggleAria": "允许复用本机 DeepSeek 扩展",
+    "toggleLabel": "允许复用本机 DeepSeek 扩展"
+  }
+}

@@ -61,12 +61,21 @@ interface RunnerOperationTargetBase {
   readonly workspaceGrantId: string;
   readonly request: RuntimeOperationRequest;
   /**
-   * Optional per-Run model override (for example from a fired Routine). Kept
-   * separate from `request.runtime` so placement fencing validates the Agent's
-   * placed primary model while RunnerOperations resolves and applies the
-   * override model on the wire OperationSpec.
+   * Optional per-Run runtime override (for example a heterogeneous Look Around
+   * read-only sweep routed onto another ready runtime on the same Computer).
+   * Kept separate from `request.runtime` so resident runner validation stays
+   * pinned to the Agent's placed primary runtime.
+   */
+  readonly runtimeOverride?: RuntimeConfig["type"];
+  /**
+   * Optional per-Run model override (for example from a fired Routine or Look
+   * Around route). Kept separate from `request.runtime` so placement fencing
+   * validates the Agent's placed primary model while RunnerOperations resolves
+   * and applies the override model on the wire OperationSpec.
    */
   readonly modelOverride?: string;
+  /** Optional reasoning effort override accompanying a custom route override. */
+  readonly reasoningEffortOverride?: string;
   readonly capacityPermit?: RunnerCapacityPermit;
   readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
   readonly antigravityModelRecoveryBudget?: AntigravityModelRecoveryBudget;

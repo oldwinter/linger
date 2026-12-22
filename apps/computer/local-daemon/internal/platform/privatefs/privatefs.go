@@ -3,6 +3,7 @@
 package privatefs
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -33,6 +34,19 @@ func ReadFile(path string, maximum int64) ([]byte, error) {
 // WriteFile publishes an owner-only file. Exclusive creation never replaces an
 // existing identity. Replacement occurs within a protected parent directory.
 func WriteFile(path string, data []byte, exclusive bool) error {
+	return WriteFileContext(context.Background(), path, data, exclusive)
+}
+
+// WriteFileContext publishes an owner-only file while re-checking ctx before
+// writing, after fsync/close, and before every atomic replacement attempt so an
+// expired request never publishes stale state to disk.
+func WriteFileContext(ctx context.Context, path string, data []byte, exclusive bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	parent := filepath.Dir(path)
 	if err := CheckPath(parent, "directory", false); errors.Is(err, os.ErrNotExist) {
 		if err := EnsureDir(parent); err != nil {
@@ -45,6 +59,9 @@ func WriteFile(path string, data []byte, exclusive bool) error {
 		if err := CheckPath(path, "file", true); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -66,11 +83,14 @@ func WriteFile(path string, data []byte, exclusive bool) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if exclusive {
 		// A hard-link publication would leave two names after a crash, which
 		// must remain unsafe for credential reads. Rename without replacement
 		// publishes one complete, single-link file or leaves the path absent.
 		return publishExclusive(temp, path)
 	}
-	return ReplaceFile(temp, path)
+	return ReplaceFileContext(ctx, temp, path)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
@@ -30,6 +31,10 @@ const serviceFeatureByokEndpoint = "byok_endpoint"
 // Older services reject unknown properties on those objects, so the Daemon
 // strips concurrency when absent and always omits it in runner.hello.
 const serviceFeatureByokConcurrency = "byok_concurrency"
+
+// serviceFeatureByokDisplayName in runner.welcome's service_features says the
+// Agent Service accepts optional UI-only display_name on ByokSummary.
+const serviceFeatureByokDisplayName = "byok_display_name"
 
 // serviceFeatureDirectPiModelSource in runner.welcome's service_features says
 // the Agent Service accepts direct_pi on ModelSourceStatus. Older services
@@ -176,6 +181,16 @@ const serviceFeaturePrestartRuntimeStages = "prestart_runtime_stages"
 // Agent Service accepts structured progress objects on activity.started and
 // activity.updated events (including the prefilling_context response phase).
 const serviceFeatureActivityProgress = "activity_progress"
+
+// serviceFeatureModelResponseTelemetry in runner.welcome's service_features
+// says the Agent Service accepts optional engine, native timing, and KV cache
+// telemetry fields on model.responded events.
+const serviceFeatureModelResponseTelemetry = "model_response_telemetry"
+
+// serviceFeatureModelResponseTruncation in runner.welcome's service_features
+// says the Agent Service accepts optional truncated_reason on model.responded
+// events.
+const serviceFeatureModelResponseTruncation = "model_response_truncation"
 
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome
@@ -372,6 +387,28 @@ func (d *Daemon) resolveLocalPiThinkingLevel(runtimeType, model, requested strin
 		return requested
 	}
 	return localmodels.ResolveLocalSpecThinkingLevel(piSpec, requested)
+}
+
+func (d *Daemon) piShouldDisableThinking(runtimeType, model, requestedEffort, resolvedEffort string) bool {
+	if runtimeType != "pi" {
+		return false
+	}
+	reqNone := strings.EqualFold(strings.TrimSpace(requestedEffort), "none") || strings.EqualFold(strings.TrimSpace(requestedEffort), "off")
+	resNone := strings.EqualFold(strings.TrimSpace(resolvedEffort), "none") || strings.EqualFold(strings.TrimSpace(resolvedEffort), "off")
+	if !reqNone && !resNone {
+		return false
+	}
+	normalized := localmodels.NormalizeLocalPiModel(model)
+	if normalized == "" || localmodels.IsByokRuntimeModel(normalized) {
+		return false
+	}
+	if specProvider, ok := d.localModels.(localModelPiSpecProvider); ok {
+		if piSpec, found := specProvider.PiSpecForModel(normalized); found {
+			return localmodels.LocalSpecUsesEnableThinkingDisable(piSpec)
+		}
+	}
+	return localmodels.IsLocalRuntimeModel(normalized) &&
+		localmodels.LocalModelSupportsEnableThinkingToggle(normalized, "", "")
 }
 
 func (d *Daemon) byokStreamingEffort(model string, nativeStructured bool) (string, int) {

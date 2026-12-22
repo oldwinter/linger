@@ -147,6 +147,8 @@ func TestContextViewFailureNamesWhetherARetryCanPass(t *testing.T) {
 		retryable bool
 	}{
 		{lingercontext.ErrInputDownloadUnavailable, "CONTEXT_VIEW_FAILED", true},
+		{lingercontext.ErrContextStorageBusy, "CONTEXT_VIEW_FAILED", true},
+		{lingercontext.ErrContextStorage, "CONTEXT_VIEW_FAILED", false},
 		{lingercontext.ErrProjectionRecoveryRequired, "CONTEXT_RECOVERY_REQUIRED", false},
 		{lingercontext.ErrSkillPackageUnavailable, "SKILL_PACKAGE_UNAVAILABLE", false},
 		{lingercontext.ErrContextConflict, "CONTEXT_VIEW_FAILED", false},
@@ -155,6 +157,12 @@ func TestContextViewFailureNamesWhetherARetryCanPass(t *testing.T) {
 		if failure["code"] != scenario.code || failure["retryable"] != scenario.retryable {
 			t.Fatalf("%v: failure=%v", scenario.err, failure)
 		}
+	}
+	if got := preAdmissionFailureReason(lingercontext.ErrContextStorageBusy, "ensure_failed"); got != "storage_busy" {
+		t.Fatalf("storage busy reason = %q, want storage_busy", got)
+	}
+	if got := preAdmissionFailureReason(lingercontext.ErrContextStorage, "ensure_failed"); got != "storage_failed" {
+		t.Fatalf("storage failed reason = %q, want storage_failed", got)
 	}
 }
 

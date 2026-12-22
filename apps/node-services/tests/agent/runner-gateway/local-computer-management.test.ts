@@ -34,6 +34,7 @@ describe("Local placement admission", () => {
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ])("keeps %s admission valid", (runtimeType) => {
     expect(parseLocalPlacement({ ...placement, runtimeType })).toEqual({
       ...placement,
@@ -43,27 +44,36 @@ describe("Local placement admission", () => {
 });
 
 describe("Local AI control wire contract", () => {
-  it.each(["local_media_status", "local_media_models", "local_media_manage"])(
-    "accepts %s in CapabilityLocalAiControl envelope",
-    (action) => {
-      const parsed = parseAgentToDaemonEnvelope({
-        type: "execute",
-        kind: "local_ai_control",
-        protocol_version: RUNNER_GATEWAY_PROTOCOL_VERSION,
-        command_id: "cmd-media-1",
-        runner_id: "computer-1",
-        tenant_id: "tenant-1",
-        owner_actor_id: "actor-1",
-        connection_epoch: 1,
-        expires_at: "2026-12-13T12:00:00.000Z",
-        action,
-      });
-      expect(parsed.type).toBe("execute");
-      if (parsed.type === "execute" && parsed.kind === "local_ai_control") {
-        expect(parsed.action).toBe(action);
-      } else {
-        throw new Error(`unexpected envelope: ${JSON.stringify(parsed)}`);
-      }
-    },
-  );
+  it.each([
+    "local_media_status",
+    "local_media_models",
+    "local_media_manage",
+    "dsh_settings_get",
+    "dsh_settings_set",
+    "dsh_extensions_list",
+    "dsh_extensions_set_enabled",
+    "dsh_extensions_install",
+    "dsh_extensions_uninstall",
+    "dsh_extensions_probe",
+    "dsh_extensions_refresh_market",
+  ])("accepts %s in CapabilityLocalAiControl envelope", (action) => {
+    const parsed = parseAgentToDaemonEnvelope({
+      type: "execute",
+      kind: "local_ai_control",
+      protocol_version: RUNNER_GATEWAY_PROTOCOL_VERSION,
+      command_id: "cmd-media-1",
+      runner_id: "computer-1",
+      tenant_id: "tenant-1",
+      owner_actor_id: "actor-1",
+      connection_epoch: 1,
+      expires_at: "2026-12-13T12:00:00.000Z",
+      action,
+    });
+    expect(parsed.type).toBe("execute");
+    if (parsed.type === "execute" && parsed.kind === "local_ai_control") {
+      expect(parsed.action).toBe(action);
+    } else {
+      throw new Error(`unexpected envelope: ${JSON.stringify(parsed)}`);
+    }
+  });
 });

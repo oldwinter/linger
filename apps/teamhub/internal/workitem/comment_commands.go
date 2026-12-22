@@ -98,6 +98,13 @@ func updateComment(ctx context.Context, command commentActorCommand, commentID, 
 	if err := touchAndCreateCommentActivity(ctx, command, commentID, "comment_edited"); err != nil {
 		return Result[Comment]{}, err
 	}
+	item, err := loadCommentWorkItem(ctx, command.queries, command.item.ID)
+	if err != nil {
+		return Result[Comment]{}, err
+	}
+	if err := appendChangedEvents(ctx, command.queries, item, command.actor.ID); err != nil {
+		return Result[Comment]{}, err
+	}
 	comment, err := loadComment(ctx, command.queries, record)
 	if err != nil {
 		return Result[Comment]{}, err
@@ -175,6 +182,13 @@ func deleteComment(ctx context.Context, command commentActorCommand, commentID, 
 		return Result[Comment]{}, err
 	}
 	if err := touchAndCreateCommentActivity(ctx, command, commentID, "comment_deleted"); err != nil {
+		return Result[Comment]{}, err
+	}
+	item, err := loadCommentWorkItem(ctx, command.queries, command.item.ID)
+	if err != nil {
+		return Result[Comment]{}, err
+	}
+	if err := appendChangedEvents(ctx, command.queries, item, command.actor.ID); err != nil {
 		return Result[Comment]{}, err
 	}
 	comment, err := loadComment(ctx, command.queries, record)

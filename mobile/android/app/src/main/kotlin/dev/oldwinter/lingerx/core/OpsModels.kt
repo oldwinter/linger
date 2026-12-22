@@ -963,7 +963,7 @@ data class ByokFormDraft(
 object OpsModelSourceHelper {
     val supportedRuntimes = listOf("pi", "claude", "codex")
     val supportedProtocols = listOf("openai-chat", "openai-responses", "anthropic")
-    val validRuntimes = setOf("pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes")
+    val validRuntimes = setOf("pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh")
 
     fun validRuntime(rt: String?): Boolean = rt?.trim() in validRuntimes
 

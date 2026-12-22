@@ -94,9 +94,12 @@ func claudeNewTurn(callerCtx, runCtx context.Context, proc *claudeProcess, runCa
 // claudePendingResponse is a model message streamed one frame per content
 // block, each frame repeating the message's usage so far.
 type claudePendingResponse struct {
-	id, model string
-	usage     *TokenCount
-	observed  time.Time
+	id, model  string
+	stopReason string
+	hasText    bool
+	hasToolUse bool
+	usage      *TokenCount
+	observed   time.Time
 }
 
 // claudeSyntheticModel names assistant messages the CLI writes itself, such
@@ -124,6 +127,19 @@ func (t *claudeTurn) noteMessage(agent string, message claudeMessage, observed t
 	if message.Model != "" {
 		pending.model = message.Model
 	}
+	if message.StopReason != "" {
+		pending.stopReason = message.StopReason
+	}
+	for _, block := range message.Content {
+		switch block.Type {
+		case "text":
+			if piHasVisibleText(block.Text) {
+				pending.hasText = true
+			}
+		case "tool_use", "server_tool_use":
+			pending.hasToolUse = true
+		}
+	}
 	if message.Usage != nil {
 		count := message.Usage.count()
 		pending.usage = &count
@@ -138,7 +154,10 @@ func (t *claudeTurn) flushResponse(agent string) {
 		return
 	}
 	delete(t.pending, agent)
-	response := ModelResponse{Model: pending.model, MessageID: pending.id}
+	response := ModelResponse{Model: pending.model, MessageID: pending.id, Engine: "claude"}
+	if agent == "" && pending.stopReason == "max_tokens" && !pending.hasToolUse && pending.hasText {
+		response.TruncatedReason = TruncatedReasonMaxTokens
+	}
 	if pending.usage != nil {
 		response.Usage = *pending.usage
 		if pending.model != "" {
@@ -287,6 +306,7 @@ type claudeFrame struct {
 	Request            json.RawMessage                 `json:"request"`
 	Response           json.RawMessage                 `json:"response"`
 	Result             string                          `json:"result"`
+	StopReason         string                          `json:"stop_reason"`
 	TerminalReason     string                          `json:"terminal_reason"`
 	IsError            bool                            `json:"is_error"`
 	Errors             []json.RawMessage               `json:"errors"`
@@ -320,11 +340,12 @@ type claudeLog struct {
 }
 
 type claudeMessage struct {
-	ID      string            `json:"id"`
-	Role    string            `json:"role"`
-	Model   string            `json:"model"`
-	Content []claudeBlock     `json:"content"`
-	Usage   *claudeTokenTally `json:"usage"`
+	ID         string            `json:"id"`
+	Role       string            `json:"role"`
+	Model      string            `json:"model"`
+	StopReason string            `json:"stop_reason"`
+	Content    []claudeBlock     `json:"content"`
+	Usage      *claudeTokenTally `json:"usage"`
 }
 
 type claudeBlock struct {
@@ -616,6 +637,11 @@ func (t *claudeTurn) handleResult(frame claudeFrame, observed time.Time) {
 		outcome = "failed"
 	}
 	t.resetPartial(outcome)
+	if !frame.IsError && (frame.StopReason == "max_tokens" || frame.TerminalReason == "max_tokens" || frame.TerminalReason == "max_output_tokens") {
+		if pending := t.pending[""]; pending != nil && pending.stopReason == "" {
+			pending.stopReason = "max_tokens"
+		}
+	}
 	t.flushResponses()
 	t.terminal = &frame
 	t.terminalAfterCancel = t.callerCtx.Err() != nil

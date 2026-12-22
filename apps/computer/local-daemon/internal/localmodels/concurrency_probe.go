@@ -3,6 +3,8 @@ package localmodels
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +29,11 @@ const (
 	concurrencyProbeSchema     = "linger.local-models-concurrency-probes/v1"
 	concurrencyProbeFileName   = "concurrency-probes.json"
 	concurrencyProbeTempPrefix = ".concurrency-probes-"
-	// concurrencyProbeVersion invalidates cached v1 entries written by older
+	// concurrencyProbeVersion invalidates cached entries written by older
 	// probe logic without changing the file schema.
-	concurrencyProbeVersion = uint64(2)
+	// v5 removes the sub-10ms noise-allowance cliff so short baselines (e.g.
+	// 9ms serialized) cannot falsely promote to concurrency 2.
+	concurrencyProbeVersion = uint64(5)
 
 	maxProbedConcurrency     = uint64(2)
 	maxLocalModelConcurrency = uint64(64) // Runner Gateway LocalModel.concurrency
@@ -41,8 +45,8 @@ const (
 	defaultProbeReadinessTimeout      = 10 * time.Second
 	defaultProbeReadinessPollInterval = 200 * time.Millisecond
 	defaultProbeBaselineTimeout       = 30 * time.Second
-	defaultProbeMaxSlowdownRatio      = 1.3
-	defaultProbeDeadlineRatio         = 1.5
+	defaultProbeMaxSlowdownRatio      = 1.6
+	defaultProbeDeadlineRatio         = 1.85
 	defaultProbeMinOverheadMargin     = 100 * time.Millisecond
 	defaultProbeNoiseAllowance        = 10 * time.Millisecond
 	defaultProbePromptWords           = 450
@@ -275,12 +279,13 @@ func (c *probeCache) writeLocked() {
 }
 
 type concurrencyProber struct {
-	cache        *probeCache
-	toolStateDir string
-	authLookup   func(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
-	client       *http.Client
-	cfg          probeConfig
-	now          func() time.Time
+	cache                 *probeCache
+	toolStateDir          string
+	authLookup            func(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
+	authLookupWithBinding func(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool)
+	client                *http.Client
+	cfg                   probeConfig
+	now                   func() time.Time
 }
 
 func newConcurrencyProber(cacheDir, toolStateDir string) *concurrencyProber {
@@ -304,16 +309,56 @@ func (p *concurrencyProber) currentTime() time.Time {
 }
 
 type deployRecord struct {
-	ID   string `json:"id"`
-	Plan *struct {
+	ID      string `json:"id"`
+	PiModel string `json:"pi_model"`
+	Plan    *struct {
 		Endpoint *struct {
-			BaseURL string `json:"base_url"`
-			Model   string `json:"model"`
+			BaseURL      string `json:"base_url"`
+			Model        string `json:"model"`
+			GatewayModel string `json:"gateway_model"`
+			PiModel      string `json:"pi_model"`
 		} `json:"endpoint"`
 		Service *struct {
 			DeployDir string `json:"deploy_dir"`
 		} `json:"service"`
 	} `json:"plan"`
+	Registration *struct {
+		PiModel string `json:"pi_model"`
+		Model   string `json:"model"`
+	} `json:"registration"`
+}
+
+func deployRecordMatchesModelAlias(rec deployRecord, modelID string) bool {
+	trimmedTarget := strings.TrimSpace(modelID)
+	if trimmedTarget == "" {
+		return false
+	}
+	if rec.ID != "" && rec.ID == trimmedTarget {
+		return true
+	}
+	if rec.PiModel != "" && rec.PiModel == trimmedTarget {
+		return true
+	}
+	if rec.Registration != nil {
+		if rec.Registration.PiModel != "" && rec.Registration.PiModel == trimmedTarget {
+			return true
+		}
+		if rec.Registration.Model != "" && rec.Registration.Model == trimmedTarget {
+			return true
+		}
+	}
+	if rec.Plan != nil && rec.Plan.Endpoint != nil {
+		if rec.Plan.Endpoint.PiModel != "" && rec.Plan.Endpoint.PiModel == trimmedTarget {
+			return true
+		}
+		if rec.Plan.Endpoint.GatewayModel != "" && rec.Plan.Endpoint.GatewayModel == trimmedTarget {
+			return true
+		}
+		if rec.Plan.Endpoint.Model != "" && rec.Plan.Endpoint.Model == trimmedTarget {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeModelFilename(id string) string {
@@ -321,14 +366,11 @@ func sanitizeModelFilename(id string) string {
 }
 
 // lookupDeployRecord scans <LOCALMODELS_STATE>/library/models/*.json and
-// returns the highest-ranked matching deploy record. When requireEndpointMatch
-// is true, only records whose endpoint shares the same loopback root as baseURL
-// are considered so credentials from another server are never returned.
-func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMatch bool) *deployRecord {
-	if toolStateDir == "" {
-		return nil
-	}
-	if requireEndpointMatch && strings.TrimSpace(baseURL) == "" {
+// returns the deploy record matching BOTH exact model ID/registered alias AND
+// normalized loopback endpoint root. Records on different endpoints or with
+// unrelated model IDs (including colliding sanitized filenames) are rejected.
+func lookupDeployRecord(toolStateDir, modelID, baseURL string) *deployRecord {
+	if toolStateDir == "" || strings.TrimSpace(modelID) == "" || strings.TrimSpace(baseURL) == "" {
 		return nil
 	}
 	modelsDir := filepath.Join(toolStateDir, "library", "models")
@@ -344,11 +386,6 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMa
 	}
 	sort.Strings(names)
 
-	sanitizedTarget := sanitizeModelFilename(modelID)
-	normalizedTargetURL := normalizeEndpointURL(baseURL)
-
-	var bestRecord *deployRecord
-	bestRank := 0
 	for _, name := range names {
 		path := filepath.Join(modelsDir, name)
 		info, err := os.Lstat(path)
@@ -363,62 +400,188 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMa
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
-		if requireEndpointMatch {
-			if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
-				continue
-			}
+		if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
+			continue
 		}
-		rank := 0
-		fileBase := strings.TrimSuffix(name, ".json")
-		switch {
-		case rec.ID != "" && rec.ID == modelID:
-			rank = 3
-		case fileBase == sanitizedTarget || (rec.ID != "" && sanitizeModelFilename(rec.ID) == sanitizedTarget):
-			rank = 2
-		case requireEndpointMatch:
-			rank = 1
-		case normalizedTargetURL != "" && rec.Plan != nil && rec.Plan.Endpoint != nil &&
-			normalizeEndpointURL(rec.Plan.Endpoint.BaseURL) == normalizedTargetURL:
-			rank = 1
+		if !deployRecordMatchesModelAlias(rec, modelID) {
+			continue
 		}
-		if rank > bestRank {
-			bestRank = rank
-			copied := rec
-			bestRecord = &copied
-			if bestRank == 3 {
-				break
-			}
-		}
+		copied := rec
+		return &copied
 	}
-	return bestRecord
+	return nil
 }
 
-func readDeployRecordAPIKey(rec *deployRecord) string {
+// deployRecordAuthPair returns the canonical (primary, pinned) key file pair
+// owned by a real deployment record's deploy_dir.
+func deployRecordAuthPair(rec *deployRecord) (primaryPath, pinnedPath string, ok bool) {
 	if rec == nil || rec.Plan == nil || rec.Plan.Service == nil {
-		return ""
+		return "", "", false
 	}
 	deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
 	if !isSafeAbsolutePath(deployDir) {
-		return ""
+		return "", "", false
 	}
-	return readTelemetryAPIKey(filepath.Join(deployDir, "api-key"))
+	return filepath.Clean(filepath.Join(deployDir, "api-key")),
+		filepath.Clean(filepath.Join(deployDir, ".pinned-api-key")),
+		true
 }
 
-// lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
-// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token.
-// Missing records or api-key files return empty credentials gracefully.
-func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+// deployRecordMatchesAuthPath reports whether keyPath belongs to the
+// primary/pinned key pair owned by rec (a real deployment record matching
+// modelID and baseURL).
+func deployRecordMatchesAuthPath(rec *deployRecord, keyPath string) bool {
+	if strings.TrimSpace(keyPath) == "" {
+		return false
+	}
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(rec)
+	if !ok {
+		return false
+	}
+	clean := filepath.Clean(keyPath)
+	return clean == primaryPath || clean == pinnedPath
+}
+
+func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) {
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(rec)
+	if !ok {
+		return "", ""
+	}
+	if key := readTelemetryAPIKey(primaryPath); key != "" {
+		return primaryPath, key
+	}
+	if key := readTelemetryAPIKey(pinnedPath); key != "" {
+		return pinnedPath, key
+	}
+	// Preserve the canonical primary path when both files are empty or missing
+	// so probeTarget stays deterministic across refreshes regardless of l.specs.
+	return primaryPath, ""
+}
+
+// lookupEndpointBoundDeployAuthWithPath resolves the deploy record's endpoint
+// model, bearer token, and cleaned key file path strictly bound to BOTH exact
+// model/registered alias AND normalized loopback endpoint root.
+func lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
 	requestModel = modelID
-	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, false)
+	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL)
 	if bestRecord == nil || bestRecord.Plan == nil {
-		return requestModel, ""
+		return requestModel, "", ""
 	}
 	if bestRecord.Plan.Endpoint != nil {
 		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
 			requestModel = m
 		}
 	}
-	return requestModel, readDeployRecordAPIKey(bestRecord)
+	keyPath, apiKey = readDeployRecordAPIKeyWithPath(bestRecord)
+	return requestModel, apiKey, keyPath
+}
+
+// lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
+// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token,
+// strictly requiring BOTH exact model/registered-alias and normalized endpoint
+// match so credentials from another port or model are never returned.
+func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
+}
+
+// lookupEndpointBoundDeployAuth resolves the deploy record API key strictly
+// bound to BOTH exact model/registered alias and normalized loopback endpoint root.
+func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
+}
+
+// hashProbeAPIKey computes a lightweight secret-free version token for the
+// exact resolved API key value so in-place writes to the actually selected key
+// file invalidate stale probeUnknown entries without reading sibling files.
+func hashProbeAPIKey(apiKey string) string {
+	if apiKey == "" {
+		return "empty"
+	}
+	sum := sha256.Sum256([]byte(apiKey))
+	return "key:" + hex.EncodeToString(sum[:8])
+}
+
+func lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
+	requestModel = modelID
+	trimmedModel := strings.TrimSpace(modelID)
+	if toolStateDir == "" || trimmedModel == "" || strings.TrimSpace(baseURL) == "" {
+		return requestModel, "", ""
+	}
+	index, ok := readRuntimeIndex(toolStateDir)
+	if !ok {
+		return requestModel, "", ""
+	}
+	var fallbackModel, fallbackEmptyPath string
+	for _, record := range index.models {
+		// Atomic same-layer endpoint + key + model/alias lookup: never inherit
+		// a key path, request model name, or alias across different endpoints.
+		binding, matched := record.resolveAuthBindingForEndpoint(baseURL, trimmedModel)
+		if !matched || binding.apiKeyFile == "" {
+			continue
+		}
+		resolvedModel := binding.requestModel
+		if resolvedModel == "" {
+			resolvedModel = modelID
+		}
+		if key := readTelemetryAPIKey(binding.apiKeyFile); key != "" {
+			return resolvedModel, key, binding.apiKeyFile
+		}
+		if fallbackEmptyPath == "" {
+			fallbackModel = resolvedModel
+			fallbackEmptyPath = binding.apiKeyFile
+		}
+	}
+	if fallbackEmptyPath != "" {
+		return fallbackModel, "", fallbackEmptyPath
+	}
+	return requestModel, "", ""
+}
+
+func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiKey, keyPath string) {
+	_, apiKey, keyPath = lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL)
+	return apiKey, keyPath
+}
+
+// verifyProbeDiskBinding checks whether expectedKeyPath still matches the
+// configured metadata key path for (modelID, baseURL), independent of whether
+// the key file is currently readable or non-empty:
+//   - Explicit runtime-index.json paths ALWAYS require strict path equality.
+//   - Primary/pinned (`api-key` <-> `.pinned-api-key`) equivalence is permitted
+//     ONLY when backed by a real deployment record matching (modelID, baseURL).
+func verifyProbeDiskBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
+	if toolStateDir == "" || strings.TrimSpace(expectedKeyPath) == "" {
+		return true
+	}
+	cleanExpected := filepath.Clean(expectedKeyPath)
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" {
+		return filepath.Clean(idxPath) == cleanExpected
+	}
+	deployRec := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	return deployRecordMatchesAuthPath(deployRec, cleanExpected)
+}
+
+// verifyProbeDeployBinding verifies a credential resolved from a deployment
+// record: the deploy record must still match (modelID, baseURL) and own
+// expectedKeyPath, and any explicit runtime-index entry for the same target
+// must either match expectedKeyPath strictly or point to that deploy record's
+// primary api-key (justifying fallback to its sibling .pinned-api-key).
+func verifyProbeDeployBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
+	if toolStateDir == "" || strings.TrimSpace(expectedKeyPath) == "" {
+		return true
+	}
+	cleanExpected := filepath.Clean(expectedKeyPath)
+	deployRec := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(deployRec)
+	if !ok || (cleanExpected != primaryPath && cleanExpected != pinnedPath) {
+		return false
+	}
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" {
+		cleanIdx := filepath.Clean(idxPath)
+		return cleanIdx == cleanExpected || (cleanIdx == primaryPath && cleanExpected == pinnedPath)
+	}
+	return true
 }
 
 func normalizeEndpointURL(raw string) string {
@@ -474,15 +637,24 @@ func parsePolyStrataStatusDoc(status map[string]any) polyStatusProbeResult {
 func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, baseURL string) (uint64, polyStatusProbeResult) {
 	// The managed endpoint is the OpenAI API base, which can already end in /v1.
 	root := strings.TrimSuffix(baseURL, "/v1")
-	var apiKey string
-	if index, ok := readRuntimeIndex(p.toolStateDir); ok {
-		if record, found := matchDiskModelByID(index.models, modelID); found &&
-			strings.TrimSuffix(normalizeEndpointURL(record.BaseURL), "/v1") == normalizeEndpointURL(root) {
-			apiKey = readTelemetryAPIKey(record.APIKeyFile)
-		}
-	}
+	apiKey, keyPath := lookupRuntimeIndexAuthWithPath(p.toolStateDir, modelID, baseURL)
+	fromDeploy := false
 	if apiKey == "" {
-		_, apiKey = lookupDeployAuth(p.toolStateDir, modelID, baseURL)
+		if deployRec := lookupDeployRecord(p.toolStateDir, modelID, baseURL); deployRec != nil {
+			deployPath, deployKey := readDeployRecordAPIKeyWithPath(deployRec)
+			primaryPath, pinnedPath, hasPair := deployRecordAuthPair(deployRec)
+			indexAllowed := keyPath == "" ||
+				filepath.Clean(keyPath) == filepath.Clean(deployPath) ||
+				(hasPair && filepath.Clean(keyPath) == primaryPath && filepath.Clean(deployPath) == pinnedPath)
+			if deployKey != "" && indexAllowed {
+				apiKey = deployKey
+				keyPath = deployPath
+				fromDeploy = true
+			} else if keyPath == "" {
+				keyPath = deployPath
+				fromDeploy = deployPath != ""
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
 	defer cancel()
@@ -495,6 +667,17 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	var opErr *net.OpError
 	if ctx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
 		return 0, statusInfo
+	}
+	if keyPath != "" {
+		var valid bool
+		if fromDeploy {
+			valid = verifyProbeDeployBinding(p.toolStateDir, modelID, baseURL, keyPath)
+		} else {
+			valid = verifyProbeDiskBinding(p.toolStateDir, modelID, baseURL, keyPath)
+		}
+		if !valid {
+			return 0, statusInfo
+		}
 	}
 	props, _ := p.readSlotsJSON(ctx, root+"/props", apiKey)
 	return extractLlamaPropsSlots(props, maxLocalModelConcurrency), statusInfo
@@ -610,21 +793,209 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 	return p.probeModel(ctx, wire.LocalModel{ID: modelID}, rawBaseURL, configured, p.cfg.promptWords)
 }
 
-func (p *concurrencyProber) resolveAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string) {
-	if p != nil && p.authLookup != nil {
+type probeAuthBinding struct {
+	requestModel string
+	apiKey       string
+	keyPath      string
+	fromCallback bool
+	fromIndex    bool
+	fromDeploy   bool
+}
+
+func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) probeAuthBinding {
+	var emptyCallback *probeAuthBinding
+	if p != nil && p.authLookupWithBinding != nil {
+		if reqModel, key, keyPath, ok := p.authLookupWithBinding(model, baseURL); ok {
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			b := probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       key,
+				keyPath:      keyPath,
+				fromCallback: true,
+			}
+			if key != "" {
+				return b
+			}
+			// Keep empty callback as fallback only; do NOT shadow valid
+			// same-endpoint index or deploy (.pinned-api-key) credentials.
+			emptyCallback = &b
+		}
+	} else if p != nil && p.authLookup != nil {
 		if reqModel, key, ok := p.authLookup(model, baseURL); ok {
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			return reqModel, key
+			b := probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       key,
+				fromCallback: true,
+			}
+			if key != "" {
+				return b
+			}
+			emptyCallback = &b
 		}
 	}
-	return lookupDeployAuth(p.toolStateDir, model.ID, baseURL)
+	// Check runtime-index.json (including atomic same-layer pi_spec.api_key_file)
+	// before legacy deploy records so first-load probes launched before l.specs is
+	// published — and empty PiSpec callbacks — resolve valid credentials cleanly.
+	// Explicit runtime-index paths ALWAYS require strict path equality against
+	// any callback path.
+	idxModel, idxKey, idxPath := lookupRuntimeIndexAuthWithModelAndPath(p.toolStateDir, model.ID, baseURL)
+	if idxKey != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || filepath.Clean(emptyCallback.keyPath) == filepath.Clean(idxPath)) {
+		reqModel := idxModel
+		if emptyCallback != nil && emptyCallback.requestModel != "" {
+			reqModel = emptyCallback.requestModel
+		}
+		return probeAuthBinding{
+			requestModel: reqModel,
+			apiKey:       idxKey,
+			keyPath:      idxPath,
+			fromIndex:    idxPath != "",
+		}
+	}
+	// Primary/pinned (`api-key` <-> `.pinned-api-key`) fallback is allowed ONLY
+	// when proven by a real deployment record matching BOTH model and endpoint,
+	// and never overrides an explicit non-primary runtime-index path.
+	deployRec := lookupDeployRecord(p.toolStateDir, model.ID, baseURL)
+	reqModel := model.ID
+	var deployKey, deployPath string
+	if deployRec != nil {
+		if deployRec.Plan != nil && deployRec.Plan.Endpoint != nil {
+			if m := strings.TrimSpace(deployRec.Plan.Endpoint.Model); m != "" {
+				reqModel = m
+			}
+		}
+		deployPath, deployKey = readDeployRecordAPIKeyWithPath(deployRec)
+	}
+	if deployKey != "" {
+		primaryPath, pinnedPath, hasPair := deployRecordAuthPair(deployRec)
+		callbackAllowed := emptyCallback == nil || emptyCallback.keyPath == "" || deployRecordMatchesAuthPath(deployRec, emptyCallback.keyPath)
+		indexAllowed := idxPath == "" ||
+			filepath.Clean(idxPath) == filepath.Clean(deployPath) ||
+			(hasPair && filepath.Clean(idxPath) == primaryPath && filepath.Clean(deployPath) == pinnedPath)
+		if callbackAllowed && indexAllowed {
+			if emptyCallback != nil && emptyCallback.requestModel != "" {
+				reqModel = emptyCallback.requestModel
+			}
+			return probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       deployKey,
+				keyPath:      deployPath,
+				fromDeploy:   deployPath != "",
+			}
+		}
+	}
+	if emptyCallback != nil {
+		if emptyCallback.keyPath == "" {
+			if idxPath != "" {
+				return probeAuthBinding{
+					requestModel: emptyCallback.requestModel,
+					apiKey:       "",
+					keyPath:      idxPath,
+					fromIndex:    true,
+				}
+			}
+			if deployPath != "" {
+				return probeAuthBinding{
+					requestModel: emptyCallback.requestModel,
+					apiKey:       "",
+					keyPath:      deployPath,
+					fromDeploy:   true,
+				}
+			}
+		}
+		return *emptyCallback
+	}
+	if idxPath != "" {
+		return probeAuthBinding{
+			requestModel: idxModel,
+			apiKey:       "",
+			keyPath:      idxPath,
+			fromIndex:    true,
+		}
+	}
+	return probeAuthBinding{
+		requestModel: reqModel,
+		apiKey:       "",
+		keyPath:      deployPath,
+		fromDeploy:   deployPath != "",
+	}
+}
+
+func hasDiskModelRegistry(toolStateDir string) bool {
+	if strings.TrimSpace(toolStateDir) == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(toolStateDir, "runtime-index.json")); err == nil {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(toolStateDir, "library", "models")); err == nil && info.IsDir() {
+		return true
+	}
+	return false
+}
+
+func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL string, binding probeAuthBinding) bool {
+	if binding.fromCallback {
+		if p != nil && p.authLookupWithBinding != nil {
+			reqModel, key, keyPath, ok := p.authLookupWithBinding(model, baseURL)
+			if !ok {
+				return false
+			}
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			cleanCurrent := ""
+			if strings.TrimSpace(keyPath) != "" {
+				cleanCurrent = filepath.Clean(keyPath)
+			}
+			cleanBound := ""
+			if strings.TrimSpace(binding.keyPath) != "" {
+				cleanBound = filepath.Clean(binding.keyPath)
+			}
+			if reqModel != binding.requestModel || cleanCurrent != cleanBound {
+				return false
+			}
+			if cleanCurrent == "" && key != binding.apiKey {
+				return false
+			}
+			if cleanBound != "" && p.toolStateDir != "" && hasDiskModelRegistry(p.toolStateDir) {
+				return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, cleanBound)
+			}
+			return true
+		}
+		if p != nil && p.authLookup != nil {
+			reqModel, key, ok := p.authLookup(model, baseURL)
+			if !ok {
+				return false
+			}
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			return reqModel == binding.requestModel && key == binding.apiKey
+		}
+		return true
+	}
+	if binding.fromIndex {
+		return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+	}
+	if binding.fromDeploy {
+		return verifyProbeDeployBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+	}
+	return true
 }
 
 func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (uint64, bool) {
+	detected, measured, _ := p.probeModelWithStatus(ctx, model, rawBaseURL, configured, promptWords)
+	return detected, measured
+}
+
+func (p *concurrencyProber) probeModelWithStatus(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (detected uint64, measured bool, bindingInvalidated bool) {
 	if configured <= 1 {
-		return 1, false
+		return 1, false, false
 	}
 	if promptWords <= 0 {
 		promptWords = p.cfg.promptWords
@@ -632,25 +1003,46 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 	baseURL, ok := parseLoopbackBaseURL(rawBaseURL)
 	if !ok {
 		slog.Warn("local_models.concurrency_probe_rejected_url", "model", model.ID)
-		return 0, false
+		return 0, false, false
 	}
-	requestModel, apiKey := p.resolveAuth(model, baseURL)
+	binding := p.resolveAuthWithBinding(model, baseURL)
+	requestModel, apiKey := binding.requestModel, binding.apiKey
+	bindingValid := func() bool {
+		return p.verifyAuthBinding(model, baseURL, binding)
+	}
+	if !bindingValid() {
+		return 0, false, true
+	}
 	cacheStoreOff := isOMLXOrMLXEngine(model.Engine)
 
-	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff)
+	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff, bindingValid)
+	if !bindingValid() {
+		return 0, false, true
+	}
 	if authFailed || !ready || ctx.Err() != nil {
-		return 0, false
+		return 0, false, false
 	}
 
 	baselineCtx, cancelBaseline := context.WithTimeout(ctx, p.cfg.baselineTimeout)
 	t1, err := p.runChatCompletion(baselineCtx, baseURL, requestModel, apiKey, buildProbePrompt(probeVariantBaseline, promptWords), cacheStoreOff)
 	cancelBaseline()
+	if !bindingValid() {
+		return 0, false, true
+	}
 	if err != nil || ctx.Err() != nil {
 		slog.Warn("local_models.concurrency_probe_baseline_failed", "model", model.ID, "error", err)
-		return 0, false
+		return 0, false, false
 	}
 
-	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + p.cfg.noiseAllowance
+	// Cap default fixed noise allowance as a strict bounded share of the baseline
+	// (15%) across ALL baselines so short baselines (e.g. 9ms, 10ms, 20ms) cannot
+	// let a strictly serialized 2.0x second request slip under threshold
+	// (1.6x + 0.15x = 1.75x < 2.0x).
+	effectiveNoise := p.cfg.noiseAllowance
+	if effectiveNoise <= defaultProbeNoiseAllowance {
+		effectiveNoise = min(effectiveNoise, time.Duration(0.15*float64(t1)))
+	}
+	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + effectiveNoise
 	attemptDeadline := max(time.Duration(p.cfg.deadlineRatio*float64(t1)), t1+p.cfg.minOverheadMargin)
 	if p.cfg.baselineTimeout > 0 && attemptDeadline > p.cfg.baselineTimeout {
 		attemptDeadline = p.cfg.baselineTimeout
@@ -680,9 +1072,12 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 		firstTimedOut := isAttemptTimeout(first.err)
 		cancelAttempt()
 		second := <-results
+		if !bindingValid() {
+			return 0, false, true
+		}
 		if ctx.Err() == nil && firstTimedOut &&
 			(second.err == nil || errors.Is(second.err, context.DeadlineExceeded) || errors.Is(second.err, context.Canceled)) {
-			return 1, true
+			return 1, true, false
 		}
 		if ctx.Err() == nil {
 			logErr := first.err
@@ -697,17 +1092,23 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 				"error", logErr,
 			)
 		}
-		return 0, false
+		return 0, false, false
 	}
 	if first.duration > threshold {
 		cancelAttempt()
 		<-results
-		return 1, true
+		if !bindingValid() {
+			return 0, false, true
+		}
+		return 1, true, false
 	}
 	second := <-results
 	if second.err != nil {
+		if !bindingValid() {
+			return 0, false, true
+		}
 		if isAttemptTimeout(second.err) {
-			return 1, true
+			return 1, true, false
 		}
 		if ctx.Err() == nil {
 			slog.Warn("local_models.concurrency_probe_parallel_failed",
@@ -718,19 +1119,22 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 				"error", second.err,
 			)
 		}
-		return 0, false
+		return 0, false, false
+	}
+	if !bindingValid() {
+		return 0, false, true
 	}
 	if second.duration > threshold {
-		return 1, true
+		return 1, true, false
 	}
-	return min(configured, maxProbedConcurrency), true
+	return min(configured, maxProbedConcurrency), true, false
 }
 
-func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool) (ready, authFailed bool) {
+func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool, bindingValid func() bool) (ready, authFailed bool) {
 	deadline := time.Now().Add(p.cfg.readinessTimeout)
 	modelsURL := baseURL + "/models"
 	for {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (bindingValid != nil && !bindingValid()) {
 			return false, false
 		}
 		remaining := time.Until(deadline)
@@ -830,9 +1234,18 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, mode
 	return elapsed, nil
 }
 
+const maxProbeBindingDriftRefreshes = 2
+
 type probeTarget struct {
-	fp      probeFingerprint
-	baseURL string
+	fp           probeFingerprint
+	baseURL      string
+	authKeyPath  string
+	authKeyState string
+}
+
+type probeDriftState struct {
+	target probeTarget
+	count  int
 }
 
 type activeProbe struct {
@@ -933,7 +1346,10 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		if !ok {
 			continue
 		}
-		target := probeTarget{fp: probeFingerprintFor(snapshot.ToolVersion, model), baseURL: baseURL}
+		target := probeTarget{
+			fp:      probeFingerprintFor(snapshot.ToolVersion, model),
+			baseURL: baseURL,
+		}
 		loadedPoly[model.ID] = target
 		if result, cached := l.polySlots[model.ID]; !cached || result.target != target {
 			l.polySlotGenerations[model.ID]++
@@ -954,6 +1370,36 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		lookup.slots, lookup.status = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
 	}
 
+	// Resolve the exact selected auth path and key-content version token via
+	// resolveAuthWithBinding outside l.mu so probeTarget always tracks the
+	// actual selected key file and its content (never collapsing explicit
+	// runtime-index paths or hashing a sibling file).
+	type resolvedProbeAuth struct {
+		keyPath  string
+		keyState string
+	}
+	resolvedAuth := make(map[string]resolvedProbeAuth)
+	if l.prober != nil {
+		for _, model := range snapshot.Models {
+			if model.State != "loaded" || model.Endpoint == nil || model.Concurrency == nil || *model.Concurrency <= 1 || isOMLXOrMLXEngine(model.Engine) {
+				continue
+			}
+			baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
+			if !ok {
+				continue
+			}
+			binding := l.prober.resolveAuthWithBinding(model, baseURL)
+			var cleanPath string
+			if strings.TrimSpace(binding.keyPath) != "" {
+				cleanPath = filepath.Clean(binding.keyPath)
+			}
+			resolvedAuth[model.ID] = resolvedProbeAuth{
+				keyPath:  cleanPath,
+				keyState: hashProbeAPIKey(binding.apiKey),
+			}
+		}
+	}
+
 	type pendingTarget struct {
 		index int
 		probeTarget
@@ -961,7 +1407,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		promptWords int
 	}
 	desired := make(map[string]pendingTarget)
-	loadedFPs := make(map[string]probeFingerprint)
+	loadedTargets := make(map[string]probeTarget)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ctx.Err() != nil || l.closed || (l.ctx != nil && l.ctx.Err() != nil) {
@@ -1046,7 +1492,6 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = &d
 			continue
 		}
-		loadedFPs[model.ID] = fp
 		if model.Endpoint == nil {
 			slog.Warn("local_models.concurrency_probe_skipped", "model", model.ID, "reason", "missing_endpoint")
 			model.Concurrency = nil
@@ -1058,13 +1503,21 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = nil
 			continue
 		}
+		auth := resolvedAuth[model.ID]
+		target := probeTarget{
+			baseURL:      baseURL,
+			fp:           fp,
+			authKeyPath:  auth.keyPath,
+			authKeyState: auth.keyState,
+		}
+		loadedTargets[model.ID] = target
 		promptWords := l.prober.cfg.promptWords
-		if unifiedBudget.Constrained24GB {
+		if unifiedBudget.Constrained24GB || model.Pool == "unified" {
 			promptWords = min(promptWords, unifiedLightProbePromptWords)
 		}
 		desired[model.ID] = pendingTarget{
 			index:       i,
-			probeTarget: probeTarget{baseURL: baseURL, fp: fp},
+			probeTarget: target,
 			model:       *model,
 			promptWords: promptWords,
 		}
@@ -1080,9 +1533,14 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			delete(l.polySlotGenerations, id)
 		}
 	}
-	for id, fp := range l.probeUnknown {
-		if currentFP, ok := loadedFPs[id]; !ok || currentFP != fp {
+	for id, unknownTarget := range l.probeUnknown {
+		if currentTarget, ok := loadedTargets[id]; !ok || currentTarget != unknownTarget {
 			delete(l.probeUnknown, id)
+		}
+	}
+	for id, drift := range l.probeDriftAttempts {
+		if currentTarget, ok := loadedTargets[id]; !ok || currentTarget != drift.target {
+			delete(l.probeDriftAttempts, id)
 		}
 	}
 	for id, active := range l.probes {
@@ -1094,7 +1552,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 	}
 	for id, target := range desired {
 		model := &snapshot.Models[target.index]
-		if unknownFP, marked := l.probeUnknown[id]; marked && unknownFP == target.fp {
+		if unknownTarget, marked := l.probeUnknown[id]; marked && unknownTarget == target.probeTarget {
 			model.Concurrency = nil
 			continue
 		}
@@ -1122,7 +1580,7 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	modelID := model.ID
 	target := probe.target
 	configured := target.fp.ConfiguredConcurrency
-	detected, measured := l.prober.probeModel(ctx, model, target.baseURL, configured, promptWords)
+	detected, measured, bindingInvalidated := l.prober.probeModelWithStatus(ctx, model, target.baseURL, configured, promptWords)
 	l.mu.Lock()
 	if l.probes[modelID] != probe || ctx.Err() != nil {
 		l.mu.Unlock()
@@ -1132,8 +1590,27 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	if measured {
 		l.prober.cache.put(target.fp, detected, l.now())
 		delete(l.probeUnknown, modelID)
+		delete(l.probeDriftAttempts, modelID)
+	} else if !bindingInvalidated {
+		l.probeUnknown[modelID] = target
+		delete(l.probeDriftAttempts, modelID)
 	} else {
-		l.probeUnknown[modelID] = target.fp
+		if l.probeDriftAttempts == nil {
+			l.probeDriftAttempts = make(map[string]probeDriftState)
+		}
+		drift := l.probeDriftAttempts[modelID]
+		if drift.target != target {
+			drift = probeDriftState{target: target}
+		}
+		drift.count++
+		l.probeDriftAttempts[modelID] = drift
+		if drift.count <= maxProbeBindingDriftRefreshes {
+			delete(l.probeUnknown, modelID)
+		} else {
+			// Hard-bounded drift guard: settle into probeUnknown after bounded
+			// retries so persistent mismatch can never trigger an infinite Refresh loop.
+			l.probeUnknown[modelID] = target
+		}
 	}
 	closed := l.closed
 	l.mu.Unlock()
@@ -1162,6 +1639,7 @@ func (l *Library) cancelProbeLocked(modelID string) bool {
 		return false
 	}
 	delete(l.probeUnknown, modelID)
+	delete(l.probeDriftAttempts, modelID)
 	delete(l.polySlots, modelID)
 	if generation, ok := l.polySlotGenerations[modelID]; ok {
 		l.polySlotGenerations[modelID] = generation + 1
@@ -1183,6 +1661,7 @@ func (l *Library) cancelAllProbes() {
 		delete(l.probes, id)
 	}
 	clear(l.probeUnknown)
+	clear(l.probeDriftAttempts)
 	clear(l.polySlots)
 	clear(l.polySlotGenerations)
 }

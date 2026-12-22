@@ -408,6 +408,7 @@
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
         "byok_concurrency",
+        "byok_display_name",
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
@@ -422,7 +423,11 @@
         "runtime_identity_diagnostics",
         "runtime_health",
         "host_memory_pressure_policy",
-        "compaction_token_details"
+        "compaction_token_details",
+        "dsh_runtime",
+        "model_response_telemetry",
+        "dsh_extensions",
+        "model_response_truncation"
       ]
     },
     "ReasoningEffort": {
@@ -461,7 +466,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "status": {
@@ -709,7 +715,7 @@
     "RuntimeDiagnostics": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 8,
+      "maxItems": 9,
       "items": {
         "$ref": "#/$defs/RuntimeDiagnostic"
       }
@@ -886,7 +892,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "status": {
@@ -1284,7 +1291,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "kind": {
@@ -1978,7 +1986,8 @@
                 "gemini",
                 "cursor",
                 "opencode",
-                "hermes"
+                "hermes",
+                "dsh"
               ]
             },
             "kind": {
@@ -2021,7 +2030,8 @@
                 "gemini",
                 "cursor",
                 "opencode",
-                "hermes"
+                "hermes",
+                "dsh"
               ]
             },
             "items": {
@@ -2068,7 +2078,8 @@
                 "gemini",
                 "cursor",
                 "opencode",
-                "hermes"
+                "hermes",
+                "dsh"
               ]
             },
             "skill_name": {
@@ -2127,7 +2138,8 @@
                 "gemini",
                 "cursor",
                 "opencode",
-                "hermes"
+                "hermes",
+                "dsh"
               ]
             },
             "skill_name": {
@@ -2419,6 +2431,12 @@
           "minLength": 1,
           "maxLength": 256
         },
+        "display_name": {
+          "description": "Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.",
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
         "context_window": {
           "type": "integer",
           "minimum": 1,
@@ -2461,6 +2479,11 @@
           "type": "string",
           "maxLength": 256
         },
+        "display_name": {
+          "description": "Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.",
+          "type": "string",
+          "maxLength": 64
+        },
         "context_window": {
           "type": "integer",
           "minimum": 1,
@@ -2495,7 +2518,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "runtime_model": {
@@ -2694,7 +2718,8 @@
                 "gemini",
                 "cursor",
                 "opencode",
-                "hermes"
+                "hermes",
+                "dsh"
               ]
             },
             "local_model_id": {
@@ -2778,12 +2803,33 @@
       "additionalProperties": false,
       "required": ["id", "name", "kind", "cores"],
       "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "kind": { "enum": ["super", "performance", "efficiency", "generic"] },
-        "cores": { "type": "integer", "minimum": 1, "maximum": 1024 },
-        "load_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "freq_ghz": { "type": "number", "minimum": 0 }
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "kind": {
+          "enum": ["super", "performance", "efficiency", "generic"]
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "load_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "freq_ghz": {
+          "type": "number",
+          "minimum": 0
+        }
       }
     },
     "SystemTelemetryMemory": {
@@ -2802,31 +2848,76 @@
         "system_ram_available_bytes"
       ],
       "properties": {
-        "total_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
+        "total_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
         "recommended_working_set_bytes": {
           "$ref": "#/$defs/NonNegativeInteger"
         },
-        "model_weights_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "kv_cache_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "compute_buffer_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "pinned_retrieval_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "multimodal_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "voice_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "os_wired_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "active_apps_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "compressed_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "free_headroom_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "vram_total_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "vram_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "vram_free_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "system_ram_total_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "system_ram_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "system_ram_available_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "memory_pressure": { "enum": ["normal", "warning", "critical"] },
-        "swap_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "swap_total_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "swap_io_mb_s": { "type": "number", "minimum": 0 }
+        "model_weights_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "kv_cache_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "compute_buffer_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "pinned_retrieval_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "multimodal_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "voice_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "os_wired_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "active_apps_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "compressed_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "free_headroom_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "vram_total_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "vram_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "vram_free_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "system_ram_total_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "system_ram_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "system_ram_available_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "memory_pressure": {
+          "enum": ["normal", "warning", "critical"]
+        },
+        "swap_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "swap_total_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "swap_io_mb_s": {
+          "type": "number",
+          "minimum": 0
+        }
       }
     },
     "SystemTelemetryBandwidth": {
@@ -2834,21 +2925,44 @@
       "additionalProperties": false,
       "required": ["source"],
       "properties": {
-        "effective_decode_gb_s": { "type": "number", "minimum": 0 },
-        "theoretical_gb_s": { "type": "number", "minimum": 0 },
-        "utilization_pct": { "type": "number", "minimum": 0 },
-        "source": { "enum": ["estimated", "spec", "unavailable"] }
+        "effective_decode_gb_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "theoretical_gb_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "utilization_pct": {
+          "type": "number",
+          "minimum": 0
+        },
+        "source": {
+          "enum": ["estimated", "spec", "unavailable"]
+        }
       }
     },
     "SystemTelemetryDisk": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "total_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "free_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "model_cache_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "read_mb_s": { "type": "number", "minimum": 0 },
-        "write_mb_s": { "type": "number", "minimum": 0 }
+        "total_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "free_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "model_cache_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "read_mb_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "write_mb_s": {
+          "type": "number",
+          "minimum": 0
+        }
       }
     },
     "SystemTelemetryCpu": {
@@ -2856,19 +2970,36 @@
       "additionalProperties": false,
       "required": ["total_cores", "clusters"],
       "properties": {
-        "total_cores": { "type": "integer", "minimum": 0, "maximum": 4096 },
-        "logical_threads": { "type": "integer", "minimum": 0, "maximum": 4096 },
-        "load_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "total_cores": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "logical_threads": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "load_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
         "load_avg": {
           "type": "array",
           "minItems": 3,
           "maxItems": 3,
-          "items": { "type": "number", "minimum": 0 }
+          "items": {
+            "type": "number",
+            "minimum": 0
+          }
         },
         "clusters": {
           "type": "array",
           "maxItems": 32,
-          "items": { "$ref": "#/$defs/SystemTelemetryCpuCluster" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetryCpuCluster"
+          }
         }
       }
     },
@@ -2876,25 +3007,66 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "util_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "renderer_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "tiler_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "alloc_system_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "in_use_system_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "freq_mhz": { "type": "number", "minimum": 0 },
-        "max_freq_mhz": { "type": "number", "minimum": 0 },
-        "ane_util_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+        "util_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "renderer_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "tiler_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "alloc_system_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "in_use_system_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "freq_mhz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_freq_mhz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ane_util_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
       }
     },
     "SystemTelemetryPower": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "package_w": { "type": "number", "minimum": 0 },
-        "limit_w": { "type": "number", "minimum": 0 },
-        "cpu_w": { "type": "number", "minimum": 0 },
-        "gpu_w": { "type": "number", "minimum": 0 },
-        "ane_w": { "type": "number", "minimum": 0 }
+        "package_w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "limit_w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cpu_w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gpu_w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ane_w": {
+          "type": "number",
+          "minimum": 0
+        }
       }
     },
     "SystemTelemetryThermal": {
@@ -2902,20 +3074,43 @@
       "additionalProperties": false,
       "required": ["throttling"],
       "properties": {
-        "soc_temp_c": { "type": "number" },
-        "gpu_temp_c": { "type": "number" },
-        "throttle_temp_c": { "type": "number" },
-        "state": { "enum": ["nominal", "fair", "serious", "critical"] },
-        "throttling": { "type": "boolean" },
+        "soc_temp_c": {
+          "type": "number"
+        },
+        "gpu_temp_c": {
+          "type": "number"
+        },
+        "throttle_temp_c": {
+          "type": "number"
+        },
+        "state": {
+          "enum": ["nominal", "fair", "serious", "critical"]
+        },
+        "throttling": {
+          "type": "boolean"
+        },
         "cpu_speed_limit_pct": {
           "type": "number",
           "minimum": 0,
           "maximum": 100
         },
-        "throttle_reason": { "type": "string", "maxLength": 200 },
-        "fan_rpm": { "type": "number", "minimum": 0 },
-        "fan_max_rpm": { "type": "number", "minimum": 0 },
-        "fan_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+        "throttle_reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "fan_rpm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "fan_max_rpm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "fan_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
       }
     },
     "SystemTelemetryHardware": {
@@ -2937,22 +3132,62 @@
         "thermal"
       ],
       "properties": {
-        "architecture": { "enum": ["uma", "discrete", "host"] },
-        "platform": { "enum": ["darwin", "linux", "windows"] },
-        "arch": { "enum": ["x86_64", "arm64"] },
-        "hostname": { "type": "string", "maxLength": 200 },
-        "chip_name": { "type": "string", "maxLength": 200 },
-        "os_label": { "type": "string", "maxLength": 200 },
-        "gpu_name": { "type": "string", "maxLength": 200 },
-        "gpu_core_count": { "type": "integer", "minimum": 0, "maximum": 4096 },
-        "ane_cores": { "type": "integer", "minimum": 0, "maximum": 256 },
-        "memory": { "$ref": "#/$defs/SystemTelemetryMemory" },
-        "bandwidth": { "$ref": "#/$defs/SystemTelemetryBandwidth" },
-        "disk": { "$ref": "#/$defs/SystemTelemetryDisk" },
-        "cpu": { "$ref": "#/$defs/SystemTelemetryCpu" },
-        "gpu": { "$ref": "#/$defs/SystemTelemetryGpu" },
-        "power": { "$ref": "#/$defs/SystemTelemetryPower" },
-        "thermal": { "$ref": "#/$defs/SystemTelemetryThermal" }
+        "architecture": {
+          "enum": ["uma", "discrete", "host"]
+        },
+        "platform": {
+          "enum": ["darwin", "linux", "windows"]
+        },
+        "arch": {
+          "enum": ["x86_64", "arm64"]
+        },
+        "hostname": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "chip_name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "os_label": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "gpu_name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "gpu_core_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "ane_cores": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "memory": {
+          "$ref": "#/$defs/SystemTelemetryMemory"
+        },
+        "bandwidth": {
+          "$ref": "#/$defs/SystemTelemetryBandwidth"
+        },
+        "disk": {
+          "$ref": "#/$defs/SystemTelemetryDisk"
+        },
+        "cpu": {
+          "$ref": "#/$defs/SystemTelemetryCpu"
+        },
+        "gpu": {
+          "$ref": "#/$defs/SystemTelemetryGpu"
+        },
+        "power": {
+          "$ref": "#/$defs/SystemTelemetryPower"
+        },
+        "thermal": {
+          "$ref": "#/$defs/SystemTelemetryThermal"
+        }
       }
     },
     "SystemTelemetryLoadedModel": {
@@ -2970,49 +3205,137 @@
         "status"
       ],
       "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
         "engine": {
           "enum": ["llama.cpp", "polystrata", "strata", "omlx", "mlx", "other"]
         },
-        "quant": { "type": "string", "maxLength": 64 },
-        "vram_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "kv_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "ram_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "context_window": { "$ref": "#/$defs/NonNegativeInteger" },
-        "slots": { "type": "integer", "minimum": 0, "maximum": 256 },
-        "active_slots": { "type": "integer", "minimum": 0, "maximum": 256 },
-        "keep_alive_remaining_sec": { "$ref": "#/$defs/NonNegativeInteger" },
-        "status": { "enum": ["serving", "prefilling", "decoding", "idle"] },
-        "warm_decode_tok_s": { "type": "number", "minimum": 0 },
-        "warm_prefill_tok_s": { "type": "number", "minimum": 0 },
-        "trained_context_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
+        "quant": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "vram_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "kv_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "ram_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "context_window": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "active_slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "keep_alive_remaining_sec": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "status": {
+          "enum": ["serving", "prefilling", "decoding", "idle"]
+        },
+        "warm_decode_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "warm_prefill_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "trained_context_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
         "kv_cache_usage_ratio": {
           "type": "number",
           "minimum": 0,
           "maximum": 1
         },
-        "requests_deferred": { "$ref": "#/$defs/NonNegativeInteger" },
-        "hot_cache_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "hot_cache_max_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "paged_ssd_cache_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "paged_ssd_cache_max_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "cache_efficiency": { "type": "number", "minimum": 0, "maximum": 1 },
-        "avg_prefill_tps": { "type": "number", "minimum": 0 },
-        "avg_generation_tps": { "type": "number", "minimum": 0 },
-        "ane_prefill_available": { "type": "boolean" },
-        "native_kernel_active": { "type": "boolean" },
-        "custom_kernels_available": { "$ref": "#/$defs/NonNegativeInteger" },
-        "custom_kernels_total": { "$ref": "#/$defs/NonNegativeInteger" },
-        "waiting_requests": { "$ref": "#/$defs/NonNegativeInteger" },
-        "prefilling_requests": { "$ref": "#/$defs/NonNegativeInteger" },
-        "generating_requests": { "$ref": "#/$defs/NonNegativeInteger" },
-        "preflight_rejections": { "$ref": "#/$defs/NonNegativeInteger" },
-        "oldest_active_seconds": { "type": "number", "minimum": 0 },
-        "stalled": { "type": "boolean" },
-        "memory_guard_mode": { "type": "string", "maxLength": 32 },
-        "memory_guard_gb": { "$ref": "#/$defs/NonNegativeInteger" },
-        "memory_pressure_level": { "type": "string", "maxLength": 32 }
+        "requests_deferred": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "hot_cache_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "hot_cache_max_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "paged_ssd_cache_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "paged_ssd_cache_max_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "cache_efficiency": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "avg_prefill_tps": {
+          "type": "number",
+          "minimum": 0
+        },
+        "avg_generation_tps": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ane_prefill_available": {
+          "type": "boolean"
+        },
+        "native_kernel_active": {
+          "type": "boolean"
+        },
+        "custom_kernels_available": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "custom_kernels_total": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "waiting_requests": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "prefilling_requests": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "generating_requests": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "preflight_rejections": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "oldest_active_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "stalled": {
+          "type": "boolean"
+        },
+        "memory_guard_mode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "memory_guard_gb": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "memory_pressure_level": {
+          "type": "string",
+          "maxLength": 32
+        }
       }
     },
     "SystemTelemetrySlot": {
@@ -3020,16 +3343,42 @@
       "additionalProperties": false,
       "required": ["id", "model_id", "busy"],
       "properties": {
-        "id": { "type": "integer", "minimum": 0, "maximum": 256 },
-        "model_id": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "busy": { "type": "boolean" },
-        "n_ctx": { "$ref": "#/$defs/NonNegativeInteger" },
-        "prompt_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "prompt_processed": { "$ref": "#/$defs/NonNegativeInteger" },
-        "cached_prompt_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "decoded_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "live_decode_tok_s": { "type": "number", "minimum": 0 },
-        "client": { "type": "string", "maxLength": 120 }
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "busy": {
+          "type": "boolean"
+        },
+        "n_ctx": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "prompt_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "prompt_processed": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "cached_prompt_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "decoded_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "live_decode_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "client": {
+          "type": "string",
+          "maxLength": 120
+        }
       }
     },
     "SystemTelemetryRequest": {
@@ -3051,24 +3400,77 @@
         "started_at_ms"
       ],
       "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "client": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "model_id": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "model_name": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "stage": { "enum": ["queued", "prefilling", "decoding", "completed"] },
-        "slot_id": { "type": "integer", "minimum": 0, "maximum": 256 },
-        "prompt_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "prompt_processed": { "$ref": "#/$defs/NonNegativeInteger" },
-        "cached_prompt_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "decoded_tokens": { "$ref": "#/$defs/NonNegativeInteger" },
-        "ttft_ms": { "type": "number", "minimum": 0 },
-        "gateway_ms": { "type": "number", "minimum": 0 },
-        "prefill_ms": { "type": "number", "minimum": 0 },
-        "decode_ms": { "type": "number", "minimum": 0 },
-        "live_decode_tok_s": { "type": "number", "minimum": 0 },
-        "context_used_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "started_at_ms": { "$ref": "#/$defs/NonNegativeInteger" },
-        "completed_at_ms": { "$ref": "#/$defs/NonNegativeInteger" }
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "client": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "model_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "stage": {
+          "enum": ["queued", "prefilling", "decoding", "completed"]
+        },
+        "slot_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "prompt_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "prompt_processed": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "cached_prompt_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "decoded_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "ttft_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gateway_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "prefill_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "decode_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "live_decode_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "context_used_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "started_at_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "completed_at_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        }
       }
     },
     "SystemTelemetryBottleneck": {
@@ -3087,13 +3489,19 @@
             "prefill_compute_bound"
           ]
         },
-        "severity": { "enum": ["healthy", "info", "warning", "critical"] },
+        "severity": {
+          "enum": ["healthy", "info", "warning", "critical"]
+        },
         "dominant_factor_pct": {
           "type": "number",
           "minimum": 0,
           "maximum": 100
         },
-        "reason_code": { "type": "string", "minLength": 1, "maxLength": 64 }
+        "reason_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
       }
     },
     "SystemTelemetryInference": {
@@ -3115,48 +3523,97 @@
         "bottleneck"
       ],
       "properties": {
-        "ttft_live_ms": { "type": "number", "minimum": 0 },
-        "ttft_p50_ms": { "type": "number", "minimum": 0 },
-        "ttft_p95_ms": { "type": "number", "minimum": 0 },
-        "prefill_tok_s": { "type": "number", "minimum": 0 },
-        "decode_tok_s": { "type": "number", "minimum": 0 },
-        "theoretical_decode_ceiling_tok_s": { "type": "number", "minimum": 0 },
-        "bandwidth_efficiency_pct": { "type": "number", "minimum": 0 },
-        "active_requests_count": { "$ref": "#/$defs/NonNegativeInteger" },
-        "queued_requests_count": { "$ref": "#/$defs/NonNegativeInteger" },
-        "requests_deferred": { "$ref": "#/$defs/NonNegativeInteger" },
-        "active_slots": { "$ref": "#/$defs/NonNegativeInteger" },
-        "total_slots": { "$ref": "#/$defs/NonNegativeInteger" },
-        "kv_cache_used_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "ttft_live_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ttft_p50_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ttft_p95_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "prefill_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "decode_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "theoretical_decode_ceiling_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "bandwidth_efficiency_pct": {
+          "type": "number",
+          "minimum": 0
+        },
+        "active_requests_count": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "queued_requests_count": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "requests_deferred": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "active_slots": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "total_slots": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "kv_cache_used_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
         "kv_cache_usage_ratio": {
           "type": "number",
           "minimum": 0,
           "maximum": 1
         },
-        "kv_cache_tokens_used": { "$ref": "#/$defs/NonNegativeInteger" },
-        "kv_cache_tokens_capacity": { "$ref": "#/$defs/NonNegativeInteger" },
+        "kv_cache_tokens_used": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "kv_cache_tokens_capacity": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
         "prefix_cache_hit_rate_pct": {
           "type": "number",
           "minimum": 0,
           "maximum": 100
         },
-        "total_tokens_session": { "$ref": "#/$defs/NonNegativeInteger" },
+        "total_tokens_session": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
         "loaded_models": {
           "type": "array",
           "maxItems": 32,
-          "items": { "$ref": "#/$defs/SystemTelemetryLoadedModel" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetryLoadedModel"
+          }
         },
         "slots": {
           "type": "array",
           "maxItems": 64,
-          "items": { "$ref": "#/$defs/SystemTelemetrySlot" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetrySlot"
+          }
         },
         "requests": {
           "type": "array",
           "maxItems": 32,
-          "items": { "$ref": "#/$defs/SystemTelemetryRequest" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetryRequest"
+          }
         },
-        "bottleneck": { "$ref": "#/$defs/SystemTelemetryBottleneck" }
+        "bottleneck": {
+          "$ref": "#/$defs/SystemTelemetryBottleneck"
+        }
       }
     },
     "SystemTelemetryHistorySample": {
@@ -3170,16 +3627,44 @@
         "active_slots"
       ],
       "properties": {
-        "timestamp_ms": { "$ref": "#/$defs/NonNegativeInteger" },
-        "decode_tok_s": { "type": "number", "minimum": 0 },
-        "prefill_tok_s": { "type": "number", "minimum": 0 },
-        "ttft_ms": { "type": "number", "minimum": 0 },
-        "memory_used_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "swap_used_bytes": { "$ref": "#/$defs/NonNegativeInteger" },
-        "gpu_util_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "system_power_w": { "type": "number", "minimum": 0 },
-        "gpu_temp_c": { "type": "number" },
-        "active_slots": { "$ref": "#/$defs/NonNegativeInteger" }
+        "timestamp_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "decode_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "prefill_tok_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ttft_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "memory_used_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "swap_used_bytes": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "gpu_util_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "system_power_w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "gpu_temp_c": {
+          "type": "number"
+        },
+        "active_slots": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        }
       }
     },
     "SystemTelemetryEventKind": {
@@ -3211,13 +3696,34 @@
         "summary"
       ],
       "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "timestamp_ms": { "$ref": "#/$defs/NonNegativeInteger" },
-        "kind": { "$ref": "#/$defs/SystemTelemetryEventKind" },
-        "severity": { "$ref": "#/$defs/SystemTelemetryEventSeverity" },
-        "model_id": { "type": "string", "maxLength": 160 },
-        "subsystem": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "summary": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "timestamp_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "kind": {
+          "$ref": "#/$defs/SystemTelemetryEventKind"
+        },
+        "severity": {
+          "$ref": "#/$defs/SystemTelemetryEventSeverity"
+        },
+        "model_id": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "subsystem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320
+        },
         "detail": {
           "type": "object",
           "additionalProperties": true
@@ -3229,22 +3735,38 @@
       "additionalProperties": false,
       "required": ["observed_at", "hardware", "inference"],
       "properties": {
-        "observed_at": { "$ref": "#/$defs/Timestamp" },
-        "sample_interval_ms": { "$ref": "#/$defs/NonNegativeInteger" },
-        "hardware": { "$ref": "#/$defs/SystemTelemetryHardware" },
-        "inference": { "$ref": "#/$defs/SystemTelemetryInference" },
+        "observed_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "sample_interval_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "hardware": {
+          "$ref": "#/$defs/SystemTelemetryHardware"
+        },
+        "inference": {
+          "$ref": "#/$defs/SystemTelemetryInference"
+        },
         "history": {
           "type": "array",
           "maxItems": 150,
-          "items": { "$ref": "#/$defs/SystemTelemetryHistorySample" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetryHistorySample"
+          }
         },
-        "history_delta": { "type": "boolean" },
+        "history_delta": {
+          "type": "boolean"
+        },
         "events": {
           "type": "array",
           "maxItems": 64,
-          "items": { "$ref": "#/$defs/SystemTelemetryEvent" }
+          "items": {
+            "$ref": "#/$defs/SystemTelemetryEvent"
+          }
         },
-        "events_delta": { "type": "boolean" }
+        "events_delta": {
+          "type": "boolean"
+        }
       }
     },
     "CapabilitySystemTelemetry": {
@@ -3352,8 +3874,20 @@
         "local_media_models",
         "local_media_manage",
         "local_ocr",
+        "local_custom_models_list",
+        "local_custom_models_probe",
+        "local_custom_models_install",
+        "local_custom_models_remove",
         "hardware_accel_get",
         "hardware_accel_set",
+        "dsh_settings_get",
+        "dsh_settings_set",
+        "dsh_extensions_list",
+        "dsh_extensions_set_enabled",
+        "dsh_extensions_install",
+        "dsh_extensions_uninstall",
+        "dsh_extensions_probe",
+        "dsh_extensions_refresh_market",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -6660,6 +7194,10 @@
         },
         "active_sessions": {
           "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "vad_detector": {
+          "type": "string",
+          "enum": ["silero", "rms_fallback", "unknown"]
         }
       }
     },
@@ -8098,7 +8636,8 @@
               "gemini",
               "cursor",
               "opencode",
-              "hermes"
+              "hermes",
+              "dsh"
             ]
           }
         },
@@ -8264,6 +8803,10 @@
         "host_memory_pressure_policy": {
           "description": "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
           "$ref": "#/$defs/HostMemoryPressurePolicy"
+        },
+        "dsh_extensions_supported": {
+          "description": "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          "type": "boolean"
         }
       }
     },
@@ -8299,6 +8842,28 @@
         },
         "windows_git_bash": {
           "description": "Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.",
+          "type": "boolean"
+        },
+        "active_operations": {
+          "description": "Active Operations withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActiveOperation"
+          }
+        },
+        "agent_runners": {
+          "description": "Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentRunnerSnapshot"
+          }
+        },
+        "dsh_extensions_supported": {
+          "description": "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          "type": "boolean"
+        },
+        "byok_display_name": {
+          "description": "Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.",
           "type": "boolean"
         }
       }
@@ -8630,7 +9195,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "model": {
@@ -9302,7 +9868,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "session_id": {
@@ -9452,7 +10019,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "host_access": {
@@ -9597,7 +10165,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         }
       }
@@ -9932,7 +10501,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "execution_context_key": {
@@ -10026,7 +10596,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "execution_context_key": {
@@ -10100,7 +10671,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "model": {
@@ -10172,6 +10744,18 @@
         "queue_wait_ms": {
           "description": "Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.",
           "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "temperature": {
+          "description": "Optional explicit sampling temperature in [0.0, 2.0] for local and compatible Runtimes. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "max_tokens": {
+          "description": "Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 131072
         }
       }
     },
@@ -10879,6 +11463,41 @@
                   "$ref": "#/$defs/Id"
                 }
               }
+            },
+            "engine": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "prompt_ms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "decode_ms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "tokens_per_second": {
+              "type": "number",
+              "minimum": 0
+            },
+            "kv_hit_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "cumulative_kv_hit_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "kv_degraded_reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "truncated_reason": {
+              "enum": ["max_tokens"]
             }
           }
         },
@@ -11233,6 +11852,7 @@
               "cursor",
               "opencode",
               "hermes",
+              "dsh",
               "unknown"
             ]
           },
@@ -11346,7 +11966,8 @@
             "gemini",
             "cursor",
             "opencode",
-            "hermes"
+            "hermes",
+            "dsh"
           ]
         },
         "runtime_version": {

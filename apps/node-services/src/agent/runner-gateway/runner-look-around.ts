@@ -73,6 +73,12 @@ export const RUNTIME_SECURITY_CAPABILITIES: Readonly<
     readOnlySweepHardEnforced: false,
     unverifiedIsolation: true,
   },
+  dsh: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
+  },
 };
 
 export function supportsLookAroundReadOnlySweep(
@@ -91,9 +97,11 @@ export interface LocalLookAroundSweepCommand {
   readonly agentId: string;
   readonly runId: string;
   readonly runtimeType: LocalRuntimeType;
+  readonly runtimeOverride?: LocalRuntimeType;
   readonly modelId: string;
   readonly modelOverride?: string;
   readonly reasoningEffort?: string;
+  readonly reasoningEffortOverride?: string;
   readonly workspaceGrantId: string;
   readonly assignmentRevision: number;
   readonly policyMode: "read_only_sweep";
@@ -195,6 +203,16 @@ export class RunnerLookAround {
       throw new LocalLookAroundSweepError(
         "LOOK_AROUND_RUNTIME_UNSUPPORTED",
         `Runtime "${command.runtimeType}" does not guarantee hard read-only sweep enforcement; switch to a supported runtime (codex, claude, pi, or antigravity) or upgrade to a verified release`,
+        false,
+      );
+    }
+    if (
+      command.runtimeOverride &&
+      !supportsLookAroundReadOnlySweep(command.runtimeOverride)
+    ) {
+      throw new LocalLookAroundSweepError(
+        "LOOK_AROUND_RUNTIME_UNSUPPORTED",
+        `Override runtime "${command.runtimeOverride}" does not guarantee hard read-only sweep enforcement; switch to a supported runtime (codex, claude, pi, or antigravity)`,
         false,
       );
     }
@@ -315,8 +333,14 @@ export class RunnerLookAround {
         executionContextKey,
         runtimeInstanceId,
         contextViewRef,
+        ...(command.runtimeOverride
+          ? { runtimeOverride: command.runtimeOverride }
+          : {}),
         ...(command.modelOverride
           ? { modelOverride: command.modelOverride }
+          : {}),
+        ...(command.reasoningEffortOverride
+          ? { reasoningEffortOverride: command.reasoningEffortOverride }
           : {}),
         signal: combinedSignal,
         request: {

@@ -39,6 +39,7 @@ type usageProviderFeatures struct {
 	antigravity            bool
 	pi                     bool
 	byor                   bool
+	dsh                    bool
 	compactionTokenDetails bool
 }
 
@@ -48,6 +49,7 @@ var canonicalUsageProviderFeatures = usageProviderFeatures{
 	antigravity:            true,
 	pi:                     true,
 	byor:                   true,
+	dsh:                    true,
 	compactionTokenDetails: true,
 }
 
@@ -56,6 +58,7 @@ func (d *Daemon) usageProviderFeatures() usageProviderFeatures {
 		antigravity:            d.antigravityUsageProvider.Load(),
 		pi:                     d.piUsageProvider.Load(),
 		byor:                   d.byorUsageProvider.Load(),
+		dsh:                    d.dshRuntime.Load(),
 		compactionTokenDetails: d.compactionTokenDetails.Load(),
 	}
 }
@@ -142,27 +145,37 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 		if features.pi {
 			providerName = "pi"
 		}
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		if features.byor {
 			providerName = spec.Provider
 		}
 	}
 	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude" ||
-		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes"
-	models := make([]string, 0, len(result.Usage))
+		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes" || spec.Provider == "dsh"
+	modelSet := make(map[string]struct{}, len(result.Usage)+len(result.LastUsage))
 	for model := range result.Usage {
+		modelSet[model] = struct{}{}
+	}
+	for model := range result.LastUsage {
+		modelSet[model] = struct{}{}
+	}
+	models := make([]string, 0, len(modelSet))
+	for model := range modelSet {
 		models = append(models, model)
 	}
 	sort.Strings(models)
 	usage := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		counts := result.Usage[model]
-		if !reportedModelPattern.MatchString(model) || counts.Input == 0 && counts.CacheRead == 0 && counts.CacheWrite == 0 && counts.Output == 0 {
+		hasUsage := counts.Input != 0 || counts.CacheRead != 0 || counts.CacheWrite != 0 || counts.Output != 0
+		last, hasLastKey := result.LastUsage[model]
+		hasLast := hasLastKey && (last.Input != 0 || last.CacheRead != 0 || last.CacheWrite != 0 || last.Output != 0)
+		if !reportedModelPattern.MatchString(model) || (!hasUsage && !hasLast) {
 			continue
 		}
 		value := reportedTokenCounts(counts, includeReasoning)
 		value["model"], value["provider"] = model, providerName
-		if last, ok := result.LastUsage[model]; ok {
+		if hasLastKey {
 			value["last"] = reportedTokenCounts(last, includeReasoning)
 		}
 		if result.CompactionCount != nil {
@@ -219,6 +232,10 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 	case "gemini", "cursor", "opencode", "hermes":
 		if !features.byor {
 			targetProvider = event.RuntimeType
+		}
+	case "dsh":
+		if !features.dsh {
+			targetProvider = "dsh"
 		}
 	}
 	stripCompactionDetails := !features.compactionTokenDetails

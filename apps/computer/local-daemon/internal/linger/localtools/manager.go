@@ -27,6 +27,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 // Options contains locally resolved installation paths. No wire request can
@@ -58,7 +59,15 @@ type Options struct {
 	// Vault into browser MCP tools (vault_list, vault_fill) and direct DOM
 	// injection for Inline Secure Form cards.
 	CredentialVault *vault.Service
+	// HumanTakeoverMonitor optionally overrides the platform physical input
+	// monitor (used by tests to inject deterministic or no-op monitors).
+	HumanTakeoverMonitor uiruntime.InputMonitor
 }
+
+// defaultHumanTakeoverMonitorFn is nil in production binaries (using the real
+// platform OS physical input monitor) and can be set in _test.go init() to
+// isolate non-takeover unit tests from host mouse/keyboard activity.
+var defaultHumanTakeoverMonitorFn func() uiruntime.InputMonitor
 
 type Manager struct {
 	takeover *takeoverBridge
@@ -180,6 +189,10 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
+	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
+	humanTakeover      *uiruntime.HumanTakeoverController
+	humanTakeoverUnsub func()
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -208,6 +221,34 @@ func New(options Options) (*Manager, error) {
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
 	m.openKitchen = newOpenKitchenHub(m)
+	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
+	htMonitor := options.HumanTakeoverMonitor
+	if htMonitor == nil && defaultHumanTakeoverMonitorFn != nil {
+		htMonitor = defaultHumanTakeoverMonitorFn()
+	}
+	m.humanTakeover = uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		DaemonInstanceID:    m.openKitchen.DaemonInstanceID(),
+		Store:               prefsStore,
+		Monitor:             htMonitor,
+		OnStopControl:       m.handleHumanTakeoverStop,
+		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
+	})
+	initSucceeded := false
+	defer func() {
+		if initSucceeded {
+			return
+		}
+		if m.humanTakeoverUnsub != nil {
+			m.humanTakeoverUnsub()
+			m.humanTakeoverUnsub = nil
+		}
+		if m.humanTakeover != nil {
+			m.humanTakeover.Close()
+		}
+		if m.openKitchen != nil {
+			m.openKitchen.Close()
+		}
+	}()
 	if options.CredentialVault != nil {
 		options.CredentialVault.SetSecureFormFiller(m.ExecuteSecureFormFill)
 	}
@@ -234,7 +275,56 @@ func New(options Options) (*Manager, error) {
 		return nil, err
 	}
 	m.takeover = bridge
+	// Subscribe only after all fallible initialization succeeds so error paths
+	// never spawn or leak the controller's notifyLoop goroutine.
+	m.humanTakeoverUnsub = m.humanTakeover.Subscribe(func(_ uiruntime.HumanTakeoverSnapshot) {
+		if m.openKitchen != nil {
+			m.openKitchen.NotifyHumanTakeoverChanged()
+		}
+	})
+	initSucceeded = true
 	return m, nil
+}
+
+// HumanTakeover returns the local physical-input auto-pause controller.
+func (m *Manager) HumanTakeover() *uiruntime.HumanTakeoverController {
+	if m == nil {
+		return nil
+	}
+	return m.humanTakeover
+}
+
+func (m *Manager) handleHumanTakeoverStop() {
+	m.handleHumanTakeoverStopTarget(uiruntime.HumanTakeoverStopEvent{Scope: "device"})
+}
+
+func (m *Manager) handleHumanTakeoverStopTarget(ev uiruntime.HumanTakeoverStopEvent) {
+	if m == nil {
+		return
+	}
+	// An empty frozen stop snapshot MUST be a no-op (never fall back to
+	// StopAllComputerUse and cancel unleased operations or unrelated rooms).
+	if len(ev.Leases) == 0 && len(ev.OperationIDs) == 0 {
+		return
+	}
+	if ev.Scope == "device" {
+		m.takeover.revoke()
+	}
+	if len(ev.Leases) > 0 {
+		m.StopComputerUseForLeases(ev.Leases)
+		if m.openKitchen != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			m.openKitchen.StopSessionsForLeases(ctx, ev.Leases)
+		}
+		return
+	}
+	m.StopComputerUseForTarget(ev.RoomID, ev.OperationIDs)
+	if m.openKitchen != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		m.openKitchen.StopSessionsForTarget(ctx, ev.RoomID, ev.OperationIDs)
+	}
 }
 
 // pauseGateEnabled reports whether this Manager enables mid-operation PiP pause
@@ -349,11 +439,19 @@ type operation struct {
 	// holding cuaMu. cuaUnconfirmed means a failed open left a client whose
 	// cleanup is unconfirmed; it stays in cua for close and blocks any second
 	// client.
-	cuaMu                 sync.Mutex
-	cuaUnconfirmed        bool
-	pauseGate             *pauseGate
-	openKitchenGate       *pauseGate
-	openKitchenStopped    atomic.Bool
+	cuaMu              sync.Mutex
+	cuaUnconfirmed     bool
+	pauseGate          *pauseGate
+	openKitchenGate    *pauseGate
+	openKitchenStopped atomic.Bool
+	// Human takeover lease fields guarded by op.mu (unified with op.closing so
+	// concurrent first acquire and op.close are race-free and single-flight).
+	htStarting            bool
+	htReadyCh             chan struct{}
+	htOpID                string
+	htLeaseToken          uint64
+	htRelease             func()
+	browserPageGen        atomic.Uint64
 	outputGuard           *toolOutputGuard
 	secretScrubber        *vault.SecretScrubber
 	vaultBrowserCallFn    func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
@@ -499,6 +597,113 @@ func (m *Manager) operationForIdentity(identity mcpproxy.OperationIdentity) *ope
 		}
 	}
 	return nil
+}
+
+func (op *operation) ensureHumanTakeoverActive() string {
+	if op == nil || op.manager == nil || op.manager.humanTakeover == nil {
+		return ""
+	}
+	for {
+		op.mu.Lock()
+		if op.closing {
+			id := op.htOpID
+			op.mu.Unlock()
+			return id
+		}
+		if op.htRelease != nil {
+			id := op.htOpID
+			op.mu.Unlock()
+			return id
+		}
+		if op.htStarting {
+			waitCh := op.htReadyCh
+			op.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		op.htStarting = true
+		readyCh := make(chan struct{})
+		op.htReadyCh = readyCh
+		opID := strings.TrimSpace(op.identity.OperationID)
+		if opID == "" {
+			opID = strings.TrimSpace(op.label)
+		}
+		meta := uiruntime.HumanTakeoverOperation{
+			OperationID: opID,
+			RoomID:      strings.TrimSpace(op.spec.ScopeID),
+			RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
+			AgentID:     strings.TrimSpace(op.spec.AgentID),
+		}
+		op.mu.Unlock()
+
+		leaseRef, release := op.manager.humanTakeover.AcquireOperationLease(meta)
+
+		op.mu.Lock()
+		op.htStarting = false
+		op.htReadyCh = nil
+		closing := op.closing
+		if !closing {
+			op.htOpID = leaseRef.OperationID
+			op.htLeaseToken = leaseRef.LeaseToken
+			op.htRelease = release
+		}
+		close(readyCh)
+		op.mu.Unlock()
+
+		if closing {
+			release()
+		}
+		return leaseRef.OperationID
+	}
+}
+
+func (op *operation) humanTakeoverLeaseToken() uint64 {
+	if op == nil {
+		return 0
+	}
+	op.mu.Lock()
+	tok := op.htLeaseToken
+	op.mu.Unlock()
+	return tok
+}
+
+func (op *operation) humanTakeoverOpID() string {
+	if op == nil {
+		return ""
+	}
+	op.mu.Lock()
+	id := op.htOpID
+	op.mu.Unlock()
+	if id != "" {
+		return id
+	}
+	if trimmed := strings.TrimSpace(op.identity.OperationID); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(op.label)
+}
+
+func (op *operation) releaseHumanTakeover() {
+	if op == nil {
+		return
+	}
+	for {
+		op.mu.Lock()
+		if op.htStarting {
+			waitCh := op.htReadyCh
+			op.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		rel := op.htRelease
+		op.htRelease = nil
+		op.htLeaseToken = 0
+		op.mu.Unlock()
+		if rel != nil {
+			rel()
+		}
+		return
+	}
 }
 
 func (op *operation) invalidateCuaSnapshotsAfterPause() {
@@ -779,6 +984,7 @@ func (m *Manager) discoverCatalog(ctx context.Context, op *operation) (*toolCata
 		}
 	} else if op.cua, computerTools, op.computerErr = m.openCua(ctx, op); op.computerErr != nil {
 		if op.cua != nil {
+			op.cua.unregisterSelfPID()
 			if err := op.cua.client.close(); err != nil {
 				return nil, errors.Join(op.computerErr, err)
 			}
@@ -844,6 +1050,7 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		if session == nil {
 			return nil, err
 		}
+		session.unregisterSelfPID()
 		closeErr := session.client.close()
 		if closeErr == nil {
 			return nil, err
@@ -852,6 +1059,7 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		return nil, errors.Join(err, closeErr)
 	}
 	if previous := op.cua; previous != nil {
+		previous.unregisterSelfPID()
 		oldWatcher = previous.windowShare
 		// A session replacing one whose driver stopped keeps the app it
 		// brought forward, so a user who switched apps meanwhile has still
@@ -1141,6 +1349,7 @@ func (op *operation) close() error {
 		}
 		op.manager.mu.Unlock()
 		op.manager.clearComputerUseOperation(op)
+		op.releaseHumanTakeover()
 		if op.pauseGate != nil {
 			op.pauseGate.Close()
 		}
@@ -1306,6 +1515,13 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.mu.Unlock()
+	if m.humanTakeoverUnsub != nil {
+		m.humanTakeoverUnsub()
+		m.humanTakeoverUnsub = nil
+	}
+	if m.humanTakeover != nil {
+		m.humanTakeover.Close()
+	}
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
 	}

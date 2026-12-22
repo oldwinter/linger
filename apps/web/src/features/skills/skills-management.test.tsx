@@ -1004,6 +1004,376 @@ describe("SkillsSettingsPage", () => {
     );
     expect(screen.getByText("Showing 1 / 2 local Skills")).toBeVisible();
     expect(screen.queryByText("/architect")).toBeNull();
+
+    // Leading-slash display name filter matches local Skills, while bare "/" does not falsely match.
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        "Filter local Skills by name, harness, or source…",
+      ),
+      { target: { value: "/architect" } },
+    );
+    expect(screen.getByText("Showing 1 / 2 local Skills")).toBeVisible();
+    expect(screen.getByText("/architect")).toBeVisible();
+    expect(screen.queryByText("/blast-radius")).toBeNull();
+
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        "Filter local Skills by name, harness, or source…",
+      ),
+      { target: { value: "/" } },
+    );
+    expect(
+      screen.getByText(
+        "No local Skills were found for the selected harness directories.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("filters built-in, custom, and inherited local Skills by leading-slash display name in sidebar compact mode (#2023)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.localComputers = [
+      {
+        ...runtime.seed.localComputers[0]!,
+        computer_id: "computer-jenny-mac",
+        display_name: "Jenny Mac",
+        runtimes: [{ models: [], status: "ready", type: "codex" }],
+        status: "online",
+      },
+    ];
+    runtime.seed.tenantAgents = runtime.seed.tenantAgents.map((agent) =>
+      agent.actor.id === "actor-codex"
+        ? {
+            ...agent,
+            runtime: {
+              ...agent.runtime,
+              placement: {
+                computer_id: "computer-jenny-mac",
+                runtime_type: "codex" as const,
+                type: "local" as const,
+              },
+            },
+            skill_bindings: [
+              {
+                description: "Review diffs for correctness.",
+                enabled: true,
+                is_default: false,
+                manifest_version: "1.0.0",
+                name: "code-audit",
+                skill_id: "skill-code-audit",
+              },
+              {
+                description: "Read, create, or change PDF files with Python.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.1",
+                name: "pdf",
+                skill_id: "simplexai_builtin_pdf",
+              },
+              {
+                description: "Create, inspect, or edit Word DOCX files.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.0",
+                name: "docx",
+                skill_id: "simplexai_builtin_docx",
+              },
+              {
+                description: "Review queued papers, PDFs, and notes overnight.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.0",
+                name: "magi-reading-club",
+                skill_id: "simplexai_magi_reading_club",
+              },
+              {
+                description:
+                  "Entity search and social/GitHub/web extraction pipelines.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.1",
+                name: "lev8-search",
+                skill_id: "simplexai_lev8_search",
+              },
+            ],
+          }
+        : agent,
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 2,
+        items: [
+          {
+            agent_actor_id: params.agentId,
+            binding_version: 2,
+            config: {},
+            enabled: true,
+            id: "binding-code-audit",
+            skill: {
+              manifest_version: "1.0.0",
+              skill_id: "skill-code-audit",
+            },
+            tenant_id: "tenant-northstar",
+            updated_at: "2026-12-20T00:00:00Z",
+            updated_by_actor_id: "actor-jenny",
+          },
+        ],
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+      items: [
+        {
+          access_scope: "owner" as const,
+          availability: "active" as const,
+          created_at: "2026-12-20T00:00:00Z",
+          description: "Review diffs for correctness.",
+          file_count: 1,
+          is_default: false,
+          manifest_version: "1.0.0",
+          name: "code-audit",
+          package_name: "code-audit",
+          package_sha256: "a".repeat(64),
+          skill_id: "skill-code-audit",
+          tenant_id: "tenant-northstar",
+        },
+        {
+          access_scope: "platform" as const,
+          availability: "active" as const,
+          created_at: "2026-12-20T00:00:00Z",
+          description: "Generate structured release notes.",
+          file_count: 1,
+          is_default: false,
+          manifest_version: "1.0.0",
+          name: "release-notes",
+          package_name: "release-notes",
+          package_sha256: "b".repeat(64),
+          skill_id: "skill-release-notes",
+          tenant_id: "tenant-northstar",
+        },
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      ({ params }) => ({
+        computer_id: params.computerId,
+        expires_at: "2026-12-22T00:00:00Z",
+        items: [
+          {
+            candidate_ref: "c1",
+            description: "Sketch interfaces before coding.",
+            file_count: 1,
+            importability: "ready" as const,
+            name: "architect",
+            native_enabled: true,
+            native_source: "codex",
+            normalizations: [],
+            package_sha256: "1".repeat(64),
+            risk_flags: [],
+            size_bytes: 512,
+          },
+        ],
+        runtime_type: "codex" as const,
+        scan_id: "scan-codex",
+      }),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <AgentSkillsManager
+              agentId="actor-codex"
+              compact
+              tenantId="tenant-northstar"
+            />
+          ),
+          path: "/t/:tenantId/rooms/r1",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/r1"] },
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const filterInput = await screen.findByRole("searchbox", {
+      name: "Filter Skills",
+    });
+    expect(await screen.findByText("/code-audit")).toBeVisible();
+    await screen.findByText(/1 read-only Skill inherited from Jenny Mac/);
+
+    // Leading-slash "/pdf" matches /pdf without falsely matching descriptions mentioning PDF.
+    fireEvent.change(filterInput, { target: { value: "/pdf" } });
+    expect(screen.getByText("/pdf")).toBeVisible();
+    expect(screen.getByText("1 / 4")).toBeVisible();
+    expect(screen.queryByText("/magi-reading-club")).toBeNull();
+    expect(screen.queryByText("/docx")).toBeNull();
+    expect(screen.queryByText("/code-audit")).toBeNull();
+
+    // Mixed case and surrounding whitespace " /PDF " still matches /pdf.
+    fireEvent.change(filterInput, { target: { value: " /PDF " } });
+    expect(screen.getByText("/pdf")).toBeVisible();
+    expect(screen.getByText("1 / 4")).toBeVisible();
+
+    // Leading-slash "/docx" matches /docx.
+    fireEvent.change(filterInput, { target: { value: "/docx" } });
+    expect(screen.getByText("/docx")).toBeVisible();
+    expect(screen.queryByText("/pdf")).toBeNull();
+
+    // Plain "pdf" keeps matching both /pdf and descriptions mentioning PDFs.
+    fireEvent.change(filterInput, { target: { value: "pdf" } });
+    expect(screen.getByText("/pdf")).toBeVisible();
+    expect(screen.getByText("/magi-reading-club")).toBeVisible();
+    expect(screen.getByText("2 / 4")).toBeVisible();
+
+    // Non-prefix slash in descriptions ("social/github") still matches; "/github" does not.
+    fireEvent.change(filterInput, { target: { value: "social/github" } });
+    expect(screen.getByText("/lev8-search")).toBeVisible();
+    fireEvent.change(filterInput, { target: { value: "/github" } });
+    expect(screen.getByText('No Skills match "/github".')).toBeVisible();
+
+    // Custom and inherited local Skills also match leading-slash queries.
+    fireEvent.change(filterInput, { target: { value: "/code-audit" } });
+    expect(screen.getByText("/code-audit")).toBeVisible();
+    fireEvent.change(filterInput, { target: { value: "/architect" } });
+    expect(screen.getByText("/architect")).toBeVisible();
+    expect(screen.getByText("Showing 1 / 1 local Skills")).toBeVisible();
+
+    // Bare "/" and "/nonexistent" show empty-match notice without false hits.
+    fireEvent.change(filterInput, { target: { value: "/" } });
+    expect(screen.getByText('No Skills match "/".')).toBeVisible();
+    expect(screen.queryByText("/pdf")).toBeNull();
+    expect(screen.queryByText("/lev8-search")).toBeNull();
+
+    fireEvent.change(filterInput, { target: { value: "/nonexistent" } });
+    expect(screen.getByText('No Skills match "/nonexistent".')).toBeVisible();
+
+    // Clear filter restores full list.
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Clear filter" })[1]!,
+    );
+    expect(filterInput).toHaveValue("");
+    expect(screen.getByText("/code-audit")).toBeVisible();
+    expect(screen.queryByText(/No Skills match/)).toBeNull();
+
+    // Whitespace-only input stays unfiltered.
+    fireEvent.change(filterInput, { target: { value: "   " } });
+    expect(screen.getByText("/code-audit")).toBeVisible();
+    expect(screen.queryByText(/No Skills match/)).toBeNull();
+
+    // Library picker modal also supports leading-slash display names and rejects bare "/".
+    fireEvent.click(screen.getByRole("button", { name: "Add Skill" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Add from Skill Library" }),
+    );
+    const libraryInput = await screen.findByRole("searchbox", {
+      name: "Search Library Skills…",
+    });
+    fireEvent.change(libraryInput, { target: { value: "/release-notes" } });
+    expect(screen.getByText("/release-notes")).toBeVisible();
+    fireEvent.change(libraryInput, { target: { value: "/" } });
+    expect(screen.getByText('No Library Skills match "/".')).toBeVisible();
+  });
+
+  it("matches leading-slash built-in Skill names in Settings -> Skills -> By Agent (#2023)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.tenantAgents = runtime.seed.tenantAgents.map((agent) =>
+      agent.actor.id === "actor-codex"
+        ? {
+            ...agent,
+            skill_bindings: [
+              {
+                description: "Read, create, or change PDF files with Python.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.1",
+                name: "pdf",
+                skill_id: "simplexai_builtin_pdf",
+              },
+              {
+                description: "Create, inspect, or edit Word DOCX files.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.0",
+                name: "docx",
+                skill_id: "simplexai_builtin_docx",
+              },
+            ],
+          }
+        : agent,
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 1,
+        items: [],
+      }),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <SkillsSettingsPage />,
+          path: "/t/:tenantId/settings/skills",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/settings/skills?tab=agents&agent=actor-codex",
+        ],
+      },
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const filterInput = await screen.findByRole("searchbox", {
+      name: "Filter Skills",
+    });
+
+    fireEvent.change(filterInput, { target: { value: "/docx" } });
+    expect(screen.getByText("/docx")).toBeVisible();
+    expect(screen.queryByText("/pdf")).toBeNull();
+
+    fireEvent.change(filterInput, { target: { value: " /PDF " } });
+    expect(screen.getByText("/pdf")).toBeVisible();
+    expect(screen.queryByText("/docx")).toBeNull();
+
+    fireEvent.change(filterInput, { target: { value: "/nonexistent" } });
+    expect(screen.getByText('No Skills match "/nonexistent".')).toBeVisible();
+
+    fireEvent.change(filterInput, { target: { value: "/" } });
+    expect(screen.getByText('No Skills match "/".')).toBeVisible();
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Clear filter" })[1]!,
+    );
+    expect(filterInput).toHaveValue("");
+    expect(screen.queryByText(/No Skills match/)).toBeNull();
   });
 });
 

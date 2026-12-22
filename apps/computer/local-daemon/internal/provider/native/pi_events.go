@@ -223,6 +223,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.failureCode = ""
 			t.diagnostics = RuntimeFailureDiagnostics{}
 			t.lengthTruncated = false
+			t.truncatedReason = ""
 			t.aborted = false
 			t.compactionAbortRequested = false
 		}
@@ -270,7 +271,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.recordTurnLink(false)
 			t.mu.Lock()
 			t.textID = "pi-text-" + piRandomHex(12)
-			t.filter = piMarkupFilter{}
+			t.filter = piMarkupFilter{leadPassthrough: t.oneShot}
 			t.thinkingOpen = false
 			t.sawThinkingDelta = false
 			t.thinkingClosed = false
@@ -466,6 +467,7 @@ func (t *piTurn) noteFailure(message string) {
 	t.aborted = false
 	t.compactionAbortRequested = false
 	t.lengthTruncated = false
+	t.truncatedReason = ""
 	t.invalidToolCall = false
 	t.failureCode = failureCode
 	t.diagnostics = diagnostics
@@ -540,7 +542,11 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	if message.Role != "assistant" {
 		return
 	}
+	t.mu.Lock()
+	wasThinkingOpen := t.thinkingOpen
+	t.mu.Unlock()
 	t.finishThinking("", observed)
+	hadOpenCompositions := t.hasOpenCompositions()
 	switch message.StopReason {
 	case "error", "length":
 		t.abandonCompositions("failed")
@@ -593,6 +599,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	t.mu.Lock()
 	requestMaxTokens := t.requestMaxTokens
 	t.requestMaxTokens = 0
+	hadUnclosedFilterControl := t.filter.hasUnclosedControl()
 	rest, id := t.filter.flush(), t.textID
 	if id == "" && rest != "" {
 		id = "pi-text-" + piRandomHex(12)
@@ -607,19 +614,22 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.assistantStopReason = "unknown"
 	}
 	t.modelPending = t.modelPending && message.StopReason == "aborted"
-	t.output = piMessageText(message.Content)
+	rawText := piMessageText(message.Content)
+	t.output = rawText
 	if !t.oneShot {
-		t.output = piFilterMarkup(t.output)
+		t.output = piFilterMarkup(rawText)
 	}
 	if t.compactionAbortRequested && message.StopReason == "aborted" {
 		t.aborted = true
 		t.lengthTruncated = false
+		t.truncatedReason = ""
 	} else {
 		t.failure = ""
 		t.failureCode = ""
 		t.diagnostics = RuntimeFailureDiagnostics{}
 		t.compactionAbortRequested = false
 		t.lengthTruncated = false
+		t.truncatedReason = ""
 		t.invalidToolCall = false
 		t.aborted = message.StopReason == "aborted"
 		switch {
@@ -638,13 +648,30 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			}
 		case message.StopReason == "length" && !t.prefillOnly:
 			t.lengthTruncated = true
-			t.failure = "Pi assistant response truncated by token limit (stopReason=length)"
-			if detail := strings.TrimSpace(message.ErrorMessage); detail != "" {
-				t.failure += ": " + detail
-			}
-			if piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens) {
-				t.failureCode = "context_too_long"
-				t.diagnostics.Code = "contextWindowExceeded"
+			isOverflow := piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens)
+			hasToolCalls := hadOpenCompositions || piMessageHasToolCall(message.Content)
+			hasUnsafeControl := hadUnclosedFilterControl ||
+				wasThinkingOpen ||
+				piMessageEndsInThinking(message.Content) ||
+				piTextHasUnclosedTruncatedControl(rawText)
+			hasVisibleOutput := piHasVisibleText(t.output)
+			if !t.oneShot && !isOverflow && !hasToolCalls && !hasUnsafeControl && hasVisibleOutput {
+				// Preserve visible prose generated before the single-response
+				// output limit was reached so the user keeps the partial reply
+				// and can trigger one-click continuation. Context overflows,
+				// truncated tool calls, unclosed control/thinking markup,
+				// empty/thinking-only turns, and one-shot background calls
+				// still fail closed.
+				t.truncatedReason = TruncatedReasonMaxTokens
+			} else {
+				t.failure = "Pi assistant response truncated by token limit (stopReason=length)"
+				if detail := strings.TrimSpace(message.ErrorMessage); detail != "" {
+					t.failure += ": " + detail
+				}
+				if isOverflow {
+					t.failureCode = "context_too_long"
+					t.diagnostics.Code = "contextWindowExceeded"
+				}
 			}
 		}
 	}
@@ -660,9 +687,16 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.output = ""
 	}
 	model := piQualifiedModel(message.Provider, message.Model)
-	response := ModelResponse{Model: model}
-	if usage := message.Usage; usage != nil {
-		count := usage.count()
+	response := ModelResponse{Model: model, TruncatedReason: t.truncatedReason}
+	kvObs, hasKVObs := t.buildTurnKVCacheObservationLocked(message, fallbackModel, endpoints)
+	hasReconciledUsage := hasKVObs && (kvObs.resolvedUsage.Input > 0 || kvObs.resolvedUsage.Output > 0 || kvObs.resolvedUsage.CacheRead > 0 || kvObs.resolvedUsage.CacheWrite > 0 || kvObs.resolvedUsage.Reasoning > 0)
+	if message.Usage != nil || hasReconciledUsage {
+		var count TokenCount
+		if hasKVObs {
+			count = kvObs.resolvedUsage
+		} else {
+			count = message.Usage.count()
+		}
 		response.Usage = count
 		t.lastUsage = map[string]TokenCount{model: count}
 		if stepTotal := count.Input + count.CacheRead + count.CacheWrite + count.Output; stepTotal > 0 {
@@ -681,11 +715,13 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		total.Reasoning += count.Reasoning
 		t.usage[model] = total
 	}
-	kvObs, hasKVObs := t.buildTurnKVCacheObservationLocked(message, fallbackModel, endpoints)
+	fallbackEngine := normalizePiLocalEngine(t.localEngine)
 	t.mu.Unlock()
 	if hasKVObs {
 		kvObs.attachToModelResponse(&response)
 		t.logTurnKVCache(kvObs)
+	} else if response.Engine == "" && fallbackEngine != "" {
+		response.Engine = fallbackEngine
 	}
 	if rest != "" && !failed {
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, Body: rest})
@@ -746,6 +782,43 @@ func piMessageOf(event piEventFrame) piWireMessage {
 	var message piWireMessage
 	_ = json.Unmarshal(event.Message, &message)
 	return message
+}
+
+func piMessageHasToolCall(content json.RawMessage) bool {
+	var blocks []piToolBlock
+	if json.Unmarshal(content, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
+		switch block.Type {
+		case "toolCall", "tool_use", "server_tool_use":
+			return true
+		}
+	}
+	return false
+}
+
+func piMessageEndsInThinking(content json.RawMessage) bool {
+	var parts []json.RawMessage
+	if json.Unmarshal(content, &parts) != nil {
+		return false
+	}
+	lastType := ""
+	for _, raw := range parts {
+		var part struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
+		}
+		if json.Unmarshal(raw, &part) != nil || part.Type == "" {
+			continue
+		}
+		if part.Type == "text" && part.Text == "" {
+			continue
+		}
+		lastType = part.Type
+	}
+	return lastType == "thinking"
 }
 
 func piMessageText(content json.RawMessage) string {

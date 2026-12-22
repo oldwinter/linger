@@ -96,6 +96,7 @@ type sidecarRuntimePayload struct {
 	KeepLoadedSeconds    int64                `json:"keep_loaded_seconds"`
 	IdleRemainingSeconds *int64               `json:"idle_remaining_seconds"`
 	ActiveSessions       uint64               `json:"active_sessions"`
+	VadDetector          *string              `json:"vad_detector"`
 	Error                *sidecarErrorPayload `json:"error"`
 }
 
@@ -529,6 +530,17 @@ func resolveSidecarRuntimeState(rt *sidecarRuntimePayload) (string, bool) {
 	return "standby", true
 }
 
+func normalizeSpeechVadDetector(raw *string) string {
+	if raw == nil {
+		return ""
+	}
+	cleaned := strings.ToLower(strings.TrimSpace(*raw))
+	if slices.Contains(speechVadDetectors, cleaned) {
+		return cleaned
+	}
+	return ""
+}
+
 func decodeSidecarRuntimePayload(raw []byte) (sidecarRuntimePayload, sidecarHTTPOutcome, error) {
 	var rt sidecarRuntimePayload
 	if err := json.Unmarshal(raw, &rt); err != nil {
@@ -543,6 +555,12 @@ func decodeSidecarRuntimePayload(raw []byte) (sidecarRuntimePayload, sidecarHTTP
 		rt.State = resolved
 	} else {
 		rt.State = resolved
+	}
+	if vad := normalizeSpeechVadDetector(rt.VadDetector); vad != "" {
+		v := vad
+		rt.VadDetector = &v
+	} else {
+		rt.VadDetector = nil
 	}
 	return rt, sidecarHTTPOK, nil
 }
@@ -633,6 +651,9 @@ func mapSpeechRuntimeFromPayload(rt *sidecarRuntimePayload) (*wire.LocalSpeechRu
 	if rt.IdleRemainingSeconds != nil && *rt.IdleRemainingSeconds >= 0 && *rt.IdleRemainingSeconds <= 86400 {
 		v := uint64(*rt.IdleRemainingSeconds)
 		wireRT.IdleRemainingSeconds = &v
+	}
+	if vad := normalizeSpeechVadDetector(rt.VadDetector); vad != "" {
+		wireRT.VadDetector = vad
 	}
 	var baseURL, keyFile string
 	if rt.BaseURL != nil && rt.KeyFile != nil {

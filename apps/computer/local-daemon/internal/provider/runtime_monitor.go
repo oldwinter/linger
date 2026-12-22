@@ -1117,6 +1117,19 @@ func runtimeCredentialWatchPaths(runtimeType string, environment map[string]stri
 			filepath.Join(dir, "auth.json"),
 			filepath.Join(dir, "config.yaml"),
 		}
+	case "dsh":
+		dir := localworkspace.EnvLookup(environment, "DSH_HOME")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".dsh")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, localworkspace.DSHCredentialsFileName),
+			filepath.Join(dir, "cordis.patch.yml"),
+			filepath.Join(dir, "profiles", "acp", "cordis.patch.yml"),
+		}
 	default:
 		return nil
 	}
@@ -1457,6 +1470,7 @@ func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnosti
 	probeOpts := probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
+		runtimeVersion:                diagnostic.Version,
 		attempt:                       attempt,
 		skipAntigravityContextWindows: shouldSkipAntigravityContextWindowSweep(diagnostic, urgent),
 		antigravityCustomWrapper:      isAntigravityCustomWrapperDiagnostic(diagnostic),

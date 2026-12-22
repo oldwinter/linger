@@ -39,6 +39,24 @@ type Config struct {
 	EnvPassthrough  []string
 	WorkspaceGrants []WorkspaceGrant
 	Owners          []Owner
+	// DefaultAssistantWorkspaceRoot optionally overrides the default visible
+	// root directory (~/LingerX/Assistants) for newly created assistant contexts.
+	DefaultAssistantWorkspaceRoot string
+	// AssistantWorkspaceOverrides maps opaque assistant IDs to per-assistant
+	// visible folder overrides and/or stable folder names.
+	AssistantWorkspaceOverrides map[string]AssistantWorkspaceOverride
+	// AssistantWorkspacesInstanceID scopes assistant workspace state, journal,
+	// and summary isolation when multiple active homes share one StateDirectory.
+	AssistantWorkspacesInstanceID string
+	// AssistantWorkspacesConfigRevision optionally records the confirmed
+	// revision of the Desktop mirror so a stale Desktop cold-start mirror never
+	// overwrites newer Daemon state as an offline edit.
+	AssistantWorkspacesConfigRevision *int64
+	// AssistantWorkspacesMirrorPlaceholder marks an empty Desktop cold-start
+	// config written when Desktop has neither a confirmed baseline nor a
+	// matching same-instance mirror on disk, telling the Daemon to preserve its
+	// existing isolated instance state instead of importing an empty tuple.
+	AssistantWorkspacesMirrorPlaceholder bool
 	// Desktop is set when the Linger Desktop app runs this Daemon as its child.
 	Desktop *Desktop
 	// LocalModels locates the localmodels tool the installer prepared; nil
@@ -111,21 +129,75 @@ type WorkspaceGrant struct {
 	Bindings json.RawMessage `json:"bindings,omitempty"`
 }
 
+// AssistantWorkspaceOverride configures one assistant's visible workspace
+// override path and/or persisted deterministic folder name.
+type AssistantWorkspaceOverride struct {
+	CustomPath string `json:"custom_path,omitempty"`
+	FolderName string `json:"folder_name,omitempty"`
+}
+
+// IsValidOpaqueAssistantID reports whether id is a valid opaque assistant
+// identifier free of path separators, parent-traversal tokens, NUL/control
+// characters, and excessive length.
+func IsValidOpaqueAssistantID(id string) bool {
+	if id == "" || len(id) > 128 || strings.TrimSpace(id) != id {
+		return false
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeFolderSegment(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlOrNul(value string) bool {
+	for i := range len(value) {
+		c := value[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 type encodedConfig struct {
-	RunnerID                            string              `json:"runner_id"`
-	DisplayName                         string              `json:"display_name"`
-	Gateway                             encodedGateway      `json:"gateway"`
-	StateDirectory                      string              `json:"state_directory"`
-	RuntimePaths                        map[string]string   `json:"runtime_paths,omitempty"`
-	EnabledRuntimes                     json.RawMessage     `json:"enabled_runtimes,omitempty"`
-	PreferredRuntime                    string              `json:"preferred_runtime,omitempty"`
-	EnvPassthrough                      []string            `json:"env_passthrough,omitempty"`
-	WorkspaceGrants                     []WorkspaceGrant    `json:"workspace_grants"`
-	CredentialExpiresAt                 string              `json:"credential_expires_at,omitempty"`
-	Codex                               *encodedCodex       `json:"codex,omitempty"`
-	Desktop                             *encodedDesktop     `json:"desktop,omitempty"`
-	LocalModels                         *encodedLocalModels `json:"local_models,omitempty"`
-	AllowHeadlessVaultPrivateFSFallback bool                `json:"allow_headless_vault_privatefs_fallback,omitempty"`
+	RunnerID                             string                                `json:"runner_id"`
+	DisplayName                          string                                `json:"display_name"`
+	Gateway                              encodedGateway                        `json:"gateway"`
+	StateDirectory                       string                                `json:"state_directory"`
+	RuntimePaths                         map[string]string                     `json:"runtime_paths,omitempty"`
+	EnabledRuntimes                      json.RawMessage                       `json:"enabled_runtimes,omitempty"`
+	PreferredRuntime                     string                                `json:"preferred_runtime,omitempty"`
+	EnvPassthrough                       []string                              `json:"env_passthrough,omitempty"`
+	WorkspaceGrants                      []WorkspaceGrant                      `json:"workspace_grants"`
+	DefaultAssistantWorkspaceRoot        string                                `json:"default_assistant_workspace_root,omitempty"`
+	AssistantWorkspaceOverrides          map[string]AssistantWorkspaceOverride `json:"assistant_workspace_overrides,omitempty"`
+	AssistantWorkspacesInstanceID        string                                `json:"assistant_workspaces_instance_id,omitempty"`
+	AssistantWorkspacesConfigRevision    *int64                                `json:"assistant_workspaces_config_revision,omitempty"`
+	AssistantWorkspacesMirrorPlaceholder bool                                  `json:"assistant_workspaces_mirror_placeholder,omitempty"`
+	CredentialExpiresAt                  string                                `json:"credential_expires_at,omitempty"`
+	Codex                                *encodedCodex                         `json:"codex,omitempty"`
+	Desktop                              *encodedDesktop                       `json:"desktop,omitempty"`
+	LocalModels                          *encodedLocalModels                   `json:"local_models,omitempty"`
+	AllowHeadlessVaultPrivateFSFallback  bool                                  `json:"allow_headless_vault_privatefs_fallback,omitempty"`
 }
 
 type encodedLocalModels struct {
@@ -152,9 +224,13 @@ type encodedGateway struct {
 	TokenEnv  string `json:"token_env,omitempty"`
 }
 
+// MaxConfigBytes is the shared size ceiling for reading and writing the owner
+// Computer config JSON file so no writer can emit a mirror Load cannot read.
+const MaxConfigBytes = 1024 * 1024
+
 // Load reads and validates the owner-only config at path and its credential.
 func Load(path string, environment map[string]string) (Config, error) {
-	encoded, err := readOwnerFile(path, 1024*1024)
+	encoded, err := readOwnerFile(path, MaxConfigBytes)
 	if err != nil {
 		return Config{}, fmt.Errorf("read Computer config: %w", err)
 	}
@@ -285,13 +361,62 @@ func Load(path string, environment map[string]string) (Config, error) {
 			grant.Scope = "bindings"
 		}
 	}
+	defaultAssistantRoot := strings.TrimSpace(value.DefaultAssistantWorkspaceRoot)
+	if defaultAssistantRoot != "" {
+		if hasControlOrNul(defaultAssistantRoot) || !filepath.IsAbs(defaultAssistantRoot) {
+			return Config{}, errors.New("default_assistant_workspace_root must be a clean absolute path")
+		}
+		defaultAssistantRoot = filepath.Clean(defaultAssistantRoot)
+	}
+	var assistantOverrides map[string]AssistantWorkspaceOverride
+	if len(value.AssistantWorkspaceOverrides) > 0 {
+		assistantOverrides = make(map[string]AssistantWorkspaceOverride, len(value.AssistantWorkspaceOverrides))
+		for agentID, ov := range value.AssistantWorkspaceOverrides {
+			if !IsValidOpaqueAssistantID(agentID) {
+				return Config{}, errors.New("assistant_workspace_overrides contains an invalid assistant id")
+			}
+			customPath := strings.TrimSpace(ov.CustomPath)
+			if customPath != "" {
+				if hasControlOrNul(customPath) || !filepath.IsAbs(customPath) {
+					return Config{}, errors.New("assistant_workspace_overrides custom_path must be a clean absolute path")
+				}
+				customPath = filepath.Clean(customPath)
+			}
+			folderName := strings.TrimSpace(ov.FolderName)
+			if folderName != "" && !isSafeFolderSegment(folderName) {
+				return Config{}, errors.New("assistant_workspace_overrides folder_name is invalid")
+			}
+			assistantOverrides[agentID] = AssistantWorkspaceOverride{
+				CustomPath: customPath,
+				FolderName: folderName,
+			}
+		}
+	}
+	assistantWorkspacesInstanceID := strings.TrimSpace(value.AssistantWorkspacesInstanceID)
+	if assistantWorkspacesInstanceID != "" && !IsValidOpaqueAssistantID(assistantWorkspacesInstanceID) {
+		return Config{}, errors.New("assistant_workspaces_instance_id is invalid")
+	}
+	var assistantWorkspacesConfigRevision *int64
+	if value.AssistantWorkspacesConfigRevision != nil {
+		if *value.AssistantWorkspacesConfigRevision < 0 {
+			return Config{}, errors.New("assistant_workspaces_config_revision must be non-negative")
+		}
+		rev := *value.AssistantWorkspacesConfigRevision
+		assistantWorkspacesConfigRevision = &rev
+	}
 	return Config{
 		ComputerID: value.RunnerID, DisplayName: value.DisplayName,
 		GatewayURL: value.Gateway.URL, GatewayToken: token, CodexAuthFile: codexAuthFile(value.Codex), StateDirectory: value.StateDirectory,
 		RuntimePaths:    value.RuntimePaths,
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
-		EnvPassthrough:  slices.Clone(value.EnvPassthrough),
-		WorkspaceGrants: value.WorkspaceGrants, Owners: owners, Desktop: desktop, LocalModels: localModels,
+		EnvPassthrough:                       slices.Clone(value.EnvPassthrough),
+		WorkspaceGrants:                      value.WorkspaceGrants,
+		DefaultAssistantWorkspaceRoot:        defaultAssistantRoot,
+		AssistantWorkspaceOverrides:          assistantOverrides,
+		AssistantWorkspacesInstanceID:        assistantWorkspacesInstanceID,
+		AssistantWorkspacesConfigRevision:    assistantWorkspacesConfigRevision,
+		AssistantWorkspacesMirrorPlaceholder: value.AssistantWorkspacesMirrorPlaceholder,
+		Owners:                               owners, Desktop: desktop, LocalModels: localModels,
 		AllowHeadlessVaultPrivateFSFallback: desktop == nil && value.AllowHeadlessVaultPrivateFSFallback,
 		LocalModelsUpdateChannel:            localModelsUpdateChannel,
 		UIFeatures:                          UIFeaturesFromEnv(environment),
@@ -310,7 +435,7 @@ const SetupLockName = "setup.lock"
 // MigrateSetupConfig upgrades an existing config while setup owns the lock in
 // lockedStateDirectory. A new installation has no config to migrate.
 func MigrateSetupConfig(path, lockedStateDirectory string) error {
-	encoded, err := readOwnerFile(path, 1024*1024)
+	encoded, err := readOwnerFile(path, MaxConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -331,7 +456,7 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 	if trimmedPath == "" || !filepath.IsAbs(cleanPython) || !filepath.IsAbs(cleanModule) {
 		return errors.New("local_models update requires config path and absolute python/module_directory paths")
 	}
-	initial, err := readOwnerFile(trimmedPath, 1024*1024)
+	initial, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -363,7 +488,7 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 	}
 	defer privatefs.ReleaseLock(lock)
 
-	current, err := readOwnerFile(trimmedPath, 1024*1024)
+	current, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -405,6 +530,128 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
+	var validated encodedConfig
+	if err := decodeConfig(encoded, &validated); err != nil {
+		return fmt.Errorf("validate updated Computer config: %w", err)
+	}
+	return privatefs.WriteFile(trimmedPath, encoded, false)
+}
+
+// UpdateAssistantWorkspaces atomically updates default_assistant_workspace_root
+// and assistant_workspace_overrides in the Computer config at path while
+// holding setup.lock and preserving all other fields.
+func UpdateAssistantWorkspaces(
+	path string,
+	defaultRoot string,
+	overrides map[string]AssistantWorkspaceOverride,
+) error {
+	trimmedPath := strings.TrimSpace(path)
+	if trimmedPath == "" {
+		return errors.New("assistant workspace update requires config path")
+	}
+	cleanDefaultRoot := strings.TrimSpace(defaultRoot)
+	if cleanDefaultRoot != "" {
+		if hasControlOrNul(cleanDefaultRoot) || !filepath.IsAbs(cleanDefaultRoot) {
+			return errors.New("default_assistant_workspace_root must be a clean absolute path")
+		}
+		cleanDefaultRoot = filepath.Clean(cleanDefaultRoot)
+	}
+	cleanOverrides := make(map[string]AssistantWorkspaceOverride, len(overrides))
+	for agentID, ov := range overrides {
+		if !IsValidOpaqueAssistantID(agentID) {
+			return errors.New("assistant_workspace_overrides contains an invalid assistant id")
+		}
+		customPath := strings.TrimSpace(ov.CustomPath)
+		if customPath != "" {
+			if hasControlOrNul(customPath) || !filepath.IsAbs(customPath) {
+				return errors.New("assistant_workspace_overrides custom_path must be a clean absolute path")
+			}
+			customPath = filepath.Clean(customPath)
+		}
+		folderName := strings.TrimSpace(ov.FolderName)
+		if folderName != "" && !isSafeFolderSegment(folderName) {
+			return errors.New("assistant_workspace_overrides folder_name is invalid")
+		}
+		if customPath == "" && folderName == "" {
+			continue
+		}
+		cleanOverrides[agentID] = AssistantWorkspaceOverride{
+			CustomPath: customPath,
+			FolderName: folderName,
+		}
+	}
+
+	initial, err := readOwnerFile(trimmedPath, MaxConfigBytes)
+	if err != nil {
+		return fmt.Errorf("read Computer config: %w", err)
+	}
+	var peek struct {
+		StateDirectory string `json:"state_directory"`
+	}
+	if err := json.Unmarshal(initial, &peek); err != nil || !filepath.IsAbs(peek.StateDirectory) {
+		return errors.New("Computer state directory is invalid")
+	}
+	if err := privatefs.EnsureDir(peek.StateDirectory); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(peek.StateDirectory, SetupLockName)
+	var lock *os.File
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var acquired bool
+		lock, acquired, err = privatefs.AcquireLock(lockPath)
+		if err != nil {
+			return err
+		}
+		if acquired {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("Computer configuration is being updated")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer privatefs.ReleaseLock(lock)
+
+	current, err := readOwnerFile(trimmedPath, MaxConfigBytes)
+	if err != nil {
+		return fmt.Errorf("read Computer config: %w", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(current, &fields); err != nil || fields == nil {
+		return errors.New("decode Computer config: invalid JSON object")
+	}
+	if cleanDefaultRoot == "" {
+		delete(fields, "default_assistant_workspace_root")
+	} else {
+		encodedRoot, err := json.Marshal(cleanDefaultRoot)
+		if err != nil {
+			return err
+		}
+		fields["default_assistant_workspace_root"] = encodedRoot
+	}
+	if len(cleanOverrides) == 0 {
+		delete(fields, "assistant_workspace_overrides")
+	} else {
+		encodedOverrides, err := json.Marshal(cleanOverrides)
+		if err != nil {
+			return err
+		}
+		fields["assistant_workspace_overrides"] = encodedOverrides
+	}
+	// Clear any older Desktop mirror baseline/placeholder tags whenever the
+	// Daemon itself updates config.json so subsequent manual offline edits are
+	// still imported normally.
+	delete(fields, "assistant_workspaces_config_revision")
+	delete(fields, "assistant_workspaces_mirror_placeholder")
+	encoded, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	if len(encoded) > MaxConfigBytes {
+		return fmt.Errorf("updated Computer config exceeds max size (%d > %d bytes)", len(encoded), MaxConfigBytes)
+	}
 	var validated encodedConfig
 	if err := decodeConfig(encoded, &validated); err != nil {
 		return fmt.Errorf("validate updated Computer config: %w", err)

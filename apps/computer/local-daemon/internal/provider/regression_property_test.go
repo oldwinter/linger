@@ -51,7 +51,7 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 		}).Draw(rt, "op_kind")
 		prov := rapid.SampledFrom([]string{
 			"codex", "claude", "pi", "antigravity",
-			"gemini", "cursor", "opencode", "hermes", "unknown",
+			"gemini", "cursor", "opencode", "hermes", "dsh", "unknown",
 		}).Draw(rt, "provider")
 		readOnlySweep := rapid.Bool().Draw(rt, "read_only_sweep")
 
@@ -261,11 +261,22 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 
 // Regression property test for commit bdee29b37 (daemon-read-only-sweep-runtime-capability-gate).
 func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		BridgeVersion:        "1.0.0",
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		Verified:             true,
+	})
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
 	canonicalHardEnforced := map[string]bool{
 		"codex":       true,
 		"claude":      true,
 		"pi":          true,
 		"antigravity": true,
+		"dsh":         true,
 	}
 	canonicalBYOR := map[string]bool{
 		"gemini":   true,
@@ -275,10 +286,10 @@ func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
 	}
 
 	rapid.Check(t, func(rt *rapid.T) {
-		// AllRuntimeSecurityCapabilities must return a defensively copied 8-runtime table.
+		// AllRuntimeSecurityCapabilities must return a defensively copied 9-runtime table.
 		all := AllRuntimeSecurityCapabilities()
-		if len(all) != 8 {
-			rt.Fatalf("AllRuntimeSecurityCapabilities() len = %d, want 8", len(all))
+		if len(all) != 9 {
+			rt.Fatalf("AllRuntimeSecurityCapabilities() len = %d, want 9", len(all))
 		}
 		mutateIdx := rapid.IntRange(0, len(all)-1).Draw(rt, "mutate_idx")
 		origType := all[mutateIdx].RuntimeType
@@ -294,7 +305,7 @@ func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
 		runtimeType := rapid.OneOf(
 			rapid.Map(rapid.SampledFrom([]string{
 				"codex", "claude", "pi", "antigravity",
-				"gemini", "cursor", "opencode", "hermes",
+				"gemini", "cursor", "opencode", "hermes", "dsh",
 			}), func(base string) string {
 				padL := rapid.SampledFrom([]string{"", " ", "\t"}).Draw(rt, "pad_l")
 				padR := rapid.SampledFrom([]string{"", " ", "\n"}).Draw(rt, "pad_r")
@@ -337,7 +348,7 @@ func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
 
 // Regression property test for commit bdee29b37 (byor-unrelated-secret-scrubbing).
 func TestPropertyBYORUnrelatedSecretScrubbing_bdee29b37(t *testing.T) {
-	byorKinds := []string{"gemini", "cursor", "opencode", "hermes"}
+	byorKinds := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
 	alwaysScrubbedList := make([]string, 0, len(byorAlwaysScrubbedSecretKeys))
 	for k := range byorAlwaysScrubbedSecretKeys {
 		alwaysScrubbedList = append(alwaysScrubbedList, k)
@@ -439,7 +450,7 @@ func TestPropertyBYORUnrelatedSecretScrubbing_bdee29b37(t *testing.T) {
 func TestPropertyGatewayDiagnosticsBYORNotInstalledFilter_6487a2883(t *testing.T) {
 	allTypes := []string{
 		"codex", "claude", "pi", "antigravity",
-		"gemini", "cursor", "opencode", "hermes",
+		"gemini", "cursor", "opencode", "hermes", "dsh",
 		"custom-runtime",
 	}
 	allStatuses := []string{

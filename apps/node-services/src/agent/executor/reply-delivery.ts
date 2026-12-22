@@ -239,6 +239,79 @@ function hasVisibleText(text: string): boolean {
   return /[^\s\p{Cf}]/u.test(text);
 }
 
+/**
+ * Selects the first unanswered Human conversation message in the bound Room
+ * (or one of its Threads) that may receive a single reviewed partial Room
+ * reply when the turn hit stopReason=length before calling `teamhub message`.
+ */
+export function firstTruncatedReplyTarget(
+  messages: readonly Message[],
+  roomId: string,
+  unansweredInboxIds?: readonly string[],
+):
+  | {
+      readonly messageId: string;
+      readonly threadId?: string;
+      readonly allInputsMatchRoomInbox: boolean;
+    }
+  | undefined {
+  const roomInboxId = `room:${roomId}`;
+  let allInputsMatchRoomInbox = messages.length > 0;
+  let target: { messageId: string; threadId?: string } | undefined;
+  for (const message of messages) {
+    const notification = (message as unknown as Record<string, unknown>)
+      .acceptedNotification;
+    if (
+      !isRecord(notification) ||
+      typeof notification.inboxId !== "string" ||
+      !Array.isArray(notification.messages)
+    ) {
+      allInputsMatchRoomInbox = false;
+      continue;
+    }
+    const inboxId = notification.inboxId;
+    if (inboxId !== roomInboxId) {
+      allInputsMatchRoomInbox = false;
+    }
+    if (target) continue;
+    if (unansweredInboxIds && !unansweredInboxIds.includes(inboxId)) {
+      continue;
+    }
+    let threadId: string | undefined;
+    if (inboxId === roomInboxId) {
+      threadId = undefined;
+    } else if (inboxId.startsWith("thread:")) {
+      const candidate = inboxId.slice("thread:".length);
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(candidate)) {
+        continue;
+      }
+      threadId = candidate;
+    } else {
+      continue;
+    }
+    for (const entry of notification.messages) {
+      if (
+        !isRecord(entry) ||
+        entry.externalTrigger ||
+        entry.externalNonOwner ||
+        entry.authorType !== "user" ||
+        entry.messageKind !== "conversation" ||
+        entry.mentioned !== true ||
+        typeof entry.id !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(entry.id)
+      ) {
+        continue;
+      }
+      target = threadId
+        ? { messageId: entry.id, threadId }
+        : { messageId: entry.id };
+      break;
+    }
+  }
+  if (!target) return undefined;
+  return { ...target, allInputsMatchRoomInbox };
+}
+
 /** Only the first, uninterrupted Pi chat may request a fresh public draft.
  * In particular, a declined or unresolved write is not permission to retry.
  */
@@ -282,6 +355,22 @@ export function stopHookInput(
   const requiresReplyConfirmation =
     active?.runId === execution.runId &&
     active.replyDelivery.requiresReplyConfirmation;
+  const truncatedPartialReply =
+    event.truncatedPartialReply &&
+    event.runtime === "pi" &&
+    runtime === "pi" &&
+    execution.kind === "chat" &&
+    active?.runId === execution.runId &&
+    !active.steerOperations.size &&
+    !messageWriteDeclined &&
+    !requiresReplyConfirmation;
+  const canUseIfUnanswered =
+    truncatedPartialReply &&
+    execution.attemptCount === 1 &&
+    !execution.hasYielded &&
+    !execution.resumesAttempt &&
+    !execution.priorAttemptInterrupted &&
+    execution.observedMessages.length === execution.messages.length;
   return {
     runId: execution.runId,
     attempt: event.attempt,
@@ -292,5 +381,7 @@ export function stopHookInput(
       ? { requiresReplyConfirmation: true as const }
       : {}),
     ...(canDraftRoomReply ? { canDraftRoomReply: true as const } : {}),
+    ...(truncatedPartialReply ? { truncatedPartialReply: true as const } : {}),
+    ...(canUseIfUnanswered ? { canUseIfUnanswered: true as const } : {}),
   };
 }

@@ -292,6 +292,15 @@ components:
         active_sessions:
           type: integer
           minimum: 0
+        vad_detector:
+          type: string
+          enum: [silero, rms_fallback, unknown]
+          nullable: true
+          x-enum-varnames:
+            - LocalSpeechVadDetectorSilero
+            - LocalSpeechVadDetectorRmsFallback
+            - LocalSpeechVadDetectorUnknown
+          description: Active voice activity detector reported by the live voice runtime when detected.
     LocalSpeechUnavailableCode:
       type: string
       enum: [TOOL_NOT_INSTALLED, SPEECH_UNSUPPORTED, TOOL_FAILED]

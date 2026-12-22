@@ -12,11 +12,14 @@ import {
   type TenantUsageSummaryFilters,
 } from "@/features/usage-telemetry/usage-telemetry-queries";
 import type { Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { formatFailedLatestActivityStage } from "../runtime-status/runtime-failure-message";
+import type { RuntimeExecutionFailure } from "../runtime-status/runtime-presentation-events";
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterFailureCodesMessages as fm } from "./live-center-failure-codes.messages";
 
 interface AttentionFailureEntry {
   readonly failed?: boolean;
@@ -33,9 +36,83 @@ const FAILURE_DISTRIBUTION_COLORS = [
   "var(--telemetry-compressed)",
   "var(--telemetry-apps)",
   "var(--telemetry-kv)",
+  "var(--telemetry-compute)",
 ] as const;
 
+const MAX_VISIBLE_FAILURE_CODES = 6;
+
 const WEEKLY_RANGE: TenantUsageSummaryFilters = { range: "7d" };
+
+const RUNTIME_FAILURE_CODE_MESSAGES: Readonly<
+  Record<RuntimeExecutionFailure["code"], Message<string>>
+> = {
+  airgap_cloud_model_blocked: fm.failureCodeAirgapCloudModelBlocked,
+  authentication_required: m.failureCodeAuthExpired,
+  byok_authentication_failed: fm.failureCodeByokAuthenticationFailed,
+  cleanup_unconfirmed: fm.failureCodeCleanupUnconfirmed,
+  computer_unavailable: fm.failureCodeComputerUnavailable,
+  context_too_long: m.failureCodeContextOverflow,
+  execution_failed: m.failureCodeExecutionFailed,
+  execution_outcome_unknown: fm.failureCodeExecutionOutcomeUnknown,
+  interrupted: m.failureCodeInterrupted,
+  local_model_unavailable: fm.failureCodeLocalModelUnavailable,
+  model_gateway_unavailable: fm.failureCodeModelGatewayUnavailable,
+  model_not_offered: m.failureCodeModelNotOffered,
+  model_service_error: fm.failureCodeModelServiceError,
+  model_unavailable: m.failureCodeModelNotOffered,
+  network_error: m.failureCodeNetworkError,
+  protocol_incompatible: fm.failureCodeProtocolIncompatible,
+  rate_limited: m.failureCodeRateLimited,
+  reply_not_sent: fm.failureCodeReplyNotSent,
+  reply_undelivered: fm.failureCodeReplyUndelivered,
+  response_too_large: fm.failureCodeResponseTooLarge,
+  session_not_found: fm.failureCodeSessionNotFound,
+  timeout: m.failureCodeTimeout,
+  unclassified: m.failureCodeUnclassified,
+  waiting_background_timeout: m.failureCodeTimeout,
+};
+
+const LEGACY_FAILURE_CODE_MESSAGES: Readonly<Record<string, Message<string>>> =
+  {
+    auth_expired: m.failureCodeAuthExpired,
+    auth_failed: m.failureCodeAuthExpired,
+    canceled: m.failureCodeCanceled,
+    cancelled: m.failureCodeCanceled,
+    computer_offline: m.failureCodeComputerOffline,
+    connection_lost: m.failureCodeNetworkError,
+    context_length_exceeded: m.failureCodeContextOverflow,
+    context_overflow: m.failureCodeContextOverflow,
+    context_window_overflow: m.failureCodeContextOverflow,
+    daemon_offline: m.failureCodeComputerOffline,
+    deadline_exceeded: m.failureCodeTimeout,
+    insufficient_quota: m.failureCodeQuotaExceeded,
+    internal_error: m.failureCodeExecutionFailed,
+    invalid_api_key: m.failureCodeAuthExpired,
+    process_interrupted: m.failureCodeInterrupted,
+    provider_error: fm.failureCodeProviderError,
+    provider_rate_limited: m.failureCodeRateLimited,
+    quota_exceeded: m.failureCodeQuotaExceeded,
+    quota_exhausted: m.failureCodeQuotaExceeded,
+    rate_limit: m.failureCodeRateLimited,
+    rate_limit_exceeded: m.failureCodeRateLimited,
+    run_failed: m.failureCodeExecutionFailed,
+    runner_offline: m.failureCodeComputerOffline,
+    runner_restarted: m.failureCodeInterrupted,
+    runtime_error: m.failureCodeExecutionFailed,
+    timed_out: m.failureCodeTimeout,
+    tool_error: m.failureCodeToolError,
+    tool_failed: m.failureCodeToolError,
+    unauthorized: m.failureCodeAuthExpired,
+    unknown: m.failureCodeUnclassified,
+    unknown_error: m.failureCodeUnclassified,
+    unsupported_model: m.failureCodeModelNotOffered,
+    upstream_unreachable: m.failureCodeNetworkError,
+  };
+
+const FAILURE_CODE_MESSAGE_LOOKUP = new Map<string, Message<string>>([
+  ...Object.entries(RUNTIME_FAILURE_CODE_MESSAGES),
+  ...Object.entries(LEGACY_FAILURE_CODE_MESSAGES),
+]);
 
 function formatUnknownFailureCode(code: string): string {
   const words = code
@@ -49,63 +126,8 @@ function formatUnknownFailureCode(code: string): string {
 }
 
 export function formatFailureCodeBadge(code: string, t: Translate): string {
-  const normalized = code.trim().toLowerCase();
-  switch (normalized) {
-    case "rate_limited":
-    case "provider_rate_limited":
-    case "rate_limit":
-      return t(m.failureCodeRateLimited);
-    case "model_not_offered":
-    case "model_unavailable":
-    case "unsupported_model":
-      return t(m.failureCodeModelNotOffered);
-    case "execution_failed":
-    case "run_failed":
-    case "runtime_error":
-    case "internal_error":
-      return t(m.failureCodeExecutionFailed);
-    case "interrupted":
-    case "process_interrupted":
-    case "runner_restarted":
-      return t(m.failureCodeInterrupted);
-    case "unclassified":
-    case "unknown":
-      return t(m.failureCodeUnclassified);
-    case "auth_expired":
-    case "auth_failed":
-    case "authentication_required":
-    case "unauthorized":
-    case "invalid_api_key":
-      return t(m.failureCodeAuthExpired);
-    case "context_overflow":
-    case "context_length_exceeded":
-      return t(m.failureCodeContextOverflow);
-    case "timeout":
-    case "timed_out":
-    case "deadline_exceeded":
-    case "waiting_background_timeout":
-      return t(m.failureCodeTimeout);
-    case "network_error":
-    case "connection_lost":
-    case "upstream_unreachable":
-      return t(m.failureCodeNetworkError);
-    case "quota_exceeded":
-    case "quota_exhausted":
-    case "insufficient_quota":
-      return t(m.failureCodeQuotaExceeded);
-    case "computer_offline":
-    case "runner_offline":
-    case "daemon_offline":
-      return t(m.failureCodeComputerOffline);
-    case "tool_error":
-    case "tool_failed":
-      return t(m.failureCodeToolError);
-    case "canceled":
-    case "cancelled":
-      return t(m.failureCodeCanceled);
-    default:
-      return formatUnknownFailureCode(code);
-  }
+  const message = FAILURE_CODE_MESSAGE_LOOKUP.get(code.trim().toLowerCase());
+  return message ? t(message) : formatUnknownFailureCode(code);
 }
 
 /** Localizes bare runtime activity stage tokens (e.g. `responding`) for failed cards while leaving free-form prose intact. */
@@ -222,19 +244,51 @@ function ActionCenterFailureDistributionStrip({
   readonly items: readonly { readonly code: string; readonly count: number }[];
 }) {
   const t = useT();
-  const total = items.reduce((sum, item) => sum + item.count, 0);
+  const positiveItems = items.filter(
+    (item) => Number.isFinite(item.count) && item.count > 0,
+  );
+  const total = positiveItems.reduce((sum, item) => sum + item.count, 0);
   if (total <= 0) return null;
 
-  const segments: SegmentedBarSegment[] = items
-    .slice(0, 5)
-    .map((item, idx) => ({
-      id: item.code,
-      label: formatFailureCodeBadge(item.code, t),
-      value: item.count,
-      color:
-        FAILURE_DISTRIBUTION_COLORS[idx % FAILURE_DISTRIBUTION_COLORS.length]!,
-      formattedValue: String(item.count),
-    }));
+  const visibleItems = positiveItems
+    .slice(0, MAX_VISIBLE_FAILURE_CODES)
+    .map((item, idx) => {
+      const label = formatFailureCodeBadge(item.code, t);
+      const color =
+        FAILURE_DISTRIBUTION_COLORS[idx % FAILURE_DISTRIBUTION_COLORS.length] ??
+        FAILURE_DISTRIBUTION_COLORS[0];
+      return {
+        code: item.code,
+        color,
+        count: item.count,
+        label,
+      };
+    });
+
+  const segments: SegmentedBarSegment[] = visibleItems.map((item) => ({
+    id: item.code,
+    label: item.label,
+    value: item.count,
+    color: item.color,
+    formattedValue: String(item.count),
+    title: t(fm.failureDistributionSegmentTitle, {
+      code: item.code,
+      count: item.count,
+      label: item.label,
+    }),
+  }));
+
+  const ariaSummary = visibleItems
+    .map((item) =>
+      t(fm.failureDistributionAriaItem, {
+        count: item.count,
+        label: item.label,
+      }),
+    )
+    .join(t(fm.failureDistributionAriaSeparator));
+  const ariaLabel = ariaSummary
+    ? t(fm.failureDistributionAriaSummary, { summary: ariaSummary })
+    : t(m.failureDistributionAria);
 
   return (
     <div
@@ -250,28 +304,21 @@ function ActionCenterFailureDistributionStrip({
         </span>
       </div>
       <SegmentedBar
-        ariaLabel={t(m.failureDistributionAria)}
+        ariaLabel={ariaLabel}
         height="xs"
         segments={segments}
         total={total}
       />
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        {items.slice(0, 6).map((item, idx) => (
+        {visibleItems.map((item) => (
           <span
             className="town-badge text-[10.5px] text-secondary-foreground"
             data-testid={`action-center-failure-code-${item.code}`}
             key={item.code}
-            style={
-              {
-                "--town-badge-dot":
-                  FAILURE_DISTRIBUTION_COLORS[
-                    idx % FAILURE_DISTRIBUTION_COLORS.length
-                  ],
-              } as CSSProperties
-            }
+            style={{ "--town-badge-dot": item.color } as CSSProperties}
             title={item.code}
           >
-            <span>{formatFailureCodeBadge(item.code, t)}</span>
+            <span>{item.label}</span>
             <span className="font-mono text-app-muted">{item.count}</span>
           </span>
         ))}

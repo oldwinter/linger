@@ -736,6 +736,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
     directory: daemonDirectory,
+    resolveLingerHome: () => localServer.activeHome(),
     // The staged/store teamhub CLI, run by isolated Node so runtimes reply with
     // a matching version without depending on LingerX.app / LingerX.exe.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
@@ -1271,6 +1272,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       credentials: "include",
       signal,
     });
+  const workspaceGrants = new WorkspaceGrantsModule({
+    pickDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return result.canceled ? undefined : result.filePaths[0];
+    },
+    defaultDirectory: path.join(app.getPath("home"), "LingerX"),
+  });
   const localVaultsHost = localVaultsWiring.createDesktopLocalVaultsHost({
     electron: { app, dialog, shell },
     daemonDirectory,
@@ -1288,6 +1298,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       optionalPacks,
       enrollment,
       updater,
+      workspaceGrants,
     },
     log,
   });
@@ -1343,15 +1354,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     language,
     herdrCoreBridge,
     enrollment,
-    new WorkspaceGrantsModule({
-      pickDirectory: async () => {
-        const result = await dialog.showOpenDialog({
-          properties: ["openDirectory", "createDirectory"],
-        });
-        return result.canceled ? undefined : result.filePaths[0];
-      },
-      defaultDirectory: path.join(app.getPath("home"), "LingerX"),
-    }),
+    workspaceGrants,
     daemon,
     deferredUpgrade,
     status,

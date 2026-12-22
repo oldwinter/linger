@@ -54,6 +54,8 @@ import {
   EVOLUTION_NODES,
   NODE_BY_ID,
   computeCausalClosure,
+  matchesSpineTickVersion,
+  matchesVersionMinorSeries,
   resolveCurrentVersionTag,
   type EvolutionEpochId,
   type EvolutionLineageId,
@@ -527,18 +529,21 @@ export function EvolutionAtlasPage() {
 
   const handleSelectSpineTick = useCallback(
     (tick: MilestoneTick) => {
-      const findMatch = (pool: readonly EvolutionNodeDefinition[]) => {
+      const findExactTickMatch = (pool: readonly EvolutionNodeDefinition[]) => {
         if (tick.focusNodeId) {
           const direct = pool.find((node) => node.id === tick.focusNodeId);
           if (direct) return direct;
         }
         if (tick.versionMatch) {
-          const prefix = tick.versionMatch.toLowerCase();
           const byVersion = pool.find((node) =>
-            node.version.toLowerCase().startsWith(prefix),
+            matchesVersionMinorSeries(node.version, tick.versionMatch),
           );
           if (byVersion) return byVersion;
         }
+        return undefined;
+      };
+
+      const findLatestInEpoch = (pool: readonly EvolutionNodeDefinition[]) => {
         for (let index = pool.length - 1; index >= 0; index -= 1) {
           if (pool[index]?.epochId === tick.epochId) {
             return pool[index];
@@ -547,26 +552,52 @@ export function EvolutionAtlasPage() {
         return undefined;
       };
 
-      const visibleMatch = findMatch(visibleNodes);
-      if (visibleMatch) {
-        setSelectedNodeId(visibleMatch.id);
-        triggerFocusPulse(visibleMatch.id);
-        if (!scrollNodeIntoView(visibleMatch.id)) {
+      const visibleExactMatch = findExactTickMatch(visibleNodes);
+      if (visibleExactMatch) {
+        setSelectedNodeId(visibleExactMatch.id);
+        triggerFocusPulse(visibleExactMatch.id);
+        if (!scrollNodeIntoView(visibleExactMatch.id)) {
           scrollEpochIntoView(tick.epochId);
         }
         return;
       }
 
-      const fullMatch = findMatch(EVOLUTION_NODES);
+      const fullExactMatch = findExactTickMatch(EVOLUTION_NODES);
+      if (fullExactMatch) {
+        setActiveLineage(null);
+        setRecentOnly(false);
+        setQuery("");
+        if (tick.epochId === "horizon") setShowHorizon(true);
+        resetHorizontalScroll();
+        setSelectedNodeId(fullExactMatch.id);
+        triggerFocusPulse(fullExactMatch.id);
+        pendingScrollRef.current = { kind: "node", nodeId: fullExactMatch.id };
+        return;
+      }
+
+      const visibleEpochFallback = findLatestInEpoch(visibleNodes);
+      if (visibleEpochFallback) {
+        setSelectedNodeId(visibleEpochFallback.id);
+        triggerFocusPulse(visibleEpochFallback.id);
+        if (!scrollNodeIntoView(visibleEpochFallback.id)) {
+          scrollEpochIntoView(tick.epochId);
+        }
+        return;
+      }
+
+      const fullEpochFallback = findLatestInEpoch(EVOLUTION_NODES);
       setActiveLineage(null);
       setRecentOnly(false);
       setQuery("");
       if (tick.epochId === "horizon") setShowHorizon(true);
       resetHorizontalScroll();
-      if (fullMatch) {
-        setSelectedNodeId(fullMatch.id);
-        triggerFocusPulse(fullMatch.id);
-        pendingScrollRef.current = { kind: "node", nodeId: fullMatch.id };
+      if (fullEpochFallback) {
+        setSelectedNodeId(fullEpochFallback.id);
+        triggerFocusPulse(fullEpochFallback.id);
+        pendingScrollRef.current = {
+          kind: "node",
+          nodeId: fullEpochFallback.id,
+        };
       } else {
         pendingScrollRef.current = { kind: "epoch", epochId: tick.epochId };
       }
@@ -589,13 +620,8 @@ export function EvolutionAtlasPage() {
     (version: string) => {
       setActiveTheaterVersion(null);
       const ticks = buildSpineTicks(currentVersionTag);
-      const minorMatch = /^(v\d+\.\d+)/iu.exec(version)?.[1]?.toLowerCase();
       const matchedTick =
-        ticks.find(
-          (tick) =>
-            tick.label.toLowerCase() === version.toLowerCase() ||
-            (minorMatch && tick.versionMatch?.toLowerCase() === minorMatch),
-        ) ?? null;
+        ticks.find((tick) => matchesSpineTickVersion(version, tick)) ?? null;
       if (matchedTick) {
         handleSelectSpineTick(matchedTick);
         setDesktopInspectorOpen(true);

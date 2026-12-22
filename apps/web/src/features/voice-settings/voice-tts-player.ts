@@ -257,6 +257,7 @@ export function createVoiceTtsPlayer(): VoiceTtsPlayer {
   let activeObjectUrl: string | null = null;
   let activeRunId = 0;
   let activeUtterance: SpeechSynthesisUtterance | null = null;
+  let ownsSystemSpeech = false;
   let currentVolume = 1;
   let settleActiveWait: (() => void) | null = null;
 
@@ -295,14 +296,20 @@ export function createVoiceTtsPlayer(): VoiceTtsPlayer {
       activeUtterance.onerror = null;
       activeUtterance = null;
     }
-    if (
-      "speechSynthesis" in globalThis &&
-      typeof globalThis.speechSynthesis?.cancel === "function"
-    ) {
-      try {
-        globalThis.speechSynthesis.cancel();
-      } catch {
-        // Ignore browser cancel errors when idle.
+    // Only cancel global speechSynthesis when this player currently owns an
+    // active utterance so stopping an idle/already-yielded player never kills
+    // competing manual single-reply read-aloud playback.
+    if (ownsSystemSpeech) {
+      ownsSystemSpeech = false;
+      if (
+        "speechSynthesis" in globalThis &&
+        typeof globalThis.speechSynthesis?.cancel === "function"
+      ) {
+        try {
+          globalThis.speechSynthesis.cancel();
+        } catch {
+          // Ignore browser cancel errors when idle.
+        }
       }
     }
     settlePendingWait();
@@ -455,8 +462,12 @@ export function createVoiceTtsPlayer(): VoiceTtsPlayer {
           utterance.voice = matchedVoice;
           utterance.lang = matchedVoice.lang;
         }
-        utterance.onend = () => finish();
+        utterance.onend = () => {
+          ownsSystemSpeech = false;
+          finish();
+        };
         utterance.onerror = (event) => {
+          ownsSystemSpeech = false;
           const errCode = (event as { error?: string }).error;
           if (
             runId !== activeRunId ||
@@ -468,7 +479,17 @@ export function createVoiceTtsPlayer(): VoiceTtsPlayer {
           }
           finish(new Error(errCode || "System speech playback failed"));
         };
-        synth.speak(utterance);
+        ownsSystemSpeech = true;
+        try {
+          synth.speak(utterance);
+        } catch (error) {
+          ownsSystemSpeech = false;
+          finish(
+            error instanceof Error
+              ? error
+              : new Error("System speech playback failed"),
+          );
+        }
       });
     }
   }

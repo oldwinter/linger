@@ -515,3 +515,262 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
+	// 1. piSafeTruncatedPublicBody filters private/unsafe/silence payloads.
+	for _, tc := range []struct {
+		raw        string
+		wantReason string
+	}{
+		{"  \u200b ", piReplyEmpty},
+		{"NO_REPLY", piReplySilent},
+		{`{"action":"NO_REPLY","content":""}`, piReplySilent},
+		{`Halfway <tool_call>{"name":"bash"`, piReplyInvalidContent},
+		{`{"action":"send_message","content":"raw json"}`, piReplyInvalidContent},
+		{`{"tool_call":"bash","args":{}}`, piReplyInvalidContent},
+		// Round-2 P1-1: truncated mid-JSON control envelopes never parse, so
+		// they must fail closed on prefix inspection alone.
+		{`{"action":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{`{"tool_call":{"name":"read","args":"private-note`, piReplyInvalidContent},
+		{`{"tool_calls":[{"name":"read","arguments":{"path":"x`, piReplyInvalidContent},
+		{`{"name":"read","arguments":{"path":"private-note`, piReplyInvalidContent},
+		{`{"function":{"name":"read","arguments":"private-note`, piReplyInvalidContent},
+		{`{"type":"tool_call","name":"read","arguments":"private-note`, piReplyInvalidContent},
+		{`{"act`, piReplyInvalidContent},
+		// Round-2 P1-2: private channels and scratchpad/thought reasoning.
+		{"<|channel|>analysis<|message|>private-note", piReplyInvalidContent},
+		{"<scratchpad>private-note", piReplyInvalidContent},
+		{"<thought>private-note", piReplyInvalidContent},
+		{"<think>private-note", piReplyInvalidContent},
+		// Round-3 P1-1/P1-2: escape-decoded keys, envelopes after closed
+		// private blocks, direct private tokens, attributed tool headers.
+		{`{"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{`<think>plan</think>{"action":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{"<|analysis|> private-note", piReplyInvalidContent},
+		{`<tool_call id="1">private-note`, piReplyInvalidContent},
+		// Round-4: nested unclosed think, sticky lead-JSON control keys.
+		{"<think><think>plan</think>private-note", piReplyInvalidContent},
+		{"<think><analysis>plan</think>private-note", piReplyInvalidContent},
+		{"<TOOL_CALL>private-note", piReplyInvalidContent},
+		{"<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK", piReplyInvalidContent},
+		{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+	} {
+		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
+			t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want (\"\", %q)", tc.raw, body, reason, tc.wantReason)
+		}
+	}
+	if body, reason := piSafeTruncatedPublicBody("  Section 1: Overview.\nSection 2: Details  "); body != "Section 1: Overview.\nSection 2: Details" || reason != "" {
+		t.Fatalf("safe prose rejected: (%q, %q)", body, reason)
+	}
+	// Round-3 P2: closed private blocks preserve/deliver the sanitized
+	// public prose cleanly at stopReason=length.
+	for _, raw := range []string{
+		"<think>plan</think>Visible answer",
+		"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+		`<think>{"action":"plan"}</think>Visible answer`,
+	} {
+		if body, reason := piSafeTruncatedPublicBody(raw); body != "Visible answer" || reason != "" {
+			t.Fatalf("closed-block prose %q rejected: (%q, %q)", raw, body, reason)
+		}
+	}
+
+	if body, reason := piSafeTruncatedPublicBody(`<tool_call id="1">private-note` + strings.Repeat("x", 16354)); body != "" || reason != piReplyInvalidContent {
+		t.Fatalf("overflow tool block = (%q, %q), want invalid_content", body, reason)
+	}
+	if body, reason := piSafeTruncatedPublicBody(`{"summary":"ok","id":1}`); body != `{"summary":"ok","id":1}` || reason != "" {
+		t.Fatalf("summary+id JSON = (%q, %q), want intact delivery", body, reason)
+	}
+	if body, reason := piSafeTruncatedPublicBody("<|channel|> analysis<|message|>private-note<|end|> OK"); body != "OK" || reason != "" {
+		t.Fatalf("whitespace channel prose = (%q, %q), want clean OK delivery", body, reason)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+
+	// 2. deliverTruncatedRoomReply commits Room & Thread partial replies with
+	// structured truncated_message_id receipts and respects permission review.
+	dir := t.TempDir()
+	cliScript := "#!/bin/sh\nprintf '%s' \"$*\" > args\n/bin/cat > payload\nprintf '{\"accepted\":true,\"message_id\":\"msg_partial_42\",\"duplicate_request\":false}\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "teamhub"), []byte(cliScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	turn := newPiTurn(ctx, cancel, &piProcess{}, false, releaseFence{}, slog.Default())
+	turn.dir = dir
+	turn.profile = &Profile{
+		TeamHubCLIBin:   dir,
+		Env:             map[string]string{"TEAMHUB_CONFIG": "config"},
+		ExecutionRunRef: "run-trunc-1",
+	}
+
+	if got := turn.deliverTruncatedRoomReply(ctx, piTruncatedReplyTarget{MessageID: "msg-human-1"}, "Partial prose body"); got != piRoomReplyDelivered {
+		t.Fatalf("Room deliverTruncatedRoomReply = %v, want piRoomReplyDelivered", got)
+	}
+	call, result := <-turn.events, <-turn.events
+	if call.Kind != EventToolCall || call.ActivityKind != ActivityMessage || call.InvocationID != "truncated-reply-msg-human-1" {
+		t.Fatalf("unexpected tool call event: %+v", call)
+	}
+	if result.Kind != EventToolOutput || result.IsError || result.Status != "completed" || result.InvocationID != call.InvocationID {
+		t.Fatalf("unexpected tool output event: %+v", result)
+	}
+	if result.Output != `{"truncated_message_id":"msg_partial_42"}` {
+		t.Fatalf("receipt output = %q, want truncated_message_id JSON", result.Output)
+	}
+	args, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil || string(args) != "message send --if-unanswered --reply-to msg-human-1 --operation-id truncated-reply-msg-human-1 --message-file - --json" {
+		t.Fatalf("Room CLI args = %q (%v)", string(args), err)
+	}
+
+	// Thread inbox target omits --if-unanswered and targets --thread.
+	if got := turn.deliverTruncatedRoomReply(ctx, piTruncatedReplyTarget{MessageID: "msg-human-2", ThreadID: "th-9"}, "Thread partial prose"); got != piRoomReplyDelivered {
+		t.Fatalf("Thread deliverTruncatedRoomReply = %v, want piRoomReplyDelivered", got)
+	}
+	_, _ = <-turn.events, <-turn.events
+	args, err = os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil || string(args) != "message send --thread th-9 --reply-to msg-human-2 --operation-id truncated-reply-msg-human-2 --message-file - --json" {
+		t.Fatalf("Thread CLI args = %q (%v)", string(args), err)
+	}
+
+	// Permission denial blocks delivery without emitting tool events.
+	turn.reviewer = &permission.Reviewer{
+		Requester:   &recordingRequester{verdict: permission.Verdict{Decision: permission.Deny, Message: "denied"}},
+		Timeout:     time.Minute,
+		Mode:        permission.PolicyModeDefault,
+		Environment: permission.Environment{Workspace: dir, PolicyMode: permission.PolicyModeDefault},
+	}
+	if got := turn.deliverTruncatedRoomReply(ctx, piTruncatedReplyTarget{MessageID: "msg-human-3"}, "Denied partial"); got != piRoomReplyReviewDenied {
+		t.Fatalf("denied deliverTruncatedRoomReply = %v, want piRoomReplyReviewDenied", got)
+	}
+	if len(turn.events) != 0 {
+		t.Fatalf("emitted %d events after permission denial", len(turn.events))
+	}
+}
+
+func TestPiDriveTruncatedRoomReplyDeliversPartialWithoutContinuation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		decision          StopHookDecision
+		wantCLICalled     bool
+		wantReceiptOutput string
+	}{
+		{
+			name: "unanswered truncated turn commits partial reply with receipt and never auto-continues",
+			decision: StopHookDecision{
+				Action:               "block",
+				Reason:               "Send your reply",
+				TruncatedReplyTarget: &piTruncatedReplyTarget{MessageID: "msg-human-99"},
+			},
+			wantCLICalled:     true,
+			wantReceiptOutput: `{"truncated_message_id":"msg_partial_e2e_99"}`,
+		},
+		{
+			name: "already answered truncated turn skips CLI delivery and never auto-continues",
+			decision: StopHookDecision{
+				Action: "allow",
+			},
+			wantCLICalled: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			sessionRoot := filepath.Join(base, "sessions")
+			workDir := filepath.Join(base, "context")
+			cliDir := filepath.Join(base, "bin")
+			for _, d := range []string{sessionRoot, workDir, cliDir} {
+				if mkErr := os.MkdirAll(d, 0o700); mkErr != nil {
+					t.Fatal(mkErr)
+				}
+			}
+			cliMarker := filepath.Join(base, "cli-called")
+			payloadFile := filepath.Join(base, "payload.json")
+			cliScript := "#!/bin/sh\n/bin/cat > \"" + payloadFile + "\"\n: > \"" + cliMarker + "\"\nprintf '{\"accepted\":true,\"message_id\":\"msg_partial_e2e_99\",\"duplicate_request\":false}\\n'\n"
+			if writeErr := os.WriteFile(filepath.Join(cliDir, "teamhub"), []byte(cliScript), 0o700); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			commandsLog := filepath.Join(base, "commands.log")
+			profile := Profile{
+				Program: program,
+				Env: map[string]string{
+					piFakeEnv:        "length-after-tool",
+					piSessionRootKey: sessionRoot,
+					piFakeLogEnv:     commandsLog,
+					"TEAMHUB_CONFIG": "config",
+				},
+				TeamHubCLIBin:   cliDir,
+				ExecutionRunRef: "run-trunc-drive",
+				TempBase:        t.TempDir(),
+			}
+			rt, openErr := Open("pi", profile)
+			if openErr != nil {
+				t.Fatalf("Open: %v", openErr)
+			}
+			id, idErr := piSessionIdentity(RunSpec{})
+			if idErr != nil {
+				t.Fatal(idErr)
+			}
+			var mu sync.Mutex
+			var hookCalls []StopHookRequest
+			run, startErr := rt.Start(t.Context(), "write a detailed guide", RunSpec{
+				Dir:             workDir,
+				AssignSessionID: id,
+				StopHook: func(_ context.Context, req StopHookRequest) StopHookDecision {
+					mu.Lock()
+					hookCalls = append(hookCalls, req)
+					mu.Unlock()
+					return tc.decision
+				},
+			})
+			if startErr != nil {
+				t.Fatalf("Start: %v", startErr)
+			}
+			events, outcome := piCollect(t, run)
+			if outcome.Status != statusCompleted || outcome.Output != "partial" {
+				t.Fatalf("outcome = %+v, want completed with preserved partial output", outcome)
+			}
+			mu.Lock()
+			if len(hookCalls) != 1 || !hookCalls[0].TruncatedPartialReply {
+				mu.Unlock()
+				t.Fatalf("hookCalls = %+v, want single TruncatedPartialReply=true call", hookCalls)
+			}
+			mu.Unlock()
+
+			rawCommands, readErr := os.ReadFile(commandsLog)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if got := strings.Fields(string(rawCommands)); !slices.Equal(got, []string{"get_state", "prompt"}) {
+				t.Fatalf("commands = %v, want only [get_state prompt] with zero continuation prompts", got)
+			}
+
+			_, statErr := os.Stat(cliMarker)
+			cliCalled := statErr == nil
+			if cliCalled != tc.wantCLICalled {
+				t.Fatalf("cliCalled = %v, want %v", cliCalled, tc.wantCLICalled)
+			}
+			var sawReceipt bool
+			for _, ev := range events {
+				if ev.Kind == EventToolOutput && ev.InvocationID == "truncated-reply-msg-human-99" && ev.Output == tc.wantReceiptOutput {
+					sawReceipt = true
+				}
+			}
+			if tc.wantReceiptOutput != "" && !sawReceipt {
+				t.Fatalf("missing expected truncated_message_id receipt %q in events=%+v", tc.wantReceiptOutput, events)
+			}
+			if tc.wantCLICalled {
+				payload, err := os.ReadFile(payloadFile)
+				if err != nil || !strings.Contains(string(payload), `"content":"partial"`) {
+					t.Fatalf("unexpected delivered CLI payload: %q (%v)", string(payload), err)
+				}
+			}
+		})
+	}
+}

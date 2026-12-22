@@ -6,6 +6,10 @@ import { clearAllRecentDocuments } from "@/features/library/recent-documents-sto
 import { clearLastModelsComputer } from "@/features/local-models/last-models-computer";
 import { resetMeetingPlaybackSession } from "@/features/memory/meeting-carry";
 import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-dismissal";
+import { clearReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
+import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-store";
+import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
+import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
 import { clearRoomDrafts } from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
@@ -29,6 +33,10 @@ export function clearLocalAuthenticatedStorage() {
   clearAllRecentWikiPages();
   clearAllWikiDisplayState();
   clearAllChatNoticeDismissals();
+  clearReplyTelemetryVisibility();
+  purgeMessageReplyTelemetry();
+  stopReadAloud();
+  clearReadAloudRate();
   clearAllVoiceCallSummaries();
   clearAllMeetingCompanionRecaps();
   clearAllWikiRefreshDismissals();

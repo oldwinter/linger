@@ -162,8 +162,7 @@ describe("DesktopPowerAwakeSettings", () => {
   });
 
   it("renders three plain-language modes, switches mode, toggles low-battery pause, shows honest Keep Online paused copy, and scrolls/focuses on #power-awake", async () => {
-    const scrollIntoView = vi.fn();
-    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
     const mock = installDesktopPowerAwake(
       makeState({
         effectiveState: "blocking",

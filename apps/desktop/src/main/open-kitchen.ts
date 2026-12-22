@@ -1,6 +1,13 @@
 import http from "node:http";
 
 import type {
+  CuaHumanTakeoverInputKind,
+  CuaHumanTakeoverListenerHealth,
+  CuaHumanTakeoverPreferences,
+  CuaHumanTakeoverResumeDelaySeconds,
+  CuaHumanTakeoverRoomState,
+  CuaHumanTakeoverState,
+  CuaHumanTakeoverStatus,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
   OpenKitchenBlockerKind,
@@ -40,6 +47,31 @@ const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
   "two_factor",
   "captcha",
 ]);
+
+const VALID_HUMAN_TAKEOVER_STATUSES = new Set<CuaHumanTakeoverStatus>([
+  "idle",
+  "monitoring",
+  "paused_countdown",
+  "paused_manual",
+  "resuming",
+]);
+
+const VALID_HUMAN_TAKEOVER_INPUT_KINDS = new Set<CuaHumanTakeoverInputKind>([
+  "pointer",
+  "keyboard",
+  "scroll",
+]);
+
+const VALID_HUMAN_TAKEOVER_HEALTH = new Set<CuaHumanTakeoverListenerHealth>([
+  "idle",
+  "active",
+  "degraded",
+  "unavailable",
+]);
+
+const VALID_HUMAN_TAKEOVER_DELAYS = new Set<CuaHumanTakeoverResumeDelaySeconds>(
+  [0, 2, 3, 5, 10],
+);
 
 const SSE_RECONNECT_BASE_MS = 1_500;
 const SSE_RECONNECT_MAX_MS = 15_000;
@@ -165,6 +197,168 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   };
 }
 
+function normalizeHumanTakeoverPrefs(
+  raw: unknown,
+): CuaHumanTakeoverPreferences | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  // Require both explicit boolean `enabled` and a supported numeric preset so
+  // empty or malformed daemon payloads never synthesize fake default readbacks.
+  if (typeof obj.enabled !== "boolean") return undefined;
+  const rawDelay = asNumber(obj.resume_delay_seconds);
+  if (
+    rawDelay === undefined ||
+    !VALID_HUMAN_TAKEOVER_DELAYS.has(
+      rawDelay as CuaHumanTakeoverResumeDelaySeconds,
+    )
+  ) {
+    return undefined;
+  }
+  return {
+    enabled: obj.enabled,
+    resumeDelaySeconds: rawDelay as CuaHumanTakeoverResumeDelaySeconds,
+  };
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.length > 0) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function asStringRecord(value: unknown): Record<string, string> | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.length > 0 && typeof v === "string" && v.length > 0) {
+      out[k] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function normalizeHumanTakeoverRoomStates(
+  value: unknown,
+): Record<string, CuaHumanTakeoverRoomState> | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const out: Record<string, CuaHumanTakeoverRoomState> = {};
+  let count = 0;
+  for (const [roomId, rawEntry] of Object.entries(obj)) {
+    if (!roomId) continue;
+    const entry = asRecord(rawEntry);
+    if (!entry) continue;
+    const rawStatus = asString(entry.status) as
+      | CuaHumanTakeoverStatus
+      | undefined;
+    const status: CuaHumanTakeoverStatus =
+      rawStatus && VALID_HUMAN_TAKEOVER_STATUSES.has(rawStatus)
+        ? rawStatus
+        : "idle";
+    const rawKind = asString(entry.last_input_kind) as
+      | CuaHumanTakeoverInputKind
+      | undefined;
+    const lastInputKind =
+      rawKind && VALID_HUMAN_TAKEOVER_INPUT_KINDS.has(rawKind)
+        ? rawKind
+        : undefined;
+    const pauseId = asString(entry.pause_id);
+    const faultStopToken = asString(entry.fault_stop_token);
+    out[roomId] = {
+      status,
+      paused: Boolean(entry.paused),
+      manualHold: Boolean(entry.manual_hold),
+      ...(pauseId ? { pauseId } : {}),
+      ...(faultStopToken ? { faultStopToken } : {}),
+      remainingMs: Math.max(0, Math.round(asNumber(entry.remaining_ms) ?? 0)),
+      ...(lastInputKind ? { lastInputKind } : {}),
+      activeOperations: Math.max(
+        0,
+        Math.floor(asNumber(entry.active_operations) ?? 0),
+      ),
+    };
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function normalizeHumanTakeoverState(
+  raw: unknown,
+): CuaHumanTakeoverState | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const rawStatus = asString(obj.status) as CuaHumanTakeoverStatus | undefined;
+  const status: CuaHumanTakeoverStatus =
+    rawStatus && VALID_HUMAN_TAKEOVER_STATUSES.has(rawStatus)
+      ? rawStatus
+      : "idle";
+  const rawKind = asString(obj.last_input_kind) as
+    | CuaHumanTakeoverInputKind
+    | undefined;
+  const lastInputKind =
+    rawKind && VALID_HUMAN_TAKEOVER_INPUT_KINDS.has(rawKind)
+      ? rawKind
+      : undefined;
+  const rawHealth = asString(obj.listener_health) as
+    | CuaHumanTakeoverListenerHealth
+    | undefined;
+  const listenerHealth =
+    rawHealth && VALID_HUMAN_TAKEOVER_HEALTH.has(rawHealth)
+      ? rawHealth
+      : undefined;
+  const daemonInstanceId = asString(obj.daemon_instance_id);
+  const stateSeq = asNumber(obj.state_seq);
+  const pauseId = asString(obj.pause_id);
+  const faultStopToken = asString(obj.fault_stop_token);
+  const activeRoomIds = asStringArray(obj.active_room_ids);
+  const pausedRoomIds = asStringArray(obj.paused_room_ids);
+  const roomPauseIds = asStringRecord(obj.room_pause_ids);
+  const roomStates = normalizeHumanTakeoverRoomStates(obj.room_states);
+  const activeOperationIds = asStringArray(obj.active_operation_ids);
+  const monitorGeneration = asNumber(obj.monitor_generation);
+  const listenerDegradedReason = asString(obj.listener_degraded_reason);
+  const pausedAt = asString(obj.paused_at);
+  return {
+    ...(daemonInstanceId ? { daemonInstanceId } : {}),
+    ...(stateSeq !== undefined
+      ? { stateSeq: Math.max(0, Math.floor(stateSeq)) }
+      : {}),
+    ...(pauseId ? { pauseId } : {}),
+    ...(faultStopToken ? { faultStopToken } : {}),
+    status,
+    paused: Boolean(obj.paused),
+    manualHold: Boolean(obj.manual_hold),
+    remainingMs: Math.max(0, Math.round(asNumber(obj.remaining_ms) ?? 0)),
+    resumeDelayMs: Math.max(0, Math.round(asNumber(obj.resume_delay_ms) ?? 0)),
+    ...(lastInputKind ? { lastInputKind } : {}),
+    activeOperations: Math.max(
+      0,
+      Math.floor(asNumber(obj.active_operations) ?? 0),
+    ),
+    ...(activeRoomIds ? { activeRoomIds } : {}),
+    ...(pausedRoomIds ? { pausedRoomIds } : {}),
+    ...(roomPauseIds ? { roomPauseIds } : {}),
+    ...(roomStates ? { roomStates } : {}),
+    ...(activeOperationIds ? { activeOperationIds } : {}),
+    ...(monitorGeneration !== undefined
+      ? { monitorGeneration: Math.max(0, Math.floor(monitorGeneration)) }
+      : {}),
+    ...(listenerHealth ? { listenerHealth } : {}),
+    ...(obj.listener_degraded ? { listenerDegraded: true } : {}),
+    ...(listenerDegradedReason ? { listenerDegradedReason } : {}),
+    ...(pausedAt ? { pausedAt } : {}),
+    updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
+  };
+}
+
 export function normalizeOpenKitchenSnapshot(
   raw: unknown,
   enrichment?: {
@@ -179,6 +373,8 @@ export function normalizeOpenKitchenSnapshot(
     const normalized = normalizeSession(item);
     if (normalized) sessions.push(normalized);
   }
+  const daemonInstanceId = asString(obj?.daemon_instance_id);
+  const stateSeq = asNumber(obj?.state_seq);
   const activeSessionId = asString(obj?.active_session_id);
   const daemonPackInstalled = Boolean(obj?.pack_installed);
   const packState = enrichment?.packState;
@@ -187,14 +383,24 @@ export function normalizeOpenKitchenSnapshot(
   const airgapEnabled = Boolean(
     obj?.airgap_enabled || enrichment?.airgapEnabled,
   );
+  const humanTakeover = normalizeHumanTakeoverState(obj?.human_takeover);
+  const humanTakeoverPrefs = normalizeHumanTakeoverPrefs(
+    obj?.human_takeover_prefs,
+  );
 
   return {
+    ...(daemonInstanceId ? { daemonInstanceId } : {}),
+    ...(stateSeq !== undefined
+      ? { stateSeq: Math.max(0, Math.floor(stateSeq)) }
+      : {}),
     available: obj ? obj.available !== false : false,
     packInstalled,
     ...(packState ? { packState } : {}),
     airgapEnabled,
     ...(activeSessionId ? { activeSessionId } : {}),
     sessions,
+    ...(humanTakeover ? { humanTakeover } : {}),
+    ...(humanTakeoverPrefs ? { humanTakeoverPrefs } : {}),
     updatedAt: asString(obj?.updated_at) ?? new Date().toISOString(),
   };
 }
@@ -253,9 +459,28 @@ export class OpenKitchenBridge {
   #sseAttempt = 0;
   #sseBlockSeq = 0;
   #sseDeliveredSeq = 0;
+  #cachedPackState: OptionalPackState | undefined;
+  #lastDaemonInstanceId: string | undefined;
+  #lastStateSeq = 0;
+  #retiredDaemonInstanceIds = new Set<string>();
+  #lastSnapshot: OpenKitchenSnapshot | undefined;
+  #connectionEpoch = 0;
+  #appliedVersion = 0;
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
+  }
+
+  #syncEnrichment(): {
+    readonly packState?: OptionalPackState;
+    readonly airgapEnabled: boolean;
+  } {
+    const airgapEnabled =
+      this.#options.isAirgapEnabled?.() ?? isDesktopAirgapEnabled();
+    return {
+      ...(this.#cachedPackState ? { packState: this.#cachedPackState } : {}),
+      airgapEnabled,
+    };
   }
 
   async #enrichment(): Promise<{
@@ -264,20 +489,113 @@ export class OpenKitchenBridge {
   }> {
     const airgapEnabled =
       this.#options.isAirgapEnabled?.() ?? isDesktopAirgapEnabled();
-    let packState: OptionalPackState | undefined;
+    let packState = this.#cachedPackState;
     try {
-      packState = await this.#options.resolveComputerUsePackState?.();
+      const resolved = await this.#options.resolveComputerUsePackState?.();
+      if (resolved !== undefined) {
+        packState = resolved;
+        this.#cachedPackState = resolved;
+      }
     } catch {
-      packState = undefined;
+      // Keep last cached state when pack check fails.
     }
     return { ...(packState ? { packState } : {}), airgapEnabled };
+  }
+
+  #acceptSnapshotOrder(
+    snapshot: OpenKitchenSnapshot,
+    options?: {
+      readonly reqEpoch?: number;
+      readonly reqAppliedVersion?: number;
+      readonly source?: "get" | "mutation" | "sse";
+      readonly strictGreater?: boolean;
+    },
+  ): boolean {
+    if (
+      options?.reqEpoch !== undefined &&
+      options.reqEpoch !== this.#connectionEpoch
+    ) {
+      return false;
+    }
+    // Reject late GET responses BEFORE mutating cache or retiring the live
+    // daemon instance: if ANY newer SSE/mutation/disconnect snapshot applied
+    // while this GET was in flight, this GET is stale regardless of its
+    // daemonInstanceId or stateSeq.
+    if (
+      options?.source === "get" &&
+      options.reqAppliedVersion !== undefined &&
+      this.#appliedVersion > options.reqAppliedVersion
+    ) {
+      return false;
+    }
+    if (!snapshot.available) {
+      this.#connectionEpoch += 1;
+      this.#appliedVersion += 1;
+      this.#lastSnapshot = snapshot;
+      return true;
+    }
+    if (snapshot.daemonInstanceId && snapshot.stateSeq !== undefined) {
+      if (this.#retiredDaemonInstanceIds.has(snapshot.daemonInstanceId)) {
+        return false;
+      }
+      if (
+        this.#lastDaemonInstanceId &&
+        this.#lastDaemonInstanceId !== snapshot.daemonInstanceId
+      ) {
+        // Only an up-to-date request (not a late response from before a newer
+        // snapshot applied) may switch and retire the active daemon instance.
+        if (
+          options?.reqAppliedVersion !== undefined &&
+          this.#appliedVersion > options.reqAppliedVersion
+        ) {
+          return false;
+        }
+        this.#retiredDaemonInstanceIds.add(this.#lastDaemonInstanceId);
+        this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
+        this.#lastStateSeq = snapshot.stateSeq;
+      } else if (this.#lastDaemonInstanceId === snapshot.daemonInstanceId) {
+        const isStale = options?.strictGreater
+          ? snapshot.stateSeq <= this.#lastStateSeq
+          : snapshot.stateSeq < this.#lastStateSeq;
+        if (isStale) {
+          return false;
+        }
+        this.#lastStateSeq = snapshot.stateSeq;
+      } else {
+        this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
+        this.#lastStateSeq = snapshot.stateSeq;
+      }
+    }
+    this.#appliedVersion += 1;
+    this.#lastSnapshot = snapshot;
+    return true;
+  }
+
+  #emitDisconnectedSnapshot(): void {
+    this.#connectionEpoch += 1;
+    this.#appliedVersion += 1;
+    if (!this.#sseActive || !this.#sseDeliver) return;
+    const enrichment = this.#syncEnrichment();
+    const disconnectedSnapshot: OpenKitchenSnapshot = {
+      available: false,
+      packInstalled:
+        enrichment.packState === "installed" ||
+        enrichment.packState === "bundled",
+      ...(enrichment.packState ? { packState: enrichment.packState } : {}),
+      airgapEnabled: enrichment.airgapEnabled,
+      sessions: [],
+      updatedAt: new Date().toISOString(),
+    };
+    this.#lastSnapshot = disconnectedSnapshot;
+    this.#sseDeliver(disconnectedSnapshot);
   }
 
   async getState(options?: {
     readonly includeFrame?: boolean;
     readonly minSeq?: number;
   }): Promise<OpenKitchenSnapshot> {
-    const enrichment = await this.#enrichment();
+    const reqEpoch = this.#connectionEpoch;
+    const reqAppliedVersion = this.#appliedVersion;
     const params = new URLSearchParams();
     if (options?.includeFrame === false) params.set("include_frame", "0");
     if (options?.minSeq !== undefined && options.minSeq > 0) {
@@ -289,18 +607,35 @@ export class OpenKitchenBridge {
       const res = await this.#options.requestDaemon("GET", path);
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
-        return normalizeOpenKitchenSnapshot(env.data, enrichment);
+        // Use synchronous cached pack enrichment on live daemon GET so initial
+        // mounts never trigger outbound optional-pack manifest fetches.
+        const snapshot = normalizeOpenKitchenSnapshot(
+          env.data,
+          this.#syncEnrichment(),
+        );
+        if (
+          !this.#acceptSnapshotOrder(snapshot, {
+            reqEpoch,
+            reqAppliedVersion,
+            source: "get",
+          })
+        ) {
+          return this.#lastSnapshot ?? snapshot;
+        }
+        return snapshot;
       }
     } catch {
-      // Daemon temporarily offline; return graceful unavailable snapshot with
-      // accurate pack/airgap state.
+      // Daemon temporarily offline; return graceful unavailable snapshot using
+      // synchronous cached metadata ONLY (zero optional-pack lookups / zero
+      // outbound manifest fetches on cold offline mounts).
     }
+    const enrichment = this.#syncEnrichment();
     return {
       available: false,
       packInstalled:
         enrichment.packState === "installed" ||
         enrichment.packState === "bundled",
-      ...(enrichment.packState ? { packState: enrichment.packState } : {}),
+      packState: enrichment.packState ?? "not-installed",
       airgapEnabled: enrichment.airgapEnabled,
       sessions: [],
       updatedAt: new Date().toISOString(),
@@ -312,7 +647,9 @@ export class OpenKitchenBridge {
     actionPath: string,
     payload?: unknown,
   ): Promise<OpenKitchenActionResult> {
-    const enrichment = await this.#enrichment();
+    const reqEpoch = this.#connectionEpoch;
+    const reqAppliedVersion = this.#appliedVersion;
+    const enrichment = this.#syncEnrichment();
     const encodedId = encodeURIComponent(sessionId);
     try {
       const res = await this.#options.requestDaemon(
@@ -322,9 +659,15 @@ export class OpenKitchenBridge {
       );
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const snapshot = normalizeOpenKitchenSnapshot(env.data, enrichment);
+        const accepted = this.#acceptSnapshotOrder(snapshot, {
+          reqEpoch,
+          reqAppliedVersion,
+          source: "mutation",
+        });
         return {
           ok: true,
-          snapshot: normalizeOpenKitchenSnapshot(env.data, enrichment),
+          ...(accepted ? { snapshot } : {}),
         };
       }
       const err = extractError(res);
@@ -353,10 +696,108 @@ export class OpenKitchenBridge {
     return this.#postSessionAction(sessionId, "takeover/resume", {});
   }
 
+  async #requestHumanTakeover(
+    method: "PUT" | "POST",
+    subpath: string,
+    payload: Record<string, unknown>,
+  ): Promise<OpenKitchenActionResult> {
+    // Dispatch immediately over the local daemon socket with zero await on
+    // optional-pack lookups (prevents outbound manifest fetches or timeouts
+    // from racing past the 3s auto-resume countdown).
+    const reqEpoch = this.#connectionEpoch;
+    const reqAppliedVersion = this.#appliedVersion;
+    const enrichment = this.#syncEnrichment();
+    try {
+      const res = await this.#options.requestDaemon(
+        method,
+        `/open-kitchen/human-takeover/${subpath}`,
+        payload,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const snapshot = normalizeOpenKitchenSnapshot(env.data, enrichment);
+        if (method === "PUT" && subpath === "prefs") {
+          const readback = snapshot.humanTakeoverPrefs;
+          const matchesEnabled =
+            payload.enabled === undefined ||
+            readback?.enabled === payload.enabled;
+          const matchesDelay =
+            payload.resume_delay_seconds === undefined ||
+            readback?.resumeDelaySeconds === payload.resume_delay_seconds;
+          if (!readback || !matchesEnabled || !matchesDelay) {
+            return {
+              ok: false,
+              code: "INVALID_PREFS_READBACK",
+              error:
+                "Local daemon response did not confirm the requested preference update",
+            };
+          }
+        }
+        const accepted = this.#acceptSnapshotOrder(snapshot, {
+          reqEpoch,
+          reqAppliedVersion,
+          source: "mutation",
+        });
+        return {
+          ok: true,
+          ...(accepted ? { snapshot } : {}),
+        };
+      }
+      const err = extractError(res);
+      const latestSnapshot = env?.data
+        ? normalizeOpenKitchenSnapshot(env.data, enrichment)
+        : undefined;
+      const acceptedLatest =
+        latestSnapshot !== undefined &&
+        this.#acceptSnapshotOrder(latestSnapshot, {
+          reqEpoch,
+          reqAppliedVersion,
+          source: "mutation",
+        });
+      return {
+        ok: false,
+        code: err.code,
+        error: err.message,
+        ...(acceptedLatest ? { snapshot: latestSnapshot } : {}),
+      };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
   sendTakeoverInput(
     sessionId: string,
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult> {
+    if (input.type === "human_takeover_prefs") {
+      const wire: Record<string, unknown> = {};
+      if (input.enabled !== undefined) wire.enabled = input.enabled;
+      if (input.resumeDelaySeconds !== undefined) {
+        wire.resume_delay_seconds = input.resumeDelaySeconds;
+      }
+      return this.#requestHumanTakeover("PUT", "prefs", wire);
+    }
+    if (input.type === "human_takeover_control") {
+      const wire: Record<string, unknown> = {
+        action: input.action,
+      };
+      if (input.pauseId) wire.pause_id = input.pauseId;
+      if (input.roomId) wire.room_id = input.roomId;
+      if (input.scope) wire.scope = input.scope;
+      if (input.reason) wire.reason = input.reason;
+      if (input.faultStopToken) wire.fault_stop_token = input.faultStopToken;
+      if (input.monitorGeneration !== undefined) {
+        wire.monitor_generation = input.monitorGeneration;
+      }
+      if (sessionId && sessionId !== "cua:human-takeover") {
+        wire.session_id = sessionId;
+      }
+      return this.#requestHumanTakeover("POST", "control", wire);
+    }
     const wire: Record<string, unknown> = { type: input.type };
     if (input.x !== undefined) wire.x = input.x;
     if (input.y !== undefined) wire.y = input.y;
@@ -500,10 +941,12 @@ export class OpenKitchenBridge {
         });
         res.on("end", () => {
           if (this.#sseRequest === req) this.#sseRequest = undefined;
+          this.#emitDisconnectedSnapshot();
           this.#scheduleReconnect();
         });
         res.on("error", () => {
           if (this.#sseRequest === req) this.#sseRequest = undefined;
+          this.#emitDisconnectedSnapshot();
           this.#scheduleReconnect();
         });
       },
@@ -511,6 +954,7 @@ export class OpenKitchenBridge {
     this.#sseRequest = req;
     req.on("error", () => {
       if (this.#sseRequest === req) this.#sseRequest = undefined;
+      this.#emitDisconnectedSnapshot();
       this.#scheduleReconnect();
     });
     req.end();
@@ -531,12 +975,42 @@ export class OpenKitchenBridge {
     } catch {
       return;
     }
+    if (!this.#sseActive || !this.#sseDeliver) return;
     const seq = ++this.#sseBlockSeq;
+    const parsedObj = asRecord(parsed);
+    // Any snapshot carrying human_takeover (all live daemon snapshots) is
+    // delivered synchronously from cached metadata so optional-pack lookups
+    // or outbound manifest fetches never delay pause/resume/stop notifications.
+    if (parsedObj && parsedObj.human_takeover !== undefined) {
+      this.#sseDeliveredSeq = seq;
+      const snapshot = normalizeOpenKitchenSnapshot(
+        parsed,
+        this.#syncEnrichment(),
+      );
+      if (
+        !this.#acceptSnapshotOrder(snapshot, {
+          source: "sse",
+          strictGreater: true,
+        })
+      ) {
+        return;
+      }
+      this.#sseDeliver(snapshot);
+      return;
+    }
     void this.#enrichment().then((enrichment) => {
       if (!this.#sseActive || !this.#sseDeliver) return;
       if (seq < this.#sseDeliveredSeq) return;
       this.#sseDeliveredSeq = seq;
       const snapshot = normalizeOpenKitchenSnapshot(parsed, enrichment);
+      if (
+        !this.#acceptSnapshotOrder(snapshot, {
+          source: "sse",
+          strictGreater: true,
+        })
+      ) {
+        return;
+      }
       this.#sseDeliver(snapshot);
     });
   }

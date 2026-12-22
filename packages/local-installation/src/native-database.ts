@@ -59,6 +59,12 @@ export async function windowsElevated(
 // data-directory fsync past 30 seconds while the server process stays alive.
 const POSTGRES_READY_TIMEOUT_MS = 120_000;
 const POSTGRES_READY_PROGRESS_MS = 15_000;
+// Cold boot after an OS restart can trigger first-run code-signature checks
+// and heavy disk I/O while PostgreSQL replays WAL, so keep individual probe
+// timeouts wide enough to avoid premature 5s aborts while staying bounded by
+// POSTGRES_READY_TIMEOUT_MS overall.
+const POSTGRES_WARM_PROBE_TIMEOUT_MS = 10_000;
+const POSTGRES_ISREADY_TIMEOUT_MS = 15_000;
 const POSTGRES_COLD_POLL_MS = [100, 100, 200] as const;
 
 // Combines cold-start readiness with idempotent database creation in one psql
@@ -77,6 +83,8 @@ export async function prepareNativeDatabase(options: {
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   onOutput: (chunk: string) => void;
+  /** Invoked only if `startNativeProcess` launches a new PostgreSQL lease. */
+  onPostgresStarted?: () => void;
 }): Promise<{ legacyBackup?: string }> {
   const { instance, postgresBin, signal } = options;
   if (process.getuid?.() === 0)
@@ -95,7 +103,7 @@ export async function prepareNativeDatabase(options: {
     (await readPrivate(path.join(instance.root, "services.env")))!,
   ).LINGER_POSTGRES_PASSWORD!;
   await atomicPrivate(passwordFile, `${password}\n`);
-  const env = { ...options.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "3" };
+  const env = { ...options.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "5" };
   const formatFailure = (name: string, stderr: string) => {
     // The program's own last lines are what the person and the report need:
     // "inspect the log" alone sends them looking for a file in a directory
@@ -119,6 +127,7 @@ export async function prepareNativeDatabase(options: {
       env,
       signal,
       timeoutMs,
+      stepName: `postgres_${name}`,
       onOutput: options.onOutput,
     });
     if (result.code !== 0) {
@@ -220,125 +229,249 @@ export async function prepareNativeDatabase(options: {
       // Windows it terminates the server, which recovers from its WAL on
       // start, as after any Windows stop.
       restartOnConfigurationChange: true,
+      ...(options.onPostgresStarted
+        ? { onStarted: options.onPostgresStarted }
+        : {}),
     });
+    // Share one monotonic 120s readiness deadline (immune to wall-clock step
+    // adjustments) across the warm combined probe and both readiness polling
+    // loops so total wait never exceeds the configured budget and no probe or
+    // identity recheck ever receives a <= 0 timeout.
+    const readyStartedAt = performance.now();
+    const deadline = readyStartedAt + POSTGRES_READY_TIMEOUT_MS;
+    let nextProgressAt = readyStartedAt + POSTGRES_READY_PROGRESS_MS;
+    const elapsedReadyMs = (): number =>
+      Math.max(0, Math.round(performance.now() - readyStartedAt));
+    const remainingBudgetMs = (): number =>
+      Math.floor(deadline - performance.now());
+    const readyTimeoutError = (
+      substep: string,
+      commandName: string,
+      failureDetail: string,
+      cause?: unknown,
+    ): Error =>
+      Object.assign(
+        new Error(
+          `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (${failureDetail}); inspect its instance log.`,
+          cause ? { cause } : undefined,
+        ),
+        {
+          code: "COMMAND_TIMEOUT" as const,
+          substep,
+          commandName,
+          elapsedMs: elapsedReadyMs(),
+          timeoutMs: POSTGRES_READY_TIMEOUT_MS,
+          retryable: true,
+        },
+      );
+    const checkPostgresRunning = async (
+      remainingForCheck: number,
+      cause?: unknown,
+    ): Promise<{ indeterminateCause?: unknown }> => {
+      try {
+        const inspectTimeoutMs = Math.min(
+          15_000,
+          Math.max(1, Math.floor(remainingForCheck)),
+        );
+        const state = await inspectNativeProcess(instance.root, "postgres", {
+          timeoutMs: inspectTimeoutMs,
+          signal,
+        });
+        if (!state.running) {
+          throw new Error(
+            "Native PostgreSQL stopped; inspect its instance log.",
+            cause ? { cause } : undefined,
+          );
+        }
+        return {};
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (
+          error &&
+          typeof error === "object" &&
+          (error as { code?: unknown }).code === "COMMAND_TIMEOUT"
+        ) {
+          return { indeterminateCause: error };
+        }
+        throw error;
+      }
+    };
     if (!initialized) {
       // A freshly initialized cluster cannot hold a pre-Linger schema, so poll
       // readiness and create the database in one psql loop, retrying only on
       // psql's connection/startup exit code (2) or transient startup races
       // (stdin EPIPE when psql exits before reading stdin, or attempt timeout).
-      const startedAt = Date.now();
-      const deadline = startedAt + POSTGRES_READY_TIMEOUT_MS;
-      let nextProgressAt = startedAt + POSTGRES_READY_PROGRESS_MS;
       let attempt = 0;
       for (;;) {
         signal.throwIfAborted();
-        if (!(await inspectNativeProcess(instance.root, "postgres")).running)
-          throw new Error(
-            "Native PostgreSQL stopped; inspect its instance log.",
+        const remainingBefore = remainingBudgetMs();
+        if (remainingBefore <= 0) {
+          throw readyTimeoutError(
+            "postgres_cold_init_psql",
+            "psql",
+            "readiness budget exhausted",
           );
-        const timeoutMs = Math.min(
-          60_000,
-          Math.max(5_000, deadline - Date.now()),
-        );
-        let result:
-          | { stdout: string; stderr: string; code: number }
-          | undefined;
+        }
         let failureDetail = "";
-        try {
-          result = await runProcess(
-            postgresProgram(postgresBin, "psql"),
-            [
-              "--host",
-              "127.0.0.1",
-              "--port",
-              String(port),
-              "--username",
-              "simplexai",
-              "--dbname",
-              "postgres",
-              "--tuples-only",
-              "--no-align",
-              "--set",
-              "ON_ERROR_STOP=1",
-              "--no-psqlrc",
-            ],
-            {
-              env,
-              signal,
-              timeoutMs,
-              input: COLD_CREATE_DATABASE_SQL,
-            },
-          );
-        } catch (error) {
-          if (signal.aborted) throw error;
-          const errorCode = (error as { code?: unknown } | null)?.code;
-          if (
-            errorCode !== "COMMAND_STDIN_UNAVAILABLE" &&
-            errorCode !== "COMMAND_TIMEOUT"
-          )
-            throw error;
-          if (!(await inspectNativeProcess(instance.root, "postgres")).running)
-            throw new Error(
-              "Native PostgreSQL stopped; inspect its instance log.",
-              { cause: error },
+        let timeoutCause: unknown;
+        const aliveBefore = await checkPostgresRunning(remainingBefore);
+        if (aliveBefore.indeterminateCause) {
+          timeoutCause = aliveBefore.indeterminateCause;
+          failureDetail = "postgres identity check timed out";
+        } else {
+          const remainingForProbe = remainingBudgetMs();
+          if (remainingForProbe <= 0) {
+            throw readyTimeoutError(
+              "postgres_cold_init_psql",
+              "psql",
+              "readiness budget exhausted",
             );
-          failureDetail =
-            errorCode === "COMMAND_TIMEOUT"
-              ? "psql timed out"
-              : "psql stdin unavailable";
+          }
+          const timeoutMs = Math.min(60_000, remainingForProbe);
+          let result:
+            | { stdout: string; stderr: string; code: number }
+            | undefined;
+          try {
+            result = await runProcess(
+              postgresProgram(postgresBin, "psql"),
+              [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                String(port),
+                "--username",
+                "simplexai",
+                "--dbname",
+                "postgres",
+                "--tuples-only",
+                "--no-align",
+                "--set",
+                "ON_ERROR_STOP=1",
+                "--no-psqlrc",
+              ],
+              {
+                env,
+                signal,
+                timeoutMs,
+                stepName: "postgres_cold_init_psql",
+                input: COLD_CREATE_DATABASE_SQL,
+              },
+            );
+          } catch (error) {
+            if (signal.aborted) throw error;
+            const errorCode = (error as { code?: unknown } | null)?.code;
+            if (
+              errorCode !== "COMMAND_STDIN_UNAVAILABLE" &&
+              errorCode !== "COMMAND_TIMEOUT"
+            )
+              throw error;
+            timeoutCause = error;
+            failureDetail =
+              errorCode === "COMMAND_TIMEOUT"
+                ? "psql timed out"
+                : "psql stdin unavailable";
+            const remainingAfterError = remainingBudgetMs();
+            if (remainingAfterError <= 0) {
+              throw readyTimeoutError(
+                "postgres_cold_init_psql",
+                "psql",
+                failureDetail,
+                timeoutCause,
+              );
+            }
+            const aliveAfter = await checkPostgresRunning(
+              remainingAfterError,
+              error,
+            );
+            if (aliveAfter.indeterminateCause) {
+              failureDetail = "postgres identity check timed out";
+            }
+          }
+          if (result) {
+            if (result.code === 0) {
+              if (remainingBudgetMs() <= 0) {
+                throw readyTimeoutError(
+                  "postgres_cold_init_psql",
+                  "psql",
+                  "readiness budget exhausted",
+                );
+              }
+              return "empty";
+            }
+            if (result.code !== 2)
+              throw new Error(formatFailure("psql", result.stderr));
+            failureDetail = `psql exit ${result.code}`;
+          }
         }
-        if (result) {
-          if (result.code === 0) return "empty";
-          if (result.code !== 2)
-            throw new Error(formatFailure("psql", result.stderr));
-          failureDetail = `psql exit ${result.code}`;
-        }
-        const now = Date.now();
-        if (now >= deadline)
-          throw new Error(
-            `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (${failureDetail}); inspect its instance log.`,
+        const now = performance.now();
+        if (now >= deadline) {
+          throw readyTimeoutError(
+            "postgres_cold_init_psql",
+            "psql",
+            failureDetail || "readiness budget exhausted",
+            timeoutCause,
           );
+        }
         if (now >= nextProgressAt) {
           options.onOutput(
-            `Waiting for native PostgreSQL to become ready (${Math.floor((now - startedAt) / 1000)}s elapsed)...\n`,
+            `Waiting for native PostgreSQL to become ready (${Math.floor((now - readyStartedAt) / 1000)}s elapsed)...\n`,
           );
           nextProgressAt = now + POSTGRES_READY_PROGRESS_MS;
         }
-        const waitMs =
+        const waitMs = Math.min(
           POSTGRES_COLD_POLL_MS[
             Math.min(attempt, POSTGRES_COLD_POLL_MS.length - 1)
-          ]!;
+          ]!,
+          Math.max(0, Math.floor(deadline - now)),
+        );
         attempt += 1;
-        await delay(waitMs, undefined, { signal });
+        if (waitMs > 0) await delay(waitMs, undefined, { signal });
       }
     }
     // On an already-initialized cluster (updates and resumes), try one
-    // combined psql probe before falling back to the multi-command path.
+    // combined psql probe before falling back to the multi-command path,
+    // sharing the same 120s monotonic readiness deadline.
     let probed: { stdout: string; stderr: string; code: number } | undefined;
-    try {
-      probed = await runProcess(
-        postgresProgram(postgresBin, "psql"),
-        [
-          "--host",
-          "127.0.0.1",
-          "--port",
-          String(port),
-          "--username",
-          "simplexai",
-          "--dbname",
-          "simplexai",
-          "--tuples-only",
-          "--no-align",
-          "--set",
-          "ON_ERROR_STOP=1",
-          "--no-psqlrc",
-        ],
-        { env, signal, timeoutMs: 5_000, input: WARM_DATABASE_PROBE_SQL },
-      );
-    } catch (error) {
-      if (signal.aborted) throw error;
+    const warmRemaining = remainingBudgetMs();
+    if (warmRemaining > 0) {
+      try {
+        probed = await runProcess(
+          postgresProgram(postgresBin, "psql"),
+          [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            String(port),
+            "--username",
+            "simplexai",
+            "--dbname",
+            "simplexai",
+            "--tuples-only",
+            "--no-align",
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--no-psqlrc",
+          ],
+          {
+            env,
+            signal,
+            timeoutMs: Math.min(POSTGRES_WARM_PROBE_TIMEOUT_MS, warmRemaining),
+            stepName: "postgres_warm_probe",
+            input: WARM_DATABASE_PROBE_SQL,
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+      }
     }
     if (probed?.code === 0) {
+      if (remainingBudgetMs() <= 0) {
+        throw readyTimeoutError(
+          "postgres_isready",
+          "pg_isready",
+          "readiness budget exhausted",
+        );
+      }
       const state = parseWarmDatabaseProbe(probed.stdout);
       if (state) return state;
     }
@@ -352,31 +485,86 @@ export async function prepareNativeDatabase(options: {
       "--dbname",
       "postgres",
     ];
-    const startedAt = Date.now();
-    const deadline = startedAt + POSTGRES_READY_TIMEOUT_MS;
-    let nextProgressAt = startedAt + POSTGRES_READY_PROGRESS_MS;
     for (;;) {
       signal.throwIfAborted();
-      const ready = await runProcess(
-        postgresProgram(postgresBin, "pg_isready"),
-        connection,
-        { env, signal, timeoutMs: 5_000 },
-      );
-      if (ready.code === 0) break;
-      if (!(await inspectNativeProcess(instance.root, "postgres")).running)
-        throw new Error("Native PostgreSQL stopped; inspect its instance log.");
-      const now = Date.now();
-      if (now >= deadline)
-        throw new Error(
-          `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (pg_isready exit ${ready.code}); inspect its instance log.`,
+      const remainingBefore = remainingBudgetMs();
+      if (remainingBefore <= 0) {
+        throw readyTimeoutError(
+          "postgres_isready",
+          "pg_isready",
+          "readiness budget exhausted",
         );
+      }
+      const attemptTimeoutMs = Math.min(
+        POSTGRES_ISREADY_TIMEOUT_MS,
+        remainingBefore,
+      );
+      let ready: { stdout: string; stderr: string; code: number } | undefined;
+      let failureDetail = "";
+      let timeoutCause: unknown;
+      try {
+        ready = await runProcess(
+          postgresProgram(postgresBin, "pg_isready"),
+          connection,
+          {
+            env,
+            signal,
+            timeoutMs: attemptTimeoutMs,
+            stepName: "postgres_isready",
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        if (errorCode !== "COMMAND_TIMEOUT") throw error;
+        timeoutCause = error;
+        failureDetail = "pg_isready timed out";
+      }
+      if (ready?.code === 0) {
+        if (remainingBudgetMs() <= 0) {
+          throw readyTimeoutError(
+            "postgres_isready",
+            "pg_isready",
+            "readiness budget exhausted",
+          );
+        }
+        break;
+      }
+      if (ready) failureDetail = `pg_isready exit ${ready.code}`;
+      const remainingAfterProbe = remainingBudgetMs();
+      if (remainingAfterProbe <= 0) {
+        throw readyTimeoutError(
+          "postgres_isready",
+          "pg_isready",
+          failureDetail || "readiness budget exhausted",
+          timeoutCause,
+        );
+      }
+      const alive = await checkPostgresRunning(
+        remainingAfterProbe,
+        timeoutCause,
+      );
+      if (alive.indeterminateCause) {
+        timeoutCause ??= alive.indeterminateCause;
+        failureDetail = "postgres identity check timed out";
+      }
+      const now = performance.now();
+      if (now >= deadline) {
+        throw readyTimeoutError(
+          "postgres_isready",
+          "pg_isready",
+          failureDetail || "readiness budget exhausted",
+          timeoutCause,
+        );
+      }
       if (now >= nextProgressAt) {
         options.onOutput(
-          `Waiting for native PostgreSQL to become ready (${Math.floor((now - startedAt) / 1000)}s elapsed)...\n`,
+          `Waiting for native PostgreSQL to become ready (${Math.floor((now - readyStartedAt) / 1000)}s elapsed)...\n`,
         );
         nextProgressAt = now + POSTGRES_READY_PROGRESS_MS;
       }
-      await delay(200, undefined, { signal });
+      const waitMs = Math.min(200, Math.max(0, Math.floor(deadline - now)));
+      if (waitMs > 0) await delay(waitMs, undefined, { signal });
     }
     const present = await command("psql", [
       ...connection,

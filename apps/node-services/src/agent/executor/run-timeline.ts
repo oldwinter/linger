@@ -1,7 +1,9 @@
 import type { AgentLogger } from "../observability/agent-log.js";
 import type { RunEvent, RuntimeExecutionFailure } from "./provider.js";
 import type {
+  RuntimeCumulativeUsageSource,
   RuntimeLastUsageSource,
+  RuntimeTruncatedReason,
   RuntimeTurnMetricsGranularity,
   RuntimeTurnMetricsStep,
   RuntimeUsageTokenCounts,
@@ -18,9 +20,87 @@ const ACP_RUNTIME_TYPES = new Set([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
+const USAGE_STEP_MESSAGE_ID_PREFIX = "usage-step-";
 const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
+const CONTEXT_USED_STEP_MESSAGE_ID_PREFIX = "context-used-step-";
+const MIN_CLIENT_DECODE_MS = 50;
+const MIN_CLIENT_DECODE_OUTPUT_TOKENS = 2;
+const MAX_TOKENS_PER_SECOND = 1e7;
+const MAX_TELEMETRY_DURATION_MS = 31_536_000_000;
+const LOCAL_INFERENCE_ENGINES = new Set([
+  "llama.cpp",
+  "polystrata",
+  "omlx",
+  "mlx",
+]);
+
+function sanitizeTokensPerSecond(value: unknown): number | undefined {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value <= 0 ||
+    value > MAX_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  const rounded = Math.round(value * 100) / 100;
+  if (
+    !Number.isFinite(rounded) ||
+    rounded <= 0 ||
+    rounded > MAX_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  return rounded;
+}
+
+function sanitizeDurationMs(
+  value: unknown,
+  allowZero: boolean,
+): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  if (allowZero ? value < 0 : value <= 0) {
+    return undefined;
+  }
+  if (value > MAX_TELEMETRY_DURATION_MS) {
+    return undefined;
+  }
+  return value;
+}
+
+function isLocalModelIdentifier(model: string | undefined): boolean {
+  if (!model) return false;
+  const lower = model.trim().toLowerCase();
+  return (
+    lower === "pi-default" ||
+    lower === "localmodels/localmodels-agent" ||
+    lower.startsWith("localmodels-lib-") ||
+    lower.startsWith("localmodels-library/") ||
+    lower.startsWith("omlx/") ||
+    lower.startsWith("mlx/")
+  );
+}
+
+function resolveIsLocalInference(
+  engine: string | undefined,
+  model: string | undefined,
+): boolean | undefined {
+  if (engine !== undefined) {
+    return (
+      LOCAL_INFERENCE_ENGINES.has(engine.trim().toLowerCase()) ||
+      isLocalModelIdentifier(model)
+    );
+  }
+  if (isLocalModelIdentifier(model)) {
+    return true;
+  }
+  return undefined;
+}
 
 export function normalizeLocalRuntimeType(
   runtimeName: string | undefined,
@@ -34,6 +114,7 @@ export function normalizeLocalRuntimeType(
     case "cursor":
     case "opencode":
     case "hermes":
+    case "dsh":
       return runtimeName;
     default:
       return undefined;
@@ -107,6 +188,35 @@ function parseKVCacheDegradedActivity(
   }
 }
 
+const TRUNCATED_REPLY_CALL_ID_PREFIX = "truncated-reply-";
+
+function parseTruncatedReplyMessageId(
+  event: Extract<RunEvent, { type: "tool.returned" }>,
+): string | undefined {
+  if (
+    event.isError ||
+    typeof event.callId !== "string" ||
+    !event.callId.startsWith(TRUNCATED_REPLY_CALL_ID_PREFIX) ||
+    typeof event.output !== "string"
+  ) {
+    return undefined;
+  }
+  const trimmed = event.output.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const rawId = (parsed as { truncated_message_id?: unknown })
+      .truncated_message_id;
+    if (typeof rawId !== "string") return undefined;
+    const id = rawId.trim();
+    if (!id || [...id].length > 128 || /\s/u.test(id)) return undefined;
+    return id;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Logs each model request and tool call of one Run attempt under its run_id,
  * aggregates compact numeric turn metrics for phase waterfalls, and produces
@@ -130,12 +240,19 @@ export class RunTimeline {
   #wavesAtLastMainResponse = 0;
   #lastMainResponseTranscriptVerified = false;
   #lastMainResponseUsageVerified = false;
+  #lastMainResponseContextUsed = false;
+  #lastMainResponseUsageSource: "usage" | "context_used" | undefined;
+  #hasContextUsedOnlyStep = false;
+  #hasRealUsedOnlyStep = false;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
+  #firstStepGranularity: RuntimeTurnMetricsGranularity | undefined;
   #lastRespondedAtUnixMs: number | undefined;
-  #lastGranularity: RuntimeTurnMetricsGranularity | undefined;
   #lastModel: string | undefined;
+  #lastEngine: string | undefined;
   #lastUsage: RuntimeUsageTokenCounts | undefined;
+  #hasSubAgentRequests = false;
+  #hasRecovered = false;
   #cumulativeInput = 0;
   #cumulativeCacheRead = 0;
   #cumulativeCacheWrite = 0;
@@ -146,14 +263,26 @@ export class RunTimeline {
   #toolCount = 0;
   #toolErrorCount = 0;
   #toolTotalMs = 0;
+  #totalPromptMs = 0;
+  #hasPromptMs = false;
+  #observedDecodeMs = 0;
+  #weightedDecodeMs = 0;
+  #weightedOutputTokens = 0;
+  #weightedDecodeSteps = 0;
+  #singleStepExplicitTps: number | undefined;
+  #fallbackExplicitTps: number | undefined;
   #kvHitRatio: number | undefined;
   #cumulativeKvHitRatio: number | undefined;
   #kvDegradedReason: string | undefined;
+  #lastTruncatedReason: RuntimeTruncatedReason | undefined;
+  #truncatedMessageId: string | undefined;
   readonly #steps: RuntimeTurnMetricsStep[] = [];
   #lastEmittedRequestCount = 0;
   #lastEmittedToolCount = 0;
   #lastEmittedAtMs = 0;
   #lastEmittedKvDegradedReason: string | undefined;
+  #lastEmittedTruncatedReason: RuntimeTruncatedReason | undefined;
+  #lastEmittedTruncatedMessageId: string | undefined;
   #finalEmitted = false;
 
   constructor(
@@ -173,6 +302,17 @@ export class RunTimeline {
     this.#runtimeType = options?.runtimeType?.trim() || undefined;
   }
 
+  /**
+   * Reopens the timeline before an empty-turn recovery or resumed yield turn
+   * for the same `local_run_id` so subsequent provider steps accumulate onto
+   * the initial turn and recompute run-wide cache hit ratio instead of
+   * resetting counts or inheriting a provider-local 0% ratio.
+   */
+  reopenForRecovery(): void {
+    this.#finalEmitted = false;
+    this.#hasRecovered = true;
+  }
+
   observe(event: RunEvent): void {
     switch (event.type) {
       case "model.responded": {
@@ -189,35 +329,6 @@ export class RunTimeline {
             : nonNegativeInt(event.usage.reasoning);
         const promptTokens = input + cacheRead + cacheWrite;
 
-        this.#requestCount += 1;
-        this.#cumulativeInput += input;
-        this.#cumulativeCacheRead += cacheRead;
-        this.#cumulativeCacheWrite += cacheWrite;
-        this.#cumulativeOutput += output;
-        if (reasoning !== undefined) {
-          this.#hasReasoning = true;
-          this.#cumulativeReasoning += reasoning;
-        }
-        const cumPromptTokens =
-          this.#cumulativeInput +
-          this.#cumulativeCacheRead +
-          this.#cumulativeCacheWrite;
-        const derivedKvHitRatio =
-          clampUnitRatio(event.kvHitRatio) ??
-          (promptTokens > 0
-            ? clampUnitRatio(cacheRead / promptTokens)
-            : undefined);
-        const derivedCumKvHitRatio =
-          clampUnitRatio(event.cumulativeKvHitRatio) ??
-          (cumPromptTokens > 0
-            ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
-            : undefined);
-        const degradedReason =
-          typeof event.kvDegradedReason === "string" &&
-          event.kvDegradedReason.trim().length > 0
-            ? event.kvDegradedReason.trim().slice(0, 64)
-            : undefined;
-
         const usageRecord: RuntimeUsageTokenCounts = {
           input,
           cacheRead,
@@ -225,6 +336,86 @@ export class RunTimeline {
           output,
           ...(reasoning === undefined ? {} : { reasoning }),
         };
+        // Strictly distinguish per-step context-window occupancy readings
+        // (`context_used`) from real token consumption:
+        // - Explicit `usageSource` (or daemon messageId prefix `usage-step-`,
+        //   `usage-verified-step-`, `transcript-step-`, `context-used-step-`)
+        //   is authoritative, so real input-only usage (150 in / 0 out) is
+        //   preserved.
+        // - For older Local Daemons that omit `usageSource` / step prefixes on
+        //   ACP runtimes, conservatively isolate used-only readings (input > 0,
+        //   output/cache == 0) as window occupancy so legacy 8192 context_used
+        //   is never summed with real 100/50 consumption into 8342.
+        const explicitUsageSource: "usage" | "context_used" | undefined =
+          event.usageSource ??
+          (typeof event.messageId === "string"
+            ? event.messageId.startsWith(CONTEXT_USED_STEP_MESSAGE_ID_PREFIX)
+              ? "context_used"
+              : event.messageId.startsWith(USAGE_STEP_MESSAGE_ID_PREFIX) ||
+                  event.messageId.startsWith(
+                    USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX,
+                  ) ||
+                  event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX)
+                ? "usage"
+                : undefined
+            : undefined);
+        const isContextUsedOnlyStep =
+          explicitUsageSource === "context_used" ||
+          (explicitUsageSource === undefined &&
+            isACPRuntimeType(this.#runtimeType) &&
+            isUsedOnlyUsage(usageRecord));
+
+        this.#requestCount += 1;
+        if (agent !== MAIN_AGENT) {
+          this.#hasSubAgentRequests = true;
+        }
+        if (isContextUsedOnlyStep) {
+          this.#hasContextUsedOnlyStep = true;
+        } else {
+          if (isUsedOnlyUsage(usageRecord)) {
+            this.#hasRealUsedOnlyStep = true;
+          }
+          this.#cumulativeInput += input;
+          this.#cumulativeCacheRead += cacheRead;
+          this.#cumulativeCacheWrite += cacheWrite;
+          this.#cumulativeOutput += output;
+          if (reasoning !== undefined) {
+            this.#hasReasoning = true;
+            this.#cumulativeReasoning += reasoning;
+          }
+        }
+        const cumPromptTokens =
+          this.#cumulativeInput +
+          this.#cumulativeCacheRead +
+          this.#cumulativeCacheWrite;
+        const derivedKvHitRatio = isContextUsedOnlyStep
+          ? undefined
+          : (clampUnitRatio(event.kvHitRatio) ??
+            (promptTokens > 0
+              ? clampUnitRatio(cacheRead / promptTokens)
+              : undefined));
+        const mustRecomputeRunWideKvRatio =
+          this.#hasSubAgentRequests || this.#hasRecovered;
+        const derivedCumKvHitRatio = isContextUsedOnlyStep
+          ? undefined
+          : mustRecomputeRunWideKvRatio
+            ? cumPromptTokens > 0
+              ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+              : undefined
+            : (clampUnitRatio(event.cumulativeKvHitRatio) ??
+              (cumPromptTokens > 0
+                ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+                : undefined));
+        const degradedReason =
+          typeof event.kvDegradedReason === "string" &&
+          event.kvDegradedReason.trim().length > 0
+            ? event.kvDegradedReason.trim().slice(0, 64)
+            : undefined;
+        const stepTruncatedReason: RuntimeTruncatedReason | undefined =
+          event.truncatedReason === "max_tokens" ? "max_tokens" : undefined;
+        const stepUsageRecord: RuntimeUsageTokenCounts = isContextUsedOnlyStep
+          ? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+          : usageRecord;
         const startedAt = nonNegativeInt(event.startedAtUnixMs);
         const respondedAt = Math.max(
           startedAt,
@@ -238,6 +429,114 @@ export class RunTimeline {
                 Math.max(startedAt, nonNegativeInt(event.firstItemAtUnixMs)),
               );
         const trimmedModel = event.model?.trim().slice(0, 200) || undefined;
+        const trimmedEngine =
+          typeof event.engine === "string" && event.engine.trim().length > 0
+            ? event.engine.trim().slice(0, 64)
+            : undefined;
+        const rawPromptMs = sanitizeDurationMs(event.promptMs, true);
+        const stepPromptMs =
+          rawPromptMs === undefined ? undefined : Math.round(rawPromptMs);
+        if (rawPromptMs !== undefined) {
+          this.#hasPromptMs = true;
+          this.#totalPromptMs += rawPromptMs;
+        }
+        const rawEngineDecodeMs = sanitizeDurationMs(event.decodeMs, false);
+        const explicitEngineTps = sanitizeTokensPerSecond(
+          event.tokensPerSecond,
+        );
+        const hasUnisolatedToolSpan =
+          isACPRuntimeType(this.#runtimeType) &&
+          (this.#returnedToolsSinceLastMainResponse > 0 ||
+            this.#openTools.size > 0);
+        let stepDecodeMs: number | undefined;
+        let stepTokensPerSecond: number | undefined;
+        if (rawEngineDecodeMs !== undefined) {
+          stepDecodeMs = Math.max(1, Math.round(rawEngineDecodeMs));
+          if (explicitEngineTps !== undefined) {
+            stepTokensPerSecond = explicitEngineTps;
+          } else if (output > 0) {
+            stepTokensPerSecond = sanitizeTokensPerSecond(
+              output / (rawEngineDecodeMs / 1000),
+            );
+          }
+          if (output > 0) {
+            this.#observedDecodeMs += rawEngineDecodeMs;
+            this.#weightedDecodeMs += rawEngineDecodeMs;
+            this.#weightedOutputTokens += output;
+            this.#weightedDecodeSteps += 1;
+            this.#singleStepExplicitTps =
+              this.#weightedDecodeSteps === 1 ? explicitEngineTps : undefined;
+          } else if (
+            explicitEngineTps !== undefined &&
+            this.#requestCount === 1
+          ) {
+            this.#fallbackExplicitTps = explicitEngineTps;
+          }
+        } else if (explicitEngineTps !== undefined) {
+          stepTokensPerSecond = explicitEngineTps;
+          if (output > 0) {
+            const inferredDecodeMs = sanitizeDurationMs(
+              (output / explicitEngineTps) * 1000,
+              false,
+            );
+            if (inferredDecodeMs !== undefined) {
+              this.#weightedDecodeMs += inferredDecodeMs;
+              this.#weightedOutputTokens += output;
+              this.#weightedDecodeSteps += 1;
+              this.#singleStepExplicitTps =
+                this.#weightedDecodeSteps === 1 ? explicitEngineTps : undefined;
+            }
+          } else if (this.#requestCount === 1) {
+            this.#fallbackExplicitTps = explicitEngineTps;
+          }
+        } else if (
+          event.granularity === "delta" &&
+          !hasUnisolatedToolSpan &&
+          !isContextUsedOnlyStep &&
+          firstItemAt !== undefined &&
+          respondedAt - firstItemAt >= MIN_CLIENT_DECODE_MS &&
+          output >= MIN_CLIENT_DECODE_OUTPUT_TOKENS
+        ) {
+          const observedDecodeMs = sanitizeDurationMs(
+            respondedAt - firstItemAt,
+            false,
+          );
+          if (observedDecodeMs !== undefined) {
+            const derivedTps = sanitizeTokensPerSecond(
+              output / (observedDecodeMs / 1000),
+            );
+            if (derivedTps !== undefined) {
+              stepDecodeMs = Math.max(1, Math.round(observedDecodeMs));
+              stepTokensPerSecond = derivedTps;
+              this.#observedDecodeMs += observedDecodeMs;
+              this.#weightedDecodeMs += observedDecodeMs;
+              this.#weightedOutputTokens += output;
+              this.#weightedDecodeSteps += 1;
+              this.#singleStepExplicitTps = undefined;
+            }
+          }
+        }
+
+        // Keep run-wide timing bounds, first-step granularity/firstItemAt
+        // provenance, and cumulative KV ratio consistent across main, sub-agent,
+        // and recovery steps.
+        if (
+          this.#firstStartedAtUnixMs === undefined ||
+          startedAt < this.#firstStartedAtUnixMs
+        ) {
+          this.#firstStartedAtUnixMs = startedAt;
+          this.#firstItemAtUnixMs = firstItemAt;
+          this.#firstStepGranularity = event.granularity;
+        }
+        if (
+          this.#lastRespondedAtUnixMs === undefined ||
+          respondedAt > this.#lastRespondedAtUnixMs
+        ) {
+          this.#lastRespondedAtUnixMs = respondedAt;
+        }
+        if (derivedCumKvHitRatio !== undefined) {
+          this.#cumulativeKvHitRatio = derivedCumKvHitRatio;
+        }
 
         if (agent === MAIN_AGENT || this.#lastUsage === undefined) {
           if (agent === MAIN_AGENT) {
@@ -253,34 +552,19 @@ export class RunTimeline {
             this.#lastMainResponseUsageVerified =
               typeof event.messageId === "string" &&
               event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
+            this.#lastMainResponseContextUsed = isContextUsedOnlyStep;
+            this.#lastMainResponseUsageSource = explicitUsageSource;
+            // Reflect the main agent's latest step truncation status and clear
+            // any prior truncated-message binding so an earlier complete reply
+            // is never mis-labeled by a subsequent private cutoff.
+            this.#lastTruncatedReason = stepTruncatedReason;
+            this.#truncatedMessageId = undefined;
           }
           this.#lastUsage = usageRecord;
-          this.#lastGranularity = event.granularity;
           if (trimmedModel) this.#lastModel = trimmedModel;
-          if (
-            this.#firstStartedAtUnixMs === undefined ||
-            startedAt < this.#firstStartedAtUnixMs
-          ) {
-            this.#firstStartedAtUnixMs = startedAt;
-          }
-          if (
-            firstItemAt !== undefined &&
-            (this.#firstItemAtUnixMs === undefined ||
-              firstItemAt < this.#firstItemAtUnixMs)
-          ) {
-            this.#firstItemAtUnixMs = firstItemAt;
-          }
-          if (
-            this.#lastRespondedAtUnixMs === undefined ||
-            respondedAt > this.#lastRespondedAtUnixMs
-          ) {
-            this.#lastRespondedAtUnixMs = respondedAt;
-          }
+          if (trimmedEngine) this.#lastEngine = trimmedEngine;
           if (derivedKvHitRatio !== undefined) {
             this.#kvHitRatio = derivedKvHitRatio;
-          }
-          if (derivedCumKvHitRatio !== undefined) {
-            this.#cumulativeKvHitRatio = derivedCumKvHitRatio;
           }
           if (degradedReason !== undefined) {
             this.#kvDegradedReason = degradedReason;
@@ -296,7 +580,7 @@ export class RunTimeline {
             ? {}
             : { firstItemAtUnixMs: firstItemAt }),
           respondedAtUnixMs: respondedAt,
-          usage: usageRecord,
+          usage: stepUsageRecord,
           ...(derivedKvHitRatio === undefined
             ? {}
             : { kvHitRatio: derivedKvHitRatio }),
@@ -306,6 +590,15 @@ export class RunTimeline {
           ...(degradedReason === undefined
             ? {}
             : { kvDegradedReason: degradedReason }),
+          ...(trimmedEngine === undefined ? {} : { engine: trimmedEngine }),
+          ...(stepPromptMs === undefined ? {} : { promptMs: stepPromptMs }),
+          ...(stepDecodeMs === undefined ? {} : { decodeMs: stepDecodeMs }),
+          ...(stepTokensPerSecond === undefined
+            ? {}
+            : { tokensPerSecond: stepTokensPerSecond }),
+          ...(stepTruncatedReason === undefined
+            ? {}
+            : { truncatedReason: stepTruncatedReason }),
         };
         if (this.#steps.length >= MAX_TURN_METRICS_STEPS) {
           this.#steps.shift();
@@ -363,8 +656,19 @@ export class RunTimeline {
         const kv = parseKVCacheDegradedActivity(event);
         if (!kv) return;
         if (kv.kvHitRatio !== undefined) this.#kvHitRatio = kv.kvHitRatio;
-        if (kv.cumulativeKvHitRatio !== undefined) {
-          this.#cumulativeKvHitRatio = kv.cumulativeKvHitRatio;
+        const mustRecomputeRunWideKvRatio =
+          this.#hasSubAgentRequests || this.#hasRecovered;
+        const cumPromptTokens =
+          this.#cumulativeInput +
+          this.#cumulativeCacheRead +
+          this.#cumulativeCacheWrite;
+        const effectiveCumulativeKvHitRatio = mustRecomputeRunWideKvRatio
+          ? cumPromptTokens > 0
+            ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+            : this.#cumulativeKvHitRatio
+          : kv.cumulativeKvHitRatio;
+        if (effectiveCumulativeKvHitRatio !== undefined) {
+          this.#cumulativeKvHitRatio = effectiveCumulativeKvHitRatio;
         }
         if (kv.kvDegradedReason !== undefined) {
           this.#kvDegradedReason = kv.kvDegradedReason;
@@ -376,9 +680,9 @@ export class RunTimeline {
             ...(kv.kvHitRatio === undefined
               ? {}
               : { kvHitRatio: kv.kvHitRatio }),
-            ...(kv.cumulativeKvHitRatio === undefined
+            ...(effectiveCumulativeKvHitRatio === undefined
               ? {}
-              : { cumulativeKvHitRatio: kv.cumulativeKvHitRatio }),
+              : { cumulativeKvHitRatio: effectiveCumulativeKvHitRatio }),
             ...(kv.kvDegradedReason === undefined
               ? {}
               : { kvDegradedReason: kv.kvDegradedReason }),
@@ -409,6 +713,12 @@ export class RunTimeline {
         this.#returnedToolsSinceLastMainResponse += 1;
         if (event.isError) this.#toolErrorCount += 1;
         if (durationMs !== undefined) this.#toolTotalMs += durationMs;
+        if (this.#lastTruncatedReason === "max_tokens") {
+          const deliveredMessageId = parseTruncatedReplyMessageId(event);
+          if (deliveredMessageId !== undefined) {
+            this.#truncatedMessageId = deliveredMessageId;
+          }
+        }
         this.#logger.log("info", "agent.tool_call", {
           run_id: this.#runId,
           execution_attempt_count: this.#attempt,
@@ -442,6 +752,10 @@ export class RunTimeline {
     const kvDegradedChanged =
       this.#kvDegradedReason !== undefined &&
       this.#kvDegradedReason !== this.#lastEmittedKvDegradedReason;
+    const boundTruncated = this.#boundTruncatedReply();
+    const truncatedReasonChanged =
+      boundTruncated.reason !== this.#lastEmittedTruncatedReason ||
+      boundTruncated.messageId !== this.#lastEmittedTruncatedMessageId;
     const hasProgress =
       this.#requestCount > this.#lastEmittedRequestCount ||
       this.#toolCount > this.#lastEmittedToolCount;
@@ -450,6 +764,7 @@ export class RunTimeline {
     if (
       !isFirstEmit &&
       !kvDegradedChanged &&
+      !truncatedReasonChanged &&
       (!hasProgress || !throttleElapsed)
     ) {
       return undefined;
@@ -458,6 +773,38 @@ export class RunTimeline {
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedAtMs = nowMs;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
+    return this.#snapshotUsageEvent(false);
+  }
+
+  /**
+   * Returns a non-final `usage.updated` snapshot when a provider turn ends
+   * with unemitted requests or tools before the Run reaches its true terminal
+   * state (e.g. before empty-turn recovery or a yield).
+   */
+  takePendingUsageUpdate(
+    nowMs: number = Date.now(),
+  ): RuntimeUsageUpdatedEvent | undefined {
+    if (this.#requestCount === 0 && this.#toolCount === 0) {
+      return undefined;
+    }
+    const boundTruncated = this.#boundTruncatedReply();
+    if (
+      this.#requestCount === this.#lastEmittedRequestCount &&
+      this.#toolCount === this.#lastEmittedToolCount &&
+      this.#kvDegradedReason === this.#lastEmittedKvDegradedReason &&
+      boundTruncated.reason === this.#lastEmittedTruncatedReason &&
+      boundTruncated.messageId === this.#lastEmittedTruncatedMessageId
+    ) {
+      return undefined;
+    }
+    this.#lastEmittedRequestCount = this.#requestCount;
+    this.#lastEmittedToolCount = this.#toolCount;
+    this.#lastEmittedAtMs = nowMs;
+    this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
     return this.#snapshotUsageEvent(false);
   }
 
@@ -472,15 +819,35 @@ export class RunTimeline {
     ) {
       return undefined;
     }
+    const boundTruncated = this.#boundTruncatedReply();
     this.#finalEmitted = true;
     this.#lastEmittedRequestCount = this.#requestCount;
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
     return this.#snapshotUsageEvent(true);
+  }
+
+  #boundTruncatedReply(): {
+    readonly reason: RuntimeTruncatedReason | undefined;
+    readonly messageId: string | undefined;
+  } {
+    if (
+      this.#lastTruncatedReason === "max_tokens" &&
+      this.#truncatedMessageId !== undefined
+    ) {
+      return {
+        reason: this.#lastTruncatedReason,
+        messageId: this.#truncatedMessageId,
+      };
+    }
+    return { reason: undefined, messageId: undefined };
   }
 
   #hasTrustedSingleStepLastUsage(): boolean {
     if (!this.#lastUsage) return false;
+    if (this.#lastMainResponseContextUsed) return true;
     if (!isACPRuntimeType(this.#runtimeType)) return true;
     if (isUsedOnlyUsage(this.#lastUsage)) return true;
     if (
@@ -520,9 +887,15 @@ export class RunTimeline {
       return "transcript_step";
     }
     if (
-      this.#lastMainResponseUsageVerified ||
-      isUsedOnlyUsage(this.#lastUsage)
+      this.#lastMainResponseContextUsed ||
+      this.#lastMainResponseUsageVerified
     ) {
+      return "context_used";
+    }
+    if (this.#lastMainResponseUsageSource === "usage") {
+      return undefined;
+    }
+    if (isUsedOnlyUsage(this.#lastUsage)) {
       return "context_used";
     }
     if (this.#runtimeType && !isACPRuntimeType(this.#runtimeType)) {
@@ -547,12 +920,49 @@ export class RunTimeline {
       output: this.#cumulativeOutput,
       ...(this.#hasReasoning ? { reasoning: this.#cumulativeReasoning } : {}),
     };
+    const hasCumulativeRealUsage =
+      this.#cumulativeInput > 0 ||
+      this.#cumulativeOutput > 0 ||
+      this.#cumulativeCacheRead > 0 ||
+      this.#cumulativeCacheWrite > 0;
+    const hasTruncatedSteps = this.#requestCount > this.#steps.length;
+    const needsExplicitCumulativeSource =
+      this.#hasContextUsedOnlyStep ||
+      this.#hasRealUsedOnlyStep ||
+      hasTruncatedSteps ||
+      lastUsageSource === "context_used";
+    const cumulativeUsageSource: RuntimeCumulativeUsageSource | undefined =
+      needsExplicitCumulativeSource
+        ? hasCumulativeRealUsage
+          ? "usage"
+          : "context_used"
+        : undefined;
+    const isLocal = resolveIsLocalInference(this.#lastEngine, this.#lastModel);
+    const aggregatePromptMs = this.#hasPromptMs
+      ? sanitizeDurationMs(Math.round(this.#totalPromptMs), true)
+      : undefined;
+    const aggregateDecodeMs =
+      this.#observedDecodeMs > 0
+        ? sanitizeDurationMs(
+            Math.max(1, Math.round(this.#observedDecodeMs)),
+            false,
+          )
+        : undefined;
+    const aggregateTokensPerSecond =
+      this.#weightedDecodeMs > 0 && this.#weightedOutputTokens > 0
+        ? sanitizeTokensPerSecond(
+            this.#singleStepExplicitTps ??
+              this.#weightedOutputTokens / (this.#weightedDecodeMs / 1000),
+          )
+        : this.#requestCount === 1
+          ? this.#fallbackExplicitTps
+          : undefined;
     return {
       type: "usage.updated",
       ...(this.#lastModel === undefined ? {} : { model: this.#lastModel }),
-      ...(this.#lastGranularity === undefined
+      ...(this.#firstStepGranularity === undefined
         ? {}
-        : { granularity: this.#lastGranularity }),
+        : { granularity: this.#firstStepGranularity }),
       ...(this.#firstStartedAtUnixMs === undefined
         ? {}
         : { startedAtUnixMs: this.#firstStartedAtUnixMs }),
@@ -566,6 +976,7 @@ export class RunTimeline {
         exposeLastUsage && this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
       ...(lastUsageSource === undefined ? {} : { lastUsageSource }),
       cumulativeUsage,
+      ...(cumulativeUsageSource === undefined ? {} : { cumulativeUsageSource }),
       requestCount: this.#requestCount,
       toolCount: this.#toolCount,
       toolErrorCount: this.#toolErrorCount,
@@ -579,6 +990,25 @@ export class RunTimeline {
       ...(this.#kvDegradedReason === undefined
         ? {}
         : { kvDegradedReason: this.#kvDegradedReason }),
+      ...(this.#lastEngine === undefined ? {} : { engine: this.#lastEngine }),
+      ...(isLocal === undefined ? {} : { isLocal }),
+      ...(aggregatePromptMs === undefined
+        ? {}
+        : { promptMs: aggregatePromptMs }),
+      ...(aggregateDecodeMs === undefined
+        ? {}
+        : { decodeMs: aggregateDecodeMs }),
+      ...(aggregateTokensPerSecond === undefined
+        ? {}
+        : { tokensPerSecond: aggregateTokensPerSecond }),
+      ...(() => {
+        const bound = this.#boundTruncatedReply();
+        if (!bound.reason || !bound.messageId) return {};
+        return {
+          truncatedReason: bound.reason,
+          truncatedMessageId: bound.messageId,
+        };
+      })(),
       ...(final ? { final: true } : {}),
       ...(this.#steps.length > 0
         ? {

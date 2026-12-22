@@ -725,13 +725,17 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 			return fmt.Errorf("invalid idle_unload_ttl_sec %q", value)
 		}
 		dur := time.Duration(sec) * time.Second
+		prevTTL := tunable.IdleUnloadTTL()
 		tunable.SetIdleUnloadTTL(dur)
 		if omlx := tunable.OMLXBackend(); omlx != nil && omlx.IsManaged() {
 			if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
 				if snap := sp.Snapshot(); snap != nil {
 					for _, m := range snap.Models {
 						if m.State == "loaded" && omlx.HandlesModel(m) {
-							_ = omlx.ConfigureModelIdleTTL(ctx, m.ID, dur)
+							if cfgErr := omlx.ConfigureModelIdleTTL(ctx, m.ID, dur); cfgErr != nil {
+								tunable.SetIdleUnloadTTL(prevTTL)
+								return fmt.Errorf("configure oMLX idle TTL for %s: %w", m.ID, cfgErr)
+							}
 						}
 					}
 				}

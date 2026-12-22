@@ -144,6 +144,7 @@ export async function startNativeRustXNG(options: {
   proxyEnvSource?: Readonly<NodeJS.ProcessEnv>;
   signal: AbortSignal;
   timeoutMs?: number;
+  onStarted?: () => void;
 }) {
   const { settings } = options;
   const proxyEnv = rustXNGProxyEnv(options.proxyEnvSource);
@@ -179,6 +180,7 @@ export async function startNativeRustXNG(options: {
     signal: options.signal,
     restartOnExit: SERVICE_RESTART_POLICY,
     restartOnConfigurationChange: true,
+    ...(options.onStarted ? { onStarted: options.onStarted } : {}),
   });
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   for (;;) {

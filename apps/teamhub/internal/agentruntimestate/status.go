@@ -570,6 +570,11 @@ type usageUpdatedStep struct {
 	KVHitRatio           *float64                `json:"kv_hit_ratio,omitempty"`
 	CumulativeKVHitRatio *float64                `json:"cumulative_kv_hit_ratio,omitempty"`
 	KVDegradedReason     *string                 `json:"kv_degraded_reason,omitempty"`
+	Engine               *string                 `json:"engine,omitempty"`
+	PromptMs             *int64                  `json:"prompt_ms,omitempty"`
+	DecodeMs             *int64                  `json:"decode_ms,omitempty"`
+	TokensPerSecond      *float64                `json:"tokens_per_second,omitempty"`
+	TruncatedReason      *string                 `json:"truncated_reason,omitempty"`
 }
 
 type usageUpdatedEvent struct {
@@ -582,6 +587,7 @@ type usageUpdatedEvent struct {
 	LastUsage                 usageUpdatedTokenCounts    `json:"last_usage"`
 	LastUsageSource           *string                    `json:"last_usage_source,omitempty"`
 	CumulativeUsage           usageUpdatedTokenCounts    `json:"cumulative_usage"`
+	CumulativeUsageSource     *string                    `json:"cumulative_usage_source,omitempty"`
 	RequestCount              int32                      `json:"request_count"`
 	ToolCount                 int32                      `json:"tool_count"`
 	ToolErrorCount            int32                      `json:"tool_error_count"`
@@ -589,6 +595,13 @@ type usageUpdatedEvent struct {
 	KVHitRatio                *float64                   `json:"kv_hit_ratio,omitempty"`
 	CumulativeKVHitRatio      *float64                   `json:"cumulative_kv_hit_ratio,omitempty"`
 	KVDegradedReason          *string                    `json:"kv_degraded_reason,omitempty"`
+	Engine                    *string                    `json:"engine,omitempty"`
+	IsLocal                   *bool                      `json:"is_local,omitempty"`
+	PromptMs                  *int64                     `json:"prompt_ms,omitempty"`
+	DecodeMs                  *int64                     `json:"decode_ms,omitempty"`
+	TokensPerSecond           *float64                   `json:"tokens_per_second,omitempty"`
+	TruncatedReason           *string                    `json:"truncated_reason,omitempty"`
+	TruncatedMessageID        *string                    `json:"truncated_message_id,omitempty"`
 	Final                     *bool                      `json:"final,omitempty"`
 	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
 	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
@@ -661,7 +674,11 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		return normalized, err
 	case "usage.updated":
 		var event usageUpdatedEvent
-		if strictJSON(raw, &event) != nil || !validUsageUpdatedEvent(event) {
+		if hasExplicitNullUsageField(raw) || strictJSON(raw, &event) != nil {
+			return normalizedPresentationEvent{}, ErrInvalid
+		}
+		sanitizeOptionalUsageUpdatedMetrics(&event)
+		if !validUsageUpdatedEvent(event) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		return normalizedEvent(event.Type, event)
@@ -678,6 +695,14 @@ func validUsageUpdatedLastUsageSource(value string) bool {
 	return value == "native_step" || value == "transcript_step" || value == "context_used"
 }
 
+func validUsageUpdatedCumulativeUsageSource(value string) bool {
+	return value == "usage" || value == "context_used"
+}
+
+func validUsageUpdatedTruncatedReason(value string) bool {
+	return value == "max_tokens"
+}
+
 func validUsageUpdatedCounts(counts usageUpdatedTokenCounts) bool {
 	return counts.Input >= 0 && counts.CacheRead >= 0 && counts.CacheWrite >= 0 && counts.Output >= 0 &&
 		(counts.Reasoning == nil || *counts.Reasoning >= 0)
@@ -690,6 +715,121 @@ func validUsageUpdatedRatio(ratio *float64) bool {
 	return !math.IsNaN(*ratio) && !math.IsInf(*ratio, 0) && *ratio >= 0 && *ratio <= 1
 }
 
+const (
+	maxUsageUpdatedTokensPerSecond = 1e7
+	maxUsageUpdatedDurationMs      = int64(31_536_000_000)
+)
+
+func isJSONNullLiteral(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func objectHasNullField(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return true
+	}
+	for _, value := range fields {
+		if isJSONNullLiteral(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasExplicitNullUsageField enforces the OpenAPI optional-but-non-null
+// contract on usage.updated payloads so explicit JSON null values cannot
+// silently decode into nil Go pointers.
+func hasExplicitNullUsageField(raw json.RawMessage) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return true
+	}
+	for key, value := range top {
+		if isJSONNullLiteral(value) {
+			return true
+		}
+		switch key {
+		case "last_usage", "cumulative_usage", "estimated_context_breakdown":
+			if objectHasNullField(value) {
+				return true
+			}
+		case "steps":
+			var rawSteps []json.RawMessage
+			if err := json.Unmarshal(value, &rawSteps); err != nil {
+				return true
+			}
+			for _, stepRaw := range rawSteps {
+				if isJSONNullLiteral(stepRaw) {
+					return true
+				}
+				var stepFields map[string]json.RawMessage
+				if err := json.Unmarshal(stepRaw, &stepFields); err != nil {
+					return true
+				}
+				for stepKey, stepVal := range stepFields {
+					if isJSONNullLiteral(stepVal) {
+						return true
+					}
+					if stepKey == "usage" && objectHasNullField(stepVal) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// sanitizeOptionalUsageUpdatedMetrics strips out-of-range or non-finite
+// optional speed/duration fields (such as 1e308 floats) so one malformed
+// optional telemetry metric never causes the entire usage.updated event to be
+// dropped. Negative values and explicit JSON nulls still fail validation.
+func sanitizeOptionalUsageUpdatedMetrics(event *usageUpdatedEvent) {
+	if event.TokensPerSecond != nil && (math.IsNaN(*event.TokensPerSecond) || math.IsInf(*event.TokensPerSecond, 0) || *event.TokensPerSecond > maxUsageUpdatedTokensPerSecond) {
+		event.TokensPerSecond = nil
+	}
+	if event.DecodeMs != nil && *event.DecodeMs > maxUsageUpdatedDurationMs {
+		event.DecodeMs = nil
+	}
+	if event.PromptMs != nil && *event.PromptMs > maxUsageUpdatedDurationMs {
+		event.PromptMs = nil
+	}
+	for i := range event.Steps {
+		step := &event.Steps[i]
+		if step.TokensPerSecond != nil && (math.IsNaN(*step.TokensPerSecond) || math.IsInf(*step.TokensPerSecond, 0) || *step.TokensPerSecond > maxUsageUpdatedTokensPerSecond) {
+			step.TokensPerSecond = nil
+		}
+		if step.DecodeMs != nil && *step.DecodeMs > maxUsageUpdatedDurationMs {
+			step.DecodeMs = nil
+		}
+		if step.PromptMs != nil && *step.PromptMs > maxUsageUpdatedDurationMs {
+			step.PromptMs = nil
+		}
+	}
+}
+
+func validUsageUpdatedTokensPerSecond(value *float64) bool {
+	if value == nil {
+		return true
+	}
+	return !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 0 && *value <= maxUsageUpdatedTokensPerSecond
+}
+
+func validUsageUpdatedDurationMs(value *int64) bool {
+	if value == nil {
+		return true
+	}
+	return *value >= 0 && *value <= maxUsageUpdatedDurationMs
+}
+
+func validUsageUpdatedBoundedLabel(value *string, maxRunes int) bool {
+	if value == nil {
+		return true
+	}
+	return strings.TrimSpace(*value) != "" && len([]rune(*value)) <= maxRunes
+}
+
 func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	if event.Type != "usage.updated" ||
 		!validUsageUpdatedCounts(event.LastUsage) ||
@@ -697,6 +837,10 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		event.RequestCount < 0 || event.ToolCount < 0 || event.ToolErrorCount < 0 || event.ToolTotalMs < 0 ||
 		!validUsageUpdatedRatio(event.KVHitRatio) ||
 		!validUsageUpdatedRatio(event.CumulativeKVHitRatio) ||
+		!validUsageUpdatedBoundedLabel(event.Engine, 64) ||
+		!validUsageUpdatedDurationMs(event.PromptMs) ||
+		!validUsageUpdatedDurationMs(event.DecodeMs) ||
+		!validUsageUpdatedTokensPerSecond(event.TokensPerSecond) ||
 		len(event.Steps) > 32 {
 		return false
 	}
@@ -707,6 +851,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		return false
 	}
 	if event.LastUsageSource != nil && !validUsageUpdatedLastUsageSource(*event.LastUsageSource) {
+		return false
+	}
+	if event.CumulativeUsageSource != nil && !validUsageUpdatedCumulativeUsageSource(*event.CumulativeUsageSource) {
 		return false
 	}
 	if event.StartedAtUnixMs != nil && *event.StartedAtUnixMs < 0 {
@@ -721,19 +868,35 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	if event.KVDegradedReason != nil && (strings.TrimSpace(*event.KVDegradedReason) == "" || len([]rune(*event.KVDegradedReason)) > 64) {
 		return false
 	}
+	if event.TruncatedReason != nil && !validUsageUpdatedTruncatedReason(*event.TruncatedReason) {
+		return false
+	}
+	if event.TruncatedMessageID != nil {
+		trimmed := strings.TrimSpace(*event.TruncatedMessageID)
+		if trimmed == "" || len([]rune(trimmed)) > 128 || event.TruncatedReason == nil {
+			return false
+		}
+	}
 	for _, step := range event.Steps {
 		if step.Sequence < 1 || !validUsageUpdatedGranularity(step.Granularity) ||
 			step.StartedAtUnixMs < 0 || step.RespondedAtUnixMs < 0 ||
 			(step.FirstItemAtUnixMs != nil && *step.FirstItemAtUnixMs < 0) ||
 			!validUsageUpdatedCounts(step.Usage) ||
 			!validUsageUpdatedRatio(step.KVHitRatio) ||
-			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) {
+			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) ||
+			!validUsageUpdatedBoundedLabel(step.Engine, 64) ||
+			!validUsageUpdatedDurationMs(step.PromptMs) ||
+			!validUsageUpdatedDurationMs(step.DecodeMs) ||
+			!validUsageUpdatedTokensPerSecond(step.TokensPerSecond) {
 			return false
 		}
 		if step.Model != nil && (strings.TrimSpace(*step.Model) == "" || len([]rune(*step.Model)) > 200) {
 			return false
 		}
 		if step.KVDegradedReason != nil && (strings.TrimSpace(*step.KVDegradedReason) == "" || len([]rune(*step.KVDegradedReason)) > 64) {
+			return false
+		}
+		if step.TruncatedReason != nil && !validUsageUpdatedTruncatedReason(*step.TruncatedReason) {
 			return false
 		}
 	}

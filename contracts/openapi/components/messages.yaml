@@ -118,8 +118,100 @@ components:
             does not support Reactions.
           items:
             $ref: "#/components/schemas/MessageReaction"
+        reply_telemetry:
+          $ref: "#/components/schemas/MessageReplyTelemetry"
+          description: >-
+            Human-only inference telemetry summary projected onto the final non-continuing conversation reply of an
+            Agent Run. Omitted on historical messages without telemetry and never exposed to Agent message reads.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+    MessageReplyTelemetry:
+      type: object
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+        runtime_type:
+          type: string
+          minLength: 1
+          maxLength: 32
+        is_local:
+          type: boolean
+        granularity:
+          type: string
+          enum: [delta, block, item]
+        input_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_read_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_write_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        reasoning_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        ttft_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        decode_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        tokens_per_second:
+          type: number
+          format: double
+          minimum: 0
+        step_count:
+          type: integer
+          format: int32
+          minimum: 0
+        tool_count:
+          type: integer
+          format: int32
+          minimum: 0
+        truncated_reason:
+          type: string
+          enum: [max_tokens]
+          description: >-
+            Present when the Agent's final reply hit the single-response output
+            token limit (stopReason=length / max_tokens) while preserving visible
+            text. Human-only projection; never exposed to Agent reads.
+        final:
+          type: boolean
+        run_id:
+          type: string
+          minLength: 1
+          maxLength: 256
     MessageNotice:
       description: >-
         Structured Room notice. Actor display names are snapshots taken when the notice was written; raw_message carries

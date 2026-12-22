@@ -1241,20 +1241,85 @@ func TestPiTurnQualifiesModelKeysConsistently(t *testing.T) {
 func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
-		name       string
-		stopReason string
-		errMsg     string
+		name           string
+		stopReason     string
+		errMsg         string
+		content        []any
+		usageOutput    int64
+		oneShot        bool
+		contextWindow  int
+		openToolStream bool
 	}{
-		{name: "error", stopReason: "error", errMsg: "Incomplete response returned, reason: max_output_tokens"},
-		{name: "aborted", stopReason: "aborted", errMsg: "Request was aborted"},
-		{name: "length", stopReason: "length", errMsg: ""},
+		{
+			name:        "error",
+			stopReason:  "error",
+			errMsg:      "Incomplete response returned, reason: max_output_tokens",
+			content:     []any{map[string]any{"type": "text", "text": "truncated partial output"}},
+			usageOutput: 16384,
+		},
+		{
+			name:        "aborted",
+			stopReason:  "aborted",
+			errMsg:      "Request was aborted",
+			content:     []any{map[string]any{"type": "text", "text": "truncated partial output"}},
+			usageOutput: 16384,
+		},
+		{
+			name:       "length_with_tool_call",
+			stopReason: "length",
+			content: []any{
+				map[string]any{"type": "text", "text": "Let me inspect that."},
+				map[string]any{"type": "toolCall", "id": "call-trunc-1", "name": "bash", "arguments": map[string]any{}},
+			},
+			usageOutput: 4096,
+		},
+		{
+			name:           "length_with_open_tool_composition",
+			stopReason:     "length",
+			content:        []any{map[string]any{"type": "text", "text": "Running command"}},
+			usageOutput:    4096,
+			openToolStream: true,
+		},
+		{
+			name:          "length_context_overflow",
+			stopReason:    "length",
+			content:       []any{map[string]any{"type": "text", "text": "partial before overflow"}},
+			usageOutput:   16384,
+			contextWindow: 16000,
+		},
+		{
+			name:        "length_thinking_only_empty_text",
+			stopReason:  "length",
+			content:     []any{map[string]any{"type": "thinking", "thinking": "still reasoning"}},
+			usageOutput: 8192,
+		},
+		{
+			name:        "length_one_shot",
+			stopReason:  "length",
+			content:     []any{map[string]any{"type": "text", "text": "partial one-shot output"}},
+			usageOutput: 4096,
+			oneShot:     true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			turn := newTestPiTurn(t)
+			turn.oneShot = tc.oneShot
+			turn.contextWindow = tc.contextWindow
 			turn.apply(piAssistantUpdateFrame(t, map[string]any{"type": "text_delta", "delta": "<|message_model"}), now)
-			turn.apply(piAssistantEndFrame(t, tc.stopReason, tc.errMsg, []any{
-				map[string]any{"type": "text", "text": "truncated partial output"},
-			}, 16384), now)
+			if tc.openToolStream {
+				turn.apply(piAssistantUpdateFrame(t, map[string]any{
+					"type":         "toolcall_start",
+					"contentIndex": 1,
+					"partial": map[string]any{
+						"content": []any{
+							map[string]any{"type": "text", "text": "Running command"},
+							map[string]any{"type": "toolCall", "id": "call-open-1", "name": "bash"},
+						},
+					},
+				}), now)
+				piDrainEmitted(turn)
+			}
+			turn.apply(piAssistantEndFrame(t, tc.stopReason, tc.errMsg, tc.content, int(tc.usageOutput)), now)
 
 			if turn.output != "" {
 				t.Fatalf("output = %q, want empty on failed stopReason %q", turn.output, tc.stopReason)
@@ -1262,15 +1327,339 @@ func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T
 			if turn.failure == "" {
 				t.Fatalf("failure is empty for stopReason %q", tc.stopReason)
 			}
-			if turn.usage["fixture/model"].Output != 16384 {
-				t.Fatalf("usage = %+v, want output 16384", turn.usage)
+			if turn.truncatedReason != "" {
+				t.Fatalf("truncatedReason = %q, want empty on failed case %q", turn.truncatedReason, tc.name)
 			}
+			if turn.usage["fixture/model"].Output != tc.usageOutput {
+				t.Fatalf("usage = %+v, want output %d", turn.usage, tc.usageOutput)
+			}
+			var gotResponse *Event
 			for _, event := range piDrainEmitted(turn) {
 				if event.Kind == EventText {
 					t.Fatalf("unexpected buffered text emitted on failed message_end: %+v", event)
 				}
+				if event.Kind == EventModelResponse {
+					copyEv := event
+					gotResponse = &copyEv
+				}
+			}
+			if gotResponse == nil || !gotResponse.IsError || gotResponse.Response == nil || gotResponse.Response.TruncatedReason != "" {
+				t.Fatalf("model response = %+v, want error response without TruncatedReason", gotResponse)
 			}
 		})
+	}
+}
+
+func TestPiEventsLengthTruncationPreservesVisibleTextAndSetsReason(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	turn := newTestPiTurn(t)
+	turn.contextWindow = 131072
+	turn.maxTokens = 4096
+
+	turn.apply(piAssistantUpdateFrame(t, map[string]any{"type": "text_delta", "delta": "Section 1: Overview.\n"}), now)
+	turn.apply(piAssistantEndFrame(t, "length", "", []any{
+		map[string]any{"type": "text", "text": "Section 1: Overview.\nSection 2: Detailed steps"},
+	}, 4096), now)
+
+	if turn.failure != "" {
+		t.Fatalf("failure = %q, want empty when visible text is preserved on max_tokens", turn.failure)
+	}
+	if turn.truncatedReason != TruncatedReasonMaxTokens {
+		t.Fatalf("truncatedReason = %q, want %q", turn.truncatedReason, TruncatedReasonMaxTokens)
+	}
+	if turn.output != "Section 1: Overview.\nSection 2: Detailed steps" {
+		t.Fatalf("output = %q, want preserved partial reply", turn.output)
+	}
+
+	var gotResp *Event
+	for _, ev := range piDrainEmitted(turn) {
+		if ev.Kind == EventModelResponse {
+			copyEv := ev
+			gotResp = &copyEv
+		}
+	}
+	if gotResp == nil || gotResp.IsError || gotResp.Response == nil {
+		t.Fatalf("model response = %+v, want non-error EventModelResponse", gotResp)
+	}
+	if gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+		t.Fatalf("Response.TruncatedReason = %q, want %q", gotResp.Response.TruncatedReason, TruncatedReasonMaxTokens)
+	}
+
+	// A subsequent clean assistant message clears truncatedReason.
+	turn.apply(piAssistantEndFrame(t, "stop", "", []any{
+		map[string]any{"type": "text", "text": "Finished cleanly."},
+	}, 128), now.Add(time.Second))
+	if turn.truncatedReason != "" {
+		t.Fatalf("truncatedReason after clean message = %q, want empty", turn.truncatedReason)
+	}
+	gotResp = nil
+	for _, ev := range piDrainEmitted(turn) {
+		if ev.Kind == EventModelResponse {
+			copyEv := ev
+			gotResp = &copyEv
+		}
+	}
+	if gotResp == nil || gotResp.Response == nil || gotResp.Response.TruncatedReason != "" {
+		t.Fatalf("clean follow-up response = %+v, want empty TruncatedReason", gotResp)
+	}
+}
+
+func TestPiLengthTruncationRejectsUnsafeControlAndThinkingMarkup(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		name         string
+		streamDelta  string
+		streamThink  bool
+		content      []any
+		wantNoOutput bool
+	}{
+		{
+			name:        "unclosed XML tool_call JSON streamed then length-truncated",
+			streamDelta: `Checking files... <tool_call>{"name":"bash","arguments":{"command":"ls`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Checking files... <tool_call>{"name":"bash","arguments":{"command":"ls`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "unclosed think tag leaked into text block",
+			streamDelta: `<think>private scratchpad reasoning that hit token limit`,
+			content: []any{
+				map[string]any{"type": "text", "text": `<think>private scratchpad reasoning that hit token limit`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "unclosed inline call JSON object",
+			streamDelta: `Running call:bash{"command":"git status`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Running call:bash{"command":"git status`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "truncated partial control tag prefix at EOF",
+			streamDelta: `Partial answer <tool_cal`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Partial answer <tool_cal`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "truncated mid-thinking block after earlier text block",
+			streamThink: true,
+			content: []any{
+				map[string]any{"type": "text", "text": "Preliminary note"},
+				map[string]any{"type": "thinking", "thinking": "Unfinished private reasoning..."},
+			},
+			wantNoOutput: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			turn.contextWindow = 128000
+			turn.maxTokens = 4096
+			turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, now)
+			if tc.streamDelta != "" {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "text_delta", Delta: tc.streamDelta},
+				}, now)
+			}
+			if tc.streamThink {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "thinking_delta", Delta: "private..."},
+				}, now)
+			}
+			_ = piDrainEmitted(turn)
+			turn.apply(piAssistantEndFrame(t, "length", "", tc.content, 4096), now)
+
+			if turn.failure == "" {
+				t.Fatalf("expected failure on unsafe truncated control/thinking output, got empty failure (output=%q, truncatedReason=%q)", turn.output, turn.truncatedReason)
+			}
+			if turn.truncatedReason != "" {
+				t.Fatalf("truncatedReason = %q, want empty", turn.truncatedReason)
+			}
+			if tc.wantNoOutput && turn.output != "" {
+				t.Fatalf("output = %q, want empty on fail-closed truncation", turn.output)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && (strings.Contains(ev.Body, "<tool_call>") || strings.Contains(ev.Body, "<think>")) {
+					t.Fatalf("flushed unclosed control markup to EventText: %+v", ev)
+				}
+				if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+					t.Fatalf("stamped TruncatedReason=%q on failed unsafe response", ev.Response.TruncatedReason)
+				}
+			}
+		})
+	}
+}
+
+func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLeak(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		name   string
+		deltas []string
+		raw    string
+		leaked string
+	}{
+		{"truncated NO_REPLY envelope", []string{`{"action":"NO_REPLY","content":"private-note`}, `{"action":"NO_REPLY","content":"private-note`, "private-note"},
+		{"truncated tool_call envelope", []string{`{"tool_call":{"name":"read","args":"private-note`}, `{"tool_call":{"name":"read","args":"private-note`, "private-note"},
+		{"truncated tool_calls envelope", []string{`{"tool_calls":[{"name":"read","arguments":{"path":"private-note`}, `{"tool_calls":[{"name":"read","arguments":{"path":"private-note`, "private-note"},
+		{"truncated name arguments envelope", []string{`{"name":"read","arguments":{"path":"private-note`}, `{"name":"read","arguments":{"path":"private-note`, "private-note"},
+		{"truncated function envelope", []string{`{"function":{"name":"read","arguments":"private-note`}, `{"function":{"name":"read","arguments":"private-note`, "private-note"},
+		{"truncated type tool_call envelope", []string{`{"type":"tool_call","name":"read","arguments":"private-note`}, `{"type":"tool_call","name":"read","arguments":"private-note`, "private-note"},
+		{"private analysis channel", []string{"<|channel|>analysis<|message|> private-note"}, "<|channel|>analysis<|message|> private-note", "private-note"},
+		{"private analysis channel split chunks", []string{"<|chan", "nel|>ana", "lysis<|mess", "age|> private-note"}, "<|channel|>analysis<|message|> private-note", "private-note"},
+		{"scratchpad", []string{"<scratchpad>private-note"}, "<scratchpad>private-note", "private-note"},
+		{"think", []string{"<think>private-note"}, "<think>private-note", "private-note"},
+		{"tool_call tag", []string{`<tool_call>{"name":"bash"`}, `<tool_call>{"name":"bash"`, "bash"},
+		{"partial tool_call tag", []string{"Partial answer <tool_cal"}, "Partial answer <tool_cal", "<tool_cal"},
+		{"escaped action key envelope", []string{`{"\u0061ction":"NO_REPLY","content":"private-note`}, `{"\u0061ction":"NO_REPLY","content":"private-note`, "private-note"},
+		{"envelope after closed think block", []string{`<think>plan</think>{"action":"NO_REPLY","content":"private-note`}, `<think>plan</think>{"action":"NO_REPLY","content":"private-note`, "private-note"},
+		{"envelope after closed think block split", []string{`<think>pl`, `an</think>{"act`, `ion":"NO_REPLY","content":"private-note`}, `<think>plan</think>{"action":"NO_REPLY","content":"private-note`, "private-note"},
+		{"direct analysis token", []string{"<|analysis|> private-note"}, "<|analysis|> private-note", "private-note"},
+		{"direct analysis token split chunks", []string{"<|analy", "sis|> private-note"}, "<|analysis|> private-note", "private-note"},
+		{"attributed tool_call tag", []string{`<tool_call id="1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
+		{"attributed tool_call tag split chunks", []string{`<tool_call id="`, `1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
+		{"escaped action key with extra key", []string{`{"\u0061ction":"NO_REPLY","reason":"private-note`}, `{"\u0061ction":"NO_REPLY","reason":"private-note`, "private-note"},
+		{"meta key before escaped action key", []string{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`}, `{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, "private-note"},
+		{"Cf prefix after closed think", []string{"<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"nested think blocks", []string{"<think><think>plan</think>private-note"}, "<think><think>plan</think>private-note", "private-note"},
+		{"overflow unclosed attributed tool_call", []string{`<tool_call id="1">private-note` + strings.Repeat("x", 16354)}, `<tool_call id="1">private-note` + strings.Repeat("x", 16354), "private-note"},
+		{"mismatched nested private tags", []string{"<think><analysis>plan</think>private-note"}, "<think><analysis>plan</think>private-note", "private-note"},
+		{"vertical tab prefix envelope", []string{"\v{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\v{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"form feed prefix envelope", []string{"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\f{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"crossed nested private tags", []string{"<think><analysis>x</think>y</analysis>"}, "<think><analysis>x</think>y</analysis>", "y</analysis>"},
+		{"NEL prefix unfinished JSON", []string{"\u0085{\"summary\":\"ok"}, "\u0085{\"summary\":\"ok", `"summary"`},
+		{"nested uppercase tool tags", []string{"<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK"}, "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK", "private-note"},
+		{"crossed tool and think tags", []string{"<TOOL_CALL><think>x</TOOL_CALL>y</think>"}, "<TOOL_CALL><think>x</TOOL_CALL>y</think>", "y</think>"},
+		{"mixed nesting depth overflow", []string{strings.Repeat("<think><tool_call>", 17) + "private-note"}, strings.Repeat("<think><tool_call>", 17) + "private-note", "private-note"},
+		{"quoted self-close marker in nested attr", []string{`<think><think arg="a/>b">x</think>private-note`}, `<think><think arg="a/>b">x</think>private-note`, "private-note"},
+		{"quoted angle bracket in nested attr", []string{`<think><think arg='a>b'>x</think>private-note`}, `<think><think arg='a>b'>x</think>private-note`, "private-note"},
+		{"self-closing tool tag", []string{"<TOOL_CALL/>OK"}, "<TOOL_CALL/>OK", "<TOOL_CALL"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			turn.contextWindow = 128000
+			turn.maxTokens = 4096
+			turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, now)
+			for _, delta := range tc.deltas {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "text_delta", Delta: delta},
+				}, now)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && strings.Contains(ev.Body, tc.leaked) {
+					t.Fatalf("streamed private payload %q as EventText before EOF: %+v", tc.leaked, ev)
+				}
+			}
+			turn.apply(piAssistantEndFrame(t, "length", "", []any{
+				map[string]any{"type": "text", "text": tc.raw},
+			}, 4096), now)
+			if turn.failure == "" || turn.truncatedReason != "" || turn.output != "" {
+				t.Fatalf("failure=%q truncatedReason=%q output=%q, want fail-closed empty", turn.failure, turn.truncatedReason, turn.output)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && strings.Contains(ev.Body, tc.leaked) {
+					t.Fatalf("flushed private payload %q as EventText: %+v", tc.leaked, ev)
+				}
+				if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+					t.Fatalf("stamped TruncatedReason=%q on fail-closed response", ev.Response.TruncatedReason)
+				}
+			}
+		})
+	}
+}
+
+func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		name       string
+		deltas     []string
+		raw        string
+		wantOutput string
+	}{
+		{"closed think block", []string{"<think>plan</think>Visible answer"}, "<think>plan</think>Visible answer", "Visible answer"},
+		{"closed think block split chunks", []string{"<thi", "nk>plan</thi", "nk>Visible answer"}, "<think>plan</think>Visible answer", "Visible answer"},
+		{"analysis to final channel", []string{"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"}, "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer", "Visible answer"},
+		{"closed scratchpad block", []string{"<scratchpad>plan</scratchpad>Visible answer"}, "<scratchpad>plan</scratchpad>Visible answer", "Visible answer"},
+		{"json inside closed think block", []string{`<think>{"action":"plan"}</think>Visible answer`}, `<think>{"action":"plan"}</think>Visible answer`, "Visible answer"},
+		{"nested closed think blocks", []string{"<think><think>plan</think></think>Visible answer"}, "<think><think>plan</think></think>Visible answer", "Visible answer"},
+		{"balanced mixed nested tags", []string{"<think><analysis>plan</analysis></think>Visible answer"}, "<think><analysis>plan</analysis></think>Visible answer", "Visible answer"},
+		{"summary with id key", []string{`{"summary":"ok","id":1}`}, `{"summary":"ok","id":1}`, `{"summary":"ok","id":1}`},
+		{"id key first", []string{`{"id":1,"summary":"ok"}`}, `{"id":1,"summary":"ok"}`, `{"id":1,"summary":"ok"}`},
+		{"whitespace before channel name", []string{"<|channel|> analysis<|message|>private-note<|end|> OK"}, "<|channel|> analysis<|message|>private-note<|end|> OK", " OK"},
+		{"uppercase channel markers", []string{"<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK"}, "<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK", "OK"},
+		{"NEL before channel name", []string{"<|channel|>\u0085analysis<|message|>private-note<|end|> OK"}, "<|channel|>\u0085analysis<|message|>private-note<|end|> OK", " OK"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			turn.contextWindow = 128000
+			turn.maxTokens = 4096
+			turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, now)
+			for _, delta := range tc.deltas {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "text_delta", Delta: delta},
+				}, now)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && (strings.Contains(ev.Body, "plan") || strings.Contains(ev.Body, "private-note")) {
+					t.Fatalf("streamed private block payload as EventText: %+v", ev)
+				}
+			}
+			turn.apply(piAssistantEndFrame(t, "length", "", []any{
+				map[string]any{"type": "text", "text": tc.raw},
+			}, 4096), now)
+			if turn.failure != "" || turn.truncatedReason != TruncatedReasonMaxTokens || turn.output != tc.wantOutput {
+				t.Fatalf("failure=%q truncatedReason=%q output=%q, want preserved %q with max_tokens", turn.failure, turn.truncatedReason, turn.output, tc.wantOutput)
+			}
+			var gotResp *Event
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventModelResponse {
+					copyEv := ev
+					gotResp = &copyEv
+				}
+			}
+			if gotResp == nil || gotResp.IsError || gotResp.Response == nil || gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+				t.Fatalf("model response = %+v, want non-error max_tokens response", gotResp)
+			}
+			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != strings.TrimSpace(tc.wantOutput) || reason != "" {
+				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean %q delivery", tc.raw, body, reason, strings.TrimSpace(tc.wantOutput))
+			}
+		})
+	}
+}
+
+func TestPiIncompleteResponseRetryVerdictAlwaysSerializesExhausted(t *testing.T) {
+	for _, tc := range []struct {
+		verdict piIncompleteResponseRetryVerdict
+		want    string
+	}{
+		{piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: 6}, `"exhausted":false`},
+		{piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: 6, Exhausted: true}, `"exhausted":true`},
+		{piIncompleteResponseRetryVerdict{Allow: true, RunAttempt: 1}, `"exhausted":false`},
+	} {
+		encoded, err := json.Marshal(tc.verdict)
+		if err != nil || !strings.Contains(string(encoded), tc.want) {
+			t.Fatalf("verdict %q (err=%v), want explicit %s", encoded, err, tc.want)
+		}
+	}
+	turn := newTestPiTurn(t)
+	verdict := turn.admitIncompleteResponseRetry(`{"attempt":1,"maxRetries":2,"maxRunRetries":6,"hadToolCalls":false}`)
+	if verdict.Allow || verdict.Exhausted {
+		t.Fatalf("inactive verdict = %+v, want Allow=false Exhausted=false", verdict)
+	}
+	encoded, err := json.Marshal(verdict)
+	if err != nil || !strings.Contains(string(encoded), `"exhausted":false`) {
+		t.Fatalf("inactive verdict JSON = %q (err=%v), want explicit exhausted:false", encoded, err)
 	}
 }
 
@@ -2210,8 +2599,8 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 			t.Fatalf("v2 = %+v, want Allow=true RunAttempt=2", v2)
 		}
 		v3 := turn.admitIncompleteResponseRetry(`{"attempt":2,"maxRetries":2,"maxRunRetries":2,"hadToolCalls":true}`)
-		if v3.Allow || v3.RunAttempt != 2 {
-			t.Fatalf("v3 = %+v, want Allow=false RunAttempt=2 after budget exhausted across continuation", v3)
+		if v3.Allow || !v3.Exhausted || v3.RunAttempt != 2 {
+			t.Fatalf("v3 = %+v, want Allow=false Exhausted=true RunAttempt=2 after budget exhausted across continuation", v3)
 		}
 		turn.apply(piAssistantEndFrameWithUsage(t, "stop", "", []any{map[string]any{"type": "text", "text": "done"}}, 1200, 40, 1000, 0), now.Add(5*time.Second))
 
@@ -2264,8 +2653,8 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 		turn.apply(piEventFrame{Type: "agent_start"}, now)
 		turn.cancel()
 		verdict := turn.admitIncompleteResponseRetry(`{"attempt":1,"maxRetries":2,"maxRunRetries":6,"hadToolCalls":true}`)
-		if verdict.Allow || verdict.RunAttempt != 0 {
-			t.Fatalf("verdict after runCtx cancel = %+v, want Allow=false RunAttempt=0", verdict)
+		if verdict.Allow || verdict.Exhausted || verdict.RunAttempt != 0 {
+			t.Fatalf("verdict after runCtx cancel = %+v, want Allow=false Exhausted=false RunAttempt=0", verdict)
 		}
 	})
 

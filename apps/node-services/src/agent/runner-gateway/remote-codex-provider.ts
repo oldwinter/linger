@@ -299,7 +299,8 @@ export class RemoteRuntimeProvider implements AgentProvider {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
     session: RuntimeSession,
     options: ProviderCompactOptions,
   ): Promise<ProviderCompactResult> {
@@ -468,16 +469,17 @@ export class RemoteRuntimeProvider implements AgentProvider {
     // run.start reuses the same pending or UUID identity. CLI installation is
     // awaited by run.start (#start), off the activation path.
     this.#sessionOptions = sessionOptions;
-    // Antigravity, like Codex, names its own session, which the first
-    // run.start reports as its checkpoint.
-    const session: RuntimeSession =
-      this.#runtime.type === "codex" || this.#runtime.type === "antigravity"
-        ? { threadId: "" }
-        : {
-            provider: this.#runtime.type,
-            sessionId: randomUUID(),
-            lingerMaterialized: false,
-          };
+    // Self-named thread/ACP runtimes (Codex, Antigravity, Gemini, Cursor,
+    // OpenCode, Hermes, and DeepSeek Harness) create their own native session
+    // on the first run.start; an empty threadId marks a fresh session rather
+    // than sending a synthetic random sessionId to session/resume.
+    const session: RuntimeSession = isThreadIdSessionRuntime(this.#runtime.type)
+      ? { threadId: "" }
+      : {
+          provider: this.#runtime.type,
+          sessionId: randomUUID(),
+          lingerMaterialized: false,
+        };
     const durationMs = Date.now() - startedAt;
     this.#logger?.log("info", "runtime.remote_session.create.completed", {
       durationMs,
@@ -490,26 +492,35 @@ export class RemoteRuntimeProvider implements AgentProvider {
     session: RuntimeSession,
     options: ProviderSessionOptions,
   ): Promise<RuntimeSession> {
-    if (
-      (this.#runtime.type === "codex" ||
-        this.#runtime.type === "antigravity") &&
-      requireOpaqueObject(session, "session").threadId === ""
-    ) {
-      return this.createSession(options);
-    }
-    const sessionOptions = toSessionOptions(
-      this.#runtime.type === "codex"
-        ? {
-            ...options,
-            ...codexAgentInstructions({
+    if (isThreadIdSessionRuntime(this.#runtime.type)) {
+      const retained = requireOpaqueObject(session, "session");
+      const normalizedThreadId = readRetainedThreadId(retained);
+      if (normalizedThreadId === "") {
+        return this.createSession(options);
+      }
+      if (normalizedThreadId === undefined) {
+        throw new TypeError("Retained native session identity is invalid");
+      }
+      const sessionOptions = toSessionOptions(
+        this.#runtime.type === "codex"
+          ? {
               ...options,
-              ...(this.#instructionTier
-                ? { instructionTier: this.#instructionTier }
-                : {}),
-            }),
-          }
-        : options,
-    );
+              ...codexAgentInstructions({
+                ...options,
+                ...(this.#instructionTier
+                  ? { instructionTier: this.#instructionTier }
+                  : {}),
+              }),
+            }
+          : options,
+      );
+      this.#sessionOptions = sessionOptions;
+      if (typeof retained.threadId !== "string") {
+        replaceOpaqueObject(retained, { threadId: normalizedThreadId });
+      }
+      return retained;
+    }
+    const sessionOptions = toSessionOptions(options);
     if (this.#runtime.type === "claude" || this.#runtime.type === "pi") {
       const retained = requireOpaqueObject(session, "session");
       if (typeof retained.sessionId !== "string" || !retained.sessionId) {
@@ -517,25 +528,6 @@ export class RemoteRuntimeProvider implements AgentProvider {
       }
       // Restore errors belong to the durable Run, not activation. run.start
       // resumes the native session with current instructions in one process.
-      this.#sessionOptions = sessionOptions;
-      return retained;
-    }
-    if (
-      this.#runtime.type === "codex" ||
-      this.#runtime.type === "antigravity" ||
-      this.#runtime.type === "gemini" ||
-      this.#runtime.type === "cursor" ||
-      this.#runtime.type === "opencode" ||
-      this.#runtime.type === "hermes"
-    ) {
-      const retained = requireOpaqueObject(session, "session");
-      if (typeof retained.threadId !== "string") {
-        throw new TypeError("Retained native session identity is invalid");
-      }
-      // Every Local Run already resumes inside its Operation. run.start's
-      // native thread/resume strictly resumes the same thread with the current
-      // instructions, so an instruction change is applied there. Defer that
-      // work so restore errors belong to the durable Run, not Context activation.
       this.#sessionOptions = sessionOptions;
       return retained;
     }
@@ -672,12 +664,10 @@ export class RemoteRuntimeProvider implements AgentProvider {
       }
     }
     const checkpoint = first.value.session;
-    const checkpointId =
-      checkpoint &&
-      typeof checkpoint.threadId === "string" &&
-      checkpoint.threadId.trim()
-        ? checkpoint.threadId.trim()
-        : "";
+    const rawCheckpointId = checkpoint
+      ? readRetainedThreadId(checkpoint)
+      : undefined;
+    const checkpointId = rawCheckpointId ? rawCheckpointId.trim() : "";
     if (mutableSession.threadId === "") {
       if (!checkpoint || !checkpointId) {
         await this.#cancel(
@@ -690,7 +680,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
           detail: "Runtime did not return an initial session checkpoint",
         });
       }
-      replaceOpaqueObject(mutableSession, checkpoint);
+      replaceOpaqueObject(
+        mutableSession,
+        typeof checkpoint.threadId === "string"
+          ? checkpoint
+          : { ...checkpoint, threadId: checkpointId },
+      );
     } else if (checkpoint?.canYield === true && checkpointId) {
       if (
         typeof mutableSession.threadId === "string" &&
@@ -735,6 +730,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 ...(request.can_draft_room_reply === true
                   ? { canDraftRoomReply: true as const }
                   : {}),
+                ...(request.truncated_partial_reply === true
+                  ? { truncatedPartialReply: true as const }
+                  : {}),
               },
               signal ?? this.#closed.signal,
             )
@@ -759,6 +757,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
                         reason: decision.reason,
                         ...(decision.roomReply
                           ? { room_reply: decision.roomReply }
+                          : {}),
+                        ...(decision.truncatedReplyTarget
+                          ? {
+                              truncated_reply_target:
+                                decision.truncatedReplyTarget,
+                            }
                           : {}),
                       }
                     : { action: "allow" },
@@ -1376,11 +1380,17 @@ class RemoteAgentRun implements AgentRun {
       if (streamResult.finalResponse !== runResult.final_response) {
         throw new Error("Local Runtime stream and result response disagree");
       }
-      replaceOpaqueObject(this.#session, runResult.session);
+      replaceOpaqueObject(
+        this.#session,
+        normalizeCompletedSession(this.#runtimeType, runResult.session),
+      );
       return toRemoteRunResult(runResult);
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
-        replaceOpaqueObject(this.#session, error.session);
+        replaceOpaqueObject(
+          this.#session,
+          normalizeCompletedSession(this.#runtimeType, error.session),
+        );
       throw localRunFailure(error, true, this.#runtimeType);
     }
   }
@@ -1532,7 +1542,17 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
           ? {}
           : { observedAtUnixMs: event.observed_at_unix_ms }),
       };
-    case "model.responded":
+    case "model.responded": {
+      const explicitUsageSource: "usage" | "context_used" | undefined =
+        typeof event.message_id === "string"
+          ? event.message_id.startsWith("context-used-step-")
+            ? "context_used"
+            : event.message_id.startsWith("usage-step-") ||
+                event.message_id.startsWith("usage-verified-step-") ||
+                event.message_id.startsWith("transcript-step-")
+              ? "usage"
+              : undefined
+          : undefined;
       return {
         type: event.type,
         respondedAtUnixMs: event.responded_at_unix_ms,
@@ -1545,6 +1565,9 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         ...(event.message_id === undefined
           ? {}
           : { messageId: event.message_id }),
+        ...(explicitUsageSource === undefined
+          ? {}
+          : { usageSource: explicitUsageSource }),
         usage: {
           input: event.usage.input,
           cacheRead: event.usage.cache_read,
@@ -1564,7 +1587,26 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
                   : { parentCallId: event.agent.parent_call_id }),
               },
             }),
+        ...(event.engine === undefined ? {} : { engine: event.engine }),
+        ...(event.prompt_ms === undefined ? {} : { promptMs: event.prompt_ms }),
+        ...(event.decode_ms === undefined ? {} : { decodeMs: event.decode_ms }),
+        ...(event.tokens_per_second === undefined
+          ? {}
+          : { tokensPerSecond: event.tokens_per_second }),
+        ...(event.kv_hit_ratio === undefined
+          ? {}
+          : { kvHitRatio: event.kv_hit_ratio }),
+        ...(event.cumulative_kv_hit_ratio === undefined
+          ? {}
+          : { cumulativeKvHitRatio: event.cumulative_kv_hit_ratio }),
+        ...(event.kv_degraded_reason === undefined
+          ? {}
+          : { kvDegradedReason: event.kv_degraded_reason }),
+        ...(event.truncated_reason === "max_tokens"
+          ? { truncatedReason: "max_tokens" as const }
+          : {}),
       };
+    }
     case "file.created":
     case "file.updated":
     case "file.deleted":
@@ -1584,6 +1626,37 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
     case "run.failed":
       return event;
   }
+};
+
+const isThreadIdSessionRuntime = (
+  runtimeType: RuntimeConfig["type"],
+): runtimeType is Exclude<RuntimeConfig["type"], "claude" | "pi"> =>
+  runtimeType !== "claude" && runtimeType !== "pi";
+
+const readRetainedThreadId = (session: OpaqueObject): string | undefined => {
+  if (typeof session.threadId === "string") {
+    return session.threadId;
+  }
+  if (typeof session.thread_id === "string") {
+    return session.thread_id;
+  }
+  return undefined;
+};
+
+const normalizeCompletedSession = (
+  runtimeType: RuntimeConfig["type"] | undefined,
+  session: OpaqueObject,
+): OpaqueObject => {
+  if (runtimeType === undefined || !isThreadIdSessionRuntime(runtimeType)) {
+    return session;
+  }
+  if (typeof session.threadId === "string") {
+    return session;
+  }
+  if (typeof session.thread_id === "string") {
+    return { threadId: session.thread_id };
+  }
+  return session;
 };
 
 const toSessionOptions = (options: ProviderSessionOptions): SessionOptions => {

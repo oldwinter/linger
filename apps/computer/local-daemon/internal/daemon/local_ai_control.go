@@ -21,12 +21,15 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/autoreview"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -165,6 +168,8 @@ type LocalAiController struct {
 	hasActiveOperation    func() bool
 	localMedia            *LocalMediaService
 	externalGateway       *ExternalGatewayService
+	dshPlugins            *dshplugins.Manager
+	dshRuntimeLookup      dshplugins.DSHRuntimeLookup
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
 	omlxDescriptorPath    string
@@ -186,6 +191,7 @@ type LocalAiController struct {
 	meshLoopInterval      time.Duration
 	classifierTimeout     time.Duration
 	now                   func() time.Time
+	opIdem                daemonOpIdempotencyCache
 }
 
 // NewLocalAiController initializes a LocalAiController with volatile in-memory
@@ -1445,17 +1451,78 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.OCR(ctx, rawPayload)
+	case "local_custom_models_list":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ListCustomModels(ctx)
+	case "local_custom_models_probe":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ProbeCustomModel(ctx, rawPayload)
+	case "local_custom_models_install":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		var meta multimodal.CustomModelInstallRequest
+		_ = json.Unmarshal(rawPayload, &meta)
+		opID := strings.TrimSpace(meta.OperationID)
+		meta.OperationID = ""
+		return c.opIdem.Execute(ctx, "local_custom_models_install", opID, meta, func() (map[string]any, error) {
+			return svc.InstallCustomModel(ctx, rawPayload)
+		})
+	case "local_custom_models_remove":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		var meta multimodal.CustomModelRemoveRequest
+		_ = json.Unmarshal(rawPayload, &meta)
+		opID := strings.TrimSpace(meta.OperationID)
+		meta.OperationID = ""
+		return c.opIdem.Execute(ctx, "local_custom_models_remove", opID, meta, func() (map[string]any, error) {
+			return svc.RemoveCustomModel(ctx, rawPayload)
+		})
 	case "hardware_accel_get":
 		return c.hardwareAccelGet(), nil
 	case "hardware_accel_set":
 		var req struct {
-			Enabled *bool `json:"enabled"`
-			Seq     int64 `json:"seq,omitempty"`
+			Enabled     *bool  `json:"enabled"`
+			Seq         int64  `json:"seq,omitempty"`
+			OperationID string `json:"operation_id,omitempty"`
 		}
 		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.Enabled == nil {
 			return nil, errors.New("invalid hardware_accel_set payload")
 		}
-		return c.hardwareAccelSet(*req.Enabled, req.Seq)
+		semantic := struct {
+			Enabled bool  `json:"enabled"`
+			Seq     int64 `json:"seq,omitempty"`
+		}{Enabled: *req.Enabled, Seq: req.Seq}
+		return c.opIdem.Execute(ctx, "hardware_accel_set", req.OperationID, semantic, func() (map[string]any, error) {
+			return c.hardwareAccelSet(*req.Enabled, req.Seq)
+		})
+	case "dsh_settings_get":
+		return c.dshSettingsGet()
+	case "dsh_settings_set":
+		var req struct {
+			AllowHostPlugins *bool `json:"allow_host_plugins"`
+		}
+		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.AllowHostPlugins == nil {
+			return nil, errors.New("invalid dsh_settings_set payload")
+		}
+		return c.dshSettingsSet(*req.AllowHostPlugins)
+	case "dsh_extensions_list":
+		return c.dshExtensionsList(ctx)
+	case "dsh_extensions_set_enabled":
+		return c.dshExtensionsSetEnabled(ctx, rawPayload)
+	case "dsh_extensions_install":
+		return c.dshExtensionsInstall(ctx, rawPayload)
+	case "dsh_extensions_uninstall":
+		return c.dshExtensionsUninstall(ctx, rawPayload)
+	case "dsh_extensions_probe":
+		return c.dshExtensionsProbe(ctx, rawPayload)
+	case "dsh_extensions_refresh_market":
+		return c.dshExtensionsRefreshMarket(ctx, rawPayload)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -1517,6 +1584,43 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 		onChange(status.Enabled)
 	}
 	return hardwareAccelStatusMap(status), nil
+}
+
+func (c *LocalAiController) dshSettingsGet() (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	settings, err := localworkspace.ReadDSHSettings(stateDir)
+	if err != nil {
+		slog.Warn("dsh_settings.read_failed", "error", redact.Text(err.Error()))
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": settings.AllowHostPlugins,
+	}
+	if settings.UpdatedAt != "" {
+		res["updated_at"] = settings.UpdatedAt
+	}
+	return res, nil
+}
+
+func (c *LocalAiController) dshSettingsSet(allowHostPlugins bool) (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	saved, err := localworkspace.WriteDSHSettings(stateDir, localworkspace.DSHSettings{
+		AllowHostPlugins: allowHostPlugins,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": saved.AllowHostPlugins,
+	}
+	if saved.UpdatedAt != "" {
+		res["updated_at"] = saved.UpdatedAt
+	}
+	return res, nil
 }
 
 func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]any {
@@ -2019,7 +2123,9 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 	}
 
 	d.bindEnterpriseControlContext(request.Action, request.TenantID, request.OwnerActorID)
-	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
+	execCtx, cancelExec := context.WithDeadline(ctx, expiresAt)
+	defer cancelExec()
+	result, err := d.localAiControl.ExecuteContext(execCtx, request.Action, request.Payload)
 	if err != nil {
 		code, message, retryable := classifyLocalAiControlErrorWithEnterprise(err)
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)

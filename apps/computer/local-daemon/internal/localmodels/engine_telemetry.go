@@ -40,10 +40,31 @@ const (
 	EngineTelemetryBasisOMLXBackend = "omlx-backend"
 
 	engineTelemetryScrapeTimeout = 500 * time.Millisecond
+	engineTelemetryAuthBackoff   = 60 * time.Second
 	maxEngineTelemetryBody       = 1 << 20
 	maxEngineTelemetrySlots      = 64
 	maxEngineTelemetryModels     = 32
 )
+
+type engineAuthSource string
+
+const (
+	engineAuthSourceIndex  engineAuthSource = "index"
+	engineAuthSourceDeploy engineAuthSource = "deploy"
+)
+
+type engineAuthBackoffEntry struct {
+	failedIndex   string
+	hasIndexFail  bool
+	failedDeploy  string
+	hasDeployFail bool
+	until         time.Time
+}
+
+type enginePreferredAuthEntry struct {
+	source  engineAuthSource
+	keyPath string
+}
 
 // EngineTelemetrySnapshot is a privacy-safe scrape of loaded local engines.
 // Slot prompt and completion text is never copied into this document.
@@ -167,6 +188,7 @@ type EngineMetricsSnapshot struct {
 
 type engineTelemetryTarget struct {
 	id             string
+	piModel        string
 	engine         string
 	pool           string
 	basis          string
@@ -174,9 +196,223 @@ type engineTelemetryTarget struct {
 	healthURL      string
 	slotsURL       string
 	metricsURL     string
+	stateDir       string
+	apiKeyFile     string
+	indexKey       string
+	deployKeyFile  string
+	deployKey      string
+	activeSource   engineAuthSource
+	activeKeyPath  string
 	apiKey         string
 	maxConcurrency int
 	skipReason     string
+}
+
+func engineTelemetryAuthKey(id, baseURL string) string {
+	return strings.TrimSpace(id) + "\x00" + normalizeEndpointURL(baseURL)
+}
+
+func (l *Library) prepareEngineTelemetryAuth(target engineTelemetryTarget, now time.Time) (prepared engineTelemetryTarget, backedOff bool) {
+	prepared = target
+	if l == nil || target.baseURL == "" || target.skipReason != "" {
+		return prepared, false
+	}
+	authKey := engineTelemetryAuthKey(target.id, target.baseURL)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	pref, hasPref := l.engineTelemetryPreferredAuth[authKey]
+	if hasPref {
+		switch pref.source {
+		case engineAuthSourceDeploy:
+			if prepared.deployKey != "" && (pref.keyPath == "" || filepath.Clean(prepared.deployKeyFile) == filepath.Clean(pref.keyPath)) {
+				prepared.activeSource = engineAuthSourceDeploy
+				prepared.activeKeyPath = prepared.deployKeyFile
+				prepared.apiKey = prepared.deployKey
+			}
+		case engineAuthSourceIndex:
+			if prepared.indexKey != "" && (pref.keyPath == "" || filepath.Clean(prepared.apiKeyFile) == filepath.Clean(pref.keyPath)) {
+				prepared.activeSource = engineAuthSourceIndex
+				prepared.activeKeyPath = prepared.apiKeyFile
+				prepared.apiKey = prepared.indexKey
+			}
+		}
+	}
+
+	entry, ok := l.engineTelemetryAuthBackoff[authKey]
+	if !ok {
+		return prepared, false
+	}
+	if !now.Before(entry.until) {
+		delete(l.engineTelemetryAuthBackoff, authKey)
+		return prepared, false
+	}
+	indexFresh := prepared.indexKey != "" && (!entry.hasIndexFail || entry.failedIndex != prepared.indexKey)
+	deployFresh := prepared.deployKey != "" && (!entry.hasDeployFail || entry.failedDeploy != prepared.deployKey)
+	if !indexFresh && !deployFresh {
+		// Neither credential source rotated since the last 401 round; stay backed off.
+		return prepared, true
+	}
+	// At least one source rotated on disk: lift backoff immediately and start
+	// directly with the rotated credential source (avoiding a wasted 401 on an
+	// unrotated stale source).
+	delete(l.engineTelemetryAuthBackoff, authKey)
+	switch {
+	case deployFresh && !indexFresh:
+		prepared.activeSource = engineAuthSourceDeploy
+		prepared.activeKeyPath = prepared.deployKeyFile
+		prepared.apiKey = prepared.deployKey
+	case indexFresh && !deployFresh:
+		prepared.activeSource = engineAuthSourceIndex
+		prepared.activeKeyPath = prepared.apiKeyFile
+		prepared.apiKey = prepared.indexKey
+	}
+	return prepared, false
+}
+
+type engineAuthAttemptResult struct {
+	failedIndex   string
+	hasIndexFail  bool
+	failedDeploy  string
+	hasDeployFail bool
+	winningSource engineAuthSource
+	winningPath   string
+}
+
+func (l *Library) recordEngineTelemetryAuthBackoff(id, baseURL string, attempt engineAuthAttemptResult, now time.Time) {
+	if l == nil || baseURL == "" {
+		return
+	}
+	authKey := engineTelemetryAuthKey(id, baseURL)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.engineTelemetryAuthBackoff == nil {
+		l.engineTelemetryAuthBackoff = make(map[string]engineAuthBackoffEntry)
+	}
+	entry, ok := l.engineTelemetryAuthBackoff[authKey]
+	if !ok || !now.Before(entry.until) {
+		entry = engineAuthBackoffEntry{}
+	}
+	if attempt.hasIndexFail {
+		entry.failedIndex = attempt.failedIndex
+		entry.hasIndexFail = true
+	}
+	if attempt.hasDeployFail {
+		entry.failedDeploy = attempt.failedDeploy
+		entry.hasDeployFail = true
+	}
+	entry.until = now.Add(engineTelemetryAuthBackoff)
+	l.engineTelemetryAuthBackoff[authKey] = entry
+}
+
+func (l *Library) recordEngineTelemetryAuthSuccess(id, baseURL string, source engineAuthSource, keyPath string) {
+	if l == nil || baseURL == "" {
+		return
+	}
+	authKey := engineTelemetryAuthKey(id, baseURL)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.engineTelemetryAuthBackoff, authKey)
+	if source != "" {
+		if l.engineTelemetryPreferredAuth == nil {
+			l.engineTelemetryPreferredAuth = make(map[string]enginePreferredAuthEntry)
+		}
+		l.engineTelemetryPreferredAuth[authKey] = enginePreferredAuthEntry{
+			source:  source,
+			keyPath: keyPath,
+		}
+	}
+}
+
+func engineTargetMatchesModel(cand, target engineTelemetryTarget) bool {
+	candID := strings.TrimSpace(cand.id)
+	targetID := strings.TrimSpace(target.id)
+	if candID == "" || targetID == "" {
+		return false
+	}
+	if candID == targetID {
+		return true
+	}
+	candPi := strings.TrimSpace(cand.piModel)
+	targetPi := strings.TrimSpace(target.piModel)
+	return (candPi != "" && (candPi == targetID || (targetPi != "" && candPi == targetPi))) ||
+		(targetPi != "" && candID == targetPi)
+}
+
+func cleanOptionalEnginePath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
+// refreshEngineTargetAPIKey re-verifies against the latest on-disk index that
+// exact model/registered alias, normalized loopback endpoint, AND key file
+// paths all still match the current scrape target before selecting a refreshed
+// or alternate-source API key. If the model moved ports or its bound key file
+// path shifted, it aborts the current retry immediately so new credentials are
+// never sent to a stale endpoint.
+func refreshEngineTargetAPIKey(target engineTelemetryTarget) (refreshedKey string, source engineAuthSource, keyPath string) {
+	if target.stateDir == "" {
+		if strings.TrimSpace(target.activeKeyPath) != "" {
+			if key := readTelemetryAPIKey(target.activeKeyPath); key != "" && key != target.apiKey {
+				return key, target.activeSource, target.activeKeyPath
+			}
+		}
+		return "", "", ""
+	}
+	latestTargets := resolveEngineTelemetryTargets(target.stateDir)
+	var matched *engineTelemetryTarget
+	for i := range latestTargets {
+		cand := &latestTargets[i]
+		if !engineTargetMatchesModel(*cand, target) {
+			continue
+		}
+		if !sameEndpointRoot(cand.baseURL, target.baseURL) {
+			continue
+		}
+		matched = cand
+		break
+	}
+	if matched == nil {
+		// Model no longer served at this endpoint (e.g. redeployed on a new port).
+		return "", "", ""
+	}
+	// Require key file path stability for every bound source (including nested
+	// pi_spec.api_key_file and temporarily empty files); any path drift cancels
+	// this round's retry cleanly so the next poll re-resolves from scratch.
+	if cleanOptionalEnginePath(target.apiKeyFile) != cleanOptionalEnginePath(matched.apiKeyFile) {
+		return "", "", ""
+	}
+	if cleanOptionalEnginePath(target.deployKeyFile) != cleanOptionalEnginePath(matched.deployKeyFile) {
+		return "", "", ""
+	}
+	// 1. Check whether the active source's key rotated in place at the exact same path.
+	switch target.activeSource {
+	case engineAuthSourceIndex:
+		if matched.indexKey != "" && matched.indexKey != target.apiKey {
+			return matched.indexKey, engineAuthSourceIndex, matched.apiKeyFile
+		}
+		if matched.deployKey != "" && matched.deployKey != target.apiKey {
+			return matched.deployKey, engineAuthSourceDeploy, matched.deployKeyFile
+		}
+	case engineAuthSourceDeploy:
+		if matched.deployKey != "" && matched.deployKey != target.apiKey {
+			return matched.deployKey, engineAuthSourceDeploy, matched.deployKeyFile
+		}
+		if matched.indexKey != "" && matched.indexKey != target.apiKey {
+			return matched.indexKey, engineAuthSourceIndex, matched.apiKeyFile
+		}
+	default:
+		if matched.indexKey != "" && matched.indexKey != target.apiKey {
+			return matched.indexKey, engineAuthSourceIndex, matched.apiKeyFile
+		}
+		if matched.deployKey != "" && matched.deployKey != target.apiKey {
+			return matched.deployKey, engineAuthSourceDeploy, matched.deployKeyFile
+		}
+	}
+	return "", "", ""
 }
 
 // ScrapeEngineTelemetry reads loaded engine endpoints from runtime-index.json
@@ -213,6 +449,10 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 	}
 	client := newEngineTelemetryClient()
 	defer client.CloseIdleConnections()
+	now := time.Now()
+	if l.now != nil {
+		now = l.now()
+	}
 
 	diskResults := make([]EngineModelTelemetry, len(targets))
 	backendStatuses := make([]EngineOMLXRuntimeStatus, len(omlxBackends))
@@ -233,7 +473,21 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 				diskResults[i].MetricsReason = "unreachable"
 				return
 			}
-			diskResults[i] = scrapeEngineTarget(ctx, client, targets[i])
+			target, backedOff := l.prepareEngineTelemetryAuth(targets[i], now)
+			if backedOff {
+				model := targetToModelTelemetry(target)
+				model.SlotsReason = "unauthorized"
+				model.MetricsReason = "unauthorized"
+				diskResults[i] = model
+				return
+			}
+			result, authAttempt := scrapeEngineTargetWithAuthRefresh(ctx, client, target)
+			if result.SlotsReason == "unauthorized" || result.MetricsReason == "unauthorized" {
+				l.recordEngineTelemetryAuthBackoff(target.id, target.baseURL, authAttempt, now)
+			} else if result.SlotsAvailable || result.MetricsAvailable {
+				l.recordEngineTelemetryAuthSuccess(target.id, target.baseURL, authAttempt.winningSource, authAttempt.winningPath)
+			}
+			diskResults[i] = result
 		}(i)
 	}
 	for i, backend := range omlxBackends {
@@ -719,17 +973,41 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 		if scan.fromRuntimeIndex {
 			basis = EngineTelemetryBasisRuntimeIndex
 		}
-		raw = append(raw, buildEngineTelemetryTarget(
+		resolvedBaseURL, resolvedKeyFile := rec.resolvePrimaryEndpointAuth()
+		target := buildEngineTelemetryTarget(
 			rec.ID,
 			rec.Engine,
 			rec.Pool,
 			basis,
-			rec.BaseURL,
+			resolvedBaseURL,
 			rec.HealthURL,
 			rec.SlotsURL,
 			rec.MetricsURL,
-			rec.APIKeyFile,
-		))
+			resolvedKeyFile,
+		)
+		target.piModel = strings.TrimSpace(rec.PiModel)
+		target.stateDir = stateDir
+		target.apiKeyFile = resolvedKeyFile
+		target.indexKey = target.apiKey
+		if target.indexKey != "" {
+			target.activeSource = engineAuthSourceIndex
+			target.activeKeyPath = target.apiKeyFile
+		}
+		if target.skipReason == "" && target.baseURL != "" && stateDir != "" {
+			_, fallbackKey, fallbackPath := lookupEndpointBoundDeployAuthWithPath(stateDir, rec.ID, target.baseURL)
+			if fallbackPath != "" {
+				target.deployKeyFile = fallbackPath
+			}
+			if fallbackKey != "" {
+				target.deployKey = fallbackKey
+				if target.apiKey == "" {
+					target.apiKey = fallbackKey
+					target.activeSource = engineAuthSourceDeploy
+					target.activeKeyPath = fallbackPath
+				}
+			}
+		}
+		raw = append(raw, target)
 	}
 	if len(raw) > maxEngineTelemetryModels {
 		raw = raw[:maxEngineTelemetryModels]
@@ -754,6 +1032,24 @@ func buildEngineTelemetryTarget(id, engine, pool, basis, baseURL, healthURL, slo
 		}
 		baseHost = parsed.Host
 		target.baseURL = parsed.Scheme + "://" + parsed.Host + strings.TrimSuffix(parsed.Path, "/v1")
+	} else {
+		// When base_url is omitted, anchor to a single loopback host from the
+		// first explicit absolute URL so health/slots/metrics cannot span
+		// different loopback ports under one shared credential.
+		for _, candidate := range []string{healthURL, slots, metrics} {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" || !strings.Contains(trimmed, "://") {
+				continue
+			}
+			parsed, ok := parseLoopbackHTTPURL(trimmed, true)
+			if !ok {
+				target.skipReason = "non_loopback"
+				return target
+			}
+			baseHost = parsed.Host
+			target.baseURL = parsed.Scheme + "://" + parsed.Host
+			break
+		}
 	}
 	if health := strings.TrimSpace(healthURL); health != "" {
 		if !loopbackSameHost(health, baseHost) {
@@ -797,19 +1093,19 @@ func buildEngineTelemetryTarget(id, engine, pool, basis, baseURL, healthURL, slo
 			target.basis = EngineTelemetryBasisDerivedLlama
 		}
 	}
-	if strings.TrimSpace(keyFile) != "" {
+	if target.skipReason == "" && target.baseURL != "" && strings.TrimSpace(keyFile) != "" {
 		target.apiKey = readTelemetryAPIKey(keyFile)
 	}
 	return target
 }
 
 func loopbackSameHost(raw, baseHost string) bool {
+	if strings.TrimSpace(baseHost) == "" {
+		return false
+	}
 	parsed, ok := parseLoopbackHTTPURL(raw, true)
 	if !ok {
 		return false
-	}
-	if baseHost == "" {
-		return true
 	}
 	return strings.EqualFold(parsed.Host, baseHost)
 }
@@ -882,12 +1178,23 @@ func readTelemetryAPIKey(path string) string {
 	return key
 }
 
-func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineTelemetryTarget) EngineModelTelemetry {
+func recordAttemptFailure(attempt *engineAuthAttemptResult, source engineAuthSource, key string) {
+	switch source {
+	case engineAuthSourceDeploy:
+		attempt.failedDeploy = key
+		attempt.hasDeployFail = true
+	default:
+		attempt.failedIndex = key
+		attempt.hasIndexFail = true
+	}
+}
+
+func scrapeEngineTargetWithAuthRefresh(ctx context.Context, client *http.Client, target engineTelemetryTarget) (EngineModelTelemetry, engineAuthAttemptResult) {
 	model := targetToModelTelemetry(target)
 	if target.skipReason != "" {
 		model.SlotsReason = target.skipReason
 		model.MetricsReason = target.skipReason
-		return model
+		return model, engineAuthAttemptResult{}
 	}
 	var slotsPiece, metricsPiece telemetryPiece
 	var wg sync.WaitGroup
@@ -901,6 +1208,51 @@ func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineT
 		metricsPiece = scrapeMetrics(ctx, client, target)
 	}()
 	wg.Wait()
+
+	attempt := engineAuthAttemptResult{
+		winningSource: target.activeSource,
+		winningPath:   target.activeKeyPath,
+	}
+	if slotsPiece.reason == "unauthorized" || metricsPiece.reason == "unauthorized" {
+		recordAttemptFailure(&attempt, target.activeSource, target.apiKey)
+		// Also mark identical alternate source key as failed so backoff doesn't
+		// immediately loop on a duplicate key value.
+		if target.activeSource == engineAuthSourceIndex && target.deployKey != "" && target.deployKey == target.apiKey {
+			recordAttemptFailure(&attempt, engineAuthSourceDeploy, target.deployKey)
+		} else if target.activeSource == engineAuthSourceDeploy && target.indexKey != "" && target.indexKey == target.apiKey {
+			recordAttemptFailure(&attempt, engineAuthSourceIndex, target.indexKey)
+		}
+		refreshedKey, refreshedSource, refreshedPath := refreshEngineTargetAPIKey(target)
+		if refreshedKey != "" && refreshedKey != target.apiKey {
+			retryTarget := target
+			retryTarget.apiKey = refreshedKey
+			retryTarget.activeSource = refreshedSource
+			retryTarget.activeKeyPath = refreshedPath
+			var retryWG sync.WaitGroup
+			if slotsPiece.reason == "unauthorized" {
+				retryWG.Add(1)
+				go func() {
+					defer retryWG.Done()
+					slotsPiece = scrapeSlots(ctx, client, retryTarget)
+				}()
+			}
+			if metricsPiece.reason == "unauthorized" {
+				retryWG.Add(1)
+				go func() {
+					defer retryWG.Done()
+					metricsPiece = scrapeMetrics(ctx, client, retryTarget)
+				}()
+			}
+			retryWG.Wait()
+			if slotsPiece.reason == "unauthorized" || metricsPiece.reason == "unauthorized" {
+				recordAttemptFailure(&attempt, refreshedSource, refreshedKey)
+			} else if slotsPiece.available || metricsPiece.available {
+				attempt.winningSource = refreshedSource
+				attempt.winningPath = refreshedPath
+			}
+		}
+	}
+
 	model.SlotsAvailable = slotsPiece.available
 	model.SlotsReason = slotsPiece.reason
 	model.Slots = slotsPiece.slots
@@ -911,7 +1263,7 @@ func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineT
 		model.Metrics = combineOMLXMetricsSnapshot(metricsPiece.metrics, slotsPiece.omlxActivity)
 		model.OMLX = buildOMLXModelTelemetry("", 0, 0, "", metricsPiece.omlxStats, slotsPiece.omlxActivity)
 	}
-	return model
+	return model, attempt
 }
 
 type telemetryPiece struct {

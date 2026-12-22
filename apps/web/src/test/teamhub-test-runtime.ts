@@ -1504,6 +1504,161 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          allow_host_plugins: false,
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+        };
+      },
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const allowHostPlugins =
+          typeof body === "object" &&
+          body !== null &&
+          "allow_host_plugins" in body &&
+          Boolean(body.allow_host_plugins);
+        return {
+          allow_host_plugins: allowHostPlugins,
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+          updated_at: "2026-12-22T02:00:00.000Z",
+        };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          allow_host_plugins: false,
+          bridge_ready: true,
+          builtin_extensions: [],
+          computer_id: computer.computer_id,
+          connector_extensions: [],
+          dsh_installed: computer.runtimes.some((rt) => rt.type === "dsh"),
+          installed_extensions: [],
+          managed_profile_ready: true,
+          mcp_servers: [],
+          online: computer.status === "online",
+          package_manager_available: true,
+          read_only_sweep_enforced: true,
+          skills: [],
+          updated_at: "2026-12-22T03:00:00.000Z",
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const req = (body ?? {}) as {
+          enabled?: boolean;
+          package_name?: string;
+        };
+        return {
+          computer_id: computer.computer_id,
+          enabled: Boolean(req.enabled),
+          package_name: req.package_name ?? "",
+          probe_status: req.enabled ? "passed" : "skipped",
+          rolled_back: false,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const req = (body ?? {}) as { package_name?: string; spec?: string };
+        return {
+          computer_id: computer.computer_id,
+          enabled: true,
+          installed: true,
+          package_name: req.package_name ?? req.spec ?? "",
+          probe_status: "passed",
+          rolled_back: false,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/uninstall",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const req = (body ?? {}) as { package_name?: string };
+        return {
+          computer_id: computer.computer_id,
+          package_name: req.package_name ?? "",
+          uninstalled: true,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/probe",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          checked_at: "2026-12-22T03:00:00.000Z",
+          computer_id: computer.computer_id,
+          duration_ms: 210,
+          passed: true,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/market-refresh",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const req = (body ?? {}) as { index_url?: string };
+        return {
+          computer_id: computer.computer_id,
+          market_index: {
+            index_url: req.index_url ?? "",
+            plugin_count: 0,
+            plugins: [],
+            refreshed_at: "2026-12-22T03:00:00.000Z",
+            title: "Catalog",
+          },
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
       ({ params }) => {
         const computer = seed.localComputers.find(

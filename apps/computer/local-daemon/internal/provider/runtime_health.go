@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // HealthStateHealthy, HealthStateFailed, and HealthStateUnknown are the
@@ -279,9 +280,14 @@ func modelAvailabilityProbe(d RuntimeDiagnostic) HealthObservation {
 }
 
 func permissionIsolationProbe(d RuntimeDiagnostic, workspace string) HealthObservation {
-	caps, ok := LookupRuntimeSecurityCapabilities(d.Type)
+	caps, ok := LookupRuntimeSecurityCapabilitiesForTarget(d.Type, d.ExecutablePath, d.Version)
 	if !ok || !caps.IsolatedHome || !caps.ForcedApprovalFlags || !caps.ReadOnlySweepHardEnforced {
 		return HealthObservation{HealthStateFailed, "isolation_unverified", "permission_isolation_unverified", "use_a_runtime_with_hard_isolation"}
+	}
+	if strings.EqualFold(strings.TrimSpace(d.Type), "dsh") {
+		if verified, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(d.ExecutablePath, d.Version); !verified {
+			return HealthObservation{HealthStateFailed, "isolation_unverified", "permission_isolation_unverified", "use_a_runtime_with_hard_isolation"}
+		}
 	}
 	verdict := permission.EvaluateReadOnlySweep(permission.Request{Action: permission.Action{
 		Runtime: d.Type, Surface: "connected_app", Tool: "teamhub_run_reply",

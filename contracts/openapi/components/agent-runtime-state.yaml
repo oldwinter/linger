@@ -1726,6 +1726,17 @@ components:
         response on non-ACP runtimes), transcript_step (per-step transcript
         record on ACP runtimes), or context_used (single-step usage_update.used
         context reading). Omitted when unverified or scrubbed.
+    AgentRuntimeCumulativeUsageSource:
+      type: string
+      enum: [usage, context_used]
+      x-enum-varnames:
+        - AgentRuntimeCumulativeUsageSourceUsage
+        - AgentRuntimeCumulativeUsageSourceContextUsed
+      description: >-
+        Explicit provenance of cumulative_usage: usage (verified real token
+        consumption aggregated across non-occupancy steps) or context_used
+        (run only observed context-window occupancy readings with zero real
+        consumption). Omitted on legacy payloads predating cumulative provenance.
     AgentRuntimeTurnMetricsStep:
       type: object
       additionalProperties: false
@@ -1774,6 +1785,27 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+        prompt_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        decode_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        tokens_per_second:
+          type: number
+          format: double
+          minimum: 0
+        truncated_reason:
+          $ref: "#/components/schemas/AgentRuntimeTruncatedReason"
+    AgentRuntimeTruncatedReason:
+      type: string
+      enum: [max_tokens]
     AgentRuntimeEstimatedContextBreakdown:
       type: object
       additionalProperties: false
@@ -1855,6 +1887,8 @@ components:
           $ref: "#/components/schemas/AgentRuntimeLastUsageSource"
         cumulative_usage:
           $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        cumulative_usage_source:
+          $ref: "#/components/schemas/AgentRuntimeCumulativeUsageSource"
         request_count:
           type: integer
           format: int32
@@ -1885,6 +1919,35 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+        is_local:
+          type: boolean
+        prompt_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        decode_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        tokens_per_second:
+          type: number
+          format: double
+          minimum: 0
+        truncated_reason:
+          $ref: "#/components/schemas/AgentRuntimeTruncatedReason"
+        truncated_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Confirmed Room or Thread Message ID of the partial reply that was
+            actually truncated by truncated_reason. Omitted unless the
+            truncated prose was delivered as a specific Message so earlier
+            complete replies in the same Run are never mis-labeled.
         final:
           type: boolean
         steps:
@@ -1999,7 +2062,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2076,7 +2149,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2171,7 +2254,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2552,6 +2645,7 @@ components:
                 cursor,
                 opencode,
                 hermes,
+                dsh,
               ],
           }
         surface:

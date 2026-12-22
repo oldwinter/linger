@@ -15,6 +15,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
   LocalModelPool,
@@ -535,6 +536,26 @@ export function HardwareBudgetBar({
         value: umaBudget.loadedLlmBytes,
       });
     }
+    if (umaBudget.onnxResidentBytes > 0) {
+      umaSegments.push({
+        colorVar: "var(--telemetry-kv)",
+        dataAttributes: { "data-memory-segment": "onnx" },
+        id: "onnx",
+        interactive: false,
+        label: t(ch.poolOnnxLabel),
+        value: umaBudget.onnxResidentBytes,
+      });
+    }
+    if (umaBudget.audioResidentBytes > 0) {
+      umaSegments.push({
+        colorVar: "var(--telemetry-voice)",
+        dataAttributes: { "data-memory-segment": "audio" },
+        id: "audio",
+        interactive: false,
+        label: t(ch.poolAudioLabel),
+        value: umaBudget.audioResidentBytes,
+      });
+    }
     if (umaBudget.activeMultimodalBytes > 0) {
       umaSegments.push({
         colorVar: "var(--telemetry-compute)",
@@ -557,6 +578,8 @@ export function HardwareBudgetBar({
     const accountedUma =
       umaBudget.pinnedBytes +
       umaBudget.loadedLlmBytes +
+      umaBudget.onnxResidentBytes +
+      umaBudget.audioResidentBytes +
       umaBudget.activeMultimodalBytes +
       umaExternalBytes;
     const freeHeadroom = Math.max(0, umaBudget.totalBytes - accountedUma);

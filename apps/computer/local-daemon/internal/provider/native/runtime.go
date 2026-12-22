@@ -24,7 +24,7 @@ var ErrSessionNotFound = errors.New("native session not found")
 var ErrProviderPrepareNotEligible = errors.New("provider prepare is not eligible")
 
 // Kinds lists the Runtime kinds this package can open.
-var Kinds = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var Kinds = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 func Supports(kind string) bool {
 	for _, known := range Kinds {
@@ -49,7 +49,7 @@ func Open(kind string, profile Profile) (Runtime, error) {
 		return newPiRuntime(profile), nil
 	case "antigravity":
 		return newAntigravityRuntime(profile), nil
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		return newBYORACPRuntime(kind, profile)
 	}
 	return nil, fmt.Errorf("native runtime %q is unsupported", kind)
@@ -74,19 +74,27 @@ type Run struct {
 // Profile is resolved by trusted Computer composition, never from wire paths.
 type Profile struct {
 	AntigravityCredential string `json:"-"`
-	Program               string
-	Env                   map[string]string
-	Logger                *slog.Logger
-	ToolVersion           string
-	ComputerVersion       string
-	TaskID                string
-	ExecutionRunRef       string
-	RuntimeID             string
-	ContextKey            string
-	AgentID               string
-	ManagedMCPExtension   string
-	TeamHubCLIBin         string
-	IsLocalPiProxy        func(string) bool
+	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
+	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
+	// parent memory and never forwarded into subprocess environment variables.
+	DSHBridgeNonce string `json:"-"`
+	// RuntimeVersion holds the discovered runtime CLI version (for example the
+	// DeepSeek Harness version) so live bridge readiness binds to
+	// (executablePath, runtimeVersion).
+	RuntimeVersion      string
+	Program             string
+	Env                 map[string]string
+	Logger              *slog.Logger
+	ToolVersion         string
+	ComputerVersion     string
+	TaskID              string
+	ExecutionRunRef     string
+	RuntimeID           string
+	ContextKey          string
+	AgentID             string
+	ManagedMCPExtension string
+	TeamHubCLIBin       string
+	IsLocalPiProxy      func(string) bool
 	// WindowsGitBashPath holds the resolved non-WSL Git Bash executable on
 	// Windows when available. Non-empty enables dual bash+powershell tools on
 	// Windows Pi and passes shellPath explicitly to the managed Pi extension;
@@ -109,9 +117,19 @@ type Profile struct {
 	// "llama.cpp") resolved from the local model catalog; empty leaves engine
 	// classification to strata_pin and provider/endpoint metadata.
 	LocalEngine string
+	// LocalOnly enforces that Pi model invocations resolve strictly to an
+	// explicitly bound Linger-managed local model (never empty/default or BYOK),
+	// independent of LocalEngine (which may be non-empty for PolyStrata BYOK).
+	LocalOnly bool
 	// RetainProcessTemp is called once per provider process before spawn. The
 	// returned release runs only after the process tree is confirmed gone.
 	RetainProcessTemp func() (release func() error, err error)
+	// DSHProfileLeaseRelease releases the active managed DSH extension
+	// generation lease once the DSH subprocess tree is confirmed gone. When
+	// shutdown ends with ExitUnconfirmed, the native exit reaper retains this
+	// lease until the lingering process actually exits so GC cannot delete the
+	// active generation prematurely.
+	DSHProfileLeaseRelease func() error `json:"-"`
 	// TempBase holds private temporary directories inside the Daemon's state
 	// directory; empty falls back to the OS temporary directory.
 	TempBase string
@@ -135,6 +153,11 @@ type RunSpec struct {
 	SkillsDir    string
 	Model        string
 	DefaultModel string
+	// ExpectedProviderID, when non-empty (such as during ExternalGateway
+	// takeover on DeepSeek Harness), enforces fail-closed pre-prompt
+	// verification that the live ACP session's active model belongs to this
+	// provider and never silently falls back to deepseek-official.
+	ExpectedProviderID string
 	// OfferedModels lists the model IDs last discovered for this Runtime; empty
 	// when discovery has no catalog. Used for diagnostics and user-facing
 	// guidance when a requested model is rejected.
@@ -236,10 +259,13 @@ type Outcome struct {
 	// PublicDetail carries redacted-eligible, public-safe failure text set
 	// only from structured provider/runtime notices (never CLI stderr).
 	PublicDetail string
-	SessionID    string
-	TurnID       string
-	ElapsedMs    int64
-	Diagnostics  RuntimeFailureDiagnostics
+	// Warnings carries redacted non-fatal runtime warnings (for example when
+	// a provider rejects or ignores an explicit reasoning_effort option write).
+	Warnings    []string
+	SessionID   string
+	TurnID      string
+	ElapsedMs   int64
+	Diagnostics RuntimeFailureDiagnostics
 	// FailureCode is a public failure code set only from a runtime-specific
 	// structured signal; empty leaves classification to Diagnostics.
 	FailureCode string

@@ -131,6 +131,7 @@ export interface RuntimeStopHookEvent {
   readonly attempt: number;
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
+  readonly truncatedPartialReply?: true;
 }
 
 export type RuntimeStopHookDecision =
@@ -142,6 +143,11 @@ export type RuntimeStopHookDecision =
         readonly messageId: string;
         readonly body: string;
       };
+      readonly truncatedReplyTarget?: {
+        readonly messageId: string;
+        readonly threadId?: string;
+        readonly skipIfUnanswered?: true;
+      };
     };
 
 export type LocalRuntimeType =
@@ -152,7 +158,8 @@ export type LocalRuntimeType =
   | "gemini"
   | "cursor"
   | "opencode"
-  | "hermes";
+  | "hermes"
+  | "dsh";
 
 export function isSupportedLocalRuntimeType(
   value: unknown,
@@ -165,7 +172,8 @@ export function isSupportedLocalRuntimeType(
     value === "gemini" ||
     value === "cursor" ||
     value === "opencode" ||
-    value === "hermes"
+    value === "hermes" ||
+    value === "dsh"
   );
 }
 
@@ -233,6 +241,8 @@ export interface ModelRequestUsage {
   reasoning?: number;
 }
 
+export type ModelTruncatedReason = "max_tokens";
+
 /**
  * One completed model request. `startedAtUnixMs` is when the Runtime had the
  * request's inputs; `firstItemAtUnixMs` is its first observable output at
@@ -247,12 +257,24 @@ export interface ModelRespondedEvent {
   model?: string;
   messageId?: string;
   usage: ModelRequestUsage;
+  /**
+   * Explicit provenance distinguishing real token consumption (`"usage"`)
+   * from context-window occupancy readings (`"context_used"`).
+   */
+  usageSource?: "usage" | "context_used";
   /** Present for a sub-agent's request. */
   agent?: { id: string; parentCallId?: string };
   /** Optional Pi local KV prefix cache diagnostics when reported. */
   kvHitRatio?: number;
   cumulativeKvHitRatio?: number;
   kvDegradedReason?: string;
+  /** Optional serving engine identifier and native timing telemetry. */
+  engine?: string;
+  promptMs?: number;
+  decodeMs?: number;
+  tokensPerSecond?: number;
+  /** Present when the model stopped early at the output token limit. */
+  truncatedReason?: ModelTruncatedReason;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";

@@ -1362,6 +1362,224 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List user-registered custom local models on an owned Local Computer.
+     * @description Read-only listing of remotely installed custom models and read-only locally imported weight directories registered on the owned Local Computer. Does not mutate custom-models.json or model weights (embedded helper scripts are extracted once under stateDir during daemon startup).
+     */
+    get: operations["listLocalComputerCustomModels"];
+    put?: never;
+    /**
+     * Install a remote HuggingFace/ModelScope custom model or import an existing local weights directory.
+     * @description Registers and downloads a remote repository into managed custom storage or registers a local weights directory in non-destructive read-only reference mode. Remote installs are blocked with 409 AIRGAP_BLOCKED when Air-Gapped Mode is active.
+     */
+    post: operations["installLocalComputerCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Probe a remote HuggingFace or ModelScope repository for weight format, category, engine, and size. */
+    post: operations["probeLocalComputerCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/{modelId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        modelId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Remove or cancel a custom local model registration.
+     * @description For locally imported folders, removes only the registry entry without deleting or touching the user's external folder. For remotely downloaded models, removes managed weights and registry metadata. Pass ?cancel=true to cancel an in-progress download.
+     */
+    delete: operations["removeLocalComputerCustomModel"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read DeepSeek Harness extension isolation settings for an owned Local Computer.
+     * @description Only the Computer owner may read DeepSeek Harness settings. When the Computer is offline, returns the safe default isolated setting (allow_host_plugins=false).
+     */
+    get: operations["getLocalComputerDshSettings"];
+    /**
+     * Update DeepSeek Harness extension isolation settings on an owned Local Computer.
+     * @description Persists whether LingerX may reuse host DeepSeek Harness extensions directly alongside the assistant outside the workspace sandbox on the Local Computer. Default is false (isolated managed home).
+     */
+    put: operations["setLocalComputerDshSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** Read managed DeepSeek Harness extensions, connectors, MCP summaries, and Skills for an owned Local Computer. */
+    get: operations["getLocalComputerDshExtensions"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Enable or disable a DeepSeek Harness extension with mandatory isolated startup verification. */
+    post: operations["toggleLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Install an official connector or confirmed extension into the isolated DeepSeek Harness environment. */
+    post: operations["installLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/uninstall": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove a non-core installed DeepSeek Harness extension. */
+    post: operations["uninstallLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an on-demand isolated startup self-check for managed DeepSeek Harness extensions. */
+    post: operations["probeLocalComputerDshExtensions"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/market-refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refresh and strictly validate an online DeepSeek extension catalog index. */
+    post: operations["refreshLocalComputerDshMarket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
     parameters: {
       query?: never;
@@ -12201,7 +12419,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -12482,6 +12701,11 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
@@ -12496,6 +12720,8 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /** Format: double */
+      runtime_temperature?: number | null;
       source: components["schemas"]["SystemModelRouteSource"];
       fallback_reason?: components["schemas"]["SystemModelRouteFallbackReason"];
     };
@@ -12521,7 +12747,18 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
       workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models). */
+      reset_workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction. */
+      workload_efforts?: {
+        [key: string]: components["schemas"]["SystemModelReasoningEffort"];
+      };
     };
     ApplySystemModelRoutePresetResponse: {
       preset: components["schemas"]["SystemModelRoutePresetKind"];
@@ -12534,6 +12771,11 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description External messaging channel bridged to this Room.
@@ -13688,7 +13930,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
     };
     LocalSkillCandidate: {
       native_source?: string;
@@ -13720,7 +13963,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -13734,7 +13978,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       expected_package_sha256?: string;
       /** @description Must be true to import a local Skill whose package includes runnable scripts. */
@@ -14065,6 +14310,14 @@ export interface components {
       loaded_llm_bytes: number;
       /** Format: int64 */
       active_multimodal_bytes: number;
+      active_modality?: string;
+      /** Format: int64 */
+      onnx_resident_bytes?: number;
+      /** Format: int64 */
+      audio_resident_bytes?: number;
+      onnx_active_models?: string[];
+      audio_active_models?: string[];
+      resident_memory_estimated?: boolean;
       yielded_to_modality?: string;
       yielded_models?: string[];
       active_leases: number;
@@ -14096,10 +14349,16 @@ export interface components {
     /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
     LocalMultimodalEngineView: {
       /** @enum {string} */
-      id: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
+      id:
+        | "omlx"
+        | "mflux"
+        | "mlx-video"
+        | "onnx-runtime"
+        | "sherpa-onnx"
+        | "mlx-audio";
       name: string;
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video" | "ocr" | "onnx";
+      modality: "retrieval" | "image" | "video" | "ocr" | "onnx" | "audio";
       /** @enum {string} */
       state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
       /** @enum {string} */
@@ -14123,9 +14382,15 @@ export interface components {
       id: string;
       name: string;
       /** @enum {string} */
-      engine: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
+      engine:
+        | "omlx"
+        | "mflux"
+        | "mlx-video"
+        | "onnx-runtime"
+        | "sherpa-onnx"
+        | "mlx-audio";
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video" | "ocr";
+      modality: "retrieval" | "image" | "video" | "ocr" | "audio";
       role: string;
       license: string;
       quantization: string;
@@ -14156,6 +14421,53 @@ export interface components {
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
+    /** @enum {string} */
+    LocalCustomModelOrigin: "remote" | "local_import";
+    /** @enum {string} */
+    LocalCustomModelCategory:
+      | "llm"
+      | "vlm"
+      | "embedding"
+      | "reranker"
+      | "asr"
+      | "tts"
+      | "ocr"
+      | "image"
+      | "video"
+      | "other";
+    /** @description One user-registered custom local model (remote HF/ModelScope install or read-only local directory import). */
+    LocalCustomModelView: {
+      id: string;
+      name: string;
+      origin: components["schemas"]["LocalCustomModelOrigin"];
+      category: components["schemas"]["LocalCustomModelCategory"];
+      format: string;
+      engine: string;
+      source?: string;
+      repo_id?: string;
+      local_path?: string;
+      /** Format: int64 */
+      disk_bytes: number;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes?: number;
+      file_count?: number;
+      /** @enum {string} */
+      state:
+        | "absent"
+        | "downloading"
+        | "installed"
+        | "removing"
+        | "failed"
+        | "missing";
+      installed: boolean;
+      can_remove: boolean;
+      deletes_files_on_remove?: boolean;
+      created_at?: string;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
     /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
     LocalMultimodalStatusView: {
       computer_id: components["schemas"]["Id"];
@@ -14169,6 +14481,7 @@ export interface components {
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
       engines?: components["schemas"]["LocalMultimodalEngineView"][];
       models?: components["schemas"]["LocalMultimodalModelView"][];
+      custom_models?: components["schemas"]["LocalCustomModelView"][];
     };
     /** @description Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model. */
     LocalMultimodalActionRequest: {
@@ -14211,6 +14524,248 @@ export interface components {
       latency_ms: number;
       provider: string;
       model: string;
+    };
+    LocalCustomModelListResponse: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      models: components["schemas"]["LocalCustomModelView"][];
+    };
+    /** @enum {string} */
+    LocalCustomModelSource: "huggingface" | "modelscope" | "auto";
+    LocalCustomModelInstallRequest: {
+      mode: components["schemas"]["LocalCustomModelOrigin"];
+      repo_id?: string;
+      source?: components["schemas"]["LocalCustomModelSource"];
+      local_path?: string;
+      category?: components["schemas"]["LocalCustomModelCategory"];
+      name?: string;
+      model_id?: string;
+    };
+    LocalCustomModelInstallResponse: {
+      accepted: boolean;
+      computer_id: components["schemas"]["Id"];
+      model?: components["schemas"]["LocalCustomModelView"];
+      models: components["schemas"]["LocalCustomModelView"][];
+    };
+    LocalCustomModelProbeRequest: {
+      repo_id: string;
+      source?: components["schemas"]["LocalCustomModelSource"];
+    };
+    /**
+     * @description 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
+     * @enum {string}
+     */
+    HubSearchFitGrade:
+      | "fits_comfortably"
+      | "tight_fit"
+      | "exceeds_budget"
+      | "unknown";
+    LocalCustomModelProbeResponse: {
+      computer_id: components["schemas"]["Id"];
+      repo_id: string;
+      source: string;
+      source_host?: string;
+      suggested_id: string;
+      suggested_name: string;
+      detected_format: string;
+      suggested_category: components["schemas"]["LocalCustomModelCategory"];
+      suggested_engine: string;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes: number;
+      file_count: number;
+      weight_file_count: number;
+      has_weights: boolean;
+      sample_files?: string[];
+      fit?: components["schemas"]["HubSearchFitGrade"] | null;
+    };
+    LocalCustomModelRemoveResponse: {
+      computer_id: components["schemas"]["Id"];
+      id: string;
+      origin?: string;
+      removed: boolean;
+      deleted_files: boolean;
+      cancelled?: boolean;
+      already_installed?: boolean;
+      models: components["schemas"]["LocalCustomModelView"][];
+    };
+    /** @description DeepSeek Harness extension isolation preference for a Local Computer. */
+    LocalDshSettingsView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      /** @description Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed. */
+      allow_host_plugins?: boolean;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
+    LocalDshSettingsUpdateRequest: {
+      allow_host_plugins: boolean;
+    };
+    /** @description One managed or catalog DeepSeek Harness extension entry. */
+    LocalDshExtensionEntry: {
+      package_name: string;
+      /** @description Extension tier: builtin | connector | on_demand | custom | market. */
+      category: string;
+      title: string;
+      title_zh?: string;
+      description?: string;
+      description_zh?: string;
+      icon?: string;
+      platforms?: string[];
+      engines_dsh?: string;
+      manifest_version?: number;
+      experimental?: boolean;
+      installed: boolean;
+      enabled: boolean;
+      /** @description Extension status: enabled | disabled | checking | rolled_back | incompatible | not_installed. */
+      status: string;
+      installed_version?: string;
+      available_version?: string;
+      /** @description Self-check status: unknown | passed | failed. */
+      probe_status?: string;
+      last_probe_at?: string;
+      rollback_reason_code?: string;
+      rollback_diagnostic?: string;
+      overlap_hint?: string;
+      official?: boolean;
+      source_type?: string;
+      source_commit?: string;
+      source_registry?: string;
+      source_git_url?: string;
+      source_git_path?: string;
+      can_uninstall?: boolean;
+    };
+    /** @description Validated DeepSeek extension catalog index summary. */
+    LocalDshMarketIndexSummary: {
+      index_url: string;
+      title: string;
+      title_zh?: string;
+      description?: string;
+      description_zh?: string;
+      refreshed_at: string;
+      plugin_count: number;
+      plugins: components["schemas"]["LocalDshExtensionEntry"][];
+    };
+    /** @description Secret-redacted read-only MCP service provided by an enabled DeepSeek extension. */
+    LocalDshExtensionMcpServer: {
+      name: string;
+      transport: string;
+      endpoint?: string;
+      source_extension: string;
+      source_extension_title?: string;
+      source_extension_title_zh?: string;
+      enabled: boolean;
+    };
+    /** @description Read-only Skill provided by an enabled DeepSeek extension. */
+    LocalDshExtensionSkill: {
+      name: string;
+      description?: string;
+      source_extension: string;
+      source_extension_title?: string;
+      source_extension_title_zh?: string;
+    };
+    /** @description Managed DeepSeek Harness extensions view for an owned Local Computer. */
+    LocalDshExtensionsView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      unsupported?: boolean;
+      dsh_installed?: boolean;
+      dsh_version?: string;
+      managed_profile_ready?: boolean;
+      allow_host_plugins?: boolean;
+      bridge_ready?: boolean;
+      read_only_sweep_enforced?: boolean;
+      package_manager_available?: boolean;
+      builtin_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      connector_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      installed_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      market_index?: components["schemas"]["LocalDshMarketIndexSummary"];
+      mcp_servers?: components["schemas"]["LocalDshExtensionMcpServer"][];
+      skills?: components["schemas"]["LocalDshExtensionSkill"][];
+      updated_at?: string;
+    };
+    /** @description Enable or disable one DeepSeek Harness extension in the isolated managed environment. */
+    LocalDshExtensionToggleRequest: {
+      package_name: string;
+      enabled: boolean;
+    };
+    /** @description Outcome of enabling or disabling a DeepSeek Harness extension, including startup check rollback details. */
+    LocalDshExtensionToggleResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      enabled: boolean;
+      rolled_back: boolean;
+      /** @description Self-check outcome: passed | failed | skipped. */
+      probe_status: string;
+      rollback_reason_code?: string;
+      diagnostic?: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment. */
+    LocalDshExtensionInstallRequest: {
+      package_name?: string;
+      spec?: string;
+      version?: string;
+      /** @description Install source: official | npm | git | market. */
+      source_type?: string;
+      registry?: string;
+      git_url?: string;
+      git_commit?: string;
+      git_path?: string;
+      confirm_risks?: boolean;
+    };
+    /** @description Outcome of installing a DeepSeek Harness extension, including startup check rollback details. */
+    LocalDshExtensionInstallResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      installed: boolean;
+      enabled: boolean;
+      rolled_back: boolean;
+      /** @description Self-check outcome: passed | failed | skipped. */
+      probe_status: string;
+      rollback_reason_code?: string;
+      diagnostic?: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Remove a non-core installed DeepSeek Harness extension. */
+    LocalDshExtensionUninstallRequest: {
+      package_name: string;
+    };
+    /** @description Outcome of removing a DeepSeek Harness extension. */
+    LocalDshExtensionUninstallResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      uninstalled: boolean;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Run an isolated startup self-check against the managed DeepSeek Harness environment. */
+    LocalDshExtensionProbeRequest: {
+      package_name?: string;
+    };
+    /** @description Result of an isolated DeepSeek Harness extension self-check. */
+    LocalDshExtensionProbeResponse: {
+      computer_id: components["schemas"]["Id"];
+      passed: boolean;
+      duration_ms: number;
+      reason_code?: string;
+      diagnostic?: string;
+      bridge_verified?: boolean;
+      read_only_bridge_verified?: boolean;
+      bridge_version?: string;
+      bridge_failure_reason?: string;
+      checked_at: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Refresh and validate an online DeepSeek extension catalog index. */
+    LocalDshMarketRefreshRequest: {
+      index_url: string;
+    };
+    /** @description Validated catalog index and updated DeepSeek extensions snapshot. */
+    LocalDshMarketRefreshResponse: {
+      computer_id: components["schemas"]["Id"];
+      market_index?: components["schemas"]["LocalDshMarketIndexSummary"];
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
     LocalHardwareAccelView: {
@@ -14927,6 +15482,11 @@ export interface components {
       keep_loaded_seconds: number;
       idle_remaining_seconds?: number | null;
       active_sessions: number;
+      /**
+       * @description Active voice activity detector reported by the live voice runtime when detected.
+       * @enum {string|null}
+       */
+      vad_detector?: "silero" | "rms_fallback" | "unknown" | null;
     };
     /**
      * @description Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.
@@ -15326,7 +15886,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
@@ -15342,6 +15903,8 @@ export interface components {
       path?: components["schemas"]["ByokUrlPath"];
       endpoint?: components["schemas"]["ByokUrlPath"];
       model_id?: string;
+      /** @description Optional user-defined alias for UI display only; empty when unset. */
+      display_name?: string;
       context_window?: number;
       key_saved: boolean;
     };
@@ -15355,6 +15918,8 @@ export interface components {
       gateway_url?: string;
       /** @description True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated. */
       direct_pi?: boolean;
+      /** @description Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe. */
+      byok_display_name_supported?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
     /** @description Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish. */
@@ -15439,6 +16004,8 @@ export interface components {
       protocol: components["schemas"]["ByokProtocol"];
       api_key?: string;
       model_id: string;
+      /** @description Optional user-defined alias for UI display only; upstream requests always send model_id. */
+      display_name?: string;
       context_window?: number;
       reuse_saved_key?: boolean;
     };
@@ -16967,15 +17534,6 @@ export interface components {
       comfortable_bytes: number;
       constrained_24gb: boolean;
     };
-    /**
-     * @description 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
-     * @enum {string}
-     */
-    HubSearchFitGrade:
-      | "fits_comfortably"
-      | "tight_fit"
-      | "exceeds_budget"
-      | "unknown";
     /** @description One normalized HuggingFace or ModelScope repository candidate graded for this Computer. */
     HubSearchResult: {
       /** @enum {string} */
@@ -16985,13 +17543,17 @@ export interface components {
       title: string;
       owner: string;
       format: string;
+      modality?: string | null;
       family?: string | null;
       compatible: boolean;
       compatible_engines?: string[];
       preferred_engine?: string | null;
+      suggested_engine?: string | null;
       quantization?: string | null;
       /** Format: int64 */
       estimated_memory_bytes?: number | null;
+      /** Format: int64 */
+      estimated_disk_bytes?: number | null;
       fit?: components["schemas"]["HubSearchFitGrade"] | null;
       gated: boolean;
       /** Format: int64 */
@@ -17017,7 +17579,27 @@ export interface components {
       /** @enum {string} */
       hub: "all" | "huggingface" | "modelscope";
       /** @enum {string} */
-      format: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+      format:
+        | "auto"
+        | "compatible"
+        | "gguf"
+        | "mlx"
+        | "omlx"
+        | "onnx"
+        | "sherpa-onnx"
+        | "all";
+      /** @enum {string} */
+      modality?:
+        | "all"
+        | "llm"
+        | "vlm"
+        | "embedding"
+        | "reranker"
+        | "asr"
+        | "tts"
+        | "ocr"
+        | "image"
+        | "video";
       platform: string;
       arch: string;
       supported_formats: string[];
@@ -18082,6 +18664,47 @@ export interface components {
       /** @description Human and Agent Actors with this Reaction, in reaction order; the count is the array length. */
       actor_ids: components["schemas"]["Id"][];
     };
+    MessageReplyTelemetry: {
+      model?: string;
+      engine?: string;
+      runtime_type?: string;
+      is_local?: boolean;
+      /** @enum {string} */
+      granularity?: "delta" | "block" | "item";
+      /** Format: int64 */
+      input_tokens?: number;
+      /** Format: int64 */
+      output_tokens?: number;
+      /** Format: int64 */
+      cache_read_tokens?: number;
+      /** Format: int64 */
+      cache_write_tokens?: number;
+      /** Format: int64 */
+      reasoning_tokens?: number;
+      /** Format: int64 */
+      total_tokens?: number;
+      /** Format: double */
+      cache_hit_ratio?: number;
+      /** Format: int64 */
+      duration_ms?: number;
+      /** Format: int64 */
+      ttft_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      /** Format: int32 */
+      step_count?: number;
+      /** Format: int32 */
+      tool_count?: number;
+      /**
+       * @description Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+       * @enum {string}
+       */
+      truncated_reason?: "max_tokens";
+      final?: boolean;
+      run_id?: string;
+    };
     Message: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -18126,6 +18749,8 @@ export interface components {
       thread?: components["schemas"]["MessageThreadSummary"];
       /** @description Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions. */
       reactions?: components["schemas"]["MessageReaction"][];
+      /** @description Human-only inference telemetry summary projected onto the final non-continuing conversation reply of an Agent Run. Omitted on historical messages without telemetry and never exposed to Agent message reads. */
+      reply_telemetry?: components["schemas"]["MessageReplyTelemetry"];
       created_at: components["schemas"]["Timestamp"];
     };
     MessageSearchRoom: {
@@ -18220,6 +18845,11 @@ export interface components {
       due_at: components["schemas"]["Timestamp"];
       due_text?: string;
       source_ref: string;
+      /**
+       * Format: int64
+       * @description Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+       */
+      revision?: number;
       overdue: boolean;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -19869,6 +20499,13 @@ export interface components {
       | "native_step"
       | "transcript_step"
       | "context_used";
+    /**
+     * @description Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+     * @enum {string}
+     */
+    AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
+    /** @enum {string} */
+    AgentRuntimeTruncatedReason: "max_tokens";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -19886,6 +20523,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
     };
     AgentRuntimeEstimatedContextBreakdown: {
       /** Format: int64 */
@@ -19918,6 +20563,7 @@ export interface components {
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage_source?: components["schemas"]["AgentRuntimeCumulativeUsageSource"];
       /** Format: int32 */
       request_count: number;
       /** Format: int32 */
@@ -19931,6 +20577,17 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
+      /** @description Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled. */
+      truncated_message_id?: string;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
@@ -31318,6 +31975,410 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  listLocalComputerCustomModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Registered custom local models. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  installLocalComputerCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCustomModelInstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom model installation started or local directory imported. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelInstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  probeLocalComputerCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCustomModelProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Detected repository format, suggested category/engine, and host memory fit. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelProbeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer probe timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  removeLocalComputerCustomModel: {
+    parameters: {
+      query?: {
+        cancel?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        modelId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Custom model removed or download cancelled. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelRemoveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerDshExtensions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current managed DeepSeek Harness extensions snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  toggleLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionToggleRequest"];
+      };
+    };
+    responses: {
+      /** @description Toggle outcome with optional automatic rollback diagnostic. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionToggleResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  installLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionInstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Install outcome with startup verification status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionInstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  uninstallLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionUninstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Uninstall outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionUninstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  probeLocalComputerDshExtensions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Self-check result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionProbeResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  refreshLocalComputerDshMarket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshMarketRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Validated catalog index and refreshed snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshMarketRefreshResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerHardwareAccel: {
     parameters: {
       query?: never;
@@ -32505,7 +33566,26 @@ export interface operations {
       query?: {
         q?: string;
         hub?: "all" | "huggingface" | "modelscope";
-        format?: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+        format?:
+          | "auto"
+          | "compatible"
+          | "gguf"
+          | "mlx"
+          | "omlx"
+          | "onnx"
+          | "sherpa-onnx"
+          | "all";
+        modality?:
+          | "all"
+          | "llm"
+          | "vlm"
+          | "embedding"
+          | "reranker"
+          | "asr"
+          | "tts"
+          | "ocr"
+          | "image"
+          | "video";
         limit?: number;
       };
       header?: never;
@@ -32534,6 +33614,15 @@ export interface operations {
       429: components["responses"]["TooManyRequests"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Community model hub search timed out on the Local Computer or upstream hub. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   listLocalComputerAppGrants: {

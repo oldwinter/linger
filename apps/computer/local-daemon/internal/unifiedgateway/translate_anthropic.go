@@ -706,7 +706,8 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *openAIUsage `json:"usage"`
+		Usage   *openAIUsage   `json:"usage"`
+		Timings *openAITimings `json:"timings,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
@@ -765,6 +766,8 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 		promptTok = parsed.Usage.PromptTokens
 		compTok = parsed.Usage.CompletionTokens
 	}
+	cachedTok, hasCached := extractCachedTokensFromStructs(parsed.Usage, parsed.Timings)
+	usageObj := buildAnthropicUsage(promptTok, compTok, cachedTok, hasCached)
 	return map[string]any{
 		"id":            randomID("msg_"),
 		"type":          "message",
@@ -773,10 +776,7 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 		"content":       contentBlocks,
 		"stop_reason":   stopReason,
 		"stop_sequence": nil,
-		"usage": map[string]any{
-			"input_tokens":  promptTok,
-			"output_tokens": compTok,
-		},
+		"usage":         usageObj,
 	}, promptTok, compTok, nil
 }
 
@@ -850,6 +850,8 @@ func (s *Service) streamAnthropicFromChatSSE(
 		firstTokenAt  time.Time
 		promptTok     int
 		compTok       int
+		cachedTok     int
+		hasCached     bool
 		sawChoice     bool
 		finishReason  string
 	)
@@ -1012,6 +1014,10 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if chunk.Usage != nil {
 			promptTok = chunk.Usage.PromptTokens
 			compTok = chunk.Usage.CompletionTokens
+		}
+		if c, ok := extractCachedTokensFromStructs(chunk.Usage, chunk.Timings); ok {
+			cachedTok = c
+			hasCached = true
 		}
 		if len(chunk.Choices) == 0 {
 			return nil
@@ -1180,15 +1186,13 @@ func (s *Service) streamAnthropicFromChatSSE(
 		}
 	}
 
+	deltaUsage := buildAnthropicUsage(promptTok, compTok, cachedTok, hasCached)
 	_ = emit("message_delta", map[string]any{
 		"delta": map[string]any{
 			"stop_reason":   mapFinishReasonToAnthropic(finishReason, len(toolIndices) > 0),
 			"stop_sequence": nil,
 		},
-		"usage": map[string]any{
-			"input_tokens":  promptTok,
-			"output_tokens": compTok,
-		},
+		"usage": deltaUsage,
 	})
 	finalEmitErr := emit("message_stop", map[string]any{})
 

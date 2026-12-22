@@ -18,6 +18,7 @@ export interface ArtifactContentRendererProps {
   >;
   objectUrl?: string;
   onError?: (message: string) => void;
+  previewRefreshKey?: number;
   previewUrl?: string;
   textContent?: string;
 }
@@ -27,6 +28,7 @@ export function ArtifactContentRenderer({
   kind,
   objectUrl,
   onError,
+  previewRefreshKey,
   previewUrl,
   textContent,
 }: ArtifactContentRendererProps) {
@@ -47,6 +49,7 @@ export function ArtifactContentRenderer({
       return (
         <iframe
           className="block h-full min-h-0 w-full border-0 bg-app-surface"
+          key={`${previewUrl}:${previewRefreshKey ?? 0}`}
           sandbox="allow-scripts"
           src={previewUrl}
           title={t(m.previewFile, { name: filename })}

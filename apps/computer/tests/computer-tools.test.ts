@@ -4208,6 +4208,579 @@ it("emits non-mutating per-turn KV prefix telemetry across Turn 0, Turn 1 deferr
   ]);
 });
 
+it("preserves llama.cpp timings telemetry and injects stream_options.include_usage only on loopback OpenAI-compatible streams", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const {
+    KV_CACHE_STATUS_KEY,
+    extractStreamTimingsSummary,
+    registerKvCacheTelemetry,
+    summarizeTurnKvUsage,
+  } = (await import(entry)) as {
+    KV_CACHE_STATUS_KEY: string;
+    extractStreamTimingsSummary: (timings: unknown) =>
+      | {
+          promptMs?: number;
+          decodeMs?: number;
+          tokensPerSecond?: number;
+          predictedTokens?: number;
+        }
+      | undefined;
+    registerKvCacheTelemetry: (pi: {
+      on: (
+        event: string,
+        handler: (event: unknown, ctx: unknown) => unknown,
+      ) => void;
+    }) => boolean;
+    summarizeTurnKvUsage: (
+      usage: unknown,
+      streamTimings?: unknown,
+      rawStreamUsage?: unknown,
+    ) =>
+      | {
+          inputTokens: number;
+          cacheReadTokens: number;
+          cacheWriteTokens: number;
+          promptTokens: number;
+          outputTokens: number;
+          kvHitRatio: number;
+          promptMs?: number;
+          decodeMs?: number;
+          tokensPerSecond?: number;
+        }
+      | undefined;
+  };
+
+  // Explicit predicted_per_second from llama.cpp timings.
+  expect(
+    extractStreamTimingsSummary({
+      cache_n: 800,
+      prompt_n: 200,
+      prompt_ms: 412.5,
+      prompt_per_second: 484.85,
+      predicted_n: 256,
+      predicted_ms: 2962.96,
+      predicted_per_second: 86.4,
+    }),
+  ).toEqual({
+    promptMs: 412.5,
+    decodeMs: 2962.96,
+    tokensPerSecond: 86.4,
+    predictedTokens: 256,
+  });
+
+  // Fallback tok/s derived from predicted_n / (predicted_ms / 1000).
+  expect(
+    summarizeTurnKvUsage(
+      { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0 },
+      {
+        cache_n: 750,
+        prompt_n: 250,
+        prompt_ms: 125,
+        predicted_n: 100,
+        predicted_ms: 2000,
+      },
+    ),
+  ).toEqual({
+    inputTokens: 250,
+    cacheReadTokens: 750,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 100,
+    kvHitRatio: 0.75,
+    promptMs: 125,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
+  // No timings -> omits promptMs/decodeMs/tokensPerSecond cleanly.
+  expect(
+    summarizeTurnKvUsage(
+      { input: 500, cacheRead: 0, cacheWrite: 0, output: 40 },
+      undefined,
+    ),
+  ).toEqual({
+    inputTokens: 500,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    promptTokens: 500,
+    outputTokens: 40,
+    kvHitRatio: 0,
+  });
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const fakePi = {
+    on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+      handlers.set(event, handler);
+    },
+  };
+  expect(registerKvCacheTelemetry(fakePi)).toBe(true);
+
+  const statuses: Array<{ key: string; text: string }> = [];
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-qwen",
+      id: "Qwen3-14B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:18100/v1",
+    },
+    ui: {
+      setStatus: (key: string, text: string) => {
+        statuses.push({ key, text });
+      },
+    },
+  };
+  const remoteCtx = {
+    model: {
+      provider: "openai-custom",
+      id: "gpt-4o-mini",
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+    },
+    ui: { setStatus: () => undefined },
+  };
+
+  // Loopback streaming request without stream_options -> injects include_usage.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0 }, localCtx);
+  const localStreamResult = handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true, messages: [] },
+    },
+    localCtx,
+  );
+  expect(localStreamResult).toEqual({
+    model: "Qwen3-14B",
+    stream: true,
+    messages: [],
+    stream_options: { include_usage: true },
+  });
+
+  // Explicit stream_options is preserved untouched.
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "Qwen3-14B",
+          stream: true,
+          stream_options: { include_usage: false },
+        },
+      },
+      localCtx,
+    ),
+  ).toBeUndefined();
+
+  // Non-loopback remote streaming request is never modified.
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "gpt-4o-mini", stream: true, messages: [] },
+      },
+      remoteCtx,
+    ),
+  ).toBeUndefined();
+
+  // Remote BYOK routed via loopback Airlock/path proxy is never injected with stream_options.
+  const airlockRemoteByokCtx = {
+    model: {
+      provider: "localmodels-byok",
+      id: "remote-model",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:41234/p/0123456789abcdef/v1",
+      compat: { supportsDeveloperRole: false },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "remote-model", stream: true, messages: [] },
+      },
+      airlockRemoteByokCtx,
+    ),
+  ).toBeUndefined();
+
+  // Explicit compat.supportsUsageInStreaming=false on a loopback model suppresses injection.
+  const disabledLoopbackCtx = {
+    model: {
+      provider: "localmodels-lib-qwen",
+      id: "Qwen3-14B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:18100/v1",
+      compat: {
+        supportsDeveloperRole: false,
+        supportsUsageInStreaming: false,
+      },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "Qwen3-14B", stream: true, messages: [] },
+      },
+      disabledLoopbackCtx,
+    ),
+  ).toBeUndefined();
+
+  // When Pi SDK pre-fills stream_options.include_usage=true on an upstream with
+  // explicit supportsUsageInStreaming=false, strip include_usage (and drop
+  // stream_options completely when empty, while keeping sibling options).
+  const disabledRemoteByokCtx = {
+    model: {
+      provider: "localmodels-byok",
+      id: "remote-no-usage",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:41234/p/0123456789abcdef/v1",
+      compat: {
+        supportsDeveloperRole: false,
+        supportsUsageInStreaming: false,
+      },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+  });
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true, continuous_usage_stats: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+    stream_options: { continuous_usage_stats: true },
+  });
+
+  // Even mid-stream while assistantStreaming=true (before early return),
+  // before_provider_request must strip pre-filled stream_options.include_usage
+  // without clobbering the active turn's pending KV snapshot.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0 }, localCtx);
+  handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true },
+    },
+    localCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    localCtx,
+  );
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+  });
+  handlers.get("agent_end")!({ type: "agent_end" }, localCtx);
+
+  // Timings-only payloads (no AssistantMessage.usage) are preserved without dropping telemetry.
+  expect(
+    summarizeTurnKvUsage(undefined, {
+      cache_n: 750,
+      prompt_n: 250,
+      prompt_ms: 125,
+      predicted_n: 100,
+      predicted_ms: 2000,
+    }),
+  ).toEqual({
+    inputTokens: 250,
+    cacheReadTokens: 750,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 100,
+    kvHitRatio: 0.75,
+    promptMs: 125,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
+  // Output/timings-only payload with zero prompt tokens preserves timings and omits bogus 0% kvHitRatio.
+  expect(
+    summarizeTurnKvUsage(undefined, {
+      predicted_n: 100,
+      predicted_ms: 2000,
+      predicted_per_second: 50,
+    }),
+  ).toEqual({
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    promptTokens: 0,
+    outputTokens: 100,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
+  // Streaming timings flow into KV_CACHE_STATUS_KEY status JSON on message_end.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 1 }, localCtx);
+  handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true },
+    },
+    localCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    localCtx,
+  );
+  handlers.get("provider_stream_event")!(
+    {
+      type: "provider_stream_event",
+      provider: "localmodels-lib-qwen",
+      model: "Qwen3-14B",
+      data: {
+        timings: {
+          cache_n: 820,
+          prompt_n: 180,
+          prompt_ms: 380,
+          predicted_n: 284,
+          predicted_ms: 3287.04,
+          predicted_per_second: 86.4,
+        },
+      },
+    },
+    localCtx,
+  );
+  handlers.get("message_end")!(
+    {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "localmodels-lib-qwen",
+        model: "Qwen3-14B",
+        usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 284 },
+      },
+    },
+    localCtx,
+  );
+  expect(statuses).toHaveLength(1);
+  expect(statuses[0]!.key).toBe(KV_CACHE_STATUS_KEY);
+  expect(JSON.parse(statuses[0]!.text)).toEqual({
+    turnIndex: 1,
+    provider: "localmodels-lib-qwen",
+    model: "Qwen3-14B",
+    strataPinActive: false,
+    inputTokens: 180,
+    cacheReadTokens: 820,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 284,
+    kvHitRatio: 0.82,
+    deferredToolsLoaded: false,
+    promptMs: 380,
+    decodeMs: 3287.04,
+    tokensPerSecond: 86.4,
+  });
+});
+
+it("omits stream_options.include_usage on the wire in real Pi SDK RPC when supportsUsageInStreaming is false", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-pi-no-stream-usage-"));
+  const receivedBodies: Array<Record<string, unknown>> = [];
+  let llmServer: Server | undefined;
+  try {
+    llmServer = createServer((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(
+          Buffer.concat(chunks).toString("utf8"),
+        ) as Record<string, unknown>;
+        receivedBodies.push(body);
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        response.end(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-no-usage",
+            object: "chat.completion.chunk",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: "ok" },
+              },
+            ],
+          })}\n\ndata: ${JSON.stringify({
+            id: "chatcmpl-no-usage",
+            object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\ndata: [DONE]\n\n`,
+        );
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      llmServer!.listen(0, "127.0.0.1", resolve),
+    );
+    const llmAddr = llmServer.address();
+    if (!llmAddr || typeof llmAddr === "string") {
+      throw new Error("LLM server did not bind TCP port");
+    }
+
+    const agentDir = path.join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          "localmodels-byok": {
+            baseUrl: `http://127.0.0.1:${llmAddr.port}/p/0123456789abcdef0123456789abcdef/v1`,
+            api: "openai-completions",
+            apiKey: "test-key",
+            models: [
+              {
+                id: "remote-strict-no-stream-options",
+                compat: {
+                  supportsDeveloperRole: false,
+                  supportsUsageInStreaming: false,
+                },
+              },
+            ],
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const systemPromptPath = path.join(root, "prompt.md");
+    await writeFile(systemPromptPath, "Answer briefly.", { mode: 0o600 });
+
+    const piCliPath = fileURLToPath(
+      new URL(
+        "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        import.meta.url,
+      ),
+    );
+    const piMcpPath = fileURLToPath(
+      new URL("../tools/pi-mcp.mjs", import.meta.url),
+    );
+    const { spawn } = await import("node:child_process");
+    const child = spawn(
+      process.execPath,
+      [
+        piCliPath,
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--system-prompt",
+        systemPromptPath,
+        "--model",
+        "localmodels-byok/remote-strict-no-stream-options",
+        "--extension",
+        piMcpPath,
+        "--tools",
+        "read",
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          PI_CODING_AGENT_DIR: agentDir,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const settled = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
+            ),
+          ),
+        15_000,
+      );
+      const check = () => {
+        for (const raw of stdout.split("\n")) {
+          if (!raw.trim()) continue;
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            if (
+              parsed.type === "agent_settled" ||
+              parsed.type === "agent_end"
+            ) {
+              clearTimeout(timer);
+              child.stdout.off("data", check);
+              resolve();
+              return;
+            }
+          } catch {
+            // ignore partial line
+          }
+        }
+      };
+      child.stdout.on("data", check);
+    });
+
+    child.stdin.write(
+      JSON.stringify({ type: "prompt", message: "Reply with ok." }) + "\n",
+    );
+    await settled;
+    child.kill("SIGTERM");
+
+    expect(receivedBodies.length).toBeGreaterThanOrEqual(1);
+    expect(receivedBodies[0]?.stream).toBe(true);
+    expect(receivedBodies[0]?.stream_options).toBeUndefined();
+  } finally {
+    if (llmServer) {
+      await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25_000);
+
 it("detects oMLX aliases/loopback port 8000 and extracts raw SSE cache usage cleanly", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const {
@@ -8064,7 +8637,11 @@ it("self-heals max_output_tokens truncated write calls, resets consecutive retri
       // Run 8 (M4): Daemon budget dialog denial prevents retry across continuation prompts,
       // and once daemon budget support has latched, a timeout/undefined verdict fails closed.
       const budgetCalls = [];
-      let budgetResponse = JSON.stringify({ allow: false, runAttempt: 6 });
+      let budgetResponse = JSON.stringify({
+        allow: false,
+        exhausted: true,
+        runAttempt: 6,
+      });
       await session.bindExtensions({
         uiContext: {
           setStatus() {},
@@ -11351,3 +11928,521 @@ it("parses and forwards opt-in PolyStrata prefill progress without breaking Open
     await rm(tmpRoot, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("preserves visible plain-text stopReason=length once incomplete-response retries exhaust while keeping truncated tool calls failing closed", async () => {
+  type MessageEndResult =
+    | {
+        message?: {
+          stopReason?: string;
+          errorMessage?: string;
+        };
+      }
+    | undefined;
+  const { registerIncompleteResponseGuard, INCOMPLETE_RESPONSE_ERROR } =
+    (await import(
+      new URL("../tools/pi-incomplete-response.mjs", import.meta.url).href
+    )) as {
+      registerIncompleteResponseGuard: (
+        pi: {
+          on: (event: string, fn: (...args: unknown[]) => unknown) => void;
+        },
+        options: { maxConsecutiveRetries: number; maxRetriesPerRun: number },
+        deps: {
+          extractRequestMaxTokens: (
+            payload: Record<string, unknown>,
+          ) => number | undefined;
+          lengthIndicatesContextOverflow: () => boolean;
+        },
+      ) => void;
+      INCOMPLETE_RESPONSE_ERROR: string;
+    };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const pi = {
+    on(event: string, fn: (...args: unknown[]) => unknown) {
+      handlers.set(event, fn);
+    },
+  };
+  const deps = {
+    extractRequestMaxTokens: (payload: Record<string, unknown>) =>
+      typeof payload?.max_tokens === "number" ? payload.max_tokens : undefined,
+    lengthIndicatesContextOverflow: () => false,
+  };
+  registerIncompleteResponseGuard(
+    pi,
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const ctx = { model: { maxTokens: 4096, contextWindow: 32768 } };
+
+  // 1. Plain visible text when retries are exhausted stays stopReason="length" (not rewritten to error).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const plainTextMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Chapter 1: Distributed Consensus..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const plainResult = (await handlers.get("message_end")?.(
+    { message: plainTextMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(plainResult).toBeUndefined();
+
+  // 1b. Round-3 P2: closed private blocks followed by public prose preserve
+  // cleanly at stopReason="length" (zero unclosed private/control state).
+  for (const closedBlockText of [
+    "<think>plan</think>Visible answer",
+    "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+    '<think>{"action":"plan"}</think>Visible answer',
+    "<think><analysis>plan</analysis></think>Visible answer",
+    '{"summary":"ok","id":1}',
+    '{"summary":"ok"}',
+    "<|channel|> analysis<|message|>private-note<|end|> OK",
+    "<|channel|>\u0085analysis<|message|>private-note<|end|> OK",
+    '<think><think arg="a/>b">x</think></think>Visible answer',
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const closedBlockResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [{ type: "text", text: closedBlockText }],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(closedBlockResult).toBeUndefined();
+  }
+
+  // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const toolCallMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [
+      { type: "text", text: "Calling write..." },
+      { type: "toolCall", id: "call_trunc", name: "write", arguments: {} },
+    ],
+    usage: { input: 200, output: 4096 },
+  };
+  const toolResult = (await handlers.get("message_end")?.(
+    { message: toolCallMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(toolResult?.message?.stopReason).toBe("error");
+  expect(toolResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 3. Thinking-only empty visible text STILL rewrites to stopReason="error".
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const thinkingOnlyMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "thinking", thinking: "pondering deeply..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const thinkingResult = (await handlers.get("message_end")?.(
+    { message: thinkingOnlyMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(thinkingResult?.message?.stopReason).toBe("error");
+  expect(thinkingResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 4. P1-3: Unclosed <tool_call> JSON, unclosed <think> blocks, inline call: JSON,
+  // partial control tags at EOF, and trailing thinking blocks ALWAYS fail closed.
+  for (const unsafeContent of [
+    [{ type: "text", text: 'Running <tool_call>{"name":"bash","args":' }],
+    [{ type: "text", text: "<think>private chain of thought cut off" }],
+    [{ type: "text", text: 'Calling call:bash{"command":"ls' }],
+    [{ type: "text", text: "Partial prose <tool_cal" }],
+    // Round-2 P1-1/P1-2 mirrors: truncated JSON control envelopes, a
+    // private harmony channel, and scratchpad reasoning fail closed.
+    [{ type: "text", text: '{"action":"NO_REPLY","content":"private-note' }],
+    [
+      {
+        type: "text",
+        text: '{"tool_call":{"name":"read","args":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|channel|>analysis<|message|> private-note" }],
+    [{ type: "text", text: "<scratchpad>private-note" }],
+    [{ type: "text", text: "<thought>private-note" }],
+    [{ type: "text", text: '<tool_call>{"name":"bash"' }],
+    // Round-3 mirrors: escape-decoded keys, envelope after a closed private
+    // block, direct private special token, attributed tool-call header.
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|> private-note" }],
+    [{ type: "text", text: '<tool_call id="1">private-note' }],
+    // Round-4 mirrors: sticky lead-JSON control keys, Cf prefix, overflow
+    // tool block, nested think, private-only output, unclosed attributed
+    // header without ">".
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","reason":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '{"meta":0,"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>\u200B{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<tool_call id="1">private-note' + "x".repeat(16354),
+      },
+    ],
+    [{ type: "text", text: "<think><think>plan</think>private-note" }],
+    [{ type: "text", text: "<think>plan</think>" }],
+    [{ type: "text", text: '<tool_call id="1' }],
+    // Round-5 mirrors: mismatched nesting, \v/\f prefixes, closed channel
+    // markers with empty public payload, case-insensitive close tags, and
+    // unfinished leading JSON at EOF.
+    [{ type: "text", text: "<think><analysis>plan</think>private-note" }],
+    [
+      {
+        type: "text",
+        text: '\v{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '\f{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|>plan<|end|>" }],
+    [
+      {
+        type: "text",
+        text: "<|channel|>analysis<|message|>plan<|end|>",
+      },
+    ],
+    [{ type: "text", text: "<THINK>plan</THINK>" }],
+    [{ type: "text", text: '{"summary":"ok' }],
+    // Round-6 mirrors: crossed nesting, depth-33 overflow, NEL prefix,
+    // uppercase unclosed tool tag.
+    [{ type: "text", text: "<think><analysis>x</think>y</analysis>" }],
+    [
+      {
+        type: "text",
+        text: "<think>".repeat(33) + "plan" + "</think>".repeat(33),
+      },
+    ],
+    [{ type: "text", text: '\u0085{"summary":"ok' }],
+    [{ type: "text", text: "<TOOL_CALL>private-note" }],
+    // Round-7 mirrors: nested tool tags fail closed, crossed tool/think
+    // tags and mixed depth-34 nesting stick fail-closed.
+    [
+      {
+        type: "text",
+        text: "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL><think>x</TOOL_CALL>y</think>" }],
+    [
+      {
+        type: "text",
+        text: "<think><tool_call>".repeat(17) + "private-note",
+      },
+    ],
+    // Round-8 mirrors: quoted attribute markers and self-closing tool tag.
+    [
+      {
+        type: "text",
+        text: '<think><think arg="a/>b">x</think>private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: "<think><think arg='a>b'>x</think>private-note",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL/>OK" }],
+    // Round-9: unclosed quoted headers at EOF (quoted ">" does not close).
+    [{ type: "text", text: '<think arg="a>private-note' }],
+    [{ type: "text", text: "<think arg='a>private-note" }],
+    [{ type: "text", text: '<tool_call id="1>private-note' }],
+    [
+      { type: "text", text: "Pre-thought text" },
+      { type: "thinking", thinking: "Cut off mid-thinking" },
+    ],
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const unsafeResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: unsafeContent,
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(unsafeResult?.message?.stopReason).toBe("error");
+    expect(unsafeResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
+
+  // 4b. Round-9: an unclosed quoted header is rewritten to error AND omitted
+  // from context via turn_end context_edit (not retained as length).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const quotedHeaderMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: '<think arg="a>private-note' }],
+    usage: { input: 200, output: 4096 },
+  };
+  const quotedHeaderResult = (await handlers.get("message_end")?.(
+    { message: quotedHeaderMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(quotedHeaderResult?.message?.stopReason).toBe("error");
+  const quotedTurnEnd = handlers.get("turn_end")?.(
+    {
+      message: quotedHeaderMsg,
+      messageEntryId: "entry-quoted-header",
+      entries: [],
+    },
+    ctx,
+  ) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(
+    quotedTurnEnd?.entries?.some((entry) => entry.type === "context_edit"),
+  ).toBe(true);
+
+  // 4c. Round-10: a non-control "<n" prefix must not swallow the following
+  // control header as its attributes; both quote styles fail closed with
+  // error + target-specific context_edit null replacement omission.
+  for (const [index, prefixText] of [
+    'i<n <think arg="a>private-note',
+    "i<n <think arg='a>private-note",
+  ].entries()) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const prefixMsg = {
+      role: "assistant",
+      stopReason: "length",
+      content: [{ type: "text", text: prefixText }],
+      usage: { input: 200, output: 4096 },
+    };
+    const prefixResult = (await handlers.get("message_end")?.(
+      { message: prefixMsg },
+      ctx,
+    )) as MessageEndResult;
+    expect(prefixResult?.message?.stopReason).toBe("error");
+    expect(prefixResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+    const targetId = `entry-prefix-${index}`;
+    const prefixTurnEnd = handlers.get("turn_end")?.(
+      { message: prefixMsg, messageEntryId: targetId, entries: [] },
+      ctx,
+    ) as
+      | {
+          entries?: Array<{
+            type?: string;
+            targetId?: string;
+            replacement?: unknown;
+          }>;
+        }
+      | undefined;
+    expect(
+      prefixTurnEnd?.entries?.some(
+        (entry) =>
+          entry.type === "context_edit" &&
+          entry.targetId === targetId &&
+          entry.replacement === null,
+      ),
+    ).toBe(true);
+  }
+
+  // 5. P2-1: Negotiates Daemon retry budget in message_end BEFORE discarding safe prose:
+  // explicit 6/6 exhaustion preserves safe prose; pre-approved retries do not double-charge
+  // in agent_before_settle; timeout / inactive denial / abort still fail closed.
+  const budgetHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        budgetHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 2, maxRetriesPerRun: 6 },
+    deps,
+  );
+  let nextBudgetVerdict: string | undefined = JSON.stringify({
+    allow: false,
+    exhausted: true,
+    runAttempt: 6,
+  });
+  let budgetDialogCalls = 0;
+  const abortController = new AbortController();
+  const budgetCtx = {
+    hasUI: true,
+    signal: abortController.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+    ui: {
+      setStatus() {},
+      async input() {
+        budgetDialogCalls += 1;
+        return nextBudgetVerdict;
+      },
+    },
+  };
+
+  // Explicit Daemon exhaustion (6/6 across continuation prompts) preserves safe prose.
+  budgetHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    budgetCtx,
+  );
+  const exhaustedProse = (await budgetHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [{ type: "text", text: "Preserved prose at 6/6 exhaustion." }],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(exhaustedProse).toBeUndefined();
+  expect(budgetDialogCalls).toBe(1);
+
+  // Reset local run counter for a fresh prompt where Daemon allows retry 1:
+  // message_end pre-approves it once and agent_before_settle consumes it without re-querying.
+  budgetHandlers.get("session_start")?.({}, budgetCtx);
+  nextBudgetVerdict = JSON.stringify({ allow: true, runAttempt: 1 });
+  const allowedMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Retryable prose attempt 1" }],
+    usage: { input: 200, output: 4096 },
+  };
+  const allowedRewrite = (await budgetHandlers.get("message_end")?.(
+    { message: allowedMsg },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(allowedRewrite?.message?.stopReason).toBe("error");
+  expect(budgetDialogCalls).toBe(2);
+  budgetHandlers.get("turn_end")?.(
+    { message: allowedMsg, messageEntryId: "entry-1", entries: [] },
+    budgetCtx,
+  );
+  const settleDecision = (await budgetHandlers.get("agent_before_settle")?.(
+    { outcome: "error", entries: [], context: { contextEntries: [] } },
+    budgetCtx,
+  )) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(budgetDialogCalls).toBe(2);
+  expect(
+    settleDecision?.entries?.some((entry) => entry.type === "custom_message"),
+  ).toBe(true);
+
+  // Timeout (undefined after Daemon support latched) and inactive denial
+  // (exhausted omitted or false, even at runAttempt 6) MUST fail closed
+  // rather than preserving prose: exhaustion is never inferred from
+  // runAttempt alone.
+  for (const failClosedVerdict of [
+    undefined,
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 1 }),
+    JSON.stringify({ allow: false, runAttempt: 6 }),
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 6 }),
+  ]) {
+    budgetHandlers.get("session_start")?.({}, budgetCtx);
+    nextBudgetVerdict = failClosedVerdict;
+    const failClosed = (await budgetHandlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [
+            { type: "text", text: "Must not preserve on timeout/cancel" },
+          ],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      budgetCtx,
+    )) as MessageEndResult;
+    expect(failClosed?.message?.stopReason).toBe("error");
+    expect(failClosed?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
+
+  // Round-2 P2-1(a): abort checked BEFORE local exhaustion. With retries
+  // locally exhausted (0/0) an aborted signal must fail closed (error /
+  // omitted) instead of preserving prose as stopReason="length".
+  const abortHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        abortHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const abortController2 = new AbortController();
+  const abortCtx = {
+    signal: abortController2.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+  };
+  abortHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    abortCtx,
+  );
+  abortController2.abort();
+  const abortedExhausted = (await abortHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [
+          { type: "text", text: "Must omit when aborted at exhaustion" },
+        ],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    abortCtx,
+  )) as MessageEndResult;
+  expect(abortedExhausted?.message?.stopReason).toBe("error");
+  expect(abortedExhausted?.message?.errorMessage).toBe(
+    INCOMPLETE_RESPONSE_ERROR,
+  );
+});

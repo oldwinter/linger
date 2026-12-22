@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -82,66 +84,106 @@ func harnessSkillRootSpecs(runtimeType, userHome, piAgentDir string) []harnessSk
 			add(filepath.Join(userHome, ".hermes", "skills"), "hermes")
 		}
 		add(sharedAgents, "user")
+	case "dsh":
+		if userHome != "" {
+			add(filepath.Join(userHome, ".dsh", "skills"), "dsh")
+		}
+		add(sharedAgents, "user")
 	}
 	return specs
 }
 
 // DiscoverHarnessSkills reads user-owned Skill trees for a Runtime harness
-// without importing their files. Hidden directories are skipped, and symlinks
-// are deduplicated by canonical SKILL.md path.
+// without importing their files. Hidden directories are skipped, symlink
+// escapes outside the allowed Skill roots or non-regular SKILL.md targets are
+// rejected, and valid cross-root links are deduplicated by canonical path.
 func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessSkill, error) {
 	specs := harnessSkillRootSpecs(runtimeType, userHome, piAgentDir)
 	if len(specs) == 0 {
 		return nil, nil
 	}
+	allowedCanonicalRoots := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		resolved, err := filepath.EvalSymlinks(spec.dir)
+		if err != nil {
+			if isPermissionError(err) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			continue
+		}
+		allowedCanonicalRoots = append(allowedCanonicalRoots, filepath.Clean(resolved))
+	}
 	var result []HarnessSkill
 	seen := map[string]bool{}
+	scannedEntries := 0
 	scan := func(root, source string) error {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
+		if exceeded {
+			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if len(result) >= 256 {
-				return errors.New("Harness Skill catalog exceeds 256 entries")
-			}
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
-			path := filepath.Join(root, entry.Name(), "SKILL.md")
-			info, err := os.Stat(path)
-			if errors.Is(err, os.ErrNotExist) {
+			entryPath := filepath.Join(root, entry.Name())
+			entryInfo, lstatErr := os.Lstat(entryPath)
+			if lstatErr != nil {
+				if isPermissionError(lstatErr) {
+					return ErrSkillDirectoryUnreadable
+				}
 				continue
 			}
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+			if entryInfo.Mode()&os.ModeIrregular != 0 {
 				continue
 			}
-			raw, err := os.ReadFile(path)
+			canonicalDir, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
-				return err
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
+				continue
+			}
+			canonicalDir = filepath.Clean(canonicalDir)
+			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
+				continue
+			}
+			dirInfo, err := os.Stat(canonicalDir)
+			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
+				continue
+			}
+			if !dirInfo.IsDir() {
+				continue
+			}
+			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
+			if permErr != nil {
+				return ErrSkillDirectoryUnreadable
+			}
+			if !ok {
+				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
 			if !ok {
 				continue
 			}
-			canonical, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return err
-			}
-			if seen[canonical] {
+			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
+			if seen[canonicalManifest] {
 				continue
 			}
-			seen[canonical] = true
+			if len(result) >= 256 {
+				return errors.New("Harness Skill catalog exceeds 256 entries")
+			}
+			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
 				Name:        meta.Name,
 				Description: meta.Description,
-				Path:        canonical,
+				Path:        canonicalManifest,
 				Source:      source,
 				Enabled:     true,
 			})
@@ -155,4 +197,55 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
+}
+
+func isWithinAnyCanonicalRoot(roots []string, target string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			continue
+		}
+		if rel != "." && rel != ".." && !filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
+	dirRoot, err := os.OpenRoot(canonicalDir)
+	if err != nil {
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	defer dirRoot.Close()
+	info, err := dirRoot.Lstat("SKILL.md")
+	if err != nil {
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return nil, false, nil
+	}
+	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags, 0)
+	if err != nil {
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	defer file.Close()
+	statInfo, err := file.Stat()
+	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
+		return nil, false, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
+	if err != nil || len(raw) > 64*1024 {
+		return nil, false, nil
+	}
+	return raw, true, nil
 }

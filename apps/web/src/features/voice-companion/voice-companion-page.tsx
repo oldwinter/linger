@@ -6,7 +6,12 @@ import {
   HeadphonesIcon,
   Mic01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  isCancelledError,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -35,6 +40,13 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+import {
+  anotherMeQueryKey,
+  anotherMeQueryOptions,
+  invalidateRoutineQueries,
+  roomRoutinesQueryKey,
+  roomRoutinesQueryOptions,
+} from "@/features/rooms/room-queries";
 import {
   setMeetingCoachEnabled,
   useMeetingCoachEnabled,
@@ -461,45 +473,31 @@ function VoiceCompanionPageContent({
   });
 
   const anotherMeQuery = useQuery({
-    queryKey: ["teamhub", tenantId ?? "none", "another-me"] as const,
-    queryFn: async () => {
-      if (!runtime || !tenantId) return null;
-      return await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
-          params: { path: { tenantId } },
+    ...(runtime && tenantId
+      ? anotherMeQueryOptions(runtime.client, tenantId)
+      : {
+          queryKey: anotherMeQueryKey(tenantId ?? ""),
+          queryFn: () =>
+            Promise.reject(new Error("TeamHub runtime unavailable")),
         }),
-      );
-    },
     enabled: Boolean(runtime && tenantId),
     refetchOnWindowFocus: false,
     retry: false,
   });
 
   const anotherMeRoomId = anotherMeQuery.data?.room_id;
-  const routinesQueryKey = useMemo(
-    () =>
-      [
-        "teamhub",
-        tenantId ?? "none",
-        "room",
-        anotherMeRoomId ?? "none",
-        "routines",
-      ] as const,
-    [anotherMeRoomId, tenantId],
-  );
 
   const routinesQuery = useQuery({
-    queryKey: routinesQueryKey,
-    queryFn: async () => {
-      if (!runtime || !anotherMeRoomId) return [];
-      const page = await teamHubData(
-        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
-          params: { path: { roomId: anotherMeRoomId } },
+    ...(runtime && tenantId && anotherMeRoomId
+      ? roomRoutinesQueryOptions(runtime.client, tenantId, anotherMeRoomId)
+      : {
+          queryKey: roomRoutinesQueryKey(tenantId ?? "", anotherMeRoomId ?? ""),
+          queryFn: async () => ({
+            items: [] as TeamHubRoutine[],
+            page: { has_more: false },
+          }),
         }),
-      );
-      return safeArray(page?.items);
-    },
-    enabled: Boolean(runtime && anotherMeRoomId),
+    enabled: Boolean(runtime && tenantId && anotherMeRoomId),
     refetchOnWindowFocus: false,
     retry: false,
   });
@@ -510,32 +508,84 @@ function VoiceCompanionPageContent({
   const existingMorningRoutine = useMemo(
     () =>
       findMorningBriefingRoutine(
-        routinesQuery.data,
+        routinesQuery.data?.items,
         localizedMorningRoutineName,
       ),
-    [localizedMorningRoutineName, routinesQuery.data],
+    [localizedMorningRoutineName, routinesQuery.data?.items],
   );
 
   const schedulingRef = useRef(false);
   const generatingRef = useRef(false);
   const scheduleMorningRoutineMutation = useMutation({
     mutationFn: async () => {
-      if (!runtime || !anotherMeRoomId) {
+      if (!runtime || !tenantId || !anotherMeRoomId) {
         throw new Error(t(m.anotherMeUnavailableError));
       }
-      // Recheck existing routines before creating to prevent duplicates.
-      const latest = await teamHubData(
-        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
-          params: { path: { roomId: anotherMeRoomId } },
-        }),
+      // Cancel any pre-click in-flight room routines GET and run a fresh
+      // TanStack-managed fetchQuery so we never coalesce onto a stale snapshot
+      // and automatically abort if logout, remount, or external cancellation hits.
+      const options = roomRoutinesQueryOptions(
+        runtime.client,
+        tenantId,
+        anotherMeRoomId,
       );
+      await queryClient.cancelQueries({
+        exact: true,
+        queryKey: options.queryKey,
+      });
+      const beforeUpdateCount =
+        queryClient.getQueryState(options.queryKey)?.dataUpdateCount ?? 0;
+      const baseQueryFn = options.queryFn;
+      let runSignal: AbortSignal | undefined;
+      let resolvedFromOwnFetch = false;
+      let latest;
+      try {
+        latest = await queryClient.fetchQuery({
+          ...options,
+          queryFn: async (ctx) => {
+            runSignal = ctx.signal;
+            if (typeof baseQueryFn !== "function") {
+              throw new Error("Missing room routines queryFn");
+            }
+            const result = await baseQueryFn(ctx);
+            if (!ctx.signal.aborted) {
+              resolvedFromOwnFetch = true;
+            }
+            return result;
+          },
+          retry: false,
+          staleTime: 0,
+        });
+      } catch (error) {
+        if (isCancelledError(error)) {
+          return {
+            kind: "unchanged" as const,
+            roomId: anotherMeRoomId,
+            tenantId,
+          };
+        }
+        throw error;
+      }
+      const afterState = queryClient.getQueryState(options.queryKey);
+      if (
+        !afterState ||
+        afterState.dataUpdateCount <= beforeUpdateCount ||
+        (runSignal !== undefined &&
+          (runSignal.aborted || !resolvedFromOwnFetch))
+      ) {
+        return {
+          kind: "unchanged" as const,
+          roomId: anotherMeRoomId,
+          tenantId,
+        };
+      }
       const existing = findMorningBriefingRoutine(
         safeArray(latest?.items),
         localizedMorningRoutineName,
       );
       if (existing) {
         if (!existing.enabled) {
-          await teamHubData(
+          const resumed = await teamHubData(
             runtime.client.api.PATCH("/v0/routines/{routineId}", {
               params: { path: { routineId: existing.id } },
               body: {
@@ -548,13 +598,23 @@ function VoiceCompanionPageContent({
               },
             }),
           );
+          return {
+            kind: "updated" as const,
+            roomId: anotherMeRoomId,
+            routineId: resumed?.id || existing.id,
+            tenantId,
+          };
         }
-        return;
+        return {
+          kind: "unchanged" as const,
+          roomId: anotherMeRoomId,
+          tenantId,
+        };
       }
 
       const timezone =
         Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-      await teamHubData(
+      const created = await teamHubData(
         runtime.client.api.POST("/v0/rooms/{roomId}/routines", {
           params: { path: { roomId: anotherMeRoomId } },
           body: {
@@ -570,9 +630,23 @@ function VoiceCompanionPageContent({
           },
         }),
       );
+      return {
+        kind: "updated" as const,
+        roomId: anotherMeRoomId,
+        routineId: created.id,
+        tenantId,
+      };
     },
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: routinesQueryKey });
+    onSuccess: async (result) => {
+      if (result.kind !== "updated") {
+        return;
+      }
+      await invalidateRoutineQueries(
+        queryClient,
+        result.tenantId,
+        result.roomId,
+        result.routineId,
+      );
     },
   });
 

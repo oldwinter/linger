@@ -100,11 +100,11 @@ var stripManagedOverlayEnvKeys = []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI
 
 var managedProfileHomes = []string{"pi-home", "byok-home", "gateway-home"}
 
-var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 // SupportedSubscriptionRuntimes lists subscription-capable Runtimes in default
 // selection priority order.
-var SupportedSubscriptionRuntimes = []string{"claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var SupportedSubscriptionRuntimes = []string{"claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 func isSupportedModelSourceRuntime(runtimeName string) bool {
 	return slices.Contains(supportedModelSourceRuntimes, runtimeName)
@@ -1080,7 +1080,7 @@ func (m *ModelSource) Status(_ context.Context) (wire.ModelSourceStatus, error) 
 		slog.Warn("model_source.byok_credentials_invalid", "error", err)
 		creds = nil
 	}
-	summary := ByokSummaryFrom(creds)
+	summary := AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds))
 	if overlay := ReadOverlay(m.stateDir); overlay != nil {
 		return wire.ModelSourceStatus{
 			Mode:         overlay.Mode,
@@ -1550,7 +1550,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 		return wire.ModelSourceStatus{
 			Mode:    "subscription",
 			Runtime: targetRuntime,
-			Byok:    ByokSummaryFrom(creds),
+			Byok:    AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds)),
 		}, nil
 	})
 }
@@ -1559,6 +1559,48 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	endpoint, err := ResolveByokEndpoint(m.stateDir, input, false, true)
 	if err != nil {
 		return wire.ModelSourceStatus{}, err
+	}
+	hasDisplayNameUpdate := input != nil && input.DisplayName != nil
+	requestedDisplayName := ""
+	if hasDisplayNameUpdate {
+		requestedDisplayName = *input.DisplayName
+	}
+	previous, prevErr := LoadByokCredentials(m.stateDir)
+	// Display-alias-only fast path: when BYOK is already active on the exact
+	// same endpoint (URL/RequestURL, protocol, key, model_id) and the caller
+	// explicitly provided display_name (non-empty set OR "" explicit clear)
+	// without context_window or concurrency edits, update ONLY the local alias
+	// sidecar and Pi catalog label — never re-probing upstream, altering stored
+	// URL parts, or resetting manual concurrency back to auto.
+	sameTarget := prevErr == nil && previous != nil && (endpoint.matches(previous) ||
+		(endpoint.ModelID == previous.ModelID &&
+			endpoint.Protocol == previous.Protocol &&
+			endpoint.APIKey == previous.APIKey &&
+			endpoint.RequestURL() == previous.RequestURL()))
+	preservedAlias := ""
+	if sameTarget {
+		preservedAlias = LoadByokAlias(m.stateDir, previous)
+		overlay := ReadOverlay(m.stateDir)
+		alreadyActiveByok := overlay != nil && overlay.Mode == "byok"
+		contextUnchanged := input == nil || input.ContextWindow == nil ||
+			(previous.ExplicitContextWindow && *input.ContextWindow == previous.ContextWindow)
+		concurrencyUnchanged := input == nil || input.Concurrency == nil ||
+			*input.Concurrency == previous.Concurrency
+		// Route EVERY explicit tri-state alias request (new rename, idempotent
+		// retry of the same alias, explicit clear, or idempotent clear when
+		// already empty) through the zero-probe fast path so retrying an alias
+		// operation never fires upstream probes or resets manual concurrency.
+		if alreadyActiveByok && contextUnchanged && concurrencyUnchanged && hasDisplayNameUpdate {
+			return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
+				if err := SaveByokAlias(m.stateDir, *previous, requestedDisplayName); err != nil {
+					return wire.ModelSourceStatus{}, &ModelSourceError{
+						Code:    CodeToolFailed,
+						Message: "Could not save BYOK model alias on this Computer.",
+					}
+				}
+				return m.materializeByokLocked(*previous, previousPaths)
+			})
+		}
 	}
 	// Run the remote network probe before locking settingsSyncMu so concurrent
 	// local-model library loads/unloads are not blocked from syncing models.json.
@@ -1576,8 +1618,7 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	// A timeout during the optional budget check should not erase a working
 	// stream when saving the same endpoint. Leave the probe pending.
 	if endpoint.Private && creds.Protocol == "openai-chat" && creds.NativeJSONSchema == "" {
-		previous, _ := LoadByokCredentials(m.stateDir)
-		if endpoint.matches(previous) && previous.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming &&
+		if prevErr == nil && endpoint.matches(previous) && previous.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming &&
 			previous.schemaThinking() == creds.schemaThinking() {
 			creds.NativeJSONSchema = previous.NativeJSONSchema
 		}
@@ -1586,6 +1627,22 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 		m.resetByokProbeStateLocked()
 		if err := SaveByokCredentials(m.stateDir, creds); err != nil {
 			return wire.ModelSourceStatus{}, err
+		}
+		// Tri-state display_name handling:
+		// - explicit non-nil pointer -> set (non-empty) or clear ("")
+		// - nil pointer (omitted, e.g. CLI) -> preserve existing alias on same
+		//   target; clear stale alias when switching to a different target.
+		nextAlias := ""
+		if hasDisplayNameUpdate {
+			nextAlias = requestedDisplayName
+		} else if sameTarget {
+			nextAlias = preservedAlias
+		}
+		if err := SaveByokAlias(m.stateDir, creds, nextAlias); err != nil {
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:    CodeToolFailed,
+				Message: "Could not save BYOK model alias on this Computer.",
+			}
 		}
 		return m.materializeByokLocked(creds, previousPaths)
 	})
@@ -1638,7 +1695,7 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 		Mode:         "byok",
 		Runtime:      "pi",
 		RuntimeModel: runtimeModel,
-		ModelLabel:   creds.ModelID,
+		ModelLabel:   ByokDisplayLabel(m.stateDir, &creds),
 		GatewayURL:   gatewayURL,
 		Environment:  map[string]string{"PI_CODING_AGENT_DIR": piDir},
 		RuntimePaths: previousPaths,
@@ -1649,7 +1706,7 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 		Mode:         "byok",
 		Runtime:      "pi",
 		RuntimeModel: runtimeModel,
-		Byok:         ByokSummaryFrom(&creds),
+		Byok:         AttachByokDisplayName(m.stateDir, &creds, ByokSummaryFrom(&creds)),
 	}
 	if gatewayURL != nil {
 		status.GatewayURL = *gatewayURL
@@ -1754,7 +1811,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 		Mode:         "local",
 		Runtime:      "pi",
 		RuntimeModel: activePiModel,
-		Byok:         ByokSummaryFrom(creds),
+		Byok:         AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds)),
 	}, nil
 }
 

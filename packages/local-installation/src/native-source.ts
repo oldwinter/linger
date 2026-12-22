@@ -124,7 +124,7 @@ import { prepareSourceComputer } from "./source-computer.js";
 import { connectComputer, stopComputer } from "./computer.js";
 import { prepareLocalEnrollment } from "./local-enrollment.js";
 import { excerptLine, lineRedactor, redact } from "./redaction.js";
-import { runProcess } from "./process.js";
+import { extractCommandTimeoutInfo, runProcess } from "./process.js";
 import {
   DEFAULT_NO_PROXY,
   noProxyValue,
@@ -2138,6 +2138,7 @@ async function runNativeSource(
                 env: { ...env, ...extraEnv },
                 signal: commandSignal,
                 timeoutMs: 30 * 60_000,
+                stepName: `source_native_${operation}`,
                 input,
                 capture: false,
                 onOutput: (chunk) => {
@@ -2354,7 +2355,7 @@ async function runNativeSource(
           storedBefore?.source &&
           storedBefore.releaseDir !== current.releaseDir,
         );
-        const [teamhubState, nodeServicesState, webState, postgresState] =
+        const [teamhubState, nodeServicesState, webState] =
           await inspectNativeProcesses(current.root, [
             "teamhub",
             "node-services",
@@ -2366,10 +2367,12 @@ async function runNativeSource(
           nodeServicesState?.running ||
           webState?.running,
         );
-        const postgresWasRunning = Boolean(postgresState?.running);
-        // Mark before startup so a failed init/readiness step can stop a process
-        // it managed to create without touching a previously running cluster.
-        if (!postgresWasRunning) started.push("postgres");
+        const recordStarted = (name: NativeService) => {
+          if (!started.includes(name)) started.push(name);
+        };
+        // Record PostgreSQL for rollback strictly if startNativeProcess
+        // actually launches a brand-new lease in this run, never based on a
+        // speculative pre-check that could misclassify an already-running DB.
         const { legacyBackup } = await timed(
           "Preparing private PostgreSQL",
           () =>
@@ -2381,6 +2384,7 @@ async function runNativeSource(
               env,
               signal,
               onOutput: (chunk) => output.write(chunk),
+              onPostgresStarted: () => recordStarted("postgres"),
             }),
         );
         if (legacyBackup)
@@ -2406,13 +2410,12 @@ async function runNativeSource(
           if (voiceDeferred) return;
           const liveKit = voice && (await readLiveKitSettings(current.root));
           if (voice && liveKit) {
-            if (!(await inspectNativeProcess(current.root, "livekit")).running)
-              started.push("livekit");
             await startNativeLiveKit({
               root: current.root,
               executable: voice.livekit,
               settings: liveKit,
               signal,
+              onStarted: () => recordStarted("livekit"),
             });
           } else if (
             (await inspectNativeProcess(current.root, "livekit")).running
@@ -2423,8 +2426,7 @@ async function runNativeSource(
           const rustXNG =
             searchTools && (await readRustXNGSettings(current.root));
           if (searchTools && rustXNG) {
-            if (!(await inspectNativeProcess(current.root, "rustxng")).running)
-              started.push("rustxng");
+            let launchedThisRun = false;
             try {
               await startNativeRustXNG({
                 root: current.root,
@@ -2433,12 +2435,23 @@ async function runNativeSource(
                 settings: rustXNG,
                 proxyEnvSource: env,
                 signal,
+                onStarted: () => {
+                  launchedThisRun = true;
+                  recordStarted("rustxng");
+                },
               });
             } catch (error: unknown) {
               if (signal.aborted) throw error;
-              await stopNativeProcess(current.root, "rustxng").catch(
-                () => undefined,
-              );
+              // Clean up only if this run actually acquired a new RustXNG lease;
+              // never stop a pre-existing RustXNG on an indeterminate identity timeout
+              // or reused-process health probe failure.
+              if (launchedThisRun) {
+                await stopNativeProcess(current.root, "rustxng").catch(
+                  () => undefined,
+                );
+                const startedIndex = started.indexOf("rustxng");
+                if (startedIndex >= 0) started.splice(startedIndex, 1);
+              }
               searchTools = undefined;
               env = buildEnv();
               teamhubSettings = buildTeamhubSettings();
@@ -2694,26 +2707,34 @@ async function runNativeSource(
             }
           }
           const serviceNames = ["teamhub", "node-services", "web"] as const;
-          const states = await inspectNativeProcesses(
-            current.root,
-            serviceNames,
-          );
-          for (const [index, name] of serviceNames.entries()) {
-            if (
-              !states[index]!.running &&
-              !(preStopped && name === "node-services") &&
-              !(webPreStop && name === "web")
-            )
-              started.push(name);
-          }
+          const shouldTrackRollback = (
+            name: (typeof serviceNames)[number],
+          ): boolean =>
+            !(preStopped && name === "node-services") &&
+            !(webPreStop && name === "web");
           await finalizeServiceRegion();
-          // Settle every start before rollback so a supervisor still being
-          // spawned is recorded and can be stopped.
+          // Settle every start before rollback so only processes confirmed to
+          // have acquired a new lease in this run enter the rollback list.
           const results = await Promise.allSettled(
             serviceNames.map((name) =>
-              startNativeProcess(serviceOptions(name)),
+              startNativeProcess({
+                ...serviceOptions(name),
+                onStarted: () => {
+                  if (shouldTrackRollback(name)) recordStarted(name);
+                },
+              }),
             ),
           );
+          for (const [index, result] of results.entries()) {
+            const name = serviceNames[index]!;
+            if (
+              result.status === "fulfilled" &&
+              result.value?.launched === true &&
+              shouldTrackRollback(name)
+            ) {
+              recordStarted(name);
+            }
+          }
           const failed = results.find((result) => result.status === "rejected");
           if (failed) throw failed.reason;
           // Pre-provision the local owner directly in PostgreSQL while
@@ -3257,6 +3278,7 @@ async function runNativeSource(
     const interrupted =
       options.signal.aborted || Boolean(options.runtimeSignal?.aborted);
     const versionFailure = runtimeVersionFailure(error);
+    const timeoutInfo = extractCommandTimeoutInfo(error);
     // An abort nobody asked for has no cause of its own to show; name the
     // step instead of the bare "This operation was aborted".
     const unexplained =
@@ -3270,16 +3292,26 @@ async function runNativeSource(
               ? error.message
               : "Native source installation failed.",
           ));
-    if (error instanceof Error)
+    if (error instanceof Error) {
+      const timeoutTag = timeoutInfo
+        ? ` [substep=${timeoutInfo.substep} elapsed_ms=${timeoutInfo.elapsedMs}${
+            timeoutInfo.timeoutMs !== undefined
+              ? ` timeout_ms=${timeoutInfo.timeoutMs}`
+              : timeoutInfo.idleTimeoutMs !== undefined
+                ? ` idle_timeout_ms=${timeoutInfo.idleTimeoutMs}`
+                : ""
+          }]`
+        : "";
       emit({
         kind: "log",
         stage,
-        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}${
+        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}${timeoutTag}${
           error.cause instanceof Error
             ? ` (caused by ${error.cause.name}: ${error.cause.message})`
             : ""
         }\n`,
       });
+    }
     emit({ kind: "stage", stage, state: "failed", message: detail });
     return {
       code: interrupted ? 130 : 1,
@@ -3288,6 +3320,21 @@ async function runNativeSource(
       details: {
         code: versionFailure?.code ?? "NATIVE_SOURCE_INSTALLATION_FAILED",
         stage,
+        ...(timeoutInfo
+          ? {
+              causeCode: timeoutInfo.code,
+              substep: timeoutInfo.substep,
+              commandName: timeoutInfo.commandName,
+              elapsedMs: timeoutInfo.elapsedMs,
+              ...(timeoutInfo.timeoutMs !== undefined
+                ? { timeoutMs: timeoutInfo.timeoutMs }
+                : {}),
+              ...(timeoutInfo.idleTimeoutMs !== undefined
+                ? { idleTimeoutMs: timeoutInfo.idleTimeoutMs }
+                : {}),
+              retryable: true,
+            }
+          : {}),
         ...(instance ? { origin: instance.origin } : {}),
       },
     };
@@ -3725,6 +3772,7 @@ export async function switchNativeRelease(
             env: { ...baseEnv, ...migrateCmd.env },
             signal,
             timeoutMs: 10 * 60_000,
+            stepName: "release_migrate",
           },
         );
         if (code !== 0) {

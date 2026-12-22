@@ -555,12 +555,18 @@ func TestConcurrencyProbeDeployAuthAndFallbacks(t *testing.T) {
 			fileName string
 			recordID string
 			baseURL  string
+			wantAuth bool
 		}{
-			{name: "exact id", fileName: "other.json", recordID: testModel, baseURL: "http://127.0.0.1:1/v1"},
-			{name: "sanitized id", fileName: sanitizeModelFilename(testModel) + ".json", recordID: "", baseURL: "http://127.0.0.1:1/v1"},
-			{name: "base_url fallback", fileName: "by-url.json", recordID: "unrelated-id", baseURL: strings.ToUpper(server.URL) + "/v1/"},
+			{name: "exact id and normalized url", fileName: "other.json", recordID: testModel, baseURL: strings.ToUpper(server.URL) + "/v1/", wantAuth: true},
+			{name: "mismatched port rejected", fileName: "other.json", recordID: testModel, baseURL: "http://127.0.0.1:1/v1", wantAuth: false},
+			{name: "empty record id rejected", fileName: sanitizeModelFilename(testModel) + ".json", recordID: "", baseURL: server.URL + "/v1", wantAuth: false},
+			{name: "unrelated id on same url rejected", fileName: "by-url.json", recordID: "unrelated-id", baseURL: strings.ToUpper(server.URL) + "/v1/", wantAuth: false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				sawModelsAuth.Store(false)
+				mu.Lock()
+				sawChatModel = ""
+				mu.Unlock()
 				stateDir := t.TempDir()
 				deployDir := filepath.Join(t.TempDir(), "deploy")
 				writeRecord(t, stateDir, tc.fileName, tc.recordID, deployDir, endpointModel, tc.baseURL, secret)
@@ -569,17 +575,26 @@ func TestConcurrencyProbeDeployAuthAndFallbacks(t *testing.T) {
 				prober.cfg.promptWords = 16
 				prober.cfg.noiseAllowance = 500 * time.Millisecond
 				detected, measured := prober.probe(context.Background(), testModel, server.URL+"/v1", 2)
-				if detected != 2 || !measured {
-					t.Fatalf("probe = (%d, %t), want (2, true)", detected, measured)
-				}
-				if !sawModelsAuth.Load() {
-					t.Fatal("expected /models GET to receive Bearer token")
-				}
-				mu.Lock()
-				gotModel := sawChatModel
-				mu.Unlock()
-				if gotModel != endpointModel {
-					t.Fatalf("request model = %q, want %q", gotModel, endpointModel)
+				if tc.wantAuth {
+					if detected != 2 || !measured {
+						t.Fatalf("probe = (%d, %t), want (2, true)", detected, measured)
+					}
+					if !sawModelsAuth.Load() {
+						t.Fatal("expected /models GET to receive Bearer token")
+					}
+					mu.Lock()
+					gotModel := sawChatModel
+					mu.Unlock()
+					if gotModel != endpointModel {
+						t.Fatalf("request model = %q, want %q", gotModel, endpointModel)
+					}
+				} else {
+					if detected != 0 || measured {
+						t.Fatalf("mismatched binding probe = (%d, %t), want (0, false)", detected, measured)
+					}
+					if sawModelsAuth.Load() {
+						t.Fatal("mismatched binding must NOT send Bearer token")
+					}
 				}
 			})
 		}

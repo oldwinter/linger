@@ -205,7 +205,8 @@ export interface RunnerRunOperationRecord {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /** What queued the Run, when specified on the operation target. */
   readonly runKind?: RunKind;
   /** Effective reasoning effort configured on the operation start request. */
@@ -283,6 +284,9 @@ export interface RunnerGatewayOptions {
    * catalog recovery after a local account switch when a requested model is
    * missing from a stale catalog. */
   readonly antigravityModelRecoveryWaitMs?: number;
+  /** Maximum time Gateway waits for a post-welcome dsh_runtime diagnostics sync
+   * frame before reconciling retained DSH operations withheld from runner.hello. */
+  readonly postWelcomeDshSyncTimeoutMs?: number;
   /** How long disconnected per-runner cross-reconnect metadata is retained in memory (default 24h). */
   readonly runnerMetadataTtlMs?: number;
   /** Maximum per-runner cross-reconnect metadata entries retained in memory (default 10,000). */
@@ -328,7 +332,13 @@ export interface ConnectedRunner {
   readonly capabilities: ReadonlySet<RunnerCapability>;
   readonly connectionEpoch: number;
   readonly pendingOperations: readonly RunnerOperationState[];
-  readonly reportedActiveOperations: RunnerHello["active_operations"];
+  reportedActiveOperations: RunnerHello["active_operations"];
+  /** True while waiting for the Daemon's post-welcome dsh_runtime sync frame
+   * (carrying DSH diagnostics, active_operations, and agent_runners withheld
+   * from runner.hello) before declaring retained DSH operations lost. */
+  awaitingPostWelcomeDshSync?: boolean;
+  postWelcomeDshSyncTimer?: ReturnType<typeof setTimeout>;
+  deferredDshReconcileOperations?: Set<string>;
   readonly retiredOperationPreparations: Map<
     string,
     RetiredOperationPreparation
@@ -348,6 +358,10 @@ export interface ConnectedRunner {
   pendingDiagnosticsRefreshes?: number;
   /** Whether the Windows Computer reported a usable non-WSL Git Bash runtime post-welcome. */
   windowsGitBash: boolean;
+  /** Whether this Computer positively advertised dsh_extensions support post-welcome. */
+  dshExtensionsSupported: boolean;
+  /** Whether the Computer explicitly advertised `byok_display_name` post-welcome. */
+  byokDisplayNameSupported: boolean;
   /**
    * Registration snapshots sent on this connection whose receipt has not
    * arrived. A diagnostics change can send a new snapshot before the Daemon

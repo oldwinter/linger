@@ -1,0 +1,23 @@
+{
+  "readAloudLingerx": {
+    "browserPreferenceLabel": "单条回复朗读倍速",
+    "configureLocalVoiceLink": "配置本地语音",
+    "controlsRegionAria": "朗读播放控制",
+    "jumpToMessageAction": "定位到消息",
+    "nothingToReadToast": "这条回复没有可朗读的文字内容。",
+    "pauseAction": "暂停朗读",
+    "pausedLabel": "已暂停",
+    "playbackFailedToast": "暂时无法朗读这条回复。",
+    "preparingLabel": "准备朗读…",
+    "readAloudAction": "朗读",
+    "resumeAction": "继续朗读",
+    "sourceLocalVoice": "本地语音",
+    "sourceSystemVoice": "系统朗读",
+    "speedButtonAria": "朗读倍速 {rate}",
+    "speedButtonTitle": "切换朗读倍速（当前 {rate}）",
+    "stopAction": "停止朗读",
+    "stopReadingAction": "停止朗读",
+    "systemFallbackHint": "当前使用系统朗读",
+    "unavailableToast": "当前环境暂不支持朗读，可在语音设置中配置本地语音。"
+  }
+}

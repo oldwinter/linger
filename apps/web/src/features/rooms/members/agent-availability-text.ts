@@ -1,4 +1,8 @@
-import type { TeamHubTenantAgentAvailabilitySnapshot } from "@/features/teamhub/teamhub-types";
+import { formatEmptyCatalogDiagnostic } from "@/features/local-computer/runtime-diagnostics-lingerx";
+import type {
+  TeamHubLocalRuntimeType,
+  TeamHubTenantAgentAvailabilitySnapshot,
+} from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
@@ -7,6 +11,24 @@ import { agentInfoMessages } from "./agent-info.messages";
 
 type Availability = TeamHubTenantAgentAvailabilitySnapshot["availability"];
 type AvailabilityReason = NonNullable<Availability["reason"]>;
+
+export interface AvailabilityDiagnosticContext {
+  readonly error_code?: string;
+  readonly message?: string;
+  readonly runtime_type?: TeamHubLocalRuntimeType;
+  readonly status?: string;
+}
+
+export type ResolvedAvailabilitySummary =
+  | {
+      readonly kind: "empty_model_catalog";
+      readonly rawDiagnostic: string | undefined;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "standard";
+      readonly text: string;
+    };
 
 // TeamHub words the same states in English in `label` and the summary.
 const labels: Record<AvailabilityReason, Message<string>> = {
@@ -20,7 +42,8 @@ const labels: Record<AvailabilityReason, Message<string>> = {
   runtime_error: agentAvailabilityMessages.needsAttention,
 };
 
-// `runtime_error` keeps the Runtime's own diagnostic, as TeamHub sent it.
+// `runtime_error` keeps the Runtime's own diagnostic unless a recognized
+// empty-model-catalog diagnostic is localized on the client.
 const summaries: Partial<Record<AvailabilityReason, Message<string>>> = {
   authentication_required: agentAvailabilityMessages.authenticationRequired,
   waiting_for_computer: agentAvailabilityMessages.waitingForComputer,
@@ -58,12 +81,57 @@ export function availabilityLabel(
   return availability.label;
 }
 
-/** Why the Agent has its status, falling back to TeamHub's English summary. */
-export function availabilitySummary(
-  availability: Pick<Availability, "current_activity" | "reason">,
+/**
+ * Resolves why the Agent has its status, localizing recognized empty-model-
+ * catalog diagnostics while preserving the raw diagnostic for optional details.
+ */
+export function resolveAvailabilitySummary(
+  availability: Pick<Availability, "current_activity" | "reason"> &
+    Partial<Pick<Availability, "status">>,
   t: Translate,
-): string | undefined {
+  localRuntime?: AvailabilityDiagnosticContext,
+): ResolvedAvailabilitySummary | undefined {
   const reason = knownReason(availability.reason);
   const message = reason ? summaries[reason] : undefined;
-  return message ? t(message) : availability.current_activity?.summary;
+  if (message) {
+    return { kind: "standard", text: t(message) };
+  }
+  const rawSummary = availability.current_activity?.summary;
+  const isHealthyOrTransient =
+    availability.status === "online" ||
+    reason === "online" ||
+    reason === "reconnecting" ||
+    reason === "status_unavailable";
+  if (!isHealthyOrTransient) {
+    const emptyCatalog = formatEmptyCatalogDiagnostic(
+      {
+        availabilityReason: availability.reason,
+        errorCode: localRuntime?.error_code,
+        message: rawSummary ?? localRuntime?.message,
+        runtimeStatus:
+          localRuntime?.status ??
+          (availability.status === "error" ? "error" : undefined),
+        runtimeType: localRuntime?.runtime_type,
+      },
+      t,
+    );
+    if (emptyCatalog) {
+      return {
+        kind: "empty_model_catalog",
+        rawDiagnostic: emptyCatalog.rawDiagnostic,
+        text: emptyCatalog.message,
+      };
+    }
+  }
+  return rawSummary ? { kind: "standard", text: rawSummary } : undefined;
+}
+
+/** Why the Agent has its status, falling back to TeamHub's English summary. */
+export function availabilitySummary(
+  availability: Pick<Availability, "current_activity" | "reason"> &
+    Partial<Pick<Availability, "status">>,
+  t: Translate,
+  localRuntime?: AvailabilityDiagnosticContext,
+): string | undefined {
+  return resolveAvailabilitySummary(availability, t, localRuntime)?.text;
 }

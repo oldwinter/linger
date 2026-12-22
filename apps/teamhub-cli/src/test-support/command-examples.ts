@@ -545,6 +545,38 @@ export const commandExamples: Record<string, string[]> = {
     "local_omlx",
   ],
   models_magpie_restore: ["--reason", "Restore original configs"],
+  models_accel_get: [],
+  models_accel_set: ["--enabled", "true"],
+  models_multimodal_list: [],
+  models_multimodal_install: [
+    "lx-kokoro-v1.1-multi",
+    "--reason",
+    "Install TTS model",
+  ],
+  models_multimodal_remove: [
+    "lx-kokoro-v1.1-multi",
+    "--reason",
+    "Free disk space",
+  ],
+  models_custom_list: [],
+  models_custom_probe: ["BAAI/bge-m3-onnx", "--source", "huggingface"],
+  models_custom_install: [
+    "BAAI/bge-m3-onnx",
+    "--category",
+    "embedding",
+    "--reason",
+    "Add custom embedding model",
+  ],
+  models_custom_import: [
+    "/Users/demo/models/my-onnx",
+    "--category",
+    "embedding",
+  ],
+  models_custom_remove: [
+    "custom-baai-bge-m3-onnx",
+    "--reason",
+    "Remove custom model",
+  ],
   system_status: [],
   jury_guard: [],
   jury_run: [

@@ -10,7 +10,10 @@ import type {
 } from "./teamhub-types";
 
 export interface TeamHubAgentClient {
-  listTenantLocalComputers(tenantId: string): Promise<TeamHubLocalComputerPage>;
+  listTenantLocalComputers(
+    tenantId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<TeamHubLocalComputerPage>;
   listSystemModelRoutes(tenantId: string): Promise<TeamHubSystemModelRouteList>;
   putSystemModelRoute(
     tenantId: string,
@@ -25,10 +28,11 @@ export interface TeamHubAgentClient {
 
 export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
   return {
-    listTenantLocalComputers: async (tenantId) => {
+    listTenantLocalComputers: async (tenantId, options) => {
       const page = await teamHubData(
         api.GET("/v0/tenants/{tenantId}/local-computers", {
           params: { path: { tenantId } },
+          ...(options?.signal ? { signal: options.signal } : {}),
         }),
       );
       const items = Array.isArray(page?.items)
@@ -61,7 +65,8 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
                 runtime.type === "gemini" ||
                 runtime.type === "cursor" ||
                 runtime.type === "opencode" ||
-                runtime.type === "hermes"),
+                runtime.type === "hermes" ||
+                runtime.type === "dsh"),
           ),
         })),
       };

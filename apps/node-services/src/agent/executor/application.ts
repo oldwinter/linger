@@ -284,7 +284,8 @@ export interface AgentManagerApplicationOptions {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes",
+        | "hermes"
+        | "dsh",
     ) => boolean;
     readonly supportsSessionCompaction?: (
       computerId: string,
@@ -296,7 +297,8 @@ export interface AgentManagerApplicationOptions {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes",
+        | "hermes"
+        | "dsh",
     ) => boolean;
     readonly subscribeLocalComputerReady?: (
       listener: (computerId: string) => void,

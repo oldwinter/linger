@@ -44,6 +44,7 @@ export interface DaemonControlHttpResult {
 export interface DaemonControlRequestOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 export type DaemonControlRequester = (
@@ -322,13 +323,15 @@ export function createDaemonControlRequester(
             socketPath,
             path: requestPath,
             method,
-            headers:
-              bodyText.length > 0
+            headers: {
+              ...(options?.headers ?? {}),
+              ...(bodyText.length > 0
                 ? {
                     "Content-Type": "application/json",
                     "Content-Length": Buffer.byteLength(bodyText),
                   }
-                : {},
+                : {}),
+            },
           },
           (res) => {
             activeRes = res;

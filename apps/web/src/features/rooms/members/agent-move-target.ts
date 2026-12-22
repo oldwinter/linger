@@ -28,6 +28,7 @@ export const runtimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 };
 
 /** The full placement plus model an Agent moves to on another Local Computer. */

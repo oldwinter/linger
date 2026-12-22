@@ -2180,7 +2180,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       /** @enum {string} */
       surface:
         | "shell"
@@ -2402,7 +2403,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     AgentRuntimeSettingsSnapshot: {
       /** @constant */
       type: "local";
@@ -2467,6 +2469,11 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /** @description Where one Human's Another Me runs; background model calls for that Human run on this Computer. */
     AnotherMePlacement: {
@@ -3199,6 +3206,13 @@ export interface components {
       | "native_step"
       | "transcript_step"
       | "context_used";
+    /**
+     * @description Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+     * @enum {string}
+     */
+    AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
+    /** @enum {string} */
+    AgentRuntimeTruncatedReason: "max_tokens";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -3216,6 +3230,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
     };
     AgentRuntimeUsageUpdatedEvent: {
       /**
@@ -3234,6 +3256,7 @@ export interface components {
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage_source?: components["schemas"]["AgentRuntimeCumulativeUsageSource"];
       /** Format: int32 */
       request_count: number;
       /** Format: int32 */
@@ -3247,6 +3270,17 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
+      /** @description Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled. */
+      truncated_message_id?: string;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
@@ -3299,6 +3333,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics: {
         [key: string]: unknown;
@@ -3343,6 +3378,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics: {
         [key: string]: unknown;
@@ -3392,6 +3428,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics?: {
         [key: string]: unknown;
@@ -4178,6 +4215,11 @@ export interface components {
       keep_loaded_seconds: number;
       idle_remaining_seconds?: number | null;
       active_sessions: number;
+      /**
+       * @description Active voice activity detector reported by the live voice runtime when detected.
+       * @enum {string|null}
+       */
+      vad_detector?: "silero" | "rms_fallback" | "unknown" | null;
     };
     /**
      * @description Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.

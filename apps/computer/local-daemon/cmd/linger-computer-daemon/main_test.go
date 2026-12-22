@@ -433,6 +433,23 @@ func TestByokRuntimeCatalogsShapesCoexistingByokInLocalAndSubscriptionModes(t *t
 			}
 		})
 	}
+
+	// Custom BYOK display aliases returned by Pi must be preserved alongside local/subscription modes.
+	aliasedDiagnostics := []provider.RuntimeDiagnostic{{
+		Type: "pi",
+		Models: []provider.RuntimeModel{
+			{ID: "localmodels-lib-qwen3-4b/Qwen3-4B", Label: "Qwen3 4B", IsDefault: true},
+			{ID: "localmodels-byok/vendor/model", Label: "Team Primary DeepSeek"},
+		},
+	}}
+	aliasedGot := byokRuntimeCatalogs(aliasedDiagnostics, &localmodels.OverlayState{
+		Mode:         "local",
+		Runtime:      "pi",
+		RuntimeModel: "localmodels-lib-qwen3-4b/Qwen3-4B",
+	}, nil)
+	if gotLabel := aliasedGot[0].Models[1].Label; gotLabel != "Team Primary DeepSeek" {
+		t.Fatalf("custom BYOK display alias = %q, want %q", gotLabel, "Team Primary DeepSeek")
+	}
 }
 
 func TestResolveLocalModelsStateDirPrefersConfigThenEnvThenFallback(t *testing.T) {
@@ -3162,7 +3179,7 @@ func TestStartupDiscoverySplit(t *testing.T) {
 			preferred:    "pi",
 			enabled:      nil,
 			wantInitial:  []string{"pi"},
-			wantBackfill: []string{"codex", "claude", "antigravity", "gemini", "cursor", "opencode", "hermes"},
+			wantBackfill: []string{"codex", "claude", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"},
 		},
 		{
 			name:         "preferred pi with subset enabled",
@@ -3204,7 +3221,7 @@ func TestStartupDiscoverySplit(t *testing.T) {
 			preferred:    "codex",
 			enabled:      nil,
 			wantInitial:  []string{"codex"},
-			wantBackfill: []string{"claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"},
+			wantBackfill: []string{"claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

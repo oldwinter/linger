@@ -761,4 +761,87 @@ func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
 	if wireKV["kv_hit_ratio"] != 0.18 || wireKV["cumulative_kv_hit_ratio"] != 0.61 || wireKV["kv_degraded_reason"] != "prefix_eviction" {
 		t.Fatalf("model.responded missing KV fields when enabled: %v", wireKV)
 	}
+
+	// With supportsModelResponseTelemetry enabled, engine and native timing
+	// fields are also included, and omitted when the feature gate is off.
+	promptMs := 320.5
+	decodeMs := 2400.0
+	tps := 86.4
+	telemetryResponse := response
+	telemetryResponse.Engine = "llama.cpp"
+	telemetryResponse.PromptMs = &promptMs
+	telemetryResponse.DecodeMs = &decodeMs
+	telemetryResponse.TokensPerSecond = &tps
+
+	legacyTelemetryEvents := (&eventProjection{operationID: "op-tel-off"}).project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &telemetryResponse,
+	})
+	legacyWire := legacyTelemetryEvents[0].(map[string]any)
+	for _, key := range []string{"engine", "prompt_ms", "decode_ms", "tokens_per_second"} {
+		if _, exists := legacyWire[key]; exists {
+			t.Fatalf("legacy model.responded must omit %s when supportsModelResponseTelemetry is off: %v", key, legacyWire)
+		}
+	}
+
+	telProj := eventProjection{operationID: "op-tel-on", supportsModelResponseTelemetry: true}
+	telEvents := telProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &telemetryResponse,
+	})
+	wireTel := telEvents[0].(map[string]any)
+	if wireTel["engine"] != "llama.cpp" || wireTel["prompt_ms"] != 320.5 || wireTel["decode_ms"] != 2400.0 || wireTel["tokens_per_second"] != 86.4 || wireTel["kv_hit_ratio"] != 0.18 {
+		t.Fatalf("model.responded missing telemetry fields when enabled: %v", wireTel)
+	}
+}
+
+func TestEventProjectionGatesModelResponseTruncatedReason(t *testing.T) {
+	started := time.UnixMilli(20_000)
+	response := native.ModelResponse{
+		Model:           "localmodels-lib-qwen/Qwen3-14B",
+		StartedAt:       started,
+		FirstItemAt:     started.Add(200 * time.Millisecond),
+		Granularity:     native.GranularityDelta,
+		Usage:           native.TokenCount{Input: 240, Output: 4096},
+		Engine:          "llama.cpp",
+		TruncatedReason: native.TruncatedReasonMaxTokens,
+	}
+
+	// Telemetry negotiated, truncation NOT negotiated (Phase 1A Agent Service):
+	// truncated_reason must stay omitted while engine passes through.
+	phase1AProj := eventProjection{
+		operationID:                     "op-trunc-off",
+		supportsModelResponseTelemetry:  true,
+		supportsModelResponseTruncation: false,
+	}
+	phase1AEvents := phase1AProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	wireOff := phase1AEvents[0].(map[string]any)
+	if wireOff["engine"] != "llama.cpp" {
+		t.Fatalf("expected engine preserved when telemetry is enabled: %v", wireOff)
+	}
+	if _, exists := wireOff["truncated_reason"]; exists {
+		t.Fatalf("truncated_reason must be omitted when supportsModelResponseTruncation is off: %v", wireOff)
+	}
+
+	// Truncation negotiated: truncated_reason is emitted on model.responded.
+	truncProj := eventProjection{
+		operationID:                     "op-trunc-on",
+		supportsModelResponseTelemetry:  true,
+		supportsModelResponseTruncation: true,
+	}
+	truncEvents := truncProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	wireOn := truncEvents[0].(map[string]any)
+	if wireOn["truncated_reason"] != native.TruncatedReasonMaxTokens {
+		t.Fatalf("truncated_reason = %v, want %q", wireOn["truncated_reason"], native.TruncatedReasonMaxTokens)
+	}
 }

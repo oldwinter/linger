@@ -3,6 +3,7 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,36 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
+
+func isSymlinkLoopError(err error) bool {
+	return errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
+}
+
+// createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and
+// junction fallback semantics without ever removing a pre-existing entry.
+// os.Root.Symlink on Windows creates file symlinks for targets outside the
+// root, so Windows uses exclusive os.Symlink + junction creation instead.
+func createExclusiveDirectoryLinkInRoot(_ *os.Root, linkName, source, skillsDirPath string) error {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("Skill projection source is not a directory")
+	}
+	absolute, err := filepath.Abs(source)
+	if err != nil {
+		return err
+	}
+	destination := filepath.Join(skillsDirPath, linkName)
+	if linkErr := os.Symlink(absolute, destination); linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
+			return linkErr
+		}
+		return recoverProjectionLink(absolute, destination, true, linkErr)
+	}
+	return nil
+}
 
 // Native junction APIs preserve paths containing shell metacharacters.
 // Credentials use an atomic private copy when symlink privilege is absent.

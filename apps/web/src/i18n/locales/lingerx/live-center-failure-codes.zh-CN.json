@@ -1,0 +1,22 @@
+{
+  "liveCenterFailureCodesLingerx": {
+    "failureCodeAirgapCloudModelBlocked": "云端模型已拦截",
+    "failureCodeByokAuthenticationFailed": "BYOK 认证失败",
+    "failureCodeCleanupUnconfirmed": "清理未确认",
+    "failureCodeComputerUnavailable": "电脑不可用",
+    "failureCodeExecutionOutcomeUnknown": "执行结果未知",
+    "failureCodeLocalModelUnavailable": "本地模型不可用",
+    "failureCodeModelGatewayUnavailable": "模型网关不可用",
+    "failureCodeModelServiceError": "模型服务错误",
+    "failureCodeProtocolIncompatible": "协议不兼容",
+    "failureCodeProviderError": "供应商服务错误",
+    "failureCodeReplyNotSent": "回复未发送",
+    "failureCodeReplyUndelivered": "回复未送达",
+    "failureCodeResponseTooLarge": "响应过大",
+    "failureCodeSessionNotFound": "会话未找到",
+    "failureDistributionAriaItem": "{label} {count}",
+    "failureDistributionAriaSeparator": "、",
+    "failureDistributionAriaSummary": "近 7 天按错误码分组的失败运行分布：{summary}",
+    "failureDistributionSegmentTitle": "{label}：{count}（{code}）"
+  }
+}

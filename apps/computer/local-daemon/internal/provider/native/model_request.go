@@ -13,6 +13,10 @@ const (
 	GranularityItem  = "item"
 	GranularityBlock = "block"
 	GranularityDelta = "delta"
+
+	// TruncatedReasonMaxTokens reports that the model stopped because it hit
+	// the single-response output token limit (stopReason=length / max_tokens).
+	TruncatedReasonMaxTokens = "max_tokens"
 )
 
 // ModelResponse is one completed model request, reported once per native
@@ -38,6 +42,16 @@ type ModelResponse struct {
 	KVHitRatio           *float64
 	CumulativeKVHitRatio *float64
 	KVDegradedReason     string
+	// Engine, PromptMs, DecodeMs, and TokensPerSecond carry optional inference
+	// engine identity and native generation timings when observed.
+	Engine          string
+	PromptMs        *float64
+	DecodeMs        *float64
+	TokensPerSecond *float64
+	// TruncatedReason carries a canonical truncation cause (currently
+	// TruncatedReasonMaxTokens) when a non-error assistant reply stopped
+	// early at the output token limit while preserving visible text.
+	TruncatedReason string
 }
 
 // modelRequestClock derives each agent's request start and first item from

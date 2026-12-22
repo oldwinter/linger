@@ -96,7 +96,7 @@ describe("onboarding-lx local environment radar", () => {
     expect(snapshot.summary.defaultRoute).toBe("local");
   });
 
-  it("discovers all 8 harnesses, 5 local engines/Magpie, and verified install-audit concurrently", async () => {
+  it("discovers all 9 harnesses, 5 local engines/Magpie, and verified install-audit concurrently", async () => {
     const home = makeTempDir();
     const lingerHome = path.join(home, ".lingerx");
     const auditFile = defaultInstallAuditPath(lingerHome);
@@ -179,7 +179,7 @@ describe("onboarding-lx local environment radar", () => {
     expect(snapshot.harnesses.map((h) => h.id)).toEqual([
       ...ONBOARDING_LX_HARNESS_IDS,
     ]);
-    expect(snapshot.harnesses.filter((h) => h.authenticated)).toHaveLength(6);
+    expect(snapshot.harnesses.filter((h) => h.authenticated)).toHaveLength(7);
     expect(
       snapshot.harnesses.find((h) => h.id === "gemini")?.authenticated,
     ).toBe(true);
@@ -249,6 +249,68 @@ describe("onboarding-lx local environment radar", () => {
     expect(snapshot.harnesses.find((h) => h.id === "claude")).toMatchObject({
       installed: true,
       authenticated: true,
+      source: "fallback",
+    });
+  });
+
+  it("detects DeepSeek Harness bundled CLI on macOS and Windows with credentials", async () => {
+    const home = makeTempDir();
+    const emptyFetch: LoopbackFetch = vi.fn<LoopbackFetch>(async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+      text: async () => "",
+    }));
+
+    const macAppBinary =
+      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
+    const macCreds = path.join(home, ".dsh", ".credentials.yaml");
+    const macSnapshot = await scanLocalEnvironment({
+      platform: "darwin",
+      arch: "arm64",
+      totalMemoryBytes: 24 * GIB,
+      homeDir: home,
+      lingerHomeDir: path.join(home, ".lingerx"),
+      env: { PATH: "/empty/bin" },
+      fetchLoopback: emptyFetch,
+      fileExists: async (p) => p === macAppBinary || p === macCreds,
+      readTextFile: async () => null,
+      freeDiskBytes: async () => 80 * GIB,
+      httpTimeoutMs: 40,
+    });
+    expect(macSnapshot.harnesses.find((h) => h.id === "dsh")).toMatchObject({
+      id: "dsh",
+      label: "DeepSeek Harness",
+      installed: true,
+      authenticated: true,
+      executable: macAppBinary,
+      source: "fallback",
+    });
+
+    const winBinary =
+      "C:\\Users\\demo\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.exe";
+    const winSnapshot = await scanLocalEnvironment({
+      platform: "win32",
+      arch: "x64",
+      totalMemoryBytes: 24 * GIB,
+      homeDir: "C:\\Users\\demo",
+      lingerHomeDir: "C:\\Users\\demo\\.lingerx",
+      env: {
+        LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local",
+        PATH: "",
+      },
+      fetchLoopback: emptyFetch,
+      fileExists: async (p) => p === winBinary,
+      readTextFile: async () => null,
+      freeDiskBytes: async () => 80 * GIB,
+      httpTimeoutMs: 40,
+    });
+    expect(winSnapshot.harnesses.find((h) => h.id === "dsh")).toMatchObject({
+      id: "dsh",
+      label: "DeepSeek Harness",
+      installed: true,
+      authenticated: false,
+      executable: winBinary,
       source: "fallback",
     });
   });

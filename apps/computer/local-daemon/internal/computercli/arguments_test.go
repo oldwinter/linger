@@ -96,6 +96,7 @@ Options:
   --cursor-path <path>         Use this Cursor CLI executable
   --opencode-path <path>       Use this OpenCode executable
   --hermes-path <path>         Use this Hermes executable
+  --dsh-path <path>            Use this DeepSeek Harness executable
   --config <path>              Use another Computer config file
 `
 	if commandHelp["login"] != want {
@@ -176,18 +177,18 @@ func TestParsedCommandShapes(t *testing.T) {
 	}
 }
 
-func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) {
-	wantCheckPipeList := "codex|claude|pi|antigravity|gemini|cursor|opencode|hermes"
-	wantLoginPipeList := "codex|claude|antigravity|gemini|cursor|opencode|hermes"
+func TestBYORRuntimeHelpAndValidationMessagesListAllRuntimes(t *testing.T) {
+	wantCheckPipeList := "codex|claude|pi|antigravity|gemini|cursor|opencode|hermes|dsh"
+	wantLoginPipeList := "codex|claude|antigravity|gemini|cursor|opencode|hermes|dsh"
 	contains(t, commandHelp["runtime"], "runtime check ["+wantCheckPipeList+"]")
 	contains(t, commandHelp["runtime"], "runtime login <"+wantLoginPipeList+">")
 	contains(t, commandHelp["runtime check"], "runtime check ["+wantCheckPipeList+"]")
 	contains(t, commandHelp["runtime login"], "runtime login <"+wantLoginPipeList+">")
-	for _, flag := range []string{"--gemini-path", "--cursor-path", "--opencode-path", "--hermes-path"} {
+	for _, flag := range []string{"--gemini-path", "--cursor-path", "--opencode-path", "--hermes-path", "--dsh-path"} {
 		contains(t, commandHelp["runtime check"], flag)
 		contains(t, commandHelp["doctor"], flag)
 	}
-	for _, label := range []string{"Gemini CLI", "Cursor CLI", "OpenCode", "Hermes"} {
+	for _, label := range []string{"Gemini CLI", "Cursor CLI", "OpenCode", "Hermes", "DeepSeek Harness"} {
 		contains(t, generalHelp, label)
 		contains(t, commandHelp["runtime"], label)
 	}
@@ -202,15 +203,17 @@ func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) 
 		"--enabled-runtime", "cursor",
 		"--enabled-runtime", "opencode",
 		"--enabled-runtime", "hermes",
+		"--enabled-runtime", "dsh",
 		"--gemini-path", "bin/gemini",
 		"--cursor-path", "bin/cursor-agent",
 		"--opencode-path", "bin/opencode",
 		"--hermes-path", "bin/hermes",
+		"--dsh-path", "bin/dsh",
 	}, options)
 	if err != nil {
 		t.Fatalf("parse BYOR login args: %v", err)
 	}
-	if !reflect.DeepEqual(parsed.enabledRuntimes, []string{"gemini", "cursor", "opencode", "hermes"}) {
+	if !reflect.DeepEqual(parsed.enabledRuntimes, []string{"gemini", "cursor", "opencode", "hermes", "dsh"}) {
 		t.Fatalf("enabledRuntimes = %v", parsed.enabledRuntimes)
 	}
 	for runtimeType, rel := range map[string]string{
@@ -218,6 +221,7 @@ func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) 
 		"cursor":   "bin/cursor-agent",
 		"opencode": "bin/opencode",
 		"hermes":   "bin/hermes",
+		"dsh":      "bin/dsh",
 	} {
 		if parsed.runtimePaths[runtimeType] != filepath.Join(work, rel) {
 			t.Fatalf("runtimePaths[%q] = %q, want %q", runtimeType, parsed.runtimePaths[runtimeType], filepath.Join(work, rel))
@@ -227,16 +231,16 @@ func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) 
 	if _, err := parseArguments([]string{"login", "--enabled-runtime", "invalid"}, options); err == nil {
 		t.Fatal("invalid --enabled-runtime was accepted")
 	} else {
-		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes")
+		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, or dsh")
 	}
 
-	if types, err := readEnabledRuntimes([]any{"gemini", "cursor", "opencode", "hermes"}); err != nil || !reflect.DeepEqual(types, []string{"gemini", "cursor", "opencode", "hermes"}) {
+	if types, err := readEnabledRuntimes([]any{"gemini", "cursor", "opencode", "hermes", "dsh"}); err != nil || !reflect.DeepEqual(types, []string{"gemini", "cursor", "opencode", "hermes", "dsh"}) {
 		t.Fatalf("readEnabledRuntimes BYOR = %v, err=%v", types, err)
 	}
 	if _, err := readEnabledRuntimes([]any{"invalid"}); err == nil {
 		t.Fatal("readEnabledRuntimes accepted invalid runtime")
 	} else {
-		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes")
+		contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, dsh")
 	}
 
 	_, err = resolveUsableRuntimePaths(
@@ -247,5 +251,5 @@ func TestBYORRuntimeHelpAndValidationMessagesListAllEightRuntimes(t *testing.T) 
 	if err == nil {
 		t.Fatal("resolveUsableRuntimePaths accepted incompatible runtime")
 	}
-	contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes")
+	contains(t, err.Error(), "codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, dsh")
 }

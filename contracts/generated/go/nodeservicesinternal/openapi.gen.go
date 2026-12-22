@@ -1093,12 +1093,24 @@ const (
 	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
+	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
+	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
+	DshExtensionsRefreshMarket  LocalAiControlRequestAction = "dsh_extensions_refresh_market"
+	DshExtensionsSetEnabled     LocalAiControlRequestAction = "dsh_extensions_set_enabled"
+	DshExtensionsUninstall      LocalAiControlRequestAction = "dsh_extensions_uninstall"
+	DshSettingsGet              LocalAiControlRequestAction = "dsh_settings_get"
+	DshSettingsSet              LocalAiControlRequestAction = "dsh_settings_set"
 	FlushEnterpriseAudit        LocalAiControlRequestAction = "flush_enterprise_audit"
 	HardwareAccelGet            LocalAiControlRequestAction = "hardware_accel_get"
 	HardwareAccelSet            LocalAiControlRequestAction = "hardware_accel_set"
 	LocalBenchmarkCancel        LocalAiControlRequestAction = "local_benchmark_cancel"
 	LocalBenchmarkStart         LocalAiControlRequestAction = "local_benchmark_start"
 	LocalBenchmarkStatus        LocalAiControlRequestAction = "local_benchmark_status"
+	LocalCustomModelsInstall    LocalAiControlRequestAction = "local_custom_models_install"
+	LocalCustomModelsList       LocalAiControlRequestAction = "local_custom_models_list"
+	LocalCustomModelsProbe      LocalAiControlRequestAction = "local_custom_models_probe"
+	LocalCustomModelsRemove     LocalAiControlRequestAction = "local_custom_models_remove"
 	LocalGatewayModels          LocalAiControlRequestAction = "local_gateway_models"
 	LocalGatewayRestore         LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus          LocalAiControlRequestAction = "local_gateway_status"
@@ -1155,6 +1167,22 @@ func (e LocalAiControlRequestAction) Valid() bool {
 		return true
 	case AutoreviewUpsertRule:
 		return true
+	case DshExtensionsInstall:
+		return true
+	case DshExtensionsList:
+		return true
+	case DshExtensionsProbe:
+		return true
+	case DshExtensionsRefreshMarket:
+		return true
+	case DshExtensionsSetEnabled:
+		return true
+	case DshExtensionsUninstall:
+		return true
+	case DshSettingsGet:
+		return true
+	case DshSettingsSet:
+		return true
 	case FlushEnterpriseAudit:
 		return true
 	case HardwareAccelGet:
@@ -1166,6 +1194,14 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalBenchmarkStart:
 		return true
 	case LocalBenchmarkStatus:
+		return true
+	case LocalCustomModelsInstall:
+		return true
+	case LocalCustomModelsList:
+		return true
+	case LocalCustomModelsProbe:
+		return true
+	case LocalCustomModelsRemove:
 		return true
 	case LocalGatewayModels:
 		return true
@@ -1601,6 +1637,7 @@ const (
 	LocalSkillPackageArchiveRuntimeClaude      LocalSkillPackageArchiveRuntimeType = "claude"
 	LocalSkillPackageArchiveRuntimeCodex       LocalSkillPackageArchiveRuntimeType = "codex"
 	LocalSkillPackageArchiveRuntimeCursor      LocalSkillPackageArchiveRuntimeType = "cursor"
+	LocalSkillPackageArchiveRuntimeDsh         LocalSkillPackageArchiveRuntimeType = "dsh"
 	LocalSkillPackageArchiveRuntimeGemini      LocalSkillPackageArchiveRuntimeType = "gemini"
 	LocalSkillPackageArchiveRuntimeHermes      LocalSkillPackageArchiveRuntimeType = "hermes"
 	LocalSkillPackageArchiveRuntimeOpencode    LocalSkillPackageArchiveRuntimeType = "opencode"
@@ -1617,6 +1654,8 @@ func (e LocalSkillPackageArchiveRuntimeType) Valid() bool {
 	case LocalSkillPackageArchiveRuntimeCodex:
 		return true
 	case LocalSkillPackageArchiveRuntimeCursor:
+		return true
+	case LocalSkillPackageArchiveRuntimeDsh:
 		return true
 	case LocalSkillPackageArchiveRuntimeGemini:
 		return true
@@ -1637,6 +1676,7 @@ const (
 	LocalSkillPackageCommandRuntimeClaude      LocalSkillPackageCommandRequestRuntimeType = "claude"
 	LocalSkillPackageCommandRuntimeCodex       LocalSkillPackageCommandRequestRuntimeType = "codex"
 	LocalSkillPackageCommandRuntimeCursor      LocalSkillPackageCommandRequestRuntimeType = "cursor"
+	LocalSkillPackageCommandRuntimeDsh         LocalSkillPackageCommandRequestRuntimeType = "dsh"
 	LocalSkillPackageCommandRuntimeGemini      LocalSkillPackageCommandRequestRuntimeType = "gemini"
 	LocalSkillPackageCommandRuntimeHermes      LocalSkillPackageCommandRequestRuntimeType = "hermes"
 	LocalSkillPackageCommandRuntimeOpencode    LocalSkillPackageCommandRequestRuntimeType = "opencode"
@@ -1653,6 +1693,8 @@ func (e LocalSkillPackageCommandRequestRuntimeType) Valid() bool {
 	case LocalSkillPackageCommandRuntimeCodex:
 		return true
 	case LocalSkillPackageCommandRuntimeCursor:
+		return true
+	case LocalSkillPackageCommandRuntimeDsh:
 		return true
 	case LocalSkillPackageCommandRuntimeGemini:
 		return true
@@ -1673,6 +1715,7 @@ const (
 	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
 	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
 	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeDsh         LocalSkillScanRuntimeType = "dsh"
 	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
 	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
 	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
@@ -1689,6 +1732,8 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 	case LocalSkillScanRuntimeCodex:
 		return true
 	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeDsh:
 		return true
 	case LocalSkillScanRuntimeGemini:
 		return true
@@ -1709,6 +1754,7 @@ const (
 	LocalSkillScanCommandRuntimeClaude      LocalSkillScanCommandRequestRuntimeType = "claude"
 	LocalSkillScanCommandRuntimeCodex       LocalSkillScanCommandRequestRuntimeType = "codex"
 	LocalSkillScanCommandRuntimeCursor      LocalSkillScanCommandRequestRuntimeType = "cursor"
+	LocalSkillScanCommandRuntimeDsh         LocalSkillScanCommandRequestRuntimeType = "dsh"
 	LocalSkillScanCommandRuntimeGemini      LocalSkillScanCommandRequestRuntimeType = "gemini"
 	LocalSkillScanCommandRuntimeHermes      LocalSkillScanCommandRequestRuntimeType = "hermes"
 	LocalSkillScanCommandRuntimeOpencode    LocalSkillScanCommandRequestRuntimeType = "opencode"
@@ -1725,6 +1771,8 @@ func (e LocalSkillScanCommandRequestRuntimeType) Valid() bool {
 	case LocalSkillScanCommandRuntimeCodex:
 		return true
 	case LocalSkillScanCommandRuntimeCursor:
+		return true
+	case LocalSkillScanCommandRuntimeDsh:
 		return true
 	case LocalSkillScanCommandRuntimeGemini:
 		return true
@@ -2327,6 +2375,7 @@ const (
 	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
 	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
 	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeDsh         ModelSourceRuntime = "dsh"
 	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
 	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
 	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
@@ -2343,6 +2392,8 @@ func (e ModelSourceRuntime) Valid() bool {
 	case ModelSourceRuntimeCodex:
 		return true
 	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeDsh:
 		return true
 	case ModelSourceRuntimeGemini:
 		return true
@@ -3343,6 +3394,9 @@ type ByokInput struct {
 	BaseUrl       string  `json:"base_url"`
 	ContextWindow *int    `json:"context_window,omitempty"`
 
+	// DisplayName Optional user-defined alias for UI display only; upstream requests always send model_id.
+	DisplayName *string `json:"display_name,omitempty"`
+
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint ByokUrlPath `json:"endpoint"`
 	ModelId  string      `json:"model_id"`
@@ -3403,6 +3457,9 @@ type ByokSummary struct {
 	BaseUrl       *string `json:"base_url,omitempty"`
 	Configured    bool    `json:"configured"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+
+	// DisplayName Optional user-defined alias for UI display only; empty when unset.
+	DisplayName *string `json:"display_name,omitempty"`
 
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint *ByokUrlPath `json:"endpoint,omitempty"`
@@ -4778,6 +4835,9 @@ type ModelSourceRuntime string
 type ModelSourceStatus struct {
 	// Byok Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
 	Byok ByokSummary `json:"byok"`
+
+	// ByokDisplayNameSupported Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe.
+	ByokDisplayNameSupported *bool `json:"byok_display_name_supported,omitempty"`
 
 	// DirectPi True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated.
 	DirectPi   *bool   `json:"direct_pi,omitempty"`

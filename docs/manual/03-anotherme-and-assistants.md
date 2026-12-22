@@ -6,7 +6,7 @@ LingerX 以你的个人总协调者 **Another Me** 为核心，配合可按场�
 
 **Another Me** 是 LingerX 中专属于你的首席个人智能体，拥有与普通专职助手不同的全局协调能力：
 
-- **默认首选入口**：每次打开 LingerX（尚无上次停留房间记录时）都会直接进入你与 Another Me 的私聊房间；桌面的 **Quick Ask / Dispatch** 以及微信、iMessage 等外部通道也均直接桥接到 Another Me。
+- **默认首选入口与 9 渠道统一旁聊树**：每次打开 LingerX（尚无上次停留房间记录时）都会直接进入你与 Another Me 的私聊房间；桌面的 **Quick Ask / Dispatch** 以及微信、iMessage、Telegram、Discord、飞书/Lark、Slack、钉钉、Matrix、Mattermost 全部 9 个外部个人 IM 渠道均直接桥接到 Another Me，并在左侧栏统一融入 Another Me 节点下的旁聊树中按最近活跃度混排。
 - **跨源记忆与个人 Wiki**：读取并整合你授权接入的邮件、日历、Slack、会议记录、文档与对话，每晚将重要事实、偏好与决策沉淀为个人 Wiki 实体图谱，让工作区中的其他助手都能检索到最新背景。
 - **主动感知与静默时段（Quiet Hours）**：主动跟进截止日期、日程变更与关键回复，在非紧急事务上保持克制，并在夜间静默时段只记录不打扰。
 - **团队编排与任务委派**：面对复杂任务时，Another Me 可以调动现有专职助手或新建缺失角色，编写共享的 `team.md` 协同方案，将耗时工作委派到后台子任务，同时保持前台与你的对话流畅响应。
@@ -89,16 +89,23 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 ### SkillsHub与本地Skill一键导入
 
-前往 **Settings › Skills**（`/t/:tenantId/settings/skills`）或在任意助手右侧栏打开 **Skills** 子标签页，可集中管理平台内置 Skill（Platform library）、工作区 Skill 与本机导入的自定义 Skill：
+前往 **Settings › 扩展 › Skills**（`/t/:tenantId/settings/skills`）或在任意助手右侧栏打开 **Skills** 子标签页，可集中管理平台内置 Skill（Platform library）、工作区 Skill 与本机导入的自定义 Skill：
 
 - **一键导入与独立清单生命周期**：支持直接编写新的 `SKILL.md`、上传 Skill 包或从本机目录一键导入独立 Skill 清单（支持 Preview 渲染视图与 Source 源码视图切换）；编辑共享 Skill 时会为你创建并绑定私有版本，不改动原共享版本。
 - **按助手绑定与聊天内 `/skill` 预览**：在助手 **Skills** 面板或 Skills Hub 中可逐个开关、绑定或移除（变更于下一次运行生效）；在聊天流中点击 `/skill` 芯片可打开只读详情弹窗预览版本与指令说明（本机继承的 Skill 可一键跳转至对应助手的 Skills 抽屉查看）。
 
+### 工作区共享MCP与工具扩展中心
+
+设置侧栏现将 **MCP**、**Skills** 与 **工具** 统一收纳在 **扩展（Extensions）** 分组下：
+
+- **工作区共享 MCP Hub（`/t/:tenantId/settings/mcp`）**：提供 **工作区共享（Workspace shared）** 与 **按 Agent 配置（By Agent）** 两个视图。你可以在工作区层添加 `Streamable HTTP`、`SSE` 或受控本地 `Stdio` MCP 服务器，开启共享继承的助手会自动获得这些能力，无需逐个重复配置；删除共享服务器会立即撤销所有继承助手的代理路由。外部 MCP 强制要求 `https://`，API Key 与令牌必须填入加密请求头或 **Bearer 令牌** 字段（拒绝写入 URL 查询参数或启动参数）；企业模式下遵循组织安全策略（全局禁用或白名单限制）。
+- **「工具」二级子菜单栏（`/t/:tenantId/settings/tools/*`）**：以二级侧栏集中承载 7 项真实工具能力——**电脑操作**（`computer-use`：macOS 权限体检、已授权桌面应用、屏幕指聊与实时操作接管）、**浏览器**（`browser`：Chrome 扩展连接、隔离浏览器与已授权登录网站撤销）、**网络搜索**（`web-search`：密钥引擎、本地免费多引擎兜底与公网网页读取兜底）、**本地知识库**（`knowledge-vaults`）、**界面组件**（`ui-widgets`：活面板/置顶卡片与核心模块/Labs 双向同步开关）、**连接器与 Webhook**（`connectors`：OAuth 应用集成、Google 直连 OAuth、服务商密钥与入站 Webhook）以及**凭据金库**（`credential-vault`：仅桌面端，通过操作系统钥匙串加密保存工具登录凭据）。
+
 ## 本地知识库与ObsidianVault零拷贝挂载
 
-前往 **Settings › Knowledge Vaults**（`/t/:tenantId/settings/knowledge-vaults`），或在任意助手详情页的 **Local Knowledge Vaults** 区块中，可将本机现有的 **Obsidian Vault** 或普通 **Markdown 文件夹** 零拷贝挂载为资源型知识源：
+前往 **Settings › 扩展 › 工具 › 本地知识库**（`/t/:tenantId/settings/tools/knowledge-vaults`，旧书签 `/t/:tenantId/settings/knowledge-vaults` 会自动跳转），或在任意助手详情页的 **Local Knowledge Vaults** 区块中，可将本机现有的 **Obsidian Vault** 或普通 **Markdown 文件夹** 零拷贝挂载为资源型知识源：
 
-- **零拷贝原地索引**：LingerX 直接读取本地目录并在自身私有缓存中建立本地 SQLite FTS5 全文索引（支持中英文检索、Obsidian `[[wikilink]]` 双向链接与 `#tag` 标签统计），**绝不向你的 Vault 目录写入任何隐藏索引文件，也不会把原始笔记复制到远端服务端**。
+- **零拷贝原地索引与内置零配置文档解析**：LingerX 直接读取本地目录并在自身私有缓存中建立本地 SQLite FTS5 全文索引（支持中英文检索、Obsidian `[[wikilink]]` 双向链接与 `#tag` 标签统计），**绝不向你的 Vault 目录写入任何隐藏索引文件，也不会把原始笔记复制到远端服务端**。同时内置自动文档解析管线，无需外部密钥即可提取 **PDF 文本层、Office（`.docx` / `.xlsx` / `.pptx`）、Markdown、HTML、邮件、SVG 与压缩包** 中的文本（纯图片扫描 PDF 当前不启用 OCR）。
 - **权限策略可控（默认严格只读）**：
   - **Read-only（默认推荐）**：助手仅可检索与引用，无法改动 Vault 中的任何文件；
   - **Controlled inbox write（受控收件箱写入）**：按需为单个 Vault 开放追加写入权限，且严格限定在指定的相对子目录内（如 `Inbox/LingerX`）。
@@ -133,6 +140,10 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 自动化的 **Run history** 会区分 `succeeded`、`failed`、`canceled`、`skipped precheck`、`skipped overlap`、`skipped missed grace`、`skipped closed` 和 `quiet no change` 等结果，并显示折叠的后续事件数。默认采用安静更新策略，只有状态有变化时才发布；需要每次更新时可关闭 `Quiet`。无变化巡检后，界面会以低调的 **安静巡检轨迹胶囊（Quiet patrol trace pill）** 呈现最近一次核查时间（极简模式显示 `Quietly checked {time} · All clear`，专家模式附带自动化名称与总数；若外部事件源异常则提示 `Source needs check`），且极简模式的自动化详情抽屉已完整展示全部事件监听规则。结果可以回到原房间、线程，或通过受支持的外部目标（例如 `channel:<id>`、`linear:<issue>`）投递，Air-Gapped 或未授权的目标会明确标为阻断。
 
+### 选中页面区域自动化设置预览
+
+在 **Automations** 页面新增 **Selected page region（选中页面区域）** 只读设置预览：你可以在受控页面预览中点选目标区域或填写 CSS 选择器，预览文本或数值抽取结果与前后快照差异（页面其他无关区域的变化会自动忽略），设置复检频率（每 10 / 30 / 60 分钟）与“无变化时保持静默”，点击 **Set up scheduled rechecks** 直接带入现有定时自动化编辑器。该预览本身只读，不会在后台持久化抓取网页。
+
 ### 从示范到 Skill 与自动化
 
 在聊天输入框的加号菜单、自动化页面或隔离浏览器预览中选择 **Show Assistant How**，可录制一次操作并生成可编辑的 Skill 卡片。录制最长 10 分钟，麦克风默认关闭，密码、验证码、令牌和凭证会替换为占位符。确认步骤、成功标准、失败回退和必须人工审批的动作后，可先用无副作用的样例试跑，再跳转到 Automations 编辑器。录制不会自动提交表单、付款或发送外部消息。
@@ -147,7 +158,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 ### 群聊、线程与多智能体团队（`team.md`）
 
 - 点击创建群聊即可邀请多位专职助手（以及团队成员）进入同一个 **Group Room**，通过 `@` 提及唤醒特定助手发言或接力处理；支持在群聊中使用 **`@everyone`** 路由提及，并可在群聊内开启独立的 **Side Chat 线程** 推进支线讨论。
-- 房间内的 **Collaboration（协同）** 面板与 `team.md` 协议文件，可让参与同一任务的多个助手共享同一份目标、分工与交接约定。
+- 房间内的 **Collaboration（协同）** 面板除 `team.md` 协议文件外，新增 **工作流（Workflow）** 标签页：可为当前房间在本地保存**可复用的多助手工作流模板**——逐步骤指定负责助手、输入与输出约定、前置依赖（自动校验并拒绝循环依赖）、仅传递选定产物以及是否要求人工确认后才派发；发起前必须先 **预览数据流（Preview data flow）**，运行中支持暂停、继续、取消、步骤确认与失败步重试（原有审批卡片仍保留在 Tasks 中，预览界面不会代为批准）。
 - 重要结论可右键 **Pin（置顶消息）**，集中沉淀在房间顶部的置顶栏中，方便随时查阅；支持表情回应（Reactions）、消息转发以及只读分享历史链接（`/shared-room-history`）。
 
 ### 后台任务委派、审批卡片与连接器权限边界
@@ -166,8 +177,19 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - **协作文档（Room Documents）**：房间内内置基于 BlockNote + Yjs 的实时富文本文档，支持你与多个助手协同编辑、查看版本历史与行内评论；全部文档统一归集在 **Library**（`/t/:tenantId/library`）。
 - **Living Wiki 与置顶卡片（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱（Wiki 与 Pinned Live Cards 采用更清爽的扁平视觉层级），支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
 - **Personal Pulse（`/t/:tenantId/moments`、`ideas`、`goals`）**：基于本机多源信号（Personal Wiki、对话、文档、会议、Pocket Notes 与自动化）提供 **Moments（晨间/午间/晚间私密简报与关键要点）**、**Ideas（一键蒸馏本地信号火花）** 与 **Goals（目标契约版本、进度与信号匹配度推荐）**，现已完成中文停用词识别与全套简体中文本地化。
-- **语音会议与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
+- **语音会议、按转写编辑音频与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；在会议记录阅读页还支持**按转写文本直接编辑会议音频**——勾选、调序或移除带时间戳的发言片段，在线 **试听选区（Preview selection）** 后 **导出本地剪辑（Export local cut）**，原始录音与转写记录保持完整不变。零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
+- **本地个人资料复习卡（Profile review cards）**：在 Wiki 或 Library 文档页面选中任意段落即可创建私密复习卡（集中管理页 `/t/:tenantId/library/review-cards`），支持 **问答（Question and answer）** 与 **挖空（Cloze）** 两种卡片、`Again / Hard / Good / Easy` 间隔复习评分（支持撤销评分）、暂停/隐藏以及 **Check sources** 原文变更提醒；所有卡片仅存本机浏览器，不发送至任何外部服务。
+- **本地证据决策草稿（Decision drafts）**：在对话或文档中选中文本片段点击 **构建决策表（Build decision table）**，即可在本地整理带来源引用编号的对比决策表——自定义选项、指标权重（0–100 分，支持越高越好/越低越好、最低分与硬性约束检查）及证据类型（实测 / 主观 / 未知；缺失值保持未知不拉偏加权均分，平分保持未决由你拍板），支持保存本地草稿与快照，全程零外发。
 - **记忆可控（Memory）**：你可以在 **Library** 查看每日/每周记忆总结，并通过工作区管理或 CLI（`teamhub memory forget`）移除不再希望保留的记忆条目。
+
+### Library批量管理与回收站
+
+**Library**（`/t/:tenantId/library`）现已支持完整的文件批量整理与安全回收流程：
+
+- **大文件排序与快捷筛选**：列表支持按体积从大到小排序（**Sort by largest**），并提供 **大文件（>5 MB）**、**助手产出** 与 **未关联文档** 三项快捷筛选，方便迅速定位占用空间的文件。
+- **批量操作与非空文件夹递归删除**：支持多选文档与文件夹执行批量移动或移入回收站（每批上限 200 项自动分批提交），并支持对**非空文件夹执行递归删除**（自动归并嵌套选区，防重复操作）。
+- **8 秒一键撤销与回收站物理清理**：删除文档后底部会弹出 **8 秒一键撤销（Undo）** 提示；已删除文档先进入 **回收站（Trash）** 抽屉，可随时单个或批量恢复，也可勾选永久删除或点击 **清空回收站** 触发后端物理对象垃圾回收，真正释放本地磁盘空间（若清空确认期间回收站内容发生变动，系统会自动中止清理并刷新最新清单要求二次确认）。
+- **直达统一存储管理**：点击 Library 顶栏的 **存储管理（Storage）** 按钮，可直接跳转到 **Settings › System › 存储与文件**（详见 [04 · 上下文占用与运行态监控](./04-local-models-and-privacy.md#上下文占用与运行态监控)）。
 
 ### 知识来源、冲突记忆与离线分享
 

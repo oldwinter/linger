@@ -1142,6 +1142,276 @@ describe("TeamHub Runtime status publisher", () => {
     });
     expect(retried && "last_usage_source" in retried).toBe(false);
   });
+
+  it("serializes reply telemetry fields and degrades cleanly on older strictJSON TeamHub", async () => {
+    const modernTeamHub = createClientFixture();
+    const modernSession = await createRuntimeStatusPublisher({
+      client: modernTeamHub.client,
+    }).open(validOpenInput());
+    const richUpdate = {
+      type: "usage.updated" as const,
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      granularity: "delta" as const,
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_400,
+      respondedAtUnixMs: 4_200,
+      lastUsage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 284 },
+      lastUsageSource: "native_step" as const,
+      cumulativeUsage: {
+        input: 180,
+        cacheRead: 820,
+        cacheWrite: 0,
+        output: 284,
+      },
+      cumulativeUsageSource: "usage" as const,
+      requestCount: 1,
+      toolCount: 0,
+      toolErrorCount: 0,
+      toolTotalMs: 0,
+      kvHitRatio: 0.82,
+      cumulativeKvHitRatio: 0.82,
+      engine: "llama.cpp",
+      isLocal: true,
+      promptMs: 380,
+      decodeMs: 3287,
+      tokensPerSecond: 86.4,
+      final: true,
+      steps: [
+        {
+          sequence: 1,
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          granularity: "delta" as const,
+          startedAtUnixMs: 1_000,
+          firstItemAtUnixMs: 1_400,
+          respondedAtUnixMs: 4_200,
+          usage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 284 },
+          kvHitRatio: 0.82,
+          cumulativeKvHitRatio: 0.82,
+          engine: "llama.cpp",
+          promptMs: 380,
+          decodeMs: 3287,
+          tokensPerSecond: 86.4,
+        },
+      ],
+    };
+    await modernSession.publish([richUpdate]);
+    expect(modernTeamHub.offers.at(-1)?.event).toMatchObject({
+      type: "usage.updated",
+      cumulative_usage_source: "usage",
+      engine: "llama.cpp",
+      is_local: true,
+      prompt_ms: 380,
+      decode_ms: 3287,
+      tokens_per_second: 86.4,
+      steps: [
+        {
+          sequence: 1,
+          engine: "llama.cpp",
+          prompt_ms: 380,
+          decode_ms: 3287,
+          tokens_per_second: 86.4,
+        },
+      ],
+    });
+
+    // Older TeamHub rejecting unknown reply-telemetry fields receives stripped
+    // usage.updated while keeping last_usage_source and core counters intact.
+    const olderTeamHub = createClientFixture((offered) => {
+      if (
+        offered.event.type === "usage.updated" &&
+        ("cumulative_usage_source" in offered.event ||
+          "engine" in offered.event ||
+          "is_local" in offered.event ||
+          "decode_ms" in offered.event ||
+          "tokens_per_second" in offered.event ||
+          "prompt_ms" in offered.event)
+      ) {
+        throw Object.assign(new Error("unknown field decode_ms"), {
+          status: 400,
+        });
+      }
+    });
+    const olderSession = await createRuntimeStatusPublisher({
+      client: olderTeamHub.client,
+    }).open(validOpenInput());
+    await expect(olderSession.publish([richUpdate])).resolves.toBeUndefined();
+    const retried = olderTeamHub.offers.at(-1)?.event;
+    expect(retried).toMatchObject({
+      type: "usage.updated",
+      last_usage_source: "native_step",
+      request_count: 1,
+    });
+    expect(retried && "cumulative_usage_source" in retried).toBe(false);
+    expect(retried && "engine" in retried).toBe(false);
+    expect(retried && "decode_ms" in retried).toBe(false);
+    expect(retried && "tokens_per_second" in retried).toBe(false);
+    expect(retried && "is_local" in retried).toBe(false);
+
+    // Out-of-range optional telemetry floats (e.g. 1e308 / Infinity) omit only
+    // the malformed metric instead of throwing and dropping the entire event.
+    const overflowClient = createClientFixture();
+    const overflowSession = await createRuntimeStatusPublisher({
+      client: overflowClient.client,
+    }).open(validOpenInput());
+    await expect(
+      overflowSession.publish([
+        {
+          ...richUpdate,
+          tokensPerSecond: 1e308,
+          decodeMs: Number.POSITIVE_INFINITY,
+          steps: [
+            {
+              ...richUpdate.steps[0]!,
+              tokensPerSecond: Number.POSITIVE_INFINITY,
+            },
+          ],
+        },
+      ]),
+    ).resolves.toBeUndefined();
+    const offeredOverflow = overflowClient.offers.at(-1)?.event;
+    expect(offeredOverflow).toMatchObject({
+      type: "usage.updated",
+      request_count: 1,
+      engine: "llama.cpp",
+    });
+    expect(offeredOverflow && "tokens_per_second" in offeredOverflow).toBe(
+      false,
+    );
+    expect(offeredOverflow && "decode_ms" in offeredOverflow).toBe(false);
+  });
+
+  it("publishes truncated_reason on usage.updated and downgrades only truncated_reason for legacy strictJSON TeamHub while preserving Phase 1A telemetry", async () => {
+    const truncatedUpdate = {
+      type: "usage.updated" as const,
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      granularity: "delta" as const,
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_300,
+      respondedAtUnixMs: 4_500,
+      lastUsage: { input: 200, cacheRead: 600, cacheWrite: 0, output: 2048 },
+      lastUsageSource: "native_step" as const,
+      cumulativeUsage: {
+        input: 200,
+        cacheRead: 600,
+        cacheWrite: 0,
+        output: 2048,
+      },
+      cumulativeUsageSource: "usage" as const,
+      requestCount: 1,
+      toolCount: 0,
+      toolErrorCount: 0,
+      toolTotalMs: 0,
+      engine: "llama.cpp",
+      isLocal: true,
+      decodeMs: 3_200,
+      tokensPerSecond: 64,
+      truncatedReason: "max_tokens" as const,
+      truncatedMessageId: "msg_partial_9",
+      final: true,
+      steps: [
+        {
+          sequence: 1,
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          granularity: "delta" as const,
+          startedAtUnixMs: 1_000,
+          firstItemAtUnixMs: 1_300,
+          respondedAtUnixMs: 4_500,
+          usage: { input: 200, cacheRead: 600, cacheWrite: 0, output: 2048 },
+          engine: "llama.cpp",
+          decodeMs: 3_200,
+          tokensPerSecond: 64,
+          truncatedReason: "max_tokens" as const,
+        },
+      ],
+    };
+
+    // Modern TeamHub accepts truncated_reason on both top-level and step payloads.
+    const modern = createClientFixture();
+    const modernSession = await createRuntimeStatusPublisher({
+      client: modern.client,
+    }).open(validOpenInput());
+    await expect(
+      modernSession.publish([truncatedUpdate]),
+    ).resolves.toBeUndefined();
+    const modernEvent = modern.offers.at(-1)?.event;
+    expect(modernEvent).toMatchObject({
+      type: "usage.updated",
+      engine: "llama.cpp",
+      truncated_reason: "max_tokens",
+      truncated_message_id: "msg_partial_9",
+      steps: [{ sequence: 1, truncated_reason: "max_tokens" }],
+    });
+
+    // Phase 1A TeamHub (knows engine/decode_ms/tokens_per_second, rejects unknown truncated_reason/truncated_message_id via strictJSON HTTP 400):
+    // strips ONLY truncation fields while preserving all Phase 1A telemetry fields.
+    const phase1ATeamHub = createClientFixture((offered) => {
+      const ev = offered.event;
+      if (
+        ev.type === "usage.updated" &&
+        ("truncated_reason" in ev ||
+          "truncated_message_id" in ev ||
+          (Array.isArray(ev.steps) &&
+            ev.steps.some((step) => "truncated_reason" in step)))
+      ) {
+        throw Object.assign(new Error("unknown field truncated_reason"), {
+          status: 400,
+        });
+      }
+    });
+    const phase1ASession = await createRuntimeStatusPublisher({
+      client: phase1ATeamHub.client,
+    }).open(validOpenInput());
+    await expect(
+      phase1ASession.publish([truncatedUpdate]),
+    ).resolves.toBeUndefined();
+    const downgradedPhase1A = phase1ATeamHub.offers.at(-1)?.event;
+    expect(downgradedPhase1A).toMatchObject({
+      type: "usage.updated",
+      engine: "llama.cpp",
+      is_local: true,
+      decode_ms: 3_200,
+      tokens_per_second: 64,
+    });
+    expect(downgradedPhase1A && "truncated_reason" in downgradedPhase1A).toBe(
+      false,
+    );
+    expect(
+      downgradedPhase1A && "truncated_message_id" in downgradedPhase1A,
+    ).toBe(false);
+    if (
+      downgradedPhase1A &&
+      downgradedPhase1A.type === "usage.updated" &&
+      Array.isArray(downgradedPhase1A.steps)
+    ) {
+      expect("truncated_reason" in downgradedPhase1A.steps[0]!).toBe(false);
+      expect(downgradedPhase1A.steps[0]).toMatchObject({
+        engine: "llama.cpp",
+        decode_ms: 3_200,
+      });
+    }
+
+    // Invalid truncated_reason value is dropped safely before hitting TeamHub.
+    const { log, logger } = createTestLogger();
+    const strictClient = createClientFixture();
+    const strictSession = await createRuntimeStatusPublisher({
+      client: strictClient.client,
+      logger,
+    }).open(validOpenInput());
+    await strictSession.publish([
+      {
+        ...truncatedUpdate,
+        truncatedReason: "unknown_reason" as unknown as "max_tokens",
+      },
+    ]);
+    expect(
+      strictClient.offers.some((entry) => entry.event.type === "usage.updated"),
+    ).toBe(false);
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "runtime_status.update_invalid",
+      expect.objectContaining({ eventType: "usage.updated" }),
+    );
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

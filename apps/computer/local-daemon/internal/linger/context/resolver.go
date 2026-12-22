@@ -240,7 +240,11 @@ type ExecutionResolver struct {
 	// Worktrees provisions isolated Git worktrees for native Agent Tasks
 	// requesting worktree_isolation.
 	Worktrees *worktree.Manager
-	Views     interface {
+	// ValidateVisibleWorkspace optionally validates and ensures a Context
+	// View's bound user-visible assistant workspace directory is safe (no
+	// symlink/reparse escape) before setting it as OperationSpec.WorkingDirectory.
+	ValidateVisibleWorkspace func(dir string) error
+	Views                    interface {
 		ValidatedView(context.Context, string, json.RawMessage) (ViewRecord, error)
 	}
 	// goos overrides runtime.GOOS in tests.
@@ -339,6 +343,22 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			}
 		}
 	}
+	visibleWorkspaceUsed := ""
+	if worktreeBinding == nil && strings.TrimSpace(view.VisibleWorkspacePath) != "" {
+		candidate := filepath.Clean(strings.TrimSpace(view.VisibleWorkspacePath))
+		if r.ValidateVisibleWorkspace != nil {
+			if err := r.ValidateVisibleWorkspace(candidate); err != nil {
+				return provider.OperationSpec{}, fmt.Errorf("validate assistant visible workspace: %w", err)
+			}
+		} else {
+			info, statErr := os.Lstat(candidate)
+			if statErr != nil || !realDirectory(info) {
+				return provider.OperationSpec{}, errors.New("assistant visible workspace is unavailable or unsafe")
+			}
+		}
+		workingDirectory = candidate
+		visibleWorkspaceUsed = candidate
+	}
 	if request.Runtime.Type != command.RuntimeType {
 		return provider.OperationSpec{}, errors.New("semantic Runtime does not match Operation identity")
 	}
@@ -355,6 +375,14 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	resumeSessionID := request.Session.threadID()
 	if resumeSessionID == "" {
 		resumeSessionID = request.Session.SessionID
+	}
+	// Self-named ACP/thread runtimes (codex, antigravity, gemini, cursor,
+	// opencode, hermes, dsh) create their own native session on first turn.
+	// Never pass an unmaterialized synthetic sessionId (lingerMaterialized=false)
+	// as a ResumeSessionID to session/resume.
+	if command.RuntimeType != "claude" && command.RuntimeType != "pi" && !request.Session.materialized() &&
+		request.Session.ThreadID == "" && (request.Session.ThreadIDCamel == nil || *request.Session.ThreadIDCamel == "") {
+		resumeSessionID = ""
 	}
 	if request.RunContext.ResumeAfterYield && resumeSessionID == "" {
 		return provider.OperationSpec{}, errors.New("a yielded Run requires its native session identity")
@@ -450,10 +478,15 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			}
 		}
 	}
-	// Strip any untrusted LINGER_CLI_NODE_PATH, LINGER_TOOLS_NODE_PATH, or
-	// LINGER_WEB_ACCESS_CONFIG before binding locally configured Daemon paths.
+	// Strip any untrusted LINGER_CLI_NODE_PATH, LINGER_TOOLS_NODE_PATH,
+	// LINGER_WEB_ACCESS_CONFIG, LINGER_ASSISTANT_WORKSPACE, or
+	// LINGER_CONTEXT_WORKSPACE before binding locally configured Daemon paths.
 	for name := range spec.Environment {
-		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") || strings.EqualFold(name, "LINGER_WEB_ACCESS_CONFIG") {
+		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") ||
+			strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") ||
+			strings.EqualFold(name, "LINGER_WEB_ACCESS_CONFIG") ||
+			strings.EqualFold(name, "LINGER_ASSISTANT_WORKSPACE") ||
+			strings.EqualFold(name, "LINGER_CONTEXT_WORKSPACE") {
 			delete(spec.Environment, name)
 		}
 	}
@@ -473,6 +506,12 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		}
 		spec.Environment["LINGER_WORKTREE_PATH"] = worktreeBinding.Path
 		spec.Environment["LINGER_WORKTREE_BRANCH"] = worktreeBinding.Branch
+		spec.Environment["LINGER_CONTEXT_WORKSPACE"] = view.WorkspacePath
+	} else if visibleWorkspaceUsed != "" {
+		if spec.Environment == nil {
+			spec.Environment = make(map[string]string)
+		}
+		spec.Environment["LINGER_ASSISTANT_WORKSPACE"] = visibleWorkspaceUsed
 		spec.Environment["LINGER_CONTEXT_WORKSPACE"] = view.WorkspacePath
 	}
 	configuration := filepath.Join(view.WorkspacePath, ".teamhub", "cli", "config.json")
@@ -721,7 +760,9 @@ func (s semanticSession) threadID() string {
 	if s.ThreadIDCamel != nil {
 		threadID = *s.ThreadIDCamel
 	}
-	return firstNonEmpty(s.ThreadID, threadID, s.SessionID, s.SessionIDCamel)
+	// Prefer canonical camelCase threadId, while remaining backward compatible
+	// with historical snake_case thread_id checkpoints.
+	return firstNonEmpty(threadID, s.ThreadID, s.SessionID, s.SessionIDCamel)
 }
 func (s semanticSession) materialized() bool {
 	return s.LingerMaterialized == nil || *s.LingerMaterialized

@@ -3,6 +3,7 @@
 package privatefs
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -137,5 +138,15 @@ func OpenLog(path string) (*os.File, error) { return openWrite(path, false) }
 
 // ReplaceFile atomically moves source onto destination.
 func ReplaceFile(source, destination string) error {
+	return ReplaceFileContext(context.Background(), source, destination)
+}
+
+// ReplaceFileContext checks ctx immediately before atomically replacing destination.
+func ReplaceFileContext(ctx context.Context, source, destination string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	return os.Rename(source, destination)
 }

@@ -96,6 +96,7 @@ export type ServiceFeature =
   | "local_models_kit_auto_update"
   | "local_models_engine_upgrade"
   | "byok_concurrency"
+  | "byok_display_name"
   | "local_gateway_v1"
   | "model_invoke_delta"
   | "antigravity_model_source"
@@ -110,7 +111,11 @@ export type ServiceFeature =
   | "runtime_identity_diagnostics"
   | "runtime_health"
   | "host_memory_pressure_policy"
-  | "compaction_token_details";
+  | "compaction_token_details"
+  | "dsh_runtime"
+  | "model_response_telemetry"
+  | "dsh_extensions"
+  | "model_response_truncation";
 export type JsonValue =
   | null
   | boolean
@@ -152,7 +157,8 @@ export type CapabilitySkillsScan = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   kind: "skills_scan";
 };
 export type Timestamp = string;
@@ -170,7 +176,8 @@ export type CapabilitySkillsPackage = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   skill_name: string;
   expected_package_sha256?: string;
 };
@@ -368,7 +375,8 @@ export type CapabilityModelSource = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   local_model_id?: LocalModelId;
   byok?: ByokConfigInput;
 };
@@ -419,8 +427,20 @@ export type LocalAiControlAction =
   | "local_media_models"
   | "local_media_manage"
   | "local_ocr"
+  | "local_custom_models_list"
+  | "local_custom_models_probe"
+  | "local_custom_models_install"
+  | "local_custom_models_remove"
   | "hardware_accel_get"
   | "hardware_accel_set"
+  | "dsh_settings_get"
+  | "dsh_settings_set"
+  | "dsh_extensions_list"
+  | "dsh_extensions_set_enabled"
+  | "dsh_extensions_install"
+  | "dsh_extensions_uninstall"
+  | "dsh_extensions_probe"
+  | "dsh_extensions_refresh_market"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -764,7 +784,8 @@ export type OperationIdentity = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
 };
 export type OperationStart = OperationScope & {
   type: "operation.start";
@@ -792,7 +813,8 @@ export type OperationStart = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   host_access?: "trusted";
   request: RuntimeOperationRequest;
 };
@@ -889,7 +911,7 @@ export type DaemonToAgentEnvelope =
   | ComputerToolResult;
 /**
  * @minItems 1
- * @maxItems 8
+ * @maxItems 9
  */
 export type RuntimeDiagnostics =
   | [RuntimeDiagnostic]
@@ -921,6 +943,17 @@ export type RuntimeDiagnostics =
       RuntimeDiagnostic,
     ]
   | [
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+    ]
+  | [
+      RuntimeDiagnostic,
       RuntimeDiagnostic,
       RuntimeDiagnostic,
       RuntimeDiagnostic,
@@ -997,7 +1030,8 @@ export type ActiveOperation = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   kind: "run.start";
   last_emitted_seq: NonNegativeInteger;
   last_acked_seq: NonNegativeInteger;
@@ -1209,7 +1243,8 @@ export type CapabilitySkillsScanned = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * @maxItems 256
    */
@@ -1240,7 +1275,8 @@ export type CapabilitySkillsPackaged = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   skill_name: string;
   description: string;
   package_sha256: string;
@@ -2090,6 +2126,14 @@ export type RunEvent =
         id: Id;
         parent_call_id?: Id;
       };
+      engine?: string;
+      prompt_ms?: number;
+      decode_ms?: number;
+      tokens_per_second?: number;
+      kv_hit_ratio?: number;
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
+      truncated_reason?: "max_tokens";
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";
@@ -2176,6 +2220,7 @@ export type RunUsage = [
       | "cursor"
       | "opencode"
       | "hermes"
+      | "dsh"
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
@@ -2204,6 +2249,7 @@ export type RunUsage = [
       | "cursor"
       | "opencode"
       | "hermes"
+      | "dsh"
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
@@ -2307,7 +2353,8 @@ export interface RuntimeRegistrationObservation {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   status: "online" | "offline" | "unavailable";
   revision: PositiveInteger;
   capabilities: Id[];
@@ -2335,7 +2382,8 @@ export interface RuntimeConfig {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   model?: string;
   reasoning_effort?: ReasoningEffort;
 }
@@ -2391,6 +2439,10 @@ export interface ByokConfigInput {
   protocol: ByokProtocol;
   api_key?: string;
   model_id?: string;
+  /**
+   * Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; omitted uses automatic concurrency.
@@ -2448,7 +2500,8 @@ export interface ProviderPrepare {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   execution_context_key: ExecutionContextKey;
   runtime_instance_id: ExecutionContextKey;
   context_view_ref: ContextViewRef;
@@ -2483,7 +2536,8 @@ export interface SessionCompact {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   execution_context_key: ExecutionContextKey;
   instructions?: string;
   kind: "session_compact";
@@ -2509,7 +2563,8 @@ export interface ModelInvoke {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * Explicit provider model to run on this Runtime. Omitted leaves selection to the Runtime's own default; sent only to a Computer release that decodes it.
    */
@@ -2549,6 +2604,14 @@ export interface ModelInvoke {
    * Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.
    */
   queue_wait_ms?: number;
+  /**
+   * Optional explicit sampling temperature in [0.0, 2.0] for local and compatible Runtimes. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.
+   */
+  temperature?: number;
+  /**
+   * Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.
+   */
+  max_tokens?: number;
 }
 export interface ModelInvokeFile {
   path: string;
@@ -2581,7 +2644,8 @@ export interface PreviousRuntimeSession {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   session_id: string;
 }
 export interface AgentInput {
@@ -2718,6 +2782,7 @@ export interface RunnerHello {
     | "cursor"
     | "opencode"
     | "hermes"
+    | "dsh"
   )[];
   runtime_diagnostics: RuntimeDiagnostics;
   capabilities: RunnerCapability[];
@@ -2734,7 +2799,8 @@ export interface RuntimeDiagnostic {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   status:
     | "not_installed"
     | "authentication_required"
@@ -2919,6 +2985,10 @@ export interface RunnerHeartbeat {
    */
   host_ram_available_bytes?: number;
   host_memory_pressure_policy?: HostMemoryPressurePolicy;
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
 }
 /**
  * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
@@ -2972,6 +3042,22 @@ export interface RunnerRuntimeDiagnostics {
    * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
    */
   windows_git_bash?: boolean;
+  /**
+   * Active Operations withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
+   */
+  active_operations?: ActiveOperation[];
+  /**
+   * Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
+   */
+  agent_runners?: AgentRunnerSnapshot[];
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
+  /**
+   * Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.
+   */
+  byok_display_name?: boolean;
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.
@@ -4007,6 +4093,7 @@ export interface LocalSpeechRuntime {
   keep_loaded_seconds: number;
   idle_remaining_seconds?: number;
   active_sessions: NonNegativeInteger;
+  vad_detector?: "silero" | "rms_fallback" | "unknown";
 }
 export interface LocalSpeechModel {
   id: LocalSpeechModelId;
@@ -4597,7 +4684,8 @@ export interface ModelSourceStatus {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * After apply, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default.
    */
@@ -4623,6 +4711,10 @@ export interface ByokSummary {
   path?: ByokUrlPath;
   endpoint?: ByokUrlPath;
   model_id?: string;
+  /**
+   * Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.
@@ -5441,7 +5533,8 @@ export interface RuntimeExecutionFailure {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   runtime_version?: string;
   detail?: string;
   quota_resets_at?: string;
