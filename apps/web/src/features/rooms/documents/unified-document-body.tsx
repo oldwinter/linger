@@ -148,6 +148,26 @@ export function UnifiedDocumentBody({
           documentTitle={knowledgeTitle}
           knownVersion={currentVersion}
           onRequestLintFix={onRequestLintFix}
+          onVersionSaved={(savedVersion) => {
+            model.queryClient.setQueryData<TeamHubDocument>(
+              documentQueryKey(tenantId, document.id),
+              (previous) =>
+                previous
+                  ? {
+                      ...previous,
+                      current_version: {
+                        id: savedVersion.id,
+                        sha256: savedVersion.sha256,
+                        version_number: savedVersion.version_number,
+                      },
+                      updated_at: savedVersion.created_at,
+                    }
+                  : previous,
+            );
+            void model.queryClient.invalidateQueries({
+              queryKey: myDocumentTreeQueryKey(tenantId),
+            });
+          }}
           pageResource={wikiPath}
         />
       ) : session && document && actor ? (

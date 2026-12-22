@@ -19,6 +19,11 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
+import {
+  MarkdownPreviewEditorLoader,
+  type MarkdownEditorLeaveGuard,
+} from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-editor-loader";
+import { saveMarkdownDocumentVersion } from "@/features/library/markdown-preview-editor-lingerx/markdown-version-save";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
@@ -60,21 +65,25 @@ export type DocumentPreviewTarget = Pick<
 >;
 
 export function ArtifactPreviewSurface({
+  document: fullDocument,
   documentActions,
   fullScreen,
   knownVersion,
   node,
   onClose,
+  onVersionSaved,
   openDocumentHref,
   onToggleFullScreen,
   variant = "default",
   versionId: requestedVersionId,
 }: {
+  document?: TeamHubDocument;
   documentActions?: RoomDocumentMenuActions;
   fullScreen?: boolean;
   knownVersion?: TeamHubDocumentVersion;
   node: DocumentPreviewTarget;
   onClose?: () => void;
+  onVersionSaved?: (version: TeamHubDocumentVersion) => void;
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
   variant?: "default" | "sidebar";
@@ -86,11 +95,35 @@ export function ArtifactPreviewSurface({
   const [error, setError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const activeTransferRef = useRef<AbortController | null>(null);
+  const leaveGuardRef = useRef<MarkdownEditorLeaveGuard | null>(null);
+  const lastSavedRef = useRef<{
+    readonly documentId: string;
+    readonly markdown: string;
+    readonly version: TeamHubDocumentVersion;
+  } | null>(null);
   const documentId = node.id;
   const versionId = requestedVersionId ?? node.current_version?.id;
   const displayName = preview?.version.filename ?? node.title;
 
   useEffect(() => {
+    const saved = lastSavedRef.current;
+    if (
+      saved &&
+      saved.documentId === documentId &&
+      saved.version.id === versionId
+    ) {
+      setPreview((current) =>
+        current
+          ? {
+              ...current,
+              textContent: saved.markdown,
+              version: saved.version,
+            }
+          : current,
+      );
+      return;
+    }
+
     let active = true;
     let disposePreview: () => void = () => undefined;
     const controller = new AbortController();
@@ -191,11 +224,66 @@ export function ArtifactPreviewSurface({
       ? (effectiveDownloadState.errorMessage ?? t(m.downloadFailed))
       : null;
 
-  function close() {
+  function performClose() {
     activeTransferRef.current?.abort();
     effectiveOnCancel?.();
     onClose?.();
   }
+
+  function close() {
+    if (leaveGuardRef.current?.hasUnsavedChanges()) {
+      leaveGuardRef.current.requestLeave(performClose);
+      return;
+    }
+    performClose();
+  }
+
+  const isWikiPage =
+    Array.isArray(fullDocument?.from) &&
+    fullDocument.from.some((source) => source?.binding_kind === "wiki_page");
+  const canEditMarkdownPreview =
+    Boolean(preview) &&
+    preview?.decision.kind === "markdown" &&
+    !isHistoricalVersion &&
+    Boolean(fullDocument) &&
+    !isWikiPage &&
+    fullDocument?.status === "active" &&
+    Boolean(fullDocument?.capabilities?.write) &&
+    fullDocument?.format === "markdown" &&
+    Boolean(preview?.version.id ?? versionId);
+
+  const handleSaveMarkdown = async (nextMarkdown: string) => {
+    const expectedCurrentVersionId =
+      lastSavedRef.current?.documentId === documentId
+        ? lastSavedRef.current.version.id
+        : (preview?.version.id ?? versionId);
+    if (!expectedCurrentVersionId || !fullDocument) {
+      throw new Error(translate(m.noPublishedVersion));
+    }
+    const savedVersion = await saveMarkdownDocumentVersion({
+      client,
+      documentId,
+      expectedCurrentVersionId,
+      filename: resolvedFilename,
+      markdown: nextMarkdown,
+      representationFormat: fullDocument.format,
+    });
+    lastSavedRef.current = {
+      documentId,
+      markdown: nextMarkdown,
+      version: savedVersion,
+    };
+    setPreview((current) =>
+      current
+        ? {
+            ...current,
+            textContent: nextMarkdown,
+            version: savedVersion,
+          }
+        : current,
+    );
+    onVersionSaved?.(savedVersion);
+  };
 
   return (
     <section className="group/artifact relative flex h-full w-full flex-col overflow-hidden bg-app-surface">
@@ -257,7 +345,10 @@ export function ArtifactPreviewSurface({
       {!error && preview ? (
         <PreviewSessionExpiryNotice
           expiresAt={preview.expiresAt}
-          onRefresh={() => setLoadAttempt((attempt) => attempt + 1)}
+          onRefresh={() => {
+            lastSavedRef.current = null;
+            setLoadAttempt((attempt) => attempt + 1);
+          }}
         />
       ) : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -315,6 +406,15 @@ export function ArtifactPreviewSurface({
               filename={preview.version.filename}
               onCancelDownload={effectiveOnCancel}
               onDownload={effectiveOnDownload}
+            />
+          ) : canEditMarkdownPreview ? (
+            <MarkdownPreviewEditorLoader
+              ariaLabel={preview.version.filename}
+              assetBaseUrl={preview.previewUrl}
+              initialMarkdown={preview.textContent ?? ""}
+              leaveGuardRef={leaveGuardRef}
+              onSave={handleSaveMarkdown}
+              resetKey={documentId}
             />
           ) : (
             <ArtifactContentRendererLoader

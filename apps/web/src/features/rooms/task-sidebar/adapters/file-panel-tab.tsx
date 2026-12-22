@@ -11,7 +11,7 @@ import type {
   TeamHubDocumentVersion,
 } from "@/features/teamhub/teamhub-types";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
-import { documentQueryOptions } from "../../room-queries";
+import { documentQueryKey, documentQueryOptions } from "../../room-queries";
 import { PanelLoading } from "../panel-loading";
 import { sidePanelMessages } from "../side-panel.messages";
 import { documentDetailPath } from "../../files/document-detail-routes";
@@ -148,6 +148,7 @@ export function FilePanelTab({
   versionId?: string;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const queryClient = useQueryClient();
   const documentHref = documentDetailPath({
     documentId: document.id,
     tenantId: document.tenant_id,
@@ -178,8 +179,26 @@ export function FilePanelTab({
     >
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <ArtifactPreviewSurface
+          document={document}
           node={document}
           knownVersion={knownVersion}
+          onVersionSaved={(savedVersion) => {
+            queryClient.setQueryData<TeamHubDocument>(
+              documentQueryKey(document.tenant_id, document.id),
+              (previous) =>
+                previous
+                  ? {
+                      ...previous,
+                      current_version: {
+                        id: savedVersion.id,
+                        sha256: savedVersion.sha256,
+                        version_number: savedVersion.version_number,
+                      },
+                      updated_at: savedVersion.created_at,
+                    }
+                  : previous,
+            );
+          }}
           openDocumentHref={documentHref}
           variant="sidebar"
           versionId={versionId}

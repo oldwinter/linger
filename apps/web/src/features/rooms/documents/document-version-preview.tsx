@@ -11,6 +11,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { documentFileName } from "@/features/library/document-display-name";
+import { MarkdownPreviewEditorLoader } from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-editor-loader";
+import { saveMarkdownDocumentVersion } from "@/features/library/markdown-preview-editor-lingerx/markdown-version-save";
 import { resolveWikiPageReference } from "@/features/wiki/wiki-document-links";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -60,6 +62,7 @@ export function DocumentVersionPreview({
   documentTitle,
   knownVersion,
   onRequestLintFix,
+  onVersionSaved,
   pageResource,
 }: {
   client: TeamHubClient;
@@ -67,6 +70,7 @@ export function DocumentVersionPreview({
   documentTitle?: string;
   knownVersion?: TeamHubDocumentVersion;
   onRequestLintFix?: ArtifactContentRendererLoaderProps["onRequestLintFix"];
+  onVersionSaved?: (version: TeamHubDocumentVersion) => void;
   pageResource?: string;
 }) {
   const t = useT();
@@ -75,6 +79,11 @@ export function DocumentVersionPreview({
   const [preview, setPreview] = useState<LoadedDocumentPreview | null>(null);
   const [downloading, setDownloading] = useState(false);
   const transferRef = useRef<AbortController | null>(null);
+  const lastSavedRef = useRef<{
+    readonly documentId: string;
+    readonly markdown: string;
+    readonly version: TeamHubDocumentVersion;
+  } | null>(null);
   const versionId = document.current_version?.id;
   const previewFilename =
     preview?.version.filename ?? documentFileName(document);
@@ -93,6 +102,24 @@ export function DocumentVersionPreview({
   );
 
   useEffect(() => {
+    const saved = lastSavedRef.current;
+    if (
+      saved &&
+      saved.documentId === document.id &&
+      saved.version.id === versionId
+    ) {
+      setPreview((current) =>
+        current
+          ? {
+              ...current,
+              textContent: saved.markdown,
+              version: saved.version,
+            }
+          : current,
+      );
+      return;
+    }
+
     const controller = new AbortController();
     let active = true;
     let dispose: () => void = () => undefined;
@@ -256,11 +283,56 @@ export function DocumentVersionPreview({
       </div>
     );
   }
+  const activeVersionId = preview.version.id ?? versionId;
+  const canEditMarkdownPreview =
+    preview.decision.kind === "markdown" &&
+    !wikiPage &&
+    document.status === "active" &&
+    Boolean(document.capabilities?.write) &&
+    document.format === "markdown" &&
+    Boolean(activeVersionId);
+
+  const handleSaveMarkdown = async (nextMarkdown: string) => {
+    const expectedCurrentVersionId =
+      lastSavedRef.current?.documentId === document.id
+        ? lastSavedRef.current.version.id
+        : activeVersionId;
+    if (!expectedCurrentVersionId) {
+      throw new Error(translate(m.noPublishedVersion));
+    }
+    const savedVersion = await saveMarkdownDocumentVersion({
+      client,
+      documentId: document.id,
+      expectedCurrentVersionId,
+      filename: previewFilename,
+      markdown: nextMarkdown,
+      representationFormat: document.format,
+    });
+    lastSavedRef.current = {
+      documentId: document.id,
+      markdown: nextMarkdown,
+      version: savedVersion,
+    };
+    setPreview((current) =>
+      current
+        ? {
+            ...current,
+            textContent: nextMarkdown,
+            version: savedVersion,
+          }
+        : current,
+    );
+    onVersionSaved?.(savedVersion);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-document-version-preview>
       <PreviewSessionExpiryNotice
         expiresAt={preview.expiresAt}
-        onRefresh={() => setAttempt((value) => value + 1)}
+        onRefresh={() => {
+          lastSavedRef.current = null;
+          setAttempt((value) => value + 1);
+        }}
       />
       <ArtifactReadingViewport
         position={
@@ -269,28 +341,39 @@ export function DocumentVersionPreview({
             : undefined
         }
       >
-        <ArtifactContentRendererLoader
-          blob={preview.blob}
-          documentTitle={documentTitle}
-          filename={previewFilename}
-          kind={preview.decision.kind}
-          mediaType={resolveArtifactPreviewMediaType(
-            previewFilename,
-            preview.version.media_type,
-          )}
-          objectUrl={preview.objectUrl}
-          onError={setError}
-          onRequestLintFix={onRequestLintFix}
-          pageResource={
-            pageResource ?? (wikiPage ? (pageKey ?? document.title) : undefined)
-          }
-          previewUrl={preview.previewUrl}
-          presentation={wikiPage ? "knowledge" : "default"}
-          resolveLink={wikiPage ? resolveLink : undefined}
-          sourceSizeBytes={preview.sourceSizeBytes ?? preview.blob?.size}
-          readingPosition={preview.readingPosition}
-          textContent={preview.textContent}
-        />
+        {canEditMarkdownPreview ? (
+          <MarkdownPreviewEditorLoader
+            ariaLabel={previewFilename}
+            assetBaseUrl={preview.previewUrl}
+            initialMarkdown={preview.textContent ?? ""}
+            onSave={handleSaveMarkdown}
+            resetKey={document.id}
+          />
+        ) : (
+          <ArtifactContentRendererLoader
+            blob={preview.blob}
+            documentTitle={documentTitle}
+            filename={previewFilename}
+            kind={preview.decision.kind}
+            mediaType={resolveArtifactPreviewMediaType(
+              previewFilename,
+              preview.version.media_type,
+            )}
+            objectUrl={preview.objectUrl}
+            onError={setError}
+            onRequestLintFix={onRequestLintFix}
+            pageResource={
+              pageResource ??
+              (wikiPage ? (pageKey ?? document.title) : undefined)
+            }
+            previewUrl={preview.previewUrl}
+            presentation={wikiPage ? "knowledge" : "default"}
+            resolveLink={wikiPage ? resolveLink : undefined}
+            sourceSizeBytes={preview.sourceSizeBytes ?? preview.blob?.size}
+            readingPosition={preview.readingPosition}
+            textContent={preview.textContent}
+          />
+        )}
       </ArtifactReadingViewport>
     </div>
   );
