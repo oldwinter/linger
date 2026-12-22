@@ -96,10 +96,14 @@ var runtimeSecurityCapabilities = []RuntimeSecurityCapabilities{
 }
 
 func resolveRuntimeSecurityCapabilities(entry RuntimeSecurityCapabilities) RuntimeSecurityCapabilities {
+	return resolveRuntimeSecurityCapabilitiesForTarget(entry, "", "")
+}
+
+func resolveRuntimeSecurityCapabilitiesForTarget(entry RuntimeSecurityCapabilities, executablePath, runtimeVersion string) RuntimeSecurityCapabilities {
 	if entry.RuntimeType != "dsh" {
 		return entry
 	}
-	verified, reason := localworkspace.DSHBridgeReadOnlyVerified("")
+	verified, reason := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(executablePath, runtimeVersion)
 	entry.ReadOnlySweepHardEnforced = verified
 	entry.UnverifiedIsolation = !verified
 	if verified {
@@ -123,10 +127,18 @@ func AllRuntimeSecurityCapabilities() []RuntimeSecurityCapabilities {
 // LookupRuntimeSecurityCapabilities returns the security capability record for
 // runtimeType, or false when runtimeType is unknown.
 func LookupRuntimeSecurityCapabilities(runtimeType string) (RuntimeSecurityCapabilities, bool) {
+	return LookupRuntimeSecurityCapabilitiesForTarget(runtimeType, "", "")
+}
+
+// LookupRuntimeSecurityCapabilitiesForTarget returns the security capability
+// record scoped strictly to (runtimeType, executablePath, runtimeVersion) so
+// verifying binary A never authorizes unverified binary B and revoking binary B
+// never falsely rejects verified binary A.
+func LookupRuntimeSecurityCapabilitiesForTarget(runtimeType, executablePath, runtimeVersion string) (RuntimeSecurityCapabilities, bool) {
 	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
 	for _, entry := range runtimeSecurityCapabilities {
 		if entry.RuntimeType == normalized {
-			return resolveRuntimeSecurityCapabilities(entry), true
+			return resolveRuntimeSecurityCapabilitiesForTarget(entry, executablePath, runtimeVersion), true
 		}
 	}
 	return RuntimeSecurityCapabilities{}, false
@@ -137,6 +149,13 @@ func LookupRuntimeSecurityCapabilities(runtimeType string) (RuntimeSecurityCapab
 // ReadOnlySweepHardEnforced == false are rejected with
 // ErrReadOnlySweepRuntimeUnsupported and ErrCodeReadOnlySweepRuntimeUnsupported.
 func ValidateReadOnlySweepRuntime(runtimeType string) error {
+	return ValidateReadOnlySweepRuntimeForTarget(runtimeType, "", "")
+}
+
+// ValidateReadOnlySweepRuntimeForTarget enforces the fail-closed Look Around
+// capability gate strictly against the target (executablePath, runtimeVersion)
+// so readiness checks never bleed across different binaries or versions.
+func ValidateReadOnlySweepRuntimeForTarget(runtimeType, executablePath, runtimeVersion string) error {
 	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
 	if normalized == "" {
 		return fmt.Errorf(
@@ -145,7 +164,7 @@ func ValidateReadOnlySweepRuntime(runtimeType string) error {
 			ErrCodeReadOnlySweepRuntimeUnsupported,
 		)
 	}
-	caps, ok := LookupRuntimeSecurityCapabilities(normalized)
+	caps, ok := LookupRuntimeSecurityCapabilitiesForTarget(normalized, executablePath, runtimeVersion)
 	if !ok {
 		return fmt.Errorf(
 			"%w (%s): runtime %q is unknown; switch to codex, claude, pi, antigravity, or dsh",

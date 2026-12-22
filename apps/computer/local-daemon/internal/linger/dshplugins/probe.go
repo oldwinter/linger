@@ -222,16 +222,24 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	if err != nil {
 		return failResult(RollbackReasonStageFailed, "Could not open input pipe for extension verification.", "")
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	// Use an explicit os.Pipe() instead of cmd.StdoutPipe() so process.Wait(cmd)
+	// never closes or races with the reader's file descriptor, letting killAndReap
+	// ALWAYS perform a bounded Wait() to reap the child without leaking zombies.
+	stdoutPipe, stdoutWrite, err := os.Pipe()
 	if err != nil {
 		return failResult(RollbackReasonStageFailed, "Could not open output pipe for extension verification.", "")
 	}
+	cmd.Stdout = stdoutWrite
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderrBuf, limit: 16 * 1024}
 
 	if err := process.Start(cmd); err != nil {
+		_ = stdoutWrite.Close()
+		_ = stdoutPipe.Close()
 		return failResult(RollbackReasonProcessExitFailed, "Could not launch DeepSeek Harness for extension verification.", "")
 	}
+	_ = stdoutWrite.Close()
+	defer func() { _ = stdoutPipe.Close() }()
 	defer process.Release(cmd)
 
 	type lineRead struct {
@@ -298,26 +306,21 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 
 	// killAndReap cancels the reader goroutine before closing pipes so noisy
 	// output backlogs can never deadlock on a blocked channel send, waits
-	// boundedly for reader exit before process.Wait(cmd) to avoid StdoutPipe/Wait
-	// races, and bounds child reaping so cleanup never hangs indefinitely.
+	// boundedly for reader exit, and ALWAYS runs a bounded process.Wait(cmd) so
+	// timed-out children are reaped cleanly without leaking zombies.
 	killAndReap := func() {
 		_ = stdinPipe.Close()
 		closeStopReader()
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = stdoutPipe.Close()
 
-		readerClosed := false
 		readerWait := time.NewTimer(probeCleanupWaitTimeout)
 		select {
 		case <-readerDone:
-			readerClosed = true
 		case <-readerWait.C:
 		}
 		readerWait.Stop()
 
-		if !readerClosed {
-			return
-		}
 		waitDone := make(chan error, 1)
 		go func() {
 			waitDone <- process.Wait(cmd)

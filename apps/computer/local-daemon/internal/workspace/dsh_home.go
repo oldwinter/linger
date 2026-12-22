@@ -235,33 +235,84 @@ func dshManagedProfileHasUserBundles(profileDir string) bool {
 	return false
 }
 
+func readDSHManagedActivePointer(stateDir string) (generationID string, hasPointer bool, err error) {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return "", false, nil
+	}
+	ptrPath := DSHManagedActiveProfilePointerPath(stateDir)
+	var raw []byte
+	var readErr error
+	// Atomic rename over active-profile.json can briefly cause privatefs.OpenRead
+	// to observe stat.Nlink == 0 (mapped to fs.ErrNotExist) on the superseded
+	// inode even though ptrPath exists at the new inode. Retry whenever Lstat
+	// confirms ptrPath is still present.
+	for attempt := 0; attempt < 8; attempt++ {
+		raw, readErr = privatefs.ReadFile(ptrPath, 16*1024)
+		if readErr == nil {
+			break
+		}
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return "", false, fmt.Errorf("read managed dsh active profile pointer: %w", readErr)
+		}
+		if _, lErr := os.Lstat(ptrPath); errors.Is(lErr, os.ErrNotExist) {
+			return "", false, nil
+		}
+	}
+	if readErr != nil {
+		return "", false, fmt.Errorf("read managed dsh active profile pointer: %w", readErr)
+	}
+	var ptr DSHManagedActiveProfilePointer
+	if err := json.Unmarshal(raw, &ptr); err != nil {
+		return "", false, fmt.Errorf("managed dsh active profile pointer is invalid: %w", err)
+	}
+	if ptr.Schema != "" && ptr.Schema != DSHManagedActiveProfilePointerSchema {
+		return "", false, fmt.Errorf("unsupported managed dsh active profile schema %q", ptr.Schema)
+	}
+	if !isValidDSHGenerationID(ptr.GenerationID) {
+		return "", false, fmt.Errorf("invalid managed dsh generation id %q", ptr.GenerationID)
+	}
+	return ptr.GenerationID, true, nil
+}
+
 // AcquireActiveDSHManagedProfileLease resolves the currently published managed
-// linger-acp profile and, when it belongs to an immutable generation with at
-// least one user-enabled extension bundle, acquires both an in-process
-// reference count and a cross-process shared OS file lock protecting that
-// generation from GC for the entire session lifetime.
+// linger-acp profile safely under concurrent generation cutovers and GC:
+//  1. Read `active-profile.json` pointer first (without touching generation files);
+//  2. Acquire the shared OS file lock + in-process refcount on that generation;
+//  3. Re-read `active-profile.json` WHILE holding the shared lock — if a cutover
+//     flipped the pointer in the meantime, release the lock and retry automatically;
+//  4. Read and check `package.json` user bundles ONLY while holding the shared lock
+//     so GC can never delete a generation out from under a starting session.
 func AcquireActiveDSHManagedProfileLease(stateDir string) (*DSHManagedProfileLease, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil, nil
 	}
-	const maxAttempts = 4
+	const maxAttempts = 16
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		profileDir, genID, err := ResolveDSHManagedProfileDir(stateDir)
-		if err != nil || profileDir == "" {
+		genID, hasPointer, err := readDSHManagedActivePointer(stateDir)
+		if err != nil {
 			return nil, err
 		}
-		if !dshManagedProfileHasUserBundles(profileDir) {
-			return nil, nil
-		}
-		if genID == "" {
+		if !hasPointer {
 			// Legacy non-generation profile path (not subject to generation GC).
-			return &DSHManagedProfileLease{ProfileDir: profileDir}, nil
+			legacyDir := DSHManagedProfileDir(stateDir)
+			if legacyDir == "" || !dshManagedProfileHasUserBundles(legacyDir) {
+				return nil, nil
+			}
+			return &DSHManagedProfileLease{ProfileDir: legacyDir}, nil
 		}
+
 		genDir := filepath.Clean(filepath.Join(DSHManagedGenerationsDir(stateDir), genID))
+		profileDir := filepath.Join(genDir, "profiles", "linger-acp")
+		if _, statErr := os.Lstat(genDir); errors.Is(statErr, os.ErrNotExist) {
+			// Generation was already reclaimed after a concurrent pointer flip; retry.
+			continue
+		}
 		leasePath := DSHManagedGenerationLeasePath(stateDir, genID)
 		if err := privatefs.EnsureDir(filepath.Dir(leasePath)); err != nil {
 			return nil, err
 		}
+
 		dshGenLeaseMu.Lock()
 		if dshGenLeaseDeleting[genDir] {
 			dshGenLeaseMu.Unlock()
@@ -270,43 +321,76 @@ func AcquireActiveDSHManagedProfileLease(stateDir string) (*DSHManagedProfileLea
 		lockFile, openErr := privatefs.OpenLock(leasePath, false)
 		if openErr != nil {
 			dshGenLeaseMu.Unlock()
+			if errors.Is(openErr, os.ErrNotExist) {
+				// Concurrent GC unlinked leasePath after reclaiming a retired generation; retry.
+				continue
+			}
 			return nil, openErr
 		}
 		if lockErr := privatefs.LockShared(lockFile); lockErr != nil {
 			_ = lockFile.Close()
 			dshGenLeaseMu.Unlock()
-			// Another process is currently holding an exclusive GC lock on this
-			// generation after a pointer flip; re-resolve the active generation.
-			continue
-		}
-		// Re-verify package.json still exists AFTER holding the shared lock to
-		// close any race with a concurrent GC completion.
-		if _, statErr := os.Lstat(filepath.Join(profileDir, "package.json")); statErr != nil {
-			_ = lockFile.Close()
-			dshGenLeaseMu.Unlock()
+			// Another process holds an exclusive GC lock on this retired
+			// generation after a pointer flip; re-read pointer and retry.
 			continue
 		}
 		dshGenLeaseCounts[genDir]++
 		dshGenLeaseMu.Unlock()
 
+		release := func() error {
+			dshGenLeaseMu.Lock()
+			if dshGenLeaseCounts[genDir] <= 1 {
+				delete(dshGenLeaseCounts, genDir)
+			} else {
+				dshGenLeaseCounts[genDir]--
+			}
+			dshGenLeaseMu.Unlock()
+			privatefs.ReleaseLock(lockFile)
+			return nil
+		}
+
+		// Re-verify active-profile.json STILL points to genID while we hold the
+		// shared lock; if a cutover raced us, release and retry on the new gen.
+		curGenID, curHasPtr, curErr := readDSHManagedActivePointer(stateDir)
+		if curErr != nil {
+			_ = release()
+			return nil, curErr
+		}
+		if !curHasPtr || curGenID != genID {
+			_ = release()
+			continue
+		}
+
+		// Now that we hold the shared lock and confirmed pointer ownership,
+		// inspect package.json safely without any GC race.
+		pkgPath := filepath.Join(profileDir, "package.json")
+		info, statErr := os.Lstat(pkgPath)
+		if statErr != nil {
+			// Check whether a cutover flipped the pointer right before our Lstat.
+			if nextGenID, nextHasPtr, nextErr := readDSHManagedActivePointer(stateDir); nextErr == nil && (!nextHasPtr || nextGenID != genID) {
+				_ = release()
+				continue
+			}
+			_ = release()
+			return nil, fmt.Errorf("active managed dsh generation %q is missing package.json: %w", genID, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			_ = release()
+			return nil, fmt.Errorf("active managed dsh generation %q package.json is not a regular file", genID)
+		}
+		if !dshManagedProfileHasUserBundles(profileDir) {
+			_ = release()
+			return nil, nil
+		}
+
 		return &DSHManagedProfileLease{
 			ProfileDir:   profileDir,
 			GenerationID: genID,
 			GenDir:       genDir,
-			releaseFn: func() error {
-				dshGenLeaseMu.Lock()
-				if dshGenLeaseCounts[genDir] <= 1 {
-					delete(dshGenLeaseCounts, genDir)
-				} else {
-					dshGenLeaseCounts[genDir]--
-				}
-				dshGenLeaseMu.Unlock()
-				privatefs.ReleaseLock(lockFile)
-				return nil
-			},
+			releaseFn:    release,
 		}, nil
 	}
-	return nil, nil
+	return nil, errors.New("could not acquire active managed dsh profile lease after concurrent generation cutovers")
 }
 
 // ReclaimUnusedDSHGeneration attempts to garbage-collect one retired generation
@@ -395,34 +479,23 @@ func ResolveDSHManagedProfileDir(stateDir string) (profileDir string, generation
 	if home == "" {
 		return "", "", nil
 	}
-	ptrPath := DSHManagedActiveProfilePointerPath(stateDir)
-	raw, readErr := privatefs.ReadFile(ptrPath, 16*1024)
-	if readErr != nil {
-		if errors.Is(readErr, os.ErrNotExist) {
-			return DSHManagedProfileDir(stateDir), "", nil
-		}
-		return "", "", fmt.Errorf("read managed dsh active profile pointer: %w", readErr)
+	genID, hasPointer, err := readDSHManagedActivePointer(stateDir)
+	if err != nil {
+		return "", "", err
 	}
-	var ptr DSHManagedActiveProfilePointer
-	if err := json.Unmarshal(raw, &ptr); err != nil {
-		return "", "", fmt.Errorf("managed dsh active profile pointer is invalid: %w", err)
+	if !hasPointer {
+		return DSHManagedProfileDir(stateDir), "", nil
 	}
-	if ptr.Schema != "" && ptr.Schema != DSHManagedActiveProfilePointerSchema {
-		return "", "", fmt.Errorf("unsupported managed dsh active profile schema %q", ptr.Schema)
-	}
-	if !isValidDSHGenerationID(ptr.GenerationID) {
-		return "", "", fmt.Errorf("invalid managed dsh generation id %q", ptr.GenerationID)
-	}
-	genProfileDir := filepath.Join(DSHManagedGenerationsDir(stateDir), ptr.GenerationID, "profiles", "linger-acp")
+	genProfileDir := filepath.Join(DSHManagedGenerationsDir(stateDir), genID, "profiles", "linger-acp")
 	pkgPath := filepath.Join(genProfileDir, "package.json")
 	info, statErr := os.Lstat(pkgPath)
 	if statErr != nil {
-		return "", "", fmt.Errorf("active managed dsh generation %q is missing package.json: %w", ptr.GenerationID, statErr)
+		return "", "", fmt.Errorf("active managed dsh generation %q is missing package.json: %w", genID, statErr)
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("active managed dsh generation %q package.json is not a regular file", ptr.GenerationID)
+		return "", "", fmt.Errorf("active managed dsh generation %q package.json is not a regular file", genID)
 	}
-	return genProfileDir, ptr.GenerationID, nil
+	return genProfileDir, genID, nil
 }
 
 // ActiveDSHManagedProfileDir returns the published immutable managed linger-acp

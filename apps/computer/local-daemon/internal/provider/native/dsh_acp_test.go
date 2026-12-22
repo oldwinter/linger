@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -465,7 +466,7 @@ func TestDSHACPHelperProcess(t *testing.T) {
 				},
 			})
 			switch mode {
-			case "bridge_ready_ok", "bridge_ready_ok_then_session_new_fail":
+			case "bridge_ready_ok", "bridge_ready_ok_then_session_new_fail", "bridge_ready_ok_empty_session_id", "bridge_ready_ok_null_session":
 				// Ensure parent stripped LINGER_DSH_BRIDGE_NONCE from child env.
 				if os.Getenv(localworkspace.DSHBridgeNonceEnvKey) != "" {
 					os.Exit(9)
@@ -570,6 +571,22 @@ func TestDSHACPHelperProcess(t *testing.T) {
 					"jsonrpc": "2.0",
 					"id":      req.ID,
 					"error":   map[string]any{"code": -32603, "message": "session/new crashed after initialize"},
+				})
+				continue
+			}
+			if mode == "bridge_ready_ok_empty_session_id" {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{},
+				})
+				continue
+			}
+			if mode == "bridge_ready_ok_null_session" {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  nil,
 				})
 				continue
 			}
@@ -1798,6 +1815,96 @@ func TestDSHRound3BridgeReadinessRequiresSessionNewVersionBindingAndRevokesOnFai
 	}
 	if ok, _ := localworkspace.DSHBridgeReadOnlyVerified(wrapper); ok {
 		t.Fatal("subsequent start/session failure MUST immediately revoke wrapper readiness")
+	}
+
+	// 4. Round 4 P1-1: session/new returning empty `{}` or `null` (empty sessionId) MUST fail
+	// and MUST NOT record ready (even if initialize + bridge_ready succeeded)!
+	for _, emptyMode := range []string{"bridge_ready_ok_empty_session_id", "bridge_ready_ok_null_session"} {
+		t.Run(emptyMode, func(t *testing.T) {
+			// Seed prior ready state to prove empty sessionId also revokes it.
+			localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+				BinaryPath:           wrapper,
+				DSHVersion:           "0.3.0-rc.4",
+				BridgeVersion:        "1.0.0",
+				ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+				ReadOnlySweep:        true,
+				PreExecuteRegistered: true,
+				Verified:             true,
+			})
+			invEmpty := NewInvocation(wrapper, nil).WithEnvironment(map[string]string{
+				"HOME":                 t.TempDir(),
+				"LINGER_DSH_FAKE_MODE": emptyMode,
+			})
+			if _, err := ProbeDSHACPWithVersion(context.Background(), invEmpty, t.TempDir(), "0.3.0-rc.4"); err == nil {
+				t.Fatalf("mode %s MUST fail when sessionId is empty/null", emptyMode)
+			}
+			if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+				t.Fatalf("mode %s MUST revoke/not record (wrapper, 0.3.0-rc.4) readiness", emptyMode)
+			}
+		})
+	}
+}
+
+func TestDSHRound4ExitUnconfirmedDefersProfileLeaseReleaseUntilTreeGone(t *testing.T) {
+	wrapper := makeDSHTestWrapper(t)
+
+	// Force byorTreeCheck to report process tree still alive during stop(),
+	// triggering ExitUnconfirmed=true, then release once allowTreeExit is closed.
+	allowTreeExit := make(chan struct{})
+	checkFn := func(_ *exec.Cmd, _ time.Duration) bool {
+		select {
+		case <-allowTreeExit:
+			return true
+		default:
+			return false
+		}
+	}
+	prevCheck := byorTreeCheck.Swap(&checkFn)
+	t.Cleanup(func() { byorTreeCheck.Store(prevCheck) })
+
+	leaseReleased := make(chan struct{}, 1)
+	rt, err := newBYORACPRuntime("dsh", Profile{
+		Program:        wrapper,
+		RuntimeVersion: "0.3.0-rc.4",
+		Env: map[string]string{
+			"HOME":                 t.TempDir(),
+			"LINGER_DSH_FAKE_MODE": "bridge_ready_ok",
+		},
+		DSHProfileLeaseRelease: func() error {
+			select {
+			case leaseReleased <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("newBYORACPRuntime: %v", err)
+	}
+	run, err := rt.Start(context.Background(), "hello", RunSpec{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for range run.Events {
+	}
+	outcome := <-run.Outcome
+	if !outcome.ExitUnconfirmed {
+		close(allowTreeExit)
+		t.Fatalf("expected ExitUnconfirmed=true when process tree still active, got %+v", outcome)
+	}
+	// Lease MUST NOT be released while process tree is still unconfirmed!
+	select {
+	case <-leaseReleased:
+		close(allowTreeExit)
+		t.Fatal("DSHProfileLeaseRelease MUST NOT fire before process tree exit is confirmed")
+	case <-time.After(150 * time.Millisecond):
+	}
+	// Once process tree exits, asynchronous reaper MUST release the lease promptly.
+	close(allowTreeExit)
+	select {
+	case <-leaseReleased:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected asynchronous exit reaper to release DSHProfileLeaseRelease after process tree exited")
 	}
 }
 

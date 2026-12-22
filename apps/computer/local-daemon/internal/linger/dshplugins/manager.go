@@ -71,24 +71,58 @@ type persistedExtensionStatus struct {
 	SourceGitPath  string `json:"source_git_path,omitempty"`
 }
 
+func normalizePersistedExtensionStatus(s persistedExtensionStatus) persistedExtensionStatus {
+	hasLegacyFlat := strings.TrimSpace(s.SourceType) != "" ||
+		strings.TrimSpace(s.SourceCommit) != "" ||
+		strings.TrimSpace(s.SourceRegistry) != "" ||
+		strings.TrimSpace(s.SourceGitURL) != "" ||
+		strings.TrimSpace(s.SourceGitPath) != ""
+	if s.InstalledSource == nil && hasLegacyFlat {
+		legacy := &persistedExtensionSource{
+			SourceType:     strings.TrimSpace(s.SourceType),
+			SourceCommit:   strings.TrimSpace(s.SourceCommit),
+			SourceRegistry: strings.TrimSpace(s.SourceRegistry),
+			SourceGitURL:   strings.TrimSpace(s.SourceGitURL),
+			SourceGitPath:  strings.TrimSpace(s.SourceGitPath),
+		}
+		if s.RolledBack || s.ProbeStatus == "failed" {
+			// Isolate legacy failed/rolled-back flat source fields strictly into
+			// LastFailedAttempt so a later toggle or probe clearing RolledBack
+			// can NEVER resurrect a failed attempt as active InstalledSource.
+			if s.LastFailedAttempt == nil {
+				s.LastFailedAttempt = &persistedFailedAttempt{
+					AttemptedAt:        s.LastProbeAt,
+					RollbackReasonCode: s.RollbackReasonCode,
+					RollbackDiagnostic: s.RollbackDiagnostic,
+					Source:             legacy,
+				}
+			} else if s.LastFailedAttempt.Source == nil {
+				copied := *s.LastFailedAttempt
+				copied.Source = legacy
+				s.LastFailedAttempt = &copied
+			}
+		} else {
+			s.InstalledSource = legacy
+		}
+	}
+	// Always clear legacy flat source fields once normalized into
+	// InstalledSource / LastFailedAttempt.
+	s.SourceType = ""
+	s.SourceCommit = ""
+	s.SourceRegistry = ""
+	s.SourceGitURL = ""
+	s.SourceGitPath = ""
+	return s
+}
+
 func (s persistedExtensionStatus) activeInstalledSource(isInstalled bool) *persistedExtensionSource {
 	if !isInstalled {
 		return nil
 	}
-	if s.InstalledSource != nil {
-		cp := *s.InstalledSource
+	normalized := normalizePersistedExtensionStatus(s)
+	if normalized.InstalledSource != nil {
+		cp := *normalized.InstalledSource
 		return &cp
-	}
-	// Legacy fallback only when no InstalledSource exists and the record was
-	// not solely created by a rolled-back attempt.
-	if s.SourceType != "" && !s.RolledBack {
-		return &persistedExtensionSource{
-			SourceType:     s.SourceType,
-			SourceCommit:   s.SourceCommit,
-			SourceRegistry: s.SourceRegistry,
-			SourceGitURL:   s.SourceGitURL,
-			SourceGitPath:  s.SourceGitPath,
-		}
 	}
 	return nil
 }
@@ -380,6 +414,9 @@ func (m *Manager) readStateLocked() (persistedState, error) {
 	st.Schema = StateSchema
 	if st.Extensions == nil {
 		st.Extensions = map[string]persistedExtensionStatus{}
+	}
+	for k, entry := range st.Extensions {
+		st.Extensions[k] = normalizePersistedExtensionStatus(entry)
 	}
 	return st, nil
 }
@@ -1231,23 +1268,76 @@ func (m *Manager) buildSnapshotWithMarketLocked(
 		titles[entry.PackageName] = [2]string{entry.Title, entry.TitleZh}
 	}
 
-	// Copy cached market index and overlay current installed/enabled statuses.
+	// Copy cached market index while strictly preserving each market
+	// candidate's OWN source fields and source-derived Official classification.
+	// Never overwrite a market Git/custom-registry candidate's source or
+	// Official flag with a locally installed official copy of the same package.
+	installedMatchesMarketCandidate := func(pkgName string, cand ExtensionEntry) bool {
+		if _, isDep := installedDeps[pkgName]; !isDep {
+			return false
+		}
+		saved, ok := st.Extensions[pkgName]
+		if !ok {
+			return false
+		}
+		activeSrc := saved.activeInstalledSource(true)
+		if activeSrc == nil {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(cand.SourceType), "git") {
+			return strings.EqualFold(strings.TrimSpace(activeSrc.SourceType), "git") &&
+				strings.TrimSpace(activeSrc.SourceGitURL) == strings.TrimSpace(cand.SourceGitURL) &&
+				strings.TrimSpace(activeSrc.SourceCommit) == strings.TrimSpace(cand.SourceCommit) &&
+				strings.TrimSpace(activeSrc.SourceGitPath) == strings.TrimSpace(cand.SourceGitPath)
+		}
+		if strings.EqualFold(strings.TrimSpace(activeSrc.SourceType), "git") {
+			return false
+		}
+		activeReg, aErr := normalizeRegistryURL(activeSrc.SourceRegistry)
+		candReg, cErr := normalizeRegistryURL(cand.SourceRegistry)
+		if aErr != nil || cErr != nil {
+			return false
+		}
+		return activeReg == candReg
+	}
+
 	var marketSummary *MarketIndexSummary
 	if cachedMarket != nil {
 		copied := *cachedMarket
 		copied.Plugins = make([]ExtensionEntry, len(cachedMarket.Plugins))
 		for i, p := range cachedMarket.Plugins {
 			entry := p
-			_, isDep := installedDeps[entry.PackageName]
-			if isDep {
-				entry.Official = isInstalledDepTrustedOfficial(entry.PackageName)
+			entry.Official = isTrustedOfficialSource(entry.PackageName, entry.SourceType, entry.SourceRegistry, entry.SourceGitURL, catalog)
+			if installedMatchesMarketCandidate(entry.PackageName, entry) {
+				entry.Installed = true
+				if resolvedVer := readInstalledDepVersion(profileDir, entry.PackageName); resolvedVer != "" {
+					entry.InstalledVersion = resolvedVer
+				} else if depSpec, ok := installedDeps[entry.PackageName]; ok && entry.InstalledVersion == "" {
+					entry.InstalledVersion = depSpec
+				}
+				entry.Enabled = enabledSet[entry.PackageName]
+				if saved, ok := st.Extensions[entry.PackageName]; ok {
+					if saved.ProbeStatus != "" {
+						entry.ProbeStatus = saved.ProbeStatus
+					}
+					entry.LastProbeAt = saved.LastProbeAt
+					entry.RollbackReasonCode = saved.RollbackReasonCode
+					entry.RollbackDiagnostic = saved.RollbackDiagnostic
+				}
+				if entry.Status != "incompatible" {
+					if entry.Enabled {
+						entry.Status = "enabled"
+					} else {
+						entry.Status = "disabled"
+					}
+				}
 			} else {
-				entry.Official = isTrustedOfficialSource(entry.PackageName, entry.SourceType, entry.SourceRegistry, entry.SourceGitURL, catalog)
-			}
-			applyPersisted(&entry, false)
-			// Re-apply source-based Official invariant after persisted overlay.
-			if isDep {
-				entry.Official = isInstalledDepTrustedOfficial(entry.PackageName)
+				entry.Installed = false
+				entry.Enabled = false
+				entry.InstalledVersion = ""
+				if entry.Status != "incompatible" {
+					entry.Status = "not_installed"
+				}
 			}
 			copied.Plugins[i] = entry
 		}
@@ -1663,27 +1753,13 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		prevEntry := st.Extensions[installedPkg]
 		preservedInstalledSource := prevEntry.activeInstalledSource(wasInstalled)
 
-		nextEntry := prevEntry
+		nextEntry := normalizePersistedExtensionStatus(prevEntry)
 		nextEntry.InstalledSource = preservedInstalledSource
 		nextEntry.LastFailedAttempt = &persistedFailedAttempt{
 			AttemptedAt:        probeRes.CheckedAt,
 			RollbackReasonCode: probeRes.ReasonCode,
 			RollbackDiagnostic: probeRes.Diagnostic,
 			Source:             &attemptedSource,
-		}
-		// Never overwrite legacy flat source fields with a failed attempt.
-		if preservedInstalledSource != nil {
-			nextEntry.SourceType = preservedInstalledSource.SourceType
-			nextEntry.SourceCommit = preservedInstalledSource.SourceCommit
-			nextEntry.SourceRegistry = preservedInstalledSource.SourceRegistry
-			nextEntry.SourceGitURL = preservedInstalledSource.SourceGitURL
-			nextEntry.SourceGitPath = preservedInstalledSource.SourceGitPath
-		} else {
-			nextEntry.SourceType = ""
-			nextEntry.SourceCommit = ""
-			nextEntry.SourceRegistry = ""
-			nextEntry.SourceGitURL = ""
-			nextEntry.SourceGitPath = ""
 		}
 		if !wasInstalled {
 			nextEntry.ProbeStatus = "failed"
@@ -1724,11 +1800,6 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		RollbackDiagnostic: "",
 		InstalledSource:    &attemptedSource,
 		LastFailedAttempt:  nil,
-		SourceType:         attemptedSource.SourceType,
-		SourceCommit:       attemptedSource.SourceCommit,
-		SourceRegistry:     attemptedSource.SourceRegistry,
-		SourceGitURL:       attemptedSource.SourceGitURL,
-		SourceGitPath:      attemptedSource.SourceGitPath,
 	}
 	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome, st); err != nil {
 		return nil, err
@@ -2304,12 +2375,20 @@ func resolveAndValidateInstallSpec(
 		}
 	}
 
-	// If the caller also passed an entry matching a cached market item without
-	// setting source_type="market", still reject unpinned official installs
-	// when a pinned market source exists and no explicit spec was provided.
-	if specInfo.PinnedVersion == "" && specInfo.SourceType != "git" && strings.TrimSpace(req.Spec) == "" {
+	// If the caller omitted source_type and spec (bare package name lookup),
+	// bind a matching cached market entry. When the caller EXPLICITLY specified
+	// source_type="npm" or "official", NEVER rewrite the request into a Git
+	// install (nor into a custom untrusted registry for "official").
+	if specInfo.PinnedVersion == "" && specInfo.SourceType != "git" && rawSpec == "" {
 		if entry, ok := findCachedMarketEntry(cachedMarket, specInfo.PackageName); ok && isValidExactSemver(entry.AvailableVersion) {
 			if entry.SourceType == "git" {
+				if reqSource == "npm" || reqSource == "official" {
+					return validatedInstallSpec{}, newCodedError(
+						ErrCodeInvalidPackageSpec,
+						"The extension catalog provides this package as a Git repository source, which does not match the selected registry source.",
+						nil,
+					)
+				}
 				gitSpec, gitHost, gErr := buildPinnedGitSpec(entry.SourceGitURL, entry.SourceCommit, entry.SourceGitPath)
 				if gErr != nil {
 					return validatedInstallSpec{}, gErr
@@ -2324,6 +2403,9 @@ func resolveAndValidateInstallSpec(
 					GitPath:       entry.SourceGitPath,
 					CommitSHA:     entry.SourceCommit,
 				}, nil
+			}
+			if reqSource == "official" && entry.SourceRegistry != "" && !isTrustedOfficialRegistry(entry.SourceRegistry) {
+				return specInfo, nil
 			}
 			specInfo.PinnedVersion = entry.AvailableVersion
 			specInfo.InstallSpec = entry.PackageName + "@" + entry.AvailableVersion

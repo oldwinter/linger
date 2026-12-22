@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -569,7 +570,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		return nil, errors.New("working directory is required")
 	}
 	if permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep {
-		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+		if err := ValidateReadOnlySweepRuntimeForTarget(spec.Provider, spec.ExecutablePath, spec.CodexVersion); err != nil {
 			return nil, err
 		}
 	}
@@ -604,6 +605,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	var ownedDSHOverlayDir string
 	var releaseDSHOverlayDir func() error
 	var dshManagedProfileLease *localworkspace.DSHManagedProfileLease
+	var keepDSHLeaseForUnconfirmedExit atomic.Bool
 	var dshOverlayPatchPath string
 	var dshBridgeModulePath string
 	var releaseGatewayOnce sync.Once
@@ -623,7 +625,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			} else if ownedDSHOverlayDir != "" {
 				_ = os.RemoveAll(ownedDSHOverlayDir)
 			}
-			if dshManagedProfileLease != nil {
+			// If shutdown ended with ExitUnconfirmed, ownership of the active
+			// generation lease was handed off to the native exit reaper so GC
+			// cannot delete the generation while the child may still be alive.
+			if dshManagedProfileLease != nil && !keepDSHLeaseForUnconfirmedExit.Load() {
 				_ = dshManagedProfileLease.Close()
 			}
 			if ownedPiOverlayDir != "" {
@@ -645,7 +650,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	readOnlySweep := permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
 	if readOnlySweep {
-		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+		if err := ValidateReadOnlySweepRuntimeForTarget(spec.Provider, spec.ExecutablePath, spec.CodexVersion); err != nil {
 			return nil, err
 		}
 		spec.PermissionReview = true
@@ -879,7 +884,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
 					byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
 				}
-				if lease, leaseErr := localworkspace.AcquireActiveDSHManagedProfileLease(e.StateDirectory); leaseErr == nil && lease != nil {
+				if lease, leaseErr := localworkspace.AcquireActiveDSHManagedProfileLease(e.StateDirectory); leaseErr != nil {
+					logger.Warn("dsh.managed_profile.lease_failed", "error", leaseErr)
+				} else if lease != nil {
 					dshManagedProfileLease = lease
 					byorOpts.DSHManagedProfileDir = lease.ProfileDir
 				}
@@ -1125,33 +1132,39 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
+	var dshProfileLeaseRelease func() error
+	if dshManagedProfileLease != nil {
+		lease := dshManagedProfileLease
+		dshProfileLeaseRelease = lease.Close
+	}
 	backend, err := newBackend(spec.Provider, native.Profile{
-		AntigravityCredential: pinned.credFingerprint,
-		RuntimeVersion:        spec.CodexVersion,
-		Program:               spec.ExecutablePath,
-		ManagedMCPExtension:   e.PiMCPExtension,
-		TeamHubCLIBin:         spec.TeamHubCLIBin,
-		IsLocalPiProxy:        spec.IsLocalPiProxy,
-		WindowsGitBashPath:    e.activeWindowsGitBashPath(),
-		Env:                   environment,
-		RetainProcessTemp:     retainProcessTemp,
-		TempBase:              e.TempBase,
-		ContextKey:            spec.ScopeID,
-		ExecutionRunRef:       spec.ExecutionRunRef,
-		AgentID:               spec.AgentID,
-		Logger:                logger,
-		TaskID:                spec.TaskID,
-		RuntimeID:             spec.RegistrationID,
-		ComputerVersion:       spec.DaemonVersion,
-		CodexConfigArgs:       codexConfigArgs,
-		CodexConfigDigest:     codexConfigDigest,
-		CodexModelProvider:    codexModelProvider,
-		PiConfigDigest:        piConfigDigest,
-		ResidentSkillDigest:   residentSkillDigest,
-		LocalEngine:           spec.LocalEngine,
-		SandboxPolicy:         sandboxPolicy,
-		SandboxApplyOptions:   sandboxOpts,
-		OnSandboxCleanup:      registerSandboxCleanup,
+		AntigravityCredential:  pinned.credFingerprint,
+		RuntimeVersion:         spec.CodexVersion,
+		Program:                spec.ExecutablePath,
+		ManagedMCPExtension:    e.PiMCPExtension,
+		TeamHubCLIBin:          spec.TeamHubCLIBin,
+		IsLocalPiProxy:         spec.IsLocalPiProxy,
+		WindowsGitBashPath:     e.activeWindowsGitBashPath(),
+		Env:                    environment,
+		RetainProcessTemp:      retainProcessTemp,
+		DSHProfileLeaseRelease: dshProfileLeaseRelease,
+		TempBase:               e.TempBase,
+		ContextKey:             spec.ScopeID,
+		ExecutionRunRef:        spec.ExecutionRunRef,
+		AgentID:                spec.AgentID,
+		Logger:                 logger,
+		TaskID:                 spec.TaskID,
+		RuntimeID:              spec.RegistrationID,
+		ComputerVersion:        spec.DaemonVersion,
+		CodexConfigArgs:        codexConfigArgs,
+		CodexConfigDigest:      codexConfigDigest,
+		CodexModelProvider:     codexModelProvider,
+		PiConfigDigest:         piConfigDigest,
+		ResidentSkillDigest:    residentSkillDigest,
+		LocalEngine:            spec.LocalEngine,
+		SandboxPolicy:          sandboxPolicy,
+		SandboxApplyOptions:    sandboxOpts,
+		OnSandboxCleanup:       registerSandboxCleanup,
 	})
 	if err != nil {
 		runSandboxCleanups()
@@ -1175,6 +1188,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		finish := func(result Result) {
 			if result.Status == "completed" && spec.OnSessionStarted != nil {
 				spec.OnSessionStarted(result.SessionID)
+			}
+			if result.CleanupUnconfirmed && dshManagedProfileLease != nil {
+				keepDSHLeaseForUnconfirmedExit.Store(true)
 			}
 			releaseGateway()
 			runSandboxCleanups()

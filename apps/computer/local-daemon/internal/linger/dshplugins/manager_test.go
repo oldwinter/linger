@@ -2008,3 +2008,234 @@ sleep 30
 		}
 	})
 }
+
+func TestCodexRound4ClosureRegressions(t *testing.T) {
+	t.Run("P1_2_concurrent_generation_cutovers_never_drop_managed_profile_lease", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+		// Seed initial generation G1 with user bundle enabled.
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("seed G1: %v", err)
+		}
+
+		// Rapidly flip active generations G1 -> G2 -> ... -> G7 while concurrent
+		// readers acquire active leases; every reader MUST acquire a valid intact
+		// generation lease (zero silent nil drops, zero ENOENT errors).
+		var wg sync.WaitGroup
+		stopCh := make(chan struct{})
+		errCh := make(chan error, 64)
+
+		for r := 0; r < 6; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+					}
+					lease, err := localworkspace.AcquireActiveDSHManagedProfileLease(stateDir)
+					if err != nil {
+						errCh <- fmt.Errorf("AcquireActiveDSHManagedProfileLease error during cutover: %w", err)
+						return
+					}
+					if lease == nil {
+						errCh <- errors.New("AcquireActiveDSHManagedProfileLease silently returned nil while user bundle remained enabled")
+						return
+					}
+					if _, statErr := os.Stat(filepath.Join(lease.ProfileDir, "package.json")); statErr != nil {
+						_ = lease.Close()
+						errCh <- fmt.Errorf("leased generation disappeared while lease held: %w", statErr)
+						return
+					}
+					_ = lease.Close()
+				}
+			}()
+		}
+
+		// Perform rapid cutovers keeping "@deepseek-ai/dsh-timeline" enabled in every generation.
+		for i := 0; i < 6; i++ {
+			if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("cutover %d failed: %v", i, err)
+			}
+		}
+		close(stopCh)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("P1_5_legacy_rolled_back_flat_source_isolated_and_market_git_candidate_preserved", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		const gitCommit = "3333333333333333333333333333333333333333"
+
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
+				manifest, _, _ := readManagedProfileManifest(dir)
+				manifest.Dependencies["@deepseek-ai/dsh-feishu"] = "0.3.0-rc.4"
+				_ = writeManagedProfileManifest(dir, manifest)
+				modDir := filepath.Join(dir, "node_modules", "@deepseek-ai", "dsh-feishu")
+				_ = os.MkdirAll(modDir, 0o700)
+				_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"@deepseek-ai/dsh-feishu","version":"0.3.0-rc.4","engines":{"dsh":"^0.3.0-rc.1"}}`), 0o600)
+				return "ok", "", nil
+			},
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+
+		// Part A: Seed a legacy profile + legacy state file where `@deepseek-ai/dsh-feishu`
+		// is installed (from an unknown/custom source) and the legacy state file has
+		// `rolled_back: true, source_type: "official"` from an old failed official attempt.
+		profileDir := localworkspace.DSHManagedProfileDir(stateDir)
+		_ = seedEmptyProfileDir(profileDir)
+		manifest, _, _ := readManagedProfileManifest(profileDir)
+		manifest.Dependencies["@deepseek-ai/dsh-feishu"] = "0.3.0-rc.4"
+		manifest.DSH.Profile.Bundles = append(manifest.DSH.Profile.Bundles, "@deepseek-ai/dsh-feishu")
+		_ = writeManagedProfileManifest(profileDir, manifest)
+		modDir := filepath.Join(profileDir, "node_modules", "@deepseek-ai", "dsh-feishu")
+		_ = os.MkdirAll(modDir, 0o700)
+		_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"@deepseek-ai/dsh-feishu","version":"0.3.0-rc.4","engines":{"dsh":"^0.3.0-rc.1"}}`), 0o600)
+
+		legacyStateJSON := `{
+			"schema": "linger.dsh-extensions-state/v1",
+			"extensions": {
+				"@deepseek-ai/dsh-feishu": {
+					"probe_status": "failed",
+					"rolled_back": true,
+					"rollback_reason_code": "stdout_polluted",
+					"source_type": "official"
+				}
+			}
+		}`
+		if err := os.WriteFile(mgr.stateFilePath(), []byte(legacyStateJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run Probe (which passes and clears RolledBack=false) AND SetEnabled(true):
+		// Legacy rolled-back flat `source_type: "official"` MUST NEVER be promoted to InstalledSource!
+		if _, err := mgr.Probe(context.Background(), ProbeRequest{PackageName: "@deepseek-ai/dsh-feishu"}); err != nil {
+			t.Fatalf("Probe legacy state: %v", err)
+		}
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-feishu", Enabled: true}); err != nil {
+			t.Fatalf("SetEnabled legacy state: %v", err)
+		}
+		snapLegacy, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List after legacy toggle/probe: %v", err)
+		}
+		for _, c := range snapLegacy.ConnectorExtensions {
+			if c.PackageName == "@deepseek-ai/dsh-feishu" {
+				t.Fatalf("legacy rolled-back flat source_type=official MUST NOT promote custom package to Official ConnectorExtensions, got %+v", c)
+			}
+		}
+
+		// Part B: Now install `@deepseek-ai/dsh-feishu` legitimately from Official source,
+		// and cache a Market index with a GIT fork candidate of the SAME package name!
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName: "@deepseek-ai/dsh-feishu",
+			Version:     "0.3.0-rc.4",
+			SourceType:  "official",
+		}); err != nil {
+			t.Fatalf("install official feishu: %v", err)
+		}
+		if err := mgr.writeMarketCacheLocked(context.Background(), &MarketIndexSummary{
+			IndexURL:    "https://market.example.test/index.json",
+			Title:       "Community Market",
+			RefreshedAt: time.Now().UTC().Format(time.RFC3339),
+			PluginCount: 1,
+			Plugins: []ExtensionEntry{
+				{
+					PackageName:      "@deepseek-ai/dsh-feishu",
+					Category:         CategoryMarket,
+					Title:            "Feishu Fork",
+					Status:           "not_installed",
+					AvailableVersion: "0.3.0-rc.4",
+					Official:         false,
+					SourceType:       "git",
+					SourceGitURL:     "https://github.com/fork/dsh-feishu.git",
+					SourceCommit:     gitCommit,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("writeMarketCacheLocked: %v", err)
+		}
+
+		snapMarket, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List with market git candidate: %v", err)
+		}
+		if snapMarket.MarketIndex == nil || len(snapMarket.MarketIndex.Plugins) != 1 {
+			t.Fatalf("expected 1 market plugin, got %+v", snapMarket.MarketIndex)
+		}
+		mkt := snapMarket.MarketIndex.Plugins[0]
+		if mkt.Official {
+			t.Fatalf("market Git candidate MUST stay Official=false even when local official copy is installed, got %+v", mkt)
+		}
+		if mkt.SourceType != "git" || mkt.SourceGitURL != "https://github.com/fork/dsh-feishu.git" || mkt.SourceCommit != gitCommit {
+			t.Fatalf("market Git candidate MUST preserve its own source fields, got %+v", mkt)
+		}
+		if mkt.Installed || mkt.Enabled {
+			t.Fatalf("market Git candidate from different source MUST NOT show as installed/enabled, got %+v", mkt)
+		}
+	})
+
+	t.Run("P2_1_explicit_npm_source_type_never_rewritten_to_git_by_market_cache", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		const gitCommit = "4444444444444444444444444444444444444444"
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+		})
+		if err := mgr.writeMarketCacheLocked(context.Background(), &MarketIndexSummary{
+			IndexURL:    "https://market.example.test/index.json",
+			Title:       "Market",
+			RefreshedAt: time.Now().UTC().Format(time.RFC3339),
+			PluginCount: 1,
+			Plugins: []ExtensionEntry{
+				{
+					PackageName:      "@market/git-only-ext",
+					Category:         CategoryMarket,
+					Title:            "Git Only",
+					Status:           "not_installed",
+					AvailableVersion: "1.0.0",
+					SourceType:       "git",
+					SourceGitURL:     "https://github.com/org/git-only.git",
+					SourceCommit:     gitCommit,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Explicit source_type="npm" with bare package_name MUST NOT be rewritten to Git!
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName:  "@market/git-only-ext",
+			SourceType:   "npm",
+			ConfirmRisks: true,
+		}); err == nil || !strings.Contains(err.Error(), ErrCodeInvalidPackageSpec) {
+			t.Fatalf("explicit npm source_type MUST reject market git rewrite with ErrCodeInvalidPackageSpec, got %v", err)
+		}
+	})
+}

@@ -406,11 +406,14 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		return BYORProbeResult{}, err
 	}
 	var session acpSession
-	if err := json.Unmarshal(raw, &session); err != nil {
+	if err := json.Unmarshal(raw, &session); err != nil || strings.TrimSpace(session.SessionID) == "" {
 		if kind == "dsh" {
-			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new returned invalid payload")
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new returned missing or invalid sessionId")
 		}
-		return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
+		if err != nil {
+			return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
+		}
+		return BYORProbeResult{}, fmt.Errorf("%s returned empty sessionId", byor.DisplayName)
 	}
 	// Record live @lingerx/dsh-bridge readiness ONLY after the full probe
 	// (initialize + session/new + valid session payload) AND live bridge
@@ -947,6 +950,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		toolCalls:              map[byorToolCallKey]acpUpdate{},
 		requests:               newModelRequestClock(GranularityDelta),
 		releaseTemp:            releaseTemp,
+		dshProfileLeaseRelease: r.profile.DSHProfileLeaseRelease,
 		dshProgram:             program,
 		dshRuntimeVersion:      dshRuntimeVersion,
 		dshHostPlugins:         dshHostPlugins,
@@ -1021,6 +1025,7 @@ type byorACPTurn struct {
 	events                 chan Event
 	outcome                chan Outcome
 	releaseTemp            func() error
+	dshProfileLeaseRelease func() error
 	dshProgram             string
 	dshRuntimeVersion      string
 	dshHostPlugins         bool
@@ -1591,8 +1596,36 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 	confirmed := t.proc.stop()
 	outcome.ExitConfirmed = confirmed
 	outcome.ExitUnconfirmed = !confirmed
-	if confirmed && t.releaseTemp != nil {
-		_ = t.releaseTemp()
+	if confirmed {
+		if t.releaseTemp != nil {
+			_ = t.releaseTemp()
+		}
+		if t.dshProfileLeaseRelease != nil {
+			_ = t.dshProfileLeaseRelease()
+		}
+	} else if t.dshProfileLeaseRelease != nil || t.releaseTemp != nil {
+		// Hand off the active managed DSH generation lease (and retained temp)
+		// to the asynchronous exit reaper so GC cannot reclaim the generation
+		// while a lingering subprocess tree may still be executing.
+		proc := t.proc
+		releaseLease := t.dshProfileLeaseRelease
+		releaseTemp := t.releaseTemp
+		go func() {
+			if proc != nil {
+				<-proc.exited
+				for !byorTreeGone(proc.cmd, 200*time.Millisecond) {
+					_ = process.Signal(proc.cmd, syscall.SIGKILL)
+				}
+				proc.cancel()
+				process.Release(proc.cmd)
+			}
+			if releaseTemp != nil {
+				_ = releaseTemp()
+			}
+			if releaseLease != nil {
+				_ = releaseLease()
+			}
+		}()
 	}
 	t.closeEvents()
 	t.outcome <- outcome

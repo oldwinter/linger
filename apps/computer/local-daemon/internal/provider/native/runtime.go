@@ -124,6 +124,12 @@ type Profile struct {
 	// RetainProcessTemp is called once per provider process before spawn. The
 	// returned release runs only after the process tree is confirmed gone.
 	RetainProcessTemp func() (release func() error, err error)
+	// DSHProfileLeaseRelease releases the active managed DSH extension
+	// generation lease once the DSH subprocess tree is confirmed gone. When
+	// shutdown ends with ExitUnconfirmed, the native exit reaper retains this
+	// lease until the lingering process actually exits so GC cannot delete the
+	// active generation prematurely.
+	DSHProfileLeaseRelease func() error `json:"-"`
 	// TempBase holds private temporary directories inside the Daemon's state
 	// directory; empty falls back to the OS temporary directory.
 	TempBase string

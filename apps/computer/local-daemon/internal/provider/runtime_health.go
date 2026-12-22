@@ -280,7 +280,7 @@ func modelAvailabilityProbe(d RuntimeDiagnostic) HealthObservation {
 }
 
 func permissionIsolationProbe(d RuntimeDiagnostic, workspace string) HealthObservation {
-	caps, ok := LookupRuntimeSecurityCapabilities(d.Type)
+	caps, ok := LookupRuntimeSecurityCapabilitiesForTarget(d.Type, d.ExecutablePath, d.Version)
 	if !ok || !caps.IsolatedHome || !caps.ForcedApprovalFlags || !caps.ReadOnlySweepHardEnforced {
 		return HealthObservation{HealthStateFailed, "isolation_unverified", "permission_isolation_unverified", "use_a_runtime_with_hard_isolation"}
 	}
