@@ -526,7 +526,7 @@ export function ModelRow({
     isInkling2MiniModelId(model.id) || model.group_id === "inkling-2-mini";
   const showFeaturedPill = featured && !inSpotlight;
   const displayName = isSimpleMode
-    ? formatSimpleModelName(model)
+    ? formatSimpleModelName(model, t(ux.simpleFallbackModelName))
     : modelBaseName(model);
   // Short of disk space is temporary, so only models this computer can never
   // run are dimmed.
@@ -767,16 +767,14 @@ export function ModelRow({
             inlineMeta && "@2xl:col-start-3",
           )}
         >
-          {!inSpotlight ? (
-            <InlineQuantSelector
-              disabled={disabled}
-              modelName={displayName}
-              onSelectVariant={onSelectVariant}
-              selectedId={model.id}
-              variants={variants}
-              view={view}
-            />
-          ) : null}
+          <InlineQuantSelector
+            disabled={disabled}
+            modelName={displayName}
+            onSelectVariant={onSelectVariant}
+            selectedId={model.id}
+            variants={variants}
+            view={view}
+          />
           {showsSwitchButton ? (
             <Button
               aria-label={t(m.useModelNamed, { name: accessibleModelName })}

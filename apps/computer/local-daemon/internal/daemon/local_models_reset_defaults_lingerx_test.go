@@ -62,12 +62,16 @@ func runResetFakeLocalModelsTool(args []string) int {
 		if nextRaw, err := os.ReadFile(filepath.Join(stateDir, "status-after.json")); err == nil {
 			_ = os.WriteFile(filepath.Join(stateDir, "status.json"), nextRaw, 0o600)
 		}
-		if os.Getenv("LINGER_DAEMON_RESET_FAKE_LOAD_OUTCOME") == "loaded" {
+		switch os.Getenv("LINGER_DAEMON_RESET_FAKE_LOAD_OUTCOME") {
+		case "loaded":
 			_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":%q}}`+"\n", modelID)
 			return 0
+		case "failed_exit_no_event_unchanged_loaded":
+			return 1
+		default:
+			_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"ENGINE_START_FAILED","detail":"async reload crashed","model":%q}`+"\n", modelID)
+			return 1
 		}
-		_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"ENGINE_START_FAILED","detail":"async reload crashed","model":%q}`+"\n", modelID)
-		return 1
 	default:
 		_, _ = fmt.Fprintln(os.Stderr, "unsupported reset fake tool verb:", verb)
 		return 2
@@ -605,9 +609,12 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 			t.Fatal(err)
 		}
 		var afterRaw []byte
-		if outcome == "loaded" {
+		switch outcome {
+		case "loaded", "failed_unchanged_loaded", "failed_exit_no_event_unchanged_loaded":
+			// Deliberately keep status.json in "loaded" state after reload exits
+			// to verify ResetToDefaults fails closed on reload job error/exit.
 			afterRaw = makeFakeLibraryStatusJSON(modelID, "loaded", nil)
-		} else {
+		default:
 			afterRaw = makeFakeLibraryStatusJSON(modelID, "failed", map[string]any{
 				"code":   "ENGINE_START_FAILED",
 				"detail": "async reload crashed",
@@ -746,12 +753,15 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 			t.Fatalf("GetVerificationBySnapshot: ok=%v err=%v", ok, err)
 		}
 
-		if outcome == "failed" {
-			if got.err == nil || !strings.Contains(got.err.Error(), "ENGINE_START_FAILED") {
+		if outcome != "loaded" {
+			if got.err == nil {
+				t.Fatalf("expected reload failure error for outcome=%q, got %+v", outcome, got)
+			}
+			if outcome != "failed_exit_no_event_unchanged_loaded" && !strings.Contains(got.err.Error(), "ENGINE_START_FAILED") {
 				t.Fatalf("expected ENGINE_START_FAILED error, got %+v", got)
 			}
 			if len(overrides) != 1 || overrides[lh.KnobIdleUnloadTTLSec].SnapshotID != "snap-real" {
-				t.Fatalf("override was deleted despite async reload failure: %+v", overrides)
+				t.Fatalf("override was deleted despite async reload failure (%s): %+v", outcome, overrides)
 			}
 			if ver.Verification.Verdict != lh.VerdictCollecting {
 				t.Fatalf("verification verdict = %q, want %q (must NOT mark rolled_back)", ver.Verification.Verdict, lh.VerdictCollecting)
@@ -775,6 +785,14 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 
 	t.Run("starts loaded then async reload fails -> returns error, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
 		runCase(t, "failed")
+	})
+
+	t.Run("starts loaded then progress -> ENGINE_START_FAILED (exit 1) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		runCase(t, "failed_unchanged_loaded")
+	})
+
+	t.Run("starts loaded then progress -> non-zero exit without error event and unchanged loaded status -> fails closed, keeps override 1->1", func(t *testing.T) {
+		runCase(t, "failed_exit_no_event_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then async reload succeeds -> waits for job settle and commits atomically", func(t *testing.T) {

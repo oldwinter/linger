@@ -2467,4 +2467,346 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(q4Text).toContain("Fits");
     });
   });
+
+  describe("Round 6 regressions: underscore quant/engine Simple Mode stripping, high-pressure tight guard, and Spotlight inline picker", () => {
+    it("strips underscore-delimited quant tokens (Qwen3_IQ3_S) and engine suffixes (oMLX) in EN & zh-CN Simple Mode progress and details (P1-1)", async () => {
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-iq3-omlx",
+          name: "Qwen3_IQ3_S · oMLX",
+          quant: "IQ3_S",
+        }),
+      ).toBe("Qwen3");
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-iq3-bare",
+          name: "Qwen3_IQ3_S",
+          quant: "IQ3_S",
+        }),
+      ).toBe("Qwen3");
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-q4-omlx",
+          name: "Qwen3_Q4_K_M (oMLX)",
+          quant: "Q4_K_M",
+        }),
+      ).toBe("Qwen3");
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-poly",
+          name: "Qwen3_BF16 · PolyStrata",
+          quant: "BF16",
+        }),
+      ).toBe("Qwen3");
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-llama",
+          name: "Qwen3_FP16 · llama.cpp",
+          quant: "FP16",
+        }),
+      ).toBe("Qwen3");
+      expect(
+        formatSimpleModelName({
+          id: "qwen3-mlx",
+          name: "Qwen3_Q8_0 · MLX",
+          quant: "Q8_0",
+        }),
+      ).toBe("Qwen3");
+      // Safe non-empty fallback when stripping removes every token.
+      expect(
+        formatSimpleModelName({
+          id: "only-engine",
+          name: "IQ3_S · oMLX",
+          quant: "IQ3_S",
+        }),
+      ).toBe("Local model");
+      expect(
+        formatSimpleModelName(
+          {
+            id: "only-engine",
+            name: "oMLX",
+            quant: "",
+          },
+          zhShard.localModelsUx.simpleFallbackModelName,
+        ),
+      ).toBe(zhShard.localModelsUx.simpleFallbackModelName);
+
+      // Underscore boundary detection in containsSimpleModeJargon.
+      expect(containsSimpleModeJargon("Optimized Qwen3_IQ3_S build")).toBe(
+        true,
+      );
+      expect(
+        containsSimpleModeJargon(
+          "\u9002\u7528 Qwen3_IQ3_S \u8f7b\u91cf\u7248\u672c",
+        ),
+      ).toBe(true);
+      expect(containsSimpleModeJargon("Runs through oMLX acceleration")).toBe(
+        true,
+      );
+
+      const downloadingOmlx = modelView(
+        localModel({
+          description:
+            "Optimized Qwen3_IQ3_S build running on oMLX for fast replies.",
+          download: {
+            bytes_per_second: 18_000_000,
+            done_bytes: gb(3),
+            step: "download",
+            total_bytes: gb(8),
+          },
+          download_bytes: gb(8),
+          engine: "omlx",
+          engine_display_name: "oMLX",
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-omlx",
+          id: "qwen3-omlx:IQ3_S",
+          memory_bytes: gb(9),
+          name: "Qwen3_IQ3_S · oMLX",
+          pool: "gpu:1",
+          quant: "IQ3_S",
+          state: "downloading",
+        }),
+      );
+      const siblingVariant = modelView(
+        localModel({
+          description: "Compact Qwen3_IQ3_S runtime option.",
+          download_bytes: gb(10),
+          engine: "llama.cpp",
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-omlx",
+          id: "qwen3-omlx:Q4_K_M",
+          memory_bytes: gb(11),
+          name: "Qwen3_Q4_K_M · llama.cpp",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "absent",
+        }),
+      );
+      const view = labView({ models: [downloadingOmlx, siblingVariant] });
+      const entries = modelEntries(view);
+
+      const noop = () => {};
+      for (const lang of ["en", "zh-CN"] as const) {
+        cleanup();
+        await setLanguage(lang);
+        const rendered = render(
+          <InterfaceContext value={{ simple: true } as never}>
+            <ModelRow
+              disabled={false}
+              entry={entries[0]!}
+              expanded
+              onCancel={noop}
+              onDownload={noop}
+              onLoad={noop}
+              onRemove={noop}
+              onSelectVariant={noop}
+              onToggle={noop}
+              onUnload={noop}
+              variants={entries}
+              view={view}
+            />
+          </InterfaceContext>,
+        );
+
+        const progressbar = within(rendered.container).getByRole("progressbar");
+        const progressLabel = progressbar.getAttribute("aria-label") ?? "";
+        expect(progressLabel).toContain("Qwen3");
+        expect(progressLabel).not.toContain("IQ3_S");
+        expect(progressLabel).not.toContain("oMLX");
+        expect(containsSimpleModeJargon(progressLabel)).toBe(false);
+
+        const fullText = rendered.container.textContent ?? "";
+        expect(fullText).not.toContain("Qwen3_IQ3_S");
+        expect(fullText).not.toContain("IQ3_S");
+        expect(fullText).not.toContain("oMLX");
+        expect(fullText).not.toContain("llama.cpp");
+        expect(fullText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+        expect(containsSimpleModeJargon(fullText)).toBe(false);
+
+        const allAriaLabels = Array.from(
+          rendered.container.querySelectorAll("[aria-label]"),
+          (el) => el.getAttribute("aria-label") ?? "",
+        ).join(" | ");
+        expect(allAriaLabels).not.toContain("IQ3_S");
+        expect(allAriaLabels).not.toContain("oMLX");
+        expect(containsSimpleModeJargon(allAriaLabels)).toBe(false);
+      }
+    });
+
+    it("classifies absent fits_now + high memory pressure as tight across filter chip and inline quant dropdown (P1-2)", async () => {
+      const highPressureVariant = modelView(
+        localModel({
+          download_bytes: gb(6),
+          fit: "gpu",
+          fits_now: undefined,
+          group_id: "qwen3-pressure",
+          id: "qwen3-pressure:Q4_K_M",
+          memory_bytes: gb(7),
+          memory_pressure_warning: { level: "high" },
+          name: "Qwen3 Pressure",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "loaded",
+        }),
+      );
+      const calmVariant = modelView(
+        localModel({
+          download_bytes: gb(4),
+          fit: "gpu",
+          fits_now: undefined,
+          group_id: "qwen3-pressure",
+          id: "qwen3-pressure:IQ3_S",
+          memory_bytes: gb(5),
+          name: "Qwen3 Pressure",
+          pool: "gpu:1",
+          quant: "IQ3_S",
+          state: "absent",
+        }),
+      );
+      // Ample pool memory ensures raw modelFitsCurrentMemory would return true
+      // unless the high-pressure guard runs BEFORE the memory fallback.
+      const view = labView({
+        models: [highPressureVariant, calmVariant],
+      });
+      const entries = modelEntries(view);
+      const highEntry = entries.find(
+        (e) => e.model.id === "qwen3-pressure:Q4_K_M",
+      )!;
+      const calmEntry = entries.find(
+        (e) => e.model.id === "qwen3-pressure:IQ3_S",
+      )!;
+
+      expect(evaluateVariantFit(view, highEntry)).toBe("tight");
+      expect(isEntryFitsComputer(highEntry, view)).toBe(false);
+      expect(evaluateVariantFit(view, calmEntry)).toBe("fits_now");
+      expect(isEntryFitsComputer(calmEntry, view)).toBe(true);
+
+      const sections = buildModelGroups(entries);
+      const group = [...sections.myModels, ...sections.market].find(
+        (g) => g.key === "group:qwen3-pressure",
+      )!;
+      expect(filterGroupVariantsForFit(group, true, view)).toEqual([calmEntry]);
+
+      render(
+        <InlineQuantSelector
+          modelName="Qwen3 Pressure"
+          onSelectVariant={() => {}}
+          selectedId={calmEntry.model.id}
+          variants={[calmEntry, highEntry]}
+          view={view}
+        />,
+      );
+      const select = screen.getByLabelText(
+        "Select quantization variant for Qwen3 Pressure",
+      );
+      const options = await openInlineQuantOptions(select);
+      const highText =
+        options.find((o) => (o.textContent ?? "").includes("Q4_K_M"))
+          ?.textContent ?? "";
+      const calmText =
+        options.find((o) => (o.textContent ?? "").includes("IQ3_S"))
+          ?.textContent ?? "";
+      expect(highText).toContain("Tight");
+      expect(highText).not.toContain("Fits");
+      expect(calmText).toContain("Fits");
+    });
+
+    it("renders the inline quant picker cleanly inside Spotlight rows when 2+ eligible Inkling variants exist (P2)", async () => {
+      const inklingQ4 = modelView(
+        localModel({
+          download_bytes: gb(14),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "inkling-2-mini",
+          id: "inkling-2-mini:UD-Q4_K_M",
+          memory_bytes: gb(16),
+          name: "Inkling 2 Mini (UD-Q4_K_M)",
+          pool: "gpu:1",
+          quant: "UD-Q4_K_M",
+          recommended: true,
+          state: "absent",
+        }),
+      );
+      const inklingIq3 = modelView(
+        localModel({
+          download_bytes: gb(11.4),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "inkling-2-mini",
+          id: "inkling-2-mini-iq3xxs:UD-IQ3_XXS",
+          memory_bytes: gb(13.5),
+          name: "Inkling 2 Mini (UD-IQ3_XXS)",
+          pool: "gpu:1",
+          quant: "UD-IQ3_XXS",
+          state: "absent",
+        }),
+      );
+      const view = labView({
+        models: [inklingQ4, inklingIq3],
+      });
+      const entries = modelEntries(view);
+      const onSelectVariant = vi.fn();
+      const noop = () => {};
+
+      const rendered = render(
+        <ModelRow
+          disabled={false}
+          entry={entries[0]!}
+          expanded={false}
+          inSpotlight
+          onCancel={noop}
+          onDownload={noop}
+          onLoad={noop}
+          onRemove={noop}
+          onSelectVariant={onSelectVariant}
+          onToggle={noop}
+          onUnload={noop}
+          variants={entries}
+          view={view}
+        />,
+      );
+
+      const picker = within(rendered.container).getByRole("combobox", {
+        name: "Select quantization variant for Inkling 2 Mini",
+      });
+      expect(picker).toBeVisible();
+      expect(picker).toHaveTextContent("UD-Q4_K_M");
+
+      const options = await openInlineQuantOptions(picker);
+      expect(options).toHaveLength(2);
+      const iq3Option = options.find((o) =>
+        (o.textContent ?? "").includes("UD-IQ3_XXS"),
+      );
+      expect(iq3Option).toBeDefined();
+      fireEvent.click(iq3Option!);
+      expect(onSelectVariant).toHaveBeenCalledWith(
+        "inkling-2-mini-iq3xxs:UD-IQ3_XXS",
+      );
+
+      // Single-variant Spotlight row stays uncluttered (no picker).
+      cleanup();
+      const singleRendered = render(
+        <ModelRow
+          disabled={false}
+          entry={entries[0]!}
+          expanded={false}
+          inSpotlight
+          onCancel={noop}
+          onDownload={noop}
+          onLoad={noop}
+          onRemove={noop}
+          onSelectVariant={onSelectVariant}
+          onToggle={noop}
+          onUnload={noop}
+          variants={[entries[0]!]}
+          view={view}
+        />,
+      );
+      expect(
+        within(singleRendered.container).queryByRole("combobox"),
+      ).toBeNull();
+    });
+  });
 });

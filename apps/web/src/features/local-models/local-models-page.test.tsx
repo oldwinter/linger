@@ -4824,9 +4824,10 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(
       within(card("Inkling 2 Mini")).queryByText("Featured"),
     ).not.toBeInTheDocument();
-    expect(
-      within(spotlightRegion()).queryByRole("combobox"),
-    ).not.toBeInTheDocument();
+    const spotlightPicker = within(spotlightRegion()).getByRole("combobox", {
+      name: "Select quantization variant for Inkling 2 Mini",
+    });
+    expect(spotlightPicker).toHaveTextContent("UD-Q4_K_M");
     fireEvent.click(
       within(spotlightRegion()).getByRole("button", {
         name: "Download Inkling 2 Mini",
@@ -6831,7 +6832,8 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await findModels();
 
     // The spotlight carries no recommendation strip, and the row neither
-    // quant fidelity, engine pills, savings, nor a version picker.
+    // quant fidelity, engine pills, nor savings; multi-variant Spotlight rows
+    // surface the inline quantization picker cleanly.
     const spotlight = spotlightRegion();
     expect(spotlight.querySelector("[data-recommendation-strip]")).toBeNull();
     expect(spotlight).not.toHaveTextContent("Best for this computer");
@@ -6839,7 +6841,11 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(inklingCard.querySelector("[data-quant-fidelity]")).toBeNull();
     expect(inklingCard.querySelector("[data-engine]")).toBeNull();
     expect(inklingCard).not.toHaveTextContent("Saves 5.8 GB");
-    expect(within(inklingCard).queryByRole("combobox")).toBeNull();
+    expect(
+      within(inklingCard).getByRole("combobox", {
+        name: "Select quantization variant for Inkling 2 Mini",
+      }),
+    ).toHaveTextContent("GSQ-RCO-IQ3_S");
     expect(statusOf("Inkling 2 Mini")).toBe("");
 
     // Expanded details awaken Tier-A anatomy, provenance, quant spec, and sibling variants.

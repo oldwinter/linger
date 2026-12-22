@@ -129,6 +129,9 @@ export function evaluateVariantFit(
     return model.fits_now ? "fits_now" : "tight";
   }
   if (!modelFitsPoolCapacity(view, model)) return "exceeds";
+  if (model.memory_pressure_warning?.level === "high") {
+    return "tight";
+  }
   return modelFitsCurrentMemory(view, model) ? "fits_now" : "tight";
 }
 

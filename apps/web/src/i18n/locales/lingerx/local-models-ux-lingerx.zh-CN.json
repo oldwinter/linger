@@ -70,6 +70,7 @@
     "resetDefaultsSuccessRestartedToast": "已恢复 {count} 项默认参数并重启本地推理引擎。",
     "resetDefaultsSuccessToast": "已恢复默认参数并刷新本地模型健康状态。",
     "simpleDegradationMemoryAdjusted": "已自动调整以适配当前可用内存",
+    "simpleFallbackModelName": "本地模型",
     "simpleIssueLoadFailed": "该模型暂时无法在这台电脑上启动",
     "simpleIssueUnavailable": "当前电脑暂不支持运行此模型",
     "simpleMemoryAdjustedBadge": "已自动适配内存",

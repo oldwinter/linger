@@ -89,6 +89,7 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "Default parameters restored and local model health refreshed.",
   simpleDegradationMemoryAdjusted:
     "Adjusted automatically to fit available memory",
+  simpleFallbackModelName: "Local model",
   simpleIssueLoadFailed: "Could not start this model on this computer",
   simpleIssueUnavailable: "Not available for this computer right now",
   simpleMemoryAdjustedBadge: "Auto-adjusted for memory",

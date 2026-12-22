@@ -536,7 +536,7 @@ function VariantComparisonTable({
                 ? quantTierLabel(resolveQuantTier(vm), t)
                 : vm.quant;
               const accessibleVariantName = isSimpleMode
-                ? formatSimpleModelName(vm)
+                ? formatSimpleModelName(vm, t(ux.simpleFallbackModelName))
                 : vm.name;
               const isRecommendedPick =
                 vm.suitability_rank === 1 ||
