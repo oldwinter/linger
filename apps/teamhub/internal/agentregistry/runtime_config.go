@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -246,6 +247,14 @@ func (s *Service) AnotherMePlacements(ctx context.Context, filter store.ListAnot
 		}
 		if effort := teamhubinternal.SystemModelReasoningEffort(strings.TrimSpace(row.RuntimeReasoningEffort)); effort.Valid() {
 			override.RuntimeReasoningEffort = &effort
+		}
+		if row.RuntimeTemperature.Valid &&
+			!math.IsNaN(row.RuntimeTemperature.Float64) &&
+			!math.IsInf(row.RuntimeTemperature.Float64, 0) &&
+			row.RuntimeTemperature.Float64 >= 0 &&
+			row.RuntimeTemperature.Float64 <= 2 {
+			temp := math.Round(row.RuntimeTemperature.Float64*100) / 100
+			override.RuntimeTemperature = &temp
 		}
 		byKind[row.WorkloadKind] = override
 	}

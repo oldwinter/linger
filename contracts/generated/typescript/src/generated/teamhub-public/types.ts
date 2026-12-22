@@ -12510,6 +12510,11 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
@@ -12524,6 +12529,8 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /** Format: double */
+      runtime_temperature?: number | null;
       source: components["schemas"]["SystemModelRouteSource"];
       fallback_reason?: components["schemas"]["SystemModelRouteFallbackReason"];
     };
@@ -12549,7 +12556,18 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
       workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models). */
+      reset_workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction. */
+      workload_efforts?: {
+        [key: string]: components["schemas"]["SystemModelReasoningEffort"];
+      };
     };
     ApplySystemModelRoutePresetResponse: {
       preset: components["schemas"]["SystemModelRoutePresetKind"];
@@ -12562,6 +12580,11 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description External messaging channel bridged to this Room.

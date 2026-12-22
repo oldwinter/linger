@@ -52,6 +52,7 @@ export function applyWorkloadOverride(
   const {
     model: _baseModel,
     reasoningEffort: _baseEffort,
+    temperature: _baseTemperature,
     ...rest
   } = placement;
   return {
@@ -63,6 +64,9 @@ export function applyWorkloadOverride(
       ...(override.model ? { model: override.model } : {}),
       ...(override.reasoningEffort
         ? { reasoningEffort: override.reasoningEffort }
+        : {}),
+      ...(override.temperature !== undefined
+        ? { temperature: override.temperature }
         : {}),
     },
   };

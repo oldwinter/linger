@@ -2586,6 +2586,14 @@ export interface ModelInvoke {
    * Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.
    */
   queue_wait_ms?: number;
+  /**
+   * Optional explicit sampling temperature in [0.0, 2.0] for local and compatible Runtimes. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.
+   */
+  temperature?: number;
+  /**
+   * Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.
+   */
+  max_tokens?: number;
 }
 export interface ModelInvokeFile {
   path: string;

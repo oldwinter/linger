@@ -94,13 +94,14 @@ type ComputerInfo struct {
 
 // SystemRouteRecord mirrors one row in TeamHub system_model_routes.
 type SystemRouteRecord struct {
-	WorkloadKind           string `json:"workload_kind"`
-	Mode                   string `json:"mode"`
-	ComputerID             string `json:"computer_id"`
-	LocalRuntimeType       string `json:"local_runtime_type"`
-	RuntimeModel           string `json:"runtime_model"`
-	RuntimeReasoningEffort string `json:"runtime_reasoning_effort"`
-	UpdatedAt              string `json:"updated_at"`
+	WorkloadKind           string   `json:"workload_kind"`
+	Mode                   string   `json:"mode"`
+	ComputerID             string   `json:"computer_id"`
+	LocalRuntimeType       string   `json:"local_runtime_type"`
+	RuntimeModel           string   `json:"runtime_model"`
+	RuntimeReasoningEffort string   `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     *float64 `json:"runtime_temperature,omitempty"`
+	UpdatedAt              string   `json:"updated_at"`
 }
 
 // ComputerAgentRecord mirrors one owner-placed Agent on a Local Computer.
@@ -1034,6 +1035,20 @@ func (o *Orchestrator) executeTeamHubStep(
 		}
 		before, hadBefore := currentRoutes[workloadKind]
 		target := parseSystemRouteFromStep(workloadKind, computer.ComputerID, step)
+		// Effort-only tuning on the same custom route must never wipe an
+		// existing custom sampling temperature when the step payload omitted
+		// runtime_temperature.
+		_, hasExplicitTemp := step.Payload["runtime_temperature"]
+		if !hasExplicitTemp &&
+			hadBefore &&
+			before.Mode == string(httpapi.SystemModelRouteModeCustom) &&
+			target.Mode == string(httpapi.SystemModelRouteModeCustom) &&
+			before.LocalRuntimeType == target.LocalRuntimeType &&
+			before.RuntimeModel == target.RuntimeModel &&
+			before.RuntimeTemperature != nil {
+			tempCopy := *before.RuntimeTemperature
+			target.RuntimeTemperature = &tempCopy
+		}
 		updated, err := o.routes.UpdateSystemRoute(ctx, viewer.AccountID, viewer.TenantID, target)
 		if err != nil {
 			return appliedTeamHubCompensation{}, "", err
@@ -1398,6 +1413,10 @@ func parseSystemRouteFromStep(workloadKind, defaultComputerID string, step sagaS
 		if effort, _ := step.Payload["runtime_reasoning_effort"].(string); strings.TrimSpace(effort) != "" {
 			route.RuntimeReasoningEffort = strings.TrimSpace(effort)
 		}
+		if rawTemp, ok := step.Payload["runtime_temperature"].(float64); ok && rawTemp >= 0 && rawTemp <= 2 {
+			temp := rawTemp
+			route.RuntimeTemperature = &temp
+		}
 	}
 	if route.Mode == string(httpapi.SystemModelRouteModeCustom) && route.ComputerID == "" {
 		route.ComputerID = defaultComputerID
@@ -1449,6 +1468,10 @@ func validDismissAction(a httpapi.LocalHealthDismissAction) bool {
 func copyRoutesMap(in map[string]SystemRouteRecord) map[string]SystemRouteRecord {
 	out := make(map[string]SystemRouteRecord, len(in))
 	for k, v := range in {
+		if v.RuntimeTemperature != nil {
+			temp := *v.RuntimeTemperature
+			v.RuntimeTemperature = &temp
+		}
 		out[k] = v
 	}
 	return out

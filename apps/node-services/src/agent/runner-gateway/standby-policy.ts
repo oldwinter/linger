@@ -4,7 +4,12 @@ import type {
   ModelInvoked,
 } from "@linger/wire-contracts/runner-gateway/types";
 import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
-import { isBackgroundModelCall } from "../../model-tasks.js";
+import {
+  isBackgroundModelCall,
+  isOfflineBatchModelCall,
+  isRealtimeStandbyFallbackCall,
+  isStandbyManagedCall,
+} from "../../model-tasks.js";
 
 export type LocalModelStandbyPolicy = NonNullable<
   LocalModelsSnapshot["standby_policy"]
@@ -90,29 +95,87 @@ export function resolveStandbyPolicy(
 }
 
 /**
- * Decides whether a model invocation may wake a standby local model on demand.
- * Interactive work always wakes; background work wakes only when the cached
- * LocalModelsSnapshot.standby_policy is explicitly set to wake_on_demand.
+ * Returns true when the addressed local Pi model (or at least one downloaded
+ * local model when unnamed/aliased) is in healthy wakeable standby (`idle` or
+ * `loading`, not `loaded`, `failed`, `absent`, or `downloading`).
  */
-export function shouldWakeLocalModel(
-  kind: string,
-  snapshot?: Pick<LocalModelsSnapshot, "standby_policy">,
+export function isLocalPiModelWakeableStandby(
+  snapshot: Partial<LocalModelsSnapshot> | undefined,
+  model?: string,
 ): boolean {
-  if (!isBackgroundModelCall(kind)) return true;
-  return resolveStandbyPolicy(snapshot) === "wake_on_demand";
+  if (!snapshot?.available || !Array.isArray(snapshot.models)) return false;
+  const normalized = model ? normalizeLocalPiModel(model) : "";
+  if (normalized && normalized !== "localmodels/localmodels-agent") {
+    const target = snapshot.models.find(
+      (entry) =>
+        entry.pi_model !== undefined &&
+        normalizeLocalPiModel(entry.pi_model) === normalized,
+    );
+    return (
+      target !== undefined &&
+      (target.state === "idle" || target.state === "loading")
+    );
+  }
+  if (snapshot.models.some((entry) => entry.state === "loaded")) {
+    return false;
+  }
+  return snapshot.models.some(
+    (entry) =>
+      Boolean(entry.pi_model) &&
+      (entry.state === "idle" || entry.state === "loading"),
+  );
 }
 
 /**
- * Decides whether a background call targeting a standby local Pi model may
- * reroute to another loaded local model or ready runtime on the same Computer.
- * Interactive work always wakes its own target; explicit skip_when_standby and
- * wake_on_demand policies disable automatic fallback rerouting.
+ * Decides whether a model invocation may wake a standby local model on demand.
+ * - Interactive work (`approval`, `voice_live`, `voice_ask`, `meeting_notes`)
+ *   always wakes if dispatched directly to Pi (note: under `fallback_route`,
+ *   `RuntimeModelCall` still proactively reroutes `approval` to a ready
+ *   fallback first so permission checks stay low-latency whenever a fallback
+ *   exists, while waking Pi when Pi is the sole/forced target).
+ * - Explicit `wake_on_demand` wakes all calls; `skip_when_standby` never wakes
+ *   background calls.
+ * - Under default `fallback_route`, real-time background `triage` stays
+ *   non-waking so it never cold-loads a local model for pre-filtering, while
+ *   offline async batch work (`agent_memory`, `memory`, `wiki`, `profile`,
+ *   `insight`) wakes a healthy standby (`idle`/`loading`) local model on demand
+ *   when no other local model is already loaded.
+ */
+export function shouldWakeLocalModel(
+  kind: string,
+  snapshot?: Partial<LocalModelsSnapshot>,
+  model?: string,
+): boolean {
+  if (!isBackgroundModelCall(kind)) return true;
+  const policy = resolveStandbyPolicy(snapshot);
+  if (policy === "wake_on_demand") return true;
+  if (policy === "skip_when_standby") return false;
+  if (isRealtimeStandbyFallbackCall(kind)) {
+    return false;
+  }
+  if (
+    isOfflineBatchModelCall(kind) &&
+    isLocalPiModelWakeableStandby(snapshot, model) &&
+    loadedLocalPiModels(snapshot).length === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Decides whether a call targeting a standby local Pi model may reroute to
+ * another loaded local model or ready runtime on the same Computer.
+ * Voice/meeting interactive work always wakes its own target; real-time
+ * `approval` aligns with `triage` under `fallback_route` so permission checks
+ * never block on cold local model loads. Explicit `skip_when_standby` and
+ * `wake_on_demand` policies disable automatic fallback rerouting.
  */
 export function shouldFallbackWhenStandby(
   kind: string,
   snapshot?: Pick<LocalModelsSnapshot, "standby_policy">,
 ): boolean {
-  if (!isBackgroundModelCall(kind)) return false;
+  if (!isStandbyManagedCall(kind)) return false;
   return resolveStandbyPolicy(snapshot) === "fallback_route";
 }
 
@@ -147,9 +210,9 @@ export function isLocalPiModelOnStandby(
  * Computer's snapshot, preserving snapshot order.
  */
 export function loadedLocalPiModels(
-  snapshot: LocalModelsSnapshot | undefined,
+  snapshot: Partial<LocalModelsSnapshot> | undefined,
 ): readonly string[] {
-  if (!snapshot?.available) return [];
+  if (!snapshot?.available || !Array.isArray(snapshot.models)) return [];
   const loaded: string[] = [];
   for (const entry of snapshot.models) {
     if (entry.state === "loaded" && entry.pi_model) {

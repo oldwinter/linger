@@ -554,6 +554,43 @@ func SpecSupportsThinkingDisable(spec DirectPiModelSpec) bool {
 	}
 }
 
+// LocalModelSupportsEnableThinkingToggle reports whether a local model family
+// supports disabling reasoning via chat_template_kwargs.enable_thinking=false
+// even when an older catalog entry omitted "none" from its efforts list.
+func LocalModelSupportsEnableThinkingToggle(modelID, family, name string) bool {
+	combined := strings.ToLower(strings.TrimSpace(modelID + " " + family + " " + name))
+	if combined == "" {
+		return false
+	}
+	for _, token := range []string{
+		"spark-x2",
+		"spark_x2",
+		"qwen3",
+		"qwen-3",
+		"qwen4",
+		"qwen-4",
+		"gemma-4",
+		"gemma4",
+		"gemma_4",
+	} {
+		if strings.Contains(combined, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// LocalSpecUsesEnableThinkingDisable reports whether a local Pi model spec
+// should disable thinking via chat_template_kwargs.enable_thinking=false (and
+// drop conflicting reasoning_effort) when "none" effort is requested.
+func LocalSpecUsesEnableThinkingDisable(spec DirectPiModelSpec) bool {
+	if normalizePiThinkingControl(spec.ThinkingControl) == piThinkingControlQwenChatTemplate {
+		return true
+	}
+	return LocalModelSupportsEnableThinkingToggle(spec.Model, spec.Family, spec.Name) ||
+		LocalModelSupportsEnableThinkingToggle(spec.PiModel, "", "")
+}
+
 func piMaxTokens(contextWindow uint64) uint64 {
 	if contextWindow == 0 {
 		return unknownCtxPiMaxTokens

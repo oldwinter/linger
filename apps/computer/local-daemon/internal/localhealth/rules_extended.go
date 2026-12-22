@@ -770,7 +770,12 @@ func formatRouteSummary(r TeamHubSystemRoute) string {
 		return "follow_another_me"
 	}
 	eff := nonEmpty(r.RuntimeReasoningEffort, "medium")
-	return fmt.Sprintf("custom:%s@%s", r.RuntimeModel, eff)
+	base := fmt.Sprintf("custom:%s@%s", r.RuntimeModel, eff)
+	if r.RuntimeTemperature != nil && !math.IsNaN(*r.RuntimeTemperature) && !math.IsInf(*r.RuntimeTemperature, 0) {
+		rounded := math.Round(*r.RuntimeTemperature*100) / 100
+		return fmt.Sprintf("%s|temp=%g", base, rounded)
+	}
+	return base
 }
 
 func nonEmpty(v, fallback string) string {

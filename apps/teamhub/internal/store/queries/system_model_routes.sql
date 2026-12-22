@@ -8,6 +8,7 @@ SELECT
     coalesce(route.local_runtime_type, '')::text AS local_runtime_type,
     coalesce(route.runtime_model, '')::text AS runtime_model,
     coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    route.runtime_temperature,
     route.updated_at
 FROM system_model_routes route
 WHERE route.tenant_id = sqlc.arg(tenant_id)::text
@@ -25,7 +26,8 @@ SELECT
     route.computer_id::text AS computer_id,
     route.local_runtime_type::text AS local_runtime_type,
     coalesce(route.runtime_model, '')::text AS runtime_model,
-    coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort
+    coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    route.runtime_temperature
 FROM system_model_routes route
 JOIN local_computers computer
   ON computer.computer_id = route.computer_id
@@ -49,6 +51,7 @@ INSERT INTO system_model_routes (
     local_runtime_type,
     runtime_model,
     runtime_reasoning_effort,
+    runtime_temperature,
     updated_at
 )
 VALUES (
@@ -60,6 +63,7 @@ VALUES (
     sqlc.narg(local_runtime_type)::text,
     sqlc.narg(runtime_model)::text,
     sqlc.narg(runtime_reasoning_effort)::text,
+    sqlc.narg(runtime_temperature)::double precision,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, workload_kind) DO UPDATE
@@ -68,6 +72,7 @@ SET mode = EXCLUDED.mode,
     local_runtime_type = EXCLUDED.local_runtime_type,
     runtime_model = EXCLUDED.runtime_model,
     runtime_reasoning_effort = EXCLUDED.runtime_reasoning_effort,
+    runtime_temperature = EXCLUDED.runtime_temperature,
     updated_at = EXCLUDED.updated_at
 RETURNING
     tenant_id,
@@ -78,4 +83,5 @@ RETURNING
     coalesce(local_runtime_type, '')::text AS local_runtime_type,
     coalesce(runtime_model, '')::text AS runtime_model,
     coalesce(runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    runtime_temperature,
     updated_at;

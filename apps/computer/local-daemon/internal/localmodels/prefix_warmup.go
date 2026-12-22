@@ -450,15 +450,11 @@ func resolveWarmupEndpointAPIKey(toolStateDir, modelID, baseURL, specBaseURL, sp
 	if toolStateDir == "" {
 		return ""
 	}
-	if index, ok := readRuntimeIndex(toolStateDir); ok {
-		if record, found := matchDiskModelByID(index.models, modelID); found &&
-			sameEndpointRoot(record.BaseURL, baseURL) {
-			if key := readTelemetryAPIKey(record.APIKeyFile); key != "" {
-				return key
-			}
-		}
+	if key, _ := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); key != "" {
+		return key
 	}
-	return readDeployRecordAPIKey(lookupDeployRecord(toolStateDir, modelID, baseURL, true))
+	_, key, _ := lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return key
 }
 
 // reconcilePrefixWarmups schedules one-shot background prefix warm-ups for

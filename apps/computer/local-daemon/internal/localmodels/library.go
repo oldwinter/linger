@@ -196,24 +196,27 @@ type Library struct {
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
-	unreadable      bool
-	jobs            map[string]*job
-	downloadTracker *downloadProgressTracker
-	probes          map[string]*activeProbe
-	probeUnknown    map[string]probeFingerprint
-	polySlots       map[string]polySlotResult
+	unreadable         bool
+	jobs               map[string]*job
+	downloadTracker    *downloadProgressTracker
+	probes             map[string]*activeProbe
+	probeUnknown       map[string]probeTarget
+	probeDriftAttempts map[string]probeDriftState
+	polySlots          map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations   map[string]uint64
-	prober                *concurrencyProber
-	warmupPrefix          func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	warmupOMLXPrefix      func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	beforeModelTeardown   func()
-	prefetchCancel        context.CancelFunc
-	prefetchActive        bool
-	prefetchUserPreempt   int
-	stagedPrefetchTargets map[string]string
-	prefixWarmups         map[string]*activePrefixWarmup
-	prefixWarmed          map[string]prefixWarmupFingerprint
+	polySlotGenerations          map[string]uint64
+	engineTelemetryAuthBackoff   map[string]engineAuthBackoffEntry
+	engineTelemetryPreferredAuth map[string]enginePreferredAuthEntry
+	prober                       *concurrencyProber
+	warmupPrefix                 func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix             func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	beforeModelTeardown          func()
+	prefetchCancel               context.CancelFunc
+	prefetchActive               bool
+	prefetchUserPreempt          int
+	stagedPrefetchTargets        map[string]string
+	prefixWarmups                map[string]*activePrefixWarmup
+	prefixWarmed                 map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -371,7 +374,7 @@ func New(options Options) *Library {
 		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
 		managedPiRoots:           options.ManagedPiRoots,
 		withPiSettingsSync:       options.WithPiSettingsSync,
-		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
+		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
 		polySlots:           make(map[string]polySlotResult),
 		polySlotGenerations: make(map[string]uint64),
 		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
@@ -400,6 +403,10 @@ func New(options Options) *Library {
 	}
 	library.prober = newConcurrencyProber(probeCacheDir, toolStateDir)
 	library.prober.authLookup = library.lookupProbeAuth
+	library.prober.authLookupWithBinding = library.lookupProbeAuthWithBinding
+	if options.Now != nil {
+		library.prober.now = options.Now
+	}
 	if library.ensureLoadTimeout <= 0 {
 		library.ensureLoadTimeout = defaultEnsureLoadTimeout
 	}
@@ -1188,15 +1195,33 @@ func (l *Library) pruneThinkingControlsLocked(activeSpecs []DirectPiModelSpec) {
 	}
 }
 
+func applyThinkingControlEfforts(spec *DirectPiModelSpec) {
+	if spec == nil || len(spec.Efforts) == 0 {
+		return
+	}
+	// PolyStrata models publish their own authoritative effort list (for example
+	// ["low", "high", "xhigh"]); never synthesize "none" onto them from fallback
+	// wire thinking_control defaults.
+	if isPolyStrataEngine(normalizeEngineName(spec.Engine)) {
+		return
+	}
+	if !LocalModelSupportsEnableThinkingToggle(spec.Model, spec.Family, spec.Name) {
+		return
+	}
+	switch normalizePiThinkingControl(spec.ThinkingControl) {
+	case piThinkingControlQwenChatTemplate, piThinkingControlReasoningEffortNone:
+		if !specAllowsThinkingLevel(spec.Efforts, "off") {
+			spec.Efforts = append([]string{"none"}, spec.Efforts...)
+		}
+	}
+}
+
 func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []DirectPiModelSpec {
 	if l == nil || len(specs) == 0 {
 		return specs
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.thinkingControls) == 0 {
-		return specs
-	}
 	out := slices.Clone(specs)
 	for i := range out {
 		if out[i].ThinkingControl == "" {
@@ -1204,6 +1229,7 @@ func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []Direc
 				out[i].ThinkingControl = cached
 			}
 		}
+		applyThinkingControlEfforts(&out[i])
 	}
 	return out
 }
@@ -1255,11 +1281,13 @@ func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []D
 			} else if spec.ThinkingControl == "" {
 				out[i].ThinkingControl = piThinkingControlReasoningEffortNone
 			}
+			applyThinkingControlEfforts(&out[i])
 			l.mu.Unlock()
 			continue
 		}
 		l.mu.Unlock()
 		if spec.ThinkingControl != "" {
+			applyThinkingControlEfforts(&out[i])
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, localLlamaPropsTimeout)
@@ -1277,6 +1305,7 @@ func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []D
 			l.thinkingControls[key] = detected
 			l.mu.Unlock()
 			out[i].ThinkingControl = detected
+			applyThinkingControlEfforts(&out[i])
 		}
 	}
 	return out
@@ -4425,21 +4454,36 @@ func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool 
 }
 
 func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
+	reqModel, key, _, found := l.lookupProbeAuthWithBinding(model, baseURL)
+	return reqModel, key, found
+}
+
+func (l *Library) lookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool) {
 	for _, backend := range l.backends {
-		if provider, supported := backend.(BackendAuthProvider); supported {
+		if provider, supported := backend.(BackendAuthBindingProvider); supported {
+			if reqModel, key, resolvedPath, found := provider.LookupProbeAuthWithBinding(model, baseURL); found {
+				return reqModel, key, resolvedPath, true
+			}
+		} else if provider, supported := backend.(BackendAuthProvider); supported {
 			if reqModel, key, found := provider.LookupProbeAuth(model, baseURL); found {
-				return reqModel, key, true
+				return reqModel, key, "", true
 			}
 		}
 	}
 	normalizedBase := normalizeEndpointURL(baseURL)
+	if normalizedBase == "" {
+		return "", "", "", false
+	}
 	l.mu.Lock()
 	specs := slices.Clone(l.specs)
 	l.mu.Unlock()
 	for _, spec := range specs {
+		if !sameEndpointRoot(spec.BaseURL, baseURL) {
+			continue
+		}
 		matchesPi := model.PiModel != "" && sameLocalPiModel(spec.PiModel, model.PiModel)
-		matchesURL := normalizedBase != "" && normalizeEndpointURL(spec.BaseURL) == normalizedBase
-		if !matchesPi && !matchesURL {
+		matchesID := model.ID != "" && (strings.TrimSpace(spec.Model) == strings.TrimSpace(model.ID) || strings.TrimSpace(spec.PiModel) == strings.TrimSpace(model.ID))
+		if !matchesPi && !matchesID {
 			continue
 		}
 		reqModel := strings.TrimSpace(spec.Model)
@@ -4447,14 +4491,18 @@ func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (reques
 			reqModel = model.ID
 		}
 		key := strings.TrimSpace(spec.APIKey)
-		if key == "" && strings.TrimSpace(spec.APIKeyFile) != "" {
-			if resolved := readLocalAPIKey(spec.APIKeyFile); resolved != defaultDirectAPIKey {
-				key = resolved
+		var resolvedPath string
+		if trimmedPath := strings.TrimSpace(spec.APIKeyFile); trimmedPath != "" {
+			resolvedPath = filepath.Clean(trimmedPath)
+			if key == "" {
+				if resolved := readLocalAPIKey(resolvedPath); resolved != defaultDirectAPIKey {
+					key = resolved
+				}
 			}
 		}
-		return reqModel, key, true
+		return reqModel, key, resolvedPath, true
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (l *Library) hasLoadableBackend() bool {

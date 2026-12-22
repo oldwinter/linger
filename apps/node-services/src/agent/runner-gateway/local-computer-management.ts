@@ -304,6 +304,12 @@ export const FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION = "0.84.0";
 // and close the connection.
 export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
 
+// The first release that decodes optional `temperature` (0.0-2.0) and
+// `max_tokens` (1-131072) on `execute:model_invoke`. Older Computers reject
+// unknown fields on model_invoke and close the connection, so they are omitted
+// for releases below this floor.
+export const FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION = "0.86.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

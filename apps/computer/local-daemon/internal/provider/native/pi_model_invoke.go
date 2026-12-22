@@ -1,6 +1,7 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -64,24 +65,47 @@ func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
 	return extPath, nil
 }
 
+// PiRequestOptions configures outbound provider request overrides injected by
+// the embedded before_provider_request Pi extension.
+type PiRequestOptions struct {
+	Schema                json.RawMessage     `json:"schema,omitempty"`
+	Messages              []map[string]string `json:"messages,omitempty"`
+	ReasoningBudgetTokens int                 `json:"reasoning_budget_tokens,omitempty"`
+	Temperature           *float64            `json:"temperature,omitempty"`
+	MaxTokens             int                 `json:"max_tokens,omitempty"`
+	DisableThinking       bool                `json:"disable_thinking,omitempty"`
+}
+
+// NeedsExtension reports whether any request override requires loading the
+// before_provider_request Pi extension.
+func (o PiRequestOptions) NeedsExtension() bool {
+	return len(bytes.TrimSpace(o.Schema)) > 0 ||
+		len(o.Messages) > 0 ||
+		o.ReasoningBudgetTokens > 0 ||
+		o.Temperature != nil ||
+		o.MaxTokens > 0 ||
+		o.DisableThinking
+}
+
 // WritePiStructuredOutputExtension writes the request options and the embedded minimal
 // before_provider_request extension into scratchDir and returns the extension
 // path to pass to `pi --extension`.
 func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, reasoningBudget int) (string, error) {
-	return writePiStructuredOutputExtension(scratchDir, schema, nil, reasoningBudget)
+	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
+		Schema:                schema,
+		ReasoningBudgetTokens: reasoningBudget,
+	})
 }
 
-// An explicit message list excludes Pi's runtime metadata (including its
-// working directory) from requests that produce public text.
-func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string, reasoningBudget int) (string, error) {
+// WritePiRequestOptionsExtension writes outbound request options (optional JSON
+// schema, sampling temperature, max_tokens, reasoning budget, and explicit
+// enable_thinking=false disable) and the embedded before_provider_request
+// extension into scratchDir.
+func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (string, error) {
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
-	options, err := json.Marshal(struct {
-		Schema                json.RawMessage     `json:"schema"`
-		Messages              []map[string]string `json:"messages,omitempty"`
-		ReasoningBudgetTokens int                 `json:"reasoning_budget_tokens,omitempty"`
-	}{schema, messages, reasoningBudget})
+	options, err := json.Marshal(opts)
 	if err != nil {
 		return "", err
 	}
@@ -93,6 +117,16 @@ func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage,
 		return "", err
 	}
 	return extPath, nil
+}
+
+// An explicit message list excludes Pi's runtime metadata (including its
+// working directory) from requests that produce public text.
+func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string, reasoningBudget int) (string, error) {
+	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
+		Schema:                schema,
+		Messages:              messages,
+		ReasoningBudgetTokens: reasoningBudget,
+	})
 }
 
 // InvokePiModel runs a single tool-free RPC turn on Pi, using model when
@@ -152,7 +186,16 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	if err != nil {
 		return Outcome{}, "", err
 	}
-	if model != "" && model != piDefaultModel && !IsManagedPiModel(model) {
+	requireLocalModel := profile.LocalOnly
+	if requireLocalModel {
+		if isPiDefaultModelAlias(model) || !IsLocalManagedPiModel(model) {
+			return Outcome{}, "", errors.New("Pi local model constraint requires an explicit managed local model")
+		}
+	} else if requiredEndpoint != nil {
+		if isPiDefaultModelAlias(model) || !IsManagedPiModel(model) {
+			return Outcome{}, "", errors.New("Pi pinned endpoint constraint requires an explicit managed model")
+		}
+	} else if model != "" && model != piDefaultModel && !IsManagedPiModel(model) {
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
 	}
 	args := append([]string{"--mode", "rpc", "--no-session", "--no-tools"}, PiRPCResourceArgs(instructionsFile)...)
@@ -222,6 +265,10 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	if !IsManagedPiProvider(catalog.Model.Provider) {
 		cancelProbe()
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
+	}
+	if requireLocalModel && !IsLocalManagedPiProvider(catalog.Model.Provider) {
+		cancelProbe()
+		return Outcome{}, "", errors.New("Pi local model constraint rejected non-local resolved provider")
 	}
 	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
 	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(model, reportedModel) {

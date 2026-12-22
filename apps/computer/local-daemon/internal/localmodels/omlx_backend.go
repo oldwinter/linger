@@ -94,6 +94,13 @@ type BackendAuthProvider interface {
 	LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
 }
 
+// BackendAuthBindingProvider is an optional interface implemented by pluggable
+// backends that can also report the cleaned API key file path bound to the
+// resolved loopback probe credential.
+type BackendAuthBindingProvider interface {
+	LookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool)
+}
+
 // IdleUnloadableBackend is an optional interface implemented by pluggable
 // backends that support unloading idle model weights from RAM while keeping
 // engine-managed caches (such as oMLX paged SSD KV blocks) intact on disk.
@@ -759,6 +766,7 @@ func (b *OMLXBackend) HandlesModel(model wire.LocalModel) bool {
 
 // LookupProbeAuth resolves the served model ID and bearer key for an oMLX model
 // directly from in-memory backend state without reading legacy deploy records.
+// Requires BOTH normalized loopback endpoint match AND exact known model match.
 func (b *OMLXBackend) LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
 	if b == nil {
 		return "", "", false
@@ -766,19 +774,44 @@ func (b *OMLXBackend) LookupProbeAuth(model wire.LocalModel, baseURL string) (re
 	wantBase := normalizeEndpointURL(b.baseURL + "/v1")
 	gotBase := normalizeEndpointURL(baseURL)
 	matchesURL := gotBase != "" && (gotBase == wantBase || gotBase == normalizeEndpointURL(b.baseURL))
+	if !matchesURL {
+		return "", "", false
+	}
 	b.mu.Lock()
 	served, known := b.servedModels[model.ID]
+	if !known {
+		if _, suffix, hasSlash := strings.Cut(strings.TrimSpace(model.PiModel), "/"); hasSlash && strings.TrimSpace(suffix) != "" {
+			candidate := strings.TrimSpace(suffix)
+			for _, servedID := range b.servedModels {
+				if servedID == candidate {
+					served = servedID
+					known = true
+					break
+				}
+			}
+		}
+	}
 	b.mu.Unlock()
-	if !known && !matchesURL {
+	if !known {
 		return "", "", false
 	}
 	if served == "" {
 		served = model.ID
-		if _, suffix, hasSlash := strings.Cut(strings.TrimSpace(model.PiModel), "/"); hasSlash && suffix != "" {
-			served = suffix
-		}
 	}
 	return served, b.apiKey, true
+}
+
+// LookupProbeAuthWithBinding resolves the served model ID, bearer key, and
+// cleaned API key file path for an oMLX model strictly bound to endpoint+model.
+func (b *OMLXBackend) LookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool) {
+	reqModel, key, found := b.LookupProbeAuth(model, baseURL)
+	if !found {
+		return "", "", "", false
+	}
+	if p := strings.TrimSpace(b.cfg.APIKeyFile); p != "" {
+		keyPath = filepath.Clean(p)
+	}
+	return reqModel, key, keyPath, true
 }
 
 func (b *OMLXBackend) resolveServedModelID(modelID string) string {

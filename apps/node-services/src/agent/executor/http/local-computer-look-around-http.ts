@@ -77,9 +77,11 @@ const parseLookAroundSweepRequest = (
           "run_id",
           "agent_id",
           "runtime_type",
+          "runtime_override",
           "model_id",
           "model_override",
           "reasoning_effort",
+          "reasoning_effort_override",
           "workspace_grant_id",
           "assignment_revision",
           "policy_mode",
@@ -106,6 +108,9 @@ const parseLookAroundSweepRequest = (
     !isValidId(value.agent_id) ||
     typeof value.runtime_type !== "string" ||
     !isSupportedLocalRuntimeType(value.runtime_type) ||
+    (value.runtime_override !== undefined &&
+      (typeof value.runtime_override !== "string" ||
+        !isSupportedLocalRuntimeType(value.runtime_override))) ||
     typeof value.model_id !== "string" ||
     value.model_id.trim().length === 0 ||
     value.model_id.length > 256 ||
@@ -115,6 +120,9 @@ const parseLookAroundSweepRequest = (
     (value.reasoning_effort !== undefined &&
       (typeof value.reasoning_effort !== "string" ||
         value.reasoning_effort.length > 64)) ||
+    (value.reasoning_effort_override !== undefined &&
+      (typeof value.reasoning_effort_override !== "string" ||
+        value.reasoning_effort_override.length > 64)) ||
     typeof value.workspace_grant_id !== "string" ||
     value.workspace_grant_id.trim().length === 0 ||
     value.workspace_grant_id.length > 128 ||
@@ -138,6 +146,9 @@ const parseLookAroundSweepRequest = (
     run_id: value.run_id,
     agent_id: value.agent_id,
     runtime_type: value.runtime_type,
+    ...(typeof value.runtime_override === "string"
+      ? { runtime_override: value.runtime_override }
+      : {}),
     model_id: value.model_id.trim(),
     ...(typeof value.model_override === "string" &&
     value.model_override.trim().length > 0
@@ -146,6 +157,10 @@ const parseLookAroundSweepRequest = (
     ...(typeof value.reasoning_effort === "string" &&
     value.reasoning_effort.trim().length > 0
       ? { reasoning_effort: value.reasoning_effort.trim() }
+      : {}),
+    ...(typeof value.reasoning_effort_override === "string" &&
+    value.reasoning_effort_override.trim().length > 0
+      ? { reasoning_effort_override: value.reasoning_effort_override.trim() }
       : {}),
     workspace_grant_id: value.workspace_grant_id.trim(),
     assignment_revision: value.assignment_revision as number,
@@ -396,10 +411,16 @@ export const handleLocalComputerLookAroundRun = async (
       agentId: body.agent_id,
       runId: body.run_id,
       runtimeType: body.runtime_type,
+      ...(body.runtime_override
+        ? { runtimeOverride: body.runtime_override }
+        : {}),
       modelId: body.model_id,
       ...(body.model_override ? { modelOverride: body.model_override } : {}),
       ...(body.reasoning_effort
         ? { reasoningEffort: body.reasoning_effort }
+        : {}),
+      ...(body.reasoning_effort_override
+        ? { reasoningEffortOverride: body.reasoning_effort_override }
         : {}),
       workspaceGrantId: body.workspace_grant_id,
       assignmentRevision: body.assignment_revision,

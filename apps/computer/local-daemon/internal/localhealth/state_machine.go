@@ -41,7 +41,11 @@ func ComputeConfigHash(activeModelID string, overrides map[string]OverrideRecord
 			return strings.Compare(a.WorkloadKind, b.WorkloadKind)
 		})
 		for _, r := range routes {
-			parts = append(parts, fmt.Sprintf("route:%s=%s:%s:%s", r.WorkloadKind, r.Mode, r.RuntimeModel, r.RuntimeReasoningEffort))
+			tempPart := ""
+			if r.RuntimeTemperature != nil {
+				tempPart = fmt.Sprintf(":temp=%g", *r.RuntimeTemperature)
+			}
+			parts = append(parts, fmt.Sprintf("route:%s=%s:%s:%s%s", r.WorkloadKind, r.Mode, r.RuntimeModel, r.RuntimeReasoningEffort, tempPart))
 		}
 		agents := append([]TeamHubAgentConfig(nil), teamhub.Agents...)
 		slices.SortFunc(agents, func(a, b TeamHubAgentConfig) int {

@@ -18837,10 +18837,19 @@ type ApplySystemModelRoutePresetRequest struct {
 	LocalRuntimeType *LocalRuntimeType `json:"local_runtime_type,omitempty"`
 
 	// Preset Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
-	Preset                 SystemModelRoutePresetKind  `json:"preset"`
+	Preset SystemModelRoutePresetKind `json:"preset"`
+
+	// ResetWorkloads Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models).
+	ResetWorkloads         *[]SystemWorkloadKind       `json:"reset_workloads,omitempty"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
-	Workloads              *[]SystemWorkloadKind       `json:"workloads,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
+
+	// WorkloadEfforts Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction.
+	WorkloadEfforts *map[string]SystemModelReasoningEffort `json:"workload_efforts,omitempty"`
+	Workloads       *[]SystemWorkloadKind                  `json:"workloads,omitempty"`
 }
 
 // ApplySystemModelRoutePresetResponse defines model for ApplySystemModelRoutePresetResponse.
@@ -33242,6 +33251,7 @@ type SystemModelRouteEffective struct {
 	LocalRuntimeType       LocalRuntimeType                `json:"local_runtime_type"`
 	RuntimeModel           *string                         `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort     `json:"runtime_reasoning_effort,omitempty"`
+	RuntimeTemperature     *float64                        `json:"runtime_temperature,omitempty"`
 
 	// Source Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
 	Source SystemModelRouteSource `json:"source"`
@@ -33279,6 +33289,9 @@ type SystemModelRouteOverride struct {
 	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // SystemModelRoutePresetKind Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
@@ -35063,6 +35076,9 @@ type UpdateSystemModelRouteRequest struct {
 	Mode                   SystemModelRouteMode        `json:"mode"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // UpdateTeamBotRequest defines model for UpdateTeamBotRequest.

@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ModelLease } from "../src/model-tasks.js";
 import {
   createRuntimeModelCall,
+  ModelCallError,
   type BackgroundCallOutcome,
   type LocalRuntimeType,
   type ModelPlacement,
@@ -198,28 +199,29 @@ function createHarness(options: {
 }
 
 describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () => {
-  it("proactively reroutes background calls, chains, and contextWindow to a ready non-Pi runtime when Pi local model is on standby", async () => {
+  it("proactively falls back real-time triage while waking healthy standby local Pi for offline batch calls and chains", async () => {
     const snap = makeSnapshot({});
     const h = createHarness({
       readyRuntimes: ["pi", "antigravity"],
       snapshot: () => snap,
     });
     try {
-      const windowTokens = await h.modelCall.contextWindow!({
+      // Real-time triage proactively falls back to a ready non-Pi runtime for low latency.
+      const triageWindowTokens = await h.modelCall.contextWindow!({
         placement: piPlacement,
-        workloadKind: "agent_memory",
+        workloadKind: "triage",
       });
-      expect(windowTokens).toBe(200_000);
+      expect(triageWindowTokens).toBe(200_000);
 
-      const structured = await h.modelCall.call({
-        kind: "memory",
-        key: "memory.facts:1",
+      const triage = await h.modelCall.call({
+        kind: "triage",
+        key: "triage:realtime:1",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
-        input: "Extract session facts",
-        schemaName: "facts",
+        input: "Pre-filter event",
+        schemaName: "triage",
         outputSchema: schema,
       });
-      expect(structured).toEqual({
+      expect(triage).toEqual({
         output: { ok: true },
         model: "gemini-2.5-pro",
       });
@@ -235,7 +237,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
           level: "info",
           event: "model_call.standby_fallback",
           fields: expect.objectContaining({
-            kind: "memory",
+            kind: "triage",
             from_runtime: "pi",
             to_runtime: "antigravity",
             trigger: "proactive",
@@ -243,7 +245,34 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         }),
       );
 
-      // Chain admission (used by wiki/memory pipelines) also acquires on the fallback runtime.
+      // Offline batch workloads (memory, agent_memory, wiki) stay on healthy standby Pi to wake on demand.
+      const batchWindowTokens = await h.modelCall.contextWindow!({
+        placement: piPlacement,
+        workloadKind: "agent_memory",
+      });
+      expect(batchWindowTokens).toBe(32_768);
+
+      const structured = await h.modelCall.call({
+        kind: "memory",
+        key: "memory.facts:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Extract session facts",
+        schemaName: "facts",
+        outputSchema: schema,
+      });
+      expect(structured).toEqual({
+        output: { ok: true },
+        model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+      });
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        }),
+      );
+
+      // Chain admission (used by wiki/memory pipelines) also stays on Pi when healthy standby is wakeable.
       await h.modelCall.chain(
         {
           kind: "wiki",
@@ -256,8 +285,24 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         },
       );
       expect(h.acquiredEndpoints).toEqual([
-        { computerId: "computer-1", runtimeType: "antigravity" },
+        { computerId: "computer-1", runtimeType: "pi" },
       ]);
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        }),
+      );
+
+      // Real-time approval falls back immediately under fallback_route (matching triage)
+      // while interactive voice_ask still targets Pi directly to wake the local model.
+      await h.modelCall.text({
+        kind: "approval",
+        key: "approval:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Approve?",
+      });
       expect(h.invokeModel).toHaveBeenLastCalledWith(
         "computer-1",
         expect.objectContaining({
@@ -266,12 +311,11 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         }),
       );
 
-      // Interactive calls still target Pi directly so they wake the local model.
       await h.modelCall.text({
-        kind: "approval",
-        key: "approval:1",
+        kind: "voice_ask",
+        key: "voice-ask:1",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
-        input: "Approve?",
+        input: "What is on my schedule?",
       });
       expect(h.invokeModel).toHaveBeenLastCalledWith(
         "computer-1",
@@ -563,11 +607,11 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       },
     });
     try {
-      // First two standby fallback calls hit claude and trip claude's background breaker.
+      // First two real-time standby fallback calls hit claude and trip claude's background breaker.
       for (const key of ["bg:1", "bg:2"]) {
         await expect(
           h.modelCall.text({
-            kind: "memory",
+            kind: "triage",
             key,
             owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
             input: key,
@@ -579,7 +623,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
 
       // Third call skips breaker-open claude and routes directly to healthy codex.
       const recovered = await h.modelCall.text({
-        kind: "memory",
+        kind: "triage",
         key: "bg:3",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
         input: "bg:3",
@@ -777,10 +821,13 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
           frame.type === "execute" && frame.kind === "model_invoke",
       );
 
-    const runBackground = async (key: string): Promise<ModelInvoke> => {
+    const runBackground = async (
+      key: string,
+      kind: "memory" | "triage" = "memory",
+    ): Promise<ModelInvoke> => {
       const before = sentModelInvokes().length;
       const pending = modelCall.text({
-        kind: "memory",
+        kind,
         key,
         owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
         input: `work:${key}`,
@@ -805,7 +852,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     };
 
     try {
-      // 1. Local model idle with unset standby_policy -> routes to ready antigravity.
+      // 1a. Local model idle with unset standby_policy: real-time triage falls back to antigravity.
       await connection.receive({
         type: "runner.local_models",
         protocol_version: "2",
@@ -814,9 +861,14 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         revision: 1,
         local_models: makeSnapshot({}),
       });
-      const cmdFallback = await runBackground("e2e-1");
+      const cmdFallback = await runBackground("e2e-1-triage", "triage");
       expect(cmdFallback.runtime_type).toBe("antigravity");
       expect(cmdFallback.model).toBe("gemini-2.5-pro");
+
+      // 1b. Offline batch (memory) on healthy standby Pi wakes local Pi on demand.
+      const cmdBatchWake = await runBackground("e2e-1-memory", "memory");
+      expect(cmdBatchWake.runtime_type).toBe("pi");
+      expect(cmdBatchWake.wake_local_model).toBe(true);
 
       // 2. Local model loads -> automatically returns to local Pi.
       await connection.receive({
@@ -867,6 +919,1170 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     } finally {
       modelCall.close();
       connection.disconnect();
+    }
+  });
+
+  it("enforces localOnly=true across custom overrides, never spills BYOK auth_required or loaded Pi timeout to cloud, and filters sampling/effort on final executing models", async () => {
+    // 1. Loaded local Pi wiki_lint with localOnly=true + custom local workload override
+    //    must NEVER spill to cloud Claude on timeout.
+    const loadedSnap = makeSnapshot({
+      models: [
+        makeLocalModelRow(
+          "qwen3-8b:Q4_K_M",
+          "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+          "loaded",
+        ),
+      ],
+    });
+    const localOnlyHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => loadedSnap,
+      outcomes: [
+        { outcome: "timed_out", reason: "Generation timeout", duration_ms: 50 },
+        { outcome: "timed_out", reason: "Generation timeout", duration_ms: 50 },
+      ],
+    });
+    try {
+      await expect(
+        localOnlyHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:loaded-timeout",
+          placement: {
+            ...piPlacement,
+            workloadOverrides: {
+              wiki_lint: {
+                computerId: "computer-1",
+                runtimeType: "pi",
+                model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+              },
+            },
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({ kind: "timed_out" });
+      for (const call of localOnlyHarness.invokeModel.mock.calls) {
+        expect(call[1].runtimeType).toBe("pi");
+      }
+    } finally {
+      localOnlyHarness.modelCall.close();
+    }
+
+    // 2. Pi BYOK auth_required must NEVER spill to cloud Claude, and o3 BYOK
+    //    must strip explicit custom temperature 0.27 before calling gateway.
+    const byokHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+      outcomes: [
+        {
+          outcome: "auth_required",
+          failure_code: "auth_required",
+          reason: "Invalid BYOK key",
+          duration_ms: 5,
+        },
+      ],
+    });
+    try {
+      await expect(
+        byokHarness.modelCall.text({
+          kind: "memory",
+          key: "memory:byok-auth",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-byok/o3",
+            temperature: 0.27,
+            reasoningEffort: "none",
+          },
+          input: "Summarize",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "auth_required",
+      });
+      expect(byokHarness.invokeModel).toHaveBeenCalledTimes(1);
+      const sentReq = byokHarness.invokeModel.mock.calls[0]![1];
+      expect(sentReq.runtimeType).toBe("pi");
+      expect(sentReq.temperature).toBeUndefined();
+      expect(sentReq.reasoningEffort).toBe("low");
+    } finally {
+      byokHarness.modelCall.close();
+    }
+
+    // 3. Proactive/reactive fallback from local Pi (custom temp 0.27 + effort none)
+    //    to cloud Claude strips 0.27 and upgrades effort "none" -> "low".
+    const fallbackFilterHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+    });
+    try {
+      await fallbackFilterHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:fallback-strip",
+        placement: {
+          ...piPlacement,
+          temperature: 0.27,
+          reasoningEffort: "none",
+        },
+        input: "Triage event",
+      });
+      expect(fallbackFilterHarness.invokeModel).toHaveBeenCalledTimes(1);
+      const cloudReq = fallbackFilterHarness.invokeModel.mock.calls[0]![1];
+      expect(cloudReq.runtimeType).toBe("claude");
+      expect(cloudReq.temperature).toBeUndefined();
+      expect(cloudReq.maxTokens).toBeUndefined();
+      expect(cloudReq.reasoningEffort).toBe("low");
+    } finally {
+      fallbackFilterHarness.modelCall.close();
+    }
+
+    // 4. Unified local model detection: ollama/qwen3-4b receives recommended
+    //    Qwen3 background temperature (0.4) and local max_tokens ceiling (512).
+    const ollamaHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "ollama/qwen3-4b",
+            runtimeModel: "ollama/qwen3-4b",
+            isDefault: true,
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await ollamaHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:ollama-local",
+        placement: { ...piPlacement, model: "ollama/qwen3-4b" },
+        input: "Triage event",
+      });
+      const ollamaReq = ollamaHarness.invokeModel.mock.calls[0]![1];
+      expect(ollamaReq.temperature).toBe(0.4);
+      expect(ollamaReq.maxTokens).toBe(512);
+    } finally {
+      ollamaHarness.modelCall.close();
+    }
+  });
+
+  it("recovers an idle memory chain once on step-1 local_model_load_failed or gateway timeout with a fresh slot on fallback", async () => {
+    const acquiredEndpoints: string[] = [];
+    const idleSnap = makeSnapshot({});
+    const invokeModel = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockResolvedValueOnce({
+        outcome: "runtime_unavailable",
+        failure_code: "local_model_load_failed",
+        reason: "OOM during cold load",
+        duration_ms: 120,
+      })
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Step 1 recovered on Claude",
+        duration_ms: 25,
+      })
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Step 2 stays on Claude",
+        duration_ms: 25,
+      });
+
+    const gateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi" || rt === "claude",
+      runtimeModels: (_c, rt) =>
+        rt === "pi"
+          ? [
+              {
+                id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+                runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+                isDefault: true,
+                allowedReasoningEffort: ["none", "low", "medium", "high"],
+              },
+            ]
+          : rt === "claude"
+            ? [
+                {
+                  id: "claude-sonnet-4-6",
+                  runtimeModel: "claude-sonnet-4-6",
+                  isDefault: true,
+                  allowedReasoningEffort: ["low", "medium", "high"],
+                },
+              ]
+            : undefined,
+      localModelsSnapshot: () => idleSnap,
+      acquireModelCall: vi.fn(async (endpoint) => {
+        acquiredEndpoints.push(endpoint.runtimeType);
+        return {
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+          release: () => {},
+        };
+      }),
+      invokeModel,
+    };
+
+    const modelCall = createRuntimeModelCall({
+      gateway,
+      placements: async () => [piPlacement],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const results = await modelCall.chain(
+        {
+          kind: "memory",
+          key: "memory:chain-wake-fail",
+          placement: {
+            ...piPlacement,
+            temperature: 0.25,
+            reasoningEffort: "none",
+          },
+        },
+        async (chain) => {
+          const r1 = await chain.text({ step: "s1", input: "step 1" });
+          const r2 = await chain.text({ step: "s2", input: "step 2" });
+          return [r1.output, r2.output];
+        },
+      );
+      expect(results).toEqual([
+        "Step 1 recovered on Claude",
+        "Step 2 stays on Claude",
+      ]);
+      // Initial slot was on pi; fallback re-acquired a fresh slot on claude.
+      expect(acquiredEndpoints[0]).toBe("pi");
+      expect(acquiredEndpoints).toContain("claude");
+      // Fallback Claude calls stripped local temperature and upgraded effort "none" -> "low".
+      expect(invokeModel.mock.calls[1]![1].runtimeType).toBe("claude");
+      expect(invokeModel.mock.calls[1]![1].temperature).toBeUndefined();
+      expect(invokeModel.mock.calls[1]![1].reasoningEffort).toBe("low");
+      expect(invokeModel.mock.calls[2]![1].runtimeType).toBe("claude");
+      expect(invokeModel.mock.calls[2]![1].temperature).toBeUndefined();
+      expect(invokeModel.mock.calls[2]![1].reasoningEffort).toBe("low");
+    } finally {
+      modelCall.close();
+    }
+
+    // Also verify gateway wait timeout exception during standby wake falls back cleanly.
+    const timeoutInvoke = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockRejectedValueOnce(
+        new ModelCallError(
+          "timed_out",
+          "Local Computer did not answer the model invocation",
+        ),
+      )
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Recovered after gateway timeout",
+        duration_ms: 20,
+      });
+    const timeoutModelCall = createRuntimeModelCall({
+      gateway: { ...gateway, invokeModel: timeoutInvoke },
+      placements: async () => [piPlacement],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const res = await timeoutModelCall.text({
+        kind: "memory",
+        key: "memory:gateway-timeout-wake",
+        placement: piPlacement,
+        input: "Wake timeout test",
+      });
+      expect(res.output).toBe("Recovered after gateway timeout");
+      expect(timeoutInvoke).toHaveBeenCalledTimes(2);
+      expect(timeoutInvoke.mock.calls[1]![1].runtimeType).toBe("claude");
+    } finally {
+      timeoutModelCall.close();
+    }
+  });
+
+  it("blocks localOnly=true on removed local overrides (BYOK o3 default) and subscription -FP16 models across single and chain calls, omits temperature on gpt-5-mini/nano/unknown cloud, and aligns alias label & ollama:tag temps", async () => {
+    // 1. P1-1: wiki_lint custom route points to a removed local model while Pi
+    //    default is BYOK o3 -> BOTH single and chain calls MUST reject BEFORE
+    //    acquiring any queue slot or calling BYOK o3.
+    const removedOverrideHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            isDefault: true,
+            link: "api",
+          },
+          {
+            id: "subscription/customcloud/reasoning-FP16",
+            runtimeModel: "subscription/customcloud/reasoning-FP16",
+            link: "subscription",
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            link: "subscription",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    const removedOverridePlacement: ModelPlacement = {
+      ...piPlacement,
+      model: "localmodels-byok/o3",
+      workloadOverrides: {
+        wiki_lint: {
+          computerId: "computer-1",
+          runtimeType: "pi",
+          model: "localmodels-lib-removed/old-model",
+        },
+      },
+    };
+    try {
+      await expect(
+        removedOverrideHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:removed-override-single",
+          placement: removedOverridePlacement,
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      await expect(
+        removedOverrideHarness.modelCall.chain(
+          {
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: "wiki:lint:removed-override-chain",
+            placement: removedOverridePlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+          },
+          async (chain) => chain.text({ step: "s1", input: "Private chain" }),
+        ),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      // Subscription model carrying `-FP16` suffix must NEVER pass localOnly!
+      await expect(
+        removedOverrideHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:sub-fp16",
+          placement: {
+            ...piPlacement,
+            model: "subscription/customcloud/reasoning-FP16",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(removedOverrideHarness.acquiredEndpoints).toEqual([]);
+      expect(removedOverrideHarness.invokeModel).not.toHaveBeenCalled();
+    } finally {
+      removedOverrideHarness.modelCall.close();
+    }
+
+    // 2. P1-2: Pi BYOK gpt-5-mini, gpt-5-nano, and unknown cloud models omit
+    //    custom temperature by default (allowlist only).
+    const cloudAllowlistHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/gpt-5-mini",
+            runtimeModel: "localmodels-byok/gpt-5-mini",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/gpt-5-nano",
+            runtimeModel: "localmodels-byok/gpt-5-nano",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/unknown-cloud-v1",
+            runtimeModel: "localmodels-byok/unknown-cloud-v1",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      for (const modelId of [
+        "localmodels-byok/gpt-5-mini",
+        "localmodels-byok/gpt-5-nano",
+        "localmodels-byok/unknown-cloud-v1",
+      ]) {
+        await cloudAllowlistHarness.modelCall.text({
+          kind: "memory",
+          key: `memory:temp-omit:${modelId}`,
+          placement: {
+            ...piPlacement,
+            model: modelId,
+            temperature: 0.27,
+          },
+          input: "Summarize",
+        });
+        const sentReq = cloudAllowlistHarness.invokeModel.mock.calls.at(-1)![1];
+        expect(sentReq.temperature).toBeUndefined();
+      }
+    } finally {
+      cloudAllowlistHarness.modelCall.close();
+    }
+
+    // 3. P2-4 & P2-5: ollama/qwen3:4b gets 0.4, and catalog alias
+    //    localmodels-lib-alias/chat with label "Spark-X2.6-4B" gets 0.2.
+    const aliasAndColonHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "ollama/qwen3:4b",
+            runtimeModel: "ollama/qwen3:4b",
+            link: "api",
+          },
+          {
+            id: "localmodels-lib-alias/chat",
+            label: "Spark-X2.6-4B",
+            runtimeModel: "localmodels-lib-alias/chat",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await aliasAndColonHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:ollama-colon",
+        placement: { ...piPlacement, model: "ollama/qwen3:4b" },
+        input: "Triage",
+      });
+      expect(
+        aliasAndColonHarness.invokeModel.mock.calls[0]![1].temperature,
+      ).toBe(0.4);
+      expect(aliasAndColonHarness.invokeModel.mock.calls[0]![1].maxTokens).toBe(
+        512,
+      );
+
+      await aliasAndColonHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:alias-label",
+        placement: { ...piPlacement, model: "localmodels-lib-alias/chat" },
+        input: "Triage",
+      });
+      expect(
+        aliasAndColonHarness.invokeModel.mock.calls[1]![1].temperature,
+      ).toBe(0.2);
+    } finally {
+      aliasAndColonHarness.modelCall.close();
+    }
+
+    // 4. Round 3 P1-1: localOnly=true pointing to removed local override with
+    //    empty Pi catalog OR two non-default BYOK models MUST reject BEFORE
+    //    acquiring any queue slot or sending an empty-model Pi invocation.
+    for (const scenario of [
+      { name: "empty-catalog", piCatalog: [] as const },
+      {
+        name: "two-non-default-byok",
+        piCatalog: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            link: "api" as const,
+          },
+          {
+            id: "localmodels-byok/gpt-4o",
+            runtimeModel: "localmodels-byok/gpt-4o",
+            link: "api" as const,
+          },
+        ] as const,
+      },
+    ]) {
+      const h = createHarness({
+        readyRuntimes: ["pi"],
+        catalogs: { pi: scenario.piCatalog },
+        snapshot: () => makeSnapshot({ available: false, models: [] }),
+      });
+      const removedPlacement: ModelPlacement = {
+        ...piPlacement,
+        model: "localmodels-lib-removed/old-model",
+        workloadOverrides: {
+          wiki_lint: {
+            computerId: "computer-1",
+            runtimeType: "pi",
+            model: "localmodels-lib-removed/old-model",
+          },
+        },
+      };
+      try {
+        await expect(
+          h.modelCall.text({
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: `wiki:lint:r3-single:${scenario.name}`,
+            placement: removedPlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+            input: "Strictly local single",
+          }),
+        ).rejects.toMatchObject({
+          kind: "runtime_unavailable",
+          runtimeOutcome: "runtime_unavailable",
+        });
+        await expect(
+          h.modelCall.chain(
+            {
+              kind: "wiki",
+              workloadKind: "wiki_lint",
+              key: `wiki:lint:r3-chain:${scenario.name}`,
+              placement: removedPlacement,
+              preferHeterogeneousFrom: { localOnly: true },
+            },
+            async (chain) =>
+              chain.text({ step: "s1", input: "Strictly local chain" }),
+          ),
+        ).rejects.toMatchObject({
+          kind: "runtime_unavailable",
+          runtimeOutcome: "runtime_unavailable",
+        });
+        expect(h.acquiredEndpoints).toEqual([]);
+        expect(h.invokeModel).not.toHaveBeenCalled();
+      } finally {
+        h.modelCall.close();
+      }
+    }
+
+    // 5. Round 3 P1-2 & P2-2: claude-opus-4-7 (any effort), thinking-enabled
+    //    claude-sonnet-4-6, and unknown-cloud-v1 labeled "Qwen3-4B" omit temperature.
+    const strictCloudTempHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/claude-opus-4-7",
+            runtimeModel: "localmodels-byok/claude-opus-4-7",
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/claude-sonnet-4-6",
+            runtimeModel: "localmodels-byok/claude-sonnet-4-6",
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/unknown-cloud-v1",
+            label: "Qwen3-4B",
+            runtimeModel: "localmodels-byok/unknown-cloud-v1",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:opus-4-7-none",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-opus-4-7",
+          reasoningEffort: "none",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:sonnet-4-6-low",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-sonnet-4-6",
+          reasoningEffort: "low",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:sonnet-4-6-none",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-sonnet-4-6",
+          reasoningEffort: "none",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      // Round 4 P1-3 & P2-3: hybrid Claude 4.x omits temperature even at effort="none"
+      // so UI, Node, Go, and Pi OpenAI-compatible BYOK stay 100% consistent.
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:unknown-cloud-qwen-label",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/unknown-cloud-v1",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+    } finally {
+      strictCloudTempHarness.modelCall.close();
+    }
+
+    // 6. Round 4 P1-2: localOnly=true stays fail-closed for legacy local prefix
+    //    localmodels-llm/retired AND pi-default under BOTH BYOK default o3 and
+    //    empty Pi catalog (zero queue slots, zero invokeModel calls).
+    for (const overrideModel of ["localmodels-llm/retired", "pi-default"]) {
+      for (const scenario of [
+        {
+          name: "byok-default-o3",
+          piCatalog: [
+            {
+              id: "localmodels-byok/o3",
+              runtimeModel: "localmodels-byok/o3",
+              isDefault: true,
+              link: "api" as const,
+            },
+          ] as const,
+        },
+        { name: "empty-catalog", piCatalog: [] as const },
+      ]) {
+        const h = createHarness({
+          readyRuntimes: ["pi", "claude"],
+          catalogs: {
+            pi: scenario.piCatalog,
+            claude: [
+              {
+                id: "claude-sonnet-4-6",
+                runtimeModel: "claude-sonnet-4-6",
+                isDefault: true,
+                link: "subscription",
+              },
+            ],
+          },
+          snapshot: () => makeSnapshot({ available: false, models: [] }),
+        });
+        const placement: ModelPlacement = {
+          ...piPlacement,
+          model: overrideModel,
+          workloadOverrides: {
+            wiki_lint: {
+              computerId: "computer-1",
+              runtimeType: "pi",
+              model: overrideModel,
+            },
+          },
+        };
+        try {
+          await expect(
+            h.modelCall.text({
+              kind: "wiki",
+              workloadKind: "wiki_lint",
+              key: `wiki:lint:r4-single:${overrideModel}:${scenario.name}`,
+              placement,
+              preferHeterogeneousFrom: { localOnly: true },
+              input: "Strictly local single",
+            }),
+          ).rejects.toMatchObject({
+            kind: "runtime_unavailable",
+            runtimeOutcome: "runtime_unavailable",
+          });
+          await expect(
+            h.modelCall.chain(
+              {
+                kind: "wiki",
+                workloadKind: "wiki_lint",
+                key: `wiki:lint:r4-chain:${overrideModel}:${scenario.name}`,
+                placement,
+                preferHeterogeneousFrom: { localOnly: true },
+              },
+              async (chain) =>
+                chain.text({ step: "s1", input: "Strictly local chain" }),
+            ),
+          ).rejects.toMatchObject({
+            kind: "runtime_unavailable",
+            runtimeOutcome: "runtime_unavailable",
+          });
+          expect(h.acquiredEndpoints).toEqual([]);
+          expect(h.invokeModel).not.toHaveBeenCalled();
+        } finally {
+          h.modelCall.close();
+        }
+      }
+    }
+
+    // 7. Round 4 P1-3: exact-enumerated cloud allowlist + protocol ceiling
+    //    blocks gpt-4o-unknown, deepseek-v3-thinking, and classic Claude > 1.0 (1.7),
+    //    while allowing classic Claude 3.5 <= 1.0 (0.8).
+    const exactAllowlistHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/gpt-4o-unknown",
+            runtimeModel: "localmodels-byok/gpt-4o-unknown",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/deepseek-v3-thinking",
+            runtimeModel: "localmodels-byok/deepseek-v3-thinking",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/claude-3-5-sonnet-20241022",
+            runtimeModel: "localmodels-byok/claude-3-5-sonnet-20241022",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      for (const req of [
+        { model: "localmodels-byok/gpt-4o-unknown", temperature: 0.4 },
+        { model: "localmodels-byok/deepseek-v3-thinking", temperature: 0.4 },
+        {
+          model: "localmodels-byok/claude-3-5-sonnet-20241022",
+          temperature: 1.7,
+        },
+      ]) {
+        await exactAllowlistHarness.modelCall.text({
+          kind: "memory",
+          key: `memory:r4-block:${req.model}:${req.temperature}`,
+          placement: {
+            ...piPlacement,
+            model: req.model,
+            temperature: req.temperature,
+          },
+          input: "Summarize",
+        });
+        expect(
+          exactAllowlistHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+        ).toBeUndefined();
+      }
+
+      await exactAllowlistHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:r4-classic-claude-ok",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-3-5-sonnet-20241022",
+          temperature: 0.8,
+        },
+        input: "Summarize",
+      });
+      expect(
+        exactAllowlistHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBe(0.8);
+    } finally {
+      exactAllowlistHarness.modelCall.close();
+    }
+
+    // 8. Round 4 P2-1: localOnly=true chain re-verifies the live Pi catalog
+    //    AFTER waiting for a queue slot; if the bound local model vanished while
+    //    queued, the chain releases its slot ("not_sent") and rejects without
+    //    invoking the removed wireModel.
+    let livePiCatalog: Array<{
+      id: string;
+      runtimeModel: string;
+      isDefault?: boolean;
+      link?: "api" | "subscription";
+    }> = [
+      {
+        id: "localmodels-lib-spark/Spark-X2.6-4B",
+        runtimeModel: "localmodels-lib-spark/Spark-X2.6-4B",
+        isDefault: true,
+        link: "api",
+      },
+    ];
+    let releaseQueueWait!: () => void;
+    let resolveWaitEntered!: () => void;
+    const waitEntered = new Promise<void>((resolve) => {
+      resolveWaitEntered = resolve;
+    });
+    const releasedOutcomes: string[] = [];
+    const postWaitInvoke = vi.fn<RuntimeModelGateway["invokeModel"]>();
+    const postWaitGateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi",
+      runtimeModels: (_c, rt) => (rt === "pi" ? livePiCatalog : undefined),
+      localModelsSnapshot: () =>
+        makeSnapshot({
+          models: [
+            makeLocalModelRow(
+              "Spark-X2.6-4B",
+              "localmodels-lib-spark/Spark-X2.6-4B",
+              "loaded",
+            ),
+          ],
+        }),
+      acquireModelCall: vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+        async () => {
+          resolveWaitEntered();
+          await new Promise<void>((resolve) => {
+            releaseQueueWait = resolve;
+          });
+          return {
+            borrow: () => ({ release: () => {} }),
+            suspend: () => {},
+            resume: async () => {},
+            release: (result) => {
+              releasedOutcomes.push(result.outcome);
+            },
+          };
+        },
+      ),
+      invokeModel: postWaitInvoke,
+    };
+    const postWaitCall = createRuntimeModelCall({
+      gateway: postWaitGateway,
+      placements: async () => [
+        {
+          ...piPlacement,
+          model: "localmodels-lib-spark/Spark-X2.6-4B",
+        },
+      ],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const pendingChain = postWaitCall.chain(
+        {
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r4-chain-post-wait-vanished",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-lib-spark/Spark-X2.6-4B",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+        },
+        async (chain) => chain.text({ step: "s1", input: "Private lint" }),
+      );
+      // Wait until the chain is blocked waiting for its queue slot, then remove
+      // the local model from the live Pi catalog (leaving only a BYOK model).
+      await waitEntered;
+      livePiCatalog = [
+        {
+          id: "localmodels-byok/o3",
+          runtimeModel: "localmodels-byok/o3",
+          isDefault: true,
+          link: "api",
+        },
+      ];
+      releaseQueueWait();
+
+      await expect(pendingChain).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(releasedOutcomes).toContain("not_sent");
+      expect(postWaitInvoke).not.toHaveBeenCalled();
+    } finally {
+      postWaitCall.close();
+    }
+
+    // 9. Round 5 P2-1: named cloud override targeting a retired model when the
+    //    ready cloud runtime catalog is empty ([]) MUST NOT exit localOnly=true
+    //    to send a model-less default Claude request (while a live named cloud
+    //    model in a populated catalog still works).
+    const emptyCloudHarness = createHarness({
+      readyRuntimes: ["claude"],
+      catalogs: {
+        claude: [],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    const retiredCloudOverridePlacement: ModelPlacement = {
+      ...piPlacement,
+      workloadOverrides: {
+        wiki_lint: {
+          computerId: "computer-1",
+          runtimeType: "claude",
+          model: "claude-retired-model",
+        },
+      },
+    };
+    try {
+      await expect(
+        emptyCloudHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r5-retired-cloud-single",
+          placement: retiredCloudOverridePlacement,
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      await expect(
+        emptyCloudHarness.modelCall.chain(
+          {
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: "wiki:lint:r5-retired-cloud-chain",
+            placement: retiredCloudOverridePlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+          },
+          async (chain) => chain.text({ step: "s1", input: "Private chain" }),
+        ),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(emptyCloudHarness.acquiredEndpoints).toEqual([]);
+      expect(emptyCloudHarness.invokeModel).not.toHaveBeenCalled();
+    } finally {
+      emptyCloudHarness.modelCall.close();
+    }
+
+    const liveCloudHarness = createHarness({
+      readyRuntimes: ["claude"],
+      catalogs: {
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            link: "subscription",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await liveCloudHarness.modelCall.text({
+        kind: "wiki",
+        workloadKind: "wiki_lint",
+        key: "wiki:lint:r5-live-cloud-override",
+        placement: {
+          ...piPlacement,
+          workloadOverrides: {
+            wiki_lint: {
+              computerId: "computer-1",
+              runtimeType: "claude",
+              model: "claude-sonnet-4-6",
+            },
+          },
+        },
+        preferHeterogeneousFrom: { localOnly: true },
+        input: "Explicit live cloud override",
+      });
+      expect(liveCloudHarness.invokeModel).toHaveBeenCalledTimes(1);
+      expect(liveCloudHarness.invokeModel.mock.calls[0]![1].runtimeType).toBe(
+        "claude",
+      );
+      expect(liveCloudHarness.invokeModel.mock.calls[0]![1].model).toBe(
+        "claude-sonnet-4-6",
+      );
+    } finally {
+      liveCloudHarness.modelCall.close();
+    }
+
+    // 10. Round 6 P2-2: 2-step localOnly=true chain where step 1 succeeds and
+    //     step 2 queues while Pi catalog switches to BYOK-only MUST reject step 2
+    //     without calling invokeModel AND release step 2's master lease as
+    //     "not_sent" (NOT "failed").
+    let step2Catalog: Array<{
+      id: string;
+      runtimeModel: string;
+      isDefault?: boolean;
+      link?: "api" | "subscription";
+    }> = [
+      {
+        id: "localmodels-lib-spark/Spark-X2.6-4B",
+        runtimeModel: "localmodels-lib-spark/Spark-X2.6-4B",
+        isDefault: true,
+        link: "api",
+      },
+    ];
+    let acquireCount = 0;
+    let releaseStep2Wait!: () => void;
+    let resolveStep2Waiting!: () => void;
+    const step2Waiting = new Promise<void>((resolve) => {
+      resolveStep2Waiting = resolve;
+    });
+    const stepLeaseReleases: Array<{ step: number; outcome: string }> = [];
+    const step2Invoke = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "localmodels-lib-spark/Spark-X2.6-4B",
+        text: "Step 1 ok",
+        duration_ms: 10,
+      });
+    const step2Gateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi",
+      supportsModelInvokeModel: () => true,
+      runtimeModels: (_c, rt) => (rt === "pi" ? step2Catalog : undefined),
+      localModelsSnapshot: () =>
+        makeSnapshot({
+          models: [
+            makeLocalModelRow(
+              "Spark-X2.6-4B",
+              "localmodels-lib-spark/Spark-X2.6-4B",
+              "loaded",
+            ),
+          ],
+        }),
+      acquireModelCall: vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+        async () => {
+          acquireCount += 1;
+          const stepNum = acquireCount;
+          if (stepNum === 2) {
+            resolveStep2Waiting();
+            await new Promise<void>((resolve) => {
+              releaseStep2Wait = resolve;
+            });
+          }
+          return {
+            borrow: () => ({ release: () => {} }),
+            suspend: () => {},
+            resume: async () => {},
+            release: (result) => {
+              stepLeaseReleases.push({
+                step: stepNum,
+                outcome: result.outcome,
+              });
+            },
+          };
+        },
+      ),
+      invokeModel: step2Invoke,
+    };
+    const step2Call = createRuntimeModelCall({
+      gateway: step2Gateway,
+      placements: async () => [
+        {
+          ...piPlacement,
+          model: "localmodels-lib-spark/Spark-X2.6-4B",
+        },
+      ],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const chainPromise = step2Call.chain(
+        {
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r6-two-step-chain-step2-not-sent",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-lib-spark/Spark-X2.6-4B",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+        },
+        async (chain) => {
+          const r1 = await chain.text({ step: "s1", input: "Step 1" });
+          expect(r1.output).toBe("Step 1 ok");
+          return await chain.text({ step: "s2", input: "Step 2" });
+        },
+      );
+      await step2Waiting;
+      // Catalog switches to BYOK-only while step 2 is queued waiting on its lease.
+      step2Catalog = [
+        {
+          id: "localmodels-byok/o3",
+          runtimeModel: "localmodels-byok/o3",
+          isDefault: true,
+          link: "api",
+        },
+      ];
+      releaseStep2Wait();
+
+      await expect(chainPromise).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(step2Invoke).toHaveBeenCalledTimes(1);
+      expect(stepLeaseReleases).toEqual([
+        { step: 1, outcome: "completed" },
+        { step: 2, outcome: "not_sent" },
+      ]);
+    } finally {
+      step2Call.close();
     }
   });
 });

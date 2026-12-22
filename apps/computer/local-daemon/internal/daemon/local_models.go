@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
@@ -377,6 +378,28 @@ func (d *Daemon) resolveLocalPiThinkingLevel(runtimeType, model, requested strin
 		return requested
 	}
 	return localmodels.ResolveLocalSpecThinkingLevel(piSpec, requested)
+}
+
+func (d *Daemon) piShouldDisableThinking(runtimeType, model, requestedEffort, resolvedEffort string) bool {
+	if runtimeType != "pi" {
+		return false
+	}
+	reqNone := strings.EqualFold(strings.TrimSpace(requestedEffort), "none") || strings.EqualFold(strings.TrimSpace(requestedEffort), "off")
+	resNone := strings.EqualFold(strings.TrimSpace(resolvedEffort), "none") || strings.EqualFold(strings.TrimSpace(resolvedEffort), "off")
+	if !reqNone && !resNone {
+		return false
+	}
+	normalized := localmodels.NormalizeLocalPiModel(model)
+	if normalized == "" || localmodels.IsByokRuntimeModel(normalized) {
+		return false
+	}
+	if specProvider, ok := d.localModels.(localModelPiSpecProvider); ok {
+		if piSpec, found := specProvider.PiSpecForModel(normalized); found {
+			return localmodels.LocalSpecUsesEnableThinkingDisable(piSpec)
+		}
+	}
+	return localmodels.IsLocalRuntimeModel(normalized) &&
+		localmodels.LocalModelSupportsEnableThinkingToggle(normalized, "", "")
 }
 
 func (d *Daemon) byokStreamingEffort(model string, nativeStructured bool) (string, int) {

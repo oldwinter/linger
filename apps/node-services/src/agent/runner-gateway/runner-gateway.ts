@@ -1100,6 +1100,18 @@ export class RunnerGateway
     return this.#connections.supportsSessionCompaction(computerId, runtimeType);
   }
 
+  /** Whether the connected Computer supports explicit `model` selection on model_invoke. */
+  supportsModelInvokeModel(computerId: string): boolean {
+    const connection = this.#connections.getConnection(computerId);
+    return Boolean(
+      connection &&
+      this.#connections.supportsModelInvokeModel(
+        computerId,
+        connection.connectionEpoch,
+      ),
+    );
+  }
+
   /**
    * Runs one model call on the Computer's signed-in Runtime once the model
    * queue admits it. It takes no Operation slot. Throws
