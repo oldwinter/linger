@@ -36,6 +36,13 @@ import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
+  anotherMeQueryKey,
+  anotherMeQueryOptions,
+  invalidateRoutineQueries,
+  roomRoutinesQueryKey,
+  roomRoutinesQueryOptions,
+} from "@/features/rooms/room-queries";
+import {
   setMeetingCoachEnabled,
   useMeetingCoachEnabled,
 } from "./meeting-coach-toggle";
@@ -461,45 +468,31 @@ function VoiceCompanionPageContent({
   });
 
   const anotherMeQuery = useQuery({
-    queryKey: ["teamhub", tenantId ?? "none", "another-me"] as const,
-    queryFn: async () => {
-      if (!runtime || !tenantId) return null;
-      return await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
-          params: { path: { tenantId } },
+    ...(runtime && tenantId
+      ? anotherMeQueryOptions(runtime.client, tenantId)
+      : {
+          queryKey: anotherMeQueryKey(tenantId ?? ""),
+          queryFn: () =>
+            Promise.reject(new Error("TeamHub runtime unavailable")),
         }),
-      );
-    },
     enabled: Boolean(runtime && tenantId),
     refetchOnWindowFocus: false,
     retry: false,
   });
 
   const anotherMeRoomId = anotherMeQuery.data?.room_id;
-  const routinesQueryKey = useMemo(
-    () =>
-      [
-        "teamhub",
-        tenantId ?? "none",
-        "room",
-        anotherMeRoomId ?? "none",
-        "routines",
-      ] as const,
-    [anotherMeRoomId, tenantId],
-  );
 
   const routinesQuery = useQuery({
-    queryKey: routinesQueryKey,
-    queryFn: async () => {
-      if (!runtime || !anotherMeRoomId) return [];
-      const page = await teamHubData(
-        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
-          params: { path: { roomId: anotherMeRoomId } },
+    ...(runtime && tenantId && anotherMeRoomId
+      ? roomRoutinesQueryOptions(runtime.client, tenantId, anotherMeRoomId)
+      : {
+          queryKey: roomRoutinesQueryKey(tenantId ?? "", anotherMeRoomId ?? ""),
+          queryFn: async () => ({
+            items: [] as TeamHubRoutine[],
+            page: { has_more: false },
+          }),
         }),
-      );
-      return safeArray(page?.items);
-    },
-    enabled: Boolean(runtime && anotherMeRoomId),
+    enabled: Boolean(runtime && tenantId && anotherMeRoomId),
     refetchOnWindowFocus: false,
     retry: false,
   });
@@ -510,25 +503,24 @@ function VoiceCompanionPageContent({
   const existingMorningRoutine = useMemo(
     () =>
       findMorningBriefingRoutine(
-        routinesQuery.data,
+        routinesQuery.data?.items,
         localizedMorningRoutineName,
       ),
-    [localizedMorningRoutineName, routinesQuery.data],
+    [localizedMorningRoutineName, routinesQuery.data?.items],
   );
 
   const schedulingRef = useRef(false);
   const generatingRef = useRef(false);
   const scheduleMorningRoutineMutation = useMutation({
     mutationFn: async () => {
-      if (!runtime || !anotherMeRoomId) {
+      if (!runtime || !tenantId || !anotherMeRoomId) {
         throw new Error(t(m.anotherMeUnavailableError));
       }
       // Recheck existing routines before creating to prevent duplicates.
-      const latest = await teamHubData(
-        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
-          params: { path: { roomId: anotherMeRoomId } },
-        }),
-      );
+      const latest = await queryClient.fetchQuery({
+        ...roomRoutinesQueryOptions(runtime.client, tenantId, anotherMeRoomId),
+        staleTime: 0,
+      });
       const existing = findMorningBriefingRoutine(
         safeArray(latest?.items),
         localizedMorningRoutineName,
@@ -572,7 +564,9 @@ function VoiceCompanionPageContent({
       );
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: routinesQueryKey });
+      if (tenantId && anotherMeRoomId) {
+        await invalidateRoutineQueries(queryClient, tenantId, anotherMeRoomId);
+      }
     },
   });
 

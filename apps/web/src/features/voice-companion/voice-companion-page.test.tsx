@@ -20,6 +20,10 @@ import {
   setExperimentalFeatureEnabled,
 } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import {
+  anotherMeQueryKey,
+  roomRoutinesQueryKey,
+} from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -1394,5 +1398,87 @@ describe("VoiceCompanionPage", () => {
         false,
       );
     }
+  });
+
+  it("populates the shared room routines cache in canonical paginated shape so room chat consumers do not crash", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-another-me-1",
+      room_id: "room-another-me-1",
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+
+    const companionFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(requestUrlText(input));
+      if (url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: {
+            another_me: null,
+            podcast_host: null,
+            co_host: null,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: null });
+      }
+      if (url.pathname.endsWith("/meeting-coach/state")) {
+        return Response.json({
+          privacy: {
+            localOnly: true,
+            cloudUploadBlocked: true,
+            asrEndpointHost: "127.0.0.1",
+            llmEndpointHost: null,
+          },
+          quietMode: false,
+          cards: [],
+          pinnedCardIds: [],
+          windowChunkCount: 0,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: companionFetch,
+    });
+    const queryClient = createQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
+            <Routes>
+              <Route
+                element={<VoiceCompanionPage client={client} />}
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData(
+          roomRoutinesQueryKey("tenant-northstar", "room-another-me-1"),
+        ),
+      ).toEqual({
+        items: [],
+        page: { has_more: false },
+      });
+    });
+    expect(
+      queryClient.getQueryData(anotherMeQueryKey("tenant-northstar")),
+    ).toEqual({
+      agent_actor_id: "actor-another-me-1",
+      room_id: "room-another-me-1",
+    });
   });
 });
