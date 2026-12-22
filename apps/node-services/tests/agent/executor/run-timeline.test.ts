@@ -1253,4 +1253,150 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
     expect(degradedFinal?.steps?.[1]?.cumulativeKvHitRatio).toBe(0.96);
     expect(degradedFinal?.steps?.[1]?.kvDegradedReason).toBe("prefix_shift");
   });
+
+  it("binds top-level truncatedReason + truncatedMessageId strictly to a confirmed partial-reply receipt and never labels earlier complete replies on private post-reply cutoffs", () => {
+    const logger = {
+      log: vi.fn(),
+      child: () => logger,
+    };
+
+    // 1. Private post-reply max_tokens cutoff (NO truncated-reply-* receipt):
+    // step keeps diagnostic truncatedReason, but top-level truncatedReason /
+    // truncatedMessageId stay undefined so an earlier complete reply is never mis-labeled.
+    const timeline = new RunTimeline(logger, "run-trunc-1", 1, {
+      midTurnThrottleMs: 60_000,
+      runtimeType: "pi",
+    });
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_200,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 100 },
+    });
+    const step1Mid = timeline.takeMidTurnUsageUpdate(2_000);
+    expect(step1Mid?.truncatedReason).toBeUndefined();
+    expect(step1Mid?.truncatedMessageId).toBeUndefined();
+
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_100,
+      firstItemAtUnixMs: 2_250,
+      respondedAtUnixMs: 3_500,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      truncatedReason: "max_tokens",
+      usage: { input: 300, cacheRead: 100, cacheWrite: 0, output: 2048 },
+    });
+    // Without a confirmed partial-reply receipt, mid-turn stays throttled and
+    // final omits top-level truncatedReason/truncatedMessageId.
+    expect(timeline.takeMidTurnUsageUpdate(3_500)).toBeUndefined();
+    const unboundFinal = timeline.takeFinalUsageUpdate();
+    expect(unboundFinal?.truncatedReason).toBeUndefined();
+    expect(unboundFinal?.truncatedMessageId).toBeUndefined();
+    expect(unboundFinal?.steps?.[1]?.truncatedReason).toBe("max_tokens");
+
+    // 2. Confirmed truncated-reply-* tool receipt immediately triggers a
+    // mid-turn update (even inside 60s throttle) and binds BOTH top-level fields.
+    const confirmed = new RunTimeline(logger, "run-trunc-confirmed", 1, {
+      midTurnThrottleMs: 60_000,
+      runtimeType: "pi",
+    });
+    confirmed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_100,
+      respondedAtUnixMs: 2_500,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      truncatedReason: "max_tokens",
+      usage: { input: 300, cacheRead: 100, cacheWrite: 0, output: 2048 },
+    });
+    const beforeReceipt = confirmed.takeMidTurnUsageUpdate(2_500);
+    expect(beforeReceipt?.truncatedReason).toBeUndefined();
+    expect(beforeReceipt?.truncatedMessageId).toBeUndefined();
+
+    confirmed.observe({
+      type: "tool.called",
+      callId: "truncated-reply-msg-human-1",
+      toolName: "send_message",
+      input: { command: "teamhub message send" },
+      observedAtUnixMs: 2_550,
+    });
+    confirmed.observe({
+      type: "tool.returned",
+      callId: "truncated-reply-msg-human-1",
+      toolName: "send_message",
+      isError: false,
+      output: JSON.stringify({ truncated_message_id: "msg_partial_99" }),
+      observedAtUnixMs: 2_600,
+    });
+    const afterReceipt = confirmed.takeMidTurnUsageUpdate(2_600);
+    expect(afterReceipt?.truncatedReason).toBe("max_tokens");
+    expect(afterReceipt?.truncatedMessageId).toBe("msg_partial_99");
+
+    // Sub-agent step does not clear the confirmed main-agent binding.
+    confirmed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_700,
+      respondedAtUnixMs: 2_900,
+      granularity: "delta",
+      agent: { id: "sub-agent-1" },
+      model: "claude-haiku-4",
+      engine: "claude",
+      usage: { input: 50, cacheRead: 0, cacheWrite: 0, output: 30 },
+    });
+    const confirmedFinal = confirmed.takeFinalUsageUpdate();
+    expect(confirmedFinal?.truncatedReason).toBe("max_tokens");
+    expect(confirmedFinal?.truncatedMessageId).toBe("msg_partial_99");
+
+    // 3. A subsequent clean main-agent step clears BOTH truncatedReason and truncatedMessageId.
+    confirmed.reopenForRecovery();
+    confirmed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 3_100,
+      firstItemAtUnixMs: 3_200,
+      respondedAtUnixMs: 3_800,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      usage: { input: 350, cacheRead: 200, cacheWrite: 0, output: 120 },
+    });
+    const recoveredClean = confirmed.takeFinalUsageUpdate();
+    expect(recoveredClean?.truncatedReason).toBeUndefined();
+    expect(recoveredClean?.truncatedMessageId).toBeUndefined();
+    expect(recoveredClean?.steps?.at(-1)?.truncatedReason).toBeUndefined();
+
+    // 4. Failed truncated-reply-* tool call or sub-agent truncation never binds top-level fields.
+    const failedReceipt = new RunTimeline(logger, "run-trunc-failed", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    failedReceipt.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      truncatedReason: "max_tokens",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 4096 },
+    });
+    failedReceipt.observe({
+      type: "tool.returned",
+      callId: "truncated-reply-msg-human-2",
+      toolName: "send_message",
+      isError: true,
+      output: JSON.stringify({ truncated_message_id: "msg_should_not_bind" }),
+      observedAtUnixMs: 2_050,
+    });
+    const failedFinal = failedReceipt.takeFinalUsageUpdate();
+    expect(failedFinal?.truncatedReason).toBeUndefined();
+    expect(failedFinal?.truncatedMessageId).toBeUndefined();
+  });
 });

@@ -3,6 +3,7 @@ import { encodeExecutionContextRef } from "../../executor/context-ref.js";
 import {
   awaitedReplyInboxIds,
   firstRoomQuestion,
+  firstTruncatedReplyTarget,
   awaitsReply,
 } from "../../executor/reply-delivery.js";
 import { isTaskCallbackInput } from "../../executor/run-kind.js";
@@ -121,6 +122,43 @@ export function createRoomReplyGuardFeature(
             // Two stop requests can race while TeamHub checks delivery.
             if (checkSignal.aborted || blockedRuns.has(input.runId)) {
               return { action: "allow" };
+            }
+            if (input.truncatedPartialReply) {
+              if (!mentioned || context.ref.kind !== "meta") {
+                return { action: "allow" };
+              }
+              const target = firstTruncatedReplyTarget(
+                input.inputs,
+                context.ref.roomId,
+                unanswered,
+              );
+              if (!target) {
+                return { action: "allow" };
+              }
+              blockedRuns.add(input.runId);
+              deps.logger?.log("info", "room_reply_guard.blocked", {
+                contextKey,
+                runId: input.runId,
+                attempt: input.attempt,
+                truncatedPartialReply: true,
+                ...(unanswered ? { unansweredInboxIds: unanswered } : {}),
+              });
+              const truncatedReplyTarget = target.threadId
+                ? {
+                    messageId: target.messageId,
+                    threadId: target.threadId,
+                  }
+                : input.canUseIfUnanswered && target.allInputsMatchRoomInbox
+                  ? { messageId: target.messageId }
+                  : {
+                      messageId: target.messageId,
+                      skipIfUnanswered: true as const,
+                    };
+              return {
+                action: "block",
+                reason: ROOM_REPLY_REMINDER,
+                truncatedReplyTarget,
+              };
             }
             blockedRuns.add(input.runId);
             deps.logger?.log("info", "room_reply_guard.blocked", {

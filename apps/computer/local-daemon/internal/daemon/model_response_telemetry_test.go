@@ -85,3 +85,53 @@ func TestDeliverRecordedOperationEventDowngradesTelemetryAfterReconnectToLegacyG
 		t.Fatalf("downgraded payload lost core fields: %#v", parsed)
 	}
 }
+
+func TestDeliverRecordedOperationEventDowngradesTruncationReasonAfterReconnect(t *testing.T) {
+	d := &Daemon{}
+	stream := &telemetryCaptureStream{}
+	d.operationStream = stream
+
+	liveEvent := protocol.Event{
+		Type: protocol.EventOperationEvent,
+		Payload: json.RawMessage(`{
+			"type":"model.responded",
+			"model":"localmodels-lib-qwen/Qwen3-14B",
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":4200,
+			"usage":{"input":180,"output":4096},
+			"engine":"llama.cpp",
+			"tokens_per_second":86.4,
+			"truncated_reason":"max_tokens"
+		}`),
+	}
+
+	// Modern Agent Service supporting both telemetry and truncation.
+	d.modelResponseTelemetry.Store(true)
+	d.modelResponseTruncation.Store(true)
+	d.deliverRecordedOperationEvent(t.Context(), liveEvent)
+	if !strings.Contains(string(stream.events[0].Payload), `"truncated_reason":"max_tokens"`) {
+		t.Fatalf("expected truncated_reason preserved when negotiated: %s", stream.events[0].Payload)
+	}
+
+	// Phase 1A Agent Service: supports telemetry, does not support truncation.
+	d.modelResponseTelemetry.Store(true)
+	d.modelResponseTruncation.Store(false)
+	d.deliverRecordedOperationEvent(t.Context(), liveEvent)
+	phase1A := string(stream.events[1].Payload)
+	if strings.Contains(phase1A, `"truncated_reason"`) {
+		t.Fatalf("Phase 1A downgrade leaked truncated_reason: %s", phase1A)
+	}
+	if !strings.Contains(phase1A, `"tokens_per_second"`) {
+		t.Fatalf("Phase 1A downgrade dropped telemetry fields: %s", phase1A)
+	}
+
+	// Legacy Agent Service supporting neither: strips both telemetry and truncated_reason.
+	d.modelResponseTelemetry.Store(false)
+	d.modelResponseTruncation.Store(false)
+	d.deliverRecordedOperationEvent(t.Context(), liveEvent)
+	legacy := string(stream.events[2].Payload)
+	if strings.Contains(legacy, `"truncated_reason"`) || strings.Contains(legacy, `"tokens_per_second"`) {
+		t.Fatalf("legacy downgrade leaked optional fields: %s", legacy)
+	}
+}

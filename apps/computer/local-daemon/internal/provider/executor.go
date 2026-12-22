@@ -59,6 +59,9 @@ type OperationSpec struct {
 	// SupportsModelResponseTelemetry enables optional engine, native timing, and
 	// KV cache telemetry fields on model.responded wire events.
 	SupportsModelResponseTelemetry bool
+	// SupportsModelResponseTruncation enables optional truncated_reason on
+	// model.responded wire events when negotiated via service_features.
+	SupportsModelResponseTruncation bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -1388,13 +1391,14 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		emittedResponseText := false
 		nativeRunStarted := spec.OperationKind == "run.start" && (spec.Provider == "codex" || spec.Provider == "claude" || spec.Provider == "pi" || spec.Provider == "antigravity")
 		projection := eventProjection{
-			operationID:                    spec.TaskID,
-			canYield:                       spec.OperationKind == "run.start",
-			supportsBackgroundWait:         spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages:  spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:       spec.SupportsActivityProgress,
-			supportsModelResponseTelemetry: spec.SupportsModelResponseTelemetry,
-			requireRunStarted:              nativeRunStarted,
+			operationID:                     spec.TaskID,
+			canYield:                        spec.OperationKind == "run.start",
+			supportsBackgroundWait:          spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:        spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
+			supportsModelResponseTruncation: spec.SupportsModelResponseTruncation,
+			requireRunStarted:               nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {

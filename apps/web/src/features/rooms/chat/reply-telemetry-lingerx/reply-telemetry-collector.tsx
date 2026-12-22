@@ -394,6 +394,13 @@ export function buildReplyTelemetryFromUsageEvent(
     runStatus.status === "completed" || runStatus.status === "aborted";
   const final = usageEvent.final === true || isRunTerminal;
 
+  const boundTruncatedMessageId =
+    usageEvent.truncated_reason === "max_tokens" &&
+    typeof usageEvent.truncated_message_id === "string" &&
+    usageEvent.truncated_message_id.trim().length > 0
+      ? usageEvent.truncated_message_id.trim()
+      : undefined;
+
   const telemetry: TeamHubMessageReplyTelemetry = {
     ...(model !== undefined ? { model } : {}),
     ...(engine !== undefined ? { engine } : {}),
@@ -426,6 +433,9 @@ export function buildReplyTelemetryFromUsageEvent(
       ? { step_count: usageEvent.request_count }
       : {}),
     ...(usageEvent.tool_count > 0 ? { tool_count: usageEvent.tool_count } : {}),
+    ...(boundTruncatedMessageId !== undefined
+      ? { truncated_reason: "max_tokens" as const }
+      : {}),
     final,
     run_id: runStatus.run_id,
   };
@@ -679,6 +689,14 @@ export function deriveRoomReplyTelemetryObservations(
     const usageOrdinal = latestUsageRecord
       ? parseEventOrdinal(latestUsageRecord.event_ordinal)
       : undefined;
+    const liveTruncatedMessageId =
+      latestUsageRecord &&
+      latestUsageRecord.event.type === "usage.updated" &&
+      latestUsageRecord.event.truncated_reason === "max_tokens" &&
+      typeof latestUsageRecord.event.truncated_message_id === "string" &&
+      latestUsageRecord.event.truncated_message_id.trim().length > 0
+        ? latestUsageRecord.event.truncated_message_id.trim()
+        : undefined;
     const rawUsageTelemetry =
       latestUsageRecord && latestUsageRecord.event.type === "usage.updated"
         ? buildReplyTelemetryFromUsageEvent(latestUsageRecord.event, runStatus)
@@ -695,12 +713,22 @@ export function deriveRoomReplyTelemetryObservations(
         ? latestOutputOrdinal
         : undefined);
 
+    const persistedTruncatedMessageId = persistedTarget?.truncatedMessageId;
+
     let entry: LiveReplyTelemetryEntry | undefined;
     if (targetMessageId && targetVisibleInMessages && usageTelemetry) {
+      const targetLiveUsage =
+        usageTelemetry.truncated_reason === "max_tokens" &&
+        liveTruncatedMessageId !== targetMessageId
+          ? (() => {
+              const { truncated_reason: _omitted, ...rest } = usageTelemetry;
+              return hasRenderableReplyTelemetry(rest) ? rest : undefined;
+            })()
+          : usageTelemetry;
       const entryTelemetry =
         overriddenByNewerPersistedTarget && persistedTarget
-          ? mergeReplyTelemetry(persistedTarget.telemetry, usageTelemetry)
-          : usageTelemetry;
+          ? mergeReplyTelemetry(persistedTarget.telemetry, targetLiveUsage)
+          : targetLiveUsage;
       if (
         entryTelemetry &&
         (!overriddenByNewerPersistedTarget ||
@@ -764,8 +792,14 @@ export function deriveRoomReplyTelemetryObservations(
         ...(hasTargetUpdate ? { hasTargetUpdate: true } : {}),
         ...(usageOrdinal !== undefined ? { usageOrdinal } : {}),
         ...(usageTelemetry !== undefined ? { usageTelemetry } : {}),
+        ...(liveTruncatedMessageId !== undefined
+          ? { liveTruncatedMessageId }
+          : {}),
         ...(persistedTarget !== undefined
           ? { persistedBaselineTelemetry: persistedTarget.telemetry }
+          : {}),
+        ...(persistedTruncatedMessageId !== undefined
+          ? { persistedTruncatedMessageId }
           : {}),
         ...(persistedBaselineOnly ? { persistedBaselineOnly: true } : {}),
         ...(isRunTerminal ? { runFinal: true } : {}),
@@ -791,6 +825,9 @@ export function deriveRoomReplyTelemetryObservations(
         : {}),
       hasTargetUpdate: true,
       persistedBaselineTelemetry: persistedTarget.telemetry,
+      ...(persistedTarget.telemetry.truncated_reason === "max_tokens"
+        ? { persistedTruncatedMessageId: persistedTarget.messageId }
+        : {}),
       persistedBaselineOnly: true,
     });
   }

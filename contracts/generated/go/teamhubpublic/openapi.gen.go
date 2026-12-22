@@ -1175,6 +1175,21 @@ func (e AgentRuntimeStoppedStatusChangedEventOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeTruncatedReason.
+const (
+	AgentRuntimeTruncatedReasonMaxTokens AgentRuntimeTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTruncatedReason enum.
+func (e AgentRuntimeTruncatedReason) Valid() bool {
+	switch e {
+	case AgentRuntimeTruncatedReasonMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeTurnMetricsGranularity.
 const (
 	AgentRuntimeTurnMetricsGranularityBlock AgentRuntimeTurnMetricsGranularity = "block"
@@ -10355,6 +10370,21 @@ func (e MessageReplyTelemetryGranularity) Valid() bool {
 	}
 }
 
+// Defines values for MessageReplyTelemetryTruncatedReason.
+const (
+	MessageReplyTelemetryTruncatedReasonMaxTokens MessageReplyTelemetryTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the MessageReplyTelemetryTruncatedReason enum.
+func (e MessageReplyTelemetryTruncatedReason) Valid() bool {
+	switch e {
+	case MessageReplyTelemetryTruncatedReasonMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MobileRelayNodeKind.
 const (
 	MobileRelayNodeKindCustom   MobileRelayNodeKind = "custom"
@@ -18698,6 +18728,9 @@ type AgentRuntimeStoppedStatusChangedEvent struct {
 // AgentRuntimeStoppedStatusChangedEventOutcome defines model for AgentRuntimeStoppedStatusChangedEvent.Outcome.
 type AgentRuntimeStoppedStatusChangedEventOutcome string
 
+// AgentRuntimeTruncatedReason defines model for AgentRuntimeTruncatedReason.
+type AgentRuntimeTruncatedReason string
+
 // AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 type AgentRuntimeTurnMetricsGranularity string
 
@@ -18718,6 +18751,7 @@ type AgentRuntimeTurnMetricsStep struct {
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
 	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
+	TruncatedReason   *AgentRuntimeTruncatedReason       `json:"truncated_reason,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -18762,7 +18796,11 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
-	Type              string                         `json:"type"`
+
+	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
+	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
+	TruncatedReason    *AgentRuntimeTruncatedReason `json:"truncated_reason,omitempty"`
+	Type               string                       `json:"type"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
@@ -29331,11 +29369,17 @@ type MessageReplyTelemetry struct {
 	TokensPerSecond  *float64                          `json:"tokens_per_second,omitempty"`
 	ToolCount        *int32                            `json:"tool_count,omitempty"`
 	TotalTokens      *int64                            `json:"total_tokens,omitempty"`
-	TtftMs           *int64                            `json:"ttft_ms,omitempty"`
+
+	// TruncatedReason Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+	TruncatedReason *MessageReplyTelemetryTruncatedReason `json:"truncated_reason,omitempty"`
+	TtftMs          *int64                                `json:"ttft_ms,omitempty"`
 }
 
 // MessageReplyTelemetryGranularity defines model for MessageReplyTelemetry.Granularity.
 type MessageReplyTelemetryGranularity string
+
+// MessageReplyTelemetryTruncatedReason Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+type MessageReplyTelemetryTruncatedReason string
 
 // MessageSearchHit defines model for MessageSearchHit.
 type MessageSearchHit struct {

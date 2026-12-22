@@ -1203,15 +1203,16 @@ func TestPiRuntimePropagatesStructuredDiagnosticsAndMergesProcessExit(t *testing
 func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 	t.Run("structured_api_error_and_length_outcomes_skip_stop_hook", func(t *testing.T) {
 		for _, tc := range []struct {
-			name          string
-			mode          string
-			contextWindow int
-			liveWindow    string
-			maxTokens     string
-			wantCode      string
-			wantDiag      string
-			wantStatus    int
-			wantErrSub    string
+			name             string
+			mode             string
+			contextWindow    int
+			liveWindow       string
+			maxTokens        string
+			wantCode         string
+			wantDiag         string
+			wantStatus       int
+			wantErrSub       string
+			wantPreservedOut string
 		}{
 			{
 				name:       "api-error-llama-numeric",
@@ -1313,38 +1314,30 @@ func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 				wantErrSub:    "stopReason=length",
 			},
 			{
-				name:          "length-max-tokens-large-window",
-				mode:          "length-max-tokens",
-				contextWindow: 200000,
-				wantCode:      "",
-				wantDiag:      "",
-				wantErrSub:    "stopReason=length",
+				name:             "length-max-tokens-large-window",
+				mode:             "length-max-tokens",
+				contextWindow:    200000,
+				wantPreservedOut: "partial",
 			},
 			{
-				name:          "length-near-window-max-tokens-4096",
-				mode:          "length-near-window",
-				contextWindow: 16384,
-				maxTokens:     "4096",
-				wantCode:      "",
-				wantDiag:      "",
-				wantErrSub:    "stopReason=length",
+				name:             "length-near-window-max-tokens-4096",
+				mode:             "length-near-window",
+				contextWindow:    16384,
+				maxTokens:        "4096",
+				wantPreservedOut: "partial",
 			},
 			{
-				name:          "length-near-window-unknown-max-tokens",
-				mode:          "length-near-window",
-				contextWindow: 16384,
-				wantCode:      "",
-				wantDiag:      "",
-				wantErrSub:    "stopReason=length",
+				name:             "length-near-window-unknown-max-tokens",
+				mode:             "length-near-window",
+				contextWindow:    16384,
+				wantPreservedOut: "partial",
 			},
 			{
-				name:          "length-output-cap-at-window",
-				mode:          "length-output-cap-at-window",
-				contextWindow: 16384,
-				maxTokens:     "4096",
-				wantCode:      "",
-				wantDiag:      "",
-				wantErrSub:    "stopReason=length",
+				name:             "length-output-cap-at-window",
+				mode:             "length-output-cap-at-window",
+				contextWindow:    16384,
+				maxTokens:        "4096",
+				wantPreservedOut: "partial",
 			},
 			{
 				name:          "length-window-below-max-tokens",
@@ -1372,11 +1365,9 @@ func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 				wantErrSub:    "stopReason=length",
 			},
 			{
-				name:       "length-after-tool-unknown-window",
-				mode:       "length-after-tool",
-				wantCode:   "",
-				wantDiag:   "",
-				wantErrSub: "stopReason=length",
+				name:             "length-after-tool-unknown-window",
+				mode:             "length-after-tool",
+				wantPreservedOut: "partial",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1392,13 +1383,32 @@ func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 				}
 				h := piNewHarness(t, tc.mode, extra)
 				stopHookCalls := 0
-				_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
+				events, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
 					ContextWindow: tc.contextWindow,
 					StopHook: func(context.Context, StopHookRequest) StopHookDecision {
 						stopHookCalls++
 						return StopHookDecision{Action: "block", Reason: "must not trigger"}
 					},
 				}))
+				if tc.wantPreservedOut != "" {
+					if outcome.Status != statusCompleted || !outcome.ExitConfirmed || outcome.Output != tc.wantPreservedOut ||
+						outcome.FailureCode != "" || outcome.Diagnostics.Code != "" || outcome.Error != "" {
+						t.Fatalf("outcome = %+v, want completed preserving output %q", outcome, tc.wantPreservedOut)
+					}
+					sawTruncated := false
+					for _, ev := range events {
+						if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason == TruncatedReasonMaxTokens {
+							sawTruncated = true
+						}
+					}
+					if !sawTruncated {
+						t.Fatalf("expected EventModelResponse with TruncatedReasonMaxTokens in events=%+v", events)
+					}
+					if stopHookCalls != 0 {
+						t.Fatalf("stopHookCalls = %d, want 0", stopHookCalls)
+					}
+					return
+				}
 				if outcome.Status != statusFailed || !outcome.ExitConfirmed || outcome.FailureCode != tc.wantCode ||
 					outcome.Diagnostics.Code != tc.wantDiag || outcome.Diagnostics.ExitCode == nil || *outcome.Diagnostics.ExitCode != 0 ||
 					!strings.Contains(outcome.Error, tc.wantErrSub) || outcome.PublicDetail != outcome.Error {

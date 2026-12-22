@@ -1039,3 +1039,68 @@ func TestClaudeSystemRecoveryAndDelegation(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeMaxTokensTruncatedReason(t *testing.T) {
+	t.Run("assistant message stop_reason max_tokens sets TruncatedReasonMaxTokens", func(t *testing.T) {
+		turn, _ := claudeHarness(t, RunSpec{})
+		claudeFeed(turn,
+			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-5","stop_reason":"max_tokens","usage":{"input_tokens":120,"output_tokens":4096},"content":[{"type":"text","text":"Partial structured guide"}]}}`,
+			`{"type":"result","terminal_reason":"completed"}`,
+		)
+		var gotResp *Event
+		for len(turn.events) > 0 {
+			ev := <-turn.events
+			if ev.Kind == EventModelResponse {
+				copyEv := ev
+				gotResp = &copyEv
+			}
+		}
+		if gotResp == nil || gotResp.Response == nil {
+			t.Fatal("expected EventModelResponse")
+		}
+		if gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+			t.Fatalf("TruncatedReason = %q, want %q", gotResp.Response.TruncatedReason, TruncatedReasonMaxTokens)
+		}
+	})
+
+	t.Run("result terminal_reason max_tokens backfills pending visible text response", func(t *testing.T) {
+		turn, _ := claudeHarness(t, RunSpec{})
+		claudeFeed(turn,
+			`{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-4-5","usage":{"input_tokens":90,"output_tokens":2048},"content":[{"type":"text","text":"Cutoff prose"}]}}`,
+			`{"type":"result","terminal_reason":"max_tokens"}`,
+		)
+		var gotResp *Event
+		for len(turn.events) > 0 {
+			ev := <-turn.events
+			if ev.Kind == EventModelResponse {
+				copyEv := ev
+				gotResp = &copyEv
+			}
+		}
+		if gotResp == nil || gotResp.Response == nil || gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+			t.Fatalf("response = %+v, want TruncatedReasonMaxTokens", gotResp)
+		}
+	})
+
+	t.Run("tool_use stop_reason max_tokens does not emit TruncatedReasonMaxTokens", func(t *testing.T) {
+		turn, _ := claudeHarness(t, RunSpec{})
+		claudeFeed(turn,
+			`{"type":"assistant","message":{"id":"m3","model":"claude-sonnet-4-5","stop_reason":"max_tokens","usage":{"input_tokens":90,"output_tokens":2048},"content":[{"type":"text","text":"Calling tool"},{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}`,
+			`{"type":"result","terminal_reason":"max_tokens"}`,
+		)
+		var gotResp *Event
+		for len(turn.events) > 0 {
+			ev := <-turn.events
+			if ev.Kind == EventModelResponse {
+				copyEv := ev
+				gotResp = &copyEv
+			}
+		}
+		if gotResp == nil || gotResp.Response == nil {
+			t.Fatal("expected EventModelResponse")
+		}
+		if gotResp.Response.TruncatedReason != "" {
+			t.Fatalf("TruncatedReason = %q, want empty when tool_use was present", gotResp.Response.TruncatedReason)
+		}
+	})
+}

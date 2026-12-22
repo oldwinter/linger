@@ -796,3 +796,52 @@ func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
 		t.Fatalf("model.responded missing telemetry fields when enabled: %v", wireTel)
 	}
 }
+
+func TestEventProjectionGatesModelResponseTruncatedReason(t *testing.T) {
+	started := time.UnixMilli(20_000)
+	response := native.ModelResponse{
+		Model:           "localmodels-lib-qwen/Qwen3-14B",
+		StartedAt:       started,
+		FirstItemAt:     started.Add(200 * time.Millisecond),
+		Granularity:     native.GranularityDelta,
+		Usage:           native.TokenCount{Input: 240, Output: 4096},
+		Engine:          "llama.cpp",
+		TruncatedReason: native.TruncatedReasonMaxTokens,
+	}
+
+	// Telemetry negotiated, truncation NOT negotiated (Phase 1A Agent Service):
+	// truncated_reason must stay omitted while engine passes through.
+	phase1AProj := eventProjection{
+		operationID:                     "op-trunc-off",
+		supportsModelResponseTelemetry:  true,
+		supportsModelResponseTruncation: false,
+	}
+	phase1AEvents := phase1AProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	wireOff := phase1AEvents[0].(map[string]any)
+	if wireOff["engine"] != "llama.cpp" {
+		t.Fatalf("expected engine preserved when telemetry is enabled: %v", wireOff)
+	}
+	if _, exists := wireOff["truncated_reason"]; exists {
+		t.Fatalf("truncated_reason must be omitted when supportsModelResponseTruncation is off: %v", wireOff)
+	}
+
+	// Truncation negotiated: truncated_reason is emitted on model.responded.
+	truncProj := eventProjection{
+		operationID:                     "op-trunc-on",
+		supportsModelResponseTelemetry:  true,
+		supportsModelResponseTruncation: true,
+	}
+	truncEvents := truncProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	wireOn := truncEvents[0].(map[string]any)
+	if wireOn["truncated_reason"] != native.TruncatedReasonMaxTokens {
+		t.Fatalf("truncated_reason = %v, want %q", wireOn["truncated_reason"], native.TruncatedReasonMaxTokens)
+	}
+}

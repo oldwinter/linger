@@ -694,6 +694,135 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "prompt_max_tokens" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "partial acp reply"},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
+			if mode == "prompt_max_tokens_empty" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
+			if mode == "prompt_max_tokens_open_tool" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Checking..."},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "call-open-1",
+							"title":         "Read file",
+							"kind":          "read",
+							"status":        "in_progress",
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
+			if mode == "prompt_max_tokens_no_post_tool_prose" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Checking..."},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "call-done-1",
+							"title":         "Read file",
+							"kind":          "read",
+							"status":        "completed",
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
+			if mode == "prompt_max_tokens_after_completed_tool" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Checking..."},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "call-done-2",
+							"title":         "Read file",
+							"kind":          "read",
+							"status":        "completed",
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Post-tool partial reply"},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
 			_ = encoder.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -1509,4 +1638,174 @@ func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {
 			t.Fatalf("antigravity invalid model public message = %q", got)
 		}
 	})
+}
+
+func TestBYORACPMaxTokensTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runMode := func(mode string) ([]Event, Outcome) {
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_EXPECT_ARG": "acp",
+			"BYOR_ACP_MODE":       mode,
+		})
+		byor, _ := LookupBYORSpec("opencode")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-fast"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[byorToolCallKey]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess(%s): %v", mode, err)
+		}
+		turn.proc = proc
+		go turn.drive("write a long guide", []any{})
+		var events []Event
+		for ev := range turn.events {
+			events = append(events, ev)
+		}
+		return events, <-turn.outcome
+	}
+
+	t.Run("preserves visible output and emits TruncatedReasonMaxTokens", func(t *testing.T) {
+		events, outcome := runMode("prompt_max_tokens")
+		if outcome.Status != statusCompleted {
+			t.Fatalf("outcome = %+v, want completed", outcome)
+		}
+		if outcome.Output != "partial acp reply" {
+			t.Fatalf("output = %q, want partial acp reply", outcome.Output)
+		}
+		var sawTruncated bool
+		for _, ev := range events {
+			if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason == TruncatedReasonMaxTokens {
+				sawTruncated = true
+			}
+		}
+		if !sawTruncated {
+			t.Fatalf("expected EventModelResponse with TruncatedReasonMaxTokens, got events=%+v", events)
+		}
+	})
+
+	t.Run("empty max_tokens output fails closed", func(t *testing.T) {
+		_, outcome := runMode("prompt_max_tokens_empty")
+		if outcome.Status != statusFailed {
+			t.Fatalf("outcome = %+v, want failed on empty max_tokens response", outcome)
+		}
+		if outcome.Output != "" {
+			t.Fatalf("output = %q, want empty", outcome.Output)
+		}
+	})
+
+	t.Run("open tool call with pre-tool prose fails closed on max_tokens", func(t *testing.T) {
+		events, outcome := runMode("prompt_max_tokens_open_tool")
+		if outcome.Status != statusFailed || outcome.Output != "" {
+			t.Fatalf("outcome = %+v, want failed with empty output on open tool call", outcome)
+		}
+		for _, ev := range events {
+			if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+				t.Fatalf("unexpected TruncatedReason=%q with open tool call", ev.Response.TruncatedReason)
+			}
+		}
+	})
+
+	t.Run("completed tool without post-tool prose fails closed on max_tokens", func(t *testing.T) {
+		events, outcome := runMode("prompt_max_tokens_no_post_tool_prose")
+		if outcome.Status != statusFailed || outcome.Output != "" {
+			t.Fatalf("outcome = %+v, want failed with empty output when no post-tool prose exists", outcome)
+		}
+		for _, ev := range events {
+			if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+				t.Fatalf("unexpected TruncatedReason=%q with only pre-tool prose", ev.Response.TruncatedReason)
+			}
+		}
+	})
+
+	t.Run("completed tool followed by post-tool prose preserves output and emits TruncatedReasonMaxTokens", func(t *testing.T) {
+		events, outcome := runMode("prompt_max_tokens_after_completed_tool")
+		if outcome.Status != statusCompleted || outcome.Output != "Post-tool partial reply" {
+			t.Fatalf("outcome = %+v, want completed with post-tool prose", outcome)
+		}
+		var sawTruncated bool
+		for _, ev := range events {
+			if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason == TruncatedReasonMaxTokens {
+				sawTruncated = true
+			}
+		}
+		if !sawTruncated {
+			t.Fatalf("expected TruncatedReasonMaxTokens after completed tool + post-tool prose")
+		}
+	})
+}
+
+func TestAntigravityMaxTokensRequiresPostToolProseAndZeroOpenTools(t *testing.T) {
+	newTurn := func() *antigravityTurn {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		return &antigravityTurn{
+			runCtx:   ctx,
+			cancel:   cancel,
+			events:   make(chan Event, 16),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+	}
+
+	// 1. Pre-tool prose + open tool -> fails closed (no TruncatedReasonMaxTokens).
+	openToolTurn := newTurn()
+	openToolTurn.output.WriteString("Checking...")
+	openToolTurn.postToolOutput.WriteString("Checking...")
+	openToolTurn.tools["call-1"] = BackgroundTool{CallID: "call-1", ToolName: "read"}
+	if openToolTurn.canPreserveMaxTokensLocked() {
+		t.Fatal("allowed max_tokens preservation while a tool call remained open")
+	}
+	openToolTurn.recordPromptUsage("gemini-pro", json.RawMessage(`{"stopReason":"max_tokens","usage":{"inputTokens":100,"outputTokens":4096}}`), map[string]TokenCount{}, map[string]TokenCount{}, "", "", nil)
+	for len(openToolTurn.events) > 0 {
+		ev := <-openToolTurn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+			t.Fatalf("emitted TruncatedReason=%q while tool call remained open", ev.Response.TruncatedReason)
+		}
+	}
+
+	// 2. Pre-tool prose only (postToolOutput cleared on tool completion) -> fails closed.
+	noPostProseTurn := newTurn()
+	noPostProseTurn.output.WriteString("Checking...")
+	if noPostProseTurn.canPreserveMaxTokensLocked() {
+		t.Fatal("allowed max_tokens preservation without post-tool prose")
+	}
+
+	// 3. Unclosed <tool_call> in post-tool text -> fails closed.
+	unsafeTurn := newTurn()
+	unsafeTurn.postToolOutput.WriteString(`Partial <tool_call>{"name":"bash"`)
+	if unsafeTurn.canPreserveMaxTokensLocked() {
+		t.Fatal("allowed max_tokens preservation with unclosed tool_call markup")
+	}
+
+	// 4. Zero open tools + safe post-tool prose -> preserves and emits TruncatedReasonMaxTokens.
+	cleanTurn := newTurn()
+	cleanTurn.output.WriteString("Post-tool partial answer")
+	cleanTurn.postToolOutput.WriteString("Post-tool partial answer")
+	if !cleanTurn.canPreserveMaxTokensLocked() {
+		t.Fatal("rejected safe post-tool prose with zero open tools")
+	}
+	cleanTurn.recordPromptUsage("gemini-pro", json.RawMessage(`{"stopReason":"max_tokens","usage":{"inputTokens":100,"outputTokens":4096}}`), map[string]TokenCount{}, map[string]TokenCount{}, "", "", nil)
+	var sawTruncated bool
+	for len(cleanTurn.events) > 0 {
+		ev := <-cleanTurn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason == TruncatedReasonMaxTokens {
+			sawTruncated = true
+		}
+	}
+	if !sawTruncated {
+		t.Fatal("expected TruncatedReasonMaxTokens for safe post-tool prose")
+	}
 }

@@ -1279,6 +1279,139 @@ describe("TeamHub Runtime status publisher", () => {
     );
     expect(offeredOverflow && "decode_ms" in offeredOverflow).toBe(false);
   });
+
+  it("publishes truncated_reason on usage.updated and downgrades only truncated_reason for legacy strictJSON TeamHub while preserving Phase 1A telemetry", async () => {
+    const truncatedUpdate = {
+      type: "usage.updated" as const,
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      granularity: "delta" as const,
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_300,
+      respondedAtUnixMs: 4_500,
+      lastUsage: { input: 200, cacheRead: 600, cacheWrite: 0, output: 2048 },
+      lastUsageSource: "native_step" as const,
+      cumulativeUsage: {
+        input: 200,
+        cacheRead: 600,
+        cacheWrite: 0,
+        output: 2048,
+      },
+      cumulativeUsageSource: "usage" as const,
+      requestCount: 1,
+      toolCount: 0,
+      toolErrorCount: 0,
+      toolTotalMs: 0,
+      engine: "llama.cpp",
+      isLocal: true,
+      decodeMs: 3_200,
+      tokensPerSecond: 64,
+      truncatedReason: "max_tokens" as const,
+      truncatedMessageId: "msg_partial_9",
+      final: true,
+      steps: [
+        {
+          sequence: 1,
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          granularity: "delta" as const,
+          startedAtUnixMs: 1_000,
+          firstItemAtUnixMs: 1_300,
+          respondedAtUnixMs: 4_500,
+          usage: { input: 200, cacheRead: 600, cacheWrite: 0, output: 2048 },
+          engine: "llama.cpp",
+          decodeMs: 3_200,
+          tokensPerSecond: 64,
+          truncatedReason: "max_tokens" as const,
+        },
+      ],
+    };
+
+    // Modern TeamHub accepts truncated_reason on both top-level and step payloads.
+    const modern = createClientFixture();
+    const modernSession = await createRuntimeStatusPublisher({
+      client: modern.client,
+    }).open(validOpenInput());
+    await expect(
+      modernSession.publish([truncatedUpdate]),
+    ).resolves.toBeUndefined();
+    const modernEvent = modern.offers.at(-1)?.event;
+    expect(modernEvent).toMatchObject({
+      type: "usage.updated",
+      engine: "llama.cpp",
+      truncated_reason: "max_tokens",
+      truncated_message_id: "msg_partial_9",
+      steps: [{ sequence: 1, truncated_reason: "max_tokens" }],
+    });
+
+    // Phase 1A TeamHub (knows engine/decode_ms/tokens_per_second, rejects unknown truncated_reason/truncated_message_id via strictJSON HTTP 400):
+    // strips ONLY truncation fields while preserving all Phase 1A telemetry fields.
+    const phase1ATeamHub = createClientFixture((offered) => {
+      const ev = offered.event;
+      if (
+        ev.type === "usage.updated" &&
+        ("truncated_reason" in ev ||
+          "truncated_message_id" in ev ||
+          (Array.isArray(ev.steps) &&
+            ev.steps.some((step) => "truncated_reason" in step)))
+      ) {
+        throw Object.assign(new Error("unknown field truncated_reason"), {
+          status: 400,
+        });
+      }
+    });
+    const phase1ASession = await createRuntimeStatusPublisher({
+      client: phase1ATeamHub.client,
+    }).open(validOpenInput());
+    await expect(
+      phase1ASession.publish([truncatedUpdate]),
+    ).resolves.toBeUndefined();
+    const downgradedPhase1A = phase1ATeamHub.offers.at(-1)?.event;
+    expect(downgradedPhase1A).toMatchObject({
+      type: "usage.updated",
+      engine: "llama.cpp",
+      is_local: true,
+      decode_ms: 3_200,
+      tokens_per_second: 64,
+    });
+    expect(downgradedPhase1A && "truncated_reason" in downgradedPhase1A).toBe(
+      false,
+    );
+    expect(
+      downgradedPhase1A && "truncated_message_id" in downgradedPhase1A,
+    ).toBe(false);
+    if (
+      downgradedPhase1A &&
+      downgradedPhase1A.type === "usage.updated" &&
+      Array.isArray(downgradedPhase1A.steps)
+    ) {
+      expect("truncated_reason" in downgradedPhase1A.steps[0]!).toBe(false);
+      expect(downgradedPhase1A.steps[0]).toMatchObject({
+        engine: "llama.cpp",
+        decode_ms: 3_200,
+      });
+    }
+
+    // Invalid truncated_reason value is dropped safely before hitting TeamHub.
+    const { log, logger } = createTestLogger();
+    const strictClient = createClientFixture();
+    const strictSession = await createRuntimeStatusPublisher({
+      client: strictClient.client,
+      logger,
+    }).open(validOpenInput());
+    await strictSession.publish([
+      {
+        ...truncatedUpdate,
+        truncatedReason: "unknown_reason" as unknown as "max_tokens",
+      },
+    ]);
+    expect(
+      strictClient.offers.some((entry) => entry.event.type === "usage.updated"),
+    ).toBe(false);
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "runtime_status.update_invalid",
+      expect.objectContaining({ eventType: "usage.updated" }),
+    );
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

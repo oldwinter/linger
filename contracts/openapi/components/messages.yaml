@@ -199,6 +199,13 @@ components:
           type: integer
           format: int32
           minimum: 0
+        truncated_reason:
+          type: string
+          enum: [max_tokens]
+          description: >-
+            Present when the Agent's final reply hit the single-response output
+            token limit (stopReason=length / max_tokens) while preserving visible
+            text. Human-only projection; never exposed to Agent reads.
         final:
           type: boolean
         run_id:

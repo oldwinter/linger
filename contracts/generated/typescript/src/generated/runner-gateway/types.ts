@@ -114,7 +114,8 @@ export type ServiceFeature =
   | "compaction_token_details"
   | "dsh_runtime"
   | "model_response_telemetry"
-  | "dsh_extensions";
+  | "dsh_extensions"
+  | "model_response_truncation";
 export type JsonValue =
   | null
   | boolean
@@ -2132,6 +2133,7 @@ export type RunEvent =
       kv_hit_ratio?: number;
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      truncated_reason?: "max_tokens";
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";

@@ -41,6 +41,7 @@ type storedUsageUpdatedStep struct {
 	PromptMs             *int64                        `json:"prompt_ms,omitempty"`
 	DecodeMs             *int64                        `json:"decode_ms,omitempty"`
 	TokensPerSecond      *float64                      `json:"tokens_per_second,omitempty"`
+	TruncatedReason      *string                       `json:"truncated_reason,omitempty"`
 }
 
 type storedUsageUpdatedPayload struct {
@@ -63,6 +64,8 @@ type storedUsageUpdatedPayload struct {
 	PromptMs              *int64                        `json:"prompt_ms,omitempty"`
 	DecodeMs              *int64                        `json:"decode_ms,omitempty"`
 	TokensPerSecond       *float64                      `json:"tokens_per_second,omitempty"`
+	TruncatedReason       *string                       `json:"truncated_reason,omitempty"`
+	TruncatedMessageID    *string                       `json:"truncated_message_id,omitempty"`
 	Final                 *bool                         `json:"final,omitempty"`
 	Steps                 []storedUsageUpdatedStep      `json:"steps,omitempty"`
 }
@@ -247,10 +250,18 @@ func projectReplyTelemetryFromUsageEvent(
 		}
 	}
 
+	var truncatedReason *httpapi.MessageReplyTelemetryTruncatedReason
+	if payload.TruncatedReason != nil && payload.TruncatedMessageID != nil &&
+		strings.TrimSpace(*payload.TruncatedMessageID) == row.MessageID {
+		if r, ok := toPublicTruncatedReason(*payload.TruncatedReason); ok {
+			truncatedReason = &r
+		}
+	}
+
 	stepCount := max(payload.RequestCount, 0)
 	toolCount := max(payload.ToolCount, 0)
 
-	if totalTokens == 0 && durationMs == nil && stepCount == 0 && toolCount == 0 {
+	if totalTokens == 0 && durationMs == nil && stepCount == 0 && toolCount == 0 && truncatedReason == nil {
 		return nil
 	}
 
@@ -294,6 +305,7 @@ func projectReplyTelemetryFromUsageEvent(
 	if toolCount > 0 {
 		telemetry.ToolCount = &toolCount
 	}
+	telemetry.TruncatedReason = truncatedReason
 	if runTerminal || (payload.Final != nil && *payload.Final) {
 		finalVal := true
 		telemetry.Final = &finalVal
@@ -658,6 +670,15 @@ func resolveReplyTelemetryIsLocal(explicit *bool, engine, model string) *bool {
 		return &v
 	}
 	return nil
+}
+
+func toPublicTruncatedReason(raw string) (httpapi.MessageReplyTelemetryTruncatedReason, bool) {
+	switch raw {
+	case "max_tokens":
+		return httpapi.MessageReplyTelemetryTruncatedReasonMaxTokens, true
+	default:
+		return "", false
+	}
 }
 
 func toPublicGranularity(raw string) (httpapi.MessageReplyTelemetryGranularity, bool) {

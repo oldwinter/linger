@@ -430,6 +430,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_runtime",
         "model_response_telemetry",
         "dsh_extensions",
+        "model_response_truncation",
       ],
     },
     ReasoningEffort: {
@@ -11727,6 +11728,9 @@ export const runnerGatewayEnvelopeSchema = {
               type: "string",
               minLength: 1,
               maxLength: 64,
+            },
+            truncated_reason: {
+              enum: ["max_tokens"],
             },
           },
         },
