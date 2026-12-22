@@ -77,9 +77,11 @@
     "remark-cjk-friendly": "2.3.3",
     "remark-gfm": "^4.0.1",
     "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
     "sirv": "3.0.2",
     "tailwindcss": "4.3.1",
     "topojson-client": "^3.1.0",
+    "unified": "11.0.5",
     "world-atlas": "^2.0.2",
     "xlsx": "npm:@e965/xlsx@0.20.3",
     "y-indexeddb": "9.0.12",
@@ -102,7 +104,6 @@
     "micromark-util-types": "2.0.2",
     "motion-utils": "^13.0.0",
     "typescript": "6.0.3",
-    "unified": "11.0.5",
     "vite": "8.1.5",
     "vitest": "4.1.9"
   }

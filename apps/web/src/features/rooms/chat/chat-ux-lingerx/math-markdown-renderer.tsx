@@ -7,6 +7,7 @@ import rehypeKatex from "rehype-katex";
 import {
   rehypeProtectFencedMathCode,
   rehypeRestoreFencedMathCode,
+  remarkPromoteStandaloneDisplayMath,
   remarkSafeMath,
 } from "./remark-safe-math";
 
@@ -97,7 +98,11 @@ export function MathMarkdownRenderer({
     [allowedElements],
   );
   const mergedRemarkPlugins = useMemo<RemarkPlugins>(
-    () => [remarkSafeMath, ...remarkPlugins],
+    () => [
+      remarkSafeMath,
+      ...remarkPlugins,
+      remarkPromoteStandaloneDisplayMath,
+    ],
     [remarkPlugins],
   );
   const mergedRehypePlugins = useMemo(
