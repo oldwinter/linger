@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
@@ -210,9 +211,11 @@ type confinedManifestInspection struct {
 //     never close frontmatter).
 //   - Frontmatter must decode as a single YAML mapping. When initial decoding
 //     or scalar validation fails due to unquoted single-line scalar or flow
-//     syntax accepted by Codex CLI (such as unquoted ": " / ":\t", flow values
-//     like `{a: b}` / `[a: b]` containing ": ", or leading "@", "`", "[", "{"),
-//     a single bounded quoting retry is attempted followed by the full
+//     syntax accepted by Codex CLI (such as unquoted ":" followed by
+//     whitespace, flow values like `{a: b}` / `[a: b]`, or invalid values
+//     starting with "[", "{", "@", or "`"), a single bounded line-by-line
+//     single-quote repair pass aligned with openai/codex's
+//     repair_frontmatter_scalar_fields is attempted followed by the full
 //     structural validation pipeline.
 //   - Both root and metadata mappings reject empty/nil and compound keys
 //     (sequence or mapping keys such as "[one, two]: legacy" or "{a: b}: c"),
@@ -245,7 +248,7 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 	if meta, nameFromDir, ok := parseCodexSkillFrontmatterBlock(block, fallbackDirName); ok {
 		return meta, nameFromDir, true
 	}
-	retried, changed := quoteCodexFrontmatterUnquotedScalars(block)
+	retried, changed := repairCodexFrontmatterScalarFields(block)
 	if !changed {
 		return skillFrontmatter{}, false, false
 	}
@@ -337,67 +340,85 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 	}, nameFromDir, true
 }
 
-// quoteCodexFrontmatterUnquotedScalars performs a single bounded double-quoting
-// retry when strict YAML decoding or scalar validation fails due to unquoted
-// single-line scalar or inline-colon flow syntax accepted by Codex CLI (such as
-// unquoted ": " / ":\t", `{a: b}` / `[a: b]`, or leading "@", "`", "[", "{"
-// values that do not already parse as valid YAML). Indented block scalar bodies
-// (`|` / `>`) are preserved verbatim, and quoted/tagged scalar key prefixes are
-// kept intact while rewriting only the value portion. Callers re-run the
-// complete structural validation pipeline afterward so invalid metadata,
-// compound keys, duplicate known fields, non-colon flow sequences, and control
-// characters remain rejected.
-func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
-	lines := strings.Split(block, "\n")
+// repairCodexFrontmatterScalarFields faithfully mirrors openai/codex's
+// repair_frontmatter_scalar_fields single-quote line repairer
+// (codex-rs/skills/src/parser.rs): it walks frontmatter lines, tracks raw `|`
+// and `>` block scalar indentation, splits on the first `:` followed by
+// whitespace, preserves any trailing `#` comment suffix verbatim, and
+// single-quotes unquoted scalars containing `:` followed by whitespace or
+// invalid flow/indicator-prefixed values ("[", "{", "@", or "`"). Callers
+// re-run the complete structural validation pipeline afterward so invalid
+// metadata, compound keys, duplicate known fields, valid non-colon flow
+// containers, and control characters remain rejected.
+func repairCodexFrontmatterScalarFields(frontmatter string) (string, bool) {
+	lines := strings.Split(frontmatter, "\n")
+	repairedLines := make([]string, 0, len(lines))
 	changed := false
-	inBlockScalar := false
-	blockParentIndent := -1
-	for i, line := range lines {
-		if inBlockScalar {
-			if strings.TrimSpace(line) == "" {
+	hasBlockScalar := false
+	blockScalarIndent := 0
+
+	for _, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		indent := countLeadingSpaces(line)
+
+		if hasBlockScalar {
+			if strings.TrimSpace(line) == "" || indent > blockScalarIndent {
+				repairedLines = append(repairedLines, line)
 				continue
 			}
-			if countLeadingSpaces(line) > blockParentIndent {
+			hasBlockScalar = false
+		}
+
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(key) == "" {
+			repairedLines = append(repairedLines, line)
+			continue
+		}
+		if value != "" {
+			firstValRune, _ := utf8.DecodeRuneInString(value)
+			if !unicode.IsSpace(firstValRune) {
+				repairedLines = append(repairedLines, line)
 				continue
 			}
-			inBlockScalar = false
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+
+		trimmedStart := strings.TrimLeftFunc(value, unicode.IsSpace)
+		leadingWhitespace := value[:len(value)-len(trimmedStart)]
+		scalar, comment := splitFrontmatterInlineComment(trimmedStart)
+		scalar = strings.TrimRightFunc(scalar, unicode.IsSpace)
+		if scalar == "" {
+			repairedLines = append(repairedLines, line)
 			continue
 		}
-		indentLen := countLeadingSpaces(line)
-		rest := line[indentLen:]
-		keyPrefix, rawVal, ok := splitSingleLineYAMLMapping(rest)
-		if !ok || rawVal == "" || hasDisallowedYAMLControlChar(rawVal) {
+
+		firstRune, _ := utf8.DecodeRuneInString(scalar)
+		if firstRune == '|' || firstRune == '>' {
+			hasBlockScalar = true
+			blockScalarIndent = indent
+			repairedLines = append(repairedLines, line)
 			continue
 		}
-		if isYAMLBlockScalarHeader(rawVal) {
-			inBlockScalar = true
-			blockParentIndent = indentLen
+		if firstRune == '\'' || firstRune == '"' {
+			repairedLines = append(repairedLines, line)
 			continue
 		}
-		// Never rewrite already-quoted scalars or malformed block scalar headers.
-		switch rawVal[0] {
-		case '"', '\'', '|', '>':
+
+		hasColonSeparator := hasColonFollowedBySpace(scalar)
+		invalidFlowLikeScalar := isFlowOrIndicatorStart(firstRune) && !isValidStandaloneYAMLValue(scalar)
+		if !hasColonSeparator && !invalidFlowLikeScalar {
+			repairedLines = append(repairedLines, line)
 			continue
 		}
-		val := stripUnquotedYAMLComment(rawVal)
-		if val == "" {
-			continue
-		}
-		hasInlineColon := strings.Contains(val, ": ") || strings.Contains(val, ":\t")
-		startsWithUnsafeScalar := val[0] == '@' || val[0] == '`' || val[0] == '[' || val[0] == '{'
-		if !hasInlineColon && (!startsWithUnsafeScalar || isValidSingleLineYAMLMapping(keyPrefix, rawVal)) {
-			continue
-		}
-		lines[i] = line[:indentLen] + keyPrefix + ": " + quoteYAMLDoubleString(val)
+
+		quotedScalar := "'" + strings.ReplaceAll(scalar, "'", "''") + "'"
+		repairedLines = append(repairedLines, key+":"+leadingWhitespace+quotedScalar+comment)
 		changed = true
 	}
+
 	if !changed {
 		return "", false
 	}
-	return strings.Join(lines, "\n"), true
+	return strings.Join(repairedLines, "\n"), true
 }
 
 func countLeadingSpaces(line string) int {
@@ -408,144 +429,49 @@ func countLeadingSpaces(line string) int {
 	return n
 }
 
-func isYAMLBlockScalarHeader(rawVal string) bool {
-	header := stripUnquotedYAMLComment(rawVal)
-	if len(header) == 0 || (header[0] != '|' && header[0] != '>') {
+func splitFrontmatterInlineComment(trimmedStart string) (scalar, comment string) {
+	var prev rune
+	hasPrev := false
+	for i, r := range trimmedStart {
+		if r == '#' && (!hasPrev || unicode.IsSpace(prev)) {
+			beforeComment := strings.TrimRightFunc(trimmedStart[:i], unicode.IsSpace)
+			return beforeComment, trimmedStart[len(beforeComment):]
+		}
+		prev = r
+		hasPrev = true
+	}
+	return trimmedStart, ""
+}
+
+func hasColonFollowedBySpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == ':' && i+1 < len(s) {
+			nextRune, _ := utf8.DecodeRuneInString(s[i+1:])
+			if unicode.IsSpace(nextRune) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isFlowOrIndicatorStart(r rune) bool {
+	return r == '[' || r == '{' || r == '@' || r == '`'
+}
+
+func isValidStandaloneYAMLValue(scalar string) bool {
+	dec := yaml.NewDecoder(strings.NewReader(scalar))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
 		return false
 	}
-	seenChomp := false
-	seenIndent := false
-	for i := 1; i < len(header); i++ {
-		switch ch := header[i]; {
-		case (ch == '-' || ch == '+') && !seenChomp:
-			seenChomp = true
-		case ch >= '1' && ch <= '9' && !seenIndent:
-			seenIndent = true
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// splitSingleLineYAMLMapping splits a single mapping line into its key prefix
-// (preserving optional leading YAML tags/anchors and single/double quotes) and
-// trimmed value suffix, rejecting sequence items, explicit keys, and compound
-// keys (`[...]:`, `{...}:`).
-func splitSingleLineYAMLMapping(rest string) (keyPrefix, rawVal string, ok bool) {
-	if rest == "" {
-		return "", "", false
-	}
-	switch rest[0] {
-	case '-', '?', '[', '{':
-		return "", "", false
-	}
-	pos := 0
-	for pos < len(rest) && (rest[pos] == '!' || rest[pos] == '&') {
-		end := pos + 1
-		for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
-			end++
-		}
-		if end >= len(rest) || (rest[end] != ' ' && rest[end] != '\t') {
-			return "", "", false
-		}
-		pos = end
-		for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t') {
-			pos++
-		}
-	}
-	if pos >= len(rest) {
-		return "", "", false
-	}
-	var colonIdx int
-	switch rest[pos] {
-	case '"':
-		i := pos + 1
-		escaped := false
-		closed := false
-		for i < len(rest) {
-			ch := rest[i]
-			if escaped {
-				escaped = false
-				i++
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				i++
-				continue
-			}
-			if ch == '"' {
-				closed = true
-				i++
-				break
-			}
-			i++
-		}
-		if !closed {
-			return "", "", false
-		}
-		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
-			i++
-		}
-		if i >= len(rest) || rest[i] != ':' || (i+1 < len(rest) && rest[i+1] != ' ' && rest[i+1] != '\t') {
-			return "", "", false
-		}
-		colonIdx = i
-	case '\'':
-		i := pos + 1
-		closed := false
-		for i < len(rest) {
-			if rest[i] == '\'' {
-				if i+1 < len(rest) && rest[i+1] == '\'' {
-					i += 2
-					continue
-				}
-				closed = true
-				i++
-				break
-			}
-			i++
-		}
-		if !closed {
-			return "", "", false
-		}
-		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
-			i++
-		}
-		if i >= len(rest) || rest[i] != ':' || (i+1 < len(rest) && rest[i+1] != ' ' && rest[i+1] != '\t') {
-			return "", "", false
-		}
-		colonIdx = i
-	case '-', '?', '[', '{', ']', '}', ',':
-		return "", "", false
-	default:
-		colonIdx = -1
-		for j := pos; j < len(rest); j++ {
-			if rest[j] == ':' && (j+1 == len(rest) || rest[j+1] == ' ' || rest[j+1] == '\t') {
-				colonIdx = j
-				break
-			}
-		}
-		if colonIdx <= pos {
-			return "", "", false
-		}
-		if strings.ContainsAny(rest[pos:colonIdx], "[]{}\"',") {
-			return "", "", false
-		}
-	}
-	return rest[:colonIdx], strings.TrimLeft(rest[colonIdx+1:], " \t"), true
-}
-
-func isValidSingleLineYAMLMapping(key, rawVal string) bool {
-	_, ok := decodeSingleYAMLMapping(key + ": " + rawVal)
-	return ok
+	var extra yaml.Node
+	return errors.Is(dec.Decode(&extra), io.EOF)
 }
 
 // stripUnquotedYAMLComment strips an inline YAML comment from an unquoted plain
-// scalar value without treating embedded apostrophes or quotes (e.g.
-// `@agent's tool # version`) as quoted strings; only '#' at index 0 or
-// immediately following space/tab starts a comment (preserving `C#`, `foo#bar`).
+// scalar or node prefix line; only '#' at index 0 or immediately following
+// space/tab starts a YAML comment.
 func stripUnquotedYAMLComment(raw string) string {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
@@ -553,35 +479,6 @@ func stripUnquotedYAMLComment(raw string) string {
 		}
 	}
 	return strings.TrimRight(raw, " \t")
-}
-
-func hasDisallowedYAMLControlChar(s string) bool {
-	for _, r := range s {
-		if (r < 0x20 && r != '\t') || r == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
-func quoteYAMLDoubleString(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			b.WriteString(`\\`)
-		case '"':
-			b.WriteString(`\"`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteByte(s[i])
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
 }
 
 func decodeSingleYAMLMapping(block string) (*yaml.Node, bool) {
@@ -624,11 +521,11 @@ func isYAMLPlainNullLiteral(value string) bool {
 
 // hasYAMLNonSpecificBangTag reports whether node starts with a standalone YAML
 // non-specific tag "!" (forcing literal string resolution for plain scalars
-// like `! null` or `! ~`, including across anchors/aliases such as `&a ! null`
-// or `! &a null` and multiline `!\n  null`), which gopkg.in/yaml.v3 drops into
-// Tag == "!!null" with Style == 0.
+// like `! null` or `! ~`, including across anchors/aliases and arbitrary blank
+// or comment lines such as `ref: &a\n  # one\n  # two\n  ! null`), which
+// gopkg.in/yaml.v3 drops into Tag == "!!null" with Style == 0.
 func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
-	if node == nil || node.Line <= 0 || node.Column <= 0 || node.Line > len(lines) {
+	if node == nil || node.Value == "" || node.Line <= 0 || node.Column <= 0 || node.Line > len(lines) {
 		return false
 	}
 	lineIdx := node.Line - 1
@@ -638,7 +535,8 @@ func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
 		return false
 	}
 	rest := stripUnquotedYAMLComment(string(runes[colIdx:]))
-	for range 4 {
+	seenAnchor := false
+	for {
 		rest = strings.TrimLeft(rest, " \t")
 		if rest == "" {
 			lineIdx++
@@ -651,17 +549,29 @@ func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
 		if rest[0] == '!' {
 			return len(rest) == 1 || rest[1] == ' ' || rest[1] == '\t'
 		}
-		if rest[0] == '&' {
+		if rest[0] == '&' && !seenAnchor {
+			seenAnchor = true
 			end := 1
-			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
+			for end < len(rest) && !isYAMLAnchorDelimiter(rest[end]) {
 				end++
+			}
+			if end == 1 {
+				return false
 			}
 			rest = rest[end:]
 			continue
 		}
 		return false
 	}
-	return false
+}
+
+func isYAMLAnchorDelimiter(ch byte) bool {
+	switch ch {
+	case ' ', '\t', ',', '[', ']', '{', '}':
+		return true
+	default:
+		return false
+	}
 }
 
 // classifyCodexScalarNode evaluates a YAML scalar value using Codex CLI

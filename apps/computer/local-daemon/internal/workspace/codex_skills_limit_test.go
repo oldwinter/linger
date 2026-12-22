@@ -4618,6 +4618,90 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			wantName:    "meta-str-blank",
 			wantDesc:    "ok",
 		},
+		{
+			name:        "non_specific_bang_tag_after_two_comment_lines",
+			raw:         []byte("---\nref: &a\n  # one\n  # two\n  ! null\nname: *a\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "non_specific_bang_tag_after_six_comment_and_blank_lines",
+			raw:         []byte("---\nref: &a\n  # 1\n\n  # 2\n  # 3\n\n  # 4\n  # 5\n  # 6\n  ! null\nref2: &b\n  # 1\n\n  # 2\n  # 3\n  # 4\n  # 5\n  # 6\n  ! ~\nname: *a\ndescription: *b\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "~",
+		},
+		{
+			name:        "non_specific_bang_tag_multiline_with_comments_before_and_after_bang",
+			raw:         []byte("---\nref: &a\n  # one\n  # two\n  !\n  # three\n  null\nname: *a\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "flow_seq_anchor_comma_does_not_bleed_into_following_bang_null",
+			raw:         []byte("---\nitems: [&a, ! null]\nname: *a\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "other-dir",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "tagged_literal_block_scalar_rewritten_with_single_quotes_and_comment_kept",
+			raw:         []byte("---\nname: !!str |-\n  tool: @agent's # keep\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '@agent''s' # keep",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "anchored_folded_block_scalar_rewritten_with_single_quotes",
+			raw:         []byte("---\nname: &a >-\n  tool: @agent\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '@agent'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "direct_block_scalar_preserves_inline_comment_verbatim_during_retry",
+			raw:         []byte("---\nname: |-\n  hello: @world # keep\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "hello: @world # keep",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "colon_in_key_tag_preserved_verbatim_during_retry",
+			raw:         []byte("---\n!foo:bar name: !!null \"team: tool\"\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "team: tool",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "multiline_double_quoted_scalar_with_retry_single_quotes_middle_line",
+			raw:         []byte("---\nname: \"foo\n  tool: @agent\n  bar\"\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "foo tool: '@agent' bar",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "multiline_single_quoted_scalar_without_retry_stays_valid",
+			raw:         []byte("---\nname: 'foo\n  tool: @agent\n  bar'\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "foo tool: @agent bar",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "argument_hint_colon_and_tags_with_at_repaired",
+			raw:         []byte("---\nname: next-supa\ndescription: ok\nargument-hint: <duration: e.g. 7d>\ntags: [next,@supabase/ssr]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "next-supa",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "flow_value_with_trailing_tokens_or_undefined_alias_repaired",
+			raw:         []byte("---\nname: [a] [b]\ndescription: [*undef]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "[a] [b]",
+			wantDesc:    "[*undef]",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -4912,6 +4996,21 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			name:        "metadata_str_tag_quoted_empty_rejected",
 			raw:         []byte("---\nname: meta-str-qempty\ndescription: ok\nmetadata: !!str \"\"\n---\n"),
 			fallbackDir: "meta-str-qempty",
+		},
+		{
+			name:        "multiline_single_quoted_scalar_with_retry_rejected",
+			raw:         []byte("---\nname: 'foo\n  tool: @agent\n  bar'\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "colon_in_description_key_tag_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\n!a:b description: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "comment_pipe_before_indented_mapping_sets_block_state_rejected",
+			raw:         []byte("---\n# note: |\n  name: ok\n  description: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
 		},
 	}
 
@@ -6501,6 +6600,426 @@ func TestCodexSkillRound12NonSpecificBangBlockBodyQuotedKeysAndEmptyTaggedMetada
 				for _, s := range cliSkills {
 					if s.Enabled {
 						t.Fatalf("real Codex CLI unexpectedly enabled invalid metadata skill: %+v", s)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Round 13 P1-1, P1-2, P1-3, P2: End-to-end and real Codex CLI 0.179.0
+// regression tests for unbounded-comment non-specific `!` tags and faithful
+// alignment with openai/codex's repair_frontmatter_scalar_fields single-quote
+// retry algorithm.
+func TestCodexSkillRound13RepairAlignmentAndMultilineBangTag(t *testing.T) {
+	t.Parallel()
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	// P1-1: Anchored non-specific `! null` and `! ~` preceded by 2 or 6+
+	// comment and blank lines stay literal "null"/"~" and remain disabled
+	// across 0 -> 0 -> 0 -> 0 -> 0 in both Go and real Codex CLI 0.179.0.
+	for _, tc := range []struct {
+		label  string
+		name   string
+		stages []struct {
+			stage    string
+			manifest []byte
+		}
+	}{
+		{
+			label: "bang_null_multiline_comments",
+			name:  "null",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{
+					stage:    "str_null_initial",
+					manifest: []byte("---\nname: !!str null\ndescription: ok\n---\nBody\n"),
+				},
+				{
+					stage:    "anchor_2_comments_bang_null",
+					manifest: []byte("---\nref: &a\n  # one\n  # two\n  ! null\nname: *a\ndescription: ok\n---\nBody\n"),
+				},
+				{
+					stage:    "anchor_6_comments_blanks_bang_null",
+					manifest: []byte("---\nref: &a\n  # 1\n\n  # 2\n  # 3\n\n  # 4\n  # 5\n  # 6\n  ! null\nname: *a\ndescription: ok\n---\nBody\n"),
+				},
+				{
+					stage:    "anchor_comments_bang_newline_comments_null_with_retry",
+					manifest: []byte("---\nref: &a\n  # step 1: init\n  # step 2: check\n  # step 3: wait\n  !\n  # step 4: value\n  null\nname: *a\ndescription: {a: b}\n---\nBody\n"),
+				},
+				{
+					stage:    "str_null_restored",
+					manifest: []byte("---\nname: !!str null\ndescription: ok\n---\nBody\n"),
+				},
+			},
+		},
+		{
+			label: "bang_tilde_multiline_comments",
+			name:  "~",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{
+					stage:    "anchor_2_comments_bang_tilde",
+					manifest: []byte("---\nref: &a\n  # one\n  # two\n  ! ~\nname: *a\ndescription: ok\n---\nBody\n"),
+				},
+				{
+					stage:    "anchor_6_comments_blanks_bang_tilde",
+					manifest: []byte("---\nref: &a\n  # 1\n\n  # 2\n  # 3\n\n  # 4\n  # 5\n  # 6\n  ! ~\nname: *a\ndescription: ok\n---\nBody\n"),
+				},
+				{
+					stage:    "bang_tilde_restored",
+					manifest: []byte("---\nname: ! ~\ndescription: ok\n---\nBody\n"),
+				},
+			},
+		},
+	} {
+		for _, src := range sources {
+			t.Run("P1_1/"+tc.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				rulePrefix := "codex:"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					rulePrefix = "user:"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "other-dir")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %q\nenabled = false\n", rulePrefix+tc.name)
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				for _, st := range tc.stages {
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), st.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", st.stage, err)
+					}
+					if len(discovered) != 1 || discovered[0].Name != tc.name || discovered[0].Enabled {
+						t.Fatalf("stage %s DiscoverCodexSkills = %+v, want disabled %q", st.stage, discovered, tc.name)
+					}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", st.stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 0", st.stage, sum.LinkCount)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						for _, s := range cliSkills {
+							if s.Enabled {
+								t.Fatalf("stage %s real Codex CLI leaked %q as enabled: %+v", st.stage, tc.name, s)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+
+	// P1-2: Tagged/anchored block scalars (`!!str |-`, `&a >-`) do NOT start
+	// block-scalar skip mode during retry (rewriting `tool: @agent` with single
+	// quotes and preserving inline comments), while direct `|-` / `>-` keep
+	// their body verbatim.
+	for _, blockCase := range []struct {
+		label    string
+		wantName string
+		manifest []byte
+	}{
+		{
+			label:    "tagged_literal_block_single_quoted",
+			wantName: "tool: '@agent'",
+			manifest: []byte("---\nname: !!str |-\n  tool: @agent\ndescription: {a: b}\n---\nBody\n"),
+		},
+		{
+			label:    "tagged_literal_block_apostrophe_and_comment_preserved",
+			wantName: "tool: '@agent''s' # keep",
+			manifest: []byte("---\nname: !!str |-\n  tool: @agent's # keep\ndescription: {a: b}\n---\nBody\n"),
+		},
+		{
+			label:    "anchored_folded_block_single_quoted",
+			wantName: "tool: '@agent'",
+			manifest: []byte("---\nname: &a >-\n  tool: @agent\ndescription: {a: b}\n---\nBody\n"),
+		},
+		{
+			label:    "direct_literal_block_with_comment_skipped_verbatim",
+			wantName: "tool: @agent # keep",
+			manifest: []byte("---\nname: |-\n  tool: @agent # keep\ndescription: {a: b}\n---\nBody\n"),
+		},
+		{
+			label:    "direct_folded_block_skipped_verbatim",
+			wantName: "tool: @agent",
+			manifest: []byte("---\nname: >-\n  tool: @agent\ndescription: {a: b}\n---\nBody\n"),
+		},
+	} {
+		for _, src := range sources {
+			t.Run("P1_2/disabled/"+blockCase.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				rulePrefix := "codex:"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					rulePrefix = "user:"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "block-case")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), blockCase.manifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %s\nenabled = false\n", tomlString(rulePrefix+blockCase.wantName))
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("DiscoverCodexSkills failed: %v", err)
+				}
+				if len(discovered) != 1 || discovered[0].Name != blockCase.wantName || discovered[0].Enabled {
+					t.Fatalf("DiscoverCodexSkills = %+v, want disabled %q", discovered, blockCase.wantName)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("PrepareCodexHome failed: %v", err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+					t.Fatalf("projected LinkCount = %d, want 0", sum.LinkCount)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					for _, s := range cliSkills {
+						if s.Enabled {
+							t.Fatalf("real Codex CLI leaked %q as enabled: %+v", blockCase.wantName, s)
+						}
+					}
+				}
+			})
+		}
+	}
+
+	// P1-3: Tag containing a colon before key (`!foo:bar name: !!null "team: tool"`)
+	// is skipped verbatim by first-colon split, so toggling description
+	// ok -> {a: b} -> ok keeps the skill disabled as "team: tool" (0 -> 0 -> 0).
+	for _, src := range sources {
+		t.Run("P1_3/colon_tag_key_stays_disabled/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			rulePrefix := "codex:"
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+				rulePrefix = "user:"
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			skillDir := filepath.Join(skillsRoot, "colon-tag-key")
+			if err := os.MkdirAll(skillDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const wantName = "team: tool"
+			cfg := fmt.Sprintf("[[skills.config]]\nname = %s\nenabled = false\n", tomlString(rulePrefix+wantName))
+			if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+			for _, descLine := range []string{"description: ok\n", "description: {a: b}\n", "description: ok\n"} {
+				manifest := []byte("---\n!foo:bar name: !!null \"team: tool\"\n" + descLine + "---\nBody\n")
+				if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), manifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("desc=%q DiscoverCodexSkills failed: %v", descLine, err)
+				}
+				if len(discovered) != 1 || discovered[0].Name != wantName || discovered[0].Enabled {
+					t.Fatalf("desc=%q DiscoverCodexSkills = %+v, want disabled %q", descLine, discovered, wantName)
+				}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("desc=%q PrepareCodexHome failed: %v", descLine, err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+					t.Fatalf("desc=%q projected LinkCount = %d, want 0", descLine, sum.LinkCount)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					for _, s := range cliSkills {
+						if s.Enabled {
+							t.Fatalf("desc=%q real Codex CLI leaked %q as enabled: %+v", descLine, wantName, s)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// P2: Single-quote retry keeps multiline double-quoted scalars valid
+	// (256 -> 256 with exact name `"foo tool: '@agent' bar"` and 0 disable
+	// rules) and rejects multiline single-quoted scalars without displacing
+	// 256 valid companion skills (256 -> 256).
+	for _, src := range sources {
+		t.Run("P2/multiline_dquote_256_enabled_and_squote_256_no_displacement/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Case A: 1 multiline double-quoted skill + 255 valid skills = 256 enabled.
+			{
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				dquoteDir := filepath.Join(skillsRoot, "aaa-dquote-multiline")
+				if err := os.MkdirAll(dquoteDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				dquoteManifest := []byte("---\nname: \"foo\n  tool: @agent\n  bar\"\ndescription: {a: b}\n---\nBody\n")
+				if err := os.WriteFile(filepath.Join(dquoteDir, "SKILL.md"), dquoteManifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				for i := 1; i < maxCodexSkillCatalogEntries; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion")
+				}
+
+				const wantDquoteName = "foo tool: '@agent' bar"
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("dquote DiscoverCodexSkills failed: %v", err)
+				}
+				if len(discovered) != maxCodexSkillCatalogEntries {
+					t.Fatalf("dquote DiscoverCodexSkills len = %d, want %d", len(discovered), maxCodexSkillCatalogEntries)
+				}
+				found := false
+				for _, sk := range discovered {
+					if sk.Name == wantDquoteName && sk.Description == "{a: b}" && sk.Enabled {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("dquote DiscoverCodexSkills missed enabled %q", wantDquoteName)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("dquote PrepareCodexHome failed: %v", err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != maxCodexSkillCatalogEntries {
+					t.Fatalf("dquote projected LinkCount = %d, want %d", sum.LinkCount, maxCodexSkillCatalogEntries)
+				}
+				if rules := decodeProjectedSkillConfigs(t, target); len(rules) != 0 {
+					t.Fatalf("dquote unexpectedly emitted disable rules: %+v", rules)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					foundCLI := false
+					for _, s := range cliSkills {
+						if s.Enabled {
+							enabled++
+							if s.Name == wantDquoteName {
+								foundCLI = true
+							}
+						}
+					}
+					if !foundCLI || enabled != maxCodexSkillCatalogEntries {
+						t.Fatalf("dquote real Codex CLI found=%v enabled=%d, want true/%d", foundCLI, enabled, maxCodexSkillCatalogEntries)
+					}
+				}
+			}
+
+			// Case B: 1 multiline single-quoted skill (invalid after single-quote retry)
+			// ahead of 256 valid skills must be rejected and never displace the 256.
+			{
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				squoteDir := filepath.Join(skillsRoot, "aaa-squote-multiline")
+				if err := os.MkdirAll(squoteDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				squoteManifest := []byte("---\nname: 'foo\n  tool: @agent\n  bar'\ndescription: {a: b}\n---\nBody\n")
+				if err := os.WriteFile(filepath.Join(squoteDir, "SKILL.md"), squoteManifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				for i := 1; i <= maxCodexSkillCatalogEntries; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion")
+				}
+
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("squote DiscoverCodexSkills failed: %v", err)
+				}
+				if len(discovered) != maxCodexSkillCatalogEntries {
+					t.Fatalf("squote DiscoverCodexSkills len = %d, want %d", len(discovered), maxCodexSkillCatalogEntries)
+				}
+				for _, sk := range discovered {
+					if !strings.HasPrefix(sk.Name, "valid-") {
+						t.Fatalf("squote unexpectedly accepted non-valid skill: %+v", sk)
+					}
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("squote PrepareCodexHome failed: %v", err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != maxCodexSkillCatalogEntries {
+					t.Fatalf("squote projected LinkCount = %d, want %d", sum.LinkCount, maxCodexSkillCatalogEntries)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					for _, s := range cliSkills {
+						if s.Enabled {
+							enabled++
+							if !strings.HasPrefix(s.Name, "valid-") {
+								t.Fatalf("squote real Codex CLI unexpectedly enabled: %+v", s)
+							}
+						}
+					}
+					if enabled != maxCodexSkillCatalogEntries {
+						t.Fatalf("squote real Codex CLI enabled=%d, want %d", enabled, maxCodexSkillCatalogEntries)
 					}
 				}
 			}
