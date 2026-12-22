@@ -1,0 +1,9 @@
+{
+  "videoHoverPreview": {
+    "durationAria": "时长 {duration}",
+    "playWithSound": "有声播放 {name}",
+    "scrubPreview": "滑动预览 {name} 的进度",
+    "silentPreview": "静音预览",
+    "timeProgress": "{current} / {duration}"
+  }
+}

@@ -44,6 +44,10 @@ import { chatMessages } from "../chat/chat.messages";
 import { FileVoiceMaterialButton } from "../chat/voice-mode/file-voice-material-button";
 import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 import { mediaAnnotationEntryMessages } from "../media-annotation-lingerx/media-annotation-entry.messages";
+import {
+  useVideoHoverPreview,
+  VideoHoverPreviewOverlay,
+} from "./video-hover-preview-lingerx";
 
 /**
  * A Document-backed file in a Message. An image shows itself in the chat
@@ -213,6 +217,11 @@ function MessageVideo({
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [annotateError, setAnnotateError] = useState(false);
+  const hoverPreview = useVideoHoverPreview({
+    enabled: Boolean(url) && !failed,
+    srcKey: url,
+    videoRef,
+  });
 
   useEffect(() => {
     let active = true;
@@ -239,6 +248,7 @@ function MessageVideo({
   async function handleAnnotateFrame() {
     if (!mediaAnnotation?.canAnnotate || !url) return;
     setAnnotateError(false);
+    hoverPreview.cancelPreview({ pauseVideo: false, resetTime: false });
     const videoEl = videoRef.current;
     videoEl?.pause();
     const currentTime =
@@ -290,18 +300,44 @@ function MessageVideo({
 
   if (failed) return fallback;
   return (
-    <div className="w-fit max-w-[28rem] overflow-hidden rounded-xl border border-app-border/60 bg-black">
-      {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
-      <video
-        aria-label={filename}
-        className="block h-auto max-h-[360px] max-w-full"
-        controls
-        onError={() => setFailed(true)}
-        playsInline
-        preload="metadata"
-        ref={videoRef}
-        src={url}
-      />
+    <div className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black">
+      <div
+        className="relative"
+        data-video-preview-phase={hoverPreview.phase}
+        onPointerEnter={hoverPreview.handleStagePointerEnter}
+        onPointerLeave={hoverPreview.handleStagePointerLeave}
+      >
+        {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
+        <video
+          aria-label={filename}
+          className="block h-auto max-h-[360px] max-w-full"
+          controls={hoverPreview.showNativeControls}
+          onDurationChange={hoverPreview.handleDurationChange}
+          onEnded={hoverPreview.handleVideoEnded}
+          onError={() => setFailed(true)}
+          onKeyDown={hoverPreview.handleVideoKeyDown}
+          onLoadedMetadata={hoverPreview.handleLoadedMetadata}
+          onPause={hoverPreview.handleVideoPause}
+          onPlay={hoverPreview.handleVideoPlay}
+          onTimeUpdate={hoverPreview.handleTimeUpdate}
+          playsInline
+          preload="metadata"
+          ref={videoRef}
+          src={url}
+        />
+        <VideoHoverPreviewOverlay
+          currentTimeSec={hoverPreview.currentTimeSec}
+          durationSec={hoverPreview.durationSec}
+          filename={filename}
+          isScrubbing={hoverPreview.isScrubbing}
+          onActivateFullPlayback={hoverPreview.activateFullPlayback}
+          onScrubClick={hoverPreview.handleScrubClick}
+          onScrubKeyDown={hoverPreview.handleScrubKeyDown}
+          onScrubPointerLeave={hoverPreview.handleScrubPointerLeave}
+          onScrubPointerMove={hoverPreview.handleScrubPointerMove}
+          phase={hoverPreview.phase}
+        />
+      </div>
       {mediaAnnotation?.canAnnotate && url ? (
         <div className="flex flex-col border-t border-app-border bg-app-surface">
           <div className="flex items-center justify-end px-2.5 py-1.5">
