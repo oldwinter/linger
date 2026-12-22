@@ -192,299 +192,25 @@ function isTableSeparatorLine(line: string): boolean {
   );
 }
 
-/**
- * Finds the index immediately past a matching closing backtick run of exact
- * length `tickLen` starting at `startIndex`, or `-1` if the backtick run is
- * unpaired on this line.
- */
-function findMatchingBacktickSpanEnd(
-  source: string,
-  startIndex: number,
-  tickLen: number,
-): number {
-  let i = startIndex + tickLen;
-  while (i < source.length) {
-    if (source[i] === "`") {
-      let runEnd = i;
-      while (runEnd < source.length && source[runEnd] === "`") {
-        runEnd += 1;
-      }
-      if (runEnd - i === tickLen) {
-        return runEnd;
-      }
-      i = runEnd;
-      continue;
-    }
-    i += 1;
+function countPrecedingBackslashes(str: string, index: number): number {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && str[i] === "\\"; i -= 1) {
+    count += 1;
   }
-  return -1;
+  return count;
 }
 
-const MAX_TABLE_DP_SEGMENTS = 128;
-const MAX_TABLE_DP_BACKTICK_SEGMENTS = 64;
-
-function isWordLikeChar(ch: string): boolean {
-  return ch.length > 0 && /[\p{L}\p{N}_]/u.test(ch);
-}
-
-function isWhitespaceChar(ch: string): boolean {
-  return ch.length > 0 && /\s/u.test(ch);
-}
-
-function isOpeningPunctChar(ch: string): boolean {
+/**
+ * Returns whether `line` ends with an unescaped trailing `|` column delimiter
+ * (preceded by an even number of backslashes per GFM §4.10).
+ */
+export function hasUnescapedTrailingPipe(line: string): boolean {
+  const trimmedEnd = line.trimEnd();
   return (
-    ch.length > 0 && /[([{"'<\u2018\u201c\uff08\u300a\u300c\u3010]/u.test(ch)
+    trimmedEnd.length > 0 &&
+    trimmedEnd.endsWith("|") &&
+    countPrecedingBackslashes(trimmedEnd, trimmedEnd.length - 1) % 2 === 0
   );
-}
-
-function isClosingPunctChar(ch: string): boolean {
-  return (
-    ch.length > 0 &&
-    /[.,;:!?)\]}"'>\u2019\u201d\uff09\u300b\u300d\u3011\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]/u.test(
-      ch,
-    )
-  );
-}
-
-function scoreCrossPipeCodeSpan(
-  cell: string,
-  openStart: number,
-  openEnd: number,
-  closeStart: number,
-  closeEnd: number,
-  pipeOffsets: readonly number[],
-): number {
-  let penalty = 0;
-  const charBeforeOpen = openStart > 0 ? cell[openStart - 1]! : "";
-  const charAfterOpen = openEnd < closeStart ? cell[openEnd]! : "";
-  const charBeforeClose = closeStart > openEnd ? cell[closeStart - 1]! : "";
-  const charAfterClose = closeEnd < cell.length ? cell[closeEnd]! : "";
-
-  // Natural code-span opener: not attached to a preceding word, and followed by
-  // code content rather than whitespace or closing punctuation before space.
-  if (isWordLikeChar(charBeforeOpen)) {
-    penalty += 3;
-  }
-  if (charAfterOpen === "" || isWhitespaceChar(charAfterOpen)) {
-    penalty += 2;
-  } else if (
-    isClosingPunctChar(charAfterOpen) &&
-    (openEnd + 1 >= closeStart || isWhitespaceChar(cell[openEnd + 1]!))
-  ) {
-    penalty += 2;
-  }
-
-  // Natural code-span closer: preceded by code content (not space or opening
-  // bracket) and not immediately followed by word characters.
-  if (isWordLikeChar(charAfterClose)) {
-    penalty += 3;
-  }
-  if (
-    charBeforeClose === "" ||
-    isWhitespaceChar(charBeforeClose) ||
-    isOpeningPunctChar(charBeforeClose)
-  ) {
-    penalty += 2;
-  }
-  // `|` directly before a backtick followed by a word (e.g. `` `Alpha|`B ``)
-  // resembles a column pipe before an opening code span rather than a closer.
-  if (charBeforeClose === "|" && isWordLikeChar(charAfterClose)) {
-    penalty += 2;
-  }
-
-  // Soft tie-breaker: a column separator pipe typically has padding whitespace
-  // on both sides (` | `), whereas code-span pipes usually do not.
-  for (const pipePos of pipeOffsets) {
-    if (pipePos >= openEnd && pipePos < closeStart) {
-      const beforePipe = pipePos > 0 ? cell[pipePos - 1]! : "";
-      const afterPipe = pipePos + 1 < cell.length ? cell[pipePos + 1]! : "";
-      if (isWhitespaceChar(beforePipe) && isWhitespaceChar(afterPipe)) {
-        penalty += 1;
-      }
-    }
-  }
-
-  return penalty;
-}
-
-interface CandidateCellEvaluation {
-  readonly valid: boolean;
-  readonly unclosedCount: number;
-  readonly boundaryPenalty: number;
-}
-
-/**
- * Evaluates a candidate merged cell `segments[start..end].join("|")` using
- * CommonMark exact-length backtick code-span matching. A multi-segment merge
- * (`end > start`) is valid only when every internal `|` lies inside a matched
- * code span and does not gratuitously steal from an already-balanced cell
- * without reducing unclosed backticks.
- */
-function evaluateCandidateTableCell(
-  segments: readonly string[],
-  singleUnclosed: readonly number[],
-  start: number,
-  end: number,
-): CandidateCellEvaluation {
-  let cell = segments[start]!;
-  const pipeOffsets: number[] = [];
-  for (let idx = start + 1; idx <= end; idx += 1) {
-    pipeOffsets.push(cell.length);
-    cell += `|${segments[idx]!}`;
-  }
-
-  let coveredPipeCount = 0;
-  let nextPipeIdx = 0;
-  let unclosedCount = 0;
-  let boundaryPenalty = 0;
-
-  let i = 0;
-  while (i < cell.length) {
-    if (cell[i] === "`") {
-      let runEnd = i;
-      while (runEnd < cell.length && cell[runEnd] === "`") {
-        runEnd += 1;
-      }
-      const tickLen = runEnd - i;
-      const spanEnd = findMatchingBacktickSpanEnd(cell, i, tickLen);
-      if (spanEnd !== -1) {
-        const closeStart = spanEnd - tickLen;
-        let crossesPipe = false;
-        while (
-          nextPipeIdx < pipeOffsets.length &&
-          pipeOffsets[nextPipeIdx]! < runEnd
-        ) {
-          nextPipeIdx += 1;
-        }
-        while (
-          nextPipeIdx < pipeOffsets.length &&
-          pipeOffsets[nextPipeIdx]! < closeStart
-        ) {
-          coveredPipeCount += 1;
-          crossesPipe = true;
-          nextPipeIdx += 1;
-        }
-        if (crossesPipe) {
-          boundaryPenalty += scoreCrossPipeCodeSpan(
-            cell,
-            i,
-            runEnd,
-            closeStart,
-            spanEnd,
-            pipeOffsets,
-          );
-        }
-        i = spanEnd;
-        continue;
-      }
-      unclosedCount += 1;
-      i = runEnd;
-      continue;
-    }
-    i += 1;
-  }
-
-  if (end > start) {
-    if (coveredPipeCount !== pipeOffsets.length) {
-      return { valid: false, unclosedCount, boundaryPenalty };
-    }
-    let sumSingleUnclosed = 0;
-    for (let idx = start; idx <= end; idx += 1) {
-      sumSingleUnclosed += singleUnclosed[idx]!;
-    }
-    if (
-      singleUnclosed[end]! === 0 &&
-      unclosedCount >= sumSingleUnclosed &&
-      boundaryPenalty > 0
-    ) {
-      return { valid: false, unclosedCount, boundaryPenalty };
-    }
-  }
-
-  return { valid: true, unclosedCount, boundaryPenalty };
-}
-
-function containsExactBacktickRun(segment: string, tickLen: number): boolean {
-  let i = 0;
-  while (i < segment.length) {
-    if (segment[i] === "`") {
-      let runEnd = i;
-      while (runEnd < segment.length && segment[runEnd] === "`") {
-        runEnd += 1;
-      }
-      if (runEnd - i === tickLen) return true;
-      i = runEnd;
-      continue;
-    }
-    i += 1;
-  }
-  return false;
-}
-
-/**
- * Strict O(n) linear fallback used only for pathologically wide table rows
- * exceeding the DP segment budget (`> 128` raw segments or `> 64` backtick
- * segments).
- */
-function splitTableSegmentsLinearFallback(
-  rawSegments: readonly string[],
-  expectedColumns: number | undefined,
-): string[] {
-  const k = rawSegments.length;
-  const minCols =
-    expectedColumns !== undefined
-      ? Math.min(k, Math.max(1, expectedColumns))
-      : 1;
-  const merged: string[] = [];
-  let idx = 0;
-  while (idx < k) {
-    const remainingAfter = k - idx - 1;
-    let combined = rawSegments[idx]!;
-    if (
-      combined.includes("`") &&
-      merged.length + 1 + remainingAfter > minCols
-    ) {
-      let openTickLen = 0;
-      let scan = 0;
-      while (scan < combined.length) {
-        if (combined[scan] === "`") {
-          let runEnd = scan;
-          while (runEnd < combined.length && combined[runEnd] === "`") {
-            runEnd += 1;
-          }
-          const len = runEnd - scan;
-          const matchEnd = findMatchingBacktickSpanEnd(combined, scan, len);
-          if (matchEnd !== -1) {
-            scan = matchEnd;
-            continue;
-          }
-          openTickLen = len;
-          break;
-        }
-        scan += 1;
-      }
-      if (openTickLen > 0) {
-        let matchedEnd = -1;
-        for (
-          let end = idx + 1;
-          end < k && merged.length + 1 + (k - end - 1) >= minCols;
-          end += 1
-        ) {
-          if (containsExactBacktickRun(rawSegments[end]!, openTickLen)) {
-            matchedEnd = end;
-            break;
-          }
-        }
-        if (matchedEnd !== -1) {
-          combined = rawSegments.slice(idx, matchedEnd + 1).join("|");
-          idx = matchedEnd;
-        }
-      }
-    }
-    merged.push(combined);
-    idx += 1;
-  }
-  return merged.map((segment) => segment.trim());
 }
 
 function unescapeTableCellPipes(rawCell: string): string {
@@ -492,258 +218,51 @@ function unescapeTableCellPipes(rawCell: string): string {
 }
 
 /**
- * Splits a Markdown table row into trimmed RAW cell slices while keeping
- * escaped pipes `\|` intact (including inside inline code spans such as
- * `` `B\|eta` ``) so untouched sibling cells can be re-emitted byte-for-byte.
- * Uses whole-line global optimal DP over unescaped `|` segments to minimize:
- * 1. Total unclosed/orphaned backticks across the entire row,
- * 2. Distance to `expectedColumns` (or merge count when unknown), and
- * 3. Code-span open/close boundary fit penalty for odd-backtick tie-breaks.
+ * Splits a Markdown table row into trimmed RAW cell slices strictly following
+ * GFM 0.29-gfm §4.10 / `remark-gfm` / Obsidian in a single O(n) pass:
+ * - Table cell splitting always precedes inline code-span parsing.
+ * - Any unescaped `|` (preceded by an even number of backslashes) is a column
+ *   delimiter; odd-backslash escaped pipes (`\|`, `\\\|`, ...) stay verbatim
+ *   inside the cell so untouched sibling cells round-trip byte-for-byte.
  */
-export function splitMarkdownTableRowRaw(
-  line: string,
-  expectedColumns?: number,
-): string[] {
+export function splitMarkdownTableRowRaw(line: string): string[] {
   const trimmed = line.trim();
   const withoutOuterStart = trimmed.startsWith("|")
     ? trimmed.slice(1)
     : trimmed;
-  const withoutOuterEnd =
-    withoutOuterStart.endsWith("|") && !withoutOuterStart.endsWith("\\|")
-      ? withoutOuterStart.slice(0, -1)
-      : withoutOuterStart;
-
-  // Step 1: Split strictly on unescaped `|` first while preserving `\|` verbatim.
-  const rawSegments: string[] = [];
-  let current = "";
-  for (let i = 0; i < withoutOuterEnd.length; i += 1) {
-    const ch = withoutOuterEnd[i]!;
-    if (ch === "\\" && withoutOuterEnd[i + 1] === "|") {
-      current += "\\|";
-      i += 1;
-      continue;
-    }
-    if (ch === "|") {
-      rawSegments.push(current);
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  rawSegments.push(current);
-
-  const k = rawSegments.length;
-  const minCols =
-    expectedColumns !== undefined
-      ? Math.min(k, Math.max(1, expectedColumns))
-      : 1;
-  if (k <= 1 || (expectedColumns !== undefined && k <= minCols)) {
-    return rawSegments.map((segment) => segment.trim());
-  }
-
-  let backtickSegmentCount = 0;
-  const hasBacktick: boolean[] = new Array<boolean>(k);
-  for (let i = 0; i < k; i += 1) {
-    const present = rawSegments[i]!.includes("`");
-    hasBacktick[i] = present;
-    if (present) backtickSegmentCount += 1;
-  }
-  if (backtickSegmentCount < 2) {
-    return rawSegments.map((segment) => segment.trim());
-  }
-  if (
-    k > MAX_TABLE_DP_SEGMENTS ||
-    backtickSegmentCount > MAX_TABLE_DP_BACKTICK_SEGMENTS
-  ) {
-    return splitTableSegmentsLinearFallback(rawSegments, expectedColumns);
-  }
-
-  // Precompute single-segment unclosed backtick counts.
-  const singleUnclosed = new Array<number>(k);
-  for (let i = 0; i < k; i += 1) {
-    singleUnclosed[i] = hasBacktick[i]
-      ? evaluateCandidateTableCell(rawSegments, singleUnclosed, i, i)
-          .unclosedCount
-      : 0;
-  }
-
-  // Precompute valid edges starting at each segment index.
-  interface Edge {
-    readonly end: number;
-    readonly unclosed: number;
-    readonly boundaryPenalty: number;
-  }
-  const edgesFrom: Edge[][] = Array.from({ length: k }, () => []);
-  for (let start = 0; start < k; start += 1) {
-    edgesFrom[start]!.push({
-      end: start,
-      unclosed: singleUnclosed[start]!,
-      boundaryPenalty: 0,
-    });
-    if (!hasBacktick[start]) continue;
-    for (let end = start + 1; end < k; end += 1) {
-      if (!hasBacktick[end]) continue;
-      if (k - (end - start) < minCols) break;
-      const evalResult = evaluateCandidateTableCell(
-        rawSegments,
-        singleUnclosed,
-        start,
-        end,
-      );
-      if (evalResult.valid) {
-        edgesFrom[start]!.push({
-          end,
-          unclosed: evalResult.unclosedCount,
-          boundaryPenalty: evalResult.boundaryPenalty,
-        });
-      }
-    }
-  }
-
-  // Step 2: Whole-line global optimal DP partition.
-  if (expectedColumns === undefined) {
-    interface State1D {
-      readonly unclosed: number;
-      readonly merges: number;
-      readonly boundaryPenalty: number;
-      readonly prevStart: number;
-    }
-    const dp: (State1D | null)[] = new Array<State1D | null>(k + 1).fill(null);
-    dp[0] = { unclosed: 0, merges: 0, boundaryPenalty: 0, prevStart: -1 };
-    for (let start = 0; start < k; start += 1) {
-      const base = dp[start];
-      if (!base) continue;
-      for (const edge of edgesFrom[start]!) {
-        const nextPos = edge.end + 1;
-        const candUnclosed = base.unclosed + edge.unclosed;
-        const candMerges = base.merges + (edge.end - start);
-        const candPenalty = base.boundaryPenalty + edge.boundaryPenalty;
-        const existing = dp[nextPos];
-        if (
-          !existing ||
-          candUnclosed < existing.unclosed ||
-          (candUnclosed === existing.unclosed &&
-            (candMerges < existing.merges ||
-              (candMerges === existing.merges &&
-                candPenalty < existing.boundaryPenalty)))
-        ) {
-          dp[nextPos] = {
-            unclosed: candUnclosed,
-            merges: candMerges,
-            boundaryPenalty: candPenalty,
-            prevStart: start,
-          };
-        }
-      }
-    }
-    const cells: string[] = [];
-    let pos = k;
-    while (pos > 0) {
-      const prevStart = dp[pos]!.prevStart;
-      cells.push(rawSegments.slice(prevStart, pos).join("|").trim());
-      pos = prevStart;
-    }
-    cells.reverse();
-    return cells;
-  }
-
-  // Known `expectedColumns`: 2D DP indexed by (pos, cellCount) so every
-  // candidate column count >= minCols is solved to exact global optimality.
-  interface State2D {
-    readonly unclosed: number;
-    readonly boundaryPenalty: number;
-    readonly prevStart: number;
-  }
-  const dp: (State2D | null)[][] = Array.from({ length: k + 1 }, () =>
-    new Array<State2D | null>(k + 1).fill(null),
-  );
-  dp[0]![0] = { unclosed: 0, boundaryPenalty: 0, prevStart: -1 };
-
-  for (let start = 0; start < k; start += 1) {
-    const row = dp[start]!;
-    for (let cols = 0; cols <= start; cols += 1) {
-      const base = row[cols];
-      if (!base) continue;
-      for (const edge of edgesFrom[start]!) {
-        const nextPos = edge.end + 1;
-        const nextCols = cols + 1;
-        // Prune unreachable states that can no longer satisfy `minCols`.
-        if (nextCols + (k - nextPos) < minCols) continue;
-        const candUnclosed = base.unclosed + edge.unclosed;
-        const candPenalty = base.boundaryPenalty + edge.boundaryPenalty;
-        const existing = dp[nextPos]![nextCols];
-        if (
-          !existing ||
-          candUnclosed < existing.unclosed ||
-          (candUnclosed === existing.unclosed &&
-            candPenalty < existing.boundaryPenalty)
-        ) {
-          dp[nextPos]![nextCols] = {
-            unclosed: candUnclosed,
-            boundaryPenalty: candPenalty,
-            prevStart: start,
-          };
-        }
-      }
-    }
-  }
-
-  let bestCols = -1;
-  let bestState: State2D | null = null;
-  for (let cols = minCols; cols <= k; cols += 1) {
-    const state = dp[k]![cols];
-    if (!state) continue;
-    if (!bestState) {
-      bestCols = cols;
-      bestState = state;
-      continue;
-    }
-    const candColDiff = Math.abs(cols - expectedColumns);
-    const bestColDiff = Math.abs(bestCols - expectedColumns);
-    const candMerges = k - cols;
-    const bestMerges = k - bestCols;
-    if (
-      state.unclosed < bestState.unclosed ||
-      (state.unclosed === bestState.unclosed &&
-        (candColDiff < bestColDiff ||
-          (candColDiff === bestColDiff &&
-            (candMerges < bestMerges ||
-              (candMerges === bestMerges &&
-                state.boundaryPenalty < bestState.boundaryPenalty)))))
-    ) {
-      bestCols = cols;
-      bestState = state;
-    }
-  }
-
-  if (bestCols === -1) {
-    return rawSegments.map((segment) => segment.trim());
-  }
+  const withoutOuterEnd = hasUnescapedTrailingPipe(withoutOuterStart)
+    ? withoutOuterStart.slice(0, -1)
+    : withoutOuterStart;
 
   const cells: string[] = [];
-  let pos = k;
-  let cols = bestCols;
-  while (pos > 0) {
-    const prevStart = dp[pos]![cols]!.prevStart;
-    cells.push(rawSegments.slice(prevStart, pos).join("|").trim());
-    pos = prevStart;
-    cols -= 1;
+  let current = "";
+  let consecutiveBackslashes = 0;
+  for (let i = 0; i < withoutOuterEnd.length; i += 1) {
+    const ch = withoutOuterEnd[i]!;
+    if (ch === "\\") {
+      consecutiveBackslashes += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && consecutiveBackslashes % 2 === 0) {
+      cells.push(current.trim());
+      current = "";
+      consecutiveBackslashes = 0;
+      continue;
+    }
+    consecutiveBackslashes = 0;
+    current += ch;
   }
-  cells.reverse();
+  cells.push(current.trim());
   return cells;
 }
 
 /**
- * Splits a Markdown table row into display-unescaped cells while respecting
- * escaped pipes `\|` and paired inline code spans `` `a|b` ``.
+ * Splits a Markdown table row into display-unescaped cells strictly following
+ * GFM 0.29-gfm §4.10 (unescaping `\|` -> `|` inside each cell).
  */
-export function splitMarkdownTableRow(
-  line: string,
-  expectedColumns?: number,
-): string[] {
-  return splitMarkdownTableRowRaw(line, expectedColumns).map(
-    unescapeTableCellPipes,
-  );
+export function splitMarkdownTableRow(line: string): string[] {
+  return splitMarkdownTableRowRaw(line).map(unescapeTableCellPipes);
 }
 
 function parseTableAlignments(
@@ -968,8 +487,7 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
     ) {
       const start = i;
       const alignments = parseTableAlignments(lines[i + 1]!);
-      const expectedColumns = alignments.length;
-      const headers = splitMarkdownTableRow(line, expectedColumns);
+      const headers = splitMarkdownTableRow(line);
       i += 2;
       const rows: string[][] = [];
       while (
@@ -978,7 +496,7 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
         lines[i]!.includes("|") &&
         !FENCE_OPEN_RE.test(lines[i]!)
       ) {
-        rows.push(splitMarkdownTableRow(lines[i]!, expectedColumns));
+        rows.push(splitMarkdownTableRow(lines[i]!));
         i += 1;
       }
       blocks.push({
@@ -1117,24 +635,29 @@ export function updateListItemTextAtLine(
 }
 
 /**
- * Escapes raw pipe characters when saving an edited table cell (including
- * inside inline code spans per GFM §4.10) without double-escaping existing `\|`.
+ * Escapes unescaped pipe characters when saving an edited table cell
+ * (including inside inline code spans per GFM §4.10) using exact backslash
+ * parity so odd-backslash `\|` / `\\\|` stays intact while even-backslash
+ * `|` / `\\|` becomes `\|` / `\\\|`.
  */
 function escapeTableCell(value: string, trim: boolean): string {
   const singleLine = value.replace(/\r?\n/gu, " ");
   const cleaned = trim ? singleLine.trim() : singleLine;
   let result = "";
+  let consecutiveBackslashes = 0;
   for (let i = 0; i < cleaned.length; i += 1) {
     const ch = cleaned[i]!;
-    if (ch === "\\" && cleaned[i + 1] === "|") {
-      result += "\\|";
-      i += 1;
+    if (ch === "\\") {
+      consecutiveBackslashes += 1;
+      result += ch;
       continue;
     }
     if (ch === "|") {
-      result += "\\|";
+      result += consecutiveBackslashes % 2 === 0 ? "\\|" : "|";
+      consecutiveBackslashes = 0;
       continue;
     }
+    consecutiveBackslashes = 0;
     result += ch;
   }
   return result;
@@ -1201,17 +724,14 @@ export function updateMarkdownTableCell(
   const existingLine = lines[targetLineIndex];
   if (existingLine === undefined) return body;
 
-  const expectedColumns = block.alignments.length || block.headers.length;
-  const cells = splitMarkdownTableRowRaw(existingLine, expectedColumns);
+  const cells = splitMarkdownTableRowRaw(existingLine);
   const totalCols = Math.max(block.headers.length, cells.length, colIndex + 1);
   while (cells.length < totalCols) {
     cells.push("");
   }
 
   const hasLeadingPipe = existingLine.trimStart().startsWith("|");
-  const trimmedEnd = existingLine.trimEnd();
-  const hasTrailingPipe =
-    trimmedEnd.endsWith("|") && !trimmedEnd.endsWith("\\|");
+  const hasTrailingPipe = hasUnescapedTrailingPipe(existingLine);
   return replaceTableRowCells(
     body,
     targetLineIndex,

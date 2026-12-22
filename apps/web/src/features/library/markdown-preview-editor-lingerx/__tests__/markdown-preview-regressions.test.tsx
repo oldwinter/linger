@@ -3289,12 +3289,12 @@ describe("Codex Round 5 regressions (final 1 P1 + 1 P2 findings)", () => {
     await runOrderScenario("artifact");
   });
 
-  it("Round 5 P2: renders two-column table with closed piped code span (`| `foo|`. | Beta |`) keeping Beta visible and editable", async () => {
+  it("Round 5/8 GFM §4.10: renders two-column table with escaped pipe code span (`| `foo\\|`. | Beta |`) keeping Beta visible and editable", async () => {
     const savedSnapshots: string[] = [];
     render(
       <MarkdownPreviewEditor
         ariaLabel="table-closed-pipe-punct.md"
-        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |"}
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `foo\\|`. | Beta |"}
         onSave={async (next) => {
           savedSnapshots.push(next);
         }}
@@ -3305,7 +3305,7 @@ describe("Codex Round 5 regressions (final 1 P1 + 1 P2 findings)", () => {
     expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("foo|.");
     expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("Beta");
 
-    // Editing Beta preserves the left cell verbatim.
+    // Editing Beta preserves the left cell verbatim (including raw `\|`).
     fireEvent.click(screen.getByTestId("md-table-cell-0-1"));
     const input = screen.getByTestId("md-inline-block-input");
     fireEvent.change(input, { target: { value: "Beta updated" } });
@@ -3314,13 +3314,13 @@ describe("Codex Round 5 regressions (final 1 P1 + 1 P2 findings)", () => {
     fireEvent.click(screen.getByTestId("md-editor-save"));
     await waitFor(() => expect(savedSnapshots).toHaveLength(1));
     expect(savedSnapshots[0]).toBe(
-      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta updated |",
+      "| Col1 | Col2 |\n| --- | --- |\n| `foo\\|`. | Beta updated |",
     );
   });
 });
 
-describe("Codex Round 6 regression (final 5-line P1 table code-span boundary matrix)", () => {
-  it("Round 6 P1: verifies all 4 table invariants across blur, reopen, and save without ever losing sibling cell prefixes", async () => {
+describe("Codex Round 8 regression (strict GFM §4.10 table editing, escaping, and overflow-column preservation)", () => {
+  it("preserves sibling cells on unclosed backticks, auto-escapes literal pipes in code spans, and retains overflow tail cells on malformed rows", async () => {
     const runLeftCellRoundTrip = async (options: {
       readonly resetKey: string;
       readonly initialRow: string;
@@ -3368,82 +3368,43 @@ describe("Codex Round 6 regression (final 5-line P1 table code-span boundary mat
       view.unmount();
     };
 
-    // Invariant 1: `| `Alpha | `B|eta` |` -> blur/reopen left cell -> Gamma preserves `B|eta` verbatim.
+    // 1. Left cell leading/trailing unclosed backtick next to `B\|eta` -> lossless round-trip.
     await runLeftCellRoundTrip({
-      resetKey: "r6-inv-1-leading-tick-piped",
-      initialRow: "| Alpha | `B|eta` |",
-      firstEdit: "`Alpha",
-      expectedRightCellText: "B|eta",
-      expectedFinalRow: "| Gamma | `B|eta` |",
-    });
-
-    // Also verify starting directly from `| `Alpha | `B|eta` |` on initial render!
-    const directSnapshots: string[] = [];
-    const directView = render(
-      <MarkdownPreviewEditor
-        ariaLabel="r6-inv-1-direct.md"
-        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `Alpha | `B|eta` |"}
-        onSave={async (next) => {
-          directSnapshots.push(next);
-        }}
-        resetKey="r6-inv-1-direct"
-      />,
-    );
-    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("`Alpha");
-    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("B|eta");
-    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
-    const directInput = screen.getByTestId("md-inline-block-input");
-    expect(directInput).toHaveValue("`Alpha");
-    fireEvent.change(directInput, { target: { value: "Gamma" } });
-    fireEvent.blur(directInput);
-    fireEvent.click(screen.getByTestId("md-editor-save"));
-    await waitFor(() => expect(directSnapshots).toHaveLength(1));
-    expect(directSnapshots[0]).toBe(
-      "| Col1 | Col2 |\n| --- | --- |\n| Gamma | `B|eta` |",
-    );
-    directView.unmount();
-
-    // Invariant 2: `| `foo|`. | Beta |` -> splits into 2 intact cells (`foo|`. and Beta).
-    const inv2View = render(
-      <MarkdownPreviewEditor
-        ariaLabel="r6-inv-2.md"
-        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |"}
-        onSave={async () => undefined}
-        resetKey="r6-inv-2"
-      />,
-    );
-    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("foo|.");
-    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("Beta");
-    inv2View.unmount();
-
-    // Invariant 3: `| Alpha | `B\|eta` |` -> single backtick -> blur/reopen -> Gamma preserves `B\|eta`.
-    await runLeftCellRoundTrip({
-      resetKey: "r6-inv-3-escaped-pipe",
+      resetKey: "r8-leading-tick-escaped-pipe",
       initialRow: "| Alpha | `B\\|eta` |",
       firstEdit: "`Alpha",
       expectedRightCellText: "B|eta",
       expectedFinalRow: "| Gamma | `B\\|eta` |",
     });
-
-    // Invariant 4: `| Alpha | `Beta` |` -> single backtick -> blur/reopen -> Gamma preserves `Beta`.
     await runLeftCellRoundTrip({
-      resetKey: "r6-inv-4-balanced-beta",
+      resetKey: "r8-trailing-tick-escaped-pipe",
+      initialRow: "| Alpha | `B\\|eta` |",
+      firstEdit: "Alpha`",
+      expectedRightCellText: "B|eta",
+      expectedFinalRow: "| Gamma | `B\\|eta` |",
+    });
+
+    // 2. Left cell leading unclosed backtick next to balanced `Beta` -> lossless round-trip.
+    await runLeftCellRoundTrip({
+      resetKey: "r8-leading-tick-balanced-beta",
       initialRow: "| Alpha | `Beta` |",
       firstEdit: "`Alpha",
       expectedRightCellText: "Beta",
       expectedFinalRow: "| Gamma | `Beta` |",
     });
 
-    // Round 7 Invariant 5: compact `|`foo|`bar|(`c|d`)|` -> edit right cell to Gamma preserves left cell suffix `bar` verbatim.
+    // 3. Valid GFM escaped-pipe multi-span row & multi-backtick row -> lossless round-trip.
     const compactSnapshots: string[] = [];
     const compactView = render(
       <MarkdownPreviewEditor
-        ariaLabel="r7-compact-multispan.md"
-        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n|`foo|`bar|(`c|d`)|"}
+        ariaLabel="r8-escaped-multispan.md"
+        initialMarkdown={
+          "| Col1 | Col2 |\n| --- | --- |\n| `foo\\|`bar | (`c\\|d`) |"
+        }
         onSave={async (next) => {
           compactSnapshots.push(next);
         }}
-        resetKey="r7-compact-multispan"
+        resetKey="r8-escaped-multispan"
       />,
     );
     expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent(
@@ -3453,25 +3414,26 @@ describe("Codex Round 6 regression (final 5-line P1 table code-span boundary mat
     fireEvent.click(screen.getByTestId("md-table-cell-0-1"));
     const compactRightInput = screen.getByTestId("md-inline-block-input");
     expect(compactRightInput).toHaveValue("(`c|d`)");
-    fireEvent.change(compactRightInput, { target: { value: "Gamma" } });
+    fireEvent.change(compactRightInput, { target: { value: "`B|eta`" } });
     fireEvent.blur(compactRightInput);
     fireEvent.click(screen.getByTestId("md-editor-save"));
     await waitFor(() => expect(compactSnapshots).toHaveLength(1));
+    // Literal `|` typed inside code span is auto-escaped to `\|` per GFM §4.10!
     expect(compactSnapshots[0]).toBe(
-      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`bar | Gamma |",
+      "| Col1 | Col2 |\n| --- | --- |\n| `foo\\|`bar | `B\\|eta` |",
     );
     compactView.unmount();
 
-    // Round 7 Invariant 6: multi-backtick span `| ``a|b`` | c |` -> edit right cell preserves ``a|b`` verbatim.
+    // 4. Multi-backtick GFM escaped pipe (`| ``a\|b`` | c |`).
     const multiTickSnapshots: string[] = [];
     const multiTickView = render(
       <MarkdownPreviewEditor
-        ariaLabel="r7-multitick.md"
-        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| ``a|b`` | c |"}
+        ariaLabel="r8-multitick.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| ``a\\|b`` | c |"}
         onSave={async (next) => {
           multiTickSnapshots.push(next);
         }}
-        resetKey="r7-multitick"
+        resetKey="r8-multitick"
       />,
     );
     expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("a|b");
@@ -3483,8 +3445,34 @@ describe("Codex Round 6 regression (final 5-line P1 table code-span boundary mat
     fireEvent.click(screen.getByTestId("md-editor-save"));
     await waitFor(() => expect(multiTickSnapshots).toHaveLength(1));
     expect(multiTickSnapshots[0]).toBe(
-      "| Col1 | Col2 |\n| --- | --- |\n| ``a|b`` | updated |",
+      "| Col1 | Col2 |\n| --- | --- |\n| ``a\\|b`` | updated |",
     );
     multiTickView.unmount();
+
+    // 5. Malformed extra-pipe row (`rawCells.length > header.length`):
+    //    editing a visible cell NEVER silently deletes unrendered overflow tail cells!
+    const overflowSnapshots: string[] = [];
+    const overflowView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="r8-overflow-tail.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B|eta` |"}
+        onSave={async (next) => {
+          overflowSnapshots.push(next);
+        }}
+        resetKey="r8-overflow-tail"
+      />,
+    );
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("Alpha");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("`B");
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const overflowInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(overflowInput, { target: { value: "Gamma" } });
+    fireEvent.blur(overflowInput);
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(overflowSnapshots).toHaveLength(1));
+    expect(overflowSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| Gamma | `B | eta` |",
+    );
+    overflowView.unmount();
   });
 });

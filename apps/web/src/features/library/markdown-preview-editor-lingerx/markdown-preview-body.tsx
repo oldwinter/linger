@@ -22,6 +22,7 @@ import { useT } from "@/i18n/use-translation";
 
 import {
   applyInlineMarkdownFormat,
+  hasUnescapedTrailingPipe,
   isExternalImageUrl,
   parseInlineTokens,
   parseMarkdownBlocks,
@@ -322,8 +323,7 @@ export function MarkdownPreviewBody({
       rowIndex < 0 ? block.startLine : block.startLine + 2 + rowIndex;
     const rawLines = bodyRef.current.split(/\r?\n/u);
     const existingLine = rawLines[targetLineIndex] ?? "";
-    const expectedColumns = block.alignments.length || block.headers.length;
-    const parsedCells = splitMarkdownTableRowRaw(existingLine, expectedColumns);
+    const parsedCells = splitMarkdownTableRowRaw(existingLine);
     const totalCols = Math.max(
       block.headers.length,
       parsedCells.length,
@@ -332,7 +332,6 @@ export function MarkdownPreviewBody({
     while (parsedCells.length < totalCols) {
       parsedCells.push("");
     }
-    const trimmedEnd = existingLine.trimEnd();
     openSession({
       kind: "table-cell",
       sessionId: nextSessionIdRef.current++,
@@ -342,7 +341,7 @@ export function MarkdownPreviewBody({
       targetLineIndex,
       initialRowCells: parsedCells,
       hasLeadingPipe: existingLine.trimStart().startsWith("|"),
-      hasTrailingPipe: trimmedEnd.endsWith("|") && !trimmedEnd.endsWith("\\|"),
+      hasTrailingPipe: hasUnescapedTrailingPipe(existingLine),
       draftValue: initialText,
       modified: false,
     });

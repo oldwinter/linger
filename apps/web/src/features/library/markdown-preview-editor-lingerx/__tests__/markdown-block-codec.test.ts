@@ -1,8 +1,13 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { describe, expect, it } from "vitest";
 
 import {
   applyInlineMarkdownFormat,
   fromTextareaSourceValue,
+  hasUnescapedTrailingPipe,
   isAllowedInsertLinkUrl,
   isExternalImageUrl,
   isSafeLinkHref,
@@ -351,9 +356,39 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
     expect(withNewline).toBe("Single line\r\nSecond line");
   });
 
-  it("Round 2 P1-10: handles unpaired backticks in table cells without merging or overwriting sibling cells", () => {
+  it("Round 2–8 GFM §4.10 table splitting: strict O(n) unescaped-pipe rules, backslash parity, overflow preservation, and remark-gfm parity", () => {
+    // 1. Strict GFM backslash-parity rules:
+    //    - odd backslashes (`\|`, `\\\|`) stay inside the cell
+    //    - even backslashes (`|`, `\\|`) split columns
+    expect(splitMarkdownTableRowRaw("| a \\| b | c |")).toEqual([
+      "a \\| b",
+      "c",
+    ]);
+    expect(splitMarkdownTableRow("| a \\| b | c |")).toEqual(["a | b", "c"]);
+
+    expect(splitMarkdownTableRowRaw("| a \\\\| b |")).toEqual(["a \\\\", "b"]);
+    expect(splitMarkdownTableRow("| a \\\\| b |")).toEqual(["a \\\\", "b"]);
+
+    expect(splitMarkdownTableRowRaw("| a \\\\\\| b | c |")).toEqual([
+      "a \\\\\\| b",
+      "c",
+    ]);
+    expect(splitMarkdownTableRow("| a \\\\\\| b | c |")).toEqual([
+      "a \\\\| b",
+      "c",
+    ]);
+
+    expect(hasUnescapedTrailingPipe("| a | b |")).toBe(true);
+    expect(hasUnescapedTrailingPipe("| a | b \\|")).toBe(false);
+    expect(hasUnescapedTrailingPipe("| a | b \\\\|")).toBe(true);
+    expect(hasUnescapedTrailingPipe("| a | b \\\\\\|")).toBe(false);
+    expect(splitMarkdownTableRowRaw("| a | b \\\\|")).toEqual(["a", "b \\\\"]);
+    expect(splitMarkdownTableRowRaw("| a | b \\|")).toEqual(["a", "b \\|"]);
+
+    // 2. Unclosed backticks (leading or trailing) NEVER cross an unescaped `|`
+    //    or corrupt sibling cells (`Beta`, `B\|eta`).
     const initialRow = "| alpha | `beta` |";
-    const initialCells = splitMarkdownTableRow(initialRow);
+    const initialCells = splitMarkdownTableRowRaw(initialRow);
     expect(initialCells).toEqual(["alpha", "`beta`"]);
 
     const body = ["| Col1 | Col2 |", "| --- | --- |", initialRow].join("\n");
@@ -368,7 +403,6 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
       { trim: false },
     );
     expect(step1.split("\n")[2]).toBe("| alpha` | `beta` |");
-
     const step2 = replaceTableRowCells(
       step1,
       2,
@@ -381,329 +415,197 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
     );
     expect(step2.split("\n")[2]).toBe("| alpha`x | `beta` |");
 
-    // Unpaired backtick in splitMarkdownTableRow does not swallow sibling cell.
-    expect(splitMarkdownTableRow("| alpha` | beta |")).toEqual([
-      "alpha`",
-      "beta",
-    ]);
-    // Paired inline code span containing a pipe stays inside a single cell.
-    expect(splitMarkdownTableRow("| `a|b` | beta |")).toEqual([
-      "`a|b`",
-      "beta",
-    ]);
-
-    // Round 3 P1-4: An unclosed backtick in cell 0 must NEVER cross an
-    // unescaped `|` to steal the opening backtick of `` `Beta` `` in cell 1.
     expect(splitMarkdownTableRow("| Alpha` | `Beta` |")).toEqual([
       "Alpha`",
       "`Beta`",
     ]);
-    expect(splitMarkdownTableRow("| Alpha` | `Beta` |", 2)).toEqual([
-      "Alpha`",
+    expect(splitMarkdownTableRow("| `Alpha | `Beta` |")).toEqual([
+      "`Alpha",
       "`Beta`",
     ]);
-    expect(splitMarkdownTableRow("| Alpha` | Beta` |", 2)).toEqual([
+    expect(splitMarkdownTableRow("| Alpha` | Beta` |")).toEqual([
       "Alpha`",
       "Beta`",
     ]);
-    expect(splitMarkdownTableRow("| Code | `a|b` | Preserved |", 3)).toEqual([
-      "Code",
-      "`a|b`",
-      "Preserved",
-    ]);
-  });
 
-  it("Round 4 P1-4: preserves raw escaped pipes inside untouched table cells (`B\\|eta`) across lone-backtick edits and reopens", () => {
-    const rawRow = "| Alpha | `B\\|eta` |";
-    const rawCells = splitMarkdownTableRowRaw(rawRow, 2);
-    expect(rawCells).toEqual(["Alpha", "`B\\|eta`"]);
-    expect(splitMarkdownTableRow(rawRow, 2)).toEqual(["Alpha", "`B|eta`"]);
-
-    const body = ["| Col1 | Col2 |", "| --- | --- |", rawRow].join("\n");
-    const afterBacktick = replaceTableRowCells(
-      body,
-      2,
-      rawCells,
-      0,
-      "Alpha`",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(afterBacktick.split("\n")[2]).toBe("| Alpha` | `B\\|eta` |");
-
-    // Re-splitting after blur preserves both columns and raw escaping.
-    const rawCellsAfterBlur = splitMarkdownTableRowRaw(
-      afterBacktick.split("\n")[2]!,
-      2,
-    );
-    expect(rawCellsAfterBlur).toEqual(["Alpha`", "`B\\|eta`"]);
-
-    const afterReplace = replaceTableRowCells(
-      afterBacktick,
-      2,
-      rawCellsAfterBlur,
-      0,
-      "Gamma",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(afterReplace.split("\n")[2]).toBe("| Gamma | `B\\|eta` |");
-
-    // Even if input already contained an unescaped pipe inside inline code,
-    // a lone backtick in cell 0 never steals the opening backtick of cell 1.
-    expect(splitMarkdownTableRow("| Alpha` | `B|eta` |", 2)).toEqual([
-      "Alpha`",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("|Alpha`|`B|eta`|", 2)).toEqual([
-      "Alpha`",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("| Code | `foo|` bar |", 2)).toEqual([
-      "Code",
-      "`foo|` bar",
-    ]);
-  });
-
-  it("Round 5 P2: keeps closed inline code spans followed by punctuation (`| `foo|`. | Beta |`) in a single cell", () => {
-    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRow("| `foo|`. | Beta |")).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRowRaw("| `foo|`. | Beta |", 2)).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRow("|`foo|`.|Beta|", 2)).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRow("| (`foo|`) | Beta |", 2)).toEqual([
-      "(`foo|`)",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRow("| `foo|`. | `bar|baz` |", 2)).toEqual([
-      "`foo|`.",
-      "`bar|baz`",
-    ]);
-    expect(splitMarkdownTableRow("| Alpha` | text `B|eta` |", 2)).toEqual([
-      "Alpha`",
-      "text `B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("| Alpha` | `B|eta` | Gamma` |", 3)).toEqual([
-      "Alpha`",
-      "`B|eta`",
-      "Gamma`",
-    ]);
-
-    const blocks = parseMarkdownBlocks(
-      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |",
-    );
-    const table = blocks.find(
-      (b): b is MarkdownTableBlock => b.kind === "table",
-    )!;
-    expect(table.headers).toEqual(["Col1", "Col2"]);
-    expect(table.rows).toEqual([["`foo|`.", "Beta"]]);
-  });
-
-  it("Round 6 P1: protects sibling code-span boundaries even when left cell starts with an unclosed backtick (`| `Alpha | `B|eta` |`)", () => {
-    // Invariant 1: `| `Alpha | `B|eta` |` -> 2 cells (`Alpha, `B|eta`)
-    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |", 2)).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |")).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRowRaw("| `Alpha | `B|eta` |", 2)).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("|`Alpha|`B|eta`|", 2)).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("| `Alpha | `foo|`. |", 2)).toEqual([
-      "`Alpha",
-      "`foo|`.",
-    ]);
-    expect(splitMarkdownTableRow("| `foo|`bar | `c|d` |", 2)).toEqual([
-      "`foo|`bar",
-      "`c|d`",
-    ]);
-
-    const body1 = "| Col1 | Col2 |\n| --- | --- |\n| `Alpha | `B|eta` |";
-    const rawCells1 = splitMarkdownTableRowRaw("| `Alpha | `B|eta` |", 2);
-    const updated1 = replaceTableRowCells(
-      body1,
-      2,
-      rawCells1,
-      0,
-      "Gamma",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(updated1.split("\n")[2]).toBe("| Gamma | `B|eta` |");
-
-    // Invariant 2: `| `foo|`. | Beta |` -> 2 cells (`foo|`., Beta)
-    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-
-    // Invariant 3: `| Alpha | `B\|eta` |` -> left cell backtick -> reopen -> Gamma preserves `B\|eta`
-    const body3 = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B\\|eta` |";
-    const step3a = replaceTableRowCells(
-      body3,
-      2,
-      splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |", 2),
-      0,
-      "`Alpha",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(step3a.split("\n")[2]).toBe("| `Alpha | `B\\|eta` |");
-    const step3b = replaceTableRowCells(
-      step3a,
-      2,
-      splitMarkdownTableRowRaw(step3a.split("\n")[2]!, 2),
-      0,
-      "Gamma",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(step3b.split("\n")[2]).toBe("| Gamma | `B\\|eta` |");
-
-    // Invariant 4: `| Alpha | `Beta` |` -> left cell backtick -> reopen -> Gamma preserves `Beta`
-    const body4 = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `Beta` |";
-    const step4a = replaceTableRowCells(
-      body4,
-      2,
-      splitMarkdownTableRowRaw("| Alpha | `Beta` |", 2),
-      0,
-      "`Alpha",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(step4a.split("\n")[2]).toBe("| `Alpha | `Beta` |");
-    const step4b = replaceTableRowCells(
-      step4a,
-      2,
-      splitMarkdownTableRowRaw(step4a.split("\n")[2]!, 2),
-      0,
-      "Gamma",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(step4b.split("\n")[2]).toBe("| Gamma | `Beta` |");
-  });
-
-  it("Round 7 global DP solver: solves all 6 matrix invariants, nested/multi-span rows, and wide-row linear fallback cleanly", () => {
-    // 1. Compact multi-span row: |`foo|`bar|(`c|d`)| -> ["`foo|`bar", "(`c|d`)"]
-    expect(splitMarkdownTableRow("|`foo|`bar|(`c|d`)|", 2)).toEqual([
-      "`foo|`bar",
-      "(`c|d`)",
-    ]);
-    expect(splitMarkdownTableRow("|`foo|`bar|(`c|d`)|")).toEqual([
-      "`foo|`bar",
-      "(`c|d`)",
-    ]);
-    const compactBody = "| Col1 | Col2 |\n| --- | --- |\n|`foo|`bar|(`c|d`)|";
-    const compactUpdated = replaceTableRowCells(
-      compactBody,
-      2,
-      splitMarkdownTableRowRaw("|`foo|`bar|(`c|d`)|", 2),
-      1,
-      "Gamma",
-      true,
-      true,
-      { trim: true },
-    );
-    expect(compactUpdated.split("\n")[2]).toBe("| `foo|`bar | Gamma |");
-
-    // 2. Leading unclosed backtick next to piped code span: | `Alpha | `B|eta` |
-    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |", 2)).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |")).toEqual([
-      "`Alpha",
-      "`B|eta`",
-    ]);
-
-    // 3. Closed piped code span followed by punctuation: | `foo|`. | Beta |
-    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
-      "`foo|`.",
-      "Beta",
-    ]);
-
-    // 4. Escaped pipe inside sibling code span: | Alpha | `B\|eta` |
-    expect(splitMarkdownTableRowRaw("| Alpha` | `B\\|eta` |", 2)).toEqual([
-      "Alpha`",
+    // 3. Valid GFM escaped pipes inside inline code spans round-trip verbatim.
+    expect(splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |")).toEqual([
+      "Alpha",
       "`B\\|eta`",
     ]);
-
-    // 5. Balanced sibling code span: | Alpha` | `Beta` |
-    expect(splitMarkdownTableRow("| Alpha` | `Beta` |", 2)).toEqual([
-      "Alpha`",
-      "`Beta`",
+    expect(splitMarkdownTableRow("| Alpha | `B\\|eta` |")).toEqual([
+      "Alpha",
+      "`B|eta`",
     ]);
-    expect(splitMarkdownTableRow("| Alpha` | `Beta` | Extra |", 2)).toEqual([
-      "Alpha`",
-      "`Beta`",
-      "Extra",
+    expect(splitMarkdownTableRowRaw("| `foo\\|`bar | (`c\\|d`) |")).toEqual([
+      "`foo\\|`bar",
+      "(`c\\|d`)",
     ]);
-
-    // 6. Multi-backtick code spans (including nested single backticks)
-    expect(splitMarkdownTableRow("| ``a|b`` | c |", 2)).toEqual([
+    expect(splitMarkdownTableRow("| `foo\\|`bar | (`c\\|d`) |")).toEqual([
+      "`foo|`bar",
+      "(`c|d`)",
+    ]);
+    expect(splitMarkdownTableRowRaw("| `foo\\|`. | Beta |")).toEqual([
+      "`foo\\|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("| `foo\\|`. | Beta |")).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRowRaw("| ``a\\|b`` | c |")).toEqual([
+      "``a\\|b``",
+      "c",
+    ]);
+    expect(splitMarkdownTableRow("| ``a\\|b`` | c |")).toEqual([
       "``a|b``",
       "c",
     ]);
-    expect(splitMarkdownTableRow("| ``a|b`` | c |")).toEqual(["``a|b``", "c"]);
-    expect(splitMarkdownTableRow("| ``a`|`b`` | c |", 2)).toEqual([
-      "``a`|`b``",
-      "c",
-    ]);
-    expect(splitMarkdownTableRow("| `Alpha | ``B|eta`` |", 2)).toEqual([
-      "`Alpha",
-      "``B|eta``",
-    ]);
 
-    // Multiple piped code spans inside one cell and odd-backtick tie-breaks
-    expect(splitMarkdownTableRow("| `a|b` and `c|d` | Beta |", 2)).toEqual([
-      "`a|b` and `c|d`",
-      "Beta",
-    ]);
-    expect(splitMarkdownTableRow("| `foo|`. | Gamma` |", 2)).toEqual([
-      "`foo|`.",
-      "Gamma`",
-    ]);
-    expect(splitMarkdownTableRow("| `Alpha | (`B|eta`) |", 2)).toEqual([
+    // Reopen left cell after adding leading/trailing unclosed backtick next to `B\|eta` -> lossless.
+    const bodyEscaped = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B\\|eta` |";
+    const afterTick = replaceTableRowCells(
+      bodyEscaped,
+      2,
+      splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |"),
+      0,
       "`Alpha",
-      "(`B|eta`)",
-    ]);
+      true,
+      true,
+      { trim: true },
+    );
+    expect(afterTick.split("\n")[2]).toBe("| `Alpha | `B\\|eta` |");
+    const afterGamma = replaceTableRowCells(
+      afterTick,
+      2,
+      splitMarkdownTableRowRaw(afterTick.split("\n")[2]!),
+      0,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(afterGamma.split("\n")[2]).toBe("| Gamma | `B\\|eta` |");
 
-    // Pathological >128-segment row triggers strict O(n) linear fallback safely
+    // 4. Editing a cell to enter literal `|` (including inside inline code spans
+    //    or after an even number of backslashes `\\|`) auto-escapes cleanly.
+    const editedPipeInCode = replaceTableRowCells(
+      bodyEscaped,
+      2,
+      splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |"),
+      1,
+      "`B|eta2`",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(editedPipeInCode.split("\n")[2]).toBe("| Alpha | `B\\|eta2` |");
+
+    const editedEvenBackslashPipe = replaceTableRowCells(
+      bodyEscaped,
+      2,
+      splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |"),
+      0,
+      "a \\\\| b",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(editedEvenBackslashPipe.split("\n")[2]).toBe(
+      "| a \\\\\\| b | `B\\|eta` |",
+    );
+    expect(
+      splitMarkdownTableRow(editedEvenBackslashPipe.split("\n")[2]!),
+    ).toEqual(["a \\\\| b", "`B|eta`"]);
+
+    // 5. Malformed row with extra unescaped `|` (`rawCells.length > header.length`):
+    //    editing visible cells preserves unrendered trailing cells verbatim!
+    const malformedBody = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B|eta` |";
+    const malformedBlocks = parseMarkdownBlocks(malformedBody);
+    const malformedTable = malformedBlocks.find(
+      (b): b is MarkdownTableBlock => b.kind === "table",
+    )!;
+    expect(malformedTable.headers).toEqual(["Col1", "Col2"]);
+    expect(malformedTable.rows[0]).toEqual(["Alpha", "`B", "eta`"]);
+    const malformedUpdated = updateMarkdownTableCell(
+      malformedBody,
+      malformedTable,
+      0,
+      0,
+      "Gamma",
+    );
+    expect(malformedUpdated.split("\n")[2]).toBe("| Gamma | `B | eta` |");
+
+    // 6. Strict O(n) scaling: 135-column wide row and multi-length backtick runs (1..40).
     const wideCells = Array.from({ length: 135 }, (_, idx) =>
-      idx === 10 ? "`x|y`" : `c${idx}`,
+      idx === 10 ? "`x\\|y`" : `c${idx}`,
     );
     const wideLine = `| ${wideCells.join(" | ")} |`;
-    const parsedWide = splitMarkdownTableRow(wideLine, 135);
+    const parsedWide = splitMarkdownTableRow(wideLine);
     expect(parsedWide).toHaveLength(135);
     expect(parsedWide[10]).toBe("`x|y`");
     expect(parsedWide[0]).toBe("c0");
     expect(parsedWide[134]).toBe("c134");
+
+    const multiRunSegments = Array.from(
+      { length: 40 },
+      (_, idx) => `${"`".repeat(idx + 1)}cell${idx}`,
+    );
+    const multiRunLine = `| ${multiRunSegments.join(" | ")} |`;
+    expect(splitMarkdownTableRowRaw(multiRunLine)).toEqual(multiRunSegments);
+
+    // 7. Direct parity against LingerX's own `react-markdown` + `remark-gfm` renderer.
+    const parityCases: readonly {
+      readonly row: string;
+      readonly expectedVisibleCells: readonly string[];
+    }[] = [
+      { row: "| a \\| b | c |", expectedVisibleCells: ["a | b", "c"] },
+      { row: "| a \\\\| b |", expectedVisibleCells: ["a \\", "b"] },
+      { row: "| a \\\\\\| b | c |", expectedVisibleCells: ["a \\| b", "c"] },
+      {
+        row: "| `foo\\|`bar | (`c\\|d`) |",
+        expectedVisibleCells: ["foo|bar", "(c|d)"],
+      },
+      { row: "| `foo\\|`. | Beta |", expectedVisibleCells: ["foo|.", "Beta"] },
+      { row: "| ``a\\|b`` | c |", expectedVisibleCells: ["a|b", "c"] },
+      {
+        row: "| `Alpha | `B|eta` |",
+        expectedVisibleCells: ["`Alpha", "`B"],
+      },
+      {
+        row: "| `foo|`bar | Alpha` |",
+        expectedVisibleCells: ["`foo", "`bar"],
+      },
+      { row: "| a | b \\\\|", expectedVisibleCells: ["a", "b \\"] },
+      { row: "| a | b \\|", expectedVisibleCells: ["a", "b |"] },
+    ];
+    for (const testCase of parityCases) {
+      const md = `| H1 | H2 |\n| --- | --- |\n${testCase.row}`;
+      const html = renderToStaticMarkup(
+        createElement(ReactMarkdown, { remarkPlugins: [remarkGfm] }, md),
+      );
+      const tdMatches = Array.from(
+        html.matchAll(/<td>([\s\S]*?)<\/td>/gu),
+        (match) => match[1]!.replace(/<[^>]+>/gu, ""),
+      );
+      expect(tdMatches).toEqual(testCase.expectedVisibleCells);
+
+      // Verify our table parser's first 2 columns produce the exact same plain text!
+      const parsedTable = parseMarkdownBlocks(md).find(
+        (b): b is MarkdownTableBlock => b.kind === "table",
+      )!;
+      const ourVisibleText = parsedTable.rows[0]!.slice(0, 2).map((cell) =>
+        parseInlineTokens(cell)
+          .map((token) =>
+            token.kind === "code"
+              ? token.code
+              : token.kind === "text"
+                ? token.text
+                : "",
+          )
+          .join(""),
+      );
+      expect(ourVisibleText).toEqual(tdMatches);
+    }
   });
 });
