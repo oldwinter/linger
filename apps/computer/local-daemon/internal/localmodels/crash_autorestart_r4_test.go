@@ -152,11 +152,24 @@ func TestR4ProvisionalLoadedRetryableErrorNotSuccess(t *testing.T) {
 	tm2 := timers.waitNext(t)
 	clock.Advance(6 * time.Second)
 	tm2.Fire(clock.Now())
-	waitFor(t, "attempt 2 succeeds", func() bool {
-		row := modelState(*lib.Snapshot(), testModel)
-		st := lib.CrashAutoRestartStatus(testModel)
-		return row != nil && row.State == "loaded" && !st.PendingRestart && st.AttemptsInWindow == 2
-	})
+	{
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			row := modelState(*lib.Snapshot(), testModel)
+			st := lib.CrashAutoRestartStatus(testModel)
+			if row != nil && row.State == "loaded" && !st.PendingRestart && st.AttemptsInWindow == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				rowState := "<nil>"
+				if row != nil {
+					rowState = row.State
+				}
+				t.Fatalf("timed out waiting for attempt 2 succeeds: row=%s pending=%v attempts=%d everLoaded=%v desired=%v", rowState, st.PendingRestart, st.AttemptsInWindow, st.EverLoaded, st.DesiredLoaded)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 // P1-7: external Stop during recovery's private stop always wins: no
