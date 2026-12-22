@@ -208,18 +208,25 @@ type confinedManifestInspection struct {
 //   - Frontmatter must be delimited by standalone "---" lines (no leading blank
 //     line or BOM; inline "---" values and non-delimiter lines like "---end"
 //     never close frontmatter).
-//   - Frontmatter must decode as a single YAML mapping. When initial YAML
-//     parsing fails due to unquoted single-line scalar syntax accepted by Codex
-//     CLI (such as unquoted ": " or leading "@", "`", "[", "{"), a single
-//     bounded quoting retry is attempted before running all structural checks.
+//   - Frontmatter must decode as a single YAML mapping. When initial decoding
+//     or scalar validation fails due to unquoted single-line scalar or flow
+//     syntax accepted by Codex CLI (such as unquoted ": " / ":\t", flow values
+//     like `{a: b}` / `[a: b]` containing ": ", or leading "@", "`", "[", "{"),
+//     a single bounded quoting retry is attempted followed by the full
+//     structural validation pipeline.
 //   - Both root and metadata mappings reject empty/nil and compound keys
 //     (sequence or mapping keys such as "[one, two]: legacy" or "{a: b}: c"),
-//     while non-string scalar unknown keys (e.g. integers, booleans, null) are
-//     ignored, matching Codex CLI's serde_yaml field-identifier deserializer.
+//     while matching known fields by scalar key Value regardless of YAML tags
+//     (e.g. `!custom name`, `!custom description`, `!custom short-description`)
+//     and ignoring unknown scalar keys.
 //   - Duplicate-key contract (aligned with Codex CLI 0.179.0): duplicate known
 //     fields ("name", "description", "metadata", "metadata.short-description")
 //     are rejected, whereas duplicate unknown extension fields (e.g. "license",
 //     "metadata.version") are ignored and permitted.
+//   - Scalar values honor yaml.Node.Style: quoted/block scalars always resolve
+//     as strings (even with explicit `!!null "blocked"`), while plain `!!null`
+//     values resolve as null only for untagged blanks or standard YAML null
+//     literals ("~", "null", "Null", "NULL"), rejecting `!!null invalid`.
 //   - "description" must be a non-empty scalar (not null, sequence, or map).
 //   - "name" must be a scalar or omitted/null/empty (falling back to the parent
 //     directory name), normalized to a single line of 1..64 runes.
@@ -235,16 +242,20 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 	if !ok {
 		return skillFrontmatter{}, false, false
 	}
+	if meta, nameFromDir, ok := parseCodexSkillFrontmatterBlock(block, fallbackDirName); ok {
+		return meta, nameFromDir, true
+	}
+	retried, changed := quoteCodexFrontmatterUnquotedScalars(block)
+	if !changed {
+		return skillFrontmatter{}, false, false
+	}
+	return parseCodexSkillFrontmatterBlock(retried, fallbackDirName)
+}
+
+func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillFrontmatter, nameFromDir bool, ok bool) {
 	mapping, ok := decodeSingleYAMLMapping(block)
 	if !ok {
-		retried, changed := quoteCodexFrontmatterUnquotedScalars(block)
-		if !changed {
-			return skillFrontmatter{}, false, false
-		}
-		mapping, ok = decodeSingleYAMLMapping(retried)
-		if !ok {
-			return skillFrontmatter{}, false, false
-		}
+		return skillFrontmatter{}, false, false
 	}
 
 	var (
@@ -260,11 +271,9 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 		// Reject empty/nil and compound keys (sequences/mappings) at the root
 		// level so invalid manifests fail just like Codex CLI's
 		// "expected field identifier" error instead of consuming the 256 cap.
+		// Match known fields by scalar Value regardless of custom YAML tags.
 		if keyNode == nil || keyNode.Kind != yaml.ScalarNode {
 			return skillFrontmatter{}, false, false
-		}
-		if keyNode.Tag != "!!str" {
-			continue
 		}
 		valNode := derefYAMLAlias(mapping.Content[i+1])
 		switch keyNode.Value {
@@ -328,11 +337,13 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 }
 
 // quoteCodexFrontmatterUnquotedScalars performs a single bounded double-quoting
-// retry when strict YAML decoding fails due to unquoted single-line scalar
-// syntax accepted by Codex CLI (such as unquoted ": " or ":\t", or leading
-// "@", "`", "[", "{" values that do not already parse as valid YAML). Callers
-// still run full structural validation afterward so invalid metadata, compound
-// keys, duplicate known fields, and control characters remain rejected.
+// retry when strict YAML decoding or scalar validation fails due to unquoted
+// single-line scalar or inline-colon flow syntax accepted by Codex CLI (such as
+// unquoted ": " / ":\t", `{a: b}` / `[a: b]`, or leading "@", "`", "[", "{"
+// values that do not already parse as valid YAML). Callers re-run the complete
+// structural validation pipeline afterward so invalid metadata, compound keys,
+// duplicate known fields, non-colon flow sequences, and control characters
+// remain rejected.
 func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
 	lines := strings.Split(block, "\n")
 	changed := false
@@ -367,12 +378,13 @@ func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
 		if rawVal == "" || hasDisallowedYAMLControlChar(rawVal) {
 			continue
 		}
-		val := stripInlineYAMLComment(rawVal)
-		if val == "" {
+		// Never rewrite already-quoted scalars or block scalar headers.
+		switch rawVal[0] {
+		case '"', '\'', '|', '>':
 			continue
 		}
-		switch val[0] {
-		case '"', '\'', '|', '>':
+		val := stripUnquotedYAMLComment(rawVal)
+		if val == "" {
 			continue
 		}
 		hasInlineColon := strings.Contains(val, ": ") || strings.Contains(val, ":\t")
@@ -394,43 +406,14 @@ func isValidSingleLineYAMLMapping(key, rawVal string) bool {
 	return ok
 }
 
-func stripInlineYAMLComment(raw string) string {
-	inSingle := false
-	inDouble := false
-	escaped := false
+// stripUnquotedYAMLComment strips an inline YAML comment from an unquoted plain
+// scalar value without treating embedded apostrophes or quotes (e.g.
+// `@agent's tool # version`) as quoted strings; only '#' at index 0 or
+// immediately following space/tab starts a comment (preserving `C#`, `foo#bar`).
+func stripUnquotedYAMLComment(raw string) string {
 	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case '#':
-			if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
-				return strings.TrimRight(raw[:i], " \t")
-			}
+		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
+			return strings.TrimRight(raw[:i], " \t")
 		}
 	}
 	return strings.TrimRight(raw, " \t")
@@ -495,36 +478,72 @@ func derefYAMLAlias(node *yaml.Node) *yaml.Node {
 	return nil
 }
 
+func isQuotedOrBlockScalarStyle(style yaml.Style) bool {
+	return style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) != 0
+}
+
+func isYAMLPlainNullLiteral(value string) bool {
+	return value == "~" || value == "null" || value == "Null" || value == "NULL"
+}
+
+// classifyCodexScalarNode evaluates a YAML scalar value using Codex CLI
+// (serde_yaml) semantics: quoted and block scalars always resolve as strings
+// even when tagged `!!null` (e.g. `!!null "blocked"` -> "blocked"), whereas
+// plain `!!null` scalars resolve as null only for an untagged blank value or
+// standard YAML plain null literal ("~", "null", "Null", "NULL"), rejecting
+// `!!null invalid` or explicit blank `!!null`.
+func classifyCodexScalarNode(node *yaml.Node) (value string, isNull bool, ok bool) {
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false, false
+	}
+	if isQuotedOrBlockScalarStyle(node.Style) {
+		return node.Value, false, true
+	}
+	if node.ShortTag() == "!!null" {
+		if node.Style&yaml.TaggedStyle == 0 && node.Value == "" {
+			return "", true, true
+		}
+		if isYAMLPlainNullLiteral(node.Value) {
+			return "", true, true
+		}
+		return "", false, false
+	}
+	return node.Value, false, true
+}
+
 func codexScalarFieldValue(node *yaml.Node) (string, bool) {
-	if node == nil || node.Kind != yaml.ScalarNode || node.Tag == "!!null" {
+	value, isNull, ok := classifyCodexScalarNode(node)
+	if !ok || isNull {
 		return "", false
 	}
-	return node.Value, true
+	return value, true
 }
 
 func codexOptionalScalarFieldValue(node *yaml.Node) (string, bool) {
-	if node == nil || node.Kind != yaml.ScalarNode {
+	value, isNull, ok := classifyCodexScalarNode(node)
+	if !ok {
 		return "", false
 	}
-	if node.Tag == "!!null" {
+	if isNull {
 		return "", true
 	}
-	return node.Value, true
+	return value, true
 }
 
 // validCodexSkillMetadataNode validates the optional frontmatter "metadata"
 // mapping using Codex CLI 0.179.0's struct rules: empty/nil and compound keys
 // (sequences/mappings) are rejected, duplicate known "short-description" keys
-// are rejected, while unknown extension metadata keys (including duplicates)
-// are ignored.
+// (matched by scalar Value regardless of custom YAML tags) are rejected, while
+// unknown extension metadata keys (including duplicates) are ignored.
 func validCodexSkillMetadataNode(node *yaml.Node) bool {
 	if node == nil {
 		return false
 	}
-	// Codex CLI accepts an omitted/blank plain value ("metadata:\n") as default
-	// empty metadata, while rejecting explicit null/"~", quoted empty strings,
-	// other scalars ("metadata: old-format"), and sequences.
-	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" && node.Style == 0 && node.Value == "" {
+	// Codex CLI accepts an empty plain null value ("metadata:\n" or
+	// "metadata: !!null\n") as default empty metadata, while rejecting explicit
+	// null/"~", quoted empty strings, other scalars ("metadata: old-format"),
+	// and sequences.
+	if node.Kind == yaml.ScalarNode && !isQuotedOrBlockScalarStyle(node.Style) && node.ShortTag() == "!!null" && node.Value == "" {
 		return true
 	}
 	if node.Kind != yaml.MappingNode {
@@ -535,9 +554,6 @@ func validCodexSkillMetadataNode(node *yaml.Node) bool {
 		keyNode := derefYAMLAlias(node.Content[i])
 		if keyNode == nil || keyNode.Kind != yaml.ScalarNode {
 			return false
-		}
-		if keyNode.Tag != "!!str" {
-			continue
 		}
 		if keyNode.Value != "short-description" {
 			continue

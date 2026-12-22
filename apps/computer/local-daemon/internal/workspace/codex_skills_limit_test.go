@@ -4499,6 +4499,69 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			wantName:    "scalar-keys",
 			wantDesc:    "ok",
 		},
+		{
+			name:        "custom_tag_on_known_name_key_matches_field",
+			raw:         []byte("---\n!custom name: blocked\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "blocked",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "explicit_null_tag_double_quoted_scalar_keeps_string",
+			raw:         []byte("---\nname: !!null \"blocked\"\ndescription: !!null \"kept\"\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "blocked",
+			wantDesc:    "kept",
+		},
+		{
+			name:        "explicit_null_tag_single_quoted_and_block_scalars_keep_string",
+			raw:         []byte("---\nname: !!null 'blocked'\ndescription: !!null |\n  block kept\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "blocked",
+			wantDesc:    "block kept",
+		},
+		{
+			name:        "explicit_null_tag_plain_tilde_falls_back_to_dir",
+			raw:         []byte("---\nname: !!null ~\ndescription: ok\nmetadata:\n  short-description: !!null null\n---\n"),
+			fallbackDir: "fallback-null",
+			wantName:    "fallback-null",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "explicit_str_tag_null_word_stays_string",
+			raw:         []byte("---\nname: !!str null\ndescription: !!str null\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "null",
+		},
+		{
+			name:        "metadata_explicit_null_tag_blank_or_empty_map_accepted",
+			raw:         []byte("---\nname: meta-null-blank\ndescription: ok\nmetadata: !!null\n---\n"),
+			fallbackDir: "meta-null-blank",
+			wantName:    "meta-null-blank",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "unquoted_at_with_apostrophe_strips_inline_comment",
+			raw:         []byte("---\nname: @agent's tool # version\ndescription: Build @dotnet C# tools # note\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "@agent's tool",
+			wantDesc:    "Build @dotnet C# tools",
+		},
+		{
+			name:        "flow_map_with_inline_colon_retried_as_scalar",
+			raw:         []byte("---\nname: {k: v}\ndescription: {a: b} # note\nmetadata:\n  short-description: [x: y]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{k: v}",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "flow_seq_with_inline_colon_retried_as_scalar",
+			raw:         []byte("---\nname: flow-seq\ndescription: [a: b]\n---\n"),
+			fallbackDir: "flow-seq",
+			wantName:    "flow-seq",
+			wantDesc:    "[a: b]",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -4703,6 +4766,76 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			name:        "unclosed_double_quote_not_requoted",
 			raw:         []byte("---\nname: unclosed\ndescription: \"broken: unclosed\n---\n"),
 			fallbackDir: "unclosed",
+		},
+		{
+			name:        "custom_tag_duplicate_description_key_rejected",
+			raw:         []byte("---\nname: dup-tag-desc\ndescription: first\n!custom description: Extra\n---\n"),
+			fallbackDir: "dup-tag-desc",
+		},
+		{
+			name:        "custom_tag_duplicate_short_description_key_rejected",
+			raw:         []byte("---\nname: dup-tag-short\ndescription: ok\nmetadata:\n  short-description: A\n  !custom short-description: B\n---\n"),
+			fallbackDir: "dup-tag-short",
+		},
+		{
+			name:        "custom_tag_metadata_scalar_rejected",
+			raw:         []byte("---\nname: custom-tag-meta\ndescription: ok\n!custom metadata: old-format\n---\n"),
+			fallbackDir: "custom-tag-meta",
+		},
+		{
+			name:        "name_explicit_null_tag_invalid_plain_scalar_rejected",
+			raw:         []byte("---\nname: !!null invalid\ndescription: ok\n---\n"),
+			fallbackDir: "null-invalid",
+		},
+		{
+			name:        "name_explicit_null_tag_blank_rejected",
+			raw:         []byte("---\nname: !!null\ndescription: ok\n---\n"),
+			fallbackDir: "null-blank",
+		},
+		{
+			name:        "description_explicit_null_tag_invalid_rejected",
+			raw:         []byte("---\nname: desc-null-invalid\ndescription: !!null invalid\n---\n"),
+			fallbackDir: "desc-null-invalid",
+		},
+		{
+			name:        "short_description_explicit_null_tag_invalid_rejected",
+			raw:         []byte("---\nname: short-null-invalid\ndescription: ok\nmetadata:\n  short-description: !!null invalid\n---\n"),
+			fallbackDir: "short-null-invalid",
+		},
+		{
+			name:        "metadata_explicit_null_tag_quoted_empty_rejected",
+			raw:         []byte("---\nname: meta-null-qempty\ndescription: ok\nmetadata: !!null \"\"\n---\n"),
+			fallbackDir: "meta-null-qempty",
+		},
+		{
+			name:        "description_flow_seq_without_colon_still_rejected",
+			raw:         []byte("---\nname: flow-seq-no-colon\ndescription: [one, two]\n---\n"),
+			fallbackDir: "flow-seq-no-colon",
+		},
+		{
+			name:        "description_empty_flow_map_and_seq_still_rejected",
+			raw:         []byte("---\nname: empty-flow\ndescription: {}\n---\n"),
+			fallbackDir: "empty-flow",
+		},
+		{
+			name:        "description_flow_map_with_bad_metadata_still_rejected",
+			raw:         []byte("---\nname: flow-bad-meta\ndescription: {a: b}\nmetadata: old-format\n---\n"),
+			fallbackDir: "flow-bad-meta",
+		},
+		{
+			name:        "description_flow_map_with_flow_metadata_still_rejected",
+			raw:         []byte("---\nname: flow-flow-meta\ndescription: {a: b}\nmetadata: {short-description: ok}\n---\n"),
+			fallbackDir: "flow-flow-meta",
+		},
+		{
+			name:        "description_flow_map_with_compound_key_still_rejected",
+			raw:         []byte("---\nname: flow-compound\ndescription: {a: b}\n[one, two]: legacy\n---\n"),
+			fallbackDir: "flow-compound",
+		},
+		{
+			name:        "description_flow_map_with_duplicate_description_still_rejected",
+			raw:         []byte("---\nname: flow-dup-desc\ndescription: {a: b}\ndescription: ok\n---\n"),
+			fallbackDir: "flow-dup-desc",
 		},
 	}
 
@@ -5412,6 +5545,479 @@ func TestCodexSkillRound10CompoundKeysFallbackNameAndUnquotedScalars(t *testing.
 				}
 				if !extEnabled || enabled != 1 {
 					t.Fatalf("real Codex CLI extEnabled=%v enabled=%d, want true/1", extEnabled, enabled)
+				}
+			}
+		})
+	}
+}
+
+// Round 11 P1-1, P1-2, P1-3, P2: End-to-end and real Codex CLI 0.179.0
+// regression tests for custom-tagged known keys, !!null style semantics,
+// apostrophe/C# inline comments during unquoted retry, and inline-colon flow
+// values ({a: b}, [a: b]) vs non-colon sequences and block mappings.
+func TestCodexSkillRound11YamlTagsNullStyleCommentsAndFlowValues(t *testing.T) {
+	t.Parallel()
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	// P1-1 & P1-2 displacement matrices: invalid custom-tagged duplicates and
+	// plain `!!null invalid` manifests must never displace 256 valid-* skills
+	// across 0 -> 1 -> 256 -> 0 in either custom CODEX_HOME or .agents.
+	invalidDisplacementCases := []struct {
+		name    string
+		content func(skillName string, idx int) []byte
+	}{
+		{
+			name: "P1_1_custom_tag_duplicate_description_and_short_desc",
+			content: func(skillName string, idx int) []byte {
+				if idx%2 == 0 {
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: ok\nmetadata:\n  short-description: A\n  !custom short-description: B\n---\nBody\n", skillName))
+				}
+				return []byte(fmt.Sprintf("---\nname: %s\ndescription: First\n!custom description: Extra\n---\nBody\n", skillName))
+			},
+		},
+		{
+			name: "P1_2_explicit_null_tag_invalid_plain_scalar",
+			content: func(skillName string, idx int) []byte {
+				if idx%2 == 0 {
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: ok\nmetadata:\n  short-description: !!null invalid\n---\nBody\n", skillName))
+				}
+				return []byte("---\nname: !!null invalid\ndescription: Bad null name\n---\nBody\n")
+			},
+		},
+	}
+
+	for _, tc := range invalidDisplacementCases {
+		for _, src := range sources {
+			t.Run(tc.name+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(skillsRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				for i := 1; i <= 256; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid skill")
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				writeInvalid := func(idx int) {
+					t.Helper()
+					name := fmt.Sprintf("aaa-%03d", idx)
+					dir := filepath.Join(skillsRoot, name)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), tc.content(name, idx), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				verifyAll256Valid := func(stage string) CodexProjection {
+					t.Helper()
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+					}
+					if len(discovered) != 256 {
+						t.Fatalf("stage %s DiscoverCodexSkills len = %d, want 256", stage, len(discovered))
+					}
+					for _, sk := range discovered {
+						if !strings.HasPrefix(sk.Name, "valid-") {
+							t.Fatalf("stage %s invalid manifest entered catalog: %+v", stage, sk)
+						}
+					}
+					proj, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+					if err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 256 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 256", stage, sum.LinkCount)
+					}
+					for _, r := range decodeProjectedSkillConfigs(t, target) {
+						if strings.Contains(r.Path, "valid-") || strings.Contains(r.Name, "valid-") {
+							t.Fatalf("stage %s valid skill was displaced into disable rules: %+v", stage, r)
+						}
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						enabledNames := make(map[string]bool, 256)
+						for _, s := range cliSkills {
+							if s.Enabled {
+								if !strings.HasPrefix(s.Name, "valid-") {
+									t.Fatalf("stage %s real Codex CLI enabled unexpected skill: %+v", stage, s)
+								}
+								enabledNames[s.Name] = true
+							}
+						}
+						if len(enabledNames) != 256 {
+							t.Fatalf("stage %s real Codex CLI enabled = %d, want 256", stage, len(enabledNames))
+						}
+					}
+					return proj
+				}
+
+				projBaseline := verifyAll256Valid("0_invalid")
+				writeInvalid(1)
+				verifyAll256Valid("1_invalid")
+				for i := 2; i <= 256; i++ {
+					writeInvalid(i)
+				}
+				verifyAll256Valid("256_invalid")
+				for i := 1; i <= 256; i++ {
+					if err := os.RemoveAll(filepath.Join(skillsRoot, fmt.Sprintf("aaa-%03d", i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				projRecovered := verifyAll256Valid("0_recovered")
+				if projRecovered.SkillDigest != projBaseline.SkillDigest {
+					t.Fatalf("recovered SkillDigest = %q, want baseline %q", projRecovered.SkillDigest, projBaseline.SkillDigest)
+				}
+			})
+		}
+	}
+
+	// P1-1 & P1-2 disable-rule accuracy: `!custom name: blocked` and
+	// `name: !!null "blocked"` (inside an unrelated directory `other-dir`) must
+	// resolve as name="blocked" so codex:blocked / user:blocked keeps them disabled.
+	taggedBlockedCases := []struct {
+		name     string
+		manifest []byte
+	}{
+		{
+			name:     "P1_1_custom_tag_name_blocked",
+			manifest: []byte("---\n!custom name: blocked\ndescription: Custom tagged name\n---\nBody\n"),
+		},
+		{
+			name:     "P1_2_null_tag_quoted_name_blocked",
+			manifest: []byte("---\nname: !!null \"blocked\"\ndescription: Quoted null-tagged name\n---\nBody\n"),
+		},
+	}
+
+	for _, tc := range taggedBlockedCases {
+		for _, src := range sources {
+			t.Run(tc.name+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				ruleName := "codex:blocked"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					ruleName = "user:blocked"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "other-dir")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), tc.manifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %q\nenabled = false\n", ruleName)
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("DiscoverCodexSkills failed: %v", err)
+				}
+				if len(discovered) != 1 || discovered[0].Name != "blocked" || discovered[0].Enabled {
+					t.Fatalf("DiscoverCodexSkills = %+v, want single disabled blocked", discovered)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("PrepareCodexHome failed: %v", err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+					t.Fatalf("projected LinkCount = %d, want 0", sum.LinkCount)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					for _, s := range cliSkills {
+						if s.Enabled {
+							enabled++
+						}
+					}
+					if enabled != 0 {
+						t.Fatalf("real Codex CLI leaked blocked skill as enabled: %+v", cliSkills)
+					}
+				}
+			})
+		}
+	}
+
+	// P1-3: Unquoted retry must not treat embedded apostrophes as quote openers;
+	// adding/removing `# version` on `name: @agent's tool` must keep it disabled
+	// (0 -> 0 -> 0), and `Build @dotnet C# tools # note` must preserve `C#`.
+	for _, src := range sources {
+		t.Run("P1_3/apostrophe_comment_disable_and_csharp_preservation/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			ruleName := "codex:@agent's tool"
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+				ruleName = "user:@agent's tool"
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			toolDir := filepath.Join(skillsRoot, "agent-tool")
+			if err := os.MkdirAll(toolDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			csharpDir := filepath.Join(skillsRoot, "csharp-tool")
+			if err := os.MkdirAll(csharpDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			csharpManifest := []byte("---\nname: csharp-tool\ndescription: Build @dotnet C# tools # note\n---\nBody\n")
+			if err := os.WriteFile(filepath.Join(csharpDir, "SKILL.md"), csharpManifest, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := fmt.Sprintf("[[skills.config]]\nname = %q\nenabled = false\n", ruleName)
+			if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+			stages := []struct {
+				label    string
+				manifest []byte
+			}{
+				{label: "no_comment", manifest: []byte("---\nname: @agent's tool\ndescription: Tool without comment\n---\nBody\n")},
+				{label: "with_comment", manifest: []byte("---\nname: @agent's tool # version\ndescription: Tool with comment\n---\nBody\n")},
+				{label: "comment_removed", manifest: []byte("---\nname: @agent's tool\ndescription: Tool without comment\n---\nBody\n")},
+			}
+			for _, st := range stages {
+				if err := os.WriteFile(filepath.Join(toolDir, "SKILL.md"), st.manifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("stage %s DiscoverCodexSkills failed: %v", st.label, err)
+				}
+				if len(discovered) != 2 {
+					t.Fatalf("stage %s DiscoverCodexSkills len = %d, want 2: %+v", st.label, len(discovered), discovered)
+				}
+				var sawToolDisabled, sawCSharpEnabled bool
+				for _, sk := range discovered {
+					switch sk.Name {
+					case "@agent's tool":
+						if sk.Enabled {
+							t.Fatalf("stage %s @agent's tool was enabled despite disable rule: %+v", st.label, sk)
+						}
+						sawToolDisabled = true
+					case "csharp-tool":
+						if !sk.Enabled || sk.Description != "Build @dotnet C# tools" {
+							t.Fatalf("stage %s csharp-tool = %+v, want enabled desc %q", st.label, sk, "Build @dotnet C# tools")
+						}
+						sawCSharpEnabled = true
+					}
+				}
+				if !sawToolDisabled || !sawCSharpEnabled {
+					t.Fatalf("stage %s sawToolDisabled=%v sawCSharpEnabled=%v, discovered=%+v", st.label, sawToolDisabled, sawCSharpEnabled, discovered)
+				}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("stage %s PrepareCodexHome failed: %v", st.label, err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 1 {
+					t.Fatalf("stage %s projected LinkCount = %d, want 1 (only csharp-tool)", st.label, sum.LinkCount)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					csharpOK := false
+					for _, s := range cliSkills {
+						if s.Name == "@agent's tool" && s.Enabled {
+							t.Fatalf("stage %s real Codex CLI leaked @agent's tool as enabled: %+v", st.label, s)
+						}
+						if s.Enabled {
+							enabled++
+							if s.Name == "csharp-tool" {
+								csharpOK = true
+							}
+						}
+					}
+					if !csharpOK || enabled != 1 {
+						t.Fatalf("stage %s real Codex CLI csharpOK=%v enabled=%d, want true/1", st.label, csharpOK, enabled)
+					}
+				}
+			}
+		})
+	}
+
+	// P2: Single-line flow values containing ": " (`description: {a: b}` and
+	// `description: [a: b]`) succeed at 1 -> 1 and 256 -> 256 with 0 disable
+	// rules, while non-colon flow sequences (`[one, two]`) and multiline block
+	// mappings (`description:\n  a: b`) remain rejected.
+	flowCases := []struct {
+		name      string
+		skillName string
+		wantDesc  string
+		manifest  []byte
+	}{
+		{
+			name:      "flow_map_with_colon",
+			skillName: "flow-map",
+			wantDesc:  "{a: b}",
+			manifest:  []byte("---\nname: flow-map\ndescription: {a: b}\n---\nBody\n"),
+		},
+		{
+			name:      "flow_seq_with_colon",
+			skillName: "flow-seq",
+			wantDesc:  "[a: b]",
+			manifest:  []byte("---\nname: flow-seq\ndescription: [a: b]\n---\nBody\n"),
+		},
+	}
+
+	for _, fc := range flowCases {
+		for _, src := range sources {
+			for _, totalCount := range []int{1, 256} {
+				t.Run(fmt.Sprintf("P2/%s/%s/total_%d", fc.name, src.name, totalCount), func(t *testing.T) {
+					t.Parallel()
+
+					user := t.TempDir()
+					shared := filepath.Join(user, "custom-codex")
+					target := filepath.Join(user, "context")
+					skillsRoot := filepath.Join(shared, "skills")
+					if src.useAgentsRoot {
+						skillsRoot = filepath.Join(user, ".agents", "skills")
+					}
+					if err := os.MkdirAll(shared, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					skillDir := filepath.Join(skillsRoot, fc.skillName)
+					if err := os.MkdirAll(skillDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), fc.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					for i := 1; i < totalCount; i++ {
+						name := fmt.Sprintf("valid-%03d", i)
+						writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion skill")
+					}
+
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("DiscoverCodexSkills failed: %v", err)
+					}
+					if len(discovered) != totalCount {
+						t.Fatalf("DiscoverCodexSkills len = %d, want %d", len(discovered), totalCount)
+					}
+					found := false
+					for _, sk := range discovered {
+						if sk.Name == fc.skillName {
+							found = true
+							if sk.Description != fc.wantDesc || !sk.Enabled {
+								t.Fatalf("%s discovered = %+v, want desc %q enabled=true", fc.skillName, sk, fc.wantDesc)
+							}
+						}
+					}
+					if !found {
+						t.Fatalf("DiscoverCodexSkills missed %s", fc.skillName)
+					}
+
+					opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("PrepareCodexHome failed: %v", err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != totalCount {
+						t.Fatalf("projected LinkCount = %d, want %d", sum.LinkCount, totalCount)
+					}
+					if rules := decodeProjectedSkillConfigs(t, target); len(rules) != 0 {
+						t.Fatalf("%s unexpectedly generated disable rules: %+v", fc.skillName, rules)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						enabled := 0
+						targetEnabled := false
+						for _, s := range cliSkills {
+							if s.Enabled {
+								enabled++
+								if s.Name == fc.skillName {
+									targetEnabled = true
+								}
+							}
+						}
+						if !targetEnabled || enabled != totalCount {
+							t.Fatalf("real Codex CLI targetEnabled=%v enabled=%d, want true/%d", targetEnabled, enabled, totalCount)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	for _, src := range sources {
+		t.Run("P2/non_colon_flow_seq_and_block_map_remain_rejected/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for dirName, content := range map[string][]byte{
+				"seq-no-colon": []byte("---\nname: seq-no-colon\ndescription: [one, two]\n---\nBody\n"),
+				"block-map":    []byte("---\nname: block-map\ndescription:\n  a: b\n---\nBody\n"),
+			} {
+				dir := filepath.Join(skillsRoot, dirName)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			discovered, err := DiscoverCodexSkills(shared, user)
+			if err != nil {
+				t.Fatalf("DiscoverCodexSkills failed: %v", err)
+			}
+			if len(discovered) != 0 {
+				t.Fatalf("DiscoverCodexSkills accepted invalid flow/block descriptions: %+v", discovered)
+			}
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+			if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+				t.Fatalf("PrepareCodexHome failed: %v", err)
+			}
+			if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+				t.Fatalf("projected LinkCount = %d, want 0", sum.LinkCount)
+			}
+			if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+				for _, s := range cliSkills {
+					if s.Enabled {
+						t.Fatalf("real Codex CLI unexpectedly enabled invalid flow/block skill: %+v", s)
+					}
 				}
 			}
 		})
