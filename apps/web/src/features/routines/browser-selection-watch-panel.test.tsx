@@ -10,6 +10,8 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import {
   DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
   formatSelectionWatchRelocateHint,
+  getDistinctSelectableRegions,
+  normalizeSelectionWatchSelector,
   resolveSelectionWatchRelocateGuidance,
   type SelectionWatchPreviewRegion,
 } from "./browser-selection-watch-model";
@@ -256,55 +258,227 @@ describe("BrowserSelectionWatchPanel", () => {
     );
   });
 
-  it("cancels relocate mode on Escape and restores focus to the relocate button", () => {
-    render(
-      <BrowserSelectionWatchPanel onEnableScheduledAutomation={vi.fn()} />,
-    );
+  it("cancels relocate mode on Escape after interactive focus or static panel clicks, ignores IME keyCode 229, and lets inactive Escape bubble", () => {
+    const onParentEscape = vi.fn();
+    const handleDocumentEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onParentEscape();
+    };
+    document.addEventListener("keydown", handleDocumentEscape);
+    try {
+      render(
+        <div>
+          <button data-testid="outside-control" type="button">
+            Outside control
+          </button>
+          <BrowserSelectionWatchPanel onEnableScheduledAutomation={vi.fn()} />
+        </div>,
+      );
 
-    const relocateButton = screen.getByTestId("selection-watch-relocate");
-    const targetButton = screen.getByTestId("selection-watch-target");
+      const relocateButton = screen.getByTestId("selection-watch-relocate");
+      const targetButton = screen.getByTestId("selection-watch-target");
+      const unrelatedRegion = screen.getByTestId("selection-watch-unrelated");
+      const outsideButton = screen.getByTestId("outside-control");
 
-    fireEvent.click(relocateButton);
-    expect(screen.getByRole("status")).toBeVisible();
+      // 1. Inactive Escape bubbles cleanly to outer handlers.
+      targetButton.focus();
+      fireEvent.keyDown(targetButton, { key: "Escape" });
+      expect(onParentEscape).toHaveBeenCalledTimes(1);
 
-    targetButton.focus();
-    expect(document.activeElement).toBe(targetButton);
+      // 2. Escape from a focused control inside the panel cancels relocate mode and does not bubble.
+      fireEvent.click(relocateButton);
+      expect(screen.getByRole("status")).toBeVisible();
+      targetButton.focus();
+      fireEvent.keyDown(targetButton, { key: "Escape" });
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(relocateButton).toHaveAttribute("aria-pressed", "false");
+      expect(document.activeElement).toBe(relocateButton);
+      expect(onParentEscape).toHaveBeenCalledTimes(1);
 
-    fireEvent.keyDown(targetButton, { key: "Escape" });
+      // 3. IME Escape with isComposing=false and keyCode=229 must NOT cancel relocate mode.
+      fireEvent.click(relocateButton);
+      targetButton.focus();
+      fireEvent.keyDown(targetButton, {
+        isComposing: false,
+        key: "Escape",
+        keyCode: 229,
+      });
+      expect(screen.getByRole("status")).toBeVisible();
 
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
-    expect(relocateButton).toHaveAttribute("aria-pressed", "false");
-    expect(document.activeElement).toBe(relocateButton);
+      // 4. Clicking static Release note moves focus to document.body, yet Escape still cancels relocate mode.
+      fireEvent.click(unrelatedRegion);
+      targetButton.blur();
+      expect(document.activeElement).toBe(document.body);
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(relocateButton).toHaveAttribute("aria-pressed", "false");
+      expect(document.activeElement).toBe(relocateButton);
+
+      // 5. Clicking the static hint banner also retains panel-local Escape ownership.
+      fireEvent.click(relocateButton);
+      const hint = screen.getByRole("status");
+      fireEvent.click(hint);
+      relocateButton.blur();
+      expect(document.activeElement).toBe(document.body);
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(relocateButton);
+
+      // 6. Interacting with an outside control relinquishes body-fallback Escape ownership.
+      fireEvent.click(relocateButton);
+      fireEvent.click(outsideButton);
+      outsideButton.focus();
+      fireEvent.keyDown(outsideButton, { key: "Escape" });
+      expect(screen.getByRole("status")).toBeVisible();
+    } finally {
+      document.removeEventListener("keydown", handleDocumentEscape);
+    }
   });
 
-  it("uses multi-region wording only when more than one selectable region exists", async () => {
-    const multiRegions: readonly SelectionWatchPreviewRegion[] = [
-      ...DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
+  it("assigns distinct per-instance DOM IDs and scopes aria-describedby and Escape across simultaneous panels", () => {
+    render(
+      <div>
+        <BrowserSelectionWatchPanel onEnableScheduledAutomation={vi.fn()} />
+        <BrowserSelectionWatchPanel onEnableScheduledAutomation={vi.fn()} />
+      </div>,
+    );
+
+    const panels = screen.getAllByTestId("selection-watch-panel");
+    expect(panels).toHaveLength(2);
+    const panelOne = panels[0]!;
+    const panelTwo = panels[1]!;
+
+    const titleIdOne = panelOne.getAttribute("aria-labelledby");
+    const titleIdTwo = panelTwo.getAttribute("aria-labelledby");
+    expect(titleIdOne).toBeTruthy();
+    expect(titleIdTwo).toBeTruthy();
+    expect(titleIdOne).not.toBe(titleIdTwo);
+
+    const relocateOne = within(panelOne).getByTestId(
+      "selection-watch-relocate",
+    );
+    const relocateTwo = within(panelTwo).getByTestId(
+      "selection-watch-relocate",
+    );
+    expect(relocateOne.id).not.toBe(relocateTwo.id);
+
+    // Panel 1 stays valid (#service-status); Panel 2 becomes invalid (#missing).
+    fireEvent.change(within(panelTwo).getByTestId("selection-watch-selector"), {
+      target: { value: "#missing" },
+    });
+
+    fireEvent.click(relocateOne);
+    fireEvent.click(relocateTwo);
+
+    const hintOne = within(panelOne).getByRole("status");
+    const hintTwo = within(panelTwo).getByRole("status");
+    expect(hintOne.id).not.toBe(hintTwo.id);
+
+    const targetOne = within(panelOne).getByTestId("selection-watch-target");
+    const targetTwo = within(panelTwo).getByTestId("selection-watch-target");
+    expect(targetOne).toHaveAttribute("aria-describedby", hintOne.id);
+    expect(targetTwo).toHaveAttribute("aria-describedby", hintTwo.id);
+    expect(
+      document.getElementById(targetOne.getAttribute("aria-describedby")!),
+    ).toBe(hintOne);
+    expect(
+      document.getElementById(targetTwo.getAttribute("aria-describedby")!),
+    ).toBe(hintTwo);
+    expect(hintOne).toHaveTextContent(/only offers Service status/u);
+    expect(hintTwo).toHaveTextContent(
+      "Click Service status in the preview to restore the sample selection.",
+    );
+
+    // Clicking static Release note in panel 2 then pressing Escape cancels ONLY panel 2.
+    fireEvent.click(within(panelTwo).getByTestId("selection-watch-unrelated"));
+    relocateTwo.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    expect(within(panelTwo).queryByRole("status")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(relocateTwo);
+    expect(within(panelOne).getByRole("status")).toBeVisible();
+  });
+
+  it("normalizes padded selectors, filters blank entries, deduplicates identical selectable selectors, and keeps CSS ID case sensitivity", async () => {
+    expect(normalizeSelectionWatchSelector("  #service-status  ")).toBe(
+      "#service-status",
+    );
+
+    const duplicateAndBlankRegions: readonly SelectionWatchPreviewRegion[] = [
       {
-        id: "incident-banner",
-        label: "Incident banner",
-        selector: "#incident-banner",
-        currentValue: "No active incidents",
+        id: "status-primary",
+        label: "Service status",
+        selector: "  #service-status  ",
+        currentValue: "Maintenance scheduled",
         selectable: true,
       },
+      {
+        id: "status-duplicate",
+        label: "Duplicate status",
+        selector: "#service-status",
+        currentValue: "Maintenance scheduled",
+        selectable: true,
+      },
+      {
+        id: "blank-entry",
+        label: "Blank region",
+        selector: "   ",
+        currentValue: "Empty",
+        selectable: true,
+      },
+      DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS[1]!,
     ];
 
     expect(
+      getDistinctSelectableRegions(duplicateAndBlankRegions).map(
+        (region) => region.selector,
+      ),
+    ).toEqual(["#service-status"]);
+    expect(
       resolveSelectionWatchRelocateGuidance(
-        DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
+        duplicateAndBlankRegions,
         "#service-status",
       ),
     ).toEqual({ kind: "single-confirm", regionLabel: "Service status" });
     expect(
       resolveSelectionWatchRelocateGuidance(
-        DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
-        "#missing",
+        duplicateAndBlankRegions,
+        " #service-status ",
+      ),
+    ).toEqual({ kind: "single-confirm", regionLabel: "Service status" });
+    expect(
+      resolveSelectionWatchRelocateGuidance(
+        duplicateAndBlankRegions,
+        "#Service-Status",
       ),
     ).toEqual({ kind: "single-restore", regionLabel: "Service status" });
 
+    const blankOnlyRegions: readonly SelectionWatchPreviewRegion[] = [
+      {
+        id: "blank-only",
+        label: "Blank region",
+        selector: "\t  \n",
+        currentValue: "Empty",
+        selectable: true,
+      },
+    ];
+    expect(resolveSelectionWatchRelocateGuidance(blankOnlyRegions, "")).toEqual(
+      { kind: "none" },
+    );
+
+    const multiRegions: readonly SelectionWatchPreviewRegion[] = [
+      ...DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
+      {
+        id: "incident-banner",
+        label: "Incident banner",
+        selector: " #incident-banner ",
+        currentValue: "No active incidents",
+        selectable: true,
+      },
+    ];
+
     const multiSwitch = resolveSelectionWatchRelocateGuidance(
       multiRegions,
-      "#service-status",
+      "#incident-banner",
     );
     const multiSelect = resolveSelectionWatchRelocateGuidance(
       multiRegions,

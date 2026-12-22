@@ -52,18 +52,44 @@ export type SelectionWatchRelocateGuidance =
       readonly kind: "none";
     };
 
+export function normalizeSelectionWatchSelector(selector: string): string {
+  return selector.trim();
+}
+
+export function getDistinctSelectableRegions(
+  regions: readonly SelectionWatchPreviewRegion[],
+): readonly SelectionWatchPreviewRegion[] {
+  const seenSelectors = new Set<string>();
+  const distinct: SelectionWatchPreviewRegion[] = [];
+  for (const region of regions) {
+    if (!region.selectable) continue;
+    const normalized = normalizeSelectionWatchSelector(region.selector);
+    if (!normalized || seenSelectors.has(normalized)) continue;
+    seenSelectors.add(normalized);
+    distinct.push(
+      normalized === region.selector
+        ? region
+        : { ...region, selector: normalized },
+    );
+  }
+  return distinct;
+}
+
 export function resolveSelectionWatchRelocateGuidance(
   regions: readonly SelectionWatchPreviewRegion[],
   activeSelector: string,
 ): SelectionWatchRelocateGuidance {
-  const selectableRegions = regions.filter((region) => region.selectable);
+  const selectableRegions = getDistinctSelectableRegions(regions);
   if (selectableRegions.length === 0) {
     return { kind: "none" };
   }
-  const normalized = activeSelector.trim();
-  const hasSelectedRegion = selectableRegions.some(
-    (region) => region.selector === normalized,
-  );
+  const normalizedActive = normalizeSelectionWatchSelector(activeSelector);
+  const hasSelectedRegion =
+    normalizedActive.length > 0 &&
+    selectableRegions.some(
+      (region) =>
+        normalizeSelectionWatchSelector(region.selector) === normalizedActive,
+    );
   if (selectableRegions.length === 1) {
     const onlyRegion = selectableRegions[0]!;
     return {
