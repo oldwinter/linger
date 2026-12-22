@@ -584,6 +584,72 @@ describe("TeamHub Execution Context store", () => {
     }
   });
 
+  it("Round 4 P2-1: signals onOwnershipNotAcquired on idempotent rev+1 when next_input_sequence advanced and on 409 conflict-reread active", async () => {
+    // Subcase A: TeamHub context.go:573-577 idempotent rev+1 when an input
+    // committed in flight (next_input_sequence 0 -> 1).
+    let ctxA = runtimeContext("suspended");
+    const storeA = await startedStore({
+      getContext: async () => ctxA,
+      setContextResidency: async () => {
+        ctxA = {
+          ...ctxA,
+          state_revision: "2",
+          next_input_sequence: "1",
+          target_residency: "active",
+        };
+        return ctxA;
+      },
+    });
+    try {
+      const updatedRevs: string[] = [];
+      let ownershipDenied = 0;
+      expect(
+        await storeA.setTargetResidency(roomRef, "active", {
+          onUpdatedRevision: (rev) => updatedRevs.push(rev),
+          onOwnershipNotAcquired: () => {
+            ownershipDenied += 1;
+          },
+        }),
+      ).toBe("updated");
+      expect(updatedRevs).toEqual([]);
+      expect(ownershipDenied).toBe(1);
+    } finally {
+      await storeA.close();
+    }
+
+    // Subcase B: 2 concurrent inputs (rev 1 -> 3, next_input_sequence 0 -> 2)
+    // cause 409 conflict and reread adopts already-active residency.
+    let ctxB = runtimeContext("suspended");
+    const storeB = await startedStore({
+      getContext: async () => ctxB,
+      setContextResidency: async () => {
+        ctxB = {
+          ...ctxB,
+          state_revision: "3",
+          next_input_sequence: "2",
+          target_residency: "active",
+        };
+        throw Object.assign(new Error("conflict"), { status: 409 });
+      },
+    });
+    try {
+      const updatedRevs: string[] = [];
+      let ownershipDenied = 0;
+      expect(
+        await storeB.setTargetResidency(roomRef, "active", {
+          onUpdatedRevision: (rev) => updatedRevs.push(rev),
+          onOwnershipNotAcquired: () => {
+            ownershipDenied += 1;
+          },
+        }),
+      ).toBe("updated");
+      expect(updatedRevs).toEqual([]);
+      expect(ownershipDenied).toBe(1);
+    } finally {
+      await storeB.close();
+    }
+  });
+
   it("does not retry active residency 409 on terminal or non-revision conflicts, nor suspended 409", async () => {
     const conflict = Object.assign(new Error("conflict"), { status: 409 });
 

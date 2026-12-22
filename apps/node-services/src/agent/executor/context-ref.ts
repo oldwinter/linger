@@ -286,10 +286,19 @@ export interface SetTargetResidencyOptions {
   readonly expectedRevision?: string;
   /**
    * Invoked synchronously with the exact `state_revision` returned by the
-   * store's CAS write receipt, so callers can pin a rollback write to their
-   * own immutable receipt rather than re-reading mutable store cache.
+   * store's CAS write receipt when this caller genuinely owned the mutation
+   * (no concurrent input advanced `next_input_sequence` and no conflict-reread
+   * adopted an already-active row).
    */
   readonly onUpdatedRevision?: (revision: string) => void;
+  /**
+   * Invoked when an `"active"` residency update succeeded via TeamHub's
+   * idempotent `rev+1` path after a concurrent input advanced
+   * `next_input_sequence`, or via 409 conflict-reread adopting an existing
+   * `"active"` row. Callers (such as background preparation) must treat the
+   * row as owned by concurrent input and must not roll it back to `suspended`.
+   */
+  readonly onOwnershipNotAcquired?: () => void;
 }
 
 export interface ExecutionContextStore {
@@ -297,7 +306,10 @@ export interface ExecutionContextStore {
     ref: ExecutionContextRef,
     initialTargetResidency?: ContextTargetResidency,
   ): Promise<EnsureExecutionContextResult>;
-  get(ref: ExecutionContextRef): Promise<ExecutionContextRecord | null>;
+  get(
+    ref: ExecutionContextRef,
+    signal?: AbortSignal,
+  ): Promise<ExecutionContextRecord | null>;
   list(): Promise<readonly ExecutionContextRecord[]>;
   listByAgent(agentId: string): Promise<readonly ExecutionContextRecord[]>;
   setTargetResidency(
@@ -309,6 +321,16 @@ export interface ExecutionContextStore {
     targetResidency: ContextTargetResidency,
     options?: SetTargetResidencyOptions,
   ): Promise<"updated" | "not_found" | "aborted">;
+  /**
+   * Last authoritative TeamHub `next_input_sequence` observed for `ref`
+   * alongside the store's monotonic observation counter.
+   */
+  observedInputSequence?(ref: ExecutionContextRef):
+    | {
+        readonly nextInputSequence: string;
+        readonly observationSeq: number;
+      }
+    | undefined;
   remove(ref: ExecutionContextRef): Promise<"removed" | "not_found">;
   removeByAgent(agentId: string): Promise<number>;
   evictByAgent?(agentId: string): Promise<number>;

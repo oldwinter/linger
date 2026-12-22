@@ -83,6 +83,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   #observationSequence = 0;
   readonly #observations = new Set<number>();
   readonly #invalidations = new Map<string, number>();
+  readonly #inputSequenceObservedSeq = new Map<string, number>();
   readonly #compactionMutations = new Map<
     string,
     {
@@ -430,6 +431,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     // alone only advance the wire snapshot, not the published Context record.
     if (remembered.target_residency === updated.target_residency) {
       this.#contexts.set(key, updated);
+      this.#inputSequenceObservedSeq.set(key, ++this.#observationSequence);
       return;
     }
     this.#remember(updated, true);
@@ -498,12 +500,34 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     return this.#records.get(encodeExecutionContextRef(ref)) ?? null;
   }
 
-  async get(ref: ExecutionContextRef): Promise<ExecutionContextRecord | null> {
+  observedInputSequence(ref: ExecutionContextRef):
+    | {
+        readonly nextInputSequence: string;
+        readonly observationSeq: number;
+      }
+    | undefined {
+    const key = encodeExecutionContextRef(ref);
+    const context = this.#contexts.get(key);
+    const observationSeq = this.#inputSequenceObservedSeq.get(key);
+    if (context === undefined || observationSeq === undefined) return undefined;
+    return {
+      nextInputSequence: context.next_input_sequence,
+      observationSeq,
+    };
+  }
+
+  async get(
+    ref: ExecutionContextRef,
+    signal?: AbortSignal,
+  ): Promise<ExecutionContextRecord | null> {
     this.#assertOpen();
     const key = encodeExecutionContextRef(ref);
     const observation = this.#beginObservation();
     try {
-      const context = await this.#client.getContext(key);
+      const context =
+        signal !== undefined
+          ? await this.#client.getContext(key, signal)
+          : await this.#client.getContext(key);
       if (this.#closed || !this.#isCurrentObservation(key, observation))
         return this.#records.get(key) ?? null;
       return this.#remember(context, this.#held.has(key), observation);
@@ -565,6 +589,8 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     if (options?.shouldAbort?.()) return "aborted";
     const contextKey = encodeExecutionContextRef(ref);
     if (options?.expectedRevision !== undefined) {
+      const beforeNextInputSequence =
+        this.#contexts.get(contextKey)?.next_input_sequence;
       const observation = this.#beginObservation();
       try {
         if (options.shouldAbort?.()) return "aborted";
@@ -573,7 +599,14 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           expected_revision: options.expectedRevision,
           target_residency: targetResidency,
         });
-        options.onUpdatedRevision?.(updated.state_revision);
+        const inputAdvancedInFlight =
+          beforeNextInputSequence !== undefined &&
+          BigInt(updated.next_input_sequence) > BigInt(beforeNextInputSequence);
+        if (inputAdvancedInFlight) {
+          options.onOwnershipNotAcquired?.();
+        } else {
+          options.onUpdatedRevision?.(updated.state_revision);
+        }
         if (this.#closed) return "updated";
         this.#remember(
           updated,
@@ -592,6 +625,10 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     const maxAttempts = targetResidency === "active" ? 4 : 1;
     let current = await this.get(ref);
     if (options?.shouldAbort?.()) return "aborted";
+    const alreadyAtTargetBeforeWrite =
+      targetResidency === "active" && current?.targetResidency === "active";
+    const initialNextInputSequence =
+      this.#contexts.get(contextKey)?.next_input_sequence;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (options?.shouldAbort?.()) return "aborted";
       if (!current) return "not_found";
@@ -607,7 +644,15 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           expected_revision: revision,
           target_residency: targetResidency,
         });
-        options?.onUpdatedRevision?.(updated.state_revision);
+        const inputAdvancedInFlight =
+          initialNextInputSequence !== undefined &&
+          BigInt(updated.next_input_sequence) >
+            BigInt(initialNextInputSequence);
+        if (alreadyAtTargetBeforeWrite || inputAdvancedInFlight) {
+          options?.onOwnershipNotAcquired?.();
+        } else {
+          options?.onUpdatedRevision?.(updated.state_revision);
+        }
         if (this.#closed) return "updated";
         this.#remember(
           updated,
@@ -638,6 +683,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       const nextContext = this.#contexts.get(contextKey);
       const nextRevision = nextContext?.state_revision;
       if (refreshed.targetResidency === "active") {
+        options?.onOwnershipNotAcquired?.();
         if (!this.#held.has(contextKey) && nextContext !== undefined) {
           this.#remember(nextContext, true);
         }
@@ -735,6 +781,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     this.#held.clear();
     this.#records.clear();
     this.#contexts.clear();
+    this.#inputSequenceObservedSeq.clear();
     this.#compactionMutations.clear();
     this.#listeners.clear();
     this.#unbindListeners.clear();
@@ -815,6 +862,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       remembered.membership_epoch_id !== mergedContext.membership_epoch_id;
     this.#records.set(key, record);
     this.#contexts.set(key, mergedContext);
+    this.#inputSequenceObservedSeq.set(key, ++this.#observationSequence);
     const terminal = mergedContext.terminal_reason !== undefined;
     if (hold && !terminal) this.#held.add(key);
     else this.#held.delete(key);
@@ -873,6 +921,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     this.#held.delete(key);
     this.#invalidate(key);
     this.#compactionMutations.delete(key);
+    this.#inputSequenceObservedSeq.delete(key);
     this.#records.delete(key);
     this.#contexts.delete(key);
   }

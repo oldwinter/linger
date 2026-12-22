@@ -48,6 +48,8 @@ export interface ClaimedLocalRun {
   readonly acceptedAtMonotonicMs?: number;
   /** Earliest TeamHub input `created_at` as epoch ms; absent on old TeamHub. */
   readonly inputReceivedAtMs?: number;
+  /** Highest TeamHub `input.sequence` (positive decimal string) among this Run's inputs. */
+  readonly maxInputSequence?: string;
   readonly cancellationRequested?: boolean;
   /**
    * The Agent's current profile when this Context's Session started under an
@@ -403,6 +405,8 @@ export interface TeamHubContextRuntimeStateOptions {
   readonly onSessionRevisionChanged?: (revision: string) => void;
   /** Called once when this Runtime state port closes. */
   readonly onClose?: () => void;
+  /** Cancels initial getWorkState/getSession reads (e.g. detached reconcile on close). */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -415,7 +419,12 @@ export const createTeamHubContextRuntimeState = async (
   options: TeamHubContextRuntimeStateOptions,
 ): Promise<ContextRuntimeStatePort> => {
   const state = new TeamHubContextRuntimeState(options);
-  await state.initialize();
+  try {
+    await state.initialize(options.signal);
+  } catch (error) {
+    await state.close().catch(() => undefined);
+    throw error;
+  }
   return state;
 };
 
@@ -493,11 +502,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#onSessionRevisionChanged?.(session?.revision ?? "0");
   }
 
-  async initialize(): Promise<void> {
+  async initialize(signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
     const [, session] = await Promise.all([
-      this.#refreshWorkState(),
-      this.#client.getSession(this.#contextKey),
+      this.#refreshWorkState(signal),
+      signal !== undefined
+        ? this.#client.getSession(this.#contextKey, signal)
+        : this.#client.getSession(this.#contextKey),
     ]);
     this.#setSession(session.available ? (session.session ?? null) : null);
   }
@@ -706,6 +717,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : {}),
       acceptedAtMonotonicMs: this.#acceptedAt.get(result.run.run_id),
       inputReceivedAtMs: earliestInputReceivedAtMs(result.run.inputs),
+      ...(maxInputSequence(result.run.inputs) !== undefined
+        ? { maxInputSequence: maxInputSequence(result.run.inputs) }
+        : {}),
       attemptCount: result.run.attempt_count,
       cancellationRequested: result.run.cancellation_requested,
       ...(result.run.profile_update
@@ -762,6 +776,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   async requeueLocalRun(runId: string, signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
+    const revisionAdvanced = this.#trackOwnRevisionAdvance?.();
     const requeueBody = {
       context_key: this.#contextKey,
       epoch: this.#epoch,
@@ -772,6 +787,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     } else {
       await this.#client.requeueRun(requeueBody);
     }
+    revisionAdvanced?.();
     this.#recordQueuedWork();
     this.#appliedWorkStateSeq = ++this.#workStateSeq;
     await this.#refreshWorkState(signal);
@@ -1601,4 +1617,21 @@ export function earliestInputReceivedAtMs(
       earliest = at;
   }
   return earliest;
+}
+
+/** Highest TeamHub `input.sequence` (positive decimal string) among a Run's inputs. */
+export function maxInputSequence(
+  inputs: readonly { readonly sequence?: string }[],
+): string | undefined {
+  let max: bigint | undefined;
+  for (const input of inputs) {
+    if (
+      typeof input.sequence === "string" &&
+      /^[1-9][0-9]*$/u.test(input.sequence)
+    ) {
+      const value = BigInt(input.sequence);
+      if (max === undefined || value > max) max = value;
+    }
+  }
+  return max === undefined ? undefined : max.toString();
 }

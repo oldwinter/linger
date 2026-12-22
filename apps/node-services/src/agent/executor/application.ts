@@ -698,6 +698,7 @@ export const createAgentManagerApplication = (
                   onClose: revisionBinding.release,
                 }
               : {}),
+            ...(input.signal ? { signal: input.signal } : {}),
           });
         }
       : stateBackend.runtimeStateFactory;

@@ -118,6 +118,8 @@ export interface RuntimeStatusOpenInput {
     RuntimeStatusUpdate,
     { readonly type: "status.changed" }
   >;
+  /** Cancels in-flight openStatus / initial publish calls (e.g. on registry close). */
+  readonly signal?: AbortSignal;
 }
 
 export interface RuntimeStatusPublisher {
@@ -143,7 +145,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
   }
 
   async open(input: RuntimeStatusOpenInput): Promise<RuntimeStatusSession> {
-    if (this.#closed) return NOOP_SESSION;
+    if (this.#closed || input.signal?.aborted) return NOOP_SESSION;
     if (!input.executionId.trim()) {
       this.#log("warn", "runtime_status.invalid_open", {
         executionId: input.executionId,
@@ -160,7 +162,10 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
     };
     let result: OpenStatusResult;
     try {
-      result = await this.#options.client.openStatus(baseRequest);
+      result =
+        input.signal !== undefined
+          ? await this.#options.client.openStatus(baseRequest, input.signal)
+          : await this.#options.client.openStatus(baseRequest);
     } catch (error) {
       if (
         baseRequest.initial_source_ids.length === 0 &&
@@ -170,10 +175,12 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       }
       throw error;
     }
-    if (!result?.opened) return NOOP_SESSION;
+    if (!result?.opened || this.#closed || input.signal?.aborted) {
+      return NOOP_SESSION;
+    }
 
     const session = new TeamHubRuntimeStatusSession((updates, reconcile) =>
-      this.#publish(input.executionId, updates, reconcile),
+      this.#publish(input.executionId, updates, reconcile, input.signal),
     );
     const { initialStatus } = input;
     const isBareQueued =
@@ -199,8 +206,9 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
     executionId: string,
     updates: readonly RuntimeStatusUpdate[],
     reconcileRevocation?: ReconcileRevocation,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (this.#closed) return;
+    if (this.#closed || signal?.aborted) return;
     const batchId = randomUUID().replaceAll("-", "");
     const events: OfferedEvent[] = [];
     for (const [index, update] of updates.entries()) {
@@ -218,21 +226,28 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         });
       }
     }
-    await this.#offer(executionId, events, reconcileRevocation);
+    await this.#offer(executionId, events, reconcileRevocation, signal);
   }
 
   async #offer(
     executionId: string,
     events: OfferedEvent[],
     isRunRevoked?: ReconcileRevocation,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (events.length === 0) return;
+    if (events.length === 0 || signal?.aborted) return;
+    const batch = {
+      local_run_id: executionId,
+      events,
+    };
     try {
-      await this.#options.client.offerPresentationEvents({
-        local_run_id: executionId,
-        events,
-      });
+      if (signal !== undefined) {
+        await this.#options.client.offerPresentationEvents(batch, signal);
+      } else {
+        await this.#options.client.offerPresentationEvents(batch);
+      }
     } catch (error) {
+      if (signal?.aborted) throw error;
       const conflict = presentationConflict(error);
       if (
         conflict === "legacy" &&
@@ -255,8 +270,13 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         // Each offer commits atomically. Preserve command identities and order
         // so a successful start is visible when its update or finish is retried.
         const mid = Math.floor(events.length / 2);
-        await this.#offer(executionId, events.slice(0, mid), isRunRevoked);
-        await this.#offer(executionId, events.slice(mid), isRunRevoked);
+        await this.#offer(
+          executionId,
+          events.slice(0, mid),
+          isRunRevoked,
+          signal,
+        );
+        await this.#offer(executionId, events.slice(mid), isRunRevoked, signal);
         return;
       }
       const hasLegacyIncompatibleEvent = events.some(
