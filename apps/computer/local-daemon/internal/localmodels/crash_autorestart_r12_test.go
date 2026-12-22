@@ -67,7 +67,8 @@ func TestR12LegacyJoinConsistent(t *testing.T) {
 	id := "fake/Alpha"
 	owner, join := make(chan error, 1), make(chan error, 1)
 	go func() { owner <- b.LoadModel(ctx, id) }()
-	for range 2 {
+	// Sole-tracker architecture: exactly one shared status poll is held.
+	for range 1 {
 		select {
 		case <-status:
 		case <-ctx.Done():
@@ -260,7 +261,8 @@ func TestR12StopDuringUnsupportedIsTypedCancellation(t *testing.T) {
 	})}
 	owner := make(chan error, 1)
 	go func() { owner <- b.LoadModel(ctx, id) }()
-	for range 2 {
+	// Sole-tracker architecture: exactly one shared status poll is held.
+	for range 1 {
 		select {
 		case <-blocked:
 		case <-ctx.Done():

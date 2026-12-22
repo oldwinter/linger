@@ -505,6 +505,7 @@ var (
 	errOMLXGenerationChanged = errors.New("omlx process generation changed")
 	errOMLXStatusUnsupported = errors.New("omlx status endpoint unsupported")
 	errOMLXProcessExited     = errors.New("omlx process exited")
+	errOMLXBackendClosed     = errors.New("omlx backend closed")
 )
 
 // asyncBindingCtxKey carries the caller's binding slot in LoadModel ctx.
@@ -619,6 +620,12 @@ type OMLXBackend struct {
 	lastHost     *wire.LocalModelHost
 	lastPools    []wire.LocalModelPool
 	restartFence func(reason string) (func(), error)
+	// shutdownCh is the backend-lifetime cancellation signal: Close
+	// closes it in ALL modes (managed and BaseURL-only attached), so
+	// trackers and waiters stop polling/POSTing even when there is no
+	// child process exit channel to observe.
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -658,6 +665,7 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		telemetry:          telemetryClient,
 		now:                nowFunc,
 		servedModels:       make(map[string]string),
+		shutdownCh:         make(chan struct{}),
 		configModelTypes:   make(map[string]string),
 		pinnedModels:       make(map[string]bool),
 		attemptedPinModels: make(map[string]bool),
@@ -920,11 +928,40 @@ func (b *OMLXBackend) revokeRuntimeDescriptorOnStop() {
 	}
 }
 
-// Close stops any supervised oMLX process cleanly.
+// backendShutdownCh returns the backend-lifetime shutdown channel
+// (nil for literal-constructed backends that never initialized it).
+func (b *OMLXBackend) backendShutdownCh() chan struct{} {
+	if b == nil {
+		return nil
+	}
+	return b.shutdownCh
+}
+
+func (b *OMLXBackend) backendClosedLocked() bool {
+	if b.shutdownCh == nil {
+		return false
+	}
+	select {
+	case <-b.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close stops any supervised oMLX process cleanly and cancels the
+// backend-lifetime shutdown signal in ALL modes (managed and attached),
+// waking every tracker/waiter so a closed backend never polls or POSTs
+// against its server again.
 func (b *OMLXBackend) Close(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
+	b.shutdownOnce.Do(func() {
+		if b.shutdownCh != nil {
+			close(b.shutdownCh)
+		}
+	})
 	b.telemetry.ResetStallDetector()
 	return b.Stop(ctx)
 }
@@ -1107,6 +1144,53 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 		}
 	}
 	return defaultOMLXUnloadDrainTimeout
+}
+
+// awaitAsyncResult waits for the sole settlement tracker's published
+// result on op, honoring this caller's context deadline, the load
+// timeout, child exit, and backend shutdown. Termination (deliberate
+// stop, generation change, child exit, backend Close) takes precedence
+// over both loaded and unsupported results.
+func (b *OMLXBackend) awaitAsyncResult(ctx context.Context, op *omlxAsyncLoadOp) error {
+	timer := time.NewTimer(defaultOMLXLoadTimeout)
+	defer timer.Stop()
+	select {
+	case <-op.reported:
+		b.mu.Lock()
+		loadedCurrent := op.loaded && b.asyncOpStillCurrentLocked(op)
+		unsupportedOp := op.unsupported
+		b.mu.Unlock()
+		if loadedCurrent {
+			return nil
+		}
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			return cause
+		}
+		if unsupportedOp {
+			return errOMLXStatusUnsupported
+		}
+		return errors.New("omlx async load did not complete")
+	case <-op.exited:
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			return cause
+		}
+		return errors.New("omlx process exited while waiting for model state")
+	case <-b.backendShutdownCh():
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			return cause
+		}
+		return errOMLXBackendClosed
+	case <-timer.C:
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			return cause
+		}
+		return errors.New("omlx load timed out waiting for model to become loaded")
+	case <-ctx.Done():
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			return cause
+		}
+		return ctx.Err()
+	}
 }
 
 // LoadModel loads a standby oMLX model into unified memory via
@@ -1336,13 +1420,17 @@ func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string)
 // served model. Presence alone NEVER confirms a load: the OpenAI-style
 // listing enumerates the whole catalog regardless of load state, so only
 // an entry that explicitly supplied load state counts — loadedConfirmed
-// requires an explicit loaded state with loaded=true and not loading;
-// idleConfirmed requires an explicit loaded=false and not loading. An
-// ID-only entry (no load state supplied by the wire) is unknown.
-func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) (loadedConfirmed, idleConfirmed bool) {
+// requires an explicit loaded state with loaded=true and not loading. An
+// ID-only entry (no load state supplied by the wire) is unknown, and an
+// explicit idle entry proves nothing about a queued operation (it may
+// still commit), so it is likewise not a confirmation. readFailed
+// reports a transient read failure (HTTP 5xx, transport, decode): the
+// poll is unresolved and must be retried — never treated as unsupported
+// and never as grounds for destructive cleanup.
+func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) (loadedConfirmed, readFailed bool) {
 	entries, err := b.listLegacyModels(ctx)
 	if err != nil {
-		return false, false
+		return false, true
 	}
 	wireID := normalizeOMLXWireModelID(servedID)
 	for _, entry := range entries {
@@ -1351,10 +1439,7 @@ func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) (lo
 			if !entry.HasLoadState || entry.IsLoading {
 				return false, false
 			}
-			if entry.Loaded {
-				return true, false
-			}
-			return false, true
+			return entry.Loaded, false
 		}
 	}
 	return false, false
@@ -1362,7 +1447,7 @@ func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) (lo
 
 // asyncOpStillCurrentLocked revalidates an operation; caller holds b.mu.
 func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
-	if b.processGeneration != op.gen || b.deliberateStop {
+	if b.processGeneration != op.gen || b.deliberateStop || b.backendClosedLocked() {
 		return false
 	}
 	if op.exited != nil {
@@ -1384,13 +1469,14 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 		defer b.mu.Unlock()
 		b.resolveAsyncOpLocked(op, true, false, true)
 	}
-	// Ownership is NEVER dropped on poll timeouts, missing rows, or an
-	// unsupported result alone: a queued async load may commit at any
-	// later time. Ownership is released only on confirmed terminal
-	// loaded, on an explicitly idle legacy state confirmed after a
-	// bounded generation-checked cancellation unload, or on process
-	// termination (deliberate stop / replacement / child exit = the
-	// queued operation can never commit on the original process).
+	// Ownership is NEVER dropped on poll timeouts, missing rows, an
+	// unsupported result, a transient legacy read failure, or a plain
+	// idle observation: a queued async load may commit at any later
+	// time, and neither an idle report nor a best-effort unload POST
+	// proves cancellation. Ownership is released only on confirmed
+	// terminal loaded or on process/backend termination (deliberate
+	// stop / replacement / child exit / backend Close = the queued
+	// operation can never commit on the original epoch).
 	ticker := time.NewTicker(defaultOMLXLoadPollInterval)
 	defer ticker.Stop()
 	exitedCh := op.exited
@@ -1412,7 +1498,7 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 			}
 			// Keep pollCtx alive through the legacy GET; cancel only
 			// after the whole poll completes.
-			legacyLoaded, legacyIdle := b.legacyModelState(pollCtx, op.served)
+			legacyLoaded, legacyFailed := b.legacyModelState(pollCtx, op.served)
 			cancel()
 			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
 				b.publishAsyncResult(op, false, false)
@@ -1422,19 +1508,25 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 				resolveLoaded()
 				return
 			}
-			// Publish the unsupported result to callers but RETAIN
-			// ownership: the queued load may still commit, so unload
-			// must refuse success and duplicate admissions stay
-			// blocked until a terminal signal or child exit.
-			b.publishAsyncResult(op, false, true)
-			if !cancelAttempted {
-				cancelAttempted = true
-				b.postModelUnloadBounded(op)
-			}
-			if legacyIdle {
-				// Explicit idle state after the cancellation attempt:
-				// the queued work is confirmed not loaded.
-				return
+			if legacyFailed {
+				// Transient legacy read failure (HTTP 5xx, transport,
+				// decode): unresolved. Keep polling — never publish
+				// unsupported and never issue a destructive
+				// cancellation unload on a transient read failure.
+			} else {
+				// Dual-unsupported with a readable legacy listing and
+				// no confirmed load: publish the unsupported result
+				// to callers but RETAIN ownership. The queued load
+				// may still commit, so unload must refuse success
+				// and duplicate admissions stay blocked until a
+				// terminal signal or termination. One bounded
+				// generation-checked cancellation unload is
+				// attempted; its outcome never releases ownership.
+				b.publishAsyncResult(op, false, true)
+				if !cancelAttempted {
+					cancelAttempted = true
+					b.postModelUnloadBounded(op)
+				}
 			}
 		} else {
 			cancel()
@@ -1443,20 +1535,20 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 				return
 			}
 		}
-		// Missing, not-yet-loaded, or unsupported-unconfirmed: still
-		// unresolved. Keep ownership and poll again.
-		if exitedCh != nil {
-			select {
-			case <-exitedCh:
-				// Original child exited (unexpectedly or deliberately):
-				// the queued operation can never commit on it. Settle
-				// immediately and release ownership.
-				b.publishAsyncResult(op, false, false)
-				return
-			case <-ticker.C:
-			}
-		} else {
-			<-ticker.C
+		// Missing, not-yet-loaded, transient, or unsupported-
+		// unconfirmed: still unresolved. Keep ownership and poll
+		// again, waking immediately on child exit or backend shutdown.
+		select {
+		case <-exitedCh:
+			// Original child exited (unexpectedly or deliberately):
+			// the queued operation can never commit on it. Settle
+			// immediately and release ownership.
+			b.publishAsyncResult(op, false, false)
+			return
+		case <-b.backendShutdownCh():
+			b.publishAsyncResult(op, false, false)
+			return
+		case <-ticker.C:
 		}
 	}
 }
@@ -1627,8 +1719,27 @@ func (b *OMLXBackend) terminationCause(expectGen uint64, exited chan struct{}) e
 	if b == nil {
 		return nil
 	}
-	if cause := b.cancellationCause(expectGen); cause != nil {
-		return cause
+	b.mu.Lock()
+	if strings.TrimSpace(b.cfg.BinaryPath) != "" {
+		if b.deliberateStop {
+			b.mu.Unlock()
+			return errOMLXDeliberateStop
+		}
+		if b.processGeneration != expectGen {
+			b.mu.Unlock()
+			return errOMLXGenerationChanged
+		}
+	} else if b.processGeneration != expectGen {
+		// Attached mode has no child process, but Stop/Close still
+		// advance the generation: a mismatch means the operation's
+		// backend epoch ended.
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
+	}
+	closed := b.backendClosedLocked()
+	b.mu.Unlock()
+	if closed {
+		return errOMLXBackendClosed
 	}
 	if exitedClosed(exited) {
 		return errOMLXProcessExited
@@ -1732,6 +1843,10 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 // requireGen) fail before any POST. The returned done func unregisters.
 func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64, requireGen bool) (context.Context, func(), error) {
 	b.mu.Lock()
+	if b.backendClosedLocked() {
+		b.mu.Unlock()
+		return nil, nil, errOMLXBackendClosed
+	}
 	if strings.TrimSpace(b.cfg.BinaryPath) != "" {
 		if b.deliberateStop {
 			b.mu.Unlock()
@@ -1789,32 +1904,13 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	op, joined := b.admitAsyncLoad(ctx, served)
 	if joined {
 		// Joiners consume the ONE validated result published by the
-		// settlement tracker (reported), independent of this caller's
-		// context lifetime; process termination takes precedence over
-		// both loaded and unsupported results at join time.
-		select {
-		case <-op.reported:
-			b.mu.Lock()
-			loadedCurrent := op.loaded && b.asyncOpStillCurrentLocked(op)
-			unsupportedOp := op.unsupported
-			b.mu.Unlock()
-			if loadedCurrent {
-				b.setCachedEmbeddingState(served, "loaded")
-				return nil
-			}
-			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-				return cause
-			}
-			if unsupportedOp {
-				return errOMLXStatusUnsupported
-			}
-			return errors.New("omlx async load did not complete")
-		case <-ctx.Done():
-			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-				return cause
-			}
-			return ctx.Err()
+		// sole settlement tracker, independent of this caller's
+		// context lifetime; termination takes precedence at join time.
+		if err := b.awaitAsyncResult(ctx, op); err != nil {
+			return err
 		}
+		b.setCachedEmbeddingState(served, "loaded")
+		return nil
 	}
 
 	b.mu.Lock()
@@ -1873,7 +1969,12 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// settlement. The tracker confirms terminal completion; unload
 		// paths wait for it before corrective unload.
 		b.acceptAsyncLoad(op)
-		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true, op.gen, op.exited); err != nil {
+		// The tracker is the SOLE poller/validator for HTTP 202: the
+		// owner awaits the same published result as joiners (honoring
+		// its own ctx deadline and termination checks) instead of
+		// running an independent poll that could disagree with — or
+		// be undone by — the tracker's delayed validation.
+		if err := b.awaitAsyncResult(ctx, op); err != nil {
 			return err
 		}
 		b.setCachedEmbeddingState(served, "loaded")
@@ -1959,6 +2060,12 @@ func (b *OMLXBackend) postModelUnloadBounded(op *omlxAsyncLoadOp) {
 	if op == nil {
 		return
 	}
+	// Generation and backend-shutdown are rechecked under b.mu before
+	// EVERY POST (admin and fallback), in managed and attached modes
+	// alike: a closed or replaced backend never POSTs.
+	if b.terminationCause(op.gen, op.exited) != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	escaped := url.PathEscape(op.served)
@@ -1969,6 +2076,9 @@ func (b *OMLXBackend) postModelUnloadBounded(op *omlxAsyncLoadOp) {
 	statusCode, err := b.postModelLifecycle(reqCtx, b.client, b.baseURL+"/admin/api/models/"+escaped+"/unload")
 	reqDone()
 	if err != nil || (statusCode != http.StatusUnauthorized && statusCode != http.StatusNotFound) {
+		return
+	}
+	if b.terminationCause(op.gen, op.exited) != nil {
 		return
 	}
 	reqCtx, reqDone, guardErr = b.beginManagedRequest(ctx, op.gen, true)
@@ -2014,13 +2124,20 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	if served == "" {
 		return errors.New("omlx unload requires a model ID")
 	}
+	// Termination/generation on the ORIGINAL binding is checked FIRST,
+	// before any model-ID lookup: a stale bound unload (e.g. gen 2 after
+	// the replacement gen 4 accepted a fresh load) fails immediately
+	// instead of waiting on the replacement's operation.
+	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
+		return cause
+	}
 	// An accepted async load owns the model until terminal settlement:
 	// unload must not race its queued completion. Wait for the published
 	// caller-visible result first, then require OWNERSHIP release: an
 	// unsupported-published operation retains ownership (its queued load
 	// may still commit), so the unload refuses success instead of
 	// acknowledging an idle state the queued load can still undo.
-	if err := b.waitAsyncOwnershipReleased(ctx, modelID, expectGen); err != nil {
+	if err := b.waitAsyncOwnershipReleased(ctx, modelID, expectGen, exitedAtEntry); err != nil {
 		return err
 	}
 	if cause := b.cancellationCause(expectGen); cause != nil {
@@ -2084,20 +2201,40 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 // the unload refuses with an unconfirmed error rather than POSTing
 // success the queued load could undo. A replacement generation's pending
 // operation fails the generation check instead.
-func (b *OMLXBackend) waitAsyncOwnershipReleased(ctx context.Context, modelID string, expectGen uint64) error {
+func (b *OMLXBackend) waitAsyncOwnershipReleased(ctx context.Context, modelID string, expectGen uint64, expectExited chan struct{}) error {
+	// Compare generations under b.mu BEFORE waiting on reported: if the
+	// currently admitted operation belongs to a different generation
+	// than the caller's original binding, fail typed immediately.
 	b.mu.Lock()
 	op := b.lookupAsyncLoadLocked(modelID)
+	if op != nil && expectGen != 0 && op.gen != expectGen {
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
+	}
 	b.mu.Unlock()
 	if op == nil {
 		return nil
 	}
 	select {
 	case <-op.reported:
+	case <-expectExited:
+		if cause := b.terminationCause(expectGen, expectExited); cause != nil {
+			return cause
+		}
+		return errOMLXGenerationChanged
+	case <-b.backendShutdownCh():
+		if cause := b.terminationCause(expectGen, expectExited); cause != nil {
+			return cause
+		}
+		return errOMLXBackendClosed
 	case <-ctx.Done():
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+		if cause := b.terminationCause(expectGen, expectExited); cause != nil {
 			return cause
 		}
 		return ctx.Err()
+	}
+	if cause := b.terminationCause(expectGen, expectExited); cause != nil {
+		return cause
 	}
 	select {
 	case <-op.done:
@@ -2146,13 +2283,17 @@ func (b *OMLXBackend) waitModelLoadedState(
 			// legacy load state where available; otherwise surface
 			// unsupported explicitly — never falsely succeed. Presence
 			// in the legacy catalog alone never confirms anything.
-			loadedConfirmed, idleConfirmed := b.legacyModelState(waitCtx, servedID)
+			loadedConfirmed, readFailed := b.legacyModelState(waitCtx, servedID)
 			if loadedConfirmed {
 				return wantLoaded, false
 			}
-			if idleConfirmed {
-				return !wantLoaded, false
+			if readFailed {
+				// Transient legacy failure: unresolved, keep polling.
+				return false, false
 			}
+			// A readable legacy listing without a confirmed load —
+			// including an explicit idle row — never settles here:
+			// a queued operation may still commit.
 			return false, true
 		}
 		if !found {

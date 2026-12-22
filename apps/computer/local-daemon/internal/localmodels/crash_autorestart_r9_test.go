@@ -66,7 +66,8 @@ func TestR9ChildExitsDuringAcceptedPoll(t *testing.T) {
 			done <- "success"
 		}
 	}()
-	for i := 0; i < 2; i++ {
+	// Sole-tracker architecture: exactly one shared poll is held.
+	for i := 0; i < 1; i++ {
 		select {
 		case <-gate.notify:
 		case <-time.After(5 * time.Second):
