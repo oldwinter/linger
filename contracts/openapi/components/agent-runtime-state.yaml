@@ -633,6 +633,15 @@ components:
             When true, atomically sets target_residency=suspended in the same
             transaction only if zero waiting Runs and zero unsettled steers
             remain.
+        max_input_sequence:
+          $ref: "#/components/schemas/AgentRuntimeInt64"
+          description: >-
+            Optional authoritative upper bound on input_sequence (captured from
+            work-state). When set, only queued Runs whose inputs all satisfy
+            input_sequence <= max_input_sequence and steering groups whose
+            inputs all satisfy input_sequence <= max_input_sequence are
+            eligible, keeping fixed-batch settlement idempotent across lock
+            waits and HTTP replays.
     FailUnavailableWaitingAgentContextWorkResult:
       type: object
       additionalProperties: false
@@ -662,6 +671,14 @@ components:
             Earliest server timestamp when a still-waiting queued Run or
             unsettled steering group will satisfy min_wait_ms, when remaining
             work exists and no Run is running.
+        retry_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Server-computed relative delay in milliseconds until the earliest
+            remaining waiting Run or steering group satisfies min_wait_ms,
+            avoiding cross-host clock skew.
         suspended:
           type: boolean
         context:
@@ -1344,6 +1361,11 @@ components:
             or a native question's answer assigned to the Run that asked it.
           items:
             $ref: "#/components/schemas/StoredAgentRuntimeInput"
+        max_input_sequence:
+          $ref: "#/components/schemas/AgentRuntimeInt64"
+          description: >-
+            Authoritative maximum input_sequence across claimable queued Runs
+            and unsettled steering inputs for this Context (0 when empty).
     AgentRuntimeWaitingContexts:
       type: object
       additionalProperties: false

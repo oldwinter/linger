@@ -2798,7 +2798,8 @@ SELECT run.run_id,
        greatest(
            run.created_at,
            coalesce(max(input.created_at), run.created_at)
-       )::timestamptz AS latest_input_at
+       )::timestamptz AS latest_input_at,
+       coalesce(max(input.input_sequence), 0)::bigint AS max_input_sequence
 FROM agent_local_runs run
 LEFT JOIN agent_local_run_inputs relation
   ON relation.run_id=run.run_id
@@ -2819,13 +2820,14 @@ type ListAgentLocalRunFreshnessByRunIDsParams struct {
 }
 
 type ListAgentLocalRunFreshnessByRunIDsRow struct {
-	RunID         string             `json:"run_id"`
-	LatestInputAt pgtype.Timestamptz `json:"latest_input_at"`
+	RunID            string             `json:"run_id"`
+	LatestInputAt    pgtype.Timestamptz `json:"latest_input_at"`
+	MaxInputSequence int64              `json:"max_input_sequence"`
 }
 
-// Computes the newest input timestamp for each locked queued Run (including
-// inputs coalesced by place_agent_inbox_input) so fresh messages are never
-// failed alongside an older batch.
+// Computes the newest input timestamp and highest input_sequence for each
+// locked queued Run (including inputs coalesced by place_agent_inbox_input) so
+// fresh messages are never failed alongside an older batch.
 func (q *Queries) ListAgentLocalRunFreshnessByRunIDs(ctx context.Context, arg ListAgentLocalRunFreshnessByRunIDsParams) ([]ListAgentLocalRunFreshnessByRunIDsRow, error) {
 	rows, err := q.db.Query(ctx, listAgentLocalRunFreshnessByRunIDs, arg.ContextKey, arg.RunIds)
 	if err != nil {
@@ -2835,7 +2837,7 @@ func (q *Queries) ListAgentLocalRunFreshnessByRunIDs(ctx context.Context, arg Li
 	items := []ListAgentLocalRunFreshnessByRunIDsRow{}
 	for rows.Next() {
 		var i ListAgentLocalRunFreshnessByRunIDsRow
-		if err := rows.Scan(&i.RunID, &i.LatestInputAt); err != nil {
+		if err := rows.Scan(&i.RunID, &i.LatestInputAt, &i.MaxInputSequence); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -3845,6 +3847,49 @@ func (q *Queries) ListPublishedRuntimeActivityIDs(ctx context.Context, arg ListP
 	for rows.Next() {
 		var i ListPublishedRuntimeActivityIDsRow
 		if err := rows.Scan(&i.EventOrdinal, &i.ActivityID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQueuedAgentLocalRunSourceInboxHints = `-- name: ListQueuedAgentLocalRunSourceInboxHints :many
+SELECT input.source_inbox_id,
+       input.payload
+FROM agent_local_runs run
+JOIN agent_local_run_inputs relation
+  ON relation.run_id=run.run_id
+ AND relation.context_key=run.context_key
+JOIN agent_runtime_inputs input
+  ON input.context_key=relation.context_key
+ AND input.input_id=relation.input_id
+WHERE run.context_key=$1::text
+  AND run.status='queued'
+  AND agent_document_run_claimable(run.run_id,run.context_key)
+ORDER BY input.input_sequence
+`
+
+type ListQueuedAgentLocalRunSourceInboxHintsRow struct {
+	SourceInboxID pgtype.Text `json:"source_inbox_id"`
+	Payload       []byte      `json:"payload"`
+}
+
+// Unlocked pre-lock hint read of source inbox metadata for queued Runs of a
+// Context so lockInboxContext pre-locks memberships in canonical lock order.
+func (q *Queries) ListQueuedAgentLocalRunSourceInboxHints(ctx context.Context, contextKey string) ([]ListQueuedAgentLocalRunSourceInboxHintsRow, error) {
+	rows, err := q.db.Query(ctx, listQueuedAgentLocalRunSourceInboxHints, contextKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListQueuedAgentLocalRunSourceInboxHintsRow{}
+	for rows.Next() {
+		var i ListQueuedAgentLocalRunSourceInboxHintsRow
+		if err := rows.Scan(&i.SourceInboxID, &i.Payload); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -5827,7 +5872,8 @@ func (q *Queries) LockOpenAgentExecutionContextsForAgentRevocation(ctx context.C
 
 const lockQueuedAgentLocalRunsForContext = `-- name: LockQueuedAgentLocalRunsForContext :many
 SELECT run.run_id,
-       coalesce(run.status_room_id, '')::text AS status_room_id
+       coalesce(run.status_room_id, '')::text AS status_room_id,
+       coalesce(run.visibility_kind, '')::text AS visibility_kind
 FROM agent_local_runs run
 WHERE run.context_key=$1::text
   AND run.status='queued'
@@ -5837,8 +5883,9 @@ FOR NO KEY UPDATE
 `
 
 type LockQueuedAgentLocalRunsForContextRow struct {
-	RunID        string `json:"run_id"`
-	StatusRoomID string `json:"status_room_id"`
+	RunID          string `json:"run_id"`
+	StatusRoomID   string `json:"status_room_id"`
+	VisibilityKind string `json:"visibility_kind"`
 }
 
 // Locks claimable queued Runs in run_id order so concurrent Inbox coalescing
@@ -5853,7 +5900,7 @@ func (q *Queries) LockQueuedAgentLocalRunsForContext(ctx context.Context, contex
 	items := []LockQueuedAgentLocalRunsForContextRow{}
 	for rows.Next() {
 		var i LockQueuedAgentLocalRunsForContextRow
-		if err := rows.Scan(&i.RunID, &i.StatusRoomID); err != nil {
+		if err := rows.Scan(&i.RunID, &i.StatusRoomID, &i.VisibilityKind); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -5910,6 +5957,39 @@ func (q *Queries) MarkAgentRuntimeLocalComputersOffline(ctx context.Context) ([]
 		return nil, err
 	}
 	return items, nil
+}
+
+const maxWaitingAgentContextInputSequence = `-- name: MaxWaitingAgentContextInputSequence :one
+SELECT greatest(
+    coalesce((
+        SELECT max(input.input_sequence)
+        FROM agent_local_runs run
+        JOIN agent_local_run_inputs relation
+          ON relation.run_id=run.run_id
+         AND relation.context_key=run.context_key
+        JOIN agent_runtime_inputs input
+          ON input.context_key=relation.context_key
+         AND input.input_id=relation.input_id
+        WHERE run.context_key=$1::text
+          AND run.status='queued'
+          AND agent_document_run_claimable(run.run_id,run.context_key)
+    ), 0),
+    coalesce((
+        SELECT max(input.input_sequence)
+        FROM agent_runtime_inputs input
+        WHERE input.context_key=$1::text
+          AND input.status='steering'
+    ), 0)
+)::bigint AS max_input_sequence
+`
+
+// Returns the authoritative maximum input_sequence across claimable queued
+// Runs and unsettled steering inputs for a Context (0 when none wait).
+func (q *Queries) MaxWaitingAgentContextInputSequence(ctx context.Context, contextKey string) (int64, error) {
+	row := q.db.QueryRow(ctx, maxWaitingAgentContextInputSequence, contextKey)
+	var max_input_sequence int64
+	err := row.Scan(&max_input_sequence)
+	return max_input_sequence, err
 }
 
 const nextAgentLocalRunSteerOrdinal = `-- name: NextAgentLocalRunSteerOrdinal :one
@@ -6714,21 +6794,23 @@ all_waiting AS (
 SELECT (
     (SELECT count(*) FROM all_waiting) + (SELECT cnt FROM remaining_running)
 )::bigint AS waiting_count,
-(SELECT min(latest_at) FROM all_waiting)::timestamptz AS earliest_latest_at
+(SELECT min(latest_at) FROM all_waiting)::timestamptz AS earliest_latest_at,
+clock_timestamp()::timestamptz AS now_at
 `
 
 type SummarizeAgentContextWaitingWorkRow struct {
 	WaitingCount     int64              `json:"waiting_count"`
 	EarliestLatestAt pgtype.Timestamptz `json:"earliest_latest_at"`
+	NowAt            pgtype.Timestamptz `json:"now_at"`
 }
 
 // Counts remaining claimable queued Runs, running Runs, and unsettled steering
 // groups for a Context and reports the earliest freshness timestamp among
-// non-running waiting work.
+// non-running waiting work alongside PostgreSQL's own clock_timestamp().
 func (q *Queries) SummarizeAgentContextWaitingWork(ctx context.Context, contextKey string) (SummarizeAgentContextWaitingWorkRow, error) {
 	row := q.db.QueryRow(ctx, summarizeAgentContextWaitingWork, contextKey)
 	var i SummarizeAgentContextWaitingWorkRow
-	err := row.Scan(&i.WaitingCount, &i.EarliestLatestAt)
+	err := row.Scan(&i.WaitingCount, &i.EarliestLatestAt, &i.NowAt)
 	return i, err
 }
 

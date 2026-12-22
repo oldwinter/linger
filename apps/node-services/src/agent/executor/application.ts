@@ -900,6 +900,9 @@ export const createAgentManagerApplication = (
                   ...(result.next_eligible_at
                     ? { nextEligibleAt: result.next_eligible_at }
                     : {}),
+                  ...(result.retry_after_ms !== undefined
+                    ? { retryAfterMs: result.retry_after_ms }
+                    : {}),
                   suspended: result.suspended,
                 };
               } catch (callError) {

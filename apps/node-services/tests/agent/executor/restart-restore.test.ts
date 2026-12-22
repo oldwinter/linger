@@ -889,4 +889,42 @@ describe("restart Context restore orchestration", () => {
     await vi.waitFor(() => expect(deps.restore).toHaveBeenCalledTimes(2));
     expect(subscribers()).toBe(0);
   });
+
+  it("retries immediately without parking when runtime degrades during claim and ready arrives before secondary admit", async () => {
+    let restoreCalls = 0;
+    let admitCalls = 0;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-claim-degrade-recovered-fast")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        // Both initial admit and secondary admit see the runtime as eligible
+        // (ready fired during claim degradation before secondary admit ran).
+        return {
+          status: "eligible",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          // Runtime degrades during claim, then ready fires right before
+          // secondary admit runs.
+          fireReady("computer-1", ["antigravity"]);
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    // Must immediately retry and succeed on the first pass without waiting for a second ready event.
+    expect(restoreCalls).toBe(2);
+    expect(admitCalls).toBe(3);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
 });

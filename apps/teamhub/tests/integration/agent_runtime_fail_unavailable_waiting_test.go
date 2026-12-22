@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"testing"
 	"time"
@@ -254,7 +255,8 @@ func TestFailUnavailableWaitingSettlesOrphanedSteersAndSkipsRunning(t *testing.T
 		t.Fatalf("unexpected orphaned steer settlement: %+v", settled)
 	}
 
-	// Verify the failed steer Run recorded a Room status event and cleared ListWaitingContexts.
+	// Verify the failed steer Run recorded a Room status event, non-NULL visibility_kind,
+	// and Room event projection, and cleared ListWaitingContexts.
 	var statusEventCount int
 	if err := env.pool.QueryRow(t.Context(), `
 		SELECT count(*) FROM agent_runtime_status_events
@@ -264,6 +266,29 @@ func TestFailUnavailableWaitingSettlesOrphanedSteersAndSkipsRunning(t *testing.T
 	}
 	if statusEventCount != 1 {
 		t.Fatalf("expected 1 stopped status event for failed steer Run %s, got %d", settled.FailedRunIDs[0], statusEventCount)
+	}
+	var visibilityKind, statusRoomID string
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT coalesce(visibility_kind, ''), coalesce(status_room_id, '')
+		FROM agent_local_runs
+		WHERE run_id=$1`, settled.FailedRunIDs[0]).Scan(&visibilityKind, &statusRoomID); err != nil {
+		t.Fatal(err)
+	}
+	if visibilityKind != "starting" || statusRoomID != testRuntimeInboxRoom {
+		t.Fatalf("expected steer-converted Run %s visibility_kind=starting status_room_id=%s, got visibility_kind=%q status_room_id=%q",
+			settled.FailedRunIDs[0], testRuntimeInboxRoom, visibilityKind, statusRoomID)
+	}
+	var projectedVisibilityKind string
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT coalesce(payload->'run'->>'visibility_kind', '')
+		FROM room_events
+		WHERE room_id=$1 AND event_type='agent_run.status_changed' AND resource_id=$2
+		ORDER BY room_seq DESC LIMIT 1`, testRuntimeInboxRoom, settled.FailedRunIDs[0]).Scan(&projectedVisibilityKind); err != nil {
+		t.Fatal(err)
+	}
+	if projectedVisibilityKind != "starting" {
+		t.Fatalf("expected room_events projection visibility_kind=starting for steer Run %s, got %q",
+			settled.FailedRunIDs[0], projectedVisibilityKind)
 	}
 
 	afterWaiting, err := env.service.ListWaitingContexts(t.Context())
@@ -295,8 +320,150 @@ func TestFailUnavailableWaitingSettlesOrphanedSteersAndSkipsRunning(t *testing.T
 	if err != nil {
 		t.Fatalf("FailUnavailableWaiting mixed steers: %v", err)
 	}
-	if mixed.SettledSteerCount != 1 || len(mixed.FailedRunIDs) != 0 || mixed.RemainingWaitingCount != 1 || mixed.Suspended || mixed.NextEligibleAt == nil {
-		t.Fatalf("expected old non-inbox steer settled and fresh steer preserved: %+v", mixed)
+	if mixed.SettledSteerCount != 1 || len(mixed.FailedRunIDs) != 0 || mixed.RemainingWaitingCount != 1 || mixed.Suspended || mixed.NextEligibleAt == nil || mixed.RetryAfterMs == nil || *mixed.RetryAfterMs <= 0 || *mixed.RetryAfterMs > 600_000 {
+		t.Fatalf("expected old non-inbox steer settled and fresh steer preserved with server retry_after_ms: %+v", mixed)
+	}
+}
+
+func TestFailUnavailableWaitingMaxInputSequenceLockCoalesceAndReplay(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRuntimeStateTestEnv(t)
+	useAllActionableRuntimeAgent(t, env)
+
+	// 1) Enqueue message A and capture authoritative max_input_sequence from service.
+	runA := queueRuntimeInboxMessage(t, env, "seq-lock-msg-a", "1", "msg A", true)
+	seqA, err := env.service.MaxWaitingInputSequence(t.Context(), env.contextKey)
+	if err != nil || seqA <= 0 {
+		t.Fatalf("MaxWaitingInputSequence(A): seq=%d err=%v", seqA, err)
+	}
+
+	// Start a concurrent transaction that coalesces message B into Run A (seqB > seqA)
+	// and holds its row lock for 30ms while FailUnavailableWaiting(min_wait_ms=0, max_input_sequence=seqA) runs.
+	tx, err := env.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	if _, err := tx.Exec(t.Context(), `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments)
+		VALUES('seq-lock-msg-b','tenant_acme',$1,'actor_acme_alice','msg B','[{"type":"text","content":"msg B"}]'::jsonb)
+	`, testRuntimeInboxRoom); err != nil {
+		t.Fatalf("tx insert msg B: %v", err)
+	}
+	if _, err := tx.Exec(t.Context(), `
+		SELECT queue_agent_inbox_notification($1,$2,'tenant_acme','seq-lock-msg-b',2,true)
+	`, env.contextKey, "room:"+testRuntimeInboxRoom); err != nil {
+		t.Fatalf("tx coalesce msg B: %v", err)
+	}
+
+	type callOutcome struct {
+		res agentruntimestate.FailUnavailableWaitingResult
+		err error
+	}
+	doneCh := make(chan callOutcome, 1)
+	go func() {
+		res, callErr := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+			ContextKey:       env.contextKey,
+			Epoch:            env.epoch,
+			MinWaitMs:        0,
+			Error:            "Runtime authentication required",
+			Failure:          json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+			SuspendIfEmpty:   true,
+			MaxInputSequence: &seqA,
+		})
+		doneCh <- callOutcome{res: res, err: callErr}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatalf("commit msg B tx: %v", err)
+	}
+	outcome := <-doneCh
+	if outcome.err != nil {
+		t.Fatalf("FailUnavailableWaiting after lock wait: %v", outcome.err)
+	}
+	if len(outcome.res.FailedRunIDs) != 0 || outcome.res.RemainingWaitingCount != 1 || outcome.res.Suspended {
+		t.Fatalf("coalesced fresh message B must protect Run A+B under max_input_sequence=%d: %+v", seqA, outcome.res)
+	}
+
+	// Verify Run A+B is still queued and zero stopped events were written.
+	var statusAfterLock string
+	if err := env.pool.QueryRow(t.Context(), `SELECT status FROM agent_local_runs WHERE run_id=$1`, runA.RunID).Scan(&statusAfterLock); err != nil {
+		t.Fatal(err)
+	}
+	if statusAfterLock != "queued" {
+		t.Fatalf("expected Run A+B to stay queued after lock wait, got %q", statusAfterLock)
+	}
+	var stoppedCount int
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT count(*) FROM agent_runtime_status_events
+		WHERE local_run_id=$1 AND event_type='status.changed' AND payload->>'status'='stopped'`, runA.RunID).Scan(&stoppedCount); err != nil {
+		t.Fatal(err)
+	}
+	if stoppedCount != 0 {
+		t.Fatalf("expected 0 stopped events for protected coalesced Run, got %d", stoppedCount)
+	}
+
+	// 2) Capture updated boundary seqAB, commit failure of Run A+B, enqueue fresh Run C after 20ms,
+	//    and replay the EXACT same request (min_wait_ms=0, max_input_sequence=seqAB).
+	seqAB, err := env.service.MaxWaitingInputSequence(t.Context(), env.contextKey)
+	if err != nil || seqAB <= seqA {
+		t.Fatalf("MaxWaitingInputSequence(AB): seqAB=%d seqA=%d err=%v", seqAB, seqA, err)
+	}
+	firstCommit, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:       env.contextKey,
+		Epoch:            env.epoch,
+		MinWaitMs:        0,
+		Error:            "Runtime authentication required",
+		Failure:          json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:   false,
+		MaxInputSequence: &seqAB,
+	})
+	if err != nil {
+		t.Fatalf("commit Run A+B failure: %v", err)
+	}
+	if len(firstCommit.FailedRunIDs) != 1 || firstCommit.FailedRunIDs[0] != runA.RunID {
+		t.Fatalf("expected Run A+B failed, got %+v", firstCommit)
+	}
+
+	// Fresh Run C arrives after A+B was committed; replay the exact same request 20ms later.
+	runC := queueRuntimeInboxMessage(t, env, "seq-replay-msg-c", "3", "msg C", true)
+	time.Sleep(20 * time.Millisecond)
+	replayed, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:       env.contextKey,
+		Epoch:            env.epoch,
+		MinWaitMs:        0,
+		Error:            "Runtime authentication required",
+		Failure:          json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:   true,
+		MaxInputSequence: &seqAB,
+	})
+	if err != nil {
+		t.Fatalf("replay FailUnavailableWaiting: %v", err)
+	}
+	if len(replayed.FailedRunIDs) != 0 || replayed.RemainingWaitingCount != 1 || replayed.Suspended {
+		t.Fatalf("replayed request must NEVER kill fresher Run C: %+v", replayed)
+	}
+	var statusC string
+	if err := env.pool.QueryRow(t.Context(), `SELECT status FROM agent_local_runs WHERE run_id=$1`, runC.RunID).Scan(&statusC); err != nil {
+		t.Fatal(err)
+	}
+	if statusC != "queued" {
+		t.Fatalf("expected Run C to stay queued on replay, got %q", statusC)
+	}
+	var stoppedCountA, stoppedCountC int
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT count(*) FROM agent_runtime_status_events
+		WHERE local_run_id=$1 AND event_type='status.changed' AND payload->>'status'='stopped'`, runA.RunID).Scan(&stoppedCountA); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT count(*) FROM agent_runtime_status_events
+		WHERE local_run_id=$1 AND event_type='status.changed' AND payload->>'status'='stopped'`, runC.RunID).Scan(&stoppedCountC); err != nil {
+		t.Fatal(err)
+	}
+	if stoppedCountA != 1 || stoppedCountC != 0 {
+		t.Fatalf("expected stopped counts A=1 C=0 on replay, got A=%d C=%d", stoppedCountA, stoppedCountC)
 	}
 }
 
@@ -358,6 +525,100 @@ func TestSetContextResidencyOnlyIfNoWaitingWorkGuardAndHTTPEndpoints(t *testing.
 		SELECT queue_agent_inbox_notification($1,'room:atomic-residency-room','tenant_acme','atomic-inbox-msg',1,true)
 	`, contextKey); err != nil {
 		t.Fatalf("queue inbox message: %v", err)
+	}
+
+	// Verify GET /v0/agent-runtime/work-state exposes authoritative max_input_sequence.
+	status, body = agentRuntimeStateRequest(t, handler, http.MethodGet, "/v0/agent-runtime/work-state?context_key="+url.QueryEscape(contextKey), teamHubInternalToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("get work-state status=%d body=%s", status, body)
+	}
+	var workState teamhubinternal.AgentRuntimeWorkState
+	decode(t, body, &workState)
+	if !workState.HasPendingWork || workState.MaxInputSequence == nil || parsePositiveInt64(t, *workState.MaxInputSequence) <= 0 {
+		t.Fatalf("expected positive max_input_sequence in work-state, got %+v", workState)
+	}
+
+	// Verify strict HTTP 400 validation for omitted / null / negative required fields (P2-3)
+	// while preserving valid zero/false values and leaving the queued Run untouched.
+	invalidPayloads := []map[string]any{
+		{ // missing min_wait_ms
+			"context_key":      contextKey,
+			"epoch":            epoch,
+			"error":            "unavailable",
+			"failure":          testUnavailableFailureJSON,
+			"suspend_if_empty": true,
+		},
+		{ // null min_wait_ms
+			"context_key":      contextKey,
+			"epoch":            epoch,
+			"min_wait_ms":      nil,
+			"error":            "unavailable",
+			"failure":          testUnavailableFailureJSON,
+			"suspend_if_empty": true,
+		},
+		{ // negative min_wait_ms
+			"context_key":      contextKey,
+			"epoch":            epoch,
+			"min_wait_ms":      -1,
+			"error":            "unavailable",
+			"failure":          testUnavailableFailureJSON,
+			"suspend_if_empty": true,
+		},
+		{ // missing suspend_if_empty
+			"context_key": contextKey,
+			"epoch":       epoch,
+			"min_wait_ms": 600_000,
+			"error":       "unavailable",
+			"failure":     testUnavailableFailureJSON,
+		},
+		{ // null suspend_if_empty
+			"context_key":      contextKey,
+			"epoch":            epoch,
+			"min_wait_ms":      600_000,
+			"error":            "unavailable",
+			"failure":          testUnavailableFailureJSON,
+			"suspend_if_empty": nil,
+		},
+		{ // null failure
+			"context_key":      contextKey,
+			"epoch":            epoch,
+			"min_wait_ms":      600_000,
+			"error":            "unavailable",
+			"failure":          nil,
+			"suspend_if_empty": true,
+		},
+		{ // null max_input_sequence
+			"context_key":        contextKey,
+			"epoch":              epoch,
+			"min_wait_ms":        0,
+			"error":              "unavailable",
+			"failure":            testUnavailableFailureJSON,
+			"suspend_if_empty":   false,
+			"max_input_sequence": nil,
+		},
+	}
+	for idx, payload := range invalidPayloads {
+		badStatus, badBody := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/contexts/fail-unavailable-waiting", teamHubInternalToken, payload)
+		assertAgentRuntimeHTTPError(t, badStatus, badBody, http.StatusBadRequest, "INVALID_REQUEST")
+		_ = idx
+	}
+
+	// Verify fresh queued Run returns server-computed retry_after_ms via HTTP (P2-8).
+	status, body = agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/contexts/fail-unavailable-waiting", teamHubInternalToken, map[string]any{
+		"context_key":      contextKey,
+		"epoch":            epoch,
+		"min_wait_ms":      600_000,
+		"error":            "Local Computer runtime antigravity remained unavailable",
+		"failure":          testUnavailableFailureJSON,
+		"suspend_if_empty": false,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("fail-unavailable-waiting fresh HTTP status=%d body=%s", status, body)
+	}
+	var freshResp teamhubinternal.FailUnavailableWaitingAgentContextWorkResult
+	decode(t, body, &freshResp)
+	if len(freshResp.FailedRunIds) != 0 || freshResp.RemainingWaitingCount != 1 || freshResp.Suspended || freshResp.RetryAfterMs == nil || *freshResp.RetryAfterMs <= 0 || *freshResp.RetryAfterMs > 600_000 {
+		t.Fatalf("expected fresh Run preserved with server retry_after_ms in (0, 600000], got %+v", freshResp)
 	}
 
 	// Guarded suspend with matching expected_revision MUST be rejected atomically with 409 CONTEXT_HAS_WAITING_WORK.

@@ -131,12 +131,13 @@ type SetContextResidencyInput struct {
 
 // FailUnavailableWaitingInput configures atomic settlement of aged waiting work on an unavailable runtime.
 type FailUnavailableWaitingInput struct {
-	ContextKey     string          `json:"context_key"`
-	Epoch          string          `json:"epoch"`
-	MinWaitMs      int64           `json:"min_wait_ms"`
-	Error          string          `json:"error"`
-	Failure        json.RawMessage `json:"failure"`
-	SuspendIfEmpty bool            `json:"suspend_if_empty"`
+	ContextKey       string          `json:"context_key"`
+	Epoch            string          `json:"epoch"`
+	MinWaitMs        int64           `json:"min_wait_ms"`
+	Error            string          `json:"error"`
+	Failure          json.RawMessage `json:"failure"`
+	SuspendIfEmpty   bool            `json:"suspend_if_empty"`
+	MaxInputSequence *int64          `json:"max_input_sequence,omitempty"`
 }
 
 // FailUnavailableWaitingResult reports the committed outcome of FailUnavailableWaiting.
@@ -146,6 +147,7 @@ type FailUnavailableWaitingResult struct {
 	SettledSteerCount     int        `json:"settled_steer_count"`
 	RemainingWaitingCount int        `json:"remaining_waiting_count"`
 	NextEligibleAt        *time.Time `json:"next_eligible_at,omitempty"`
+	RetryAfterMs          *int64     `json:"retry_after_ms,omitempty"`
 	Suspended             bool       `json:"suspended"`
 	Context               *Context   `json:"context,omitempty"`
 }

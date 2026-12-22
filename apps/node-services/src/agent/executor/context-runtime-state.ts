@@ -168,6 +168,16 @@ export interface ContextRuntimeStatePort {
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
   /**
+   * Returns the authoritative max waiting input_sequence observed for this
+   * Context before activation. Reuses cached work-state when fresh, refreshing
+   * only if an uninspected external wake arrived since the last read.
+   */
+  captureWaitingInputSequence?(): RuntimeStateAwaitable<string | undefined>;
+  /** Last observed max waiting input_sequence without triggering a network read. */
+  observedWaitingInputSequence?(): string | undefined;
+  /** Reads the current authoritative max waiting input_sequence from TeamHub. */
+  refreshWaitingInputSequence?(): RuntimeStateAwaitable<string | undefined>;
+  /**
    * Atomically fails aged queued Runs and settles aged orphaned steers on
    * TeamHub without transitioning them through running. Returns "unsupported"
    * when talking to an older TeamHub build that does not serve the endpoint.
@@ -177,6 +187,7 @@ export interface ContextRuntimeStatePort {
     readonly error: string;
     readonly failure: RuntimeExecutionFailure;
     readonly suspendIfEmpty: boolean;
+    readonly maxInputSequence?: string;
     readonly signal?: AbortSignal;
   }): RuntimeStateAwaitable<
     | {
@@ -185,6 +196,7 @@ export interface ContextRuntimeStatePort {
         readonly settledSteerCount: number;
         readonly remainingWaitingCount: number;
         readonly nextEligibleAt?: string;
+        readonly retryAfterMs?: number;
         readonly suspended: boolean;
       }
     | "unsupported"
@@ -451,6 +463,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
   #externalQueuedPending = false;
+  #observedMaxInputSequence: bigint | undefined;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -560,7 +573,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       // refresh already set the truthful local pending state.
       this.#recordQueuedWork();
     }
-    if (result.context) this.#onInputCommitted?.(result.context);
+    if (result.context) {
+      this.#onInputCommitted?.(result.context);
+      this.#advanceObservedInputSequence(result.context.next_input_sequence);
+    }
     return result.run_id;
   }
 
@@ -1167,11 +1183,34 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     return result.cleared;
   }
 
+  observedWaitingInputSequence(): string | undefined {
+    return this.#observedMaxInputSequence?.toString();
+  }
+
+  async captureWaitingInputSequence(): Promise<string | undefined> {
+    this.#assertOpen();
+    if (
+      !this.#externalQueuedPending &&
+      this.#observedMaxInputSequence !== undefined
+    ) {
+      return this.#observedMaxInputSequence.toString();
+    }
+    await this.#refreshWorkState();
+    return this.#observedMaxInputSequence?.toString();
+  }
+
+  async refreshWaitingInputSequence(): Promise<string | undefined> {
+    this.#assertOpen();
+    await this.#refreshWorkState();
+    return this.#observedMaxInputSequence?.toString();
+  }
+
   async failUnavailableWaiting(input: {
     readonly minWaitMs: number;
     readonly error: string;
     readonly failure: RuntimeExecutionFailure;
     readonly suspendIfEmpty: boolean;
+    readonly maxInputSequence?: string;
     readonly signal?: AbortSignal;
   }): Promise<
     | {
@@ -1180,6 +1219,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         readonly settledSteerCount: number;
         readonly remainingWaitingCount: number;
         readonly nextEligibleAt?: string;
+        readonly retryAfterMs?: number;
         readonly suspended: boolean;
       }
     | "unsupported"
@@ -1195,6 +1235,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           error: input.error,
           failure: input.failure,
           suspend_if_empty: input.suspendIfEmpty,
+          ...(input.maxInputSequence !== undefined
+            ? { max_input_sequence: input.maxInputSequence }
+            : {}),
         },
         input.signal,
       );
@@ -1205,6 +1248,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         this.#messageSteers = [];
         this.#locallyQueuedRuns.clear();
         this.#acceptedAt.clear();
+        this.#observedMaxInputSequence = 0n;
       }
       return {
         skippedRunning: result.skipped_running,
@@ -1213,6 +1257,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         remainingWaitingCount: result.remaining_waiting_count,
         ...(result.next_eligible_at
           ? { nextEligibleAt: result.next_eligible_at }
+          : {}),
+        ...(result.retry_after_ms !== undefined
+          ? { retryAfterMs: result.retry_after_ms }
           : {}),
         suspended: result.suspended,
       };
@@ -1321,6 +1368,12 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : null;
     if (!queuedMeanwhile) {
       this.#externalQueuedPending = false;
+      if (state.max_input_sequence !== undefined) {
+        const parsed = parseOptionalNonNegativeInt64(state.max_input_sequence);
+        if (parsed !== undefined) this.#observedMaxInputSequence = parsed;
+      }
+    } else if (state.max_input_sequence !== undefined) {
+      this.#advanceObservedInputSequence(state.max_input_sequence);
     }
     const steers = (state.message_steers ?? []).flatMap((input) =>
       input.steer_group_id
@@ -1367,10 +1420,32 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#hasPendingWork = true;
   }
 
+  #advanceObservedInputSequence(raw: string | undefined): void {
+    const parsed = parseOptionalNonNegativeInt64(raw);
+    if (parsed === undefined) return;
+    if (
+      this.#observedMaxInputSequence === undefined ||
+      parsed > this.#observedMaxInputSequence
+    ) {
+      this.#observedMaxInputSequence = parsed;
+    }
+  }
+
   #assertOpen(): void {
     if (this.#closed) throw new Error("TeamHub Runtime state is closed");
   }
 }
+
+const parseOptionalNonNegativeInt64 = (
+  raw: string | undefined,
+): bigint | undefined => {
+  if (raw === undefined || !/^(?:0|[1-9][0-9]*)$/.test(raw)) return undefined;
+  try {
+    return BigInt(raw);
+  } catch {
+    return undefined;
+  }
+};
 
 const collectSourceInboxIds = (
   messages: readonly Message[],

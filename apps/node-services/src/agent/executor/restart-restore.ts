@@ -172,6 +172,7 @@ export const restoreRecentlyUsedContexts = async (
   let initialPassDone = false;
   let pendingDeferred = 0;
   let activeRuntimeUnavailable = 0;
+  let activeRestoreAttempts = 0;
   let abortListening = false;
   let stopped = false;
 
@@ -211,7 +212,8 @@ export const restoreRecentlyUsedContexts = async (
     if (
       parked.size !== 0 ||
       pendingDeferred !== 0 ||
-      activeRuntimeUnavailable !== 0
+      activeRuntimeUnavailable !== 0 ||
+      activeRestoreAttempts !== 0
     ) {
       return;
     }
@@ -270,8 +272,10 @@ export const restoreRecentlyUsedContexts = async (
     let firstRuntimeUnavailableAt: number | undefined;
     let runtimeUnavailableTimerRetries = 0;
     let runtimeUnavailableWakeRetries = 0;
+    let claimDegradeRetries = 0;
     let recoverableRetries = 0;
     let trackingRuntimeUnavailable = false;
+    activeRestoreAttempts += 1;
     try {
       for (;;) {
         if (stopped || signal.aborted) return { status: "skipped" };
@@ -283,7 +287,12 @@ export const restoreRecentlyUsedContexts = async (
         // head-of-line block already-ready runtimes.
         const step = await limiter.run(
           async (): Promise<
-            | { readonly done: true; readonly outcome: AttemptOutcome }
+            | {
+                readonly done: true;
+                readonly outcome: AttemptOutcome;
+                readonly readyEpochAtReturn?: number;
+              }
+            | { readonly done: false; readonly retryImmediately: true }
             | { readonly done: false; readonly error: unknown }
           > => {
             if (stopped || signal.aborted) {
@@ -307,33 +316,59 @@ export const restoreRecentlyUsedContexts = async (
               }
               computerId = admission.computerId;
               runtimeType = admission.runtimeType;
+              // Subscribe before restore() so a ready event arriving during
+              // claim or secondary admit advances readyEpoch and is never lost.
+              ensureSubscription();
               readyEpochBefore = readyEpoch(computerId, runtimeType);
               const outcome = await deps.restore(ref);
               if (outcome.status === "runtime_unavailable") {
-                // The target runtime degraded during claim; re-admit so the
-                // Context re-parks under its current placement instead of
-                // being permanently skipped.
+                // The target runtime degraded during claim; re-admit to see
+                // whether it already recovered (eligible) or moved placement.
                 const recheck = await deps.admit(ref);
-                if (
-                  recheck.status === "offline" ||
-                  recheck.status === "runtime_unavailable"
-                ) {
-                  return { done: true, outcome: recheck };
+                if (stopped || signal.aborted) {
+                  return { done: true, outcome: { status: "skipped" } };
                 }
                 if (recheck.status === "ineligible") {
                   return { done: true, outcome: { status: "ineligible" } };
                 }
-                if (computerId !== undefined) {
-                  return {
-                    done: true,
-                    outcome: {
-                      status: "runtime_unavailable",
-                      computerId,
-                      ...(runtimeType === undefined ? {} : { runtimeType }),
-                    },
-                  };
+                if (recheck.status === "eligible") {
+                  computerId = recheck.computerId;
+                  runtimeType = recheck.runtimeType;
+                  if (claimDegradeRetries < 2) {
+                    claimDegradeRetries += 1;
+                    return { done: false, retryImmediately: true };
+                  }
+                  if (computerId !== undefined) {
+                    return {
+                      done: true,
+                      outcome: {
+                        status: "runtime_unavailable",
+                        computerId,
+                        ...(runtimeType === undefined ? {} : { runtimeType }),
+                      },
+                      readyEpochAtReturn: readyEpoch(computerId, runtimeType),
+                    };
+                  }
+                  return { done: true, outcome: { status: "skipped" } };
                 }
-                return { done: true, outcome: { status: "skipped" } };
+                const currentRecheckEpoch = readyEpoch(
+                  recheck.computerId,
+                  recheck.runtimeType,
+                );
+                if (
+                  recheck.computerId === computerId &&
+                  recheck.runtimeType === runtimeType &&
+                  currentRecheckEpoch !== readyEpochBefore &&
+                  claimDegradeRetries < 2
+                ) {
+                  claimDegradeRetries += 1;
+                  return { done: false, retryImmediately: true };
+                }
+                return {
+                  done: true,
+                  outcome: recheck,
+                  readyEpochAtReturn: currentRecheckEpoch,
+                };
               }
               if (outcome.status !== "failed") {
                 return { done: true, outcome: { status: outcome.status } };
@@ -344,7 +379,23 @@ export const restoreRecentlyUsedContexts = async (
             }
           },
         );
-        if (step.done) return step.outcome;
+        if (step.done) {
+          if (
+            (step.outcome.status === "offline" ||
+              step.outcome.status === "runtime_unavailable") &&
+            step.readyEpochAtReturn !== undefined &&
+            readyEpoch(step.outcome.computerId, step.outcome.runtimeType) !==
+              step.readyEpochAtReturn &&
+            claimDegradeRetries < 2
+          ) {
+            claimDegradeRetries += 1;
+            continue;
+          }
+          return step.outcome;
+        }
+        if ("retryImmediately" in step) {
+          continue;
+        }
         const { error } = step;
         if (stopped || signal.aborted) return { status: "skipped" };
         if (deps.isIneligibleFailure?.(error)) {
@@ -419,9 +470,11 @@ export const restoreRecentlyUsedContexts = async (
         return { status: "failed" };
       }
     } finally {
+      activeRestoreAttempts -= 1;
       if (trackingRuntimeUnavailable) {
         activeRuntimeUnavailable -= 1;
       }
+      releaseIfIdle();
     }
   };
 

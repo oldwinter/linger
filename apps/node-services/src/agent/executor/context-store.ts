@@ -563,7 +563,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
 
   suspendIfNoWaitingWork(
     ref: ExecutionContextRef,
-  ): Promise<"updated" | "not_found" | "has_waiting_work"> {
+  ): Promise<"updated" | "not_found" | "has_waiting_work" | "unsupported"> {
     return this.#setTargetResidency(ref, "suspended", true);
   }
 
@@ -571,7 +571,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
     guardWaiting: boolean,
-  ): Promise<"updated" | "not_found" | "has_waiting_work"> {
+  ): Promise<"updated" | "not_found" | "has_waiting_work" | "unsupported"> {
     this.#assertOpen();
     assertResidency(targetResidency);
     const contextKey = encodeExecutionContextRef(ref);
@@ -597,24 +597,19 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           if (guardWaiting && isTeamHubWaitingWorkConflict(error)) {
             return "has_waiting_work";
           }
-          // Rolling-upgrade fallback: an older TeamHub with DisallowUnknownFields
-          // rejects only_if_no_waiting_work with 400 INVALID_REQUEST.
+          // Rolling-upgrade safety: an older TeamHub with DisallowUnknownFields
+          // rejects only_if_no_waiting_work with 400 INVALID_REQUEST. Never fall
+          // back to an unguarded suspended write that can race with concurrent
+          // ordinary Inbox arrivals; keep active residency instead.
           if (
             guardWaiting &&
             error instanceof TeamHubRuntimeStateError &&
             error.status === 400 &&
             error.code === "INVALID_REQUEST"
           ) {
-            const work = await this.#client.getWorkState(contextKey);
-            if (work.has_pending_work) return "has_waiting_work";
-            updated = await this.#client.setContextResidency({
-              context_key: contextKey,
-              expected_revision: revision,
-              target_residency: targetResidency,
-            });
-          } else {
-            throw error;
+            return "unsupported";
           }
+          throw error;
         }
         if (this.#closed) return "updated";
         this.#remember(

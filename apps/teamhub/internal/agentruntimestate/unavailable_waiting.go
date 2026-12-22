@@ -15,12 +15,32 @@ import (
 
 const maxUnavailableWaitingMinWaitMs = 86_400_000
 
+// MaxWaitingInputSequence returns the authoritative maximum input_sequence
+// across claimable queued Runs and unsettled steering inputs for contextKey
+// (0 when no waiting inputs exist).
+func (s *Service) MaxWaitingInputSequence(ctx context.Context, contextKey string) (int64, error) {
+	if _, err := DecodeContextKey(contextKey); err != nil {
+		return 0, ErrInvalid
+	}
+	if s == nil || s.pool == nil {
+		return 0, ErrInvalid
+	}
+	queries := store.New(s.pool)
+	if _, err := queries.GetAgentExecutionContext(ctx, contextKey); isNoRows(err) {
+		return 0, ErrNotFound
+	} else if err != nil {
+		return 0, err
+	}
+	return queries.MaxWaitingAgentContextInputSequence(ctx, contextKey)
+}
+
 // FailUnavailableWaiting atomically settles aged queued Runs and orphaned steers
 // for an Execution Context whose target Runtime remained unavailable. All checks
 // and mutations run inside one epoch-fenced PostgreSQL transaction using
-// PostgreSQL's own clock_timestamp, transitioning expired queued Runs directly
-// from queued to failed (never through running) and optionally suspending the
-// Context only when zero waiting work remains.
+// PostgreSQL's own clock_timestamp and optional max_input_sequence upper bound,
+// transitioning expired queued Runs directly from queued to failed (never
+// through running) and optionally suspending the Context only when zero waiting
+// work remains.
 func (s *Service) FailUnavailableWaiting(
 	ctx context.Context,
 	input FailUnavailableWaitingInput,
@@ -29,6 +49,9 @@ func (s *Service) FailUnavailableWaiting(
 		return FailUnavailableWaitingResult{}, ErrInvalid
 	}
 	if input.MinWaitMs < 0 || input.MinWaitMs > maxUnavailableWaitingMinWaitMs {
+		return FailUnavailableWaitingResult{}, ErrInvalid
+	}
+	if input.MaxInputSequence != nil && *input.MaxInputSequence < 0 {
 		return FailUnavailableWaitingResult{}, ErrInvalid
 	}
 	errorSummary := strings.TrimSpace(input.Error)
@@ -54,7 +77,14 @@ func (s *Service) FailUnavailableWaiting(
 
 	var settledTenantID, settledActorID string
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (FailUnavailableWaitingResult, error) {
-		contextRow, err := lockContext(ctx, queries, input.ContextKey)
+		// Pre-read source inbox hints before locking the Context so
+		// lockInboxContext acquires Task and Room membership locks in canonical
+		// order before the Context row lock.
+		inboxHints, err := collectUnavailableWaitingInboxHints(ctx, queries, input.ContextKey)
+		if err != nil {
+			return FailUnavailableWaitingResult{}, err
+		}
+		contextRow, authority, err := lockInboxContext(ctx, queries, input.ContextKey, inboxHints, false)
 		if err != nil {
 			return FailUnavailableWaitingResult{}, err
 		}
@@ -93,11 +123,12 @@ func (s *Service) FailUnavailableWaiting(
 		if err != nil {
 			return FailUnavailableWaitingResult{}, err
 		}
-		statusRoomByRunID := make(map[string]string, len(lockedRuns))
+		statusOpenedByRunID := make(map[string]bool, len(lockedRuns))
 		lockedRunIDs := make([]string, 0, len(lockedRuns))
 		for _, run := range lockedRuns {
 			lockedRunIDs = append(lockedRunIDs, run.RunID)
-			statusRoomByRunID[run.RunID] = run.StatusRoomID
+			hasVisibility := contextRow.ContextKind != "meta" || run.VisibilityKind != ""
+			statusOpenedByRunID[run.RunID] = run.StatusRoomID != "" && hasVisibility
 		}
 
 		eligibleRunIDs := make([]string, 0, len(lockedRunIDs))
@@ -112,6 +143,10 @@ func (s *Service) FailUnavailableWaiting(
 			}
 			for _, row := range freshnessRows {
 				if row.LatestInputAt.Valid && row.LatestInputAt.Time.UTC().After(cutoff) {
+					sawFreshWork = true
+					continue
+				}
+				if input.MaxInputSequence != nil && row.MaxInputSequence > *input.MaxInputSequence {
 					sawFreshWork = true
 					continue
 				}
@@ -150,6 +185,10 @@ func (s *Service) FailUnavailableWaiting(
 						groupFresh = true
 						break
 					}
+					if input.MaxInputSequence != nil && row.InputSequence > *input.MaxInputSequence {
+						groupFresh = true
+						break
+					}
 				}
 				if groupFresh {
 					sawFreshWork = true
@@ -157,12 +196,12 @@ func (s *Service) FailUnavailableWaiting(
 				}
 				trusted, trustedErr := trustedInboxSteerGroup(groupRows)
 				if trustedErr == nil && trusted && groupRows[0].SteerGroupID.Valid && groupRows[0].SteerGroupID.String != "" {
-					runID, err := enqueueSteerRows(ctx, queries, input.ContextKey, groupRows[0].SteerGroupID.String, groupRows, nil)
+					runID, err := enqueueSteerRows(ctx, queries, input.ContextKey, groupRows[0].SteerGroupID.String, groupRows, authority.memberRooms)
 					if err != nil {
 						return FailUnavailableWaitingResult{}, err
 					}
 					eligibleRunIDs = append(eligibleRunIDs, runID)
-					statusRoomByRunID[runID] = ""
+					statusOpenedByRunID[runID] = true
 					settledSteerCount += len(groupRows)
 					continue
 				}
@@ -184,10 +223,10 @@ func (s *Service) FailUnavailableWaiting(
 		}
 
 		for _, runID := range eligibleRunIDs {
-			if statusRoomByRunID[runID] != "" {
+			if statusOpenedByRunID[runID] {
 				continue
 			}
-			if err := attachUnavailableRunStatusRoom(ctx, queries, contextRow, runID); err != nil {
+			if err := openUnavailableRunStatus(ctx, queries, contextRow, runID, authority.memberRooms); err != nil {
 				return FailUnavailableWaitingResult{}, err
 			}
 		}
@@ -232,9 +271,16 @@ func (s *Service) FailUnavailableWaiting(
 		}
 
 		var nextEligibleAt *time.Time
-		if summary.WaitingCount > 0 && summary.EarliestLatestAt.Valid {
+		var retryAfterMs *int64
+		if summary.WaitingCount > 0 && summary.EarliestLatestAt.Valid && input.MaxInputSequence == nil {
 			eligible := summary.EarliestLatestAt.Time.UTC().Add(minWait)
 			nextEligibleAt = &eligible
+			remaining := eligible.Sub(summary.NowAt.Time.UTC())
+			ms := int64(0)
+			if remaining > 0 {
+				ms = int64((remaining + time.Millisecond - 1) / time.Millisecond)
+			}
+			retryAfterMs = &ms
 		}
 
 		finalRow, err := queries.GetAgentExecutionContext(ctx, input.ContextKey)
@@ -254,6 +300,7 @@ func (s *Service) FailUnavailableWaiting(
 			SettledSteerCount:     settledSteerCount,
 			RemainingWaitingCount: int(summary.WaitingCount),
 			NextEligibleAt:        nextEligibleAt,
+			RetryAfterMs:          retryAfterMs,
 			Suspended:             suspended,
 			Context:               &converted,
 		}, nil
@@ -264,11 +311,49 @@ func (s *Service) FailUnavailableWaiting(
 	return result, err
 }
 
-func attachUnavailableRunStatusRoom(
+func collectUnavailableWaitingInboxHints(
+	ctx context.Context,
+	queries *store.Queries,
+	contextKey string,
+) ([]string, error) {
+	var inboxIDs []string
+	appendPayloadInboxes := func(sourceInboxID string, rawPayload []byte) {
+		if sourceInboxID != "" {
+			inboxIDs = append(inboxIDs, sourceInboxID)
+		}
+		if len(rawPayload) == 0 {
+			return
+		}
+		var payload struct {
+			SourceInboxIDs []string `json:"sourceInboxIds"`
+		}
+		if json.Unmarshal(rawPayload, &payload) == nil {
+			inboxIDs = append(inboxIDs, payload.SourceInboxIDs...)
+		}
+	}
+	steers, err := queries.ListAgentRuntimeSteeringInputs(ctx, contextKey)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range steers {
+		appendPayloadInboxes(row.SourceInboxID.String, row.Payload)
+	}
+	queuedHints, err := queries.ListQueuedAgentLocalRunSourceInboxHints(ctx, contextKey)
+	if err != nil {
+		return nil, err
+	}
+	for _, hint := range queuedHints {
+		appendPayloadInboxes(hint.SourceInboxID.String, hint.Payload)
+	}
+	return inboxIDs, nil
+}
+
+func openUnavailableRunStatus(
 	ctx context.Context,
 	queries *store.Queries,
 	contextRow contextRecord,
 	runID string,
+	memberRooms map[string]bool,
 ) error {
 	inputs, err := queries.ListAgentLocalRunInputs(ctx, runID)
 	if err != nil {
@@ -281,22 +366,13 @@ func attachUnavailableRunStatusRoom(
 		}
 		return err
 	}
-	roomID, memberRoomID, publishable, err := resolveRuntimeStatusRoom(ctx, queries, contextRow, provenance.SourceInboxIDs)
+	visibility, err := resolveInputsVisibility(ctx, queries, contextRow, runInputIDsFromLocalRows(inputs))
 	if err != nil {
-		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrFenced) {
-			return nil
-		}
 		return err
 	}
-	if !publishable || roomID == "" {
+	_, err = openRunStatus(ctx, queries, contextRow, runID, memberRooms, provenance.SourceInboxIDs, visibility)
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrFenced) {
 		return nil
 	}
-	if contextRow.RoomID.Valid && contextRow.RoomID.String != memberRoomID {
-		return nil
-	}
-	_, err = queries.SetAgentRunStatusRoom(ctx, store.SetAgentRunStatusRoomParams{
-		RunID:  runID,
-		RoomID: roomID,
-	})
 	return err
 }

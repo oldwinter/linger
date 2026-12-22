@@ -25,6 +25,13 @@ import { ExecutorRegistry } from "../../../src/agent/executor/registry.js";
 import { createAgentContextHost } from "../../../src/agent/executor/workspace.js";
 import type { LocalRuntimeSettings } from "../../../src/agent/runtime-settings.js";
 import {
+  computeUnavailableRecheckDelayMs,
+  convergeUnavailableWaitingWork,
+  ReadyWakeGenerationTracker,
+} from "../../../src/agent/executor/restore-readiness.js";
+import { TeamHubExecutionContextStore } from "../../../src/agent/executor/context-store.js";
+import {
+  LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
   LocalRuntimeAuthenticationRequiredError,
   type LocalRuntimeType,
@@ -94,6 +101,7 @@ interface WaitingWorkItem {
   readonly id: string;
   readonly kind: "run" | "steer";
   readonly createdAtMs: number;
+  readonly sequence: number;
 }
 
 interface AtomicRuntimeStateStub {
@@ -137,10 +145,15 @@ const createAtomicRuntimeStateStub = (
   const settledSteerIds: string[] = [];
   let recentlyUsed: readonly string[] = [];
   let failUnavailableOverride: Error | null = null;
+  let nextSequence = 0;
 
   const syncWorkState = (ref: ExecutionContextRef): void => {
     const key = encodeExecutionContextRef(ref);
     const items = waitingByKey.get(key) ?? [];
+    const maxSeq = items.reduce(
+      (max, item) => (item.sequence > max ? item.sequence : max),
+      0,
+    );
     inMemory.putWorkState(
       ref.kind === "meta"
         ? { kind: "meta", agent_id: ref.agentId, room_id: ref.roomId }
@@ -154,6 +167,7 @@ const createAtomicRuntimeStateStub = (
       {
         has_queued_runs: items.length > 0,
         has_pending_work: items.length > 0,
+        max_input_sequence: String(maxSeq),
       },
     );
   };
@@ -301,6 +315,10 @@ const createAtomicRuntimeStateStub = (
                   next_eligible_at: new Date(
                     earliestFreshMs + body.min_wait_ms,
                   ).toISOString(),
+                  retry_after_ms: Math.max(
+                    0,
+                    earliestFreshMs + body.min_wait_ms - Date.now(),
+                  ),
                 }
               : {}),
             suspended,
@@ -322,7 +340,8 @@ const createAtomicRuntimeStateStub = (
     enqueueWork: (ref, kind, id, createdAtMs = Date.now()) => {
       const key = encodeExecutionContextRef(ref);
       const list = waitingByKey.get(key) ?? [];
-      list.push({ id, kind, createdAtMs });
+      nextSequence += 1;
+      list.push({ id, kind, createdAtMs, sequence: nextSequence });
       waitingByKey.set(key, list);
       syncWorkState(ref);
     },
@@ -1015,7 +1034,9 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
         (await inMemory.client.getContext(presenceKey)).target_residency,
       ).toBe("active");
 
-      // Rolling-upgrade 405 from older TeamHub degrades quietly without throwing.
+      // Rolling-upgrade 405 from older TeamHub pauses convergence cleanly so
+      // repeated RunWakeDispatcher periodic scans over 1660s+ never restart the budget,
+      // while a newer input (higher max_input_sequence) unpauses cleanly.
       const sendHeartbeat = () =>
         connection.receive({
           type: "runner.heartbeat",
@@ -1031,9 +1052,34 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       await waitUntil(() =>
         stub.failUnavailableCalls.some((call) => call.contextKey === agKey),
       );
+      const callsAfterFirstPause = stub.failUnavailableCalls.filter(
+        (call) => call.contextKey === agKey,
+      ).length;
+      expect(callsAfterFirstPause).toBe(1);
+
+      // Advance 900s more (total > 1660s) with active RunWakeDispatcher scans:
+      // paused context MUST NOT restart retry budget or call failUnavailableWaiting again.
+      for (let scan = 0; scan < 10; scan += 1) {
+        await app.runWakes!.scanNow();
+        await advanceTimeWithIO(90_000, 30_000, sendHeartbeat);
+      }
       expect(
-        stub.failUnavailableCalls.some((call) => call.contextKey === agKey),
-      ).toBe(true);
+        stub.failUnavailableCalls.filter((call) => call.contextKey === agKey),
+      ).toHaveLength(1);
+
+      // A genuine new input (higher max_input_sequence) unpauses the context cleanly!
+      stub.enqueueWork(agRef, "run", "run-ag-fresh-after-pause", Date.now());
+      await app.runWakes!.scanNow();
+      await advanceTimeWithIO(770_000, 30_000, sendHeartbeat);
+      await waitUntil(
+        () =>
+          stub.failUnavailableCalls.filter((call) => call.contextKey === agKey)
+            .length >= 2,
+      );
+      expect(
+        stub.failUnavailableCalls.filter((call) => call.contextKey === agKey)
+          .length,
+      ).toBe(2);
     } finally {
       abort.abort();
       await app.agentManager.close();
@@ -1195,7 +1241,8 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
     }
 
     // LocalRuntimeAuthenticationRequiredError settles orphaned steers via failUnavailableWaiting
-    // with monotonic minWaitMs (protecting post-reauth fresh input).
+    // using the authoritative pre-activation max_input_sequence boundary (never relative time),
+    // and never falls back to unbounded claim/finish when unsupported or boundary is missing.
     const authFailWaiting = vi.fn(async () => ({
       skippedRunning: false,
       failedRunIds: ["run-auth-1"],
@@ -1209,7 +1256,10 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
         databasePath: path.join(root, "auth-state.sqlite"),
         ref: authRef,
       }),
-      { failUnavailableWaiting: authFailWaiting },
+      {
+        captureWaitingInputSequence: vi.fn(async () => "42"),
+        failUnavailableWaiting: authFailWaiting,
+      },
     );
     const authExecutor = await createStandaloneExecutor<LocalRuntimeSettings>({
       activator: {
@@ -1240,6 +1290,8 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       expect(authFailWaiting).toHaveBeenCalledTimes(1);
       expect(authFailWaiting).toHaveBeenCalledWith(
         expect.objectContaining({
+          minWaitMs: 0,
+          maxInputSequence: "42",
           suspendIfEmpty: false,
           failure: expect.objectContaining({
             code: "authentication_required",
@@ -1249,6 +1301,376 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       );
     } finally {
       await authExecutor.stop().catch(() => undefined);
+    }
+
+    // P1-1: Old TeamHub 404/405 ("unsupported") or missing boundary MUST NOT fall back to claimLocalRun.
+    for (const mode of ["unsupported", "missing_boundary"] as const) {
+      const claimSpy = vi.fn(async () => null);
+      const unsupportedFail = vi.fn(async () => "unsupported" as const);
+      const safeRef = metaRef("agent-ag", `room-auth-${mode}`);
+      const safeState = Object.assign(
+        new TestContextRuntimeState({
+          databasePath: path.join(root, `auth-${mode}.sqlite`),
+          ref: safeRef,
+        }),
+        {
+          claimLocalRun: claimSpy,
+          captureWaitingInputSequence: vi.fn(async () =>
+            mode === "missing_boundary" ? undefined : "42",
+          ),
+          failUnavailableWaiting: unsupportedFail,
+        },
+      );
+      const safeExec = await createStandaloneExecutor<LocalRuntimeSettings>({
+        activator: {
+          activate: async () => {
+            throw new LocalRuntimeAuthenticationRequiredError("antigravity");
+          },
+        },
+        stateFactory: async () => safeState,
+        options: {
+          ref: safeRef,
+          actorId: "actor-ag",
+          tenantId: "tenant-acme",
+          agent: { name: "AG Agent", instructions: "Help" },
+          runtime,
+          resources: { skills: [], mcpServers: [] },
+          features: {
+            prepareInput: (message) => message,
+            onRunEvent: () => [],
+            notificationContext: () => [],
+            afterInboxInputAccepted: () => undefined,
+          },
+        },
+      });
+      try {
+        await expect(safeExec.requestActive("queued_input")).rejects.toThrow(
+          LocalRuntimeAuthenticationRequiredError,
+        );
+        expect(claimSpy).not.toHaveBeenCalled();
+        expect(unsupportedFail).toHaveBeenCalledTimes(
+          mode === "unsupported" ? 1 : 0,
+        );
+      } finally {
+        await safeExec.stop().catch(() => undefined);
+      }
+    }
+
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("Round 1 regressions: P2-1 in-flight ready before 59s timer, P2-5 old TeamHub 400 safe skip, P2-6 400 pause across periodic scans, P2-7 ready preserves MCP backoff, P2-8 clock-skew-immune retryAfterMs, Nit scope reclamation", async () => {
+    vi.useFakeTimers({
+      ...FAKE_TIMER_OPTIONS,
+      toFake: [...FAKE_TIMER_OPTIONS.toFake],
+    });
+    const root = await mkdtemp(path.join(os.tmpdir(), "linger-1999-r1-"));
+    const runtime: LocalRuntimeSettings = {
+      type: "local",
+      model: "ag-pro",
+      placement: {
+        type: "local",
+        computerId: "runner-local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        runtimeType: "antigravity",
+        workspaceGrantId: "grant-owner",
+        assignmentRevision: 1,
+      },
+    };
+    const admissionError = new LocalRuntimeAdmissionUnavailableError(
+      'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+      {
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      },
+    );
+    const mcpError = new TeamHubMcpContextResolverError("resolver_unavailable");
+    const offlineError = new LocalComputerOfflineError(
+      "Local Computer is offline",
+    );
+
+    try {
+      // P2-8: Server-computed retryAfterMs is completely immune to +/-30 minute client clock skew.
+      const serverNextAt = new Date(Date.now() + 749_000).toISOString();
+      expect(
+        computeUnavailableRecheckDelayMs(
+          { retryAfterMs: 749_000, nextEligibleAt: serverNextAt },
+          Date.now() + 30 * 60_000,
+        ),
+      ).toBe(749_050);
+      expect(
+        computeUnavailableRecheckDelayMs(
+          { retryAfterMs: 749_000, nextEligibleAt: serverNextAt },
+          Date.now() - 30 * 60_000,
+        ),
+      ).toBe(749_050);
+
+      // Nit: ReadyWakeGenerationTracker reclaims per-(computerId, runtimeType) generations once idle.
+      const tracker = new ReadyWakeGenerationTracker<LocalRuntimeSettings>();
+      for (let i = 0; i < 100; i += 1) {
+        const scope = `ephemeral-computer-${i}\0antigravity`;
+        const ctxKey = encodeExecutionContextRef(metaRef("agent-ag", `r-${i}`));
+        tracker.retainScope(scope);
+        await tracker.track(ctxKey, scope, runtime, async () => {
+          tracker.bump(() => true, [scope]);
+        });
+        tracker.markShortCircuited(ctxKey, scope);
+        tracker.releaseScope(scope);
+        tracker.clearKey(ctxKey);
+      }
+      // Bumping completely idle computers allocates zero entries.
+      tracker.bump(() => false, ["never-active\0codex"]);
+      expect(tracker.trackedScopeCount).toBe(0);
+
+      // P2-1: In-flight ready event during failUnavailableWaiting returning remaining=1 + 59s retryAfterMs
+      // MUST NOT arm the 59s timer; it immediately wakes via onRecoveredDuringConvergence instead.
+      const p21Ref = metaRef("agent-ag", "room-p21");
+      const p21Key = encodeExecutionContextRef(p21Ref);
+      const p21Scope = "runner-local\0antigravity";
+      const p21Tracker = new ReadyWakeGenerationTracker<LocalRuntimeSettings>();
+      const onRecheckLater = vi.fn(async () => undefined);
+      const onRecovered = vi.fn();
+      const onPause = vi.fn();
+      await convergeUnavailableWaitingWork({
+        key: p21Key,
+        ref: p21Ref,
+        runtime,
+        error: admissionError,
+        minWaitMs: 750_000,
+        scopeKey: p21Scope,
+        readyGenBefore: undefined,
+        signal: new AbortController().signal,
+        readyTracker: p21Tracker,
+        failUnavailableWaiting: async () => {
+          // Exact matching ready arrives while RPC is in flight.
+          p21Tracker.bump(() => true, [p21Scope]);
+          return {
+            skippedRunning: false,
+            failedRunIds: [],
+            settledSteerCount: 0,
+            remainingWaitingCount: 1,
+            retryAfterMs: 59_000,
+            nextEligibleAt: new Date(Date.now() + 59_000).toISOString(),
+            suspended: false,
+          };
+        },
+        logger: {
+          log: () => undefined,
+          child() {
+            return this;
+          },
+        },
+        hasDeferredRestore: () => false,
+        onSuspended: async () => undefined,
+        onRecheckLater,
+        onPauseConvergence: onPause,
+        onRecoveredDuringConvergence: onRecovered,
+      });
+      expect(onRecheckLater).not.toHaveBeenCalled();
+      expect(onPause).not.toHaveBeenCalled();
+      expect(onRecovered).toHaveBeenCalledTimes(1);
+
+      // P2-5: Old TeamHub rejecting only_if_no_waiting_work with 400 INVALID_REQUEST
+      // returns "unsupported" without issuing any second unguarded suspended write.
+      const inMemory = createInMemoryTeamHubRuntimeState();
+      putLocalAgent(inMemory, "agent-ag", "antigravity", "ag-pro");
+      const p25Ref = metaRef("agent-ag", "room-p25");
+      const p25Key = encodeExecutionContextRef(p25Ref);
+      await inMemory.client.ensureContext({
+        ref: { kind: "meta", agent_id: "agent-ag", room_id: "room-p25" },
+        target_residency: "active",
+      });
+      let setResidencyAttempts = 0;
+      const oldTeamHubClient = new Proxy(inMemory.client, {
+        get(target, prop) {
+          if (prop === "setContextResidency") {
+            return async (
+              body: Parameters<
+                TeamHubRuntimeStateClient["setContextResidency"]
+              >[0],
+            ) => {
+              setResidencyAttempts += 1;
+              if (body.only_if_no_waiting_work) {
+                throw new TeamHubRuntimeStateError(
+                  400,
+                  "unknown field only_if_no_waiting_work",
+                  "INVALID_REQUEST",
+                );
+              }
+              return target.setContextResidency(body);
+            };
+          }
+          return Reflect.get(target, prop, target);
+        },
+      });
+      const store = new TeamHubExecutionContextStore({
+        client: oldTeamHubClient,
+      });
+      await store.start();
+      const guardResult = await store.suspendIfNoWaitingWork(p25Ref);
+      expect(guardResult).toBe("unsupported");
+      expect(setResidencyAttempts).toBe(1);
+      expect((await inMemory.client.getContext(p25Key)).target_residency).toBe(
+        "active",
+      );
+      await store.close();
+
+      // P2-7: Matching ready event MUST NOT interrupt mcp_transient 30s backoff,
+      // while still waking computer_offline and runtime_admission_unavailable.
+      const ghostStore = createInMemoryGhostStore<LocalRuntimeSettings>();
+      await ghostStore.insert({
+        agentId: "agent-ag",
+        tenantId: "tenant-acme",
+        revision: "1",
+        agent: { name: "AG Agent", instructions: "Help" },
+        runtime,
+      });
+      await ghostStore.setActorId("agent-ag", "actor-ag");
+      const ctxStore = createInMemoryExecutionContextStore();
+      const mcpRef = metaRef("agent-ag", "room-p27-mcp");
+      const offlineRef = metaRef("agent-ag", "room-p27-offline");
+      const pauseRef = metaRef("agent-ag", "room-p26-pause");
+      await ctxStore.ensure(mcpRef, "active");
+      await ctxStore.ensure(offlineRef, "active");
+      await ctxStore.ensure(pauseRef, "active");
+
+      let mcpAttempts = 0;
+      let offlineAttempts = 0;
+      let pauseAttempts = 0;
+      let pauseFailCalls = 0;
+      let pauseRuntimeReady = false;
+      const mcpKey = encodeExecutionContextRef(mcpRef);
+      const offlineKey = encodeExecutionContextRef(offlineRef);
+      const pauseKey = encodeExecutionContextRef(pauseRef);
+
+      const reqSpy = vi
+        .spyOn(ContextExecutor.prototype, "requestActive")
+        .mockImplementation(async function (
+          this: ContextExecutor<LocalRuntimeSettings>,
+        ) {
+          if (this.key === mcpKey) {
+            mcpAttempts += 1;
+            throw mcpError;
+          }
+          if (this.key === offlineKey) {
+            offlineAttempts += 1;
+            if (offlineAttempts === 1) throw offlineError;
+            return;
+          }
+          if (this.key === pauseKey) {
+            pauseAttempts += 1;
+            if (!pauseRuntimeReady) throw admissionError;
+            return;
+          }
+        });
+
+      const registry = new ExecutorRegistry<LocalRuntimeSettings>({
+        identityResolver: {
+          resolveIdentity: async () => ({
+            actorId: "actor-ag",
+            agentType: "general",
+            sponsor: { actorId: "actor-alice", displayName: "Alice" },
+          }),
+        },
+        ghostStore,
+        contextStore: ctxStore,
+        executorServices: {
+          activator: {
+            activate: vi.fn(async () => {
+              throw admissionError;
+            }),
+          },
+          stateFactory: async ({ ref: stateRef }) =>
+            new TestContextRuntimeState({
+              databasePath: path.join(
+                root,
+                `${encodeExecutionContextRef(stateRef).replaceAll(/[^a-z0-9]/gi, "_")}.sqlite`,
+              ),
+              ref: stateRef,
+            }),
+        },
+        features: createBuiltinAgentFeatures({
+          services: {
+            logger: {
+              log: () => undefined,
+              child() {
+                return this;
+              },
+            },
+          },
+        }),
+        restoreRecovery: {
+          isRecoverable: ({ error }) =>
+            isRecoverableContextRestoreFailure({ error }),
+          classifyRetryCategory: ({ error }) =>
+            classifyContextRestoreRetryCategory({ error }),
+          maxRetryAttempts: ({ error }) =>
+            error instanceof LocalRuntimeAdmissionUnavailableError ? 1 : 6,
+          retryDelayMs: () => 30_000,
+          readyScopeKey: (rt) =>
+            `${rt.placement.computerId}\0${rt.placement.runtimeType}`,
+          isRuntimeReady: () => pauseRuntimeReady,
+          failUnavailableWaiting: async () => {
+            pauseFailCalls += 1;
+            // Non-retryable 400 triggers pause state (P2-6).
+            throw new TeamHubRuntimeStateError(
+              400,
+              "bad request",
+              "INVALID_REQUEST",
+              false,
+            );
+          },
+        },
+      });
+      try {
+        await registry.restore();
+        expect(mcpAttempts).toBe(1);
+        expect(offlineAttempts).toBe(1);
+        expect(pauseAttempts).toBe(1);
+
+        // Matching ready at T=1ms wakes computer_offline immediately,
+        // but MUST NOT interrupt mcp_transient's 30s timer!
+        await vi.advanceTimersByTimeAsync(1);
+        registry.wakeDeferredContextRestores(
+          ({ runtime: rt }) => rt.placement.computerId === "runner-local",
+          ["runner-local\0antigravity"],
+        );
+        await vi.advanceTimersByTimeAsync(10);
+        expect(offlineAttempts).toBe(2);
+        expect(mcpAttempts).toBe(1);
+
+        // Advance past 30s: pauseRef exhausts 1-retry budget, calls failUnavailableWaiting ONCE,
+        // gets non-retryable 400, and enters paused state.
+        await vi.advanceTimersByTimeAsync(35_000);
+        await waitUntil(() => pauseFailCalls === 1);
+        expect(pauseFailCalls).toBe(1);
+        const attemptsAtPause = pauseAttempts;
+
+        // P2-6: Simulate periodic RunWakeDispatcher scans over 1660s -> MUST NOT restart budget or re-converge!
+        for (let step = 0; step < 20; step += 1) {
+          await vi.advanceTimersByTimeAsync(90_000);
+          // Even direct store_sync / periodic wake must not restart a paused context.
+          const existingCtx = await registry.getContextStatus(pauseRef);
+          expect(existingCtx).not.toBeNull();
+        }
+        expect(pauseFailCalls).toBe(1);
+        expect(pauseAttempts).toBe(attemptsAtPause);
+
+        // Matching ready event cleanly unpauses and recovers immediately!
+        pauseRuntimeReady = true;
+        registry.wakeDeferredContextRestores(
+          ({ runtime: rt }) => rt.placement.computerId === "runner-local",
+          ["runner-local\0antigravity"],
+        );
+        await vi.advanceTimersByTimeAsync(20);
+        expect(pauseAttempts).toBe(attemptsAtPause + 1);
+      } finally {
+        reqSpy.mockRestore();
+        await registry.close().catch(() => undefined);
+      }
+    } finally {
       vi.useRealTimers();
       await rm(root, { recursive: true, force: true });
     }

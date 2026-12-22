@@ -19,6 +19,7 @@ export interface FailUnavailableWaitingResult {
   readonly settledSteerCount: number;
   readonly remainingWaitingCount: number;
   readonly nextEligibleAt?: string;
+  readonly retryAfterMs?: number;
   readonly suspended: boolean;
 }
 
@@ -37,15 +38,46 @@ interface InFlightScope<TRuntimeSettings> {
   readonly runtime: TRuntimeSettings;
 }
 
+interface ShortCircuitedRecord {
+  readonly scopeKey: string;
+  readonly generation: number;
+}
+
 /**
  * Tracks monotonic per-(computerId, runtimeType) readiness generations so a
- * ready transition firing during an in-flight activation is never lost behind
- * a backoff timer, without looping on the same generation.
+ * ready transition firing during an in-flight activation or convergence is
+ * never lost behind a backoff timer, without looping on the same generation.
+ * Scope generations are ref-counted and reclaimed once idle so long-lived
+ * processes never accumulate stale device/runtime keys.
  */
 export class ReadyWakeGenerationTracker<TRuntimeSettings> {
   readonly #generations = new Map<string, number>();
+  readonly #retainedScopes = new Map<string, number>();
   readonly #inFlight = new Map<string, InFlightScope<TRuntimeSettings>>();
-  readonly #lastShortCircuited = new Map<string, number>();
+  readonly #lastShortCircuited = new Map<string, ShortCircuitedRecord>();
+
+  get trackedScopeCount(): number {
+    return this.#generations.size;
+  }
+
+  retainScope(scopeKey: string | undefined): void {
+    if (scopeKey === undefined) return;
+    this.#retainedScopes.set(
+      scopeKey,
+      (this.#retainedScopes.get(scopeKey) ?? 0) + 1,
+    );
+  }
+
+  releaseScope(scopeKey: string | undefined): void {
+    if (scopeKey === undefined) return;
+    const count = (this.#retainedScopes.get(scopeKey) ?? 0) - 1;
+    if (count > 0) {
+      this.#retainedScopes.set(scopeKey, count);
+      return;
+    }
+    this.#retainedScopes.delete(scopeKey);
+    this.#pruneScope(scopeKey);
+  }
 
   current(scopeKey: string | undefined): number | undefined {
     return scopeKey === undefined
@@ -66,7 +98,7 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
   ): void {
     const bumped = new Set<string>();
     const increment = (scopeKey: string): void => {
-      if (bumped.has(scopeKey)) return;
+      if (bumped.has(scopeKey) || !this.#isScopeActive(scopeKey)) return;
       bumped.add(scopeKey);
       this.#generations.set(
         scopeKey,
@@ -113,6 +145,7 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
         if (prev) this.#inFlight.set(key, prev);
         else this.#inFlight.delete(key);
       }
+      this.#pruneScope(scopeKey);
     }
   }
 
@@ -123,25 +156,55 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
   ): boolean {
     if (snapshotGen === undefined || scopeKey === undefined) return false;
     const current = this.#generations.get(scopeKey) ?? 0;
+    const last = this.#lastShortCircuited.get(key);
     return (
-      current > snapshotGen && this.#lastShortCircuited.get(key) !== current
+      current > snapshotGen &&
+      !(
+        last !== undefined &&
+        last.scopeKey === scopeKey &&
+        last.generation === current
+      )
     );
   }
 
   markShortCircuited(key: string, scopeKey: string | undefined): void {
-    if (scopeKey !== undefined) {
-      this.#lastShortCircuited.set(key, this.#generations.get(scopeKey) ?? 0);
+    if (scopeKey === undefined) return;
+    const prev = this.#lastShortCircuited.get(key);
+    const generation = this.#generations.get(scopeKey) ?? 0;
+    this.#lastShortCircuited.set(key, { scopeKey, generation });
+    if (prev && prev.scopeKey !== scopeKey) {
+      this.#pruneScope(prev.scopeKey);
     }
   }
 
   clearKey(key: string): void {
+    const prev = this.#lastShortCircuited.get(key);
     this.#lastShortCircuited.delete(key);
+    if (prev) this.#pruneScope(prev.scopeKey);
   }
 
   clear(): void {
     this.#generations.clear();
+    this.#retainedScopes.clear();
     this.#inFlight.clear();
     this.#lastShortCircuited.clear();
+  }
+
+  #isScopeActive(scopeKey: string): boolean {
+    if ((this.#retainedScopes.get(scopeKey) ?? 0) > 0) return true;
+    for (const tracked of this.#inFlight.values()) {
+      if (tracked.scopeKey === scopeKey) return true;
+    }
+    for (const record of this.#lastShortCircuited.values()) {
+      if (record.scopeKey === scopeKey) return true;
+    }
+    return false;
+  }
+
+  #pruneScope(scopeKey: string): void {
+    if (!this.#isScopeActive(scopeKey)) {
+      this.#generations.delete(scopeKey);
+    }
   }
 }
 
@@ -151,6 +214,36 @@ const MAX_RECHECK_DELAY_MS = 86_400_000;
 const CLOCK_SKEW_CUSHION_MS = 50;
 const MAX_TRANSIENT_ATTEMPTS = 4;
 const TRANSIENT_BASE_DELAY_MS = 500;
+
+export const computeUnavailableRecheckDelayMs = (
+  result: Pick<FailUnavailableWaitingResult, "retryAfterMs" | "nextEligibleAt">,
+  nowMs = Date.now(),
+): number => {
+  if (
+    result.retryAfterMs !== undefined &&
+    Number.isFinite(result.retryAfterMs)
+  ) {
+    return Math.max(
+      MIN_RECHECK_DELAY_MS,
+      Math.min(
+        MAX_RECHECK_DELAY_MS,
+        Math.ceil(result.retryAfterMs) + CLOCK_SKEW_CUSHION_MS,
+      ),
+    );
+  }
+  const parsedMs = result.nextEligibleAt
+    ? Date.parse(result.nextEligibleAt)
+    : Number.NaN;
+  return Number.isNaN(parsedMs)
+    ? DEFAULT_RECHECK_DELAY_MS
+    : Math.max(
+        MIN_RECHECK_DELAY_MS,
+        Math.min(
+          MAX_RECHECK_DELAY_MS,
+          parsedMs - nowMs + CLOCK_SKEW_CUSHION_MS,
+        ),
+      );
+};
 
 export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
   readonly key: string;
@@ -167,9 +260,15 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
   readonly logger: AgentLogger;
   readonly hasDeferredRestore: () => boolean;
   readonly onSuspended: () => Promise<void>;
-  readonly onRecheckLater: (waitMs: number, minWaitMs: number) => Promise<void>;
+  readonly onRecheckLater: (
+    waitMs: number,
+    minWaitMs: number,
+    readyGenBefore: number | undefined,
+  ) => Promise<void>;
+  readonly onPauseConvergence: () => void | Promise<void>;
   readonly onRecoveredDuringConvergence: () => void;
 }): Promise<void> => {
+  input.readyTracker.retainScope(input.scopeKey);
   const genStart =
     input.readyGenBefore ?? input.readyTracker.current(input.scopeKey);
   const hasRecovered = () =>
@@ -194,7 +293,7 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
         });
         break;
       } catch (callError) {
-        if (input.signal.aborted) return;
+        if (input.signal.aborted || hasRecovered()) return;
         const retryable =
           !(callError instanceof TeamHubRuntimeStateError) ||
           callError.retryable;
@@ -207,6 +306,7 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
               attempt,
             },
           );
+          if (!hasRecovered()) await input.onPauseConvergence();
           return;
         }
         await delay(TRANSIENT_BASE_DELAY_MS * 2 ** (attempt - 1), undefined, {
@@ -223,6 +323,7 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
           error: input.error,
         },
       );
+      if (!hasRecovered()) await input.onPauseConvergence();
       return;
     }
     if (result.skippedRunning) return;
@@ -237,18 +338,15 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
       });
       return;
     }
-    if (result.remainingWaitingCount > 0 && result.nextEligibleAt) {
-      const parsedMs = Date.parse(result.nextEligibleAt);
-      const waitMs = Number.isNaN(parsedMs)
-        ? DEFAULT_RECHECK_DELAY_MS
-        : Math.max(
-            MIN_RECHECK_DELAY_MS,
-            Math.min(
-              MAX_RECHECK_DELAY_MS,
-              parsedMs - Date.now() + CLOCK_SKEW_CUSHION_MS,
-            ),
-          );
-      await input.onRecheckLater(waitMs, input.minWaitMs);
+    if (
+      result.remainingWaitingCount > 0 &&
+      (result.retryAfterMs !== undefined || result.nextEligibleAt)
+    ) {
+      // Never arm a future backoff timer if the target runtime already
+      // recovered while the convergence RPC was in flight.
+      if (input.signal.aborted || hasRecovered()) return;
+      const waitMs = computeUnavailableRecheckDelayMs(result);
+      await input.onRecheckLater(waitMs, input.minWaitMs, genStart);
     }
   } finally {
     const done =
@@ -266,5 +364,6 @@ export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {
       input.readyTracker.markShortCircuited(input.key, input.scopeKey);
       input.onRecoveredDuringConvergence();
     }
+    input.readyTracker.releaseScope(input.scopeKey);
   }
 };

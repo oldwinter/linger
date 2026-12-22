@@ -2744,6 +2744,8 @@ export interface components {
       failure: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description When true, atomically sets target_residency=suspended in the same transaction only if zero waiting Runs and zero unsettled steers remain. */
       suspend_if_empty: boolean;
+      /** @description Optional authoritative upper bound on input_sequence (captured from work-state). When set, only queued Runs whose inputs all satisfy input_sequence <= max_input_sequence and steering groups whose inputs all satisfy input_sequence <= max_input_sequence are eligible, keeping fixed-batch settlement idempotent across lock waits and HTTP replays. */
+      max_input_sequence?: components["schemas"]["AgentRuntimeInt64"];
     };
     FailUnavailableWaitingAgentContextWorkResult: {
       skipped_running: boolean;
@@ -2755,6 +2757,11 @@ export interface components {
        * @description Earliest server timestamp when a still-waiting queued Run or unsettled steering group will satisfy min_wait_ms, when remaining work exists and no Run is running.
        */
       next_eligible_at?: string;
+      /**
+       * Format: int64
+       * @description Server-computed relative delay in milliseconds until the earliest remaining waiting Run or steering group satisfies min_wait_ms, avoiding cross-host clock skew.
+       */
+      retry_after_ms?: number;
       suspended: boolean;
       context?: components["schemas"]["AgentExecutionContext"];
     };
@@ -3106,6 +3113,8 @@ export interface components {
       next_queued_run?: components["schemas"]["AgentRuntimeQueuedRunPreview"];
       /** @description Present on the work-state read. Steers a Message transaction queued for this Context that the Agent Service has not settled, in input order: a targeted Message for the running Run that reads its Inbox, or a native question's answer assigned to the Run that asked it. */
       message_steers?: components["schemas"]["StoredAgentRuntimeInput"][];
+      /** @description Authoritative maximum input_sequence across claimable queued Runs and unsettled steering inputs for this Context (0 when empty). */
+      max_input_sequence?: components["schemas"]["AgentRuntimeInt64"];
     };
     OpenAgentRuntimeStatusRequest: {
       context_key: components["schemas"]["AgentRuntimeContextKey"];

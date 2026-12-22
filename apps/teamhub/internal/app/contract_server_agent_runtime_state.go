@@ -118,9 +118,35 @@ func (a *App) setAgentExecutionContextResidency(c *gin.Context) {
 }
 
 func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
-	var request teamhubinternal.FailUnavailableWaitingAgentContextWorkRequest
+	var request struct {
+		ContextKey       string                                        `json:"context_key"`
+		Epoch            string                                        `json:"epoch"`
+		MinWaitMs        *int64                                        `json:"min_wait_ms"`
+		Error            string                                        `json:"error"`
+		Failure          *teamhubinternal.AgentRuntimeExecutionFailure `json:"failure"`
+		SuspendIfEmpty   *bool                                         `json:"suspend_if_empty"`
+		MaxInputSequence json.RawMessage                               `json:"max_input_sequence"`
+	}
 	if !a.decodeAgentRuntimeStateBody(c, &request) {
 		return
+	}
+	if request.MinWaitMs == nil || request.SuspendIfEmpty == nil || request.Failure == nil {
+		a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+		return
+	}
+	var maxInputSequence *int64
+	if len(request.MaxInputSequence) > 0 {
+		trimmed := bytes.TrimSpace(request.MaxInputSequence)
+		var rawSeq string
+		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &rawSeq) != nil {
+			a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+			return
+		}
+		parsed, ok := a.parseAgentRuntimeInt64(c, rawSeq, false)
+		if !ok {
+			return
+		}
+		maxInputSequence = &parsed
 	}
 	failureJSON, err := json.Marshal(request.Failure)
 	if err != nil {
@@ -128,12 +154,13 @@ func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
 		return
 	}
 	result, err := a.agentRuntimeState.FailUnavailableWaiting(c.Request.Context(), agentruntimestate.FailUnavailableWaitingInput{
-		ContextKey:     request.ContextKey,
-		Epoch:          request.Epoch,
-		MinWaitMs:      request.MinWaitMs,
-		Error:          request.Error,
-		Failure:        failureJSON,
-		SuspendIfEmpty: request.SuspendIfEmpty,
+		ContextKey:       request.ContextKey,
+		Epoch:            request.Epoch,
+		MinWaitMs:        *request.MinWaitMs,
+		Error:            request.Error,
+		Failure:          failureJSON,
+		SuspendIfEmpty:   *request.SuspendIfEmpty,
+		MaxInputSequence: maxInputSequence,
 	})
 	if a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", err) {
 		return
@@ -144,6 +171,7 @@ func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
 		SettledSteerCount:     result.SettledSteerCount,
 		RemainingWaitingCount: result.RemainingWaitingCount,
 		NextEligibleAt:        result.NextEligibleAt,
+		RetryAfterMs:          result.RetryAfterMs,
 		Suspended:             result.Suspended,
 	}
 	if result.Context != nil {
@@ -618,8 +646,13 @@ func (a *App) getAgentRuntimeWorkState(c *gin.Context) {
 	if a.writeAgentRuntimeStateProjectionError(c, "project Runtime Message steers", err) {
 		return
 	}
+	maxSeq, err := a.agentRuntimeState.MaxWaitingInputSequence(c.Request.Context(), params.ContextKey)
+	if a.writeAgentRuntimeStateError(c, "get Runtime max waiting input sequence", err) {
+		return
+	}
+	maxSeqStr := strconv.FormatInt(maxSeq, 10)
 	c.JSON(http.StatusOK, teamhubinternal.AgentRuntimeWorkState{
-		HasPendingWork: pending, HasQueuedRuns: queued, NextQueuedRun: nextQueuedRun, MessageSteers: &messageSteers,
+		HasPendingWork: pending, HasQueuedRuns: queued, NextQueuedRun: nextQueuedRun, MessageSteers: &messageSteers, MaxInputSequence: &maxSeqStr,
 	})
 }
 

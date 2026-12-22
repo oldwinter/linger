@@ -264,6 +264,7 @@ export class ContextExecutor<TRuntimeSettings> {
   #providerReady = false;
   #activationFinishedAtMs: number | undefined;
   #idleSince: number | null = null;
+  #lastSuspendRefusedReason: "has_waiting_work" | "unsupported" | null = null;
   #reportedActivity: ContextActivity | null = null;
   #stopped = false;
   readonly #lifecycleController = new AbortController();
@@ -314,6 +315,18 @@ export class ContextExecutor<TRuntimeSettings> {
 
   get targetResidency(): ContextTargetResidency {
     return this.#targetResidency;
+  }
+
+  get lastSuspendRefusedReason(): "has_waiting_work" | "unsupported" | null {
+    return this.#lastSuspendRefusedReason;
+  }
+
+  observedWaitingInputSequence(): string | undefined {
+    return this.#state?.observedWaitingInputSequence?.();
+  }
+
+  async refreshWaitingInputSequence(): Promise<string | undefined> {
+    return await this.#state?.refreshWaitingInputSequence?.();
   }
 
   get preparation(): {
@@ -877,6 +890,7 @@ export class ContextExecutor<TRuntimeSettings> {
     options?: { readonly onlyIfNoWaitingWork?: boolean },
   ): Promise<void> {
     this.#preparation = null;
+    this.#lastSuspendRefusedReason = null;
     this.clearIdleTimer();
     this.#targetResidency = "suspended";
     return this.#appendTransition(async () => {
@@ -886,7 +900,8 @@ export class ContextExecutor<TRuntimeSettings> {
           "suspended",
           options,
         );
-        if (result === "has_waiting_work") {
+        if (result === "has_waiting_work" || result === "unsupported") {
+          this.#lastSuspendRefusedReason = result;
           this.#targetResidency = "active";
           return;
         }
@@ -1901,10 +1916,22 @@ export class ContextExecutor<TRuntimeSettings> {
     const wakeLocalModel =
       this.#preparation === null &&
       (explicitWakeLocalModel || state.hasPendingWork());
-    const previousSession =
-      mode === "resume" ? await requirePersistedSession(state) : undefined;
+    // Capture the authoritative pre-activation max input_sequence before
+    // preflight/activation so authentication_required settlement uses a fixed
+    // monotonic upper bound (never relative wall-clock elapsed time). On fresh
+    // Contexts and trusted turns this reads cached state with zero round trips;
+    // on resume it runs in parallel with requirePersistedSession.
+    const [previousSession, authFailureInputSequence] = await Promise.all([
+      mode === "resume"
+        ? requirePersistedSession(state)
+        : Promise.resolve(undefined),
+      state.failUnavailableWaiting
+        ? Promise.resolve(state.captureWaitingInputSequence?.()).catch(
+            () => undefined,
+          )
+        : Promise.resolve(undefined),
+    ]);
     const startedAt = Date.now();
-    const startedPerfMs = performance.now();
     const activationId = randomUUID();
     this.#log("info", "runtime.activation.started", {
       activationId,
@@ -2295,7 +2322,7 @@ export class ContextExecutor<TRuntimeSettings> {
           failure,
           activationId,
           preOpenedRunId,
-          startedPerfMs,
+          authFailureInputSequence,
         );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
@@ -2321,7 +2348,7 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
-    startedPerfMs?: number,
+    authFailureInputSequence?: string,
   ): Promise<void> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2331,34 +2358,50 @@ export class ContextExecutor<TRuntimeSettings> {
       failure,
     } as const;
     try {
-      // Settle authentication_required atomically in TeamHub so orphaned steers
-      // are cleared alongside queued Runs while preserving any fresher input
-      // that arrived after this failed activation started (e.g., post-reauth).
+      // Settle authentication_required atomically in TeamHub using the fixed
+      // authoritative max_input_sequence captured before activation so lock
+      // waits, same-Inbox coalescing, and HTTP replays never fail fresher
+      // post-reauth inputs. Never fall back to an unbounded claim/fail loop
+      // when the boundary is unavailable or the endpoint is unsupported.
       if (
         failure.code === "authentication_required" &&
         state.failUnavailableWaiting
       ) {
-        const minWaitMs =
-          startedPerfMs === undefined
-            ? 0
-            : Math.max(0, Math.floor(performance.now() - startedPerfMs));
+        if (
+          authFailureInputSequence === undefined ||
+          authFailureInputSequence === "0"
+        ) {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_skipped_without_boundary",
+            { activationId, failureCode: failure.code },
+          );
+          return;
+        }
         const settled = await state.failUnavailableWaiting({
-          minWaitMs,
+          minWaitMs: 0,
+          maxInputSequence: authFailureInputSequence,
           error: terminal.error,
           failure,
           suspendIfEmpty: false,
         });
-        if (settled !== "unsupported") {
-          for (const runId of settled.failedRunIds) {
-            this.#log("info", "runtime.activation.queued_run_failed", {
-              activationId,
-              runId,
-              failureCode: failure.code,
-            });
-            this.#emitTurnTerminal(runId, terminal);
-          }
+        if (settled === "unsupported") {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_unsupported",
+            { activationId, failureCode: failure.code },
+          );
           return;
         }
+        for (const runId of settled.failedRunIds) {
+          this.#log("info", "runtime.activation.queued_run_failed", {
+            activationId,
+            runId,
+            failureCode: failure.code,
+          });
+          this.#emitTurnTerminal(runId, terminal);
+        }
+        return;
       }
       for (;;) {
         const claimed = await state.claimLocalRun();
