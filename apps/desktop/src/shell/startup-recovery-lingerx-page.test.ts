@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 
+import zhCnCatalog from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { localizePage } from "../i18n/page.js";
 import {
   buildColdStartRecoveryState,
@@ -237,4 +238,234 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
     expect(rawHtml).not.toContain("127.0.0.1");
     expect(rawHtml).not.toContain("localhost");
   });
+
+  it("disables reset entry and confirmation dialog during auto-retrying and retrying (P1-2)", () => {
+    const state = buildColdStartRecoveryState({
+      phase: "auto-retrying",
+      metadata: {
+        stage: "services",
+        substep: "postgres_isready",
+        causeCode: "COMMAND_TIMEOUT",
+        retryable: true,
+      },
+      attempt: 2,
+      maxAutoAttempts: 3,
+      nextRetryDelayMs: 5_000,
+    });
+
+    const page = mountRecoveryPage({ language: "zh-CN", state, theme: "dark" });
+    try {
+      const resetBtn = document.getElementById(
+        "reset-btn",
+      ) as HTMLButtonElement;
+      const resetConfirm = document.getElementById(
+        "reset-confirm",
+      ) as HTMLButtonElement;
+      expect(resetBtn.disabled).toBe(true);
+      expect(resetConfirm.disabled).toBe(true);
+
+      for (const id of ["disclosure-btn", "reset-btn", "reset-confirm"]) {
+        document.getElementById(id)?.click();
+      }
+      expect(page.submitted).toHaveLength(0);
+      expect(
+        document.getElementById("reset-backdrop")?.classList.contains("open"),
+      ).toBe(false);
+
+      // Once failure settles, reset control becomes usable again.
+      (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (s: ColdStartRecoveryState) => void;
+        }
+      ).__lingerUpdateColdStartRecovery({
+        ...state,
+        phase: "failed",
+      });
+      expect(resetBtn.disabled).toBe(false);
+      expect(resetConfirm.disabled).toBe(false);
+    } finally {
+      (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (s: ColdStartRecoveryState) => void;
+        }
+      ).__lingerUpdateColdStartRecovery({
+        ...state,
+        phase: "failed",
+      });
+      page.cleanup();
+    }
+  });
+
+  it("cancels the 60s retry watchdog once main confirms retrying and stays busy through 120s (P2-3)", async () => {
+    vi.useFakeTimers();
+    const state = buildColdStartRecoveryState({
+      phase: "failed",
+      metadata: {
+        stage: "services",
+        substep: "postgres_isready",
+        causeCode: "COMMAND_TIMEOUT",
+        retryable: true,
+      },
+      attempt: 1,
+      maxAutoAttempts: 3,
+    });
+    const page = mountRecoveryPage({ language: "zh-CN", state, theme: "dark" });
+    try {
+      const retryBtn = document.getElementById(
+        "retry-btn",
+      ) as HTMLButtonElement;
+      retryBtn.click();
+      expect(retryBtn.disabled).toBe(true);
+
+      // Main process confirms manual retry accepted -> watchdog must be cancelled.
+      (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (s: ColdStartRecoveryState) => void;
+        }
+      ).__lingerUpdateColdStartRecovery({
+        ...state,
+        phase: "retrying",
+      });
+
+      vi.advanceTimersByTime(60_001);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+
+      vi.advanceTimersByTime(59_000);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+    } finally {
+      page.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("queries authoritative main state when retry POST receives no acknowledgement within 60s (P2-3)", async () => {
+    vi.useFakeTimers();
+    const state = buildColdStartRecoveryState({
+      phase: "failed",
+      attempt: 1,
+      maxAutoAttempts: 3,
+    });
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ state: { ...state, phase: "failed" } }),
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const page = mountRecoveryPage({ language: "zh-CN", state, theme: "dark" });
+    try {
+      const retryBtn = document.getElementById(
+        "retry-btn",
+      ) as HTMLButtonElement;
+      retryBtn.click();
+      expect(retryBtn.disabled).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "app://shell/startup-recovery/state",
+        { cache: "no-store" },
+      );
+      expect(document.getElementById("card")?.dataset.phase).toBe("failed");
+      expect(retryBtn.disabled).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      page.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("scopes dark prefers-color-scheme defaults strictly to system/unset themes so pure black OLED wins (P2-4)", () => {
+    expect(rawHtml).not.toContain(':root:not([data-theme="light"])');
+    expect(rawHtml).toContain(
+      ':root:not([data-theme]),\n        :root[data-theme="system"]',
+    );
+    expect(rawHtml).toContain(':root[data-theme="black"]');
+    expect(rawHtml).toContain("--canvas: #000000;");
+  });
+
+  it.each(["zh-CN", "en"] as const)(
+    "uses honest non-intact copy for before_resume manual recovery and guidance for replan-required in %s (P2-5)",
+    (language) => {
+      const beforeResumeState = buildColdStartRecoveryState({
+        phase: "failed",
+        metadata: {
+          stage: "before_resume",
+          errorCode: "BEFORE_RESUME_FAILED",
+        },
+        attempt: 1,
+        maxAutoAttempts: 3,
+      });
+      expect(beforeResumeState.reason).toBe("manual-recovery");
+
+      const page = mountRecoveryPage({
+        language,
+        state: beforeResumeState,
+        theme: "dark",
+      });
+      try {
+        const strip = document.getElementById("safe-strip")!;
+        const stripText = strip.textContent?.trim() ?? "";
+        const primaryCopy = [
+          document.getElementById("status-badge")?.textContent ?? "",
+          document.getElementById("title")?.textContent ?? "",
+          document.getElementById("desc")?.textContent ?? "",
+          stripText,
+        ].join("\n");
+
+        expect(strip.dataset.kind).toBe("caution");
+        expect(
+          document.getElementById("strip-icon-safe")?.hasAttribute("hidden"),
+        ).toBe(true);
+        expect(
+          document.getElementById("strip-icon-caution")?.hasAttribute("hidden"),
+        ).toBe(false);
+        expect(stripText).not.toContain(
+          zhCnCatalog.startupRecovery.dataSafeLabel,
+        );
+        expect(stripText).not.toContain("remain safely stored");
+        expect(primaryCopy).not.toContain("safely preserved");
+        if (language === "zh-CN") {
+          expect(stripText).toBe(
+            zhCnCatalog.startupRecovery.manualRecoveryNoticeLabel,
+          );
+        }
+        for (const pattern of FORBIDDEN_PRIMARY_JARGON) {
+          expect(primaryCopy).not.toMatch(pattern);
+        }
+        expect(primaryCopy).not.toMatch(/before_resume|rollbackSafe/i);
+
+        // Transition to replan-required -> advisory tone + visible Set Up Again button.
+        const replanState = buildColdStartRecoveryState({
+          phase: "failed",
+          metadata: {
+            stage: "installer_resume",
+            errorCode: "LOCAL_MODELS_APPROVAL_REQUIRED",
+          },
+          attempt: 1,
+          maxAutoAttempts: 3,
+        });
+        expect(replanState.reason).toBe("replan-required");
+        (
+          window as unknown as {
+            __lingerUpdateColdStartRecovery: (
+              s: ColdStartRecoveryState,
+            ) => void;
+          }
+        ).__lingerUpdateColdStartRecovery(replanState);
+
+        expect(strip.dataset.kind).toBe("advisory");
+        const replanBtn = document.getElementById(
+          "replan-setup-btn",
+        ) as HTMLButtonElement;
+        expect(replanBtn.hidden).toBe(false);
+        expect(replanBtn.disabled).toBe(false);
+        replanBtn.click();
+        expect(
+          document.getElementById("reset-backdrop")?.classList.contains("open"),
+        ).toBe(true);
+      } finally {
+        page.cleanup();
+      }
+    },
+  );
 });

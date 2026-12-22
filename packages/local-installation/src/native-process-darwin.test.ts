@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 interface PsResult {
   code: number;
   stdout: string;
+  timedOut?: boolean;
 }
 
 const calls = vi.hoisted(
@@ -33,6 +34,18 @@ vi.mock("node:child_process", () => ({
     calls.push({ args, env: options.env });
     if (output.psHandler) {
       const result = output.psHandler(args);
+      if (result.timedOut) {
+        const timeoutErr: ExecFileException = Object.assign(
+          new Error("timed out"),
+          {
+            cmd: "/bin/ps",
+            killed: true,
+            signal: "SIGTERM" as const,
+          },
+        );
+        callback(timeoutErr, "");
+        return;
+      }
       const error =
         result.code === 0
           ? null
@@ -90,7 +103,7 @@ const {
   parseDarwinLeaseLine,
   posixLivePids,
 } = await import("./native-process-identity.js");
-const { NATIVE_PROCESS_REPLACED, stopNativeProcess } =
+const { NATIVE_PROCESS_REPLACED, inspectNativeProcess, stopNativeProcess } =
   await import("./native-process.js");
 
 const lease = "a".repeat(64);
@@ -710,6 +723,56 @@ describe("stopLease on macOS", () => {
     };
     table = [];
     await stopNativeProcess(root, "web", 500);
+    expect(signalled).toEqual([]);
+  });
+
+  it("propagates structured COMMAND_TIMEOUT on Darwin identity timeout without marking existing postgres missing or replacing it (#1993)", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    const recordDir = path.join(root, "native", "processes");
+    await mkdir(recordDir, { recursive: true });
+    const recordPath = path.join(recordDir, "postgres.json");
+
+    // 1. Absent record -> cleanly not running.
+    expect(await inspectNativeProcess(root, "postgres")).toEqual({
+      running: false,
+    });
+
+    const record = {
+      schemaVersion: 1,
+      name: "postgres",
+      pid: 73285,
+      birth: `darwin:${start.replace(/\s+/g, ":")}:501:73285`,
+      lease,
+      configuration: "b".repeat(64),
+    };
+    await writeFile(recordPath, `${JSON.stringify(record)}\n`);
+
+    // 2. Explicit ps exit 1 (stale PID after crash/reboot) -> cleanly not running.
+    output.psHandler = () => ({ code: 1, stdout: "" });
+    expect(await inspectNativeProcess(root, "postgres")).toMatchObject({
+      running: false,
+      pid: 73285,
+    });
+
+    // 3. Timed-out /bin/ps identity probe -> indeterminate COMMAND_TIMEOUT,
+    //    never downgraded to running=false and never deletes or stops the record.
+    output.psHandler = (args) => {
+      if (args[0] === "eww") {
+        return {
+          code: 0,
+          stdout: `postgres LINGER_NATIVE_PROCESS_LEASE=${lease}\n`,
+        };
+      }
+      return { code: 0, stdout: "", timedOut: true };
+    };
+    await expect(inspectNativeProcess(root, "postgres")).rejects.toMatchObject({
+      code: "COMMAND_TIMEOUT",
+      substep: "native_process_identity_birth",
+      commandName: "ps",
+      timeoutMs: 15_000,
+      retryable: true,
+    });
+    expect(await readFile(recordPath, "utf8")).toContain('"pid":73285');
     expect(signalled).toEqual([]);
   });
 });

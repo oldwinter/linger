@@ -943,3 +943,58 @@ it("supports --help and -h and names unrecognized options or subcommands", async
     vi.resetModules();
   }
 });
+
+it("builds structured timeout failure JSON and sanitized resume.log outcome line for top-level CLI exceptions (#1993)", async () => {
+  const { buildResumeFailureOutcome, formatResumeOutcomeLogLine } =
+    await import("./main.js");
+
+  const timeoutErr = Object.assign(
+    new Error(
+      "Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+    ),
+    {
+      code: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 15_004,
+      timeoutMs: 15_000,
+    },
+  );
+  const timeoutOutcome = buildResumeFailureOutcome(timeoutErr);
+  expect(timeoutOutcome).toEqual({
+    code: 1,
+    state: "failed",
+    message:
+      "Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+    details: {
+      code: "COMMAND_TIMEOUT",
+      causeCode: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 15_004,
+      timeoutMs: 15_000,
+      retryable: true,
+    },
+  });
+  expect(
+    formatResumeOutcomeLogLine({
+      ...timeoutOutcome,
+      details: { ...timeoutOutcome.details, stage: "services" },
+    }),
+  ).toBe(
+    "outcome code=1 state=failed (stage=services substep=postgres_isready elapsed_ms=15004 timeout_ms=15000 cause=COMMAND_TIMEOUT): Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+  );
+
+  const genericOutcome = buildResumeFailureOutcome(
+    new Error("unexpected resume failure"),
+  );
+  expect(genericOutcome).toEqual({
+    code: 1,
+    state: "failed",
+    message: "unexpected resume failure",
+    details: undefined,
+  });
+  expect(formatResumeOutcomeLogLine(genericOutcome)).toBe(
+    "outcome code=1 state=failed: unexpected resume failure",
+  );
+});

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app://shell; font-src app://shell; form-action app://shell"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app://shell; font-src app://shell; connect-src app://shell; form-action app://shell"
     />
     <meta name="linger-recovery-token" content="__LINGER_RECOVERY_TOKEN__" />
     <title data-t="pageTitle">LingerX</title>
@@ -61,7 +61,8 @@
       }
 
       @media (prefers-color-scheme: dark) {
-        :root:not([data-theme="light"]) {
+        :root:not([data-theme]),
+        :root[data-theme="system"] {
           color-scheme: dark;
           --canvas: #07080a;
           --surface: #121316;
@@ -94,7 +95,7 @@
         }
       }
 
-      html[data-theme="dark"] {
+      :root[data-theme="dark"] {
         color-scheme: dark;
         --canvas: #07080a;
         --surface: #121316;
@@ -126,7 +127,7 @@
           0 1px 2px rgba(0, 0, 0, 0.45), 0 8px 20px -8px rgba(0, 0, 0, 0.6);
       }
 
-      html[data-theme="black"] {
+      :root[data-theme="black"] {
         color-scheme: dark;
         --canvas: #000000;
         --surface: #0c0d10;
@@ -389,6 +390,62 @@
         color: var(--safe);
         flex-shrink: 0;
         margin-top: 2px;
+      }
+
+      .safe-strip[data-kind="advisory"] {
+        border-color: var(--warn-border);
+        background: var(--warn-soft);
+      }
+
+      .safe-strip[data-kind="advisory"] svg {
+        color: var(--warn);
+      }
+
+      .safe-strip[data-kind="caution"] {
+        border-color: var(--accent-border);
+        background: var(--accent-soft);
+      }
+
+      .safe-strip[data-kind="caution"] svg {
+        color: var(--accent);
+      }
+
+      .action-primary-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .cta-secondary {
+        height: 40px;
+        padding: 0 14px;
+        border: 1px solid var(--border-strong);
+        border-radius: 10px;
+        background: var(--surface-2);
+        color: var(--ink);
+        font-size: 13.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease),
+          opacity 140ms var(--ease);
+      }
+
+      .cta-secondary:hover:not(:disabled) {
+        background: var(--surface-hover);
+      }
+
+      .cta-secondary:disabled,
+      .mini-btn:disabled,
+      .dlg-btn:disabled {
+        cursor: default;
+        opacity: 0.48;
       }
 
       .progress-strip {
@@ -917,8 +974,9 @@
           <h1 class="title" id="title"></h1>
           <p class="desc" id="desc"></p>
 
-          <div class="safe-strip" id="safe-strip">
+          <div class="safe-strip" id="safe-strip" data-kind="safe">
             <svg
+              id="strip-icon-safe"
               width="15"
               height="15"
               viewBox="0 0 24 24"
@@ -932,7 +990,24 @@
               <path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z" />
               <polyline points="9 12.2 11.2 14.4 15.5 9.8" />
             </svg>
-            <span data-t="dataSafeLabel"></span>
+            <svg
+              id="strip-icon-caution"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              hidden
+            >
+              <circle cx="12" cy="12" r="9" />
+              <line x1="12" y1="8" x2="12" y2="12.5" />
+              <circle cx="12" cy="16" r="0.7" fill="currentColor" />
+            </svg>
+            <span id="safe-strip-text" data-t="dataSafeLabel"></span>
           </div>
 
           <div class="progress-strip" id="progress-strip" hidden>
@@ -946,16 +1021,27 @@
           </div>
 
           <div class="action-bar">
-            <button class="cta-primary" id="retry-btn" type="button">
-              <span
-                class="spinner"
-                id="retry-spinner"
-                aria-hidden="true"
+            <div class="action-primary-group">
+              <button class="cta-primary" id="retry-btn" type="button">
+                <span
+                  class="spinner"
+                  id="retry-spinner"
+                  aria-hidden="true"
+                  hidden
+                ></span>
+                <span id="retry-label"></span>
+                <span class="keycap" id="retry-keycap" aria-hidden="true"
+                  >↵</span
+                >
+              </button>
+              <button
+                class="cta-secondary"
+                id="replan-setup-btn"
+                type="button"
+                data-t="setUpAgain"
                 hidden
-              ></span>
-              <span id="retry-label"></span>
-              <span class="keycap" id="retry-keycap" aria-hidden="true">↵</span>
-            </button>
+              ></button>
+            </div>
 
             <button
               class="disclosure-btn"
@@ -1186,9 +1272,19 @@
       };
 
       let retryLocked = false;
+      let awaitingRetryAck = false;
       let retryUnlockTimer;
       let countdownTimer;
       let toastTimer;
+
+      const isBusyState = (state = currentState) => {
+        const phase = state?.phase ?? "failed";
+        return (
+          phase === "starting" ||
+          phase === "auto-retrying" ||
+          phase === "retrying"
+        );
+      };
 
       const showToast = (message) => {
         const el = $("toast");
@@ -1224,19 +1320,21 @@
         else drawer.setAttribute("inert", "");
       };
 
-      const renderState = (state) => {
+      const renderState = (state, options = {}) => {
         if (!state || typeof state !== "object") return;
         currentState = state;
         clearCountdown();
 
         const phase = state.phase ?? "failed";
         const reason = state.reason ?? "timeout";
-        const busy =
-          phase === "starting" ||
-          phase === "auto-retrying" ||
-          phase === "retrying";
+        const busy = isBusyState(state);
 
-        if (!busy) {
+        if (options.authoritative === true) {
+          awaitingRetryAck = false;
+          clearRetryUnlock();
+          if (!busy) retryLocked = false;
+        } else if (!busy) {
+          awaitingRetryAck = false;
           retryLocked = false;
           clearRetryUnlock();
         }
@@ -1245,7 +1343,9 @@
         card.dataset.phase = phase;
         const tone = busy
           ? "progress"
-          : phase === "exhausted" || reason === "service-error"
+          : phase === "exhausted" ||
+              reason === "service-error" ||
+              reason === "manual-recovery"
             ? "danger"
             : "warn";
         card.dataset.tone = tone;
@@ -1263,9 +1363,15 @@
                 ? "statusBadgeRetrying"
                 : phase === "exhausted"
                   ? "statusBadgeExhausted"
-                  : reason === "timeout"
-                    ? "statusBadgeTimeout"
-                    : "statusBadgeFailed";
+                  : reason === "manual-recovery"
+                    ? "statusBadgeManualRecovery"
+                    : reason === "replan-required"
+                      ? "statusBadgeReplanRequired"
+                      : reason === "interrupted"
+                        ? "statusBadgeInterrupted"
+                        : reason === "timeout"
+                          ? "statusBadgeTimeout"
+                          : "statusBadgeFailed";
         $("status-badge").textContent = t(badgeKey);
 
         const titleKey =
@@ -1277,9 +1383,15 @@
                 ? "titleRetrying"
                 : phase === "exhausted"
                   ? "titleExhausted"
-                  : reason === "timeout"
-                    ? "titleTimeout"
-                    : "titleFailed";
+                  : reason === "manual-recovery"
+                    ? "titleManualRecovery"
+                    : reason === "replan-required"
+                      ? "titleReplanRequired"
+                      : reason === "interrupted"
+                        ? "titleInterrupted"
+                        : reason === "timeout"
+                          ? "titleTimeout"
+                          : "titleFailed";
         $("title").textContent = t(titleKey);
 
         const attempt = Number(state.attempt) || 1;
@@ -1297,11 +1409,34 @@
                 ? "descriptionRetrying"
                 : phase === "exhausted"
                   ? "descriptionExhausted"
-                  : reason === "timeout"
-                    ? "descriptionTimeout"
-                    : "descriptionFailed";
+                  : reason === "manual-recovery"
+                    ? "descriptionManualRecovery"
+                    : reason === "replan-required"
+                      ? "descriptionReplanRequired"
+                      : reason === "interrupted"
+                        ? "descriptionInterrupted"
+                        : reason === "timeout"
+                          ? "descriptionTimeout"
+                          : "descriptionFailed";
           $("desc").textContent = t(descKey);
         }
+
+        const safeStrip = $("safe-strip");
+        const stripKind =
+          reason === "manual-recovery"
+            ? "caution"
+            : reason === "replan-required"
+              ? "advisory"
+              : "safe";
+        safeStrip.dataset.kind = stripKind;
+        $("strip-icon-safe").toggleAttribute("hidden", stripKind !== "safe");
+        $("strip-icon-caution").toggleAttribute("hidden", stripKind === "safe");
+        $("safe-strip-text").textContent =
+          reason === "manual-recovery"
+            ? t("manualRecoveryNoticeLabel")
+            : reason === "replan-required"
+              ? t("replanNoticeLabel")
+              : t("dataSafeLabel");
 
         const progressStrip = $("progress-strip");
         progressStrip.hidden = !busy;
@@ -1336,6 +1471,16 @@
           ? t("retryButtonBusy")
           : t("retryButton");
 
+        const resetDisabled = busy || retryLocked;
+        const resetBtn = $("reset-btn");
+        resetBtn.disabled = resetDisabled;
+        resetBtn.setAttribute("aria-disabled", String(resetDisabled));
+        $("reset-confirm").disabled = resetDisabled;
+        const replanSetupBtn = $("replan-setup-btn");
+        replanSetupBtn.hidden = reason !== "replan-required";
+        replanSetupBtn.disabled = resetDisabled;
+        if (resetDisabled) closeResetModal(false);
+
         const diag = state.diagnostics ?? {};
         const unknown = t("diagnosticsValueUnknown");
         $("kv-stage").textContent = diag.stage || unknown;
@@ -1360,28 +1505,47 @@
         $("send-btn").hidden = state.canSendDiagnostics !== true;
       };
 
-      const triggerRetry = () => {
-        const phase = currentState?.phase ?? "failed";
-        if (
-          retryLocked ||
-          phase === "starting" ||
-          phase === "retrying" ||
-          phase === "auto-retrying"
-        ) {
-          return;
-        }
-        retryLocked = true;
-        renderState({
-          ...currentState,
-          phase: "retrying",
-        });
-        // Safety fallback so a dropped request never permanently locks the button.
-        clearRetryUnlock();
-        retryUnlockTimer = setTimeout(() => {
+      const reconcileUnacknowledgedRetry = async () => {
+        if (!awaitingRetryAck) return;
+        try {
+          if (typeof fetch === "function") {
+            const response = await fetch("app://shell/startup-recovery/state", {
+              cache: "no-store",
+            });
+            if (response.ok) {
+              const payload = await response.json();
+              if (payload && payload.state) {
+                renderState(payload.state, { authoritative: true });
+                return;
+              }
+            }
+          }
+        } catch {}
+        if (awaitingRetryAck) {
+          awaitingRetryAck = false;
           retryLocked = false;
           if (currentState?.phase === "retrying") {
             renderState({ ...currentState, phase: "failed" });
           }
+        }
+      };
+
+      const triggerRetry = () => {
+        if (retryLocked || isBusyState(currentState)) {
+          return;
+        }
+        retryLocked = true;
+        awaitingRetryAck = true;
+        renderState({
+          ...currentState,
+          phase: "retrying",
+        });
+        // Safety fallback only when the main process never acknowledges the
+        // retry POST; cleared immediately once main pushes any state update.
+        clearRetryUnlock();
+        retryUnlockTimer = setTimeout(() => {
+          retryUnlockTimer = undefined;
+          void reconcileUnacknowledgedRetry();
         }, 60_000);
         postAction("app://shell/startup-recovery/retry");
       };
@@ -1421,6 +1585,7 @@
       };
 
       const openResetModal = () => {
+        if (retryLocked || isBusyState(currentState)) return;
         const stage = $("stage");
         stage.inert = true;
         stage.setAttribute("inert", "");
@@ -1440,6 +1605,7 @@
       };
 
       $("retry-btn").addEventListener("click", triggerRetry);
+      $("replan-setup-btn").addEventListener("click", openResetModal);
       $("disclosure-btn").addEventListener("click", () => {
         setDisclosureOpen($("disclosure").dataset.open !== "true");
       });
@@ -1460,6 +1626,10 @@
         if (event.target === $("reset-backdrop")) closeResetModal(true);
       });
       $("reset-confirm").addEventListener("click", () => {
+        if (retryLocked || isBusyState(currentState)) {
+          closeResetModal(false);
+          return;
+        }
         closeResetModal(false);
         postAction("app://shell/startup-recovery/reset");
       });
@@ -1491,7 +1661,7 @@
       });
 
       window.__lingerUpdateColdStartRecovery = (nextState) => {
-        renderState(nextState);
+        renderState(nextState, { authoritative: true });
       };
       window.__lingerSetColdStartTheme = (nextTheme) => {
         if (

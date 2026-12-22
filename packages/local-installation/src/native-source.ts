@@ -2355,7 +2355,7 @@ async function runNativeSource(
           storedBefore?.source &&
           storedBefore.releaseDir !== current.releaseDir,
         );
-        const [teamhubState, nodeServicesState, webState, postgresState] =
+        const [teamhubState, nodeServicesState, webState] =
           await inspectNativeProcesses(current.root, [
             "teamhub",
             "node-services",
@@ -2367,10 +2367,12 @@ async function runNativeSource(
           nodeServicesState?.running ||
           webState?.running,
         );
-        const postgresWasRunning = Boolean(postgresState?.running);
-        // Mark before startup so a failed init/readiness step can stop a process
-        // it managed to create without touching a previously running cluster.
-        if (!postgresWasRunning) started.push("postgres");
+        const recordStarted = (name: NativeService) => {
+          if (!started.includes(name)) started.push(name);
+        };
+        // Record PostgreSQL for rollback strictly if startNativeProcess
+        // actually launches a brand-new lease in this run, never based on a
+        // speculative pre-check that could misclassify an already-running DB.
         const { legacyBackup } = await timed(
           "Preparing private PostgreSQL",
           () =>
@@ -2382,6 +2384,7 @@ async function runNativeSource(
               env,
               signal,
               onOutput: (chunk) => output.write(chunk),
+              onPostgresStarted: () => recordStarted("postgres"),
             }),
         );
         if (legacyBackup)
@@ -2407,13 +2410,12 @@ async function runNativeSource(
           if (voiceDeferred) return;
           const liveKit = voice && (await readLiveKitSettings(current.root));
           if (voice && liveKit) {
-            if (!(await inspectNativeProcess(current.root, "livekit")).running)
-              started.push("livekit");
             await startNativeLiveKit({
               root: current.root,
               executable: voice.livekit,
               settings: liveKit,
               signal,
+              onStarted: () => recordStarted("livekit"),
             });
           } else if (
             (await inspectNativeProcess(current.root, "livekit")).running
@@ -2424,8 +2426,6 @@ async function runNativeSource(
           const rustXNG =
             searchTools && (await readRustXNGSettings(current.root));
           if (searchTools && rustXNG) {
-            if (!(await inspectNativeProcess(current.root, "rustxng")).running)
-              started.push("rustxng");
             try {
               await startNativeRustXNG({
                 root: current.root,
@@ -2434,6 +2434,7 @@ async function runNativeSource(
                 settings: rustXNG,
                 proxyEnvSource: env,
                 signal,
+                onStarted: () => recordStarted("rustxng"),
               });
             } catch (error: unknown) {
               if (signal.aborted) throw error;
@@ -2695,26 +2696,34 @@ async function runNativeSource(
             }
           }
           const serviceNames = ["teamhub", "node-services", "web"] as const;
-          const states = await inspectNativeProcesses(
-            current.root,
-            serviceNames,
-          );
-          for (const [index, name] of serviceNames.entries()) {
-            if (
-              !states[index]!.running &&
-              !(preStopped && name === "node-services") &&
-              !(webPreStop && name === "web")
-            )
-              started.push(name);
-          }
+          const shouldTrackRollback = (
+            name: (typeof serviceNames)[number],
+          ): boolean =>
+            !(preStopped && name === "node-services") &&
+            !(webPreStop && name === "web");
           await finalizeServiceRegion();
-          // Settle every start before rollback so a supervisor still being
-          // spawned is recorded and can be stopped.
+          // Settle every start before rollback so only processes confirmed to
+          // have acquired a new lease in this run enter the rollback list.
           const results = await Promise.allSettled(
             serviceNames.map((name) =>
-              startNativeProcess(serviceOptions(name)),
+              startNativeProcess({
+                ...serviceOptions(name),
+                onStarted: () => {
+                  if (shouldTrackRollback(name)) recordStarted(name);
+                },
+              }),
             ),
           );
+          for (const [index, result] of results.entries()) {
+            const name = serviceNames[index]!;
+            if (
+              result.status === "fulfilled" &&
+              result.value?.launched === true &&
+              shouldTrackRollback(name)
+            ) {
+              recordStarted(name);
+            }
+          }
           const failed = results.find((result) => result.status === "rejected");
           if (failed) throw failed.reason;
           // Pre-provision the local owner directly in PostgreSQL while

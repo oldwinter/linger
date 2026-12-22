@@ -60,7 +60,7 @@ function formatInspectionFailure(
 function runProcess(
   executable: string,
   args: string[],
-  options: { timeoutMs: number; locale?: "c" | "inherited" },
+  options: { timeoutMs: number; locale?: "c" | "inherited"; stepName?: string },
 ): Promise<ProcessResult> {
   // Inspectors must not inherit the lease and appear among the owned processes.
   // ps prints lstart in the caller's locale (a zh-CN Mac prints a different
@@ -71,6 +71,7 @@ function runProcess(
       ? { ...process.env }
       : { ...process.env, LC_ALL: "C", LANG: "C" };
   delete env[leaseKey];
+  const startedAt = Date.now();
   return new Promise<ProcessResult>((resolve, reject) => {
     execFile(
       executable,
@@ -84,6 +85,27 @@ function runProcess(
       },
       (error, stdout, stderr) => {
         if (error && error.code !== 1) {
+          const elapsedMs = Math.max(0, Date.now() - startedAt);
+          if (error.killed && error.signal) {
+            const substep = options.stepName ?? "native_process_identity";
+            const commandName = path.basename(executable);
+            const timeoutError = Object.assign(
+              new Error(
+                `Native process identity inspection timed out (${substep}, ${elapsedMs}ms / ${options.timeoutMs}ms).`,
+                { cause: error },
+              ),
+              {
+                code: "COMMAND_TIMEOUT" as const,
+                substep,
+                commandName,
+                elapsedMs,
+                timeoutMs: options.timeoutMs,
+                retryable: true,
+              },
+            );
+            reject(timeoutError);
+            return;
+          }
           const detail = formatInspectionFailure(error, stderr);
           reject(
             new Error(
@@ -441,12 +463,17 @@ export async function nativeProcessIdentity(
         runProcess(
           "/bin/ps",
           ["-p", String(pid), "-o", "lstart=,uid=,pgid=,stat="],
-          { timeoutMs: 15_000, locale },
+          {
+            timeoutMs: 15_000,
+            locale,
+            stepName: "native_process_identity_birth",
+          },
         ),
         // Read only this candidate. Never print the output: it contains
         // environment values. The unguessable launch lease survives execve.
         runProcess("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], {
           timeoutMs: 15_000,
+          stepName: "native_process_identity_lease",
         }),
       ]);
       if (
@@ -465,7 +492,17 @@ export async function nativeProcessIdentity(
         return;
       return parsed.birth;
     }
-  } catch {
+  } catch (error) {
+    // Distinguish an indeterminate inspector timeout from a confirmed absent
+    // process so callers never treat an alive service as missing or enqueue
+    // it for rollback termination.
+    if (
+      error &&
+      typeof error === "object" &&
+      (error as { code?: unknown }).code === "COMMAND_TIMEOUT"
+    ) {
+      throw error;
+    }
     return;
   }
 }
@@ -560,6 +597,7 @@ async function darwinLeaseProcesses(lease: string): Promise<{
     child.once("error", reject);
     child.once("close", (code, signal) => resolve({ code, signal }));
   });
+  const startedAt = Date.now();
   const timer = setTimeout(() => {
     timedOut = true;
     child.kill("SIGTERM");
@@ -579,11 +617,22 @@ async function darwinLeaseProcesses(lease: string): Promise<{
     })();
     const [, exit] = await Promise.all([consume, status]);
     if (timedOut) {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
       const detail = sanitizeInspectionStderr(stderr);
-      throw new Error(
-        detail
-          ? `Native process identity could not be inspected (timed out (SIGTERM): ${detail}).`
-          : "Native process identity could not be inspected (timed out (SIGTERM)).",
+      throw Object.assign(
+        new Error(
+          detail
+            ? `Native process identity could not be inspected (timed out (SIGTERM): ${detail}).`
+            : "Native process identity could not be inspected (timed out (SIGTERM)).",
+        ),
+        {
+          code: "COMMAND_TIMEOUT" as const,
+          substep: "native_process_lease_scan",
+          commandName: "ps",
+          elapsedMs,
+          timeoutMs: 15_000,
+          retryable: true,
+        },
       );
     }
     if (exit.code !== 0 && exit.code !== 1) {

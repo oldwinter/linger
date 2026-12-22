@@ -13,6 +13,9 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
   statusBadgeRetrying: "Restarting",
   statusBadgeTimeout: "Startup timed out",
   statusBadgeFailed: "Startup interrupted",
+  statusBadgeInterrupted: "Recovery paused",
+  statusBadgeManualRecovery: "Manual check needed",
+  statusBadgeReplanRequired: "Setup review needed",
   statusBadgeExhausted: "Retry needed",
 
   titleStarting: "Starting local service",
@@ -20,6 +23,9 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
   titleRetrying: "Restarting local service",
   titleTimeout: "Local service startup timed out",
   titleFailed: "Local service could not start",
+  titleInterrupted: "Automatic recovery was paused",
+  titleManualRecovery: "Pre-start recovery did not finish",
+  titleReplanRequired: "Local configuration needs review",
   titleExhausted: "Local service did not start after retries",
 
   descriptionStarting:
@@ -32,11 +38,21 @@ export const startupRecoveryMessages = defineMessages("startupRecovery", {
     "The local service took too long to respond, which can happen when the computer just restarted or disk activity is high. Your conversations and local data are safely preserved.",
   descriptionFailed:
     "The local service stopped before finishing startup. Your conversations and local data are safely preserved—try restarting it below.",
+  descriptionInterrupted:
+    "Automatic startup recovery was paused by another maintenance operation. Your conversations and local data are safely preserved—click below to restart the local service.",
+  descriptionManualRecovery:
+    "A recovery step after an interrupted update did not finish automatically. LingerX paused startup to avoid making further changes. Open the logs or save diagnostics to check what needs attention, then try restarting or run setup again.",
+  descriptionReplanRequired:
+    "The saved local setup needs to be reviewed or confirmed before starting. Your conversations and local data will not be deleted—open Set Up Again to review your configuration, or try restarting below.",
   descriptionExhausted:
     "Automatic recovery reached its limit without the local service coming online. Your conversations and local data are safely preserved—you can try restarting manually or inspect the diagnostic summary.",
 
   dataSafeLabel:
     "All conversations, settings, and local files remain safely stored on this computer.",
+  manualRecoveryNoticeLabel:
+    "Pre-start recovery is incomplete, so local data status cannot be verified automatically yet. Retrying only re-checks the pre-start step.",
+  replanNoticeLabel:
+    "Retrying re-applies the current configuration. To review or pick a new configuration, choose Set Up Again.",
 
   progressAutoRetryCountdown: "Retrying automatically in {seconds}s…",
   progressRestartingNow: "Restarting local service, please wait…",

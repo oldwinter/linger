@@ -69,6 +69,8 @@ export interface NativeProcessState {
   running: boolean;
   pid?: number;
   releaseVersion?: string;
+  /** True only when `startNativeProcess` launched a new lease in this call. */
+  launched?: boolean;
 }
 const leaseKey = "LINGER_NATIVE_PROCESS_LEASE";
 /**
@@ -537,6 +539,11 @@ export async function startNativeProcess(
      * belongs to the target release.
      */
     releaseVersion?: string;
+    /**
+     * Invoked only after a brand-new lease is spawned and persisted so callers
+     * record rollback targets strictly for processes launched in this run.
+     */
+    onStarted?: () => void;
   },
 ): Promise<NativeProcessState> {
   options.signal?.throwIfAborted();
@@ -558,6 +565,7 @@ export async function startNativeProcess(
       return {
         running: true,
         pid: existing.pid,
+        launched: false,
         ...(existing.releaseVersion
           ? { releaseVersion: existing.releaseVersion }
           : {}),
@@ -725,6 +733,7 @@ export async function startNativeProcess(
       disconnectChild(child);
       child.unref();
       childPid = child.pid;
+      options.onStarted?.();
     } catch (error) {
       // A failed record write or aborted startup must not leave an unmanageable
       // owned group behind; request stop first so a restarting supervisor does
@@ -792,6 +801,7 @@ export async function startNativeProcess(
   return {
     running: true,
     pid: childPid,
+    launched: true,
     ...(options.releaseVersion
       ? { releaseVersion: options.releaseVersion }
       : {}),

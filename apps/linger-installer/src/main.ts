@@ -1,5 +1,6 @@
 import path from "node:path";
 import { lingerHome } from "@linger/local-installation/home";
+import { extractCommandTimeoutInfo } from "@linger/local-installation/process";
 import {
   windowsPrivateRefusal,
   type WindowsPrivateRefusal,
@@ -332,18 +333,75 @@ const serveFailed = (error: unknown) => {
   if (line) process.stdout.write(line);
   failedToStart(error);
 };
+/** Builds the structured JSON outcome for a top-level `--resume` exception. */
+export function buildResumeFailureOutcome(error: unknown): {
+  code: 1;
+  state: "failed";
+  message: string;
+  details?: Record<string, unknown>;
+} {
+  const timeoutInfo = extractCommandTimeoutInfo(error);
+  return {
+    code: 1,
+    state: "failed",
+    message: error instanceof Error ? error.message : String(error),
+    details: timeoutInfo
+      ? {
+          code: timeoutInfo.code,
+          causeCode: timeoutInfo.code,
+          substep: timeoutInfo.substep,
+          commandName: timeoutInfo.commandName,
+          elapsedMs: timeoutInfo.elapsedMs,
+          ...(timeoutInfo.timeoutMs !== undefined
+            ? { timeoutMs: timeoutInfo.timeoutMs }
+            : {}),
+          ...(timeoutInfo.idleTimeoutMs !== undefined
+            ? { idleTimeoutMs: timeoutInfo.idleTimeoutMs }
+            : {}),
+          retryable: true,
+        }
+      : undefined,
+  };
+}
+
+/** Formats the structured `resume.log` outcome line with sanitized metadata. */
+export function formatResumeOutcomeLogLine(outcome: {
+  code: number;
+  state: string;
+  message: string;
+  details?: unknown;
+}): string {
+  const outcomeDetails =
+    outcome.details &&
+    typeof outcome.details === "object" &&
+    !Array.isArray(outcome.details)
+      ? (outcome.details as Record<string, unknown>)
+      : undefined;
+  const metaParts: string[] = [];
+  if (typeof outcomeDetails?.stage === "string")
+    metaParts.push(`stage=${outcomeDetails.stage}`);
+  if (typeof outcomeDetails?.substep === "string")
+    metaParts.push(`substep=${outcomeDetails.substep}`);
+  if (typeof outcomeDetails?.elapsedMs === "number")
+    metaParts.push(`elapsed_ms=${outcomeDetails.elapsedMs}`);
+  if (typeof outcomeDetails?.timeoutMs === "number")
+    metaParts.push(`timeout_ms=${outcomeDetails.timeoutMs}`);
+  if (typeof outcomeDetails?.causeCode === "string")
+    metaParts.push(`cause=${outcomeDetails.causeCode}`);
+  const metaSuffix = metaParts.length ? ` (${metaParts.join(" ")})` : "";
+  return `outcome code=${outcome.code} state=${outcome.state}${metaSuffix}: ${outcome.message}`;
+}
+
 async function resume(options: ReturnType<typeof parseInstallerArguments>) {
   // Headless restart for the desktop client: progress on stderr, the outcome
   // as one JSON line on stdout.
   const [
     { resumeSourceInstance },
     { withLocalmodelsToolCache },
-    { extractCommandTimeoutInfo },
     { openResumeLog },
   ] = await Promise.all([
     import("./server/resume.js"),
     import("@linger/local-installation/localmodels-tool"),
-    import("@linger/local-installation/process"),
     import("./server/resume-log.js"),
   ]);
   const resumeLog = await openResumeLog(options.home);
@@ -374,51 +432,8 @@ async function resume(options: ReturnType<typeof parseInstallerArguments>) {
             process.stderr.write(message.replace(/\n?$/, "\n"));
             resumeLog.write(message);
           },
-        }).catch((error: unknown) => {
-          const timeoutInfo = extractCommandTimeoutInfo(error);
-          return {
-            code: 1,
-            state: "failed",
-            message: error instanceof Error ? error.message : String(error),
-            details: timeoutInfo
-              ? {
-                  code: timeoutInfo.code,
-                  causeCode: timeoutInfo.code,
-                  substep: timeoutInfo.substep,
-                  commandName: timeoutInfo.commandName,
-                  elapsedMs: timeoutInfo.elapsedMs,
-                  ...(timeoutInfo.timeoutMs !== undefined
-                    ? { timeoutMs: timeoutInfo.timeoutMs }
-                    : {}),
-                  ...(timeoutInfo.idleTimeoutMs !== undefined
-                    ? { idleTimeoutMs: timeoutInfo.idleTimeoutMs }
-                    : {}),
-                  retryable: true,
-                }
-              : undefined,
-          };
-        });
-        const outcomeDetails =
-          resumeOutcome.details &&
-          typeof resumeOutcome.details === "object" &&
-          !Array.isArray(resumeOutcome.details)
-            ? (resumeOutcome.details as Record<string, unknown>)
-            : undefined;
-        const metaParts: string[] = [];
-        if (typeof outcomeDetails?.stage === "string")
-          metaParts.push(`stage=${outcomeDetails.stage}`);
-        if (typeof outcomeDetails?.substep === "string")
-          metaParts.push(`substep=${outcomeDetails.substep}`);
-        if (typeof outcomeDetails?.elapsedMs === "number")
-          metaParts.push(`elapsed_ms=${outcomeDetails.elapsedMs}`);
-        if (typeof outcomeDetails?.timeoutMs === "number")
-          metaParts.push(`timeout_ms=${outcomeDetails.timeoutMs}`);
-        if (typeof outcomeDetails?.causeCode === "string")
-          metaParts.push(`cause=${outcomeDetails.causeCode}`);
-        const metaSuffix = metaParts.length ? ` (${metaParts.join(" ")})` : "";
-        resumeLog.write(
-          `outcome code=${resumeOutcome.code} state=${resumeOutcome.state}${metaSuffix}: ${resumeOutcome.message}`,
-        );
+        }).catch((error: unknown) => buildResumeFailureOutcome(error));
+        resumeLog.write(formatResumeOutcomeLogLine(resumeOutcome));
         // The desktop's own Computer takes the runtime and localmodels tool paths
         // from every resume, so an install from before it knew one gains it.
         // The desktop does not read resume stderr, so timings ride in the outcome.

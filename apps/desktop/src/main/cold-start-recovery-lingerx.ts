@@ -2,6 +2,7 @@ import { redact } from "@linger/local-installation/redaction";
 
 export const COLD_START_RECOVERY_PATH = "/startup-recovery-lingerx.html";
 export const COLD_START_RECOVERY_URL = `app://shell${COLD_START_RECOVERY_PATH}`;
+export const COLD_START_RECOVERY_STATE_PATH = "/startup-recovery/state";
 export const COLD_START_RECOVERY_ACTION_PREFIX = "/startup-recovery/";
 
 export const COLD_START_RECOVERY_ACTIONS = [
@@ -32,7 +33,9 @@ export type ColdStartRecoveryPhase =
 export type ColdStartFailureReason =
   | "timeout"
   | "service-error"
-  | "interrupted";
+  | "interrupted"
+  | "manual-recovery"
+  | "replan-required";
 
 export interface ColdStartFailureMetadata {
   readonly stage?: string;
@@ -43,6 +46,15 @@ export interface ColdStartFailureMetadata {
   readonly causeCode?: string;
   readonly retryable?: boolean;
   readonly totalMs?: number;
+  readonly reasonOverride?: ColdStartFailureReason;
+}
+
+export function isColdStartRecoveryBusyPhase(
+  phase: ColdStartRecoveryPhase | undefined,
+): boolean {
+  return (
+    phase === "starting" || phase === "auto-retrying" || phase === "retrying"
+  );
 }
 
 export interface ColdStartRecoveryDiagnostics {
@@ -127,14 +139,50 @@ export function extractColdStartFailureMetadata(
   };
 }
 
+const MANUAL_RECOVERY_STAGES = new Set(["before_resume", "legacy_migration"]);
+const MANUAL_RECOVERY_CODES = new Set([
+  "BEFORE_RESUME_FAILED",
+  "LEGACY_MIGRATION_FAILED",
+]);
+const REPLAN_REQUIRED_CODES = new Set([
+  "LOCAL_MODELS_APPROVAL_REQUIRED",
+  "LOCAL_MODELS_RECOVERY_REQUIRED",
+]);
+
+function isManualRecoveryFailure(
+  meta: ColdStartFailureMetadata | undefined,
+): boolean {
+  if (!meta) return false;
+  return (
+    (typeof meta.stage === "string" &&
+      MANUAL_RECOVERY_STAGES.has(meta.stage)) ||
+    (typeof meta.errorCode === "string" &&
+      MANUAL_RECOVERY_CODES.has(meta.errorCode))
+  );
+}
+
+function isReplanRequiredFailure(
+  meta: ColdStartFailureMetadata | undefined,
+): boolean {
+  if (!meta) return false;
+  return (
+    typeof meta.errorCode === "string" &&
+    REPLAN_REQUIRED_CODES.has(meta.errorCode)
+  );
+}
+
 /**
  * Returns true only when structured failure metadata identifies a recoverable
- * cold-start timeout. Never matches natural-language error prose.
+ * cold-start timeout. Never matches natural-language error prose, and never
+ * auto-retries failures requiring manual recovery or setup replanning.
  */
 export function isRecoverableColdStartTimeout(
   meta: ColdStartFailureMetadata | undefined,
 ): boolean {
   if (!meta) return false;
+  if (isManualRecoveryFailure(meta) || isReplanRequiredFailure(meta)) {
+    return false;
+  }
   return (
     meta.causeCode === "COMMAND_TIMEOUT" ||
     meta.errorCode === "COMMAND_TIMEOUT" ||
@@ -145,6 +193,9 @@ export function isRecoverableColdStartTimeout(
 export function classifyColdStartFailureReason(
   meta: ColdStartFailureMetadata | undefined,
 ): ColdStartFailureReason {
+  if (meta?.reasonOverride) return meta.reasonOverride;
+  if (isManualRecoveryFailure(meta)) return "manual-recovery";
+  if (isReplanRequiredFailure(meta)) return "replan-required";
   return isRecoverableColdStartTimeout(meta) ? "timeout" : "service-error";
 }
 
@@ -267,6 +318,20 @@ export function isBlankOrErrorDocumentUrl(rawUrl: string | undefined): boolean {
 }
 
 export type RecoveryShellTheme = "light" | "dark" | "black" | "system";
+
+export function normalizeRecoveryShellTheme(
+  value: unknown,
+): RecoveryShellTheme | undefined {
+  if (
+    value === "light" ||
+    value === "dark" ||
+    value === "black" ||
+    value === "system"
+  ) {
+    return value;
+  }
+  return undefined;
+}
 
 export function embedColdStartRecoveryPayload(
   pageHtml: string,

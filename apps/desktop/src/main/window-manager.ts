@@ -1,4 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
 import {
   BaseWindow,
@@ -47,13 +49,17 @@ import {
 } from "../shared/api.js";
 import {
   COLD_START_RECOVERY_PATH,
+  COLD_START_RECOVERY_STATE_PATH,
   COLD_START_RECOVERY_URL,
   type ColdStartRecoveryState,
+  type RecoveryShellTheme,
   buildColdStartRecoveryState,
   embedColdStartRecoveryPayload,
   isBlankOrErrorDocumentUrl,
   isColdStartRecoveryActionPath,
+  isColdStartRecoveryBusyPhase,
   isColdStartRecoveryUrl,
+  normalizeRecoveryShellTheme,
 } from "./cold-start-recovery-lingerx.js";
 import { attachContentContextMenu } from "./context-menu.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
@@ -130,6 +136,10 @@ export interface WindowManagerOptions {
   readonly requestQuit?: () => void | Promise<void>;
   // Opens the Mobile Companion pairing window from the non-macOS title bar.
   readonly openMobileCompanion?: () => void;
+  // Optional sidecar file storing the Web SPA's explicit theme variant
+  // (including pure black OLED) so standalone recovery pages honor it across
+  // restarts without modifying DesktopConfig schema.
+  readonly themeVariantFile?: string;
 }
 
 export interface UpdatingProgressState {
@@ -158,6 +168,8 @@ const MIN_VISIBLE_TITLEBAR_WIDTH = 300;
 const DEFAULT_WINDOW_WIDTH = 1280;
 const DEFAULT_WINDOW_HEIGHT = 820;
 const REVEAL_FALLBACK_MS = 1_500;
+const RENDERER_CRASH_WINDOW_MS = 10_000;
+const RENDERER_CRASH_MAX_RELOADS = 3;
 const ERROR_SURFACE_PROBE_TIMEOUT_MS = 250;
 // Matches both current Web builds (`data-route-error-surface`) and older Web
 // builds rendering the unreachable surface before the attribute existed.
@@ -480,6 +492,11 @@ export class WindowManagerModule implements Module {
   #recoveryActionToken: string | undefined;
   #pendingStartFailure: string | undefined;
   #recoveryReloadAttempted = false;
+  #pendingWorkspaceNavigationUrl: string | undefined;
+  #rendererCrashWindowStartAt = 0;
+  #rendererCrashCount = 0;
+  #persistedShellThemeVariant: RecoveryShellTheme | undefined;
+  #persistedShellThemeLoaded = false;
   // Tracks the active floating voice window, when there is one.
   #closeBriefing?: () => void;
   #voiceWindow:
@@ -580,6 +597,9 @@ export class WindowManagerModule implements Module {
     this.#coldStartRecoveryLoaded = false;
     this.#pendingStartFailure = undefined;
     this.#recoveryReloadAttempted = false;
+    this.#pendingWorkspaceNavigationUrl = undefined;
+    this.#rendererCrashWindowStartAt = 0;
+    this.#rendererCrashCount = 0;
     this.#clearRevealTimer();
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
@@ -1052,6 +1072,12 @@ export class WindowManagerModule implements Module {
         isBlankOrErrorDocumentUrl(this.#content.webContents.getURL())
       ) {
         this.#loadLocal("failed", this.#pendingStartFailure);
+      } else if (
+        this.#pendingWorkspaceNavigationUrl &&
+        !this.#content.webContents.isLoading() &&
+        isBlankOrErrorDocumentUrl(this.#content.webContents.getURL())
+      ) {
+        this.#reloadPendingWorkspaceIfAllowed(this.#content.webContents);
       }
       if (
         this.#isWindowHidden(this.#window) &&
@@ -1578,12 +1604,19 @@ export class WindowManagerModule implements Module {
       !this.#content.webContents.isDestroyed() &&
       isColdStartRecoveryUrl(this.#content.webContents.getURL())
     ) {
-      const theme = this.#ctx?.config.get().theme ?? "system";
+      const theme = this.#resolveRecoveryShellTheme();
       void this.#content.webContents
         .executeJavaScript(
           `window.__lingerSetColdStartTheme?.(${JSON.stringify(theme)})`,
         )
         .catch(() => undefined);
+    } else if (
+      this.#content &&
+      !this.#content.webContents.isDestroyed() &&
+      this.#serverUrl() &&
+      sameOrigin(this.#content.webContents.getURL(), this.#serverUrl()!)
+    ) {
+      this.#syncShellThemeVariantFromWorkspace(this.#content.webContents);
     }
   }
 
@@ -1757,6 +1790,9 @@ export class WindowManagerModule implements Module {
     if (decision.action === "noop" || !decision.targetUrl) return;
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = new URL(decision.targetUrl).origin;
+    this.#pendingWorkspaceNavigationUrl = decision.targetUrl;
+    this.#rendererCrashCount = 0;
+    this.#rendererCrashWindowStartAt = 0;
     this.#showingShellPage = "none";
     this.#shellPageMode = "none";
     this.#shellPageContent = undefined;
@@ -1853,6 +1889,7 @@ export class WindowManagerModule implements Module {
     };
     this.#coldStartRecoveryState = enriched;
     this.#pendingStartFailure = undefined;
+    this.#pendingWorkspaceNavigationUrl = undefined;
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     this.#recoveryReloadAttempted = false;
@@ -1902,6 +1939,119 @@ export class WindowManagerModule implements Module {
     } catch {
       return false;
     }
+  }
+
+  #themeVariantFilePath(): string | undefined {
+    if (this.#options.themeVariantFile) return this.#options.themeVariantFile;
+    try {
+      const dir = app?.getPath?.("userData");
+      if (!dir) return undefined;
+      return path.join(dir, "cold-start-theme-variant.json");
+    } catch {
+      return undefined;
+    }
+  }
+
+  #readPersistedShellThemeVariant(): RecoveryShellTheme | undefined {
+    if (this.#persistedShellThemeLoaded) {
+      return this.#persistedShellThemeVariant;
+    }
+    this.#persistedShellThemeLoaded = true;
+    const file = this.#themeVariantFilePath();
+    if (!file) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+        theme?: unknown;
+      };
+      this.#persistedShellThemeVariant = normalizeRecoveryShellTheme(
+        parsed?.theme,
+      );
+    } catch {
+      this.#persistedShellThemeVariant = undefined;
+    }
+    return this.#persistedShellThemeVariant;
+  }
+
+  #writePersistedShellThemeVariant(theme: RecoveryShellTheme): void {
+    this.#persistedShellThemeLoaded = true;
+    this.#persistedShellThemeVariant = theme;
+    const file = this.#themeVariantFilePath();
+    if (!file) return;
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `${JSON.stringify({ theme })}\n`, { mode: 0o600 });
+    } catch {
+      // Best-effort sidecar persistence; never disrupt navigation.
+    }
+  }
+
+  #syncShellThemeVariantFromWorkspace(contents: WebContents): void {
+    if (
+      contents.isDestroyed() ||
+      typeof contents.executeJavaScript !== "function"
+    ) {
+      return;
+    }
+    void Promise.resolve(
+      contents.executeJavaScript(
+        '(() => { try { return localStorage.getItem("linger.theme"); } catch { return null; } })()',
+      ),
+    )
+      .then((value: unknown) => {
+        const normalized = normalizeRecoveryShellTheme(value);
+        if (normalized) this.#writePersistedShellThemeVariant(normalized);
+      })
+      .catch(() => undefined);
+  }
+
+  #resolveRecoveryShellTheme(): RecoveryShellTheme {
+    const configTheme = normalizeRecoveryShellTheme(
+      this.#ctx?.config.get().theme,
+    );
+    if (configTheme === "black" || configTheme === "light") {
+      return configTheme;
+    }
+    const persisted = this.#readPersistedShellThemeVariant();
+    if (configTheme === "dark") {
+      return persisted === "black" ? "black" : "dark";
+    }
+    if (configTheme === "system") {
+      return "system";
+    }
+    return persisted ?? "system";
+  }
+
+  #recordRendererCrash(reason: string): "reload" | "fallback" | "suppressed" {
+    const now = Date.now();
+    if (now - this.#rendererCrashWindowStartAt > RENDERER_CRASH_WINDOW_MS) {
+      this.#rendererCrashWindowStartAt = now;
+      this.#rendererCrashCount = 0;
+    }
+    this.#rendererCrashCount += 1;
+    if (this.#rendererCrashCount < RENDERER_CRASH_MAX_RELOADS) {
+      this.#ctx?.log.warn("window.render_process_gone", {
+        reason,
+        crash_count: this.#rendererCrashCount,
+      });
+      return "reload";
+    }
+    if (this.#rendererCrashCount === RENDERER_CRASH_MAX_RELOADS) {
+      this.#ctx?.log.warn("window.render_process_gone", {
+        reason,
+        crash_count: this.#rendererCrashCount,
+        limit_reached: true,
+      });
+      return "fallback";
+    }
+    return "suppressed";
+  }
+
+  #reloadPendingWorkspaceIfAllowed(contents: WebContents): void {
+    if (!this.#pendingWorkspaceNavigationUrl || contents.isDestroyed()) return;
+    if (this.#rendererCrashCount >= RENDERER_CRASH_MAX_RELOADS) return;
+    void contents
+      .loadURL(this.#pendingWorkspaceNavigationUrl)
+      .catch(() => undefined);
   }
 
   #loadColdStartRecoveryPage(): void {
@@ -2281,6 +2431,8 @@ export class WindowManagerModule implements Module {
       if (isColdStartRecoveryUrl(loadedUrl)) {
         this.#coldStartRecoveryLoaded = true;
         this.#recoveryReloadAttempted = false;
+        this.#rendererCrashCount = 0;
+        this.#rendererCrashWindowStartAt = 0;
         if (this.#coldStartRecoveryState) {
           this.#pushColdStartRecoveryState(
             contents,
@@ -2303,6 +2455,9 @@ export class WindowManagerModule implements Module {
           return;
         }
         this.#pendingTargetOrigin = undefined;
+        this.#pendingWorkspaceNavigationUrl = undefined;
+        this.#rendererCrashCount = 0;
+        this.#rendererCrashWindowStartAt = 0;
         this.#showingShellPage = "none";
         this.#shellPageMode = "none";
         this.#shellPageContent = undefined;
@@ -2312,6 +2467,10 @@ export class WindowManagerModule implements Module {
         this.#coldStartRecoveryLoaded = false;
         this.#pendingStartFailure = undefined;
         this.#loadFailed = false;
+        const configuredServer = this.#serverUrl();
+        if (configuredServer && sameOrigin(loadedUrl, configuredServer)) {
+          this.#syncShellThemeVariantFromWorkspace(contents);
+        }
         if (this.#lastLoadReason !== undefined) {
           const durationMs =
             this.#loadStartedAt !== undefined
@@ -2382,16 +2541,42 @@ export class WindowManagerModule implements Module {
     contents.on("render-process-gone", (_event, details) => {
       this.#previews.closeAll();
       this.#coldStartRecoveryLoaded = false;
-      this.#ctx?.log.warn("window.render_process_gone", {
-        reason: details?.reason ?? "unknown",
-      });
-      if (this.#quitting || contents.isDestroyed()) return;
+      const reason = details?.reason ?? "unknown";
+      const decision = this.#recordRendererCrash(reason);
+      if (this.#quitting || contents.isDestroyed() || decision === "suppressed")
+        return;
+      if (this.#pendingWorkspaceNavigationUrl) {
+        if (decision === "reload") {
+          void contents
+            .loadURL(this.#pendingWorkspaceNavigationUrl)
+            .catch(() => undefined);
+        } else {
+          this.#pendingWorkspaceNavigationUrl = undefined;
+          this.#loadOffline(
+            "The workspace view stopped responding. Reload or reopen the window to try again.",
+            true,
+          );
+        }
+        return;
+      }
       if (this.#coldStartRecoveryState) {
-        this.#loadColdStartRecoveryPage();
+        if (decision === "reload") {
+          this.#loadColdStartRecoveryPage();
+        } else {
+          this.#loadLocal(
+            "failed",
+            this.#coldStartRecoveryState.diagnosticsText ||
+              "Local service startup failed.",
+          );
+        }
       } else if (this.#pendingStartFailure !== undefined) {
-        this.#loadLocal("failed", this.#pendingStartFailure);
+        if (decision === "reload") {
+          this.#loadLocal("failed", this.#pendingStartFailure);
+        }
       } else if (this.#showingShellPage === "starting") {
-        this.showStarting();
+        if (decision === "reload") {
+          this.showStarting();
+        }
       }
     });
     attachContentContextMenu({
@@ -2700,10 +2885,24 @@ export class WindowManagerModule implements Module {
             {
               token,
               state: recoveryState,
-              theme: this.#ctx?.config.get().theme ?? "system",
+              theme: this.#resolveRecoveryShellTheme(),
               platform: process.platform,
             },
           ),
+        );
+      }
+      if (url.pathname === COLD_START_RECOVERY_STATE_PATH) {
+        if (request.method !== "GET")
+          return new Response(null, { status: 405 });
+        return new Response(
+          JSON.stringify({ state: this.#coldStartRecoveryState ?? null }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          },
         );
       }
       if (isColdStartRecoveryActionPath(url.pathname)) {
@@ -2754,6 +2953,27 @@ export class WindowManagerModule implements Module {
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/startup-recovery/reset") {
+          type ResetArbiter = Module & {
+            requestRecoveryReset?: () => Promise<boolean>;
+          };
+          let arbiter: ResetArbiter | undefined;
+          try {
+            arbiter = this.#ctx?.get<ResetArbiter>("LocalServer");
+          } catch {
+            arbiter = undefined;
+          }
+          if (typeof arbiter?.requestRecoveryReset === "function") {
+            const accepted = await arbiter.requestRecoveryReset();
+            if (!accepted) {
+              return new Response(null, { status: 409 });
+            }
+            return new Response(null, { status: 204 });
+          }
+          if (
+            isColdStartRecoveryBusyPhase(this.#coldStartRecoveryState?.phase)
+          ) {
+            return new Response(null, { status: 409 });
+          }
           this.#recoveryActionToken = undefined;
           this.#coldStartRecoveryState = undefined;
           this.#coldStartRecoveryLoaded = false;
