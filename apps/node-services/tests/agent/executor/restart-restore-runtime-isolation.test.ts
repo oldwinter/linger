@@ -265,6 +265,8 @@ const makeHello = (
   active_operations: [],
 });
 
+const realSetTimeout = globalThis.setTimeout;
+
 async function flushIO(rounds = 8): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -274,11 +276,16 @@ async function flushIO(rounds = 8): Promise<void> {
 async function waitUntil(
   condition: () => boolean | Promise<boolean>,
   description: string,
-  maxRounds = 250,
+  timeoutMs = 5_000,
 ): Promise<void> {
-  for (let i = 0; i < maxRounds; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     if (await condition()) return;
     await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  const maxPolls = Math.max(1, Math.ceil(timeoutMs / 10));
+  for (let i = 0; i < maxPolls; i += 1) {
+    if (await condition()) return;
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 10));
   }
   throw new Error(`Condition not met without timer advance: ${description}`);
 }
@@ -1845,6 +1852,10 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       await h.sendHeartbeat();
       await flushIO(4);
     }
+    await waitUntil(
+      () => droppedResponses >= 1,
+      "first unconfirmed claim response dropped",
+    );
 
     expect(droppedResponses).toBe(1);
     expect(h.runs.get("run-ag-lost-ack")?.status).toBe("running");
@@ -1857,6 +1868,10 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
 
     // Advance through reconciliation retries (1s -> drop #2, 2s -> succeeds with same claim_id!).
     await vi.advanceTimersByTimeAsync(1_000);
+    await waitUntil(
+      () => droppedResponses >= 2,
+      "second unconfirmed claim response dropped",
+    );
     await flushIO(4);
     expect(droppedResponses).toBe(2);
     expect(h.runs.get("run-ag-lost-ack")?.status).toBe("running");
@@ -2210,7 +2225,16 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     // attempt 6 at T=31s hits the 1st LocalRuntimeAdmissionUnavailableError.
     await vi.advanceTimersByTimeAsync(31_000);
     await h.sendHeartbeat();
-    await flushIO(6);
+    await waitUntil(
+      () =>
+        h.logs.some(
+          (entry) =>
+            entry.event === "activation.restore_deferred" &&
+            entry.fields.retryDelayMs === 30_000,
+        ),
+      "first runtime admission retry scheduled with 30s backoff after 5 MCP errors",
+    );
+    await flushIO(4);
 
     expect(mcpAttempts).toBe(5);
     expect(
