@@ -1,7 +1,7 @@
 #!/bin/bash
-# Checks the official Relay nodes' public /healthz over TLS 1.2+. Exits 1 when
-# any node does not answer 200 within three tries. The addresses mirror the
-# official nodes TeamHub lists in internal/mobilerelay.
+# Checks the official Relay nodes' public /healthz over TLS 1.2+. Only two
+# verified HTTPS 200s signal recovery via GITHUB_OUTPUT. During cutover a
+# legacy-only mainland 200 is a warning and still exits successfully.
 #
 #   apps/relay/deploy/healthcheck.sh            # both nodes
 #   apps/relay/deploy/healthcheck.sh global     # one node
@@ -48,9 +48,17 @@ format_pinnedpubkey() {
   printf '%s' "$out"
 }
 
+# Keep curl's exit status separate from the HTTP code. --fail alone accepts
+# redirects and other 2xx responses. Ignore local curlrc options such as -L.
+probe() {
+  curl -q -fsS --globoff --retry 2 --retry-delay 5 --retry-all-errors --max-time 10 \
+    -o /dev/null --write-out '%{http_code}' "$@"
+}
+
 check_global() {
-  local url="https://relay.heylinger.com/healthz"
-  if curl -fsS --tlsv1.2 --retry 2 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$url"; then
+  local url="https://relay.heylinger.com/healthz" status
+  if status=$(probe --tlsv1.2 -- "$url") && [ "$status" = 200 ]; then
+    global_tls_ok=1
     echo "global ok ($url)"
     return 0
   fi
@@ -59,9 +67,14 @@ check_global() {
 }
 
 check_mainland() {
-  local url="$MAINLAND_TLS_URL"
-  local curl_args=(--tlsv1.2 --retry 2 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null)
+  local url="$MAINLAND_TLS_URL" status
+  local curl_args=(--tlsv1.2)
   local strict_tls=0
+
+  case "$url" in
+    [Hh][Tt][Tt][Pp][Ss]://*) ;;
+    *) echo "mainland DOWN (RELAY_MAINLAND_HEALTH_URL requires HTTPS)"; return 1 ;;
+  esac
 
   if [ "${RELAY_MAINLAND_REQUIRE_TLS:-0}" = "1" ] || [ -n "${RELAY_MAINLAND_HEALTH_URL:-}" ]; then
     strict_tls=1
@@ -85,7 +98,12 @@ check_mainland() {
     strict_tls=1
   fi
 
-  if curl -fsS "${curl_args[@]}" "$url"; then
+  if status=$(probe "${curl_args[@]}" -- "$url"); then
+    if [ "$status" != 200 ]; then
+      echo "mainland DOWN ($url, expected HTTP 200, got $status)"
+      return 1
+    fi
+    mainland_tls_ok=1
     echo "mainland ok ($url)"
     return 0
   fi
@@ -95,7 +113,9 @@ check_mainland() {
   # endpoint and surface an explicit migration warning instead of falsely
   # reporting an outage before cutover.
   if [ "$strict_tls" -eq 0 ] &&
-     curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$MAINLAND_LEGACY_HTTP_URL"; then
+     status=$(probe -- "$MAINLAND_LEGACY_HTTP_URL") && [ "$status" = 200 ]; then
+    legacy_used=1
+    echo "mainland WARN: only the legacy HTTP endpoint returned 200"
     echo "mainland WARN: TLS endpoint unavailable ($url); legacy plaintext endpoint still responding ($MAINLAND_LEGACY_HTTP_URL) — complete TLS cutover per OPERATIONS.md and set RELAY_MAINLAND_REQUIRE_TLS=1" >&2
     return 0
   fi
@@ -105,11 +125,19 @@ check_mainland() {
 }
 
 failed=0
-for node in ${*:-global mainland}; do
+global_tls_ok=0
+mainland_tls_ok=0
+legacy_used=0
+nodes=${*:-global mainland}
+for node in $nodes; do
   case $node in
     global) check_global || failed=1 ;;
     mainland) check_mainland || failed=1 ;;
     *) echo "unknown node: $node" >&2; exit 2 ;;
   esac
 done
+if [ -n "${GITHUB_OUTPUT:-}" ] && [ "$failed" -eq 0 ] && [ "$legacy_used" -eq 0 ] &&
+   [ "$global_tls_ok" -eq 1 ] && [ "$mainland_tls_ok" -eq 1 ]; then
+  echo "recovered=true" >> "$GITHUB_OUTPUT" || exit 1
+fi
 exit $failed
