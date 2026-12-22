@@ -12192,6 +12192,10 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
       },
     ],
     [{ type: "text", text: "<TOOL_CALL/>OK" }],
+    // Round-9: unclosed quoted headers at EOF (quoted ">" does not close).
+    [{ type: "text", text: '<think arg="a>private-note' }],
+    [{ type: "text", text: "<think arg='a>private-note" }],
+    [{ type: "text", text: '<tool_call id="1>private-note' }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },
@@ -12215,6 +12219,35 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     expect(unsafeResult?.message?.stopReason).toBe("error");
     expect(unsafeResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
   }
+
+  // 4b. Round-9: an unclosed quoted header is rewritten to error AND omitted
+  // from context via turn_end context_edit (not retained as length).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const quotedHeaderMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: '<think arg="a>private-note' }],
+    usage: { input: 200, output: 4096 },
+  };
+  const quotedHeaderResult = (await handlers.get("message_end")?.(
+    { message: quotedHeaderMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(quotedHeaderResult?.message?.stopReason).toBe("error");
+  const quotedTurnEnd = handlers.get("turn_end")?.(
+    {
+      message: quotedHeaderMsg,
+      messageEntryId: "entry-quoted-header",
+      entries: [],
+    },
+    ctx,
+  ) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(
+    quotedTurnEnd?.entries?.some((entry) => entry.type === "context_edit"),
+  ).toBe(true);
 
   // 5. P2-1: Negotiates Daemon retry budget in message_end BEFORE discarding safe prose:
   // explicit 6/6 exhaustion preserves safe prose; pre-approved retries do not double-charge

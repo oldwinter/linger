@@ -264,7 +264,7 @@ function hasControlEnvelope(text) {
 // Quote-aware XML tag scanner: single/double quotes inside tag attributes
 // are tracked across the header so ">" and "/>" are recognized only outside
 // quotes (mirrors Go piTagAttrs attrQuote). Unclosed headers yield nothing.
-function* scanXMLTags(text, from = 0) {
+function* scanXMLTags(text, from = 0, state = null) {
   let i = from;
   while (i < text.length) {
     const lt = text.indexOf("<", i);
@@ -311,6 +311,11 @@ function* scanXMLTags(text, from = 0) {
       }
     }
     if (!closed) {
+      // EOF inside a control/private header (even while quoted, with a
+      // quoted ">" already seen) is unclosed markup, signaled directly.
+      if (state && CONTROL_TAG_NAMES.includes(name)) {
+        state.hasUnclosedHeader = true;
+      }
       return;
     }
     yield {
@@ -497,7 +502,8 @@ function hasUnclosedPrivateMarkup(text) {
   const stack = [];
   let stackFailed = false;
   let match;
-  for (const tag of scanXMLTags(text)) {
+  const scanState = { hasUnclosedHeader: false };
+  for (const tag of scanXMLTags(text, 0, scanState)) {
     if (!CONTROL_TAG_NAMES.includes(tag.name)) {
       continue;
     }
@@ -517,7 +523,7 @@ function hasUnclosedPrivateMarkup(text) {
       }
     }
   }
-  if (stackFailed || stack.length > 0) {
+  if (scanState.hasUnclosedHeader || stackFailed || stack.length > 0) {
     return true;
   }
   const tokenPattern = /<\|([^|>]*)\|>/g;
