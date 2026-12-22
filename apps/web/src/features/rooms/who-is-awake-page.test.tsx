@@ -1,10 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhDiagnosticShard from "@/i18n/locales/lingerx/runtime-diagnostics-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -321,5 +328,233 @@ describe("Who is awake", () => {
 
     expect(await screen.findByText("1 is awake.")).toBeVisible();
     expect(screen.getByText("Unknown member")).toBeVisible();
+  });
+
+  it("localizes Antigravity empty-catalog diagnostics across All and Local tabs in zh-CN and clears cleanly on recovery", async () => {
+    await setLanguage("zh-CN");
+    const zhDiag = zhDiagnosticShard.runtimeDiagnosticsLingerx;
+    const expectedCopy = zhDiag.emptyCatalogWithApp.replace(
+      "{app}",
+      "Antigravity",
+    );
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const baseAgent = runtime.seed.tenantAgents[0]!;
+      const agyAgent = {
+        ...baseAgent,
+        actor: {
+          ...baseAgent.actor,
+          display_name: "Antigravity Assistant",
+          id: "actor-antigravity",
+        },
+        description: "Local Antigravity assistant description",
+        runtime: {
+          model: "google/gemini-3-pro",
+          placement: {
+            computer_id: "computer-demo-mac",
+            runtime_type: "antigravity" as const,
+            type: "local" as const,
+            workspace_grant_id: "grant-demo",
+          },
+        },
+      };
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [agyAgent, runtime.seed.tenantAgents[1]!],
+        page: { has_more: false },
+      }));
+
+      let recovered = false;
+      const buildAvailability = () => ({
+        items: [
+          recovered
+            ? {
+                actor_id: "actor-antigravity",
+                availability: {
+                  active_task_count: 0,
+                  label: "Online",
+                  reason: "online" as const,
+                  status: "online" as const,
+                },
+                local_runtime_status: {
+                  computer_id: "computer-demo-mac",
+                  computer_status: "online" as const,
+                  connection_status: "connected" as const,
+                  display_name: "Demo MacBook",
+                  runtime_type: "antigravity" as const,
+                  status: "ready" as const,
+                },
+              }
+            : {
+                actor_id: "actor-antigravity",
+                availability: {
+                  active_task_count: 0,
+                  current_activity: {
+                    summary: "Antigravity returned no selectable models",
+                  },
+                  label: "Needs attention",
+                  reason: "runtime_error" as const,
+                  status: "error" as const,
+                },
+                local_runtime_status: {
+                  computer_id: "computer-demo-mac",
+                  computer_status: "online" as const,
+                  connection_status: "connected" as const,
+                  display_name: "Demo MacBook",
+                  error_code: "RUNTIME_DIAGNOSTIC_FAILED" as const,
+                  message: "Antigravity returned no selectable models",
+                  runtime_type: "antigravity" as const,
+                  status: "error" as const,
+                },
+              },
+          availability(
+            runtime.seed.tenantAgents[1]!.actor.id,
+            "online",
+            "Online",
+          ),
+        ],
+        page: { has_more: false },
+      });
+
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agent-availability",
+        buildAvailability,
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+        { initialEntries: ["/t/tenant-northstar/awake"] },
+      );
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // Default "All" tab shows Chinese badge + localized summary and accessible note.
+      const note = await screen.findByRole("note", { name: expectedCopy });
+      expect(note).toBeVisible();
+      expect(note).toHaveTextContent(expectedCopy);
+      expect(note).toHaveAttribute("title", expectedCopy);
+      expect(
+        screen.getByText(zhCN.agentAvailability.needsAttention),
+      ).toBeVisible();
+      expect(
+        screen.queryByText("Antigravity returned no selectable models"),
+      ).not.toBeInTheDocument();
+
+      // Switch to "Local computer" tab: same localized summary and details disclosure.
+      fireEvent.click(
+        screen.getByRole("tab", {
+          name: new RegExp(zhCN.roomDeck.awakeFilterLocal),
+        }),
+      );
+      const localNote = screen.getByRole("note", { name: expectedCopy });
+      expect(localNote).toBeVisible();
+      expect(
+        screen.queryByText("Antigravity returned no selectable models"),
+      ).not.toBeInTheDocument();
+
+      const toggle = screen.getByRole("button", {
+        name: zhDiag.showDiagnosticDetailsAria,
+      });
+      fireEvent.click(toggle);
+      expect(screen.getByText(zhDiag.diagnosticDetailsHeading)).toBeVisible();
+      expect(
+        screen.getByText("Antigravity returned no selectable models"),
+      ).toBeVisible();
+
+      // Recovering to online removes diagnostic note, badge, and expanded details cleanly.
+      recovered = true;
+      await act(async () => {
+        await queryClient.refetchQueries({
+          queryKey: tenantAgentAvailabilityQueryKey("tenant-northstar"),
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.queryByRole("note")).not.toBeInTheDocument(),
+      );
+      expect(screen.queryByText(expectedCopy)).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Antigravity returned no selectable models"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText("Local Antigravity assistant description"),
+      ).toBeVisible();
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
+  it("renders consistent localized English empty-catalog guidance and optional detail disclosure", async () => {
+    const expectedCopy =
+      "Antigravity hasn't returned any available models yet. Try again shortly or check model settings.";
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+      () => ({
+        items: [
+          {
+            actor_id: "actor-codex",
+            availability: {
+              active_task_count: 0,
+              current_activity: {
+                summary: "Antigravity returned no selectable models",
+              },
+              label: "Needs attention",
+              reason: "runtime_error" as const,
+              status: "error" as const,
+            },
+            local_runtime_status: {
+              computer_id: "computer-demo-mac",
+              computer_status: "online" as const,
+              connection_status: "connected" as const,
+              display_name: "Demo MacBook",
+              error_code: "RUNTIME_DIAGNOSTIC_FAILED" as const,
+              message: "Antigravity returned no selectable models",
+              runtime_type: "antigravity" as const,
+              status: "error" as const,
+            },
+          },
+        ],
+        page: { has_more: false },
+      }),
+    );
+    const router = createMemoryRouter(
+      [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+      { initialEntries: ["/t/tenant-northstar/awake"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const note = await screen.findByRole("note", { name: expectedCopy });
+    expect(note).toBeVisible();
+    expect(note).toHaveAttribute("title", expectedCopy);
+    expect(
+      screen.queryByText("Antigravity returned no selectable models"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show original diagnostic details" }),
+    );
+    expect(
+      screen.getByText("Antigravity returned no selectable models"),
+    ).toBeVisible();
   });
 });

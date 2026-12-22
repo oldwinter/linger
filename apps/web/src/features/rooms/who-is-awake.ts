@@ -13,6 +13,8 @@ export interface AwakeAgent {
   /** Optional rich metadata populated by WhoIsAwakePage. */
   avatarKey?: string;
   description?: string;
+  diagnosticDetail?: string;
+  diagnosticNotice?: boolean;
   local?: boolean;
   model?: string;
   skillsCount?: number;

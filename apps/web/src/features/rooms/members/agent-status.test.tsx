@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhDiagnosticShard from "@/i18n/locales/lingerx/runtime-diagnostics-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { AgentStatus } from "./agent-status";
@@ -90,6 +91,36 @@ describe("AgentStatus", () => {
       screen.getByText(zhCN.agentAvailability.needsAttention),
     ).toBeInTheDocument();
     expect(screen.getByText(/codex exited with status 2/)).toBeInTheDocument();
+  });
+
+  it("localizes Antigravity empty-catalog diagnostics beside the attention label", async () => {
+    await setLanguage("zh-CN");
+    const expectedCopy =
+      zhDiagnosticShard.runtimeDiagnosticsLingerx.emptyCatalogWithApp.replace(
+        "{app}",
+        "Antigravity",
+      );
+    render(
+      <AgentStatus
+        availability={{
+          status: "error",
+          label: "Needs attention",
+          reason: "runtime_error",
+          active_task_count: 0,
+          current_activity: {
+            summary: "Antigravity returned no selectable models",
+          },
+        }}
+        showDetails
+      />,
+    );
+    expect(
+      screen.getByText(zhCN.agentAvailability.needsAttention),
+    ).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(expectedCopy))).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Antigravity returned no selectable models/),
+    ).not.toBeInTheDocument();
   });
 
   it("shows TeamHub's English label when there is no reason", async () => {

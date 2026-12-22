@@ -1,17 +1,20 @@
 import {
   AiChipIcon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   ArrowUpRight01Icon,
   LaptopIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { m as motionElem, useReducedMotion } from "motion/react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { SubpageHeader } from "@/components/ui/subpage-header";
+import { runtimeDiagnosticsLingerxMessages as rdm } from "@/features/local-computer/runtime-diagnostics-lingerx.messages";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -22,7 +25,7 @@ import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { ActorAvatar } from "./members/actor-avatar";
 import {
   availabilityLabel,
-  availabilitySummary,
+  resolveAvailabilitySummary,
 } from "./members/agent-availability-text";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { roomDeckMessages as dm } from "./room-deck/room-deck.messages";
@@ -96,6 +99,10 @@ export function WhoIsAwakePage() {
 
   const [filter, setFilter] = useState<AwakeAgentFilter>("all");
   const [cheerByActor, setCheerByActor] = useState<Record<string, number>>({});
+  const [expandedDiagnosticByActor, setExpandedDiagnosticByActor] = useState<
+    Record<string, string>
+  >({});
+  const detailIdPrefix = useId();
 
   const roomItems = useMemo(
     () => (Array.isArray(rooms.data?.items) ? rooms.data.items : []),
@@ -148,11 +155,29 @@ export function WhoIsAwakePage() {
             activeTaskCount > 0 ||
             Boolean(roomId && runningRoomIdSet.has(roomId)) ||
             runningTasks.length > 0;
-          const taskSummary =
-            runningTasks.find((task) => task.latest_summary)?.latest_summary ??
-            (snapshot?.availability
-              ? availabilitySummary(snapshot.availability, t)
+          const runningTaskSummary = runningTasks.find(
+            (task) => task.latest_summary,
+          )?.latest_summary;
+          const runtimeContext =
+            snapshot?.local_runtime_status ??
+            (agent.runtime?.placement?.runtime_type
+              ? { runtime_type: agent.runtime.placement.runtime_type }
               : undefined);
+          const resolvedSummary =
+            !runningTaskSummary && snapshot?.availability
+              ? resolveAvailabilitySummary(
+                  snapshot.availability,
+                  t,
+                  runtimeContext,
+                )
+              : undefined;
+          const taskSummary = runningTaskSummary ?? resolvedSummary?.text;
+          const isEmptyCatalogDiagnostic =
+            !runningTaskSummary &&
+            resolvedSummary?.kind === "empty_model_catalog";
+          const diagnosticDetail = isEmptyCatalogDiagnostic
+            ? resolvedSummary.rawDiagnostic
+            : undefined;
           const rawName = agent.actor.display_name;
           const displayName =
             typeof rawName === "string" && rawName.trim().length > 0
@@ -169,6 +194,8 @@ export function WhoIsAwakePage() {
                 typeof agent.description === "string"
                   ? agent.description.trim() || undefined
                   : undefined,
+              diagnosticDetail,
+              diagnosticNotice: isEmptyCatalogDiagnostic,
               label: snapshot?.availability
                 ? availabilityLabel(snapshot.availability, t)
                 : t(m.whoIsAwakeStatusUnavailable),
@@ -352,6 +379,12 @@ export function WhoIsAwakePage() {
                     ? "success"
                     : "neutral";
                 const secondaryLine = agent.summary || agent.description;
+                const diagnosticDetail = agent.diagnosticDetail;
+                const detailsOpen = Boolean(
+                  diagnosticDetail &&
+                  expandedDiagnosticByActor[agent.actorId] === diagnosticDetail,
+                );
+                const detailPanelId = `${detailIdPrefix}-${agent.actorId}`;
 
                 return (
                   <motionElem.li
@@ -458,9 +491,93 @@ export function WhoIsAwakePage() {
                         </div>
 
                         {secondaryLine ? (
-                          <p className="line-clamp-2 break-words [overflow-wrap:anywhere] text-xs leading-5 text-muted-foreground">
-                            {secondaryLine}
-                          </p>
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              <p
+                                aria-label={
+                                  agent.diagnosticNotice
+                                    ? secondaryLine
+                                    : undefined
+                                }
+                                className="line-clamp-2 break-words [overflow-wrap:anywhere] text-xs leading-5 text-muted-foreground"
+                                role={
+                                  agent.diagnosticNotice ? "note" : undefined
+                                }
+                                title={
+                                  agent.diagnosticNotice
+                                    ? secondaryLine
+                                    : undefined
+                                }
+                              >
+                                {secondaryLine}
+                              </p>
+                              {diagnosticDetail ? (
+                                <button
+                                  aria-controls={detailPanelId}
+                                  aria-expanded={detailsOpen}
+                                  aria-label={t(
+                                    detailsOpen
+                                      ? rdm.hideDiagnosticDetailsAria
+                                      : rdm.showDiagnosticDetailsAria,
+                                  )}
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-medium text-app-subtle transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                                  data-testid="runtime-diagnostic-details-toggle"
+                                  onClick={() =>
+                                    setExpandedDiagnosticByActor((current) => {
+                                      if (
+                                        current[agent.actorId] ===
+                                        diagnosticDetail
+                                      ) {
+                                        const next = { ...current };
+                                        delete next[agent.actorId];
+                                        return next;
+                                      }
+                                      return {
+                                        ...current,
+                                        [agent.actorId]: diagnosticDetail,
+                                      };
+                                    })
+                                  }
+                                  title={t(
+                                    detailsOpen
+                                      ? rdm.hideDiagnosticDetailsAria
+                                      : rdm.showDiagnosticDetailsAria,
+                                  )}
+                                  type="button"
+                                >
+                                  <Icon
+                                    icon={
+                                      detailsOpen
+                                        ? ArrowDown01Icon
+                                        : ArrowRight01Icon
+                                    }
+                                    size={11}
+                                  />
+                                  <span>
+                                    {t(
+                                      detailsOpen
+                                        ? rdm.hideDiagnosticDetails
+                                        : rdm.showDiagnosticDetails,
+                                    )}
+                                  </span>
+                                </button>
+                              ) : null}
+                            </div>
+                            {detailsOpen && diagnosticDetail ? (
+                              <div
+                                className="rounded-md border border-border/75 bg-muted/45 px-2.5 py-1.5"
+                                data-testid="runtime-diagnostic-details-panel"
+                                id={detailPanelId}
+                              >
+                                <p className="text-[10px] font-medium text-muted-foreground">
+                                  {t(rdm.diagnosticDetailsHeading)}
+                                </p>
+                                <p className="mt-0.5 font-mono text-[11px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+                                  {diagnosticDetail}
+                                </p>
+                              </div>
+                            ) : null}
+                          </div>
                         ) : null}
 
                         {!simpleMode ? (

@@ -17,8 +17,10 @@ const dotClassByTone: Record<ChatNoticeTone, string> = {
 
 interface ChatComposerNoticeProps {
   action?: ReactNode;
+  ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  details?: ReactNode;
   dismissLabel?: string;
   onDismiss?: () => void;
   pulse?: boolean;
@@ -33,8 +35,10 @@ interface ChatComposerNoticeProps {
  */
 export function ChatComposerNotice({
   action,
+  ariaLabel,
   children,
   className,
+  details,
   dismissLabel,
   onDismiss,
   pulse = false,
@@ -52,16 +56,8 @@ export function ChatComposerNotice({
         : pulse
           ? "queued"
           : "idle";
-  return (
-    <div
-      className={cn(
-        "room-notice-enter room-readable flex min-h-7 items-center gap-2 px-1 py-1 text-xs",
-        tone === "neutral" ? "text-app-muted" : "text-app-ink",
-        className,
-      )}
-      role={role}
-      title={title}
-    >
+  const content = (
+    <>
       <span
         aria-hidden="true"
         className={cn(
@@ -94,6 +90,39 @@ export function ChatComposerNotice({
           <Icon icon={Cancel01Icon} size={14} />
         </Button>
       ) : null}
+    </>
+  );
+
+  if (details) {
+    return (
+      <div
+        aria-label={ariaLabel}
+        className={cn(
+          "room-notice-enter room-readable flex flex-col gap-1.5 px-1 py-1 text-xs",
+          tone === "neutral" ? "text-app-muted" : "text-app-ink",
+          className,
+        )}
+        role={role}
+        title={title}
+      >
+        <div className="flex min-h-7 items-center gap-2">{content}</div>
+        <div className="pl-3.5">{details}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      aria-label={ariaLabel}
+      className={cn(
+        "room-notice-enter room-readable flex min-h-7 items-center gap-2 px-1 py-1 text-xs",
+        tone === "neutral" ? "text-app-muted" : "text-app-ink",
+        className,
+      )}
+      role={role}
+      title={title}
+    >
+      {content}
     </div>
   );
 }
