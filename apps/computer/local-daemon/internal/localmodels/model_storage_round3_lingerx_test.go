@@ -122,6 +122,9 @@ func TestPermanentDeleteDoesNotCreditHardLinkedBytes(t *testing.T) {
 }
 
 func TestTrashDeleteSurfacesPendingForUnreadableJSONRecord(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows Trash fails closed before prune; POSIX layout test")
+	}
 	trashHomeForTest(t)
 	fake := newFakeTool(t)
 	pathA := filepath.Join(modelsDirOf(fake), "model-a.gguf")
