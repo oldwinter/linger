@@ -21,10 +21,10 @@ import {
   DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
   formatSelectionWatchRelocateHint,
   normalizeSelectionWatchSelector,
+  resolveSelectionWatchPreviewRegions,
   resolveSelectionWatchRelocateGuidance,
-  SELECTED_CURRENT,
   SELECTED_SELECTOR,
-  UNRELATED_SELECTOR,
+  type SelectionWatchPreviewRegion,
 } from "./browser-selection-watch-model";
 import { selectionWatchLingerxMessages as swm } from "./browser-selection-watch.messages";
 import { routinesHubMessages as m } from "./routines-page.messages";
@@ -53,6 +53,7 @@ function isDocumentBodyFallback(node: EventTarget | null): boolean {
 
 export interface BrowserSelectionWatchPanelProps {
   readonly onEnableScheduledAutomation: (prefill: RoutineDialogPrefill) => void;
+  readonly previewRegions?: readonly SelectionWatchPreviewRegion[];
 }
 
 function selectionWatchInstruction(
@@ -71,6 +72,7 @@ function selectionWatchInstruction(
 
 export function BrowserSelectionWatchPanel({
   onEnableScheduledAutomation,
+  previewRegions = DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
 }: BrowserSelectionWatchPanelProps) {
   const t = useT();
   const instanceId = useId();
@@ -80,7 +82,17 @@ export function BrowserSelectionWatchPanel({
   const panelRef = useRef<HTMLElement>(null);
   const relocateButtonRef = useRef<HTMLButtonElement>(null);
   const panelOwnsBodyEscapeRef = useRef(false);
-  const [selector, setSelector] = useState(SELECTED_SELECTOR);
+  const displayRegions = useMemo(
+    () => resolveSelectionWatchPreviewRegions(previewRegions),
+    [previewRegions],
+  );
+  const defaultSelector = useMemo(
+    () =>
+      displayRegions.find((region) => region.selectable)?.selector ??
+      SELECTED_SELECTOR,
+    [displayRegions],
+  );
+  const [selector, setSelector] = useState(defaultSelector);
   const [frequency, setFrequency] = useState<WatchFrequency>(30);
   const [comparisonRule, setComparisonRule] = useState<ComparisonRule>("text");
   const [quietWhenUnchanged, setQuietWhenUnchanged] = useState(true);
@@ -159,35 +171,47 @@ export function BrowserSelectionWatchPanel({
 
   const normalizedSelector = normalizeSelectionWatchSelector(selector);
 
+  const matchedSelectableRegion = useMemo(
+    () =>
+      displayRegions.find(
+        (region) => region.selectable && region.selector === normalizedSelector,
+      ),
+    [displayRegions, normalizedSelector],
+  );
+  const matchedIgnoredRegion = useMemo(
+    () =>
+      displayRegions.find(
+        (region) =>
+          !region.selectable &&
+          normalizeSelectionWatchSelector(region.selector) ===
+            normalizedSelector,
+      ),
+    [displayRegions, normalizedSelector],
+  );
+
   const selectorState = useMemo(() => {
     if (!normalizedSelector) return "empty" as const;
-    if (normalizedSelector === SELECTED_SELECTOR) return "selected" as const;
-    if (normalizedSelector === UNRELATED_SELECTOR) return "unrelated" as const;
+    if (matchedSelectableRegion) return "selected" as const;
+    if (matchedIgnoredRegion) return "unrelated" as const;
     return "missing" as const;
-  }, [normalizedSelector]);
+  }, [matchedIgnoredRegion, matchedSelectableRegion, normalizedSelector]);
 
   const relocateGuidance = useMemo(
-    () =>
-      resolveSelectionWatchRelocateGuidance(
-        DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
-        selector,
-      ),
-    [selector],
+    () => resolveSelectionWatchRelocateGuidance(displayRegions, selector),
+    [displayRegions, selector],
   );
   const relocateHint = formatSelectionWatchRelocateHint(relocateGuidance, t);
 
   const extractionValue =
-    selectorState === "selected"
-      ? SELECTED_CURRENT
-      : selectorState === "unrelated"
-        ? "Release 2026.12"
-        : "";
+    matchedSelectableRegion?.currentValue ??
+    matchedIgnoredRegion?.currentValue ??
+    "";
 
   const enableScheduledAutomation = () => {
     onEnableScheduledAutomation({
       cadenceKind: "every_n_minutes",
       instruction: selectionWatchInstruction(
-        normalizedSelector || SELECTED_SELECTOR,
+        normalizedSelector || defaultSelector,
         frequency,
         comparisonRule,
       ),
@@ -218,7 +242,7 @@ export function BrowserSelectionWatchPanel({
             onClick={() => {
               setDeleted(false);
               setStatus("enabled");
-              setSelector(SELECTED_SELECTOR);
+              setSelector(defaultSelector);
               setSelecting(false);
               setPreviewed(false);
             }}
@@ -283,11 +307,8 @@ export function BrowserSelectionWatchPanel({
               {t(m.selectionWatchPreviewHeading)}
             </div>
             <div className="space-y-2 p-3 text-xs">
-              {DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS.map((region) => {
-                const regionSelector = normalizeSelectionWatchSelector(
-                  region.selector,
-                );
-                if (!region.selectable || !regionSelector) {
+              {displayRegions.map((region) => {
+                if (!region.selectable) {
                   return (
                     <div
                       className="rounded-md border border-dashed border-border px-3 py-2 text-muted-foreground"
@@ -305,7 +326,7 @@ export function BrowserSelectionWatchPanel({
                   );
                 }
 
-                const isSelected = normalizedSelector === regionSelector;
+                const isSelected = normalizedSelector === region.selector;
                 const targetAriaLabel = selecting
                   ? isSelected
                     ? t(swm.targetConfirmAria, {
@@ -345,7 +366,7 @@ export function BrowserSelectionWatchPanel({
                     data-testid="selection-watch-target"
                     key={region.id}
                     onClick={() => {
-                      setSelector(regionSelector);
+                      setSelector(region.selector);
                       setSelecting(false);
                       setPreviewed(false);
                     }}

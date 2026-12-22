@@ -12,6 +12,7 @@ import {
   formatSelectionWatchRelocateHint,
   getDistinctSelectableRegions,
   normalizeSelectionWatchSelector,
+  resolveSelectionWatchPreviewRegions,
   resolveSelectionWatchRelocateGuidance,
   type SelectionWatchPreviewRegion,
 } from "./browser-selection-watch-model";
@@ -429,6 +430,26 @@ describe("BrowserSelectionWatchPanel", () => {
     ];
 
     expect(
+      resolveSelectionWatchPreviewRegions(duplicateAndBlankRegions).map(
+        (region) => ({
+          id: region.id,
+          selectable: region.selectable,
+          selector: region.selector,
+        }),
+      ),
+    ).toEqual([
+      {
+        id: "status-primary",
+        selectable: true,
+        selector: "#service-status",
+      },
+      {
+        id: "release-note",
+        selectable: false,
+        selector: "#release-note",
+      },
+    ]);
+    expect(
       getDistinctSelectableRegions(duplicateAndBlankRegions).map(
         (region) => region.selector,
       ),
@@ -513,5 +534,91 @@ describe("BrowserSelectionWatchPanel", () => {
     expect(formatSelectionWatchRelocateHint(none, translate)).toBe(
       selectionWatchZhCN.selectionWatchLingerx.relocateHintNone,
     );
+  });
+
+  it("renders only one deduplicated selectable button alongside single-confirm guidance in both English and zh-CN when duplicate or blank selectable entries are provided", async () => {
+    const duplicatePreviewRegions: readonly SelectionWatchPreviewRegion[] = [
+      {
+        id: "status-primary",
+        label: "Service status",
+        selector: " #service-status ",
+        currentValue: "Maintenance scheduled",
+        selectable: true,
+      },
+      {
+        id: "status-duplicate",
+        label: "Duplicate service status",
+        selector: "#service-status",
+        currentValue: "Maintenance scheduled",
+        selectable: true,
+      },
+      {
+        id: "blank-selectable",
+        label: "Blank selectable",
+        selector: "   ",
+        currentValue: "Ignored empty selector",
+        selectable: true,
+      },
+      DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS[1]!,
+    ];
+
+    // 1. English
+    const { unmount } = render(
+      <BrowserSelectionWatchPanel
+        onEnableScheduledAutomation={vi.fn()}
+        previewRegions={duplicatePreviewRegions}
+      />,
+    );
+
+    const enTargets = screen.getAllByTestId("selection-watch-target");
+    expect(enTargets).toHaveLength(1);
+    expect(enTargets[0]).toHaveAttribute("aria-pressed", "true");
+    expect(enTargets[0]).toHaveTextContent("Service status");
+    expect(
+      screen.queryByText("Duplicate service status"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Blank selectable")).not.toBeInTheDocument();
+    expect(screen.getByTestId("selection-watch-unrelated")).toHaveTextContent(
+      "Release note",
+    );
+
+    fireEvent.click(screen.getByTestId("selection-watch-relocate"));
+    const enHint = screen.getByRole("status");
+    expect(enHint).toHaveTextContent(
+      "This read-only preview only offers Service status. Click Service status in the preview to confirm the sample selection.",
+    );
+    expect(enHint.textContent?.toLowerCase()).not.toContain("another");
+    unmount();
+
+    // 2. Simplified Chinese (zh-CN)
+    await setLanguage("zh-CN");
+    render(
+      <BrowserSelectionWatchPanel
+        onEnableScheduledAutomation={vi.fn()}
+        previewRegions={duplicatePreviewRegions}
+      />,
+    );
+
+    const zhTargets = screen.getAllByTestId("selection-watch-target");
+    expect(zhTargets).toHaveLength(1);
+    expect(zhTargets[0]).toHaveAttribute("aria-pressed", "true");
+    expect(zhTargets[0]).toHaveTextContent("Service status");
+    expect(
+      screen.queryByText("Duplicate service status"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Blank selectable")).not.toBeInTheDocument();
+    expect(screen.getByTestId("selection-watch-unrelated")).toHaveTextContent(
+      zhCN.routinesHub.selectionWatchUnrelatedChange,
+    );
+
+    fireEvent.click(screen.getByTestId("selection-watch-relocate"));
+    const zhHint = screen.getByRole("status");
+    expect(zhHint).toHaveTextContent(
+      selectionWatchZhCN.selectionWatchLingerx.relocateHintSingleConfirm.replaceAll(
+        "{region}",
+        "Service status",
+      ),
+    );
+    expect(zhHint.textContent).not.toContain(ZH_ANOTHER);
   });
 });

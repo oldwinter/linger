@@ -56,23 +56,41 @@ export function normalizeSelectionWatchSelector(selector: string): string {
   return selector.trim();
 }
 
-export function getDistinctSelectableRegions(
+/**
+ * Produces the canonical preview regions list shared by both the panel renderer
+ * and the relocate guidance resolver: preserves non-selectable ignored regions
+ * as-is, trims selectable selectors (preserving CSS ID case sensitivity), omits
+ * blank/whitespace-only selectable selectors, and deduplicates selectable
+ * entries by normalized selector (first occurrence wins).
+ */
+export function resolveSelectionWatchPreviewRegions(
   regions: readonly SelectionWatchPreviewRegion[],
 ): readonly SelectionWatchPreviewRegion[] {
-  const seenSelectors = new Set<string>();
-  const distinct: SelectionWatchPreviewRegion[] = [];
+  const seenSelectableSelectors = new Set<string>();
+  const resolved: SelectionWatchPreviewRegion[] = [];
   for (const region of regions) {
-    if (!region.selectable) continue;
+    if (!region.selectable) {
+      resolved.push(region);
+      continue;
+    }
     const normalized = normalizeSelectionWatchSelector(region.selector);
-    if (!normalized || seenSelectors.has(normalized)) continue;
-    seenSelectors.add(normalized);
-    distinct.push(
+    if (!normalized || seenSelectableSelectors.has(normalized)) continue;
+    seenSelectableSelectors.add(normalized);
+    resolved.push(
       normalized === region.selector
         ? region
         : { ...region, selector: normalized },
     );
   }
-  return distinct;
+  return resolved;
+}
+
+export function getDistinctSelectableRegions(
+  regions: readonly SelectionWatchPreviewRegion[],
+): readonly SelectionWatchPreviewRegion[] {
+  return resolveSelectionWatchPreviewRegions(regions).filter(
+    (region) => region.selectable,
+  );
 }
 
 export function resolveSelectionWatchRelocateGuidance(
@@ -86,10 +104,7 @@ export function resolveSelectionWatchRelocateGuidance(
   const normalizedActive = normalizeSelectionWatchSelector(activeSelector);
   const hasSelectedRegion =
     normalizedActive.length > 0 &&
-    selectableRegions.some(
-      (region) =>
-        normalizeSelectionWatchSelector(region.selector) === normalizedActive,
-    );
+    selectableRegions.some((region) => region.selector === normalizedActive);
   if (selectableRegions.length === 1) {
     const onlyRegion = selectableRegions[0]!;
     return {
