@@ -35,7 +35,14 @@ describe("math-detection CommonMark sentinel", () => {
     "Title ``\n=====\n``echo $$ && echo $$``",
     "# Title ``\n``echo $$ && echo $$``",
     "- item ``\n- ``echo $$ && echo $$``",
-    "> quote ``\n``echo $$ && echo $$``",
+    "> quote ``\n\n``echo $$ && echo $$``",
+    "> quote ``\n---\n``echo $$ && echo $$``",
+    "> Type ``echo\n$$ && echo $$``",
+    "- Type ``echo\n$$ && echo $$``",
+    "Price $5 and $10, check `$?`",
+    "Price $5 and $10, check ``echo $HOME``",
+    "Cost $10, run `$?` and $",
+    "foo$bar$",
     "| col `` | other |\n| --- | --- |\n| ``echo $$ && echo $$`` | ok |",
     "Escaped \\$x\\$ stays literal",
     "Unclosed $$\\int_0^\\infty",
@@ -54,6 +61,7 @@ describe("math-detection CommonMark sentinel", () => {
     "1. First item\n\n    $E = mc^2$",
     "Title ``\n=====\n$x$\n``",
     "Title ``\n=====\n$x$\n``foo``",
+    "Title ``\r=====\r$x$\r``",
   ])("detects genuine math in: %s", (input) => {
     expect(containsMathSyntax(input)).toBe(true);
   });
@@ -74,6 +82,9 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       "- > ```sh\n  > echo $HOME\n  > echo $$ && echo $$\n  > ```",
       "`` foo `echo $HOME` bar `echo $$ && echo $$`",
       "Title ``\n=====\n``echo $$ && echo $$``",
+      "> Type ``echo\n$$ && echo $$``",
+      "Price $5 and $10, check `$?`",
+      "foo$bar$",
     ];
     for (const body of samples) {
       const { container, unmount } = render(
@@ -85,36 +96,80 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     }
   });
 
-  it("renders a real formula after a Setext heading whose title ended with unmatched backticks", async () => {
-    const { container } = render(
-      <MessageMarkdown authorKind="agent" body={"Title ``\n=====\n$x$\n``"} />,
-    );
+  it("renders a real formula after a Setext heading whose title ended with unmatched backticks (LF and lone CR)", async () => {
+    for (const body of [
+      "Title ``\n=====\n$x$\n``",
+      "Title ``\r=====\r$x$\r``",
+    ]) {
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
 
-    await waitFor(() =>
-      expect(container.querySelector(".katex")).not.toBeNull(),
-    );
-    expect(container.querySelector("h1")).toHaveTextContent("Title ``");
+      await waitFor(() =>
+        expect(container.querySelector(".katex")).not.toBeNull(),
+      );
+      expect(container.querySelector("h1")).toHaveTextContent("Title ``");
+      unmount();
+    }
   });
 
-  it("preserves exact display and clipboard copy text for $$x$$ or multiline display math followed by 4-space indented $HOME code", async () => {
+  it("terminates standalone $$x$$ at flow level so following 4-space indented code keeps <pre><code>, Copy button, and exact $HOME/$? clipboard text", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
     });
 
-    // 1. Single-line $$x$$ followed immediately by 4-space line with $HOME.
+    // 1. Single-line $$x$$ followed immediately by 4-space indented code with "$HOME" and "$?".
+    const quotedShell = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'$$x$$\n    echo "$HOME" && echo "$?"'}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        quotedShell.container.querySelector(".katex-display"),
+      ).not.toBeNull(),
+    );
+    const quotedCode = quotedShell.container.querySelector("pre code");
+    expect(quotedCode).not.toBeNull();
+    expect(quotedCode?.textContent?.trim()).toBe('echo "$HOME" && echo "$?"');
+    expect(quotedCode?.textContent).not.toContain("\\$");
+
+    const quotedCopyBtn =
+      quotedShell.container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy code"]',
+      );
+    expect(quotedCopyBtn).not.toBeNull();
+    fireEvent.click(quotedCopyBtn!);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith('echo "$HOME" && echo "$?"'),
+    );
+    quotedShell.unmount();
+
+    // 2. Single-line $$x$$ followed immediately by 4-space indented `echo $HOME`.
+    writeText.mockClear();
     const single = render(
       <MessageMarkdown authorKind="agent" body={"$$x$$\n    echo $HOME"} />,
     );
     await waitFor(() =>
       expect(single.container.querySelector(".katex-display")).not.toBeNull(),
     );
-    expect(single.container.textContent).toContain("echo $HOME");
-    expect(single.container.textContent).not.toContain("\\$HOME");
+    const singleCode = single.container.querySelector("pre code");
+    expect(singleCode).not.toBeNull();
+    expect(singleCode?.textContent?.trim()).toBe("echo $HOME");
+    expect(singleCode?.textContent).not.toContain("\\$HOME");
+    const singleCopyBtn = single.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(singleCopyBtn).not.toBeNull();
+    fireEvent.click(singleCopyBtn!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo $HOME"));
     single.unmount();
 
-    // 2. Multiline display math followed immediately by 4-space indented code block with $HOME.
+    // 3. Multiline display math followed immediately by 4-space indented code block with $HOME.
+    writeText.mockClear();
     const multi = render(
       <MessageMarkdown authorKind="agent" body={"$$\nx\n$$\n    echo $HOME"} />,
     );
@@ -131,6 +186,31 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(copyBtn).not.toBeNull();
     fireEvent.click(copyBtn!);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo $HOME"));
+  });
+
+  it("rejects foo$bar$ and prevents $ from pairing across inline code spans like `$?` when real math is present", async () => {
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "Formula $x$ and Price $5 and $10, check `$?`.",
+          "",
+          "Identifier foo$bar$ stays literal while $y^2$ renders.",
+          "",
+          "Two inline double-dollar blocks $$a$$ and $$b$$ stay inline.",
+        ].join("\n")}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(4),
+    );
+    expect(container.querySelector(".katex-display")).toBeNull();
+
+    const inlineCode = container.querySelector("code");
+    expect(inlineCode?.textContent).toBe("$?");
+    expect(container).toHaveTextContent("Price $5 and $10, check $?.");
+    expect(container).toHaveTextContent("Identifier foo$bar$ stays literal");
   });
 
   it("keeps fenced ```math code blocks as ordinary copyable code blocks even when real $x$ math appears in the same message", async () => {

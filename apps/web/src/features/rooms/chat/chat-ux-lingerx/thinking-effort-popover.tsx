@@ -590,7 +590,7 @@ function usePopoverDismiss({
   readonly onClose: () => void;
   readonly triggerRef: RefObject<HTMLButtonElement | null>;
 }) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;

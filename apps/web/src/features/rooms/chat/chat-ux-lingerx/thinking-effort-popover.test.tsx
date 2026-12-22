@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -804,6 +805,116 @@ describe("ThinkingEffortPopover", () => {
       "thinking-effort-trigger",
     );
     expect(restoredTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
+  });
+
+  it("detaches Escape listener in useLayoutEffect before a parent layout effect fires Escape when resolved becomes null", async () => {
+    const supportedAgent = createAgent();
+    const unsupportedAgent = createAgent({ model: "unknown-model-no-effort" });
+    const layoutEscapeResults: boolean[] = [];
+
+    function ParentWithLayoutEscape({
+      client,
+      fireEscapeInLayout,
+      registration,
+    }: {
+      readonly client: ReturnType<typeof createTestTeamHubRuntime>["client"];
+      readonly fireEscapeInLayout: boolean;
+      readonly registration: TeamHubTenantAgent;
+    }) {
+      useLayoutEffect(() => {
+        if (!fireEscapeInLayout) return;
+        const escapeEvent = new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "Escape",
+        });
+        document.dispatchEvent(escapeEvent);
+        layoutEscapeResults.push(escapeEvent.defaultPrevented);
+      }, [fireEscapeInLayout]);
+
+      return (
+        <DirectAgentModelSwitch
+          client={client}
+          currentActorId="actor-jenny"
+          registration={registration}
+          roomId="room-1"
+          tenantId="tenant-northstar"
+        />
+      );
+    }
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("POST", "/v0/rooms/{roomId}/presence", () => null);
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "computer-1",
+          display_name: "Mac Studio",
+          runtimes: [
+            {
+              models: [
+                {
+                  allowed_reasoning_effort: ["off", "low", "medium", "high"],
+                  default_reasoning_effort: "medium",
+                  id: "qwen3-14b",
+                  label: "Qwen3 14B",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+          ],
+          status: "online",
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              label: "Workspace",
+              mode: "workspace-write" as const,
+            },
+          ],
+        },
+      ],
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <ParentWithLayoutEscape
+            client={runtime.client}
+            fireEscapeInLayout={false}
+            registration={supportedAgent}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    expect(
+      await screen.findByTestId("thinking-effort-popover"),
+    ).toBeInTheDocument();
+
+    // Transition to unsupported model while parent's useLayoutEffect synchronously dispatches Escape.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <ParentWithLayoutEscape
+            client={runtime.client}
+            fireEscapeInLayout
+            registration={unsupportedAgent}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(layoutEscapeResults).toEqual([false]);
     expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
   });
 });
