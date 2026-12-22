@@ -215,4 +215,34 @@ describe("ActionCenterFailureDistribution", () => {
       "Checking CI on PR #731",
     );
   });
+
+  it("localizes computer_unavailable and reply_undelivered failure codes", async () => {
+    await setLanguage("zh-CN");
+    expect(formatFailureCodeBadge("computer_unavailable", translate)).toBe(
+      zhCN.actionCenter.failureCodeComputerUnavailable,
+    );
+    expect(formatFailureCodeBadge("computer_unavailable", translate)).toBe(
+      "电脑不可用",
+    );
+    expect(formatFailureCodeBadge("reply_undelivered", translate)).toBe(
+      zhCN.actionCenter.failureCodeReplyUndelivered,
+    );
+    expect(formatFailureCodeBadge("reply_undelivered", translate)).toBe(
+      "回复未送达",
+    );
+    expect(formatFailureCodeBadge("future_custom_fault", translate)).toBe(
+      "Future Custom Fault",
+    );
+
+    await setLanguage("en");
+    expect(formatFailureCodeBadge("computer_unavailable", translate)).toBe(
+      "Computer unavailable",
+    );
+    expect(formatFailureCodeBadge("reply_undelivered", translate)).toBe(
+      "Reply undelivered",
+    );
+    expect(formatFailureCodeBadge("future_custom_fault", translate)).toBe(
+      "Future Custom Fault",
+    );
+  });
 });

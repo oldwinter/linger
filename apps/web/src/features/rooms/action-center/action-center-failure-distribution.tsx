@@ -97,6 +97,10 @@ export function formatFailureCodeBadge(code: string, t: Translate): string {
     case "runner_offline":
     case "daemon_offline":
       return t(m.failureCodeComputerOffline);
+    case "computer_unavailable":
+      return t(m.failureCodeComputerUnavailable);
+    case "reply_undelivered":
+      return t(m.failureCodeReplyUndelivered);
     case "tool_error":
     case "tool_failed":
       return t(m.failureCodeToolError);

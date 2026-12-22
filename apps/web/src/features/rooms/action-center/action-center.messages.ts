@@ -148,6 +148,8 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   failureCodeNetworkError: "Network error",
   failureCodeQuotaExceeded: "Quota exceeded",
   failureCodeComputerOffline: "Computer offline",
+  failureCodeComputerUnavailable: "Computer unavailable",
+  failureCodeReplyUndelivered: "Reply undelivered",
   failureCodeToolError: "Tool error",
   failureCodeCanceled: "Canceled",
   activityStageResponding: "Responding",
