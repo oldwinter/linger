@@ -596,6 +596,23 @@ export function useVideoHoverPreview({
       activePreviewVideoRef.current ??
       heldPreviewRef.current?.video ??
       null;
+
+    const existingCapture = activeCaptureRef.current;
+    if (
+      existingCapture !== null &&
+      isMountedRef.current &&
+      (existingCapture.video === null ||
+        existingCapture.video === capturedVideo)
+    ) {
+      // Coalesce repeated clicks on Annotate while the first capture for this
+      // video is still loading so its pre-preview restore snapshot (e.g. 6.5s)
+      // stays intact and Studio opens once.
+      return {
+        finish: () => {},
+        isActive: () => false,
+      };
+    }
+
     let savedRestore: HeldPreviewFrame | null = heldPreviewRef.current;
 
     if (phaseRef.current === "hover_preview" && capturedVideo) {
@@ -721,6 +738,7 @@ export function useVideoHoverPreview({
     const video = videoRef.current;
     if (
       !isMountedRef.current ||
+      activeCaptureRef.current !== null ||
       !video ||
       !enabled ||
       reducedMotionRef.current ||
@@ -737,7 +755,6 @@ export function useVideoHoverPreview({
       return;
     }
 
-    invalidateActiveCapture();
     coordinator.claim({
       id: instanceId,
       stop: () => stopPreviewToIdle({ pauseVideo: true, resetTime: true }),
@@ -776,7 +793,6 @@ export function useVideoHoverPreview({
     coordinator,
     enabled,
     instanceId,
-    invalidateActiveCapture,
     resetScrubTracking,
     setInternalMuted,
     startMutedPlaybackAttempt,
@@ -787,6 +803,7 @@ export function useVideoHoverPreview({
   const scheduleHoverDwell = useCallback(() => {
     if (
       !isMountedRef.current ||
+      activeCaptureRef.current !== null ||
       !enabled ||
       reducedMotionRef.current ||
       hoverBlockedUntilLeaveRef.current ||

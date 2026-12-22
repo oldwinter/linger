@@ -1280,6 +1280,137 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     );
   });
 
+  it("blocks passive hover re-entry and coalesces repeated annotate clicks during in-flight capture while preserving 6.5s baseline (Round 5 P1, P2)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    const captures: Array<
+      ReturnType<ReturnType<typeof useVideoHoverPreview>["beginFrameCapture"]>
+    > = [];
+    render(
+      <Harness
+        coordinator={coordinator}
+        onCaptureStart={(session) => {
+          captures.push(session);
+        }}
+        showFooterAction
+      />,
+    );
+    const card = screen.getByTestId("vid-card");
+    const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    const media = configureVideoElement(video, { duration: 20 });
+    fireEvent.loadedMetadata(video);
+
+    // 1. Round 5 P1: 6.5s -> scrub 10s -> begin delayed capture -> pointer moves
+    // back onto video stage for 300ms and leaves card -> passive hover MUST NOT
+    // start or invalidate capture; finishing capture restores 6.5s cleanly!
+    video.currentTime = 6.5;
+    fireEvent.pointerEnter(stage, { clientY: 24, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 280, 6),
+    );
+    fireEvent.pointerMove(scrubber, {
+      clientX: 200,
+      clientY: 283,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(10);
+
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+
+    const playCallsBeforeCapture = media.playSpy.mock.calls.length;
+    fireEvent.click(footerAction);
+    const firstCapture = captures.at(-1)!;
+    expect(firstCapture.isActive()).toBe(true);
+
+    // Passive return to upper stage for 300ms during lazy module load.
+    fireEvent.pointerEnter(stage, { clientY: 24, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(media.playSpy).toHaveBeenCalledTimes(playCallsBeforeCapture);
+    expect(firstCapture.isActive()).toBe(true);
+    expect(video.currentTime).toBe(10);
+
+    // Leaving card while capture is still in flight holds 10s until finish().
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(video.currentTime).toBe(10);
+    expect(firstCapture.isActive()).toBe(true);
+
+    // Capture finishes -> restores 6.5s baseline cleanly.
+    firstCapture.finish();
+    expect(video.currentTime).toBe(6.5);
+
+    // 2. Round 5 P2: Repeated annotate click ~110ms later during in-flight
+    // capture coalesces without invalidating the first capture or dropping 6.5s.
+    fireEvent.pointerEnter(stage, { clientY: 24, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber2 = screen.getByTestId("video-hover-preview-scrubber");
+    const track2 = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track2, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 280, 6),
+    );
+    fireEvent.pointerMove(scrubber2, {
+      clientX: 200,
+      clientY: 283,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    fireEvent.pointerLeave(scrubber2, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+
+    fireEvent.click(footerAction);
+    const primaryCapture = captures.at(-1)!;
+    expect(primaryCapture.isActive()).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(110);
+    });
+    // Duplicate click while first capture is still loading.
+    fireEvent.click(footerAction);
+    const duplicateCapture = captures.at(-1)!;
+    expect(duplicateCapture.isActive()).toBe(false);
+    expect(primaryCapture.isActive()).toBe(true);
+
+    // Duplicate finish is a no-op; primary finish still restores 6.5s on card exit.
+    duplicateCapture.finish();
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(primaryCapture.isActive()).toBe(true);
+    expect(video.currentTime).toBe(10);
+    primaryCapture.finish();
+    expect(video.currentTime).toBe(6.5);
+    expect(coordinator.getActiveId()).toBeNull();
+  });
+
   it("freezes and reverts brief downward diagonal drift when exiting the expanded track toward footer actions (Round 2 P2-1, Round 3 P2-2)", async () => {
     vi.useFakeTimers();
     stubMatchMedia(false);
