@@ -26,7 +26,11 @@ export type ResolvedLocalRuntimeMessage =
  * empty model catalog) is localized on the client.
  */
 export function resolveLocalRuntimeMessage(
-  status: { readonly error_code?: string; readonly message?: string },
+  status: {
+    readonly error_code?: string;
+    readonly message?: string;
+    readonly status?: string;
+  },
   runtimeType: TeamHubLocalRuntimeType,
   computer: string,
   t: Translate,
@@ -57,6 +61,7 @@ export function resolveLocalRuntimeMessage(
         {
           errorCode: status.error_code,
           message: status.message,
+          runtimeStatus: status.status,
           runtimeType,
         },
         t,
@@ -79,7 +84,11 @@ export function resolveLocalRuntimeMessage(
  * TeamHub sent when the code is unknown or missing.
  */
 export function localRuntimeMessage(
-  status: { readonly error_code?: string; readonly message?: string },
+  status: {
+    readonly error_code?: string;
+    readonly message?: string;
+    readonly status?: string;
+  },
   runtimeType: TeamHubLocalRuntimeType,
   computer: string,
   t: Translate,

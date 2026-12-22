@@ -16,6 +16,7 @@ export interface AvailabilityDiagnosticContext {
   readonly error_code?: string;
   readonly message?: string;
   readonly runtime_type?: TeamHubLocalRuntimeType;
+  readonly status?: string;
 }
 
 export type ResolvedAvailabilitySummary =
@@ -107,6 +108,9 @@ export function resolveAvailabilitySummary(
         availabilityReason: availability.reason,
         errorCode: localRuntime?.error_code,
         message: rawSummary ?? localRuntime?.message,
+        runtimeStatus:
+          localRuntime?.status ??
+          (availability.status === "error" ? "error" : undefined),
         runtimeType: localRuntime?.runtime_type,
       },
       t,

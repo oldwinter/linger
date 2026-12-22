@@ -60,7 +60,7 @@ describe("runtime-diagnostics-lingerx", () => {
     expect(zhResult?.message).not.toMatch(/empty_catalog|catalog_retry/iu);
   });
 
-  it("matches case, whitespace, punctuation, and sibling runtime empty-catalog variants", async () => {
+  it("matches case, whitespace, punctuation, and matching sibling runtime empty-catalog variants", async () => {
     await setLanguage("zh-CN");
 
     for (const raw of [
@@ -107,38 +107,97 @@ describe("runtime-diagnostics-lingerx", () => {
     );
   });
 
-  it("matches structured empty-catalog codes with or without raw diagnostic prose", async () => {
+  it("refuses cross-runtime overrides when prose names a different runtime than structured runtimeType", async () => {
     await setLanguage("zh-CN");
 
-    expect(
-      formatEmptyCatalogDiagnostic(
-        {
-          errorCode: "RUNTIME_EMPTY_CATALOG",
-          runtimeType: "antigravity",
-        },
-        translate,
-      ),
-    ).toEqual({
-      kind: "empty_model_catalog",
-      message: zhAntigravityCopy,
-      rawDiagnostic: undefined,
+    const mismatched = {
+      errorCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      message: "Codex model/list returned no selectable models",
+      runtimeType: "antigravity" as const,
+    };
+    expect(matchEmptyCatalogDiagnostic(mismatched)).toBeNull();
+    expect(formatEmptyCatalogDiagnostic(mismatched, translate)).toBeNull();
+
+    // Must preserve the raw diagnostic rather than rewriting Antigravity as Codex.
+    const resolved = resolveLocalRuntimeMessage(
+      {
+        error_code: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "Codex model/list returned no selectable models",
+        status: "error",
+      },
+      "antigravity",
+      "Studio Mac",
+      translate,
+    );
+    expect(resolved).toEqual({
+      kind: "raw",
+      text: "Codex model/list returned no selectable models",
     });
 
-    expect(
-      formatEmptyCatalogDiagnostic(
-        {
-          availabilityReason: "empty_catalog",
+    const availabilityResolved = resolveAvailabilitySummary(
+      {
+        current_activity: {
+          summary: "Codex model/list returned no selectable models",
         },
-        translate,
-      ),
-    ).toEqual({
-      kind: "empty_model_catalog",
-      message: zhDiag.emptyCatalogGeneric,
-      rawDiagnostic: undefined,
+        reason: "runtime_error",
+        status: "error",
+      },
+      translate,
+      {
+        error_code: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "Codex model/list returned no selectable models",
+        runtime_type: "antigravity",
+        status: "error",
+      },
+    );
+    expect(availabilityResolved).toEqual({
+      kind: "standard",
+      text: "Codex model/list returned no selectable models",
     });
   });
 
-  it("never misclassifies auth, quota, rate-limit, timeout, or unrelated diagnostics", () => {
+  it("rejects contextless prose, bare model messages, and non-OpenAPI codes", () => {
+    expect(
+      matchEmptyCatalogDiagnostic({ message: "No available models" }),
+    ).toBeNull();
+    expect(
+      formatEmptyCatalogDiagnostic(
+        { message: "No available models" },
+        translate,
+      ),
+    ).toBeNull();
+    expect(
+      matchEmptyCatalogDiagnostic({
+        message: "Antigravity returned no selectable models",
+      }),
+    ).toBeNull();
+    expect(
+      matchEmptyCatalogDiagnostic({
+        errorCode: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "No available models",
+      }),
+    ).toBeNull();
+    expect(
+      matchEmptyCatalogDiagnostic({
+        errorCode: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "No selectable models",
+        runtimeType: "antigravity",
+      }),
+    ).toBeNull();
+    expect(
+      matchEmptyCatalogDiagnostic({
+        errorCode: "RUNTIME_EMPTY_CATALOG",
+        runtimeType: "antigravity",
+      }),
+    ).toBeNull();
+    expect(
+      matchEmptyCatalogDiagnostic({
+        availabilityReason: "empty_catalog",
+      }),
+    ).toBeNull();
+  });
+
+  it("never misclassifies auth, quota, rate-limit, timeout, non-error, or unrelated diagnostics", () => {
     const nonMatchingCases = [
       {
         errorCode: "RUNTIME_AUTHENTICATION_REQUIRED",
@@ -153,6 +212,12 @@ describe("runtime-diagnostics-lingerx", () => {
       {
         errorCode: "RUNTIME_RATE_LIMITED",
         message: "Rate limit exceeded",
+        runtimeType: "antigravity" as const,
+      },
+      {
+        errorCode: "RUNTIME_DIAGNOSTIC_FAILED",
+        message: "Antigravity returned no selectable models",
+        runtimeStatus: "ready",
         runtimeType: "antigravity" as const,
       },
       {
@@ -205,7 +270,7 @@ describe("runtime-diagnostics-lingerx", () => {
     ];
 
     for (const input of nonMatchingCases) {
-      expect(matchEmptyCatalogDiagnostic(input)).toEqual({ kind: "none" });
+      expect(matchEmptyCatalogDiagnostic(input)).toBeNull();
     }
   });
 
@@ -216,6 +281,7 @@ describe("runtime-diagnostics-lingerx", () => {
       {
         error_code: "RUNTIME_DIAGNOSTIC_FAILED",
         message: "Antigravity returned no selectable models",
+        status: "error",
       },
       "antigravity",
       "Studio Mac",
@@ -234,6 +300,7 @@ describe("runtime-diagnostics-lingerx", () => {
         error_code: "RUNTIME_DIAGNOSTIC_FAILED",
         message: "Antigravity returned no selectable models",
         runtime_type: "antigravity",
+        status: "error",
       },
     );
 
@@ -252,6 +319,7 @@ describe("runtime-diagnostics-lingerx", () => {
         {
           error_code: "RUNTIME_DIAGNOSTIC_FAILED",
           message: "Antigravity returned no selectable models",
+          status: "error",
         },
         "antigravity",
         "Studio Mac",
@@ -299,6 +367,7 @@ describe("runtime-diagnostics-lingerx", () => {
           error_code: "RUNTIME_DIAGNOSTIC_FAILED",
           message: "Antigravity returned no selectable models",
           runtime_type: "antigravity",
+          status: "error",
         },
       ),
     ).toBeUndefined();

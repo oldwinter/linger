@@ -56,73 +56,53 @@ export function ChatComposerNotice({
         : pulse
           ? "queued"
           : "idle";
-  const content = (
-    <>
-      <span
-        aria-hidden="true"
-        className={cn(
-          "inline-block size-1.5 shrink-0 rounded-full",
-          pulse && tone === "neutral" ? "bg-app-info" : dotClassByTone[tone],
-          pulse &&
-            (tone === "danger"
-              ? "ring-2 ring-(--app-status-danger-border)"
-              : tone === "warning"
-                ? "ring-2 ring-(--app-status-warning-border)"
-                : "ring-2 ring-(--app-info)/25"),
-        )}
-        data-calm-status={calmTone}
-      />
-      <div className="min-w-0 flex-1 leading-5">{children}</div>
-      {action ? (
-        <div className="flex shrink-0 items-center gap-1">{action}</div>
-      ) : null}
-      {onDismiss ? (
-        <Button
-          aria-label={closeLabel}
-          className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
-          data-voice-close=""
-          onClick={onDismiss}
-          size="compactIcon"
-          title={closeLabel}
-          tone="ghost"
-          type="button"
-        >
-          <Icon icon={Cancel01Icon} size={14} />
-        </Button>
-      ) : null}
-    </>
-  );
-
-  if (details) {
-    return (
-      <div
-        aria-label={ariaLabel}
-        className={cn(
-          "room-notice-enter room-readable flex flex-col gap-1.5 px-1 py-1 text-xs",
-          tone === "neutral" ? "text-app-muted" : "text-app-ink",
-          className,
-        )}
-        role={role}
-        title={title}
-      >
-        <div className="flex min-h-7 items-center gap-2">{content}</div>
-        <div className="pl-3.5">{details}</div>
-      </div>
-    );
-  }
-
   return (
     <div
       aria-label={ariaLabel}
       className={cn(
-        "room-notice-enter room-readable flex min-h-7 items-center gap-2 px-1 py-1 text-xs",
+        "room-notice-enter room-readable flex flex-col px-1 py-1 text-xs",
+        details ? "gap-1.5" : undefined,
         tone === "neutral" ? "text-app-muted" : "text-app-ink",
         className,
       )}
       role={role}
       title={title}
     >
-      {content}
+      <div className="flex min-h-7 items-center gap-2">
+        <span
+          aria-hidden="true"
+          className={cn(
+            "inline-block size-1.5 shrink-0 rounded-full",
+            pulse && tone === "neutral" ? "bg-app-info" : dotClassByTone[tone],
+            pulse &&
+              (tone === "danger"
+                ? "ring-2 ring-(--app-status-danger-border)"
+                : tone === "warning"
+                  ? "ring-2 ring-(--app-status-warning-border)"
+                  : "ring-2 ring-(--app-info)/25"),
+          )}
+          data-calm-status={calmTone}
+        />
+        <div className="min-w-0 flex-1 leading-5">{children}</div>
+        {action ? (
+          <div className="flex shrink-0 items-center gap-1">{action}</div>
+        ) : null}
+        {onDismiss ? (
+          <Button
+            aria-label={closeLabel}
+            className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
+            data-voice-close=""
+            onClick={onDismiss}
+            size="compactIcon"
+            title={closeLabel}
+            tone="ghost"
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={14} />
+          </Button>
+        ) : null}
+      </div>
+      {details ? <div className="pl-3.5">{details}</div> : null}
     </div>
   );
 }

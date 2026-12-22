@@ -14,6 +14,7 @@ export interface AwakeAgent {
   avatarKey?: string;
   description?: string;
   diagnosticDetail?: string;
+  diagnosticInstanceKey?: string;
   diagnosticNotice?: boolean;
   local?: boolean;
   model?: string;

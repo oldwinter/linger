@@ -8,18 +8,15 @@ export interface EmptyCatalogDiagnosticInput {
   readonly availabilityReason?: string;
   readonly errorCode?: string;
   readonly message?: string;
+  readonly runtimeStatus?: string;
   readonly runtimeType?: TeamHubLocalRuntimeType;
 }
 
-export type EmptyCatalogDiagnosticMatch =
-  | {
-      readonly appName: string | undefined;
-      readonly kind: "empty_model_catalog";
-      readonly rawDiagnostic: string | undefined;
-    }
-  | {
-      readonly kind: "none";
-    };
+export interface EmptyCatalogDiagnosticMatch {
+  readonly appName: string;
+  readonly kind: "empty_model_catalog";
+  readonly rawDiagnostic: string;
+}
 
 export interface FormattedEmptyCatalogDiagnostic {
   readonly kind: "empty_model_catalog";
@@ -27,19 +24,10 @@ export interface FormattedEmptyCatalogDiagnostic {
   readonly rawDiagnostic: string | undefined;
 }
 
-const EMPTY_CATALOG_CODES = new Set([
-  "catalog_empty",
-  "empty_catalog",
-  "no_selectable_models",
-  "runtime_empty_catalog",
-  "runtime_no_selectable_models",
-]);
-
-const DIAGNOSTIC_WRAPPER_CODES = new Set([
-  "runtime_diagnostic_failed",
-  "runtime_error",
-]);
-
+// Legacy presentation-only mapping: current daemon probes report empty catalogs
+// through OpenAPI's generic `RUNTIME_DIAGNOSTIC_FAILED` / `runtime_error`
+// carriers rather than a dedicated error code. Never use this matcher to drive
+// business state, dismissal signatures, or cross-runtime identity overrides.
 const RUNTIME_ALIAS_TO_TYPE: Readonly<Record<string, TeamHubLocalRuntimeType>> =
   {
     antigravity: "antigravity",
@@ -59,9 +47,6 @@ const RUNTIME_ALIAS_TO_TYPE: Readonly<Record<string, TeamHubLocalRuntimeType>> =
 
 const NAMED_EMPTY_CATALOG_RE =
   /^(antigravity|codex|claude(?:\s+code)?|pi|gemini(?:\s+cli)?|cursor(?:\s+cli)?|opencode|hermes|deepseek\s+harness|dsh)(?:\s+(?:catalog|model\s*list|model\/list))?\s+returned\s+no\s+(?:selectable|available)\s+models$/u;
-
-const GENERIC_EMPTY_CATALOG_RE =
-  /^(?:(?:model\s*list|model\/list|catalog)\s+)?returned\s+no\s+(?:selectable|available)\s+models$|^no\s+(?:selectable|available)\s+models(?:\s+returned)?$/u;
 
 function normalizeCode(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -84,96 +69,90 @@ function normalizeMessage(value: string | undefined): {
   return { normalized, trimmed };
 }
 
-function appNameFromRuntimeAlias(alias: string): string | undefined {
-  const runtimeType = RUNTIME_ALIAS_TO_TYPE[alias];
-  return runtimeType ? appNames[runtimeType] : undefined;
-}
-
-function appNameFromRuntimeType(
-  runtimeType: TeamHubLocalRuntimeType | undefined,
-): string | undefined {
-  return runtimeType ? appNames[runtimeType] : undefined;
-}
-
 /**
- * Matches local runtime empty-model-catalog diagnostics (both structured empty
- * catalog codes and canonical daemon prose such as
- * `"Antigravity returned no selectable models"`) without swallowing unrelated
- * error codes or specific cause details like auth, quota, or rate limits.
+ * Presentation-only matcher for legacy daemon empty-model-catalog prose (such
+ * as `"Antigravity returned no selectable models"`) emitted inside OpenAPI's
+ * `RUNTIME_DIAGNOSTIC_FAILED` / `runtime_error` error carriers.
+ *
+ * Returns `null` unless all of the following hold:
+ * 1. An explicit diagnostic/error context is present and no unrelated code or
+ *    non-error runtime status is set.
+ * 2. The diagnostic prose matches a canonical runtime-prefixed empty-catalog
+ *    message (bare contextless prose like `"No available models"` is rejected).
+ * 3. When a structured `runtimeType` is supplied, the runtime named in prose
+ *    must match it exactly (English prose can never override `runtimeType`).
  */
 export function matchEmptyCatalogDiagnostic(
   input: EmptyCatalogDiagnosticInput,
-): EmptyCatalogDiagnosticMatch {
-  const codes = [
-    normalizeCode(input.errorCode),
-    normalizeCode(input.availabilityReason),
-  ].filter((code): code is string => code !== undefined);
+): EmptyCatalogDiagnosticMatch | null {
+  const normalizedErrorCode = normalizeCode(input.errorCode);
+  const normalizedReason = normalizeCode(input.availabilityReason);
+  const normalizedStatus = normalizeCode(input.runtimeStatus);
 
-  const hasUnrelatedSpecificCode = codes.some(
-    (code) =>
-      !EMPTY_CATALOG_CODES.has(code) && !DIAGNOSTIC_WRAPPER_CODES.has(code),
-  );
-  if (hasUnrelatedSpecificCode) {
-    return { kind: "none" };
+  if (
+    normalizedErrorCode !== undefined &&
+    normalizedErrorCode !== "runtime_diagnostic_failed"
+  ) {
+    return null;
+  }
+  if (normalizedReason !== undefined && normalizedReason !== "runtime_error") {
+    return null;
+  }
+  if (normalizedStatus !== undefined && normalizedStatus !== "error") {
+    return null;
+  }
+
+  const hasDiagnosticContext =
+    normalizedErrorCode === "runtime_diagnostic_failed" ||
+    normalizedReason === "runtime_error" ||
+    normalizedStatus === "error";
+  if (!hasDiagnosticContext) {
+    return null;
   }
 
   const parsedMessage = normalizeMessage(input.message);
-  const namedMatch = parsedMessage
-    ? NAMED_EMPTY_CATALOG_RE.exec(parsedMessage.normalized)
-    : null;
-  const namedApp = namedMatch?.[1]
-    ? appNameFromRuntimeAlias(namedMatch[1])
-    : undefined;
-
-  if (codes.some((code) => EMPTY_CATALOG_CODES.has(code))) {
-    return {
-      appName: namedApp ?? appNameFromRuntimeType(input.runtimeType),
-      kind: "empty_model_catalog",
-      rawDiagnostic: parsedMessage?.trimmed,
-    };
-  }
-
   if (!parsedMessage) {
-    return { kind: "none" };
+    return null;
   }
 
-  if (namedMatch) {
-    return {
-      appName: namedApp ?? appNameFromRuntimeType(input.runtimeType),
-      kind: "empty_model_catalog",
-      rawDiagnostic: parsedMessage.trimmed,
-    };
+  const namedMatch = NAMED_EMPTY_CATALOG_RE.exec(parsedMessage.normalized);
+  const matchedAlias = namedMatch?.[1];
+  if (!matchedAlias) {
+    return null;
   }
 
-  if (GENERIC_EMPTY_CATALOG_RE.test(parsedMessage.normalized)) {
-    return {
-      appName: appNameFromRuntimeType(input.runtimeType),
-      kind: "empty_model_catalog",
-      rawDiagnostic: parsedMessage.trimmed,
-    };
+  const messageRuntimeType = RUNTIME_ALIAS_TO_TYPE[matchedAlias];
+  if (!messageRuntimeType) {
+    return null;
+  }
+  if (
+    input.runtimeType !== undefined &&
+    input.runtimeType !== messageRuntimeType
+  ) {
+    return null;
   }
 
-  return { kind: "none" };
+  return {
+    appName: appNames[input.runtimeType ?? messageRuntimeType],
+    kind: "empty_model_catalog",
+    rawDiagnostic: parsedMessage.trimmed,
+  };
 }
 
 /**
- * Formats an empty-model-catalog diagnostic in the active UI language while
- * preserving the original raw diagnostic string for optional technical details.
+ * Formats a recognized empty-model-catalog diagnostic in the active UI language
+ * for display only, while preserving the raw diagnostic for optional details.
  */
 export function formatEmptyCatalogDiagnostic(
   input: EmptyCatalogDiagnosticInput,
   t: Translate,
-): FormattedEmptyCatalogDiagnostic | undefined {
+): FormattedEmptyCatalogDiagnostic | null {
   const match = matchEmptyCatalogDiagnostic(input);
-  if (match.kind === "none") return undefined;
+  if (!match) return null;
 
-  const message = match.appName
-    ? t(m.emptyCatalogWithApp, { app: match.appName })
-    : t(m.emptyCatalogGeneric);
+  const message = t(m.emptyCatalogWithApp, { app: match.appName });
   const rawDiagnostic =
-    match.rawDiagnostic && match.rawDiagnostic !== message
-      ? match.rawDiagnostic
-      : undefined;
+    match.rawDiagnostic !== message ? match.rawDiagnostic : undefined;
 
   return {
     kind: "empty_model_catalog",

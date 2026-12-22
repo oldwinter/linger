@@ -9,8 +9,6 @@ export const runtimeDiagnosticsLingerxMessages = defineMessages(
   {
     emptyCatalogWithApp:
       "{app} hasn't returned any available models yet. Try again shortly or check model settings.",
-    emptyCatalogGeneric:
-      "No available models have been returned yet. Try again shortly or check model settings.",
     showDiagnosticDetails: "Details",
     hideDiagnosticDetails: "Hide details",
     showDiagnosticDetailsAria: "Show original diagnostic details",

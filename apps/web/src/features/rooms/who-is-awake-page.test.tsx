@@ -441,6 +441,7 @@ describe("Who is awake", () => {
       expect(note).toBeVisible();
       expect(note).toHaveTextContent(expectedCopy);
       expect(note).toHaveAttribute("title", expectedCopy);
+      expect(note).not.toHaveClass("line-clamp-2");
       expect(
         screen.getByText(zhCN.agentAvailability.needsAttention),
       ).toBeVisible();
@@ -456,6 +457,7 @@ describe("Who is awake", () => {
       );
       const localNote = screen.getByRole("note", { name: expectedCopy });
       expect(localNote).toBeVisible();
+      expect(localNote).not.toHaveClass("line-clamp-2");
       expect(
         screen.queryByText("Antigravity returned no selectable models"),
       ).not.toBeInTheDocument();
@@ -463,7 +465,18 @@ describe("Who is awake", () => {
       const toggle = screen.getByRole("button", {
         name: zhDiag.showDiagnosticDetailsAria,
       });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(toggle).not.toHaveAttribute("aria-controls");
+
+      toggle.focus();
       fireEvent.click(toggle);
+      expect(document.activeElement).toBe(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const controlsId = toggle.getAttribute("aria-controls");
+      expect(controlsId).toBeTruthy();
+      expect(document.getElementById(controlsId!)).toBe(
+        screen.getByTestId("runtime-diagnostic-details-panel"),
+      );
       expect(screen.getByText(zhDiag.diagnosticDetailsHeading)).toBeVisible();
       expect(
         screen.getByText("Antigravity returned no selectable models"),
@@ -484,15 +497,227 @@ describe("Who is awake", () => {
       expect(
         screen.queryByText("Antigravity returned no selectable models"),
       ).not.toBeInTheDocument();
-      expect(
-        screen.getByText("Local Antigravity assistant description"),
-      ).toBeVisible();
+      const restoredDescription = screen.getByText(
+        "Local Antigravity assistant description",
+      );
+      expect(restoredDescription).toBeVisible();
+      expect(restoredDescription).toHaveClass("line-clamp-2");
     } finally {
       resetLanguageForTest();
     }
   });
 
-  it("renders consistent localized English empty-catalog guidance and optional detail disclosure", async () => {
+  it("resets expanded diagnostic state after recovery recurrence and tab filtering without auto-reopening", async () => {
+    await setLanguage("zh-CN");
+    const zhDiag = zhDiagnosticShard.runtimeDiagnosticsLingerx;
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const baseAgent = runtime.seed.tenantAgents[0]!;
+      const agentA = {
+        ...baseAgent,
+        actor: {
+          ...baseAgent.actor,
+          display_name: "Antigravity Alpha",
+          id: "actor-agy-alpha",
+        },
+        description: "Alpha description",
+        runtime: {
+          model: "google/gemini-3-pro",
+          placement: {
+            computer_id: "computer-demo-mac",
+            runtime_type: "antigravity" as const,
+            type: "local" as const,
+            workspace_grant_id: "grant-demo",
+          },
+        },
+      };
+      const agentB = {
+        ...baseAgent,
+        actor: {
+          ...baseAgent.actor,
+          display_name: "Antigravity Beta",
+          id: "actor-agy-beta",
+        },
+        description: "Beta description",
+        runtime: {
+          model: "google/gemini-3-flash",
+          placement: {
+            computer_id: "computer-demo-mac",
+            runtime_type: "antigravity" as const,
+            type: "local" as const,
+            workspace_grant_id: "grant-demo",
+          },
+        },
+      };
+      const onlineAgent = runtime.seed.tenantAgents[1]!;
+
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [agentA, agentB, onlineAgent],
+        page: { has_more: false },
+      }));
+
+      let alphaRecovered = false;
+      const errorItem = (actorId: string) => ({
+        actor_id: actorId,
+        availability: {
+          active_task_count: 0,
+          current_activity: {
+            summary: "Antigravity returned no selectable models",
+          },
+          label: "Needs attention",
+          reason: "runtime_error" as const,
+          status: "error" as const,
+        },
+        local_runtime_status: {
+          computer_id: "computer-demo-mac",
+          computer_status: "online" as const,
+          connection_status: "connected" as const,
+          display_name: "Demo MacBook",
+          error_code: "RUNTIME_DIAGNOSTIC_FAILED" as const,
+          message: "Antigravity returned no selectable models",
+          runtime_type: "antigravity" as const,
+          status: "error" as const,
+        },
+      });
+      const readyItem = (actorId: string) => ({
+        actor_id: actorId,
+        availability: {
+          active_task_count: 0,
+          label: "Online",
+          reason: "online" as const,
+          status: "online" as const,
+        },
+        local_runtime_status: {
+          computer_id: "computer-demo-mac",
+          computer_status: "online" as const,
+          connection_status: "connected" as const,
+          display_name: "Demo MacBook",
+          runtime_type: "antigravity" as const,
+          status: "ready" as const,
+        },
+      });
+
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agent-availability",
+        () => ({
+          items: [
+            alphaRecovered
+              ? readyItem("actor-agy-alpha")
+              : errorItem("actor-agy-alpha"),
+            errorItem("actor-agy-beta"),
+            availability(onlineAgent.actor.id, "online", "Online"),
+          ],
+          page: { has_more: false },
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+        { initialEntries: ["/t/tenant-northstar/awake"] },
+      );
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // Repeat expand -> recover -> recur across 3 cycles: Alpha and Beta must stay collapsed.
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        const toggles = await screen.findAllByTestId(
+          "runtime-diagnostic-details-toggle",
+        );
+        expect(toggles).toHaveLength(2);
+        for (const button of toggles) {
+          expect(button).toHaveAttribute("aria-expanded", "false");
+          expect(button).not.toHaveAttribute("aria-controls");
+        }
+        fireEvent.click(toggles[0]!);
+        expect(toggles[0]!).toHaveAttribute("aria-expanded", "true");
+        expect(
+          screen.getByText("Antigravity returned no selectable models"),
+        ).toBeVisible();
+
+        alphaRecovered = true;
+        await act(async () => {
+          await queryClient.refetchQueries({
+            queryKey: tenantAgentAvailabilityQueryKey("tenant-northstar"),
+          });
+        });
+        await waitFor(() =>
+          expect(
+            screen.getAllByTestId("runtime-diagnostic-details-toggle"),
+          ).toHaveLength(1),
+        );
+        expect(
+          screen.queryByText("Antigravity returned no selectable models"),
+        ).not.toBeInTheDocument();
+
+        alphaRecovered = false;
+        await act(async () => {
+          await queryClient.refetchQueries({
+            queryKey: tenantAgentAvailabilityQueryKey("tenant-northstar"),
+          });
+        });
+        await waitFor(() =>
+          expect(
+            screen.getAllByTestId("runtime-diagnostic-details-toggle"),
+          ).toHaveLength(2),
+        );
+        for (const button of screen.getAllByTestId(
+          "runtime-diagnostic-details-toggle",
+        )) {
+          expect(button).toHaveAttribute("aria-expanded", "false");
+          expect(button).not.toHaveAttribute("aria-controls");
+        }
+        expect(
+          screen.queryByText("Antigravity returned no selectable models"),
+        ).not.toBeInTheDocument();
+      }
+
+      // Expand Alpha, switch to "Online only" tab, then back to "All": starts collapsed.
+      const togglesBeforeTabSwitch = screen.getAllByTestId(
+        "runtime-diagnostic-details-toggle",
+      );
+      fireEvent.click(togglesBeforeTabSwitch[0]!);
+      expect(
+        screen.getByRole("button", { name: zhDiag.hideDiagnosticDetailsAria }),
+      ).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.click(
+        screen.getByRole("tab", {
+          name: new RegExp(zhCN.roomDeck.awakeFilterOnline),
+        }),
+      );
+      expect(
+        screen.queryByTestId("runtime-diagnostic-details-toggle"),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole("tab", {
+          name: new RegExp(zhCN.roomDeck.awakeFilterAll),
+        }),
+      );
+      for (const button of screen.getAllByTestId(
+        "runtime-diagnostic-details-toggle",
+      )) {
+        expect(button).toHaveAttribute("aria-expanded", "false");
+        expect(button).not.toHaveAttribute("aria-controls");
+      }
+      expect(
+        screen.queryByText("Antigravity returned no selectable models"),
+      ).not.toBeInTheDocument();
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
+  it("renders consistent localized English empty-catalog guidance without line-clamp truncation and optional detail disclosure", async () => {
     const expectedCopy =
       "Antigravity hasn't returned any available models yet. Try again shortly or check model settings.";
     const runtime = createTestTeamHubRuntime();
@@ -546,12 +771,20 @@ describe("Who is awake", () => {
     const note = await screen.findByRole("note", { name: expectedCopy });
     expect(note).toBeVisible();
     expect(note).toHaveAttribute("title", expectedCopy);
+    expect(note).not.toHaveClass("line-clamp-2");
     expect(
       screen.queryByText("Antigravity returned no selectable models"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Show original diagnostic details" }),
+    const toggle = screen.getByRole("button", {
+      name: "Show original diagnostic details",
+    });
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    fireEvent.click(toggle);
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(document.getElementById(controlsId!)).toBe(
+      screen.getByTestId("runtime-diagnostic-details-panel"),
     );
     expect(
       screen.getByText("Antigravity returned no selectable models"),
