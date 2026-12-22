@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const (
@@ -213,6 +215,32 @@ func (m *Manager) StopComputerUseApp(bundleID string, pid int) {
 	}
 }
 
+// StopComputerUseForLeases stops active ScreenCaptureKit overlays and cancels
+// ONLY operations whose exact non-reusable human-takeover LeaseToken appears in
+// leases. Unleased operations, label/runRef aliases, and newer generations that
+// reused an OperationID string are NEVER matched or cancelled.
+func (m *Manager) StopComputerUseForLeases(leases []uiruntime.HumanTakeoverLeaseRef) {
+	if m == nil || len(leases) == 0 {
+		return
+	}
+	tokenSet := make(map[uint64]bool, len(leases))
+	for _, l := range leases {
+		if l.LeaseToken != 0 {
+			tokenSet[l.LeaseToken] = true
+		}
+	}
+	if len(tokenSet) == 0 {
+		return
+	}
+	m.stopComputerUseMatching(func(op *operation) bool {
+		if op == nil {
+			return false
+		}
+		tok := op.humanTakeoverLeaseToken()
+		return tok != 0 && tokenSet[tok]
+	})
+}
+
 // StopComputerUseForTarget stops active ScreenCaptureKit overlays and cancels
 // only Computer Use Operations belonging to the specified roomID or
 // operationIDs so unrelated rooms continue unaffected.
@@ -230,22 +258,21 @@ func (m *Manager) StopComputerUseForTarget(roomID string, operationIDs []string)
 	if roomID == "" && len(opIDSet) == 0 {
 		return
 	}
-	matchesOp := func(op *operation) bool {
+	m.stopComputerUseMatching(func(op *operation) bool {
 		if op == nil {
 			return false
 		}
-		// When the controller froze an exact snapshot of stopped operation IDs,
-		// match strictly against that immutable set and NEVER broaden via
-		// roomID OR-matching (prevents cancelling unleased or newly started ops).
+		// When exact operation IDs were supplied, match ONLY leased operations
+		// whose assigned humanTakeoverOpID is in that set (never aliases or
+		// roomID OR-matching).
 		if len(opIDSet) > 0 {
-			return opIDSet[op.humanTakeoverOpID()] ||
-				opIDSet[strings.TrimSpace(op.identity.OperationID)] ||
-				opIDSet[strings.TrimSpace(op.label)] ||
-				opIDSet[strings.TrimSpace(op.spec.ExecutionRunRef)]
+			return op.humanTakeoverLeaseToken() != 0 && opIDSet[op.humanTakeoverOpID()]
 		}
 		return roomID != "" && strings.TrimSpace(op.spec.ScopeID) == roomID
-	}
+	})
+}
 
+func (m *Manager) stopComputerUseMatching(matchesOp func(*operation) bool) {
 	matchedSet := map[*operation]bool{}
 	m.mu.Lock()
 	for op := range m.operations {

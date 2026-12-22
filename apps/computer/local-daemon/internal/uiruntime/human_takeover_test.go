@@ -1373,3 +1373,215 @@ func TestRuntimeFreshObservationNotBypassedByHelpFailedObserveOrNextExec(t *test
 		})
 	}
 }
+
+func TestRoundThreeStrictObservationAntiSpoofingAndDesktopWindowSet(t *testing.T) {
+	cases := []struct {
+		name, setup, action, raw string
+	}{
+		{
+			name:   "mismatch",
+			setup:  `await ui.computer.get_window_state({pid:500,window_id:77})`,
+			action: `await ui.computer.click({pid:500,window_id:77,x:10,y:10})`,
+			raw:    `{"content":[{"type":"text","text":"pid=500 window_id=88 snapshot_id=s9\n[1] AXButton"}],"structuredContent":{"pid":500,"window_id":88,"tree":"[1] AXButton"}}`,
+		},
+		{
+			name:   "emptyTextMeta",
+			setup:  `await ui.computer.get_window_state({pid:500,window_id:77})`,
+			action: `await ui.computer.click({pid:500,window_id:77,x:10,y:10})`,
+			raw:    `{"content":[{"type":"text","text":"No window available"}]}`,
+		},
+		{
+			name:   "pidTextSpoof",
+			setup:  `await ui.computer.get_window_state({pid:500})`,
+			action: `await ui.computer.click({pid:500,window_id:88,x:10,y:10})`,
+			raw:    `{"content":[{"type":"text","text":"[1] AXStaticText \"window_id=88\""}]}`,
+		},
+		{
+			name:   "desktopUnlistedPID",
+			setup:  `await ui.computer.get_desktop_state({})`,
+			action: `await ui.computer.hotkey({pid:999,keys:["cmd","a"]})`,
+			raw:    `{"content":[{"type":"text","text":"single window"}],"structuredContent":{"windows":[{"pid":500,"window_id":77}]}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHumanTakeoverController(HumanTakeoverOptions{
+				Monitor:               &fakeInputMonitor{},
+				CountdownTickInterval: -1,
+			})
+			defer h.Close()
+
+			var sent atomic.Int32
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method == "click" || c.Method == "hotkey" {
+					sent.Add(1)
+				}
+				return json.RawMessage(tc.raw), nil
+			}, Limits{})
+			r.opts.HumanTakeover = h
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "r3-obs-" + tc.name, RoomID: "A"}
+			execute(t, r, "return 1")
+			h.KeepControl()
+			h.ResumeNow()
+
+			res := execute(t, r, "try{"+tc.setup+";"+tc.action+";return 'sent'}catch(e){return String(e && e.message || e)}")
+			if !strings.Contains(string(res.Value), "COMPUTER_STALE_SNAPSHOT") || sent.Load() != 0 {
+				t.Fatalf("%s expected COMPUTER_STALE_SNAPSHOT with 0 mutations, got value=%s mutations=%d", tc.name, res.Value, sent.Load())
+			}
+		})
+	}
+}
+
+func TestRoundThreeMixedRoomStatesAndDevicePauseScopedStop(t *testing.T) {
+	t.Parallel()
+	var stopEvents []HumanTakeoverStopEvent
+	h := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               &fakeInputMonitor{},
+		CountdownTickInterval: -1,
+		OnStopControlTarget: func(ev HumanTakeoverStopEvent) {
+			stopEvents = append(stopEvents, ev)
+		},
+	})
+	defer h.Close()
+
+	refA, ra := h.AcquireOperationLease(HumanTakeoverOperation{OperationID: "a", RoomID: "A"})
+	defer ra()
+	refB, rb := h.AcquireOperationLease(HumanTakeoverOperation{OperationID: "b", RoomID: "B"})
+	defer rb()
+
+	h.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+	p := h.Snapshot().PauseID
+	if _, err := h.KeepControlWithStrictTarget(HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p}); err != nil {
+		t.Fatal(err)
+	}
+	snap := h.Snapshot()
+	stateA, okA := snap.RoomStates["A"]
+	stateB, okB := snap.RoomStates["B"]
+	if !okA || !okB {
+		t.Fatalf("expected RoomStates for A and B, got %+v", snap.RoomStates)
+	}
+	if stateA.Status != HumanTakeoverStatusPausedManual || !stateA.ManualHold || stateA.RemainingMs != 0 {
+		t.Fatalf("expected room A paused_manual with 0 remainingMs, got %+v", stateA)
+	}
+	if stateB.Status != HumanTakeoverStatusPausedCountdown || stateB.ManualHold || stateB.RemainingMs <= 0 {
+		t.Fatalf("expected room B paused_countdown with >0 remainingMs, got %+v", stateB)
+	}
+
+	// Resume room A only; then stop device with room B's pauseId -> ONLY B stops,
+	// A remains active and NOT stopped!
+	if _, err := h.ResumeNowWithStrictTarget(HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{Scope: "device", PauseID: p}); err != nil {
+		t.Fatal(err)
+	}
+	if h.IsStoppedForLease(refA.LeaseToken, refA.OperationID) || h.IsStoppedFor(refA.OperationID) {
+		t.Fatal("device stop with room B's pauseId must NOT mark running room A as stopped (R3-P1-01)")
+	}
+	if !h.IsStoppedForLease(refB.LeaseToken, refB.OperationID) {
+		t.Fatal("expected room B to be stopped")
+	}
+	after := h.Snapshot()
+	if after.ActiveOperations != 1 || len(after.ActiveOperationIDs) != 1 || after.ActiveOperationIDs[0] != "a" {
+		t.Fatalf("expected only active op [a], got active=%d ids=%v", after.ActiveOperations, after.ActiveOperationIDs)
+	}
+	if len(stopEvents) != 1 || len(stopEvents[0].Leases) != 1 || stopEvents[0].Leases[0] != refB {
+		t.Fatalf("expected stop event containing ONLY lease B (%+v), got %+v", refB, stopEvents)
+	}
+}
+
+type r3RapidFatalMonitor struct{ starts atomic.Int32 }
+
+func (m *r3RapidFatalMonitor) Start(func(InputSignal)) (bool, error) { return false, nil }
+func (m *r3RapidFatalMonitor) Stop()                                 {}
+func (m *r3RapidFatalMonitor) StartWithHealth(_ func(InputSignal), fatal func(MonitorStatusEvent)) (MonitorStatusEvent, error) {
+	n := m.starts.Add(1)
+	emitFatal := func() {
+		fatal(MonitorStatusEvent{Health: MonitorHealthUnavailable, Fatal: true, Reason: "helper_exited"})
+	}
+	if n == 1 {
+		time.AfterFunc(5*time.Millisecond, emitFatal)
+	} else if n < 7 {
+		// Synchronous fatal BEFORE StartWithHealth returns!
+		emitFatal()
+	}
+	return MonitorStatusEvent{Health: MonitorHealthActive}, nil
+}
+
+func TestRoundThreeSynchronousFatalDoesNotResetBackoffCounter(t *testing.T) {
+	m := &r3RapidFatalMonitor{}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               m,
+		CountdownTickInterval: -1,
+		MonitorRestartBackoff: []time.Duration{45 * time.Millisecond},
+		MonitorStableDuration: 25 * time.Millisecond,
+	})
+	defer h.Close()
+
+	rel := h.AcquireOperation()
+	defer rel()
+
+	time.Sleep(210 * time.Millisecond)
+	if got := m.starts.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 starts (initial + 1 configured retry), got %d", got)
+	}
+	if snap := h.Snapshot(); snap.ListenerHealth != MonitorHealthUnavailable || !snap.ListenerDegraded {
+		t.Fatalf("expected unavailable health after retry cap exhausted, got %+v", snap)
+	}
+}
+
+func TestRoundThreeStrictStopControlRequiresPauseIDAndSeparatesFaultStop(t *testing.T) {
+	t.Parallel()
+	mon := &fakeInputMonitor{degraded: true}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		CountdownTickInterval: -1,
+	})
+	defer h.Close()
+
+	refA, relA := h.AcquireOperationLease(HumanTakeoverOperation{OperationID: "a", RoomID: "A"})
+	defer relA()
+	snap := h.Snapshot()
+
+	// Unpaused room A with unavailable listener: missing reason -> 400.
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{Scope: "room", RoomID: "A"}); !errors.Is(err, ErrInvalidControlTarget) {
+		t.Fatalf("expected ErrInvalidControlTarget without pauseId or fault reason, got %v", err)
+	}
+	// Wrong monitor generation -> 409.
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		Scope:             "room",
+		RoomID:            "A",
+		FaultStopReason:   "listener_unavailable",
+		MonitorGeneration: snap.MonitorGeneration + 99,
+	}); !errors.Is(err, ErrStalePauseID) {
+		t.Fatalf("expected ErrStalePauseID on mismatched monitor generation, got %v", err)
+	}
+	// Valid unpaused listener_unavailable fault stop -> succeeds!
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		Scope:             "room",
+		RoomID:            "A",
+		FaultStopReason:   "listener_unavailable",
+		MonitorGeneration: snap.MonitorGeneration,
+	}); err != nil {
+		t.Fatalf("expected valid listener_unavailable fault stop to succeed, got %v", err)
+	}
+	if !h.IsStoppedForLease(refA.LeaseToken, refA.OperationID) {
+		t.Fatal("expected lease A to be stopped")
+	}
+
+	// Healthy monitor + unpaused -> listener_unavailable fault stop MUST fail with 409!
+	h2 := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               &fakeInputMonitor{},
+		CountdownTickInterval: -1,
+	})
+	defer h2.Close()
+	_, relB := h2.AcquireOperationLease(HumanTakeoverOperation{OperationID: "b", RoomID: "B"})
+	defer relB()
+	if _, err := h2.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		Scope:           "room",
+		RoomID:          "B",
+		FaultStopReason: "listener_unavailable",
+	}); !errors.Is(err, ErrStalePauseID) {
+		t.Fatalf("expected ErrStalePauseID for fault stop when listener is active, got %v", err)
+	}
+}

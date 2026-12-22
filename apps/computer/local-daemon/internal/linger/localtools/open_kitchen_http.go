@@ -173,11 +173,13 @@ func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *ht
 		return
 	}
 	var req struct {
-		Action    string `json:"action"`
-		PauseID   string `json:"pause_id,omitempty"`
-		RoomID    string `json:"room_id,omitempty"`
-		SessionID string `json:"session_id,omitempty"`
-		Scope     string `json:"scope,omitempty"`
+		Action            string `json:"action"`
+		PauseID           string `json:"pause_id,omitempty"`
+		RoomID            string `json:"room_id,omitempty"`
+		SessionID         string `json:"session_id,omitempty"`
+		Scope             string `json:"scope,omitempty"`
+		Reason            string `json:"reason,omitempty"`
+		MonitorGeneration uint64 `json:"monitor_generation,omitempty"`
 	}
 	if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
 		return
@@ -192,10 +194,12 @@ func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *ht
 		return
 	}
 	target := uiruntime.HumanTakeoverControlTarget{
-		PauseID:   strings.TrimSpace(req.PauseID),
-		RoomID:    strings.TrimSpace(req.RoomID),
-		SessionID: strings.TrimSpace(req.SessionID),
-		Scope:     scope,
+		PauseID:           strings.TrimSpace(req.PauseID),
+		RoomID:            strings.TrimSpace(req.RoomID),
+		SessionID:         strings.TrimSpace(req.SessionID),
+		Scope:             scope,
+		FaultStopReason:   strings.TrimSpace(req.Reason),
+		MonitorGeneration: req.MonitorGeneration,
 	}
 	var ctrlErr error
 	switch action {
@@ -204,7 +208,7 @@ func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *ht
 	case "keep_control":
 		_, ctrlErr = m.humanTakeover.KeepControlWithStrictTarget(target)
 	case "stop_control":
-		_, ctrlErr = m.humanTakeover.StopControlWithTarget(target)
+		_, ctrlErr = m.humanTakeover.StopControlWithStrictTarget(target)
 	default:
 		writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
 		return

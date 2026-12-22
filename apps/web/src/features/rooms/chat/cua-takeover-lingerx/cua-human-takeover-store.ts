@@ -21,6 +21,8 @@ export interface CuaHumanTakeoverControlOptions {
   readonly roomId?: string;
   readonly sessionId?: string;
   readonly scope?: "room" | "device";
+  readonly reason?: "listener_unavailable";
+  readonly monitorGeneration?: number;
 }
 
 export function useCuaHumanTakeoverState(): {
@@ -129,6 +131,10 @@ function sendControlAction(
     ...(options?.pauseId ? { pauseId: options.pauseId } : {}),
     ...(options?.roomId ? { roomId: options.roomId } : {}),
     scope,
+    ...(options?.reason ? { reason: options.reason } : {}),
+    ...(options?.monitorGeneration !== undefined
+      ? { monitorGeneration: options.monitorGeneration }
+      : {}),
   });
 }
 

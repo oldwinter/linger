@@ -108,12 +108,13 @@ func winKeyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 }
 
 type windowsInputMonitor struct {
-	mu       sync.Mutex
-	runID    uint64
-	running  bool
-	stopping atomic.Bool
-	threadID uint32
-	done     chan struct{}
+	mu           sync.Mutex
+	runID        uint64
+	running      bool
+	stopping     atomic.Bool
+	threadID     uint32
+	done         chan struct{}
+	activeHealth MonitorStatusEvent
 }
 
 func newPlatformInputMonitor(_ func(int) bool) InputMonitor {
@@ -127,6 +128,7 @@ func (m *windowsInputMonitor) clearIfRunID(runID uint64) {
 		m.running = false
 		m.threadID = 0
 		m.done = nil
+		m.activeHealth = MonitorStatusEvent{}
 		cleared = true
 	}
 	m.mu.Unlock()
@@ -153,8 +155,12 @@ func (m *windowsInputMonitor) StartWithHealth(
 	}
 	m.mu.Lock()
 	if m.running {
+		current := m.activeHealth
+		if current.Health == "" {
+			current = MonitorStatusEvent{Health: MonitorHealthActive}
+		}
 		m.mu.Unlock()
-		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
+		return current, nil
 	}
 	m.runID++
 	runID := m.runID
@@ -162,6 +168,7 @@ func (m *windowsInputMonitor) StartWithHealth(
 	m.stopping.Store(false)
 	done := make(chan struct{})
 	m.done = done
+	m.activeHealth = MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "monitor_starting"}
 	m.mu.Unlock()
 
 	winHookActiveMu.Lock()
@@ -250,17 +257,37 @@ func (m *windowsInputMonitor) StartWithHealth(
 		}
 	}()
 
-	res := <-startedCh
+	var res startResult
+	select {
+	case res = <-startedCh:
+	case <-time.After(2 * time.Second):
+		m.Stop()
+		return MonitorStatusEvent{
+			Health: MonitorHealthUnavailable,
+			Reason: "hook_start_timeout",
+		}, nil
+	}
 	if res.health.Health == MonitorHealthUnavailable {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 		m.clearIfRunID(runID)
 		return res.health, nil
 	}
 	m.mu.Lock()
-	if m.runID == runID {
+	stillRunning := m.running && m.runID == runID
+	if stillRunning {
 		m.threadID = res.threadID
+		m.activeHealth = res.health
 	}
 	m.mu.Unlock()
+	if !stillRunning {
+		if res.threadID != 0 {
+			_, _, _ = procPostThreadMessageW.Call(uintptr(res.threadID), winWMQuit, 0, 0)
+		}
+		return MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "hook_loop_exited"}, nil
+	}
 	return res.health, nil
 }
 
@@ -277,6 +304,7 @@ func (m *windowsInputMonitor) Stop() {
 	m.running = false
 	m.threadID = 0
 	m.done = nil
+	m.activeHealth = MonitorStatusEvent{}
 	m.mu.Unlock()
 
 	winHookActiveMu.Lock()

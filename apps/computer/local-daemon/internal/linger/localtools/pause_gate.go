@@ -275,10 +275,17 @@ func pauseAwareBudgetContext(parent context.Context, activeBudget, maxPause time
 	return pauseAwareBudgetContextWithClock(parent, activeBudget, maxPause, gate, defaultPauseBudgetClock())
 }
 
-// pauseAwareBudgetContextWithTakeover freezes the active script budget while
-// either the PiP pauseGate or the human-takeover auto-pause controller holds
-// execution paused, preventing spurious timeouts during user takeover.
-func pauseAwareBudgetContextWithTakeover(parent context.Context, activeBudget, maxPause time.Duration, gate *pauseGate, takeover *uiruntime.HumanTakeoverController) (context.Context, context.CancelFunc) {
+// pauseAwareBudgetContextWithTakeoverForLease freezes the active script budget
+// strictly according to the specified operation lease's pause state so a paused
+// room B never freezes room A's active budget timer after room A resumes.
+func pauseAwareBudgetContextWithTakeoverForLease(
+	parent context.Context,
+	activeBudget, maxPause time.Duration,
+	gate *pauseGate,
+	takeover *uiruntime.HumanTakeoverController,
+	leaseToken uint64,
+	opID string,
+) (context.Context, context.CancelFunc) {
 	if takeover == nil {
 		return pauseAwareBudgetContext(parent, activeBudget, maxPause, gate)
 	}
@@ -287,7 +294,7 @@ func pauseAwareBudgetContextWithTakeover(parent context.Context, activeBudget, m
 	}
 	combined := newPauseGate(maxPause)
 	syncPaused := func() {
-		paused := takeover.IsPaused() || (gate != nil && gate.IsPaused())
+		paused := takeover.IsPausedForLease(leaseToken, opID) || (gate != nil && gate.IsPaused())
 		combined.SetPaused(paused)
 	}
 	syncPaused()

@@ -207,22 +207,24 @@ type Result struct {
 
 // Runtime serializes executions within one caller-owned lifetime.
 type Runtime struct {
-	life                 context.Context
-	cancel               context.CancelFunc
-	opts                 Options
-	platform             string
-	slot                 chan struct{}
-	mu                   sync.Mutex
-	child                *child
-	humanSession         *HumanSession
-	lastHumanTakeoverRev uint64
-	humanTakeoverOpID    string
-	releaseHumanTakeover func()
-	browserPageGen       uint64
-	generation           uint64
-	execution            uint64
-	closed               bool
-	poisoned             error
+	life                    context.Context
+	cancel                  context.CancelFunc
+	opts                    Options
+	platform                string
+	slot                    chan struct{}
+	mu                      sync.Mutex
+	child                   *child
+	humanSession            *HumanSession
+	lastHumanTakeoverRev    uint64
+	humanTakeoverOpID       string
+	humanTakeoverLeaseToken uint64
+	releaseHumanTakeover    func()
+	browserPageGen          uint64
+	lastBrowserURL          string
+	generation              uint64
+	execution               uint64
+	closed                  bool
+	poisoned                error
 }
 
 // New validates configuration. The child starts lazily on the first Exec.
@@ -332,6 +334,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 
 	var execTakeoverRev uint64
 	var takeoverOpID string
+	var takeoverLeaseToken uint64
 	if ht := r.opts.HumanTakeover; ht != nil {
 		// Bind the takeover lease to the Runtime's lifetime (released in Close)
 		// rather than a single Exec so KeepControl, countdowns, and required
@@ -340,21 +343,23 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 		if r.releaseHumanTakeover == nil {
 			opMeta := r.opts.Operation
 			r.mu.Unlock()
-			id, rel := ht.AcquireOperationWithMeta(opMeta)
+			leaseRef, rel := ht.AcquireOperationLease(opMeta)
 			r.mu.Lock()
 			if r.closed {
 				r.mu.Unlock()
 				rel()
 				return result, ErrClosed
 			}
-			r.humanTakeoverOpID = id
+			r.humanTakeoverOpID = leaseRef.OperationID
+			r.humanTakeoverLeaseToken = leaseRef.LeaseToken
 			r.releaseHumanTakeover = rel
 		}
 		takeoverOpID = r.humanTakeoverOpID
+		takeoverLeaseToken = r.humanTakeoverLeaseToken
 		prevRev := r.lastHumanTakeoverRev
 		r.mu.Unlock()
 
-		resumed, waitErr := ht.WaitIfPausedFor(waitCtx, takeoverOpID)
+		resumed, waitErr := ht.WaitIfPausedForLease(waitCtx, takeoverLeaseToken, takeoverOpID)
 		if waitErr != nil {
 			if err = executionCause(hard, schedulingCtx); err != nil {
 				return result, err
@@ -419,7 +424,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 		}
 		var pauseSig <-chan struct{}
 		if r.opts.HumanTakeover != nil {
-			pauseSig = r.opts.HumanTakeover.PauseSignalFor(takeoverOpID)
+			pauseSig = r.opts.HumanTakeover.PauseSignalForLease(takeoverLeaseToken, takeoverOpID)
 		}
 		var msg message
 		select {
@@ -429,7 +434,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			return result, context.Cause(schedulingCtx)
 		case <-pauseSig:
 			_ = c.send(hard, map[string]any{"type": "interrupt_sleep", "execution": execution}, r.opts.Limits.MaxProtocolBytes)
-			resumed, waitErr := r.opts.HumanTakeover.WaitIfPausedFor(waitCtx, takeoverOpID)
+			resumed, waitErr := r.opts.HumanTakeover.WaitIfPausedForLease(waitCtx, takeoverLeaseToken, takeoverOpID)
 			if waitErr != nil {
 				if err = executionCause(hard, schedulingCtx); err != nil {
 					return result, err
@@ -487,7 +492,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			readOnly := isReadOnlyUICall(msg.Namespace, msg.Method, msg.Arguments)
 			freshGranting := isFreshObservationUICall(msg.Namespace, msg.Method)
 			if ht := r.opts.HumanTakeover; ht != nil {
-				resumed, waitErr := ht.WaitIfPausedFor(waitCtx, takeoverOpID)
+				resumed, waitErr := ht.WaitIfPausedForLease(waitCtx, takeoverLeaseToken, takeoverOpID)
 				if waitErr != nil {
 					if err = executionCause(hard, schedulingCtx); err != nil {
 						return result, err
@@ -506,7 +511,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				}
 				preCallTakeoverRev = curRev
 				if !readOnly {
-					if needsFresh, _ := ht.RequiresFreshObservation(takeoverOpID, targetKey); needsFresh {
+					if needsFresh, _ := ht.RequiresFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey); needsFresh {
 						reply := map[string]any{
 							"type":            "reply",
 							"execution":       execution,
@@ -560,22 +565,39 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 						// succeeded AND was delivered to the guest.
 						switch msg.Namespace {
 						case "computer":
-							if obsKey := ResolveDesktopObservedTargetKey(msg.Method, msg.Arguments, value); obsKey != "" {
-								r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, obsKey, preCallTakeoverRev)
+							for _, obsKey := range ResolveDesktopObservedTargetKeys(msg.Method, msg.Arguments, value) {
+								r.opts.HumanTakeover.RecordFreshObservationForLease(takeoverLeaseToken, takeoverOpID, obsKey, preCallTakeoverRev)
 							}
 						case "browser":
 							if IsValidFreshObservationResult(value) {
-								r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, targetKey, preCallTakeoverRev)
+								if url := extractBrowserURLFromResult(value); url != "" {
+									r.mu.Lock()
+									r.lastBrowserURL = url
+									r.mu.Unlock()
+								}
+								r.opts.HumanTakeover.RecordFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey, preCallTakeoverRev)
 							}
 						}
 					} else if !isToolResultJSONError(value) {
-						if isBrowserPageChangingUICall(msg.Namespace, msg.Method, msg.Arguments) {
-							r.mu.Lock()
-							r.browserPageGen++
-							r.mu.Unlock()
-							r.opts.HumanTakeover.InvalidateFreshObservation(takeoverOpID, "browser:")
+						if msg.Namespace == "browser" {
+							nextURL := extractBrowserURLFromResult(value)
+							urlChanged := false
+							if nextURL != "" {
+								r.mu.Lock()
+								if r.lastBrowserURL != "" && r.lastBrowserURL != nextURL {
+									urlChanged = true
+								}
+								r.lastBrowserURL = nextURL
+								r.mu.Unlock()
+							}
+							if urlChanged || isBrowserPageChangingUICall(msg.Namespace, msg.Method, msg.Arguments) {
+								r.mu.Lock()
+								r.browserPageGen++
+								r.mu.Unlock()
+								r.opts.HumanTakeover.InvalidateFreshObservationForLease(takeoverLeaseToken, takeoverOpID, "browser:")
+							}
 						} else if msg.Namespace == "computer" && msg.Method == "launch_app" {
-							r.opts.HumanTakeover.InvalidateFreshObservation(takeoverOpID, "desktop:")
+							r.opts.HumanTakeover.InvalidateFreshObservationForLease(takeoverLeaseToken, takeoverOpID, "desktop:")
 						}
 					}
 				}
@@ -707,6 +729,33 @@ func isToolResultJSONError(raw json.RawMessage) bool {
 		IsError bool `json:"isError"`
 	}
 	return json.Unmarshal(raw, &parsed) == nil && parsed.IsError
+}
+
+func extractBrowserURLFromResult(raw json.RawMessage) string {
+	var parsed struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return ""
+	}
+	for _, item := range parsed.Content {
+		for line := range strings.SplitSeq(item.Text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if after, ok := strings.CutPrefix(trimmed, "- Page URL:"); ok {
+				if u := strings.TrimSpace(after); u != "" {
+					return u
+				}
+			}
+			if after, ok := strings.CutPrefix(trimmed, "Page URL:"); ok {
+				if u := strings.TrimSpace(after); u != "" {
+					return u
+				}
+			}
+		}
+	}
+	return ""
 }
 
 const maxExpectationDetailBytes = 4096

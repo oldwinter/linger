@@ -10,6 +10,7 @@ import type { OpenKitchenSnapshot } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
+import { createDesktopOptionalPacks } from "./optional-packs/host.js";
 import {
   OpenKitchenBridge,
   normalizeOpenKitchenSnapshot,
@@ -862,6 +863,242 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       if (path.dirname(sockPath) !== stateDir) {
         fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
       }
+    }
+  });
+
+  it("rejects unseen late GET A/98 after live SSE B/1 without retiring B and enforces zero-fetch cold GET (P1-10, P1-11)", async () => {
+    const stateDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-ok-r3-order-"),
+    );
+    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
+    let sseResponse: http.ServerResponse | undefined;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/open-kitchen/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+        sseResponse = res;
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    const makeSnap = (id: string, seq: number, paused: boolean) => ({
+      available: true,
+      daemon_instance_id: id,
+      state_seq: seq,
+      sessions: [],
+      human_takeover: {
+        paused,
+        status: paused ? "paused_manual" : "monitoring",
+        active_room_ids: ["A"],
+        active_operations: 1,
+        monitor_generation: 3,
+        room_states: {
+          A: {
+            status: paused ? "paused_manual" : "monitoring",
+            paused,
+            manual_hold: paused,
+            remaining_ms: 0,
+            active_operations: 1,
+          },
+        },
+        updated_at: "2026-12-22T09:00:00Z",
+      },
+      updated_at: "2026-12-22T09:00:00Z",
+    });
+
+    try {
+      let releaseFirstGet:
+        | ((val: { status: number; body: unknown }) => void)
+        | undefined;
+      let reqCount = 0;
+      const delivered: OpenKitchenSnapshot[] = [];
+      const bridge = new OpenKitchenBridge({
+        requestDaemon: async () => {
+          reqCount += 1;
+          if (reqCount === 1) {
+            return await new Promise((resolve) => {
+              releaseFirstGet = resolve;
+            });
+          }
+          return {
+            status: 200,
+            body: { ok: true, data: makeSnap("B", 3, false) },
+          };
+        },
+        resolveStateDirectory: () => stateDir,
+        platform: process.platform,
+      });
+
+      const pendingGet = bridge.getState();
+      bridge.startEventStream((snap) => {
+        delivered.push(snap);
+        return true;
+      });
+      await vi.waitFor(() => expect(sseResponse).toBeDefined());
+
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify(makeSnap("B", 1, false))}\n\n`,
+      );
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+
+      // Late GET resolves with unseen instance A/98 paused: MUST be rejected
+      // BEFORE touching cache or retiring active instance B!
+      releaseFirstGet!({
+        status: 200,
+        body: { ok: true, data: makeSnap("A", 98, true) },
+      });
+      const lateResult = await pendingGet;
+      expect(lateResult.daemonInstanceId).toBe("B");
+      expect(lateResult.stateSeq).toBe(1);
+      expect(lateResult.humanTakeover?.paused).toBe(false);
+      expect(lateResult.humanTakeover?.monitorGeneration).toBe(3);
+      expect(lateResult.humanTakeover?.roomStates?.A?.status).toBe(
+        "monitoring",
+      );
+
+      // Subsequent B/2 SSE and B/3 GET continue cleanly (B was NOT retired).
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify(makeSnap("B", 2, false))}\n\n`,
+      );
+      await vi.waitFor(() => expect(delivered).toHaveLength(2));
+      expect(delivered[1]!.daemonInstanceId).toBe("B");
+      expect(delivered[1]!.stateSeq).toBe(2);
+
+      const latest = await bridge.getState();
+      expect(latest.daemonInstanceId).toBe("B");
+      expect(latest.stateSeq).toBe(3);
+      expect(latest.humanTakeover?.paused).toBe(false);
+      bridge.stopEventStream();
+
+      // Cold GET on BOTH online and offline paths MUST do 0 optional-pack lookups & 0 fetches.
+      for (const offline of [false, true]) {
+        let fetches = 0;
+        let lookups = 0;
+        const packs = createDesktopOptionalPacks(
+          true,
+          async () => {
+            fetches += 1;
+            throw new Error("offline fixture");
+          },
+          {
+            homeDir: stateDir,
+            resourcesPath: stateDir,
+            feedUrl: "https://updates.example.com/",
+            profile: "slim",
+          },
+        );
+        const coldBridge = new OpenKitchenBridge({
+          requestDaemon: async () => {
+            if (offline) throw new Error("offline");
+            return {
+              status: 200,
+              body: { ok: true, data: makeSnap("B", 1, false) },
+            };
+          },
+          resolveStateDirectory: () => stateDir,
+          platform: process.platform,
+          resolveComputerUsePackState: async () => {
+            lookups += 1;
+            return (await packs.manager.snapshot()).packs.find(
+              (p) => p.id === "computer-use",
+            )?.state;
+          },
+          isAirgapEnabled: () => false,
+        });
+        await coldBridge.getState({ includeFrame: true });
+        expect(lookups).toBe(0);
+        expect(fetches).toBe(0);
+      }
+    } finally {
+      sseResponse?.end();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      if (path.dirname(sockPath) !== stateDir) {
+        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("rejects stop_control without pauseId at IPC unless reason is listener_unavailable (P1-09)", async () => {
+    let daemonCalls = 0;
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (_method, _path, payload) => {
+        daemonCalls += 1;
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: "B",
+              state_seq: daemonCalls,
+              sessions: [],
+              updated_at: "2026-12-22T09:00:00Z",
+              _echo: payload,
+            },
+          },
+        };
+      },
+    });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (ch, h) => handlers.set(ch, h),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+    );
+    const send = (input: unknown) =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input,
+      });
+
+    try {
+      for (const action of [
+        "keep_control",
+        "resume_now",
+        "stop_control",
+      ] as const) {
+        expect(() =>
+          send({
+            type: "human_takeover_control",
+            action,
+            scope: "room",
+            roomId: "A",
+          }),
+        ).toThrow();
+      }
+      expect(daemonCalls).toBe(0);
+
+      // Mixing pauseId and listener_unavailable is also rejected.
+      expect(() =>
+        send({
+          type: "human_takeover_control",
+          action: "stop_control",
+          scope: "room",
+          roomId: "A",
+          pauseId: "p-1",
+          reason: "listener_unavailable",
+        }),
+      ).toThrow();
+      expect(daemonCalls).toBe(0);
+
+      // Explicit unpaused listener_unavailable fault stop IS accepted at IPC.
+      const faultRes = (await send({
+        type: "human_takeover_control",
+        action: "stop_control",
+        scope: "room",
+        roomId: "A",
+        reason: "listener_unavailable",
+        monitorGeneration: 4,
+      })) as { ok: boolean };
+      expect(faultRes.ok).toBe(true);
+      expect(daemonCalls).toBe(1);
+    } finally {
+      cleanup();
     }
   });
 });

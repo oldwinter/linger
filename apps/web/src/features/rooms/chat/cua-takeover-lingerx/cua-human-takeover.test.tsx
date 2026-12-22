@@ -89,6 +89,11 @@ function installMockOpenKitchenBridge(initial?: Partial<OpenKitchenSnapshot>) {
     for (const cb of subscribers) cb(snapshot);
   };
 
+  const emitRaw = (next: OpenKitchenSnapshot) => {
+    snapshot = next;
+    for (const cb of subscribers) cb(snapshot);
+  };
+
   const bridge: OpenKitchenBridgeApi = {
     getState: vi.fn(async () => snapshot),
     subscribe: vi.fn((cb) => {
@@ -180,7 +185,7 @@ function installMockOpenKitchenBridge(initial?: Partial<OpenKitchenSnapshot>) {
   };
 
   (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
-  return { bridge, emit, sentInputs, getSnapshot: () => snapshot };
+  return { bridge, emit, emitRaw, sentInputs, getSnapshot: () => snapshot };
 }
 
 afterEach(() => {
@@ -812,9 +817,215 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
     expect(sentInputs[0]!.input).toEqual({
       type: "human_takeover_control",
       action: "stop_control",
+      reason: "listener_unavailable",
       roomId: "A",
       scope: "room",
     });
+  });
+
+  it("rejects equal-seq pre-disconnect replay, handles A running unavailable while B paused, isolates per-room modes, and drops old bridge mutations (P1-07, P1-09, P1-10, R3-P2-01)", async () => {
+    await setLanguage("zh-CN");
+    const makeSnap = (
+      daemonInstanceId: string,
+      stateSeq: number,
+      paused: boolean,
+    ): OpenKitchenSnapshot => ({
+      daemonInstanceId,
+      stateSeq,
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [],
+      humanTakeoverPrefs: { enabled: true, resumeDelaySeconds: 3 },
+      humanTakeover: {
+        daemonInstanceId,
+        stateSeq,
+        paused,
+        ...(paused ? { pauseId: `p-${daemonInstanceId}` } : {}),
+        status: paused ? "paused_manual" : "monitoring",
+        activeRoomIds: ["A"],
+        activeOperations: 1,
+        manualHold: paused,
+        remainingMs: 0,
+        resumeDelayMs: 3000,
+        updatedAt: "2026-12-22T09:00:00Z",
+      },
+      updatedAt: "2026-12-22T09:00:00Z",
+    });
+
+    // 1) Replaying equal-seq pre-disconnect snapshot one/8 MUST NOT resurrect banner.
+    const b1 = installMockOpenKitchenBridge();
+    const view1 = render(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+    const pausedOne8 = makeSnap("one", 8, true);
+    act(() => b1.emitRaw(pausedOne8));
+    await screen.findByTestId("cua-human-takeover-banner");
+
+    act(() =>
+      b1.emitRaw({
+        available: false,
+        packInstalled: true,
+        airgapEnabled: false,
+        sessions: [],
+        updatedAt: "2026-12-22T09:00:01Z",
+      }),
+    );
+    expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+
+    // Exact equal-seq replay one/8 must be rejected!
+    act(() => b1.emitRaw(pausedOne8));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+
+    // 2) Room B paused while Room A is running unpaused with listener unavailable:
+    //    Room A MUST show unavailable warning + Stop WITHOUT Room B's pauseId!
+    act(() =>
+      b1.emitRaw({
+        ...makeSnap("one", 9, true),
+        humanTakeover: {
+          ...makeSnap("one", 9, true).humanTakeover!,
+          activeRoomIds: ["A", "B"],
+          activeOperations: 2,
+          pausedRoomIds: ["B"],
+          roomPauseIds: { B: "p-room-b" },
+          monitorGeneration: 7,
+          listenerHealth: "unavailable",
+          listenerDegraded: true,
+        },
+      }),
+    );
+    const unavailableBanner = await screen.findByTestId(
+      "cua-human-takeover-banner",
+    );
+    expect(unavailableBanner).toHaveAttribute(
+      "data-state",
+      "listener_unavailable",
+    );
+    expect(unavailableBanner).toHaveAttribute("data-pause-id", "");
+    fireEvent.click(screen.getByTestId("cua-human-takeover-stop-btn"));
+    await waitFor(() => expect(b1.sentInputs).toHaveLength(1));
+    expect(b1.sentInputs[0]!.input).toEqual({
+      type: "human_takeover_control",
+      action: "stop_control",
+      reason: "listener_unavailable",
+      monitorGeneration: 7,
+      roomId: "A",
+      scope: "room",
+    });
+
+    // 3) Room A paused_manual while Room B paused_countdown: Room A MUST render
+    //    its own roomStates.A (paused_manual), NEVER Room B's countdown!
+    act(() =>
+      b1.emitRaw({
+        ...makeSnap("one", 10, true),
+        humanTakeover: {
+          ...makeSnap("one", 10, true).humanTakeover!,
+          status: "paused_countdown",
+          manualHold: false,
+          remainingMs: 2800,
+          activeRoomIds: ["A", "B"],
+          pausedRoomIds: ["A", "B"],
+          roomPauseIds: { A: "p-a", B: "p-b" },
+          roomStates: {
+            A: {
+              status: "paused_manual",
+              paused: true,
+              manualHold: true,
+              pauseId: "p-a",
+              remainingMs: 0,
+              activeOperations: 1,
+            },
+            B: {
+              status: "paused_countdown",
+              paused: true,
+              manualHold: false,
+              pauseId: "p-b",
+              remainingMs: 2800,
+              activeOperations: 1,
+            },
+          },
+        },
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("cua-human-takeover-banner")).toHaveAttribute(
+        "data-state",
+        "paused_manual",
+      );
+    });
+    expect(screen.queryByTestId("cua-human-takeover-progress")).toBeNull();
+    expect(
+      screen.getByTestId("cua-human-takeover-status-text").textContent,
+    ).toBe(zhTakeoverShard.cuaHumanTakeover.bannerManualCopy);
+    view1.unmount();
+
+    // 4) Replacing window.lingerDesktop.openKitchen in-place without unmounting
+    //    MUST discard a late mutation response from the old bridge!
+    resetOpenKitchenStoreForTests();
+    let resolveOldMutation:
+      | ((val: { ok: boolean; snapshot?: OpenKitchenSnapshot }) => void)
+      | undefined;
+    let emitOld: ((snap: OpenKitchenSnapshot) => void) | undefined;
+    const oldBridge: OpenKitchenBridgeApi = {
+      subscribe: vi.fn((cb) => {
+        emitOld = cb;
+        return () => {};
+      }),
+      getState: vi.fn(() => new Promise<OpenKitchenSnapshot | null>(() => {})),
+      setWatching: vi.fn(async () => ({ ok: true })),
+      startTakeover: vi.fn(async () => ({ ok: true })),
+      resumeTakeover: vi.fn(async () => ({ ok: true })),
+      sendTakeoverInput: vi.fn(
+        () =>
+          new Promise<{ ok: boolean; snapshot?: OpenKitchenSnapshot }>(
+            (resolve) => {
+              resolveOldMutation = resolve;
+            },
+          ),
+      ),
+      stopSession: vi.fn(async () => ({ ok: true })),
+      listProfileSites: vi.fn(async () => ({
+        profileIsolated: true,
+        sites: [],
+      })),
+      clearSiteSession: vi.fn(async () => ({ ok: true })),
+      clearAllSessions: vi.fn(async () => ({ ok: true })),
+    };
+    (window as OpenKitchenWindow).lingerDesktop = { openKitchen: oldBridge };
+    const view2 = render(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+    act(() => emitOld?.(makeSnap("one", 8, false)));
+
+    const pendingJob = sendOpenKitchenTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_control",
+      pauseId: "p-one",
+      roomId: "A",
+      scope: "room",
+      action: "keep_control",
+    });
+
+    // Replace bridge IN PLACE while component stays mounted.
+    installMockOpenKitchenBridge();
+    view2.rerender(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+
+    await act(async () => {
+      resolveOldMutation?.({ ok: true, snapshot: makeSnap("one", 9, true) });
+      await pendingJob;
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
   });
 
   it("keeps previous trusted toggle value and surfaces error when prefs readback fails to confirm (N-P2-02)", async () => {

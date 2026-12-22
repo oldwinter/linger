@@ -102,6 +102,13 @@ const takeoverInputSchema = z
           pauseId: z.string().trim().min(1).max(160).optional(),
           roomId: z.string().trim().min(1).max(160).optional(),
           scope: z.enum(["room", "device"]),
+          reason: z.literal("listener_unavailable").optional(),
+          monitorGeneration: z
+            .number()
+            .int()
+            .min(0)
+            .max(Number.MAX_SAFE_INTEGER)
+            .optional(),
         })
         .strict()
         .superRefine((v, ctx) => {
@@ -113,34 +120,48 @@ const takeoverInputSchema = z
                 path: ["roomId"],
               });
             }
-            if (
-              (v.action === "resume_now" || v.action === "keep_control") &&
-              !v.pauseId
-            ) {
+          } else if (v.roomId !== undefined) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: "roomId must not be set when scope is 'device'",
+              path: ["roomId"],
+            });
+          }
+
+          const isFaultStop =
+            v.action === "stop_control" && v.reason === "listener_unavailable";
+          if (v.action !== "stop_control") {
+            if (v.reason !== undefined) {
               ctx.addIssue({
                 code: z.ZodIssueCode.custom,
-                message: "pauseId is required for room resume/keep control",
+                message: "reason is only supported for stop_control",
+                path: ["reason"],
+              });
+            }
+            if (v.monitorGeneration !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "monitorGeneration is only supported for stop_control",
+                path: ["monitorGeneration"],
+              });
+            }
+          }
+          if (isFaultStop) {
+            if (v.pauseId !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "pauseId must not be combined with reason='listener_unavailable'",
                 path: ["pauseId"],
               });
             }
-          } else {
-            if (v.roomId !== undefined) {
-              ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: "roomId must not be set when scope is 'device'",
-                path: ["roomId"],
-              });
-            }
-            if (
-              (v.action === "resume_now" || v.action === "keep_control") &&
-              !v.pauseId
-            ) {
-              ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: "pauseId is required for resume/keep control",
-                path: ["pauseId"],
-              });
-            }
+          } else if (!v.pauseId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message:
+                "pauseId is required unless stopping an unpaused listener_unavailable fault",
+              path: ["pauseId"],
+            });
           }
         }),
     ]),

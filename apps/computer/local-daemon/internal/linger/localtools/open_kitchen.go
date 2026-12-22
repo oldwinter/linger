@@ -1197,6 +1197,37 @@ func (h *openKitchenHub) StopAllSessions(ctx context.Context) {
 	}
 }
 
+// StopSessionsForLeases stops ONLY active Open Kitchen browser sessions whose
+// exact non-reusable human-takeover LeaseToken appears in leases.
+func (h *openKitchenHub) StopSessionsForLeases(ctx context.Context, leases []uiruntime.HumanTakeoverLeaseRef) {
+	if h == nil || len(leases) == 0 {
+		return
+	}
+	tokenSet := make(map[uint64]bool, len(leases))
+	for _, l := range leases {
+		if l.LeaseToken != 0 {
+			tokenSet[l.LeaseToken] = true
+		}
+	}
+	if len(tokenSet) == 0 {
+		return
+	}
+	h.mu.Lock()
+	ids := make([]string, 0, len(h.sessions))
+	for id, rec := range h.sessions {
+		if !isActiveOpenKitchenState(rec.state) || rec.op == nil {
+			continue
+		}
+		if tok := rec.op.humanTakeoverLeaseToken(); tok != 0 && tokenSet[tok] {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		_, _ = h.StopSession(ctx, id)
+	}
+}
+
 func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID string, operationIDs []string) {
 	if h == nil {
 		return
@@ -1218,13 +1249,11 @@ func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID strin
 			continue
 		}
 		matched := false
-		// When exact operation IDs were frozen by the takeover controller, match
-		// strictly against that set and never broaden via roomID OR-matching.
+		// When exact operation IDs were supplied, match ONLY leased operations
+		// whose assigned humanTakeoverOpID is in that set (never aliases or
+		// roomID OR-matching).
 		if len(opIDSet) > 0 {
-			if opIDSet[id] || opIDSet[strings.TrimSpace(rec.runRef)] ||
-				(rec.op != nil && (opIDSet[rec.op.humanTakeoverOpID()] ||
-					opIDSet[strings.TrimSpace(rec.op.identity.OperationID)] ||
-					opIDSet[strings.TrimSpace(rec.op.label)])) {
+			if rec.op != nil && rec.op.humanTakeoverLeaseToken() != 0 && opIDSet[rec.op.humanTakeoverOpID()] {
 				matched = true
 			}
 		} else if roomID != "" && strings.TrimSpace(rec.roomID) == roomID {
@@ -1485,28 +1514,31 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	}
 	var ht *uiruntime.HumanTakeoverController
 	var htOpID string
+	var htLeaseToken uint64
 	var preCallHTRev uint64
 	readOnly := isOpenKitchenReadOnlyBrowserTool(name, args)
 	if op.manager != nil && op.manager.humanTakeover != nil {
 		ht = op.manager.humanTakeover
 		htOpID = op.ensureHumanTakeoverActive()
+		htLeaseToken = op.humanTakeoverLeaseToken()
 	}
-	// Unified pause loop: re-check BOTH humanTakeover and openKitchenGate after
-	// either gate wakes so an Open Kitchen release can never dispatch a browser
-	// click while manual human takeover hold is active.
+	// Unified pause loop: re-check BOTH humanTakeover (including pending
+	// monitor startup behind a draining Stop()) and openKitchenGate after
+	// either gate wakes so an Open Kitchen release or monitor transition can
+	// never dispatch an unprotected browser action.
 	for {
 		if op.openKitchenStopped.Load() {
 			return nil, ErrOpenKitchenStopped
 		}
 		if ht != nil {
-			if ht.IsStoppedFor(htOpID) {
+			if ht.IsStoppedForLease(htLeaseToken, htOpID) {
 				if op.openKitchenStopped.Load() {
 					return nil, ErrOpenKitchenStopped
 				}
 				return nil, uiruntime.ErrHumanKeptControl
 			}
-			if ht.IsPausedFor(htOpID) {
-				if _, waitErr := ht.WaitIfPausedFor(ctx, htOpID); waitErr != nil {
+			if ht.IsPausedForLease(htLeaseToken, htOpID) || ht.IsMonitorPendingStart() {
+				if _, waitErr := ht.WaitIfPausedForLease(ctx, htLeaseToken, htOpID); waitErr != nil {
 					if op.openKitchenStopped.Load() {
 						return nil, ErrOpenKitchenStopped
 					}
@@ -1528,11 +1560,11 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	}
 	targetKey := op.browserObservationTargetKey()
 	if ht != nil {
-		if ht.IsStoppedFor(htOpID) {
+		if ht.IsStoppedForLease(htLeaseToken, htOpID) {
 			return nil, uiruntime.ErrHumanKeptControl
 		}
 		if !readOnly {
-			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
+			if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
 				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
 			}
 		}
@@ -1560,6 +1592,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 		hub.RecordStepStart(op, name, args)
 	}
 
+	prevPageURL, _ := op.pages.current()
 	var (
 		result json.RawMessage
 		err    error
@@ -1583,11 +1616,15 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	if ht != nil && !isErr {
 		if isOpenKitchenFreshObservationBrowserTool(name) {
 			if uiruntime.IsValidFreshObservationResult(result) {
-				ht.RecordFreshObservation(htOpID, targetKey, preCallHTRev)
+				ht.RecordFreshObservationForLease(htLeaseToken, htOpID, targetKey, preCallHTRev)
 			}
-		} else if isOpenKitchenBrowserPageChangingTool(name, args) {
-			op.browserPageGen.Add(1)
-			ht.InvalidateFreshObservation(htOpID, "browser:")
+		} else {
+			nextPageURL, _ := op.pages.current()
+			pageNavigated := nextPageURL != "" && nextPageURL != prevPageURL
+			if isOpenKitchenBrowserPageChangingTool(name, args) || pageNavigated {
+				op.browserPageGen.Add(1)
+				ht.InvalidateFreshObservationForLease(htLeaseToken, htOpID, "browser:")
+			}
 		}
 	}
 	var observedURL, pageTitle string

@@ -599,10 +599,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		// receives the full requested script time before dispatch stops.
 		budget = min(time.Duration(*input.TimeoutMS)*time.Millisecond+uiDispatchReserve, 9*time.Minute)
 	}
+	var htOpID string
+	var htLeaseToken uint64
 	if u.humanTakeoverOp != nil {
-		u.humanTakeoverOp.ensureHumanTakeoverActive()
+		htOpID = u.humanTakeoverOp.ensureHumanTakeoverActive()
+		htLeaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
 	}
-	ctx, cancel := pauseAwareBudgetContextWithTakeover(ctx, budget, defaultMaxPauseBudget, u.pauseGate, u.humanTakeover)
+	ctx, cancel := pauseAwareBudgetContextWithTakeoverForLease(ctx, budget, defaultMaxPauseBudget, u.pauseGate, u.humanTakeover, htLeaseToken, htOpID)
 	defer cancel()
 	scheduling, stop := schedulingContext(ctx)
 	defer stop()

@@ -5,16 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
@@ -22,6 +26,14 @@ type noopTestMonitor struct{}
 
 func (noopTestMonitor) Start(_ func(uiruntime.InputSignal)) (bool, error) { return false, nil }
 func (noopTestMonitor) Stop()                                             {}
+
+func init() {
+	// Isolate non-takeover localtools unit tests from real host mouse/keyboard
+	// events while running `go test ./internal/linger/localtools/...`.
+	defaultHumanTakeoverMonitorFn = func() uiruntime.InputMonitor {
+		return noopTestMonitor{}
+	}
+}
 
 func newTestHumanTakeoverManager(t *testing.T) *Manager {
 	t.Helper()
@@ -602,9 +614,10 @@ func TestRoundTwoStopControlFreezesExactOpIDsWithoutCancellingUnleasedOrNewGen(t
 	oldOp.spec.ScopeID = "A"
 	newOp := &operation{manager: m2, label: "new", ctx: newCtx, cancel: newCancel}
 	newOp.spec.ScopeID = "A"
+	m2.humanTakeover = h
 	m2.operations = map[*operation]bool{oldOp: true}
-	_, relOld := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "old", RoomID: "A"})
-	defer relOld()
+	oldOp.ensureHumanTakeoverActive()
+	defer oldOp.releaseHumanTakeover()
 	p := h.KeepControl()
 
 	stopDone := make(chan struct{})
@@ -618,8 +631,8 @@ func TestRoundTwoStopControlFreezesExactOpIDsWithoutCancellingUnleasedOrNewGen(t
 	m2.mu.Lock()
 	m2.operations[newOp] = true
 	m2.mu.Unlock()
-	_, relNew := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "new", RoomID: "A"})
-	defer relNew()
+	newOp.ensureHumanTakeoverActive()
+	defer newOp.releaseHumanTakeover()
 	close(releaseCB)
 	<-stopDone
 
@@ -881,6 +894,421 @@ func TestRoundTwoDesktopQueuesAndBatchRunActionsTakeover(t *testing.T) {
 			err := <-ch
 			if !errors.Is(err, errNotSent) || !strings.Contains(err.Error(), "COMPUTER_STALE_SNAPSHOT") {
 				t.Fatalf("expected COMPUTER_STALE_SNAPSHOT wrapping errNotSent, got %v", err)
+			}
+		})
+	}
+}
+
+type r3InterceptWriter struct {
+	io.WriteCloser
+	h    *uiruntime.HumanTakeoverController
+	sent chan string
+}
+
+func (w r3InterceptWriter) Write(data []byte) (int, error) {
+	var req struct {
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &req) == nil && req.Params.Name != "" {
+		w.sent <- fmt.Sprintf("%s paused=%v rev=%d", req.Params.Name, w.h.IsPaused(), w.h.Revision())
+	}
+	return w.WriteCloser.Write(data)
+}
+
+func newR3BrowserOp(t *testing.T, h *uiruntime.HumanTakeoverController) *operation {
+	t.Helper()
+	m := laneManager(t, t.TempDir())
+	m.options = Options{NodePath: "/bin/sh", PlaywrightEntry: "/bin/sh", StateDirectory: t.TempDir()}
+	m.humanTakeover = h
+	op := agentBrowserOp(t, m, "r3")
+	op.openKitchenGate = newPauseGate(5 * time.Second)
+	t.Cleanup(op.releaseHumanTakeover)
+	return op
+}
+
+func TestRoundThreeBrowserWriteSlotLeafGuardBlocksPauseAndStaleResume(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resume=%v", resume), func(t *testing.T) {
+			h := newTestHumanTakeoverManager(t).humanTakeover
+			op := newR3BrowserOp(t, h)
+			client := op.browser
+			sent := make(chan string, 2)
+			client.stdin = r3InterceptWriter{client.stdin, h, sent}
+			client.writeSlot <- struct{}{}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			ch := make(chan error, 1)
+			go func() {
+				_, err := op.runOpenKitchenBrowserCall(ctx, "browser_click", json.RawMessage(`{"ref":"e1"}`))
+				ch <- err
+			}()
+			for {
+				client.mu.Lock()
+				n := len(client.pending)
+				client.mu.Unlock()
+				if n > 0 {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatal("timed out waiting for browser_click to queue on writeSlot")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			h.KeepControl()
+			if resume {
+				h.ResumeNow()
+			}
+			<-client.writeSlot
+			err := <-ch
+			select {
+			case leaked := <-sent:
+				t.Fatalf("resume=%v: queued browser_click reached stdin despite writeSlot leaf guard: %s (err=%v)", resume, leaked, err)
+			default:
+			}
+			if !errors.Is(err, errNotSent) || !strings.Contains(err.Error(), "COMPUTER_STALE_SNAPSHOT") {
+				t.Fatalf("resume=%v: expected COMPUTER_STALE_SNAPSHOT wrapping errNotSent, got %v", resume, err)
+			}
+		})
+	}
+}
+
+func TestRoundThreeBackgroundAXTypeAndFocusRestoreLeafGuards(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific AX boost and focus restore leaf guard test")
+	}
+	origProc, origFront, origIdent, origAXType, origActivate := processCommand, frontmostPID, electronAXAppIdentity, backgroundAXTypeFunc, activateAppPID
+	t.Cleanup(func() {
+		processCommand, frontmostPID, electronAXAppIdentity, backgroundAXTypeFunc, activateAppPID = origProc, origFront, origIdent, origAXType, origActivate
+	})
+	processCommand = func(context.Context, int) (string, error) {
+		return "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", nil
+	}
+	s := cuaFixtureSession(t, "window-view", t.TempDir()+"/calls.jsonl")
+	m := s.op.manager
+	m.uiFeatures.AXBoost = true
+	h := newTestHumanTakeoverManager(t).humanTakeover
+	m.humanTakeover = h
+	s.snapshots = newSnapshotRows(&m.cuaInputGeneration)
+	defer s.op.releaseHumanTakeover()
+	defer func() { _ = s.drain() }()
+
+	frontmostPID = func(context.Context) (int, error) { return 999, nil }
+	electronAXAppIdentity = func(context.Context, int) (string, string, bool) {
+		h.KeepControl()
+		return "com.apple.TextEdit", "TextEdit", true
+	}
+	axCalled := false
+	backgroundAXTypeFunc = func(context.Context, int, int64, string, bool) (macBackgroundAXTypeResult, error) {
+		axCalled = true
+		return macBackgroundAXTypeResult{Status: "verified", Role: "AXTextField"}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := s.call(ctx, "type_text", json.RawMessage(`{"pid":42,"window_id":7,"text":"demo"}`))
+	if axCalled {
+		t.Fatal("backgroundAXTypeFunc MUST NOT run after KeepControl paused during electronAXAppIdentity")
+	}
+	if !errors.Is(err, errNotSent) || !strings.Contains(err.Error(), "COMPUTER_STALE_SNAPSHOT") {
+		t.Fatalf("expected COMPUTER_STALE_SNAPSHOT wrapping errNotSent, got %v", err)
+	}
+
+	h.ResumeNow()
+	focusRestored := false
+	frontmostPID = func(context.Context) (int, error) {
+		h.KeepControl()
+		return 42, nil
+	}
+	activateAppPID = func(context.Context, int) {
+		focusRestored = true
+	}
+	s.restoreFocusIfStolenForOS(ctx, "darwin", 999, 42)
+	if focusRestored {
+		t.Fatal("activateAppPID MUST NOT run after KeepControl paused during frontmostPID query")
+	}
+}
+
+type r3BlockingStopMonitor struct {
+	started, finish chan struct{}
+	once            sync.Once
+}
+
+func (b *r3BlockingStopMonitor) Start(func(uiruntime.InputSignal)) (bool, error) { return false, nil }
+func (b *r3BlockingStopMonitor) Stop() {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.finish
+	})
+}
+
+func TestRoundThreeBrowserWaitsDuringMonitorStopStartGap(t *testing.T) {
+	mon := &r3BlockingStopMonitor{started: make(chan struct{}), finish: make(chan struct{})}
+	h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor:               mon,
+		CountdownTickInterval: -1,
+	})
+	t.Cleanup(h.Close)
+
+	rel := h.AcquireOperation()
+	stopDone := make(chan struct{})
+	go func() {
+		rel()
+		close(stopDone)
+	}()
+	<-mon.started
+
+	op := newR3BrowserOp(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_, err := op.runOpenKitchenBrowserCall(ctx, "browser_click", json.RawMessage(`{"ref":"e1"}`))
+	close(mon.finish)
+	<-stopDone
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected browser_click to block on WaitIfPausedForLease while old monitor Stop() was draining, got err=%v", err)
+	}
+}
+
+func TestRoundThreeHTTPStopControlRequiresPauseIDAndEmptyFrozenSetIsNoOp(t *testing.T) {
+	t.Parallel()
+	m := newTestHumanTakeoverManager(t)
+	h := m.humanTakeover
+
+	for _, path := range []string{"/open-kitchen/human-takeover/control", "/open-kitchen/sessions/cua:human-takeover/stop"} {
+		_, rel := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "a", RoomID: "A"})
+		h.KeepControl()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"scope":"room","room_id":"A","action":"stop_control"}`))
+		m.OpenKitchenHTTPHandler().ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			rel()
+			t.Fatalf("%s missing pause_id while paused expected 400, got %d (%s)", path, w.Code, w.Body.String())
+		}
+		if h.IsStoppedFor("a") {
+			rel()
+			t.Fatalf("%s missing pause_id must NOT stop paused operation", path)
+		}
+		rel()
+	}
+
+	// Calling StopControl when zero operations are leased freezes an empty set
+	// and MUST be a no-op (never cancels unleased operations).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unleased := &operation{manager: m, label: "unleased", ctx: ctx, cancel: cancel}
+	m.operations = map[*operation]bool{unleased: true}
+	h.StopControl()
+	if ctx.Err() != nil {
+		t.Fatalf("empty frozen stop set must NOT cancel unleased operation: %v", ctx.Err())
+	}
+}
+
+func TestRoundThreeLeaseTokenIsolatesReusedOperationIDFromDelayedStopAndOldRelease(t *testing.T) {
+	t.Parallel()
+	m := newTestHumanTakeoverManager(t)
+	var frozen uiruntime.HumanTakeoverStopEvent
+	h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor:               noopTestMonitor{},
+		CountdownTickInterval: -1,
+		OnStopControlTarget:   func(ev uiruntime.HumanTakeoverStopEvent) { frozen = ev },
+	})
+	defer h.Close()
+
+	_, relOld := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "same", RoomID: "A"})
+	p := h.KeepControl()
+	if _, err := h.StopControlWithTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	op2 := &operation{manager: m, label: "new", ctx: ctx, cancel: cancel}
+	op2.identity.OperationID = "same"
+	op2.identity.ExecutionLeaseID = "generation2"
+	op2.spec.ScopeID = "A"
+	m.humanTakeover = h
+	m.operations = map[*operation]bool{op2: true}
+	op2.ensureHumanTakeoverActive()
+	defer op2.releaseHumanTakeover()
+
+	// Delayed stop callback from generation 1 MUST NOT cancel generation 2!
+	m.handleHumanTakeoverStopTarget(frozen)
+	if ctx.Err() != nil {
+		t.Fatalf("delayed stop callback for generation 1 cancelled generation 2: %v", ctx.Err())
+	}
+	// Delayed release() from generation 1 MUST NOT drop generation 2's active lease!
+	relOld()
+	snap := h.Snapshot()
+	if snap.ActiveOperations != 1 || len(snap.ActiveOperationIDs) != 1 || snap.ActiveOperationIDs[0] != "same" {
+		t.Fatalf("old generation release dropped new generation lease: active=%d ids=%v", snap.ActiveOperations, snap.ActiveOperationIDs)
+	}
+}
+
+type r3PageNavWriter struct {
+	io.WriteCloser
+	c      *mcpClient
+	clicks int
+}
+
+func (w *r3PageNavWriter) Write(data []byte) (int, error) {
+	var req struct {
+		ID     uint64 `json:"id"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		return 0, err
+	}
+	if req.Params.Name == "browser_click" {
+		w.clicks++
+	}
+	pageURL := "https://example.invalid/one"
+	if w.clicks >= 1 {
+		pageURL = "https://example.invalid/two"
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"content": []any{map[string]any{
+			"type": "text",
+			"text": "### Page\n- Page URL: " + pageURL + "\n- Page Title: Test\n",
+		}},
+	})
+	w.c.mu.Lock()
+	r := w.c.pending[req.ID]
+	delete(w.c.pending, req.ID)
+	w.c.mu.Unlock()
+	r <- rpcReply{ID: req.ID, Result: raw}
+	return len(data), nil
+}
+
+func TestRoundThreeBrowserClickNavigationInvalidatesFreshObservation(t *testing.T) {
+	h := newTestHumanTakeoverManager(t).humanTakeover
+	op := newR3BrowserOp(t, h)
+	id := op.ensureHumanTakeoverActive()
+	h.KeepControl()
+	h.ResumeNow()
+	op.browser.stdin = &r3PageNavWriter{WriteCloser: op.browser.stdin, c: op.browser}
+
+	if _, err := op.runOpenKitchenBrowserCall(t.Context(), "browser_snapshot", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("initial browser_snapshot failed: %v", err)
+	}
+	if _, err := op.runOpenKitchenBrowserCall(t.Context(), "browser_click", json.RawMessage(`{"ref":"e1"}`)); err != nil {
+		t.Fatalf("first browser_click on /one failed: %v", err)
+	}
+	if op.browserPageGen.Load() < 1 {
+		t.Fatalf("expected browser_click URL navigation /one -> /two to bump browserPageGen, got %d", op.browserPageGen.Load())
+	}
+	if needsFresh, _ := h.RequiresFreshObservation(id, op.browserObservationTargetKey()); !needsFresh {
+		t.Fatal("expected post-navigation page to require a fresh observation")
+	}
+	// Second blind click on /two MUST be blocked until re-observed!
+	if _, err := op.runOpenKitchenBrowserCall(t.Context(), "browser_click", json.RawMessage(`{"ref":"e1"}`)); !errors.Is(err, errNotSent) || !strings.Contains(err.Error(), "COMPUTER_STALE_SNAPSHOT") {
+		t.Fatalf("second click after click-triggered navigation must be blocked with COMPUTER_STALE_SNAPSHOT, got %v", err)
+	}
+}
+
+func TestRoundThreePerLeaseBatchAndBudgetIndependentOfOtherPausedRoom(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin fixture session test")
+	}
+	s := cuaFixtureSession(t, "window-view", t.TempDir()+"/calls.jsonl")
+	m := s.op.manager
+	h := newTestHumanTakeoverManager(t).humanTakeover
+	m.humanTakeover = h
+	s.snapshots = newSnapshotRows(&m.cuaInputGeneration)
+	defer s.op.releaseHumanTakeover()
+	defer func() { _ = s.drain() }()
+
+	s.op.spec.ScopeID = "A"
+	a := s.op.ensureHumanTakeoverActive()
+	aTok := s.op.humanTakeoverLeaseToken()
+	refB, rb := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{OperationID: "other", RoomID: "B"})
+	defer rb()
+
+	p := h.KeepControl()
+	if _, err := h.ResumeNowWithStrictTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+	h.RecordFreshObservationForLease(aTok, a, "desktop:42:7", h.Revision())
+	s.lastHumanTakeoverRev.Store(h.Revision())
+
+	// Room A's batch MUST succeed even while Room B remains paused!
+	if _, err := s.call(t.Context(), "run_actions", json.RawMessage(`{"actions":[{"tool":"scroll","pid":42,"window_id":7,"direction":"down"}]}`)); err != nil {
+		t.Fatalf("room A batch was wrongly blocked while only room B was paused: %v", err)
+	}
+	if !h.IsPausedForLease(refB.LeaseToken, refB.OperationID) {
+		t.Fatal("expected room B to remain paused")
+	}
+
+	// Room A's active budget (30ms) MUST expire normally while Room B's budget stays frozen!
+	ctxA, cancelA := pauseAwareBudgetContextWithTakeoverForLease(t.Context(), 30*time.Millisecond, 2*time.Second, nil, h, aTok, a)
+	defer cancelA()
+	ctxB, cancelB := pauseAwareBudgetContextWithTakeoverForLease(t.Context(), 30*time.Millisecond, 2*time.Second, nil, h, refB.LeaseToken, refB.OperationID)
+	defer cancelB()
+	time.Sleep(110 * time.Millisecond)
+	if !errors.Is(context.Cause(ctxA), context.DeadlineExceeded) {
+		t.Fatalf("expected resumed room A budget to expire after 30ms, got cause=%v", context.Cause(ctxA))
+	}
+	if context.Cause(ctxB) != nil {
+		t.Fatalf("expected paused room B budget to stay frozen, got cause=%v", context.Cause(ctxB))
+	}
+}
+
+type r3SecureFormClient struct {
+	fakeSecureFormBrowser
+	h               *uiruntime.HumanTakeoverController
+	sentWhilePaused string
+}
+
+func (f *r3SecureFormClient) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	name, _ := params.(map[string]any)["name"].(string)
+	if name == "browser_evaluate" {
+		f.h.KeepControl()
+	}
+	if f.h.IsPaused() && (name == "browser_type" || name == "browser_fill_form") {
+		f.sentWhilePaused = name
+	}
+	return f.fakeSecureFormBrowser.request(ctx, method, params)
+}
+
+func TestRoundThreeSecureFormFillAbortsWhenPausedDuringEvaluate(t *testing.T) {
+	for _, fieldCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("fields=%d", fieldCount), func(t *testing.T) {
+			m := newTestHumanTakeoverManager(t)
+			h := m.humanTakeover
+			_, rel := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "mock", AgentID: "mock-agent", RoomID: "A"})
+			defer rel()
+
+			f := &r3SecureFormClient{
+				fakeSecureFormBrowser: fakeSecureFormBrowser{
+					liveURL:         "https://example.invalid/form",
+					targetInputType: "text",
+				},
+				h: h,
+			}
+			m.secureFormClientFn = func(context.Context, string, string) (secureFormBrowserClient, func(), error) {
+				return f, func() {}, nil
+			}
+			fields := []credentialvault.SecureFormFieldInput{
+				{ID: "color", Label: "Color", FieldType: "text", BrowserRef: "e1", Value: "blue"},
+				{ID: "shape", Label: "Shape", FieldType: "text", BrowserRef: "e2", Value: "square"},
+			}
+			res, err := m.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+				AgentID:      "mock-agent",
+				OperationID:  "mock",
+				Fields:       fields[:fieldCount],
+				TargetDomain: "example.invalid",
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if f.sentWhilePaused != "" {
+				t.Fatalf("secure form dispatched %s while paused for human input", f.sentWhilePaused)
+			}
+			if res.Status != "page_changed_retry" || res.Reason != "paused_for_human_input" {
+				t.Fatalf("expected page_changed_retry / paused_for_human_input, got %+v", res)
 			}
 		})
 	}

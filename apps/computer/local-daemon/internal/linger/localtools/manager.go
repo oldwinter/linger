@@ -59,7 +59,15 @@ type Options struct {
 	// Vault into browser MCP tools (vault_list, vault_fill) and direct DOM
 	// injection for Inline Secure Form cards.
 	CredentialVault *vault.Service
+	// HumanTakeoverMonitor optionally overrides the platform physical input
+	// monitor (used by tests to inject deterministic or no-op monitors).
+	HumanTakeoverMonitor uiruntime.InputMonitor
 }
+
+// defaultHumanTakeoverMonitorFn is nil in production binaries (using the real
+// platform OS physical input monitor) and can be set in _test.go init() to
+// isolate non-takeover unit tests from host mouse/keyboard activity.
+var defaultHumanTakeoverMonitorFn func() uiruntime.InputMonitor
 
 type Manager struct {
 	takeover *takeoverBridge
@@ -214,9 +222,14 @@ func New(options Options) (*Manager, error) {
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
+	htMonitor := options.HumanTakeoverMonitor
+	if htMonitor == nil && defaultHumanTakeoverMonitorFn != nil {
+		htMonitor = defaultHumanTakeoverMonitorFn()
+	}
 	m.humanTakeover = uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
 		DaemonInstanceID:    m.openKitchen.DaemonInstanceID(),
 		Store:               prefsStore,
+		Monitor:             htMonitor,
 		OnStopControl:       m.handleHumanTakeoverStop,
 		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
 	})
@@ -289,36 +302,28 @@ func (m *Manager) handleHumanTakeoverStopTarget(ev uiruntime.HumanTakeoverStopEv
 	if m == nil {
 		return
 	}
-	if ev.Scope == "room" {
-		if len(ev.OperationIDs) == 0 && strings.TrimSpace(ev.RoomID) == "" {
-			return
-		}
-		m.StopComputerUseForTarget(ev.RoomID, ev.OperationIDs)
-		if m.openKitchen != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			m.openKitchen.StopSessionsForTarget(ctx, ev.RoomID, ev.OperationIDs)
-		}
+	// An empty frozen stop snapshot MUST be a no-op (never fall back to
+	// StopAllComputerUse and cancel unleased operations or unrelated rooms).
+	if len(ev.Leases) == 0 && len(ev.OperationIDs) == 0 {
 		return
 	}
-	// Device scope: when the controller captured an exact frozen snapshot of
-	// leased operation IDs at stop time, stop ONLY that frozen set (preventing
-	// delayed callbacks from cancelling newly started generations or unleased ops).
-	if len(ev.OperationIDs) > 0 {
+	if ev.Scope == "device" {
 		m.takeover.revoke()
-		m.StopComputerUseForTarget("", ev.OperationIDs)
+	}
+	if len(ev.Leases) > 0 {
+		m.StopComputerUseForLeases(ev.Leases)
 		if m.openKitchen != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			m.openKitchen.StopSessionsForTarget(ctx, "", ev.OperationIDs)
+			m.openKitchen.StopSessionsForLeases(ctx, ev.Leases)
 		}
 		return
 	}
-	m.StopAllComputerUse()
+	m.StopComputerUseForTarget(ev.RoomID, ev.OperationIDs)
 	if m.openKitchen != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		m.openKitchen.StopAllSessions(ctx)
+		m.openKitchen.StopSessionsForTarget(ctx, ev.RoomID, ev.OperationIDs)
 	}
 }
 
@@ -444,6 +449,7 @@ type operation struct {
 	htStarting            bool
 	htReadyCh             chan struct{}
 	htOpID                string
+	htLeaseToken          uint64
 	htRelease             func()
 	browserPageGen        atomic.Uint64
 	outputGuard           *toolOutputGuard
@@ -630,14 +636,15 @@ func (op *operation) ensureHumanTakeoverActive() string {
 		}
 		op.mu.Unlock()
 
-		assignedID, release := op.manager.humanTakeover.AcquireOperationWithMeta(meta)
+		leaseRef, release := op.manager.humanTakeover.AcquireOperationLease(meta)
 
 		op.mu.Lock()
 		op.htStarting = false
 		op.htReadyCh = nil
 		closing := op.closing
 		if !closing {
-			op.htOpID = assignedID
+			op.htOpID = leaseRef.OperationID
+			op.htLeaseToken = leaseRef.LeaseToken
 			op.htRelease = release
 		}
 		close(readyCh)
@@ -646,8 +653,18 @@ func (op *operation) ensureHumanTakeoverActive() string {
 		if closing {
 			release()
 		}
-		return assignedID
+		return leaseRef.OperationID
 	}
+}
+
+func (op *operation) humanTakeoverLeaseToken() uint64 {
+	if op == nil {
+		return 0
+	}
+	op.mu.Lock()
+	tok := op.htLeaseToken
+	op.mu.Unlock()
+	return tok
 }
 
 func (op *operation) humanTakeoverOpID() string {
@@ -680,6 +697,7 @@ func (op *operation) releaseHumanTakeover() {
 		}
 		rel := op.htRelease
 		op.htRelease = nil
+		op.htLeaseToken = 0
 		op.mu.Unlock()
 		if rel != nil {
 			rel()

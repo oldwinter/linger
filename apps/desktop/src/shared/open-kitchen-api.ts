@@ -84,6 +84,16 @@ export interface CuaHumanTakeoverPreferences {
   readonly resumeDelaySeconds: CuaHumanTakeoverResumeDelaySeconds;
 }
 
+export interface CuaHumanTakeoverRoomState {
+  readonly status: CuaHumanTakeoverStatus;
+  readonly paused: boolean;
+  readonly manualHold: boolean;
+  readonly pauseId?: string;
+  readonly remainingMs: number;
+  readonly lastInputKind?: CuaHumanTakeoverInputKind;
+  readonly activeOperations: number;
+}
+
 export interface CuaHumanTakeoverState {
   readonly daemonInstanceId?: string;
   readonly stateSeq?: number;
@@ -98,7 +108,9 @@ export interface CuaHumanTakeoverState {
   readonly activeRoomIds?: readonly string[];
   readonly pausedRoomIds?: readonly string[];
   readonly roomPauseIds?: Readonly<Record<string, string>>;
+  readonly roomStates?: Readonly<Record<string, CuaHumanTakeoverRoomState>>;
   readonly activeOperationIds?: readonly string[];
+  readonly monitorGeneration?: number;
   readonly listenerHealth?: CuaHumanTakeoverListenerHealth;
   readonly listenerDegraded?: boolean;
   readonly listenerDegradedReason?: string;
@@ -148,6 +160,8 @@ export type OpenKitchenTakeoverInput =
       readonly pauseId?: string;
       readonly roomId?: string;
       readonly scope?: "room" | "device";
+      readonly reason?: "listener_unavailable";
+      readonly monitorGeneration?: number;
     };
 
 export interface OpenKitchenProfileSite {

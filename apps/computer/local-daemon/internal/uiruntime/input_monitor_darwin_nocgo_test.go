@@ -160,3 +160,97 @@ func TestDarwinNoCgoHelperHandshakeTimeoutAndBoundedStop(t *testing.T) {
 		t.Fatalf("Stop() exceeded bounded timeout: %v", elapsed)
 	}
 }
+
+func TestRoundThreeNoCgoDuplicateStartPreservesDegradedFallbackHealth(t *testing.T) {
+	macInputTapCacheMu.Lock()
+	origPath, origTried := macInputTapBinPath, macInputTapTried
+	macInputTapCacheMu.Unlock()
+	t.Cleanup(func() {
+		macInputTapCacheMu.Lock()
+		macInputTapBinPath, macInputTapTried = origPath, origTried
+		macInputTapCacheMu.Unlock()
+	})
+
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/tap", []byte("#!/bin/sh\nexec /bin/sleep 20\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	macInputTapCacheMu.Lock()
+	macInputTapBinPath, macInputTapTried = dir+"/tap", true
+	macInputTapCacheMu.Unlock()
+
+	m := &darwinNoCgoMonitor{}
+	ev, err := m.StartWithHealth(func(InputSignal) {}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m.mu.Lock()
+	cmdNil := m.cmd == nil
+	m.mu.Unlock()
+	if !cmdNil {
+		t.Fatal("timed-out Swift helper must be torn down (cmd==nil)")
+	}
+	again, _ := m.StartWithHealth(func(InputSignal) {}, nil)
+	m.Stop()
+	if ev.Health == MonitorHealthDegraded && again.Health != MonitorHealthDegraded {
+		t.Fatalf("duplicate StartWithHealth over degraded fallback returned %q, want %q", again.Health, MonitorHealthDegraded)
+	}
+	if again.Health == MonitorHealthActive {
+		t.Fatalf("duplicate StartWithHealth after helper ready timeout must NEVER report active, got %+v", again)
+	}
+	m.mu.Lock()
+	emptyAfterStop := m.cancel == nil && m.cmd == nil && m.done == nil
+	m.mu.Unlock()
+	if !emptyAfterStop {
+		t.Fatal("expected clean monitor state after Stop()")
+	}
+}
+
+func TestRoundThreeNoCgoTapDisabledFatalRelaunchesAndHitsCap(t *testing.T) {
+	macInputTapCacheMu.Lock()
+	origPath, origTried := macInputTapBinPath, macInputTapTried
+	macInputTapCacheMu.Unlock()
+	t.Cleanup(func() {
+		macInputTapCacheMu.Lock()
+		macInputTapBinPath, macInputTapTried = origPath, origTried
+		macInputTapCacheMu.Unlock()
+	})
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho start >> " + dir + "/starts\necho '{\"status\":\"ready\"}'\nsleep .03\necho '{\"status\":\"tap_disabled\",\"reenabled\":false}'\nexec /bin/sleep 3\n"
+	if err := os.WriteFile(dir+"/tap", []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	macInputTapCacheMu.Lock()
+	macInputTapBinPath, macInputTapTried = dir+"/tap", true
+	macInputTapCacheMu.Unlock()
+
+	m := &darwinNoCgoMonitor{}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               m,
+		CountdownTickInterval: -1,
+		MonitorRestartBackoff: []time.Duration{60 * time.Millisecond},
+		MonitorStableDuration: 5 * time.Second,
+	})
+	defer h.Close()
+
+	rel := h.AcquireOperation()
+	defer rel()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		logs, _ := os.ReadFile(dir + "/starts")
+		s := h.Snapshot()
+		m.mu.Lock()
+		empty := m.cancel == nil && m.cmd == nil && m.done == nil
+		m.mu.Unlock()
+		if strings.Count(string(logs), "start") == 2 && s.ListenerHealth == MonitorHealthUnavailable && s.ListenerDegradedReason == "tap_disabled" && empty {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 2 starts, unavailable/tap_disabled, empty state; got starts=%d snap=%+v empty=%t",
+				strings.Count(string(logs), "start"), s, empty)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

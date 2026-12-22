@@ -20,6 +20,7 @@ import {
   computeDisplayRemainingMs,
   formatRemainingSeconds,
   resolveEffectiveDelaySeconds,
+  resolveRoomHumanTakeoverView,
 } from "./cua-human-takeover-model";
 import {
   keepCuaHumanControl,
@@ -59,23 +60,15 @@ export function CuaHumanTakeoverBanner({
   const controlsAvailable =
     stateOverride !== undefined ? true : live.connectedToDaemon;
 
-  const isCountdown = Boolean(
-    state?.paused && state.status === "paused_countdown",
-  );
-  const isManual = Boolean(state?.paused && state.status === "paused_manual");
-  const isRunningListenerFault = Boolean(
-    state &&
-    !state.paused &&
-    state.activeOperations > 0 &&
-    (state.listenerHealth === "unavailable" || state.listenerDegraded),
-  );
-  const isVisible = Boolean(
-    state && (isCountdown || isManual || isRunningListenerFault),
-  );
+  const view = state ? resolveRoomHumanTakeoverView(state, roomId) : null;
+  const isCountdown = Boolean(view?.isCountdown);
+  const isRunningListenerFault = Boolean(view?.isRunningListenerFault);
+  const isVisible = Boolean(view?.isVisible);
 
-  const anchorKey = state
-    ? `${state.pauseId ?? ""}:${state.stateSeq ?? 0}:${state.status}:${state.remainingMs}:${state.updatedAt}`
-    : "idle";
+  const anchorKey =
+    state && view
+      ? `${roomId ?? ""}:${view.pauseId ?? ""}:${state.stateSeq ?? 0}:${view.status}:${view.remainingMs}:${state.updatedAt}`
+      : "idle";
   const [anchor, setAnchor] = useState(() => ({
     key: anchorKey,
     monoMs: performance.now(),
@@ -109,13 +102,13 @@ export function CuaHumanTakeoverBanner({
     };
   }, [isCountdown, anchorKey]);
 
-  if (!isVisible || !state) {
+  if (!isVisible || !state || !view) {
     return null;
   }
 
   const remainingMs = isCountdown
     ? computeDisplayRemainingMs(
-        state.remainingMs,
+        view.remainingMs,
         anchor.monoMs,
         Math.max(tickNow, anchor.monoMs),
       )
@@ -127,10 +120,17 @@ export function CuaHumanTakeoverBanner({
     ? computeCountdownPercent(remainingMs, totalDelayMs)
     : 0;
   const remainingLabel = formatRemainingSeconds(remainingMs);
-  const effectivePauseId =
-    (roomId ? state.roomPauseIds?.[roomId] : undefined) ?? state.pauseId;
+  const effectivePauseId = isRunningListenerFault ? undefined : view.pauseId;
   const controlOptions = {
     ...(effectivePauseId ? { pauseId: effectivePauseId } : {}),
+    ...(isRunningListenerFault
+      ? {
+          reason: "listener_unavailable" as const,
+          ...(view.monitorGeneration !== undefined
+            ? { monitorGeneration: view.monitorGeneration }
+            : {}),
+        }
+      : {}),
     ...(roomId ? { roomId } : {}),
     ...(sessionId ? { sessionId } : {}),
     scope: roomId ? ("room" as const) : ("device" as const),
@@ -163,9 +163,9 @@ export function CuaHumanTakeoverBanner({
 
   const inputIcon = isRunningListenerFault
     ? Alert02Icon
-    : state.lastInputKind === "keyboard"
+    : view.lastInputKind === "keyboard"
       ? KeyboardIcon
-      : state.lastInputKind === "pointer" || state.lastInputKind === "scroll"
+      : view.lastInputKind === "pointer" || view.lastInputKind === "scroll"
         ? MouseLeftClick01Icon
         : PauseIcon;
 
@@ -186,7 +186,7 @@ export function CuaHumanTakeoverBanner({
     ? state.listenerHealth === "unavailable"
       ? "listener_unavailable"
       : "listener_degraded"
-    : state.status;
+    : view.status;
 
   return (
     <section

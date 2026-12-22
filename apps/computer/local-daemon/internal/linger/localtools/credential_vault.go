@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const (
@@ -866,6 +867,10 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	defer m.vaultInjectionInFlight.Add(-1)
 
 	// Step 1: Query LIVE page URL directly from the browser right now.
+	preSnapHTRev := uint64(0)
+	if m.humanTakeover != nil {
+		preSnapHTRev = m.humanTakeover.Revision()
+	}
 	snapRaw, snapErr := client.request(ctx, "tools/call", map[string]any{
 		"name":      "browser_snapshot",
 		"arguments": map[string]any{},
@@ -1037,6 +1042,38 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "no_fillable_fields"}, nil
 	}
 
+	// Leaf guard immediately BEFORE arming vault fill state or writing into DOM:
+	// if human input paused, stopped, or advanced takeover revision during
+	// browser_snapshot / browser_evaluate / vault resolution, abort cleanly
+	// without dispatching browser_type or browser_fill_form.
+	checkSecureFormTakeover := func() error {
+		if m.humanTakeover == nil {
+			return nil
+		}
+		ht := m.humanTakeover
+		htOpID := strings.TrimSpace(req.OperationID)
+		var htLeaseToken uint64
+		if client.op != nil {
+			if opID := client.op.humanTakeoverOpID(); opID != "" {
+				htOpID = opID
+			}
+			htLeaseToken = client.op.humanTakeoverLeaseToken()
+			if client.op.openKitchenStopped.Load() {
+				return ErrOpenKitchenStopped
+			}
+		}
+		if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+			return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+		}
+		if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || (preSnapHTRev > 0 && ht.Revision() != preSnapHTRev) {
+			return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before secure form fill: %w", errNotSent)
+		}
+		return nil
+	}
+	if err := checkSecureFormTakeover(); err != nil {
+		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "paused_for_human_input"}, nil
+	}
+
 	// Secure form values are private by default, including visible OTPs and
 	// arbitrary text fields. Arm before dispatch because a fill can partially
 	// succeed even when the browser reports an error.
@@ -1046,7 +1083,14 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		m.guardPooledVaultFill(client.agentID)
 	}
 
-	// Step 3: Inject directly into DOM via Playwright.
+	// Step 3: Inject directly into DOM via Playwright, re-checking human
+	// takeover right before stdin.Write inside writeSlot as well.
+	fillCtx := withMCPPreWriteCheck(ctx, func(method string, _ any) error {
+		if method != "tools/call" {
+			return nil
+		}
+		return checkSecureFormTakeover()
+	})
 	var fillRes json.RawMessage
 	var fillErr error
 	if len(pwFields) == 1 {
@@ -1056,21 +1100,25 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 			"ref":     one["ref"],
 			"text":    one["value"],
 		})
-		fillRes, fillErr = client.request(ctx, "tools/call", map[string]any{
+		fillRes, fillErr = client.request(fillCtx, "tools/call", map[string]any{
 			"name":      "browser_type",
 			"arguments": json.RawMessage(argsBytes),
 		})
 		credentialvault.ZeroBytes(argsBytes)
 	} else {
 		argsBytes, _ := json.Marshal(map[string]any{"fields": pwFields})
-		fillRes, fillErr = client.request(ctx, "tools/call", map[string]any{
+		fillRes, fillErr = client.request(fillCtx, "tools/call", map[string]any{
 			"name":      "browser_fill_form",
 			"arguments": json.RawMessage(argsBytes),
 		})
 		credentialvault.ZeroBytes(argsBytes)
 	}
 	if fillErr != nil || toolResultError(fillRes) != nil {
-		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "dom_changed"}, nil
+		reason := "dom_changed"
+		if errors.Is(fillErr, errNotSent) || errors.Is(fillErr, uiruntime.ErrHumanKeptControl) || errors.Is(fillErr, ErrOpenKitchenStopped) {
+			reason = "paused_for_human_input"
+		}
+		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: reason}, nil
 	}
 
 	// Step 4: Optionally save to encrypted Local Vault ONLY if user explicitly
