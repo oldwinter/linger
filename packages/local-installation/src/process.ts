@@ -28,6 +28,83 @@ export function windowsTreeTermination(
     args: ["/PID", String(child.pid), "/T", "/F"],
   };
 }
+export interface CommandTimeoutInfo {
+  readonly code: "COMMAND_TIMEOUT";
+  readonly substep: string;
+  readonly commandName: string;
+  readonly elapsedMs: number;
+  readonly timeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+}
+
+const SAFE_TOKEN_RE = /[^a-zA-Z0-9_.:-]+/g;
+
+function sanitizeTimeoutToken(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .trim()
+    .replace(SAFE_TOKEN_RE, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned ? cleaned.slice(0, 64) : undefined;
+}
+
+function sanitizeExecutableName(executable: string): string {
+  const base = path.basename(executable).replace(/\.exe$/i, "");
+  return sanitizeTimeoutToken(base) ?? "command";
+}
+
+function finiteNonNegativeMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined;
+}
+
+/**
+ * Extracts sanitized timeout metadata from a `COMMAND_TIMEOUT` error (walking
+ * nested `cause` links). Never exposes paths, arguments, or secrets.
+ */
+export function extractCommandTimeoutInfo(
+  error: unknown,
+): CommandTimeoutInfo | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (typeof current === "object" && current !== null) {
+      const record = current as Record<string, unknown>;
+      if (record.code === "COMMAND_TIMEOUT") {
+        const commandName =
+          sanitizeTimeoutToken(
+            typeof record.commandName === "string"
+              ? record.commandName
+              : undefined,
+          ) ?? "command";
+        const substep =
+          sanitizeTimeoutToken(
+            typeof record.substep === "string" ? record.substep : undefined,
+          ) ?? commandName;
+        const timeoutMs = finiteNonNegativeMs(record.timeoutMs);
+        const idleTimeoutMs = finiteNonNegativeMs(record.idleTimeoutMs);
+        const elapsedMs =
+          finiteNonNegativeMs(record.elapsedMs) ??
+          timeoutMs ??
+          idleTimeoutMs ??
+          0;
+        return {
+          code: "COMMAND_TIMEOUT",
+          substep,
+          commandName,
+          elapsedMs,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+        };
+      }
+      current = record.cause;
+    } else {
+      break;
+    }
+  }
+  return undefined;
+}
+
 export interface ProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -35,6 +112,8 @@ export interface ProcessOptions {
   timeoutMs?: number;
   /** Stops the command after this long without any stdout or stderr output. */
   idleTimeoutMs?: number;
+  /** Optional sanitized sub-step identifier included in timeout diagnostics. */
+  stepName?: string;
   capture?: boolean;
   /** Private data sent directly to child stdin; never included in argv or env. */
   input?: string;
@@ -59,6 +138,10 @@ export async function runProcess(
     throw new Error("Command input cannot also inherit terminal input");
   if (options.input !== undefined && options.inputStream)
     throw new Error("Command input sources are mutually exclusive");
+  const startedAt = Date.now();
+  const commandName = sanitizeExecutableName(executable);
+  const explicitStepName = sanitizeTimeoutToken(options.stepName);
+  const substep = explicitStepName ?? commandName;
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd: options.cwd,
@@ -142,31 +225,41 @@ export async function runProcess(
     const abort = () => stop(new DOMException("Interrupted", "AbortError"));
     options.signal?.addEventListener("abort", abort, { once: true });
     const timeout = options.timeoutMs
-      ? setTimeout(
-          () =>
-            stop(
-              Object.assign(new Error("Command timed out"), {
-                code: "COMMAND_TIMEOUT",
-              }),
-            ),
-          options.timeoutMs,
-        )
+      ? setTimeout(() => {
+          const elapsedMs = Math.max(0, Date.now() - startedAt);
+          const message = explicitStepName
+            ? `Command timed out during ${explicitStepName} after ${elapsedMs}ms (limit ${options.timeoutMs}ms)`
+            : "Command timed out";
+          stop(
+            Object.assign(new Error(message), {
+              code: "COMMAND_TIMEOUT",
+              substep,
+              commandName,
+              elapsedMs,
+              timeoutMs: options.timeoutMs,
+            }),
+          );
+        }, options.timeoutMs)
       : undefined;
     const armIdleTimeout = () => {
       if (!options.idleTimeoutMs || failure) return;
       if (idleTimeout) clearTimeout(idleTimeout);
-      idleTimeout = setTimeout(
-        () =>
-          stop(
-            Object.assign(
-              new Error(
-                `Command produced no output for ${Math.round(options.idleTimeoutMs! / 1000)} s`,
-              ),
-              { code: "COMMAND_TIMEOUT" },
-            ),
-          ),
-        options.idleTimeoutMs,
-      );
+      idleTimeout = setTimeout(() => {
+        const elapsedMs = Math.max(0, Date.now() - startedAt);
+        const idleSeconds = Math.round(options.idleTimeoutMs! / 1000);
+        const message = explicitStepName
+          ? `Command produced no output during ${explicitStepName} for ${idleSeconds} s (elapsed ${elapsedMs}ms)`
+          : `Command produced no output for ${idleSeconds} s`;
+        stop(
+          Object.assign(new Error(message), {
+            code: "COMMAND_TIMEOUT",
+            substep,
+            commandName,
+            elapsedMs,
+            idleTimeoutMs: options.idleTimeoutMs,
+          }),
+        );
+      }, options.idleTimeoutMs);
     };
     armIdleTimeout();
     const output = (value: string, stream: "stdout" | "stderr") => {

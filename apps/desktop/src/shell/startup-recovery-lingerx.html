@@ -1,0 +1,1734 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app://shell; font-src app://shell; form-action app://shell"
+    />
+    <meta name="linger-recovery-token" content="__LINGER_RECOVERY_TOKEN__" />
+    <title data-t="pageTitle">LingerX</title>
+    <style>
+      @font-face {
+        font-family: "Geist Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 100 900;
+        src: url("app://shell/geist.woff2") format("woff2");
+      }
+
+      :root {
+        color-scheme: light;
+        --canvas: #f6f6f4;
+        --surface: #ffffff;
+        --surface-2: #f3f3ef;
+        --surface-hover: #ecece7;
+        --border: #e4e4de;
+        --border-strong: #cfcfc7;
+        --ink: #161614;
+        --ink-2: #3f3f3a;
+        --muted: #6b6b64;
+        --cta-bg: #161614;
+        --cta-bg-hover: #2c2c28;
+        --cta-ink: #ffffff;
+        --keycap-border: rgba(255, 255, 255, 0.24);
+        --keycap-bg: rgba(255, 255, 255, 0.1);
+        --keycap-ink: rgba(255, 255, 255, 0.85);
+        --accent: #dc2626;
+        --accent-soft: rgba(220, 38, 38, 0.08);
+        --accent-border: rgba(220, 38, 38, 0.22);
+        --warn: #b45309;
+        --warn-soft: rgba(180, 83, 9, 0.09);
+        --warn-border: rgba(180, 83, 9, 0.24);
+        --safe: #15803d;
+        --safe-soft: rgba(21, 128, 61, 0.08);
+        --safe-border: rgba(21, 128, 61, 0.2);
+        --card-shadow:
+          0 1px 2px rgba(22, 22, 20, 0.05),
+          0 14px 36px -12px rgba(22, 22, 20, 0.11);
+        --cta-shadow:
+          0 1px 2px rgba(22, 22, 20, 0.16),
+          0 8px 18px -8px rgba(22, 22, 20, 0.28);
+        --sans:
+          "Geist Variable", "Geist", "PingFang SC", "Microsoft YaHei",
+          "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI",
+          sans-serif;
+        --mono:
+          "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo,
+          Consolas, monospace;
+        --ease: cubic-bezier(0.2, 0, 0, 1);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]),
+        :root[data-theme="system"] {
+          color-scheme: dark;
+          --canvas: #07080a;
+          --surface: #121316;
+          --surface-2: #191b20;
+          --surface-hover: #22252d;
+          --border: rgba(255, 255, 255, 0.1);
+          --border-strong: rgba(255, 255, 255, 0.18);
+          --ink: #f5f5f7;
+          --ink-2: #cfd3dc;
+          --muted: #8e929b;
+          --cta-bg: #f5f5f7;
+          --cta-bg-hover: #ffffff;
+          --cta-ink: #07080a;
+          --keycap-border: rgba(7, 8, 10, 0.22);
+          --keycap-bg: rgba(7, 8, 10, 0.08);
+          --keycap-ink: rgba(7, 8, 10, 0.78);
+          --accent: #ff6363;
+          --accent-soft: rgba(255, 99, 99, 0.12);
+          --accent-border: rgba(255, 99, 99, 0.28);
+          --warn: #f5a64b;
+          --warn-soft: rgba(245, 166, 75, 0.12);
+          --warn-border: rgba(245, 166, 75, 0.28);
+          --safe: #34d399;
+          --safe-soft: rgba(52, 211, 153, 0.1);
+          --safe-border: rgba(52, 211, 153, 0.24);
+          --card-shadow:
+            0 0 0 1px rgba(255, 255, 255, 0.04), 0 20px 52px rgba(0, 0, 0, 0.6);
+          --cta-shadow:
+            0 1px 2px rgba(0, 0, 0, 0.45), 0 8px 20px -8px rgba(0, 0, 0, 0.6);
+        }
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --canvas: #07080a;
+        --surface: #121316;
+        --surface-2: #191b20;
+        --surface-hover: #22252d;
+        --border: rgba(255, 255, 255, 0.1);
+        --border-strong: rgba(255, 255, 255, 0.18);
+        --ink: #f5f5f7;
+        --ink-2: #cfd3dc;
+        --muted: #8e929b;
+        --cta-bg: #f5f5f7;
+        --cta-bg-hover: #ffffff;
+        --cta-ink: #07080a;
+        --keycap-border: rgba(7, 8, 10, 0.22);
+        --keycap-bg: rgba(7, 8, 10, 0.08);
+        --keycap-ink: rgba(7, 8, 10, 0.78);
+        --accent: #ff6363;
+        --accent-soft: rgba(255, 99, 99, 0.12);
+        --accent-border: rgba(255, 99, 99, 0.28);
+        --warn: #f5a64b;
+        --warn-soft: rgba(245, 166, 75, 0.12);
+        --warn-border: rgba(245, 166, 75, 0.28);
+        --safe: #34d399;
+        --safe-soft: rgba(52, 211, 153, 0.1);
+        --safe-border: rgba(52, 211, 153, 0.24);
+        --card-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.04), 0 20px 52px rgba(0, 0, 0, 0.6);
+        --cta-shadow:
+          0 1px 2px rgba(0, 0, 0, 0.45), 0 8px 20px -8px rgba(0, 0, 0, 0.6);
+      }
+
+      :root[data-theme="black"] {
+        color-scheme: dark;
+        --canvas: #000000;
+        --surface: #0c0d10;
+        --surface-2: #14161b;
+        --surface-hover: #1c1f26;
+        --border: rgba(255, 255, 255, 0.11);
+        --border-strong: rgba(255, 255, 255, 0.2);
+        --ink: #fafafa;
+        --ink-2: #d4d7df;
+        --muted: #8a909e;
+        --cta-bg: #fafafa;
+        --cta-bg-hover: #ffffff;
+        --cta-ink: #000000;
+        --keycap-border: rgba(0, 0, 0, 0.24);
+        --keycap-bg: rgba(0, 0, 0, 0.08);
+        --keycap-ink: rgba(0, 0, 0, 0.8);
+        --accent: #ff6363;
+        --accent-soft: rgba(255, 99, 99, 0.14);
+        --accent-border: rgba(255, 99, 99, 0.3);
+        --warn: #f5a64b;
+        --warn-soft: rgba(245, 166, 75, 0.14);
+        --warn-border: rgba(245, 166, 75, 0.3);
+        --safe: #34d399;
+        --safe-soft: rgba(52, 211, 153, 0.12);
+        --safe-border: rgba(52, 211, 153, 0.28);
+        --card-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.05), 0 24px 60px rgba(0, 0, 0, 0.84);
+        --cta-shadow:
+          0 1px 2px rgba(0, 0, 0, 0.6), 0 8px 20px -8px rgba(0, 0, 0, 0.8);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      html {
+        height: 100%;
+        font-synthesis-weight: none;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100%;
+        background: var(--canvas);
+        color: var(--ink);
+        font: 400 14px/1.55 var(--sans);
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        -webkit-user-select: none;
+        overflow-x: hidden;
+      }
+
+      button {
+        font: inherit;
+        color: inherit;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--border-strong);
+        outline-offset: 2px;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+        }
+      }
+
+      /* Native window drag strip (respects macOS traffic lights). */
+      .drag-bar {
+        position: fixed;
+        inset: 0 0 auto;
+        height: 44px;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 20px;
+        -webkit-app-region: drag;
+      }
+
+      html[data-desktop-chrome="inset"] .drag-bar {
+        padding-left: 84px;
+      }
+
+      .brand-lockup {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+        opacity: 0.92;
+      }
+
+      .brand-lockup svg {
+        flex-shrink: 0;
+      }
+
+      .stage {
+        min-height: 100vh;
+        min-height: 100dvh;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 48px 24px 28px;
+      }
+
+      .card {
+        width: min(520px, 100%);
+        border-radius: 16px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        box-shadow: var(--card-shadow);
+        overflow: hidden;
+        -webkit-app-region: no-drag;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 16px 20px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .head-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .emblem {
+        width: 30px;
+        height: 30px;
+        border-radius: 9px;
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-soft);
+        color: var(--warn);
+        transition:
+          background-color 180ms var(--ease),
+          border-color 180ms var(--ease),
+          color 180ms var(--ease);
+      }
+
+      .card[data-tone="danger"] .emblem {
+        border-color: var(--accent-border);
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .card[data-tone="progress"] .emblem {
+        border-color: var(--border-strong);
+        background: var(--surface-2);
+        color: var(--ink);
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 24px;
+        padding: 0 9px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: -0.005em;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-soft);
+        color: var(--warn);
+        white-space: nowrap;
+      }
+
+      .card[data-tone="danger"] .status-pill {
+        border-color: var(--accent-border);
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .card[data-tone="progress"] .status-pill {
+        border-color: var(--border);
+        background: var(--surface-2);
+        color: var(--ink-2);
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: currentColor;
+        flex-shrink: 0;
+      }
+
+      .card[data-tone="progress"] .status-dot {
+        animation: dot-pulse 1.5s ease-in-out infinite;
+      }
+
+      @keyframes dot-pulse {
+        0%,
+        100% {
+          opacity: 0.35;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+
+      .card-body {
+        padding: 22px 22px 20px;
+      }
+
+      .title {
+        margin: 0 0 8px;
+        font-size: 20px;
+        line-height: 1.35;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+        text-wrap: balance;
+      }
+
+      .desc {
+        margin: 0 0 18px;
+        font-size: 14px;
+        line-height: 1.62;
+        color: var(--muted);
+        text-wrap: pretty;
+      }
+
+      .safe-strip {
+        display: flex;
+        align-items: flex-start;
+        gap: 9px;
+        padding: 10px 12px;
+        margin-bottom: 18px;
+        border-radius: 10px;
+        border: 1px solid var(--safe-border);
+        background: var(--safe-soft);
+        color: var(--ink-2);
+        font-size: 12.5px;
+        line-height: 1.5;
+      }
+
+      .safe-strip svg {
+        color: var(--safe);
+        flex-shrink: 0;
+        margin-top: 2px;
+      }
+
+      .safe-strip[data-kind="advisory"] {
+        border-color: var(--warn-border);
+        background: var(--warn-soft);
+      }
+
+      .safe-strip[data-kind="advisory"] svg {
+        color: var(--warn);
+      }
+
+      .safe-strip[data-kind="caution"] {
+        border-color: var(--accent-border);
+        background: var(--accent-soft);
+      }
+
+      .safe-strip[data-kind="caution"] svg {
+        color: var(--accent);
+      }
+
+      .action-primary-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .cta-secondary {
+        height: 40px;
+        padding: 0 14px;
+        border: 1px solid var(--border-strong);
+        border-radius: 10px;
+        background: var(--surface-2);
+        color: var(--ink);
+        font-size: 13.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease),
+          opacity 140ms var(--ease);
+      }
+
+      .cta-secondary:hover:not(:disabled) {
+        background: var(--surface-hover);
+      }
+
+      .cta-secondary:disabled,
+      .mini-btn:disabled,
+      .dlg-btn:disabled {
+        cursor: default;
+        opacity: 0.48;
+      }
+
+      .progress-strip {
+        margin-bottom: 18px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+      }
+
+      .progress-row {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--ink);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .progress-track {
+        position: relative;
+        height: 3px;
+        margin-top: 10px;
+        border-radius: 999px;
+        background: var(--border);
+        overflow: hidden;
+      }
+
+      .progress-bar {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 36%;
+        border-radius: inherit;
+        background: var(--ink);
+        animation: bar-glide 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      @keyframes bar-glide {
+        0% {
+          transform: translateX(-100%);
+        }
+        100% {
+          transform: translateX(360%);
+        }
+      }
+
+      .action-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .cta-primary {
+        height: 40px;
+        padding: 0 18px;
+        border: 0;
+        border-radius: 10px;
+        background: var(--cta-bg);
+        color: var(--cta-ink);
+        font-size: 14px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        cursor: pointer;
+        white-space: nowrap;
+        box-shadow: var(--cta-shadow);
+        transition:
+          background-color 140ms var(--ease),
+          transform 140ms var(--ease),
+          opacity 140ms var(--ease);
+      }
+
+      .cta-primary:hover:not(:disabled) {
+        background: var(--cta-bg-hover);
+      }
+
+      .cta-primary:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+
+      .cta-primary:disabled {
+        cursor: default;
+        opacity: 0.78;
+      }
+
+      .keycap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 19px;
+        height: 19px;
+        padding: 0 4px;
+        border-radius: 5px;
+        border: 1px solid var(--keycap-border);
+        background: var(--keycap-bg);
+        font-family: var(--mono);
+        font-size: 10px;
+        color: var(--keycap-ink);
+      }
+
+      .spinner {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid currentColor;
+        border-top-color: transparent;
+        flex-shrink: 0;
+        animation: spin 0.78s linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .disclosure-btn {
+        height: 34px;
+        padding: 0 11px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          color 140ms var(--ease),
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease);
+      }
+
+      .disclosure-btn:hover {
+        color: var(--ink);
+        background: var(--surface-2);
+        border-color: var(--border);
+      }
+
+      .chev {
+        transition: transform 180ms var(--ease);
+      }
+
+      .disclosure-btn[aria-expanded="true"] .chev {
+        transform: rotate(180deg);
+      }
+
+      .drawer {
+        display: grid;
+        grid-template-rows: 0fr;
+        transition: grid-template-rows 220ms var(--ease);
+      }
+
+      .disclosure-wrap[data-open="true"] .drawer {
+        grid-template-rows: 1fr;
+      }
+
+      .drawer-inner {
+        overflow: hidden;
+        visibility: hidden;
+        transition: visibility 0s linear 220ms;
+      }
+
+      .disclosure-wrap[data-open="true"] .drawer-inner {
+        visibility: visible;
+        transition: visibility 0s linear 0s;
+      }
+
+      .diag-panel {
+        border-top: 1px solid var(--border);
+        background: var(--surface-2);
+        padding: 13px 20px 12px;
+      }
+
+      .diag-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 9px;
+      }
+
+      .diag-title {
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        color: var(--muted);
+      }
+
+      .diag-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px 8px;
+        margin-bottom: 9px;
+      }
+
+      @media (max-width: 520px) {
+        .diag-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      .diag-kv {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+        padding: 6px 9px;
+        border-radius: 8px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+
+      .diag-k {
+        font-size: 11px;
+        color: var(--muted);
+      }
+
+      .diag-v {
+        font-family: var(--mono);
+        font-size: 11.5px;
+        color: var(--ink);
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .diag-pre {
+        margin: 0 0 9px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        font-family: var(--mono);
+        font-size: 11px;
+        line-height: 1.48;
+        color: var(--ink-2);
+        max-height: 176px;
+        overflow: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .diag-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+
+      .diag-links {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+
+      .mini-btn {
+        height: 28px;
+        padding: 0 10px;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--ink-2);
+        font-size: 12px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease),
+          color 140ms var(--ease);
+      }
+
+      .mini-btn:hover {
+        background: var(--surface-hover);
+        color: var(--ink);
+      }
+
+      .mini-btn-copy {
+        background: var(--surface);
+        border-color: var(--border);
+      }
+
+      .mini-btn-copy:hover {
+        border-color: var(--border-strong);
+      }
+
+      .mini-btn.danger {
+        color: var(--accent);
+      }
+
+      .mini-btn.danger:hover {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+
+      .toast {
+        position: fixed;
+        top: 18px;
+        left: 50%;
+        transform: translateX(-50%) translateY(-6px);
+        z-index: 60;
+        padding: 8px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface);
+        color: var(--ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        box-shadow: var(--card-shadow);
+        opacity: 0;
+        pointer-events: none;
+        transition:
+          opacity 150ms var(--ease),
+          transform 150ms var(--ease);
+      }
+
+      .toast.show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      .backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        background: rgba(0, 0, 0, 0.42);
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+
+      .backdrop.open {
+        display: flex;
+      }
+
+      .dialog {
+        width: min(400px, 100%);
+        border-radius: 14px;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        box-shadow: var(--card-shadow);
+        overflow: hidden;
+      }
+
+      .dlg-h {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 16px 18px 12px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .dlg-h b {
+        display: block;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      .dlg-h span {
+        display: block;
+        margin-top: 2px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .dlg-x {
+        width: 28px;
+        height: 28px;
+        border: 0;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--muted);
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+      }
+
+      .dlg-x:hover {
+        background: var(--surface-2);
+        color: var(--ink);
+      }
+
+      .dlg-bd {
+        padding: 14px 18px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--ink-2);
+      }
+
+      .dlg-bd p {
+        margin: 0;
+      }
+
+      .dlg-ft {
+        padding: 12px 18px 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      .dlg-btn {
+        height: 32px;
+        padding: 0 13px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .dlg-btn:hover {
+        background: var(--surface-2);
+      }
+
+      .dlg-btn-danger {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent);
+      }
+
+      .dlg-btn-danger:hover {
+        border-color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <header class="drag-bar">
+      <div class="brand-lockup" aria-label="LingerX">
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 36 36"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M5 6.5C5 4.8 6.3 3.5 8 3.5C9.7 3.5 11 4.8 11 6.5V9C11 17.8 18.2 25 27 25H29C30.7 25 32 26.3 32 28C32 29.7 30.7 31 29 31H10.5C7.5 31 5 28.5 5 25.5V6.5Z"
+            fill="currentColor"
+          />
+          <circle cx="24" cy="13.5" r="5" fill="#F5A64B" />
+        </svg>
+        <span data-t="brandName">LingerX</span>
+      </div>
+    </header>
+
+    <main class="stage" id="stage">
+      <section
+        class="card"
+        id="card"
+        data-phase="failed"
+        data-tone="warn"
+        aria-live="polite"
+      >
+        <div class="card-head">
+          <div class="head-left">
+            <div class="emblem" id="emblem" aria-hidden="true">
+              <svg
+                id="emblem-clock"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15.5 13.5" />
+              </svg>
+              <svg
+                id="emblem-alert"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                hidden
+              >
+                <circle cx="12" cy="12" r="9" />
+                <line x1="12" y1="8" x2="12" y2="12.5" />
+                <circle cx="12" cy="16" r="0.7" fill="currentColor" />
+              </svg>
+              <span class="spinner" id="emblem-spinner" hidden></span>
+            </div>
+            <span class="status-pill" id="status-pill">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-badge"></span>
+            </span>
+          </div>
+        </div>
+
+        <div class="card-body">
+          <h1 class="title" id="title"></h1>
+          <p class="desc" id="desc"></p>
+
+          <div class="safe-strip" id="safe-strip" data-kind="safe">
+            <svg
+              id="strip-icon-safe"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z" />
+              <polyline points="9 12.2 11.2 14.4 15.5 9.8" />
+            </svg>
+            <svg
+              id="strip-icon-caution"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              hidden
+            >
+              <circle cx="12" cy="12" r="9" />
+              <line x1="12" y1="8" x2="12" y2="12.5" />
+              <circle cx="12" cy="16" r="0.7" fill="currentColor" />
+            </svg>
+            <span id="safe-strip-text" data-t="dataSafeLabel"></span>
+          </div>
+
+          <div class="progress-strip" id="progress-strip" hidden>
+            <div class="progress-row" role="status" aria-live="polite">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="progress-label"></span>
+            </div>
+            <div class="progress-track" aria-hidden="true">
+              <span class="progress-bar"></span>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <div class="action-primary-group">
+              <button class="cta-primary" id="retry-btn" type="button">
+                <span
+                  class="spinner"
+                  id="retry-spinner"
+                  aria-hidden="true"
+                  hidden
+                ></span>
+                <span id="retry-label"></span>
+                <span class="keycap" id="retry-keycap" aria-hidden="true"
+                  >↵</span
+                >
+              </button>
+              <button
+                class="cta-secondary"
+                id="replan-setup-btn"
+                type="button"
+                data-t="setUpAgain"
+                hidden
+              ></button>
+            </div>
+
+            <button
+              class="disclosure-btn"
+              id="disclosure-btn"
+              type="button"
+              aria-expanded="false"
+              aria-controls="diag-drawer"
+            >
+              <span id="disclosure-label"></span>
+              <svg
+                class="chev"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="disclosure-wrap" id="disclosure" data-open="false">
+          <div class="drawer" id="diag-drawer" inert>
+            <div class="drawer-inner">
+              <div class="diag-panel">
+                <div class="diag-head">
+                  <span class="diag-title" data-t="diagnosticsHeading"></span>
+                  <button
+                    class="mini-btn mini-btn-copy"
+                    id="copy-btn"
+                    type="button"
+                    data-t="copyDiagnostics"
+                  ></button>
+                </div>
+
+                <div class="diag-grid">
+                  <div class="diag-kv">
+                    <span class="diag-k" data-t="diagnosticsLabelStage"></span>
+                    <span class="diag-v" id="kv-stage"></span>
+                  </div>
+                  <div class="diag-kv">
+                    <span
+                      class="diag-k"
+                      data-t="diagnosticsLabelSubstep"
+                    ></span>
+                    <span class="diag-v" id="kv-substep"></span>
+                  </div>
+                  <div class="diag-kv">
+                    <span
+                      class="diag-k"
+                      data-t="diagnosticsLabelElapsed"
+                    ></span>
+                    <span class="diag-v" id="kv-elapsed"></span>
+                  </div>
+                  <div class="diag-kv">
+                    <span
+                      class="diag-k"
+                      data-t="diagnosticsLabelAttempt"
+                    ></span>
+                    <span class="diag-v" id="kv-attempt"></span>
+                  </div>
+                  <div class="diag-kv">
+                    <span
+                      class="diag-k"
+                      data-t="diagnosticsLabelErrorCode"
+                    ></span>
+                    <span class="diag-v" id="kv-code"></span>
+                  </div>
+                  <div class="diag-kv">
+                    <span
+                      class="diag-k"
+                      data-t="diagnosticsLabelTimestamp"
+                    ></span>
+                    <span class="diag-v" id="kv-timestamp"></span>
+                  </div>
+                </div>
+
+                <pre class="diag-pre" id="diag-pre"></pre>
+
+                <div class="diag-footer">
+                  <div class="diag-links">
+                    <button
+                      class="mini-btn"
+                      id="logs-btn"
+                      type="button"
+                      data-t="openLogs"
+                    ></button>
+                    <button
+                      class="mini-btn"
+                      id="save-btn"
+                      type="button"
+                      data-t="saveDiagnostics"
+                    ></button>
+                    <button
+                      class="mini-btn"
+                      id="send-btn"
+                      type="button"
+                      data-t="sendDiagnostics"
+                      hidden
+                    ></button>
+                  </div>
+                  <button
+                    class="mini-btn danger"
+                    id="reset-btn"
+                    type="button"
+                    data-t="setUpAgain"
+                  ></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <form id="action-form" method="post" hidden></form>
+    </main>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <div class="backdrop" id="reset-backdrop" role="presentation">
+      <div
+        class="dialog"
+        id="reset-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="reset-dlg-title"
+        aria-describedby="reset-dlg-body"
+      >
+        <div class="dlg-h">
+          <div>
+            <b id="reset-dlg-title" data-t="resetConfirmTitle"></b>
+            <span data-t="resetConfirmSubtitle"></span>
+          </div>
+          <button
+            class="dlg-x"
+            id="reset-close"
+            type="button"
+            data-t-aria-label="closeDialog"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
+        <div class="dlg-bd">
+          <p id="reset-dlg-body" data-t="resetConfirmBody"></p>
+        </div>
+        <div class="dlg-ft">
+          <button
+            class="dlg-btn"
+            id="reset-cancel"
+            type="button"
+            data-t="cancel"
+          ></button>
+          <button
+            class="dlg-btn dlg-btn-danger"
+            id="reset-confirm"
+            type="button"
+            data-t="resetConfirmAction"
+          ></button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const recoveryToken =
+        document
+          .querySelector('meta[name="linger-recovery-token"]')
+          ?.getAttribute("content") ?? "";
+
+      const readInitialState = () => {
+        const el = $("linger-recovery-state");
+        if (!el || !el.textContent) return null;
+        try {
+          return JSON.parse(el.textContent);
+        } catch {
+          return null;
+        }
+      };
+
+      const postAction = (url, fields = {}) => {
+        const form = $("action-form");
+        if (!form) return;
+        form.method = "post";
+        form.action = url;
+        form.replaceChildren();
+        const entries = {
+          ...fields,
+          ...(recoveryToken ? { token: recoveryToken } : {}),
+        };
+        for (const [name, value] of Object.entries(entries)) {
+          const input = document.createElement("input");
+          input.type = "hidden";
+          input.name = name;
+          input.value = String(value);
+          form.appendChild(input);
+        }
+        form.submit();
+      };
+
+      let currentState = readInitialState() ?? {
+        phase: "failed",
+        reason: "timeout",
+        attempt: 1,
+        maxAutoAttempts: 3,
+        canSendDiagnostics: false,
+        diagnostics: {
+          attempt: 1,
+          maxAutoAttempts: 3,
+          timestampIso: "",
+        },
+        diagnosticsText: "",
+      };
+
+      let retryLocked = false;
+      let awaitingRetryAck = false;
+      let retryPendingBaseRevision = null;
+      let nextSyncSeq = 0;
+      let activeSyncSeq = null;
+      let lastAuthoritativeRevision =
+        typeof currentState?.revision === "number" ? currentState.revision : 0;
+      let retryUnlockTimer;
+      let syncFallbackTimer;
+      let countdownTimer;
+      let toastTimer;
+
+      const isBusyState = (state = currentState) => {
+        const phase = state?.phase ?? "failed";
+        return (
+          phase === "starting" ||
+          phase === "auto-retrying" ||
+          phase === "retrying"
+        );
+      };
+
+      const showToast = (message) => {
+        const el = $("toast");
+        el.textContent = message;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+      };
+
+      const clearCountdown = () => {
+        if (countdownTimer !== undefined) {
+          clearInterval(countdownTimer);
+          countdownTimer = undefined;
+        }
+      };
+
+      const clearRetryUnlock = () => {
+        if (retryUnlockTimer !== undefined) {
+          clearTimeout(retryUnlockTimer);
+          retryUnlockTimer = undefined;
+        }
+      };
+
+      const clearSyncFallback = () => {
+        if (syncFallbackTimer !== undefined) {
+          clearTimeout(syncFallbackTimer);
+          syncFallbackTimer = undefined;
+        }
+      };
+
+      const setDisclosureOpen = (open) => {
+        $("disclosure").dataset.open = open ? "true" : "false";
+        $("disclosure-btn").setAttribute("aria-expanded", String(open));
+        $("disclosure-label").textContent = open
+          ? t("diagnosticsToggleHide")
+          : t("diagnosticsToggleShow");
+        const drawer = $("diag-drawer");
+        drawer.inert = !open;
+        if (open) drawer.removeAttribute("inert");
+        else drawer.setAttribute("inert", "");
+      };
+
+      const renderState = (state, options = {}) => {
+        if (!state || typeof state !== "object") return;
+        if (options.authoritative === true) {
+          const incomingRevision =
+            typeof state.revision === "number" &&
+            Number.isFinite(state.revision)
+              ? state.revision
+              : undefined;
+          if (
+            incomingRevision !== undefined &&
+            incomingRevision < lastAuthoritativeRevision
+          ) {
+            return;
+          }
+          if (awaitingRetryAck && retryPendingBaseRevision !== null) {
+            const matchesActiveSync =
+              state.syncAck === true &&
+              activeSyncSeq !== null &&
+              (state.syncSeq === undefined || state.syncSeq === activeSyncSeq);
+            const isNewerRevision =
+              incomingRevision !== undefined &&
+              incomingRevision > retryPendingBaseRevision;
+            if (
+              !matchesActiveSync &&
+              !isNewerRevision &&
+              incomingRevision !== undefined
+            ) {
+              return;
+            }
+          }
+          if (incomingRevision !== undefined) {
+            lastAuthoritativeRevision = incomingRevision;
+          }
+        }
+        currentState = state;
+        clearCountdown();
+
+        const phase = state.phase ?? "failed";
+        const reason = state.reason ?? "timeout";
+        const busy = isBusyState(state);
+
+        if (options.authoritative === true) {
+          awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
+          clearRetryUnlock();
+          clearSyncFallback();
+          if (!busy) retryLocked = false;
+        } else if (!busy) {
+          awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
+          retryLocked = false;
+          clearRetryUnlock();
+          clearSyncFallback();
+        }
+
+        const card = $("card");
+        card.dataset.phase = phase;
+        const tone = busy
+          ? "progress"
+          : phase === "exhausted" ||
+              reason === "service-error" ||
+              reason === "manual-recovery"
+            ? "danger"
+            : "warn";
+        card.dataset.tone = tone;
+
+        $("emblem-clock").toggleAttribute("hidden", tone !== "warn");
+        $("emblem-alert").toggleAttribute("hidden", tone !== "danger");
+        $("emblem-spinner").toggleAttribute("hidden", tone !== "progress");
+
+        const badgeKey =
+          phase === "starting"
+            ? "statusBadgeStarting"
+            : phase === "auto-retrying"
+              ? "statusBadgeAutoRetrying"
+              : phase === "retrying"
+                ? "statusBadgeRetrying"
+                : phase === "exhausted"
+                  ? "statusBadgeExhausted"
+                  : reason === "manual-recovery"
+                    ? "statusBadgeManualRecovery"
+                    : reason === "replan-required"
+                      ? "statusBadgeReplanRequired"
+                      : reason === "interrupted"
+                        ? "statusBadgeInterrupted"
+                        : reason === "timeout"
+                          ? "statusBadgeTimeout"
+                          : "statusBadgeFailed";
+        $("status-badge").textContent = t(badgeKey);
+
+        const titleKey =
+          phase === "starting"
+            ? "titleStarting"
+            : phase === "auto-retrying"
+              ? "titleAutoRetrying"
+              : phase === "retrying"
+                ? "titleRetrying"
+                : phase === "exhausted"
+                  ? "titleExhausted"
+                  : reason === "manual-recovery"
+                    ? "titleManualRecovery"
+                    : reason === "replan-required"
+                      ? "titleReplanRequired"
+                      : reason === "interrupted"
+                        ? "titleInterrupted"
+                        : reason === "timeout"
+                          ? "titleTimeout"
+                          : "titleFailed";
+        $("title").textContent = t(titleKey);
+
+        const attempt = Number(state.attempt) || 1;
+        const maxAuto = Number(state.maxAutoAttempts) || 3;
+        if (phase === "auto-retrying") {
+          $("desc").textContent = t("descriptionAutoRetrying", {
+            attempt,
+            maxAutoAttempts: maxAuto,
+          });
+        } else {
+          const descKey =
+            phase === "starting"
+              ? "descriptionStarting"
+              : phase === "retrying"
+                ? "descriptionRetrying"
+                : phase === "exhausted"
+                  ? "descriptionExhausted"
+                  : reason === "manual-recovery"
+                    ? "descriptionManualRecovery"
+                    : reason === "replan-required"
+                      ? "descriptionReplanRequired"
+                      : reason === "interrupted"
+                        ? "descriptionInterrupted"
+                        : reason === "timeout"
+                          ? "descriptionTimeout"
+                          : "descriptionFailed";
+          $("desc").textContent = t(descKey);
+        }
+
+        const safeStrip = $("safe-strip");
+        const stripKind =
+          reason === "manual-recovery"
+            ? "caution"
+            : reason === "replan-required"
+              ? "advisory"
+              : "safe";
+        safeStrip.dataset.kind = stripKind;
+        $("strip-icon-safe").toggleAttribute("hidden", stripKind !== "safe");
+        $("strip-icon-caution").toggleAttribute("hidden", stripKind === "safe");
+        $("safe-strip-text").textContent =
+          reason === "manual-recovery"
+            ? t("manualRecoveryNoticeLabel")
+            : reason === "replan-required"
+              ? t("replanNoticeLabel")
+              : t("dataSafeLabel");
+
+        const progressStrip = $("progress-strip");
+        progressStrip.hidden = !busy;
+        if (phase === "auto-retrying") {
+          let remainingSec = Math.max(
+            1,
+            Math.ceil((Number(state.nextRetryDelayMs) || 2000) / 1000),
+          );
+          const updateCountdown = () => {
+            $("progress-label").textContent = t("progressAutoRetryCountdown", {
+              seconds: remainingSec,
+            });
+          };
+          updateCountdown();
+          countdownTimer = setInterval(() => {
+            remainingSec = Math.max(1, remainingSec - 1);
+            updateCountdown();
+          }, 1000);
+        } else if (phase === "retrying") {
+          $("progress-label").textContent = t("progressRestartingNow");
+        } else if (phase === "starting") {
+          $("progress-label").textContent = t("progressStartingNow");
+        }
+
+        const retryBtn = $("retry-btn");
+        const isDisabled = busy || retryLocked;
+        retryBtn.disabled = isDisabled;
+        retryBtn.setAttribute("aria-busy", String(isDisabled));
+        $("retry-spinner").hidden = !isDisabled;
+        $("retry-keycap").hidden = isDisabled;
+        $("retry-label").textContent = isDisabled
+          ? t("retryButtonBusy")
+          : t("retryButton");
+
+        const resetDisabled = busy || retryLocked;
+        const resetBtn = $("reset-btn");
+        resetBtn.disabled = resetDisabled;
+        resetBtn.setAttribute("aria-disabled", String(resetDisabled));
+        $("reset-confirm").disabled = resetDisabled;
+        const replanSetupBtn = $("replan-setup-btn");
+        replanSetupBtn.hidden = reason !== "replan-required";
+        replanSetupBtn.disabled = resetDisabled;
+        if (resetDisabled) closeResetModal(false);
+
+        const diag = state.diagnostics ?? {};
+        const unknown = t("diagnosticsValueUnknown");
+        $("kv-stage").textContent = diag.stage || unknown;
+        $("kv-substep").textContent = diag.substep || unknown;
+        const elapsedValue =
+          typeof diag.elapsedMs === "number"
+            ? diag.elapsedMs
+            : typeof diag.totalMs === "number"
+              ? diag.totalMs
+              : undefined;
+        $("kv-elapsed").textContent =
+          elapsedValue !== undefined
+            ? t("diagnosticsElapsedMs", { ms: elapsedValue })
+            : unknown;
+        $("kv-attempt").textContent = t("diagnosticsAttemptRatio", {
+          attempt: Number(diag.attempt) || attempt,
+          max: Number(diag.maxAutoAttempts) || maxAuto,
+        });
+        $("kv-code").textContent = diag.causeCode || diag.errorCode || unknown;
+        $("kv-timestamp").textContent = diag.timestampIso || unknown;
+        $("diag-pre").textContent = state.diagnosticsText || "";
+        $("send-btn").hidden = state.canSendDiagnostics !== true;
+      };
+
+      const reconcileUnacknowledgedRetry = () => {
+        if (!awaitingRetryAck) return;
+        // Request main-process authoritative state push via the same CSRF-protected
+        // POST form transport used by recovery actions (works on Electron app://
+        // schemes without requiring supportFetchAPI).
+        activeSyncSeq = ++nextSyncSeq;
+        postAction("app://shell/startup-recovery/sync", {
+          syncSeq: String(activeSyncSeq),
+        });
+        clearSyncFallback();
+        syncFallbackTimer = setTimeout(() => {
+          syncFallbackTimer = undefined;
+          if (!awaitingRetryAck) return;
+          awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
+          retryLocked = false;
+          if (currentState?.phase === "retrying") {
+            renderState({ ...currentState, phase: "failed" });
+          }
+        }, 5_000);
+      };
+
+      const triggerRetry = () => {
+        if (retryLocked || isBusyState(currentState)) {
+          return;
+        }
+        retryLocked = true;
+        awaitingRetryAck = true;
+        retryPendingBaseRevision = lastAuthoritativeRevision;
+        activeSyncSeq = null;
+        renderState({
+          ...currentState,
+          phase: "retrying",
+        });
+        // Safety fallback only when the main process never acknowledges the
+        // retry POST; cleared immediately once main pushes any state update.
+        clearRetryUnlock();
+        clearSyncFallback();
+        retryUnlockTimer = setTimeout(() => {
+          retryUnlockTimer = undefined;
+          reconcileUnacknowledgedRetry();
+        }, 60_000);
+        postAction("app://shell/startup-recovery/retry");
+      };
+
+      const copyDiagnostics = async () => {
+        const text = $("diag-pre").textContent ?? "";
+        if (!text) return;
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch {}
+        }
+        if (!copied) {
+          const area = document.createElement("textarea");
+          area.value = text;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.left = "-9999px";
+          document.body.appendChild(area);
+          area.select();
+          try {
+            copied = document.execCommand("copy");
+          } catch {
+            copied = false;
+          }
+          area.remove();
+        }
+        if (!copied && recoveryToken) {
+          postAction("app://shell/startup-recovery/copy-diagnostics");
+          copied = true;
+        }
+        showToast(
+          copied ? t("copyDiagnosticsSuccess") : t("copyDiagnosticsFailed"),
+        );
+      };
+
+      const openResetModal = () => {
+        if (retryLocked || isBusyState(currentState)) return;
+        const stage = $("stage");
+        stage.inert = true;
+        stage.setAttribute("inert", "");
+        stage.setAttribute("aria-hidden", "true");
+        $("reset-backdrop").classList.add("open");
+        $("reset-cancel").focus();
+      };
+
+      const closeResetModal = (restoreFocus = true) => {
+        if (!$("reset-backdrop").classList.contains("open")) return;
+        $("reset-backdrop").classList.remove("open");
+        const stage = $("stage");
+        stage.inert = false;
+        stage.removeAttribute("inert");
+        stage.removeAttribute("aria-hidden");
+        if (restoreFocus) $("reset-btn").focus();
+      };
+
+      $("retry-btn").addEventListener("click", triggerRetry);
+      $("replan-setup-btn").addEventListener("click", openResetModal);
+      $("disclosure-btn").addEventListener("click", () => {
+        setDisclosureOpen($("disclosure").dataset.open !== "true");
+      });
+      $("copy-btn").addEventListener("click", () => void copyDiagnostics());
+      $("logs-btn").addEventListener("click", () => {
+        postAction("app://shell/startup-recovery/logs");
+      });
+      $("save-btn").addEventListener("click", () => {
+        postAction("app://shell/startup-recovery/diagnostics");
+      });
+      $("send-btn").addEventListener("click", () => {
+        postAction("app://shell/startup-recovery/send");
+      });
+      $("reset-btn").addEventListener("click", openResetModal);
+      $("reset-close").addEventListener("click", () => closeResetModal(true));
+      $("reset-cancel").addEventListener("click", () => closeResetModal(true));
+      $("reset-backdrop").addEventListener("click", (event) => {
+        if (event.target === $("reset-backdrop")) closeResetModal(true);
+      });
+      $("reset-confirm").addEventListener("click", () => {
+        if (retryLocked || isBusyState(currentState)) {
+          closeResetModal(false);
+          return;
+        }
+        closeResetModal(false);
+        postAction("app://shell/startup-recovery/reset");
+      });
+
+      window.addEventListener("keydown", (event) => {
+        if (event.isComposing) return;
+        if ($("reset-backdrop").classList.contains("open")) {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            closeResetModal(true);
+          }
+          return;
+        }
+        if (
+          event.key === "Enter" &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey
+        ) {
+          const target = event.target;
+          const isButton =
+            target instanceof HTMLElement && target.tagName === "BUTTON";
+          if (!isButton) {
+            event.preventDefault();
+            triggerRetry();
+          }
+        }
+      });
+
+      window.__lingerUpdateColdStartRecovery = (nextState) => {
+        renderState(nextState, { authoritative: true });
+      };
+      window.__lingerSetColdStartTheme = (nextTheme) => {
+        if (
+          nextTheme === "light" ||
+          nextTheme === "dark" ||
+          nextTheme === "black"
+        ) {
+          document.documentElement.setAttribute("data-theme", nextTheme);
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+        }
+      };
+
+      setDisclosureOpen(false);
+      renderState(currentState);
+    </script>
+  </body>
+</html>

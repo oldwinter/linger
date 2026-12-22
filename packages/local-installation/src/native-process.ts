@@ -69,6 +69,8 @@ export interface NativeProcessState {
   running: boolean;
   pid?: number;
   releaseVersion?: string;
+  /** True only when `startNativeProcess` launched a new lease in this call. */
+  launched?: boolean;
 }
 const leaseKey = "LINGER_NATIVE_PROCESS_LEASE";
 /**
@@ -125,11 +127,80 @@ function validSupervisorIdentity(
     /^[a-f0-9]{64}$/.test(candidate.digest)
   );
 }
+interface InspectDeadline {
+  readonly startedAt: number;
+  readonly timeoutMs: number;
+  readonly deadline: number;
+  readonly signal?: AbortSignal;
+}
+
+function buildInspectDeadline(options?: {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): InspectDeadline | undefined {
+  if (!options) return undefined;
+  if (options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)) {
+    const timeoutMs = Math.max(1, Math.floor(options.timeoutMs));
+    const startedAt = performance.now();
+    return {
+      startedAt,
+      timeoutMs,
+      deadline: startedAt + timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+    };
+  }
+  if (options.signal) {
+    return {
+      startedAt: performance.now(),
+      timeoutMs: Number.POSITIVE_INFINITY,
+      deadline: Number.POSITIVE_INFINITY,
+      signal: options.signal,
+    };
+  }
+  return undefined;
+}
+
+function checkInspectBudget(
+  budget: InspectDeadline | undefined,
+  substep: string,
+): { timeoutMs?: number; signal?: AbortSignal } | undefined {
+  if (!budget) return undefined;
+  budget.signal?.throwIfAborted();
+  if (!Number.isFinite(budget.deadline)) {
+    return budget.signal ? { signal: budget.signal } : undefined;
+  }
+  const now = performance.now();
+  const remainingMs = Math.floor(budget.deadline - now);
+  if (remainingMs <= 0) {
+    const elapsedMs = Math.max(0, Math.round(now - budget.startedAt));
+    throw Object.assign(
+      new Error(
+        `Native process identity inspection timed out (${substep}, ${elapsedMs}ms / ${budget.timeoutMs}ms).`,
+      ),
+      {
+        code: "COMMAND_TIMEOUT" as const,
+        substep,
+        commandName: "ps",
+        elapsedMs,
+        timeoutMs: budget.timeoutMs,
+        retryable: true,
+      },
+    );
+  }
+  return {
+    timeoutMs: remainingMs,
+    ...(budget.signal ? { signal: budget.signal } : {}),
+  };
+}
+
 async function stored(
   root: string,
   name: NativeService,
+  budget?: InspectDeadline,
 ): Promise<Lease | undefined> {
+  checkInspectBudget(budget, "native_process_identity_record");
   const text = await readPrivate(paths(root, name).record);
+  checkInspectBudget(budget, "native_process_identity_record");
   if (text === undefined) return;
   if (text.trim().length === 0) {
     throw new Error("Invalid native process identity record");
@@ -151,7 +222,7 @@ async function stored(
   )
     throw new Error("Invalid native process identity record");
   if (process.platform === "darwin" && !darwinBirthInCLocale(record.birth))
-    return adoptLegacyDarwinBirth(root, name, record);
+    return adoptLegacyDarwinBirth(root, name, record, budget);
   return record;
 }
 /**
@@ -166,17 +237,36 @@ async function adoptLegacyDarwinBirth(
   root: string,
   name: NativeService,
   record: Lease,
+  budget?: InspectDeadline,
 ): Promise<Lease> {
-  const current = await observed(record.pid, record.lease);
+  const cLocaleOptions = checkInspectBudget(
+    budget,
+    "native_process_identity_birth",
+  );
+  const current = await observed(
+    record.pid,
+    record.lease,
+    true,
+    "c",
+    cLocaleOptions,
+  );
+  if (!current) return record;
+  const legacyOptions = checkInspectBudget(
+    budget,
+    "native_process_identity_legacy_birth",
+  );
   if (
-    !current ||
-    (await legacyDarwinIdentity(record.pid, record.lease)) !== record.birth
+    (await legacyDarwinIdentity(record.pid, record.lease, legacyOptions)) !==
+    record.birth
   )
     return record;
+  budget?.signal?.throwIfAborted();
   const converted = { ...record, birth: current };
   await atomicPrivate(paths(root, name).record, JSON.stringify(converted));
   return converted;
 }
+const POSIX_PS_INSPECT_TIMEOUT_MS = 15_000;
+
 async function stillLive(pid: number): Promise<boolean> {
   try {
     if (process.platform === "win32") {
@@ -188,7 +278,10 @@ async function stillLive(pid: number): Promise<boolean> {
       const state = await runProcess(
         "/bin/ps",
         ["-p", String(pid), "-o", "stat="],
-        { timeoutMs: 5_000 },
+        {
+          timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+          stepName: "native_process_pid_state",
+        },
       );
       if (state.code === 0 && state.stdout.trim().startsWith("Z")) return false;
     }
@@ -211,7 +304,10 @@ async function stillLive(pid: number): Promise<boolean> {
         const ownerResult = await runProcess(
           "/bin/ps",
           ["-p", String(pid), "-o", "uid="],
-          { timeoutMs: 5_000 },
+          {
+            timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+            stepName: "native_process_pid_owner",
+          },
         );
         if (ownerResult.code === 1) return false;
         if (ownerResult.code !== 0)
@@ -243,7 +339,8 @@ async function groupLive(group: number): Promise<boolean> {
     "/bin/ps",
     ["-axo", "pid=,uid=,pgid=,stat="],
     {
-      timeoutMs: 5_000,
+      timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+      stepName: "native_process_group_live",
     },
   );
   if (result.code !== 0)
@@ -280,19 +377,29 @@ function recordedTree(
  * earlier release may never exit on its own; counting it as running kept
  * every start waiting for a service that was gone.
  */
-async function serving(record: Lease): Promise<boolean> {
+async function serving(
+  record: Lease,
+  budget?: InspectDeadline,
+): Promise<boolean> {
+  const options = checkInspectBudget(budget, "native_process_identity_birth");
   if (process.platform !== "win32")
-    return (await observed(record.pid, record.lease)) === record.birth;
+    return (
+      (await observed(record.pid, record.lease, true, "c", options)) ===
+      record.birth
+    );
   return recordedTree(await windowsProcesses(), record).length > 1;
 }
 export async function inspectNativeProcess(
   root: string,
   name: NativeService,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<NativeProcessState> {
-  const record = await stored(root, name);
+  const budget = buildInspectDeadline(options);
+  checkInspectBudget(budget, "native_process_identity_record");
+  const record = await stored(root, name, budget);
   if (!record) return { running: false };
   return {
-    running: await serving(record),
+    running: await serving(record, budget),
     pid: record.pid,
     ...(record.releaseVersion ? { releaseVersion: record.releaseVersion } : {}),
   };
@@ -528,6 +635,11 @@ export async function startNativeProcess(
      * belongs to the target release.
      */
     releaseVersion?: string;
+    /**
+     * Invoked only after a brand-new lease is spawned and persisted so callers
+     * record rollback targets strictly for processes launched in this run.
+     */
+    onStarted?: () => void;
   },
 ): Promise<NativeProcessState> {
   options.signal?.throwIfAborted();
@@ -549,6 +661,7 @@ export async function startNativeProcess(
       return {
         running: true,
         pid: existing.pid,
+        launched: false,
         ...(existing.releaseVersion
           ? { releaseVersion: existing.releaseVersion }
           : {}),
@@ -667,10 +780,20 @@ export async function startNativeProcess(
               ? options.signal.reason
               : new DOMException("Interrupted", "AbortError"),
           );
+        const supervisorStartedAt = Date.now();
         const timer = setTimeout(
           () =>
             finish(
-              new Error(`Native ${options.name} supervisor start timed out.`),
+              Object.assign(
+                new Error(`Native ${options.name} supervisor start timed out.`),
+                {
+                  code: "COMMAND_TIMEOUT",
+                  substep: `native_supervisor_${options.name}`,
+                  commandName: options.name,
+                  elapsedMs: Math.max(0, Date.now() - supervisorStartedAt),
+                  timeoutMs: SUPERVISOR_READY_MS,
+                },
+              ),
             ),
           SUPERVISOR_READY_MS,
         );
@@ -706,6 +829,7 @@ export async function startNativeProcess(
       disconnectChild(child);
       child.unref();
       childPid = child.pid;
+      options.onStarted?.();
     } catch (error) {
       // A failed record write or aborted startup must not leave an unmanageable
       // owned group behind; request stop first so a restarting supervisor does
@@ -773,6 +897,7 @@ export async function startNativeProcess(
   return {
     running: true,
     pid: childPid,
+    launched: true,
     ...(options.releaseVersion
       ? { releaseVersion: options.releaseVersion }
       : {}),
@@ -1851,7 +1976,8 @@ async function ownCommands(): Promise<Array<{ pid: number; command: string }>> {
     return listed.filter((entry) => entry !== undefined);
   }
   const result = await runProcess("/bin/ps", ["-axo", "pid=,uid=,command="], {
-    timeoutMs: 5_000,
+    timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+    stepName: "native_process_list_commands",
   });
   if (result.code !== 0)
     throw new Error("Native processes could not be enumerated.");

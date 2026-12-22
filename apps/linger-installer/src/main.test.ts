@@ -943,3 +943,143 @@ it("supports --help and -h and names unrecognized options or subcommands", async
     vi.resetModules();
   }
 });
+
+it("builds structured timeout failure JSON and sanitized resume.log outcome line for top-level CLI exceptions (#1993)", async () => {
+  const { buildResumeFailureOutcome, formatResumeOutcomeLogLine } =
+    await import("./main.js");
+
+  const timeoutErr = Object.assign(
+    new Error(
+      "Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+    ),
+    {
+      code: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 15_004,
+      timeoutMs: 15_000,
+    },
+  );
+  const timeoutOutcome = buildResumeFailureOutcome(timeoutErr);
+  expect(timeoutOutcome).toEqual({
+    code: 1,
+    state: "failed",
+    message:
+      "Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+    details: {
+      code: "COMMAND_TIMEOUT",
+      causeCode: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 15_004,
+      timeoutMs: 15_000,
+      retryable: true,
+    },
+  });
+  expect(
+    formatResumeOutcomeLogLine({
+      ...timeoutOutcome,
+      details: { ...timeoutOutcome.details, stage: "services" },
+    }),
+  ).toBe(
+    "outcome code=1 state=failed (stage=services substep=postgres_isready elapsed_ms=15004 timeout_ms=15000 cause=COMMAND_TIMEOUT): Command timed out during postgres_isready after 15004ms (limit 15000ms)",
+  );
+
+  const genericOutcome = buildResumeFailureOutcome(
+    new Error("unexpected resume failure"),
+  );
+  expect(genericOutcome).toEqual({
+    code: 1,
+    state: "failed",
+    message: "unexpected resume failure",
+    details: undefined,
+  });
+  expect(formatResumeOutcomeLogLine(genericOutcome)).toBe(
+    "outcome code=1 state=failed: unexpected resume failure",
+  );
+});
+
+it("emits structured timeout failure JSON, writes resume.log metadata, and exits 1 through the real --resume CLI entry (#1993 R2)", async () => {
+  const home = createTempDir("installer-resume-cli-timeout-");
+  const migrate = vi.fn().mockResolvedValue([]);
+  const timeoutError = Object.assign(
+    new Error(
+      "Native PostgreSQL did not become ready within 120s (pg_isready timed out); inspect its instance log.",
+    ),
+    {
+      code: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 120_004,
+      timeoutMs: 120_000,
+    },
+  );
+  vi.doMock("@linger/local-installation/legacy-migration", () => ({
+    migrateLegacyInstallation: migrate,
+  }));
+  vi.doMock("./server/resume.js", () => ({
+    resumeSourceInstance: vi.fn(
+      async (opts: { log?: (message: string) => void }) => {
+        opts.log?.("Starting private PostgreSQL and applying migrations…\n");
+        throw timeoutError;
+      },
+    ),
+  }));
+  const argv = process.argv;
+  const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const exit = vi
+    .spyOn(process, "exit")
+    .mockImplementation((() => undefined) as never);
+  try {
+    process.argv = [
+      process.execPath,
+      fileURLToPath(new URL("./main.ts", import.meta.url)),
+      "--home",
+      home,
+      "--source-repo",
+      "resume-repo",
+      "--instance",
+      "desktop",
+      "--external-computer",
+      "--resume",
+    ];
+    vi.resetModules();
+    await import("./main.js");
+    const line = stdout.mock.calls.at(-1)?.[0];
+    expect(typeof line).toBe("string");
+    expect(JSON.parse(String(line))).toMatchObject({
+      code: 1,
+      state: "failed",
+      details: {
+        code: "COMMAND_TIMEOUT",
+        causeCode: "COMMAND_TIMEOUT",
+        substep: "postgres_isready",
+        commandName: "pg_isready",
+        elapsedMs: 120_004,
+        timeoutMs: 120_000,
+        retryable: true,
+      },
+    });
+    const resumeLog = readFileSync(
+      path.join(home, "installer", "resume.log"),
+      "utf8",
+    );
+    expect(resumeLog).toContain(
+      "outcome code=1 state=failed (substep=postgres_isready elapsed_ms=120004 timeout_ms=120000 cause=COMMAND_TIMEOUT):",
+    );
+    const done = stdout.mock.calls.at(-1)?.[1] as unknown;
+    expect(typeof done).toBe("function");
+    if (typeof done === "function") done();
+    expect(exit).toHaveBeenCalledWith(1);
+  } finally {
+    process.argv = argv;
+    stdout.mockRestore();
+    stderr.mockRestore();
+    exit.mockRestore();
+    vi.doUnmock("@linger/local-installation/legacy-migration");
+    vi.doUnmock("./server/resume.js");
+    vi.resetModules();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

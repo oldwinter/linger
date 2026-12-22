@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { PassThrough } from "node:stream";
-import { runProcess } from "./process.js";
+import { extractCommandTimeoutInfo, runProcess } from "./process.js";
 it("executes argument arrays literally and preserves JSON output", async () => {
   const value = "$(touch /tmp/never-linger); a b";
   const result = await runProcess(process.execPath, [
@@ -308,3 +308,91 @@ gc.unref();`;
     }
   },
 );
+
+it("records sanitized substep and elapsed duration on stepName timeouts and extracts nested causes", async () => {
+  const err = await runProcess(
+    process.execPath,
+    ["-e", "setInterval(()=>{},1000)"],
+    {
+      timeoutMs: 40,
+      stepName: "postgres_isready",
+    },
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).toMatch(
+    /^Command timed out during postgres_isready after \d+ms \(limit 40ms\)$/,
+  );
+  expect(extractCommandTimeoutInfo(err)).toMatchObject({
+    code: "COMMAND_TIMEOUT",
+    substep: "postgres_isready",
+    timeoutMs: 40,
+  });
+
+  const wrapped = new Error("outer wrapper", { cause: err });
+  expect(extractCommandTimeoutInfo(wrapped)).toMatchObject({
+    code: "COMMAND_TIMEOUT",
+    substep: "postgres_isready",
+    timeoutMs: 40,
+  });
+});
+
+it("withInstanceLock supports clean reuse, rejects concurrent owner with INSTANCE_BUSY, and recovers after SIGKILL (#1993)", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { once } = await import("node:events");
+  const { withInstanceLock, instanceLockFile } = await import("./instance.js");
+
+  const root = await mkdtemp(path.join(tmpdir(), "linger-instance-lock-"));
+  const testInstance: import("./instance.js").Instance = {
+    schemaVersion: 1,
+    name: "lock-test",
+    mode: "source-native",
+    root,
+    project: "linger-lock-test",
+    origin: "http://127.0.0.1:4310",
+    port: 4310,
+    releaseDir: root,
+    computerConfig: path.join(root, "computer.json"),
+    computerExecutable: "linger-computer",
+  };
+  const acquire = () => withInstanceLock(testInstance, async () => "locked");
+  let holder: ReturnType<typeof spawn> | undefined;
+  try {
+    expect(await acquire()).toBe("locked");
+    expect(await acquire()).toBe("locked");
+
+    holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        'const db=new (require("node:sqlite").DatabaseSync)(process.argv[1]);db.exec("BEGIN EXCLUSIVE");console.log("held");setTimeout(()=>{},5000)',
+        instanceLockFile(root),
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    await Promise.race([
+      once(holder.stdout!, "data"),
+      once(holder, "exit").then(() => {
+        throw new Error("lock holder exited before acquiring lock");
+      }),
+    ]);
+
+    await expect(acquire()).rejects.toMatchObject({ code: "INSTANCE_BUSY" });
+
+    const exited = once(holder, "exit");
+    holder.kill("SIGKILL");
+    await exited;
+
+    expect(await acquire()).toBe("locked");
+  } finally {
+    if (holder && holder.exitCode === null && !holder.signalCode) {
+      holder.kill("SIGKILL");
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});

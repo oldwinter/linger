@@ -790,3 +790,59 @@ test("cold resume forwards daemonStateDirectory to the native engine", async () 
     }),
   );
 });
+
+test("cold resume preserves structured timeout substep metadata in failed outcome details (#1993)", async () => {
+  const run = vi.fn(async () => ({
+    code: 1,
+    state: "failed",
+    message:
+      "Command timed out during postgres_isready after 15004ms (limit 15000ms)\nData is retained. Retry the installation.",
+    details: {
+      code: "NATIVE_SOURCE_INSTALLATION_FAILED",
+      causeCode: "COMMAND_TIMEOUT",
+      stage: "services",
+      substep: "postgres_isready",
+      elapsedMs: 15_004,
+      timeoutMs: 15_000,
+      retryable: true,
+    },
+  }));
+  const outcome = await resumeSourceInstance(
+    {
+      home: "/tmp/linger-home",
+      sourceRepo: "/tmp/linger-repo",
+      instanceName: "desktop",
+      signal: AbortSignal.timeout(5_000),
+      log: () => undefined,
+    },
+    {
+      load: async () =>
+        ({
+          name: "desktop",
+          mode: "source-native",
+          root: "/tmp/linger-home/instances/desktop",
+          origin: "http://127.0.0.1:4173",
+          source: { repo: "/tmp/linger-repo" },
+        }) as never,
+      pending: async () => false,
+      supervisorsStale: async () => false,
+      retireManager: async () => false,
+      engines: {
+        "source-native": {
+          run,
+          probe: async () => [{ ready: false }],
+        },
+      },
+    },
+  );
+  expect(outcome.code).toBe(1);
+  expect(outcome.state).toBe("failed");
+  expect(outcome.details).toMatchObject({
+    causeCode: "COMMAND_TIMEOUT",
+    stage: "services",
+    substep: "postgres_isready",
+    elapsedMs: 15_004,
+    timeoutMs: 15_000,
+    retryable: true,
+  });
+});
