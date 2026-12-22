@@ -14,7 +14,10 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { usePendingDecisionSince } from "../../cards/use-pending-decision-since";
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
 import { RuntimeFailureDiagnosticsDetails } from "../../runtime-status/failure-diagnostics-card";
-import { FailureDiagnosticsPackageButton } from "../../runtime-status/failure-diagnostics-package";
+import {
+  type FailureDiagnosticPackageMetadata,
+  FailureDiagnosticsPackageButton,
+} from "../../runtime-status/failure-diagnostics-package";
 import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
 import type { RuntimeActivityLifecycle } from "../../runtime-status/runtime-activity-path";
 import {
@@ -131,25 +134,53 @@ export function AgentLiveActivityPanelTab({
         : undefined,
     [compactionCount, liveUsage, runStatus?.created_at],
   );
-  const runMetadata = runStatus
-    ? {
-        agentDisplayName: runStatus.agent.display_name || actorName,
-        attemptCount: runStatus.attempt_count,
-        failedAt: runStatus.finished_at ?? runStatus.updated_at,
-        failure: runStatus.failure,
-        roomId: runStatus.room_id,
-        runId: runStatus.run_id,
-        stopReason: runStatus.stop_reason,
-        visibilityKind: runStatus.visibility_kind,
-        visibilityTitle: runStatus.visibility_title,
-      }
-    : runId
-      ? {
-          agentDisplayName: actorName,
-          roomId,
-          runId,
-        }
-      : undefined;
+  const hasRunStatus = Boolean(runStatus);
+  const runStatusAgentName = runStatus?.agent.display_name;
+  const runStatusAttemptCount = runStatus?.attempt_count;
+  const runStatusFailedAt = runStatus?.finished_at ?? runStatus?.updated_at;
+  const runStatusFailure = runStatus?.failure;
+  const runStatusRoomId = runStatus?.room_id;
+  const runStatusRunId = runStatus?.run_id;
+  const runStatusStopReason = runStatus?.stop_reason;
+  const runStatusVisibilityKind = runStatus?.visibility_kind;
+  const runStatusVisibilityTitle = runStatus?.visibility_title;
+  const runMetadata = useMemo<FailureDiagnosticPackageMetadata | undefined>(
+    () =>
+      hasRunStatus
+        ? {
+            agentDisplayName: runStatusAgentName || actorName,
+            attemptCount: runStatusAttemptCount,
+            failedAt: runStatusFailedAt,
+            failure: runStatusFailure,
+            roomId: runStatusRoomId,
+            runId: runStatusRunId,
+            stopReason: runStatusStopReason,
+            visibilityKind: runStatusVisibilityKind,
+            visibilityTitle: runStatusVisibilityTitle,
+          }
+        : runId
+          ? {
+              agentDisplayName: actorName,
+              roomId,
+              runId,
+            }
+          : undefined,
+    [
+      actorName,
+      hasRunStatus,
+      roomId,
+      runId,
+      runStatusAgentName,
+      runStatusAttemptCount,
+      runStatusFailedAt,
+      runStatusFailure,
+      runStatusRoomId,
+      runStatusRunId,
+      runStatusStopReason,
+      runStatusVisibilityKind,
+      runStatusVisibilityTitle,
+    ],
+  );
   const waitingForDecision =
     runStatus !== undefined &&
     isRunWaitingOnDecision(runStatus, events.items, waitingDecisionSince);

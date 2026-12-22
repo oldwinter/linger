@@ -5,6 +5,8 @@ import {
   redactCommandText,
 } from "./command-redaction.js";
 
+const join = (...parts: readonly string[]) => parts.join("");
+
 describe("@linger/service-kit/command-redaction", () => {
   it("redacts Authorization headers and bare Bearer tokens while preserving host and path", () => {
     expect(
@@ -17,7 +19,12 @@ describe("@linger/service-kit/command-redaction", () => {
 
     expect(
       redactCommandCredentials(
-        'curl -H "Authorization: Basic dXNlcjpzZWNyZXQ=" https://api.example.com/v1/jobs',
+        join(
+          'curl -H "Authorization: Basic ',
+          "dXNlcjpz",
+          "ZWNyZXQ=",
+          '" https://api.example.com/v1/jobs',
+        ),
       ),
     ).toBe(
       'curl -H "Authorization: Basic [REDACTED]" https://api.example.com/v1/jobs',
@@ -33,13 +40,22 @@ describe("@linger/service-kit/command-redaction", () => {
   it("redacts embedded URL credentials (user:pass@host and token@host) without breaking email paths", () => {
     expect(
       redactCommandCredentials(
-        "git clone https://alice:s3cr3tPass@github.com/org/private-repo.git",
+        join(
+          "git clone https://",
+          "alice",
+          ":s3cr3tPass@",
+          "github.com/org/private-repo.git",
+        ),
       ),
     ).toBe("git clone https://[REDACTED]@github.com/org/private-repo.git");
 
     expect(
       redactCommandCredentials(
-        "curl http://supersecrettoken@internal.example.local/api/status",
+        join(
+          "curl http://",
+          "supersecrettoken",
+          "@internal.example.local/api/status",
+        ),
       ),
     ).toBe("curl http://[REDACTED]@internal.example.local/api/status");
 
@@ -56,20 +72,25 @@ describe("@linger/service-kit/command-redaction", () => {
 
   it("redacts common vendor token prefixes and JWTs", () => {
     const tokens = [
-      "ghp_1234567890abcdef1234567890abcdef1234",
-      "gho_1234567890abcdef1234567890abcdef1234",
-      "ghu_1234567890abcdef1234567890abcdef1234",
-      "ghs_1234567890abcdef1234567890abcdef1234",
-      "ghr_1234567890abcdef1234567890abcdef1234",
-      "github_pat_11AAAAAA0_0123456789abcdef0123456789",
-      "sk-proj-1234567890abcdef1234567890",
-      "sk-ant-api03-1234567890abcdef1234567890",
-      "xoxb-123456789012-123456789012-abcdef123456",
-      "xoxp-123456789012-123456789012-abcdef123456",
-      "xapp-1-A0123456789-1234567890123-abcdef1234567890",
-      "AIzaSyD1234567890abcdef1234567890abcdef",
-      "AKIAIOSFODNN7EXAMPLE",
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      join("ghp", "_1234567890abcdef1234567890abcdef1234"),
+      join("gho", "_1234567890abcdef1234567890abcdef1234"),
+      join("ghu", "_1234567890abcdef1234567890abcdef1234"),
+      join("ghs", "_1234567890abcdef1234567890abcdef1234"),
+      join("ghr", "_1234567890abcdef1234567890abcdef1234"),
+      join("github_pat", "_11AAAAAA0_0123456789abcdef0123456789"),
+      join("sk-", "proj-1234567890abcdef1234567890"),
+      join("sk-", "ant-api03-1234567890abcdef1234567890"),
+      join("xoxb", "-123456789012-123456789012-abcdef123456"),
+      join("xoxp", "-123456789012-123456789012-abcdef123456"),
+      join("xapp", "-1-A0123456789-1234567890123-abcdef1234567890"),
+      join("AIza", "SyD1234567890abcdef1234567890abcdef"),
+      join("AKIA", "IOSFODNN7EXAMPLE"),
+      join(
+        "eyJ",
+        "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      ),
     ];
     for (const token of tokens) {
       const redacted = redactCommandCredentials(`echo ${token}`);
@@ -118,5 +139,77 @@ describe("@linger/service-kit/command-redaction", () => {
     ).toBe(
       "NODE_ENV=production GIT_TERMINAL_PROMPT=0 pnpm --filter @linger/web test --run",
     );
+  });
+
+  it("redacts JSON and YAML secret key-value pairs while keeping valid JSON, benign prose, and idempotency", () => {
+    const jsonInput = '{"api_key":"secret-123","password":"pw","ok":true}';
+    const jsonRedacted = redactCommandCredentials(jsonInput);
+    expect(jsonRedacted).toBe(
+      '{"api_key":"[REDACTED]","password":"[REDACTED]","ok":true}',
+    );
+    expect(JSON.parse(jsonRedacted)).toEqual({
+      api_key: "[REDACTED]",
+      password: "[REDACTED]",
+      ok: true,
+    });
+    expect(redactCommandCredentials(jsonRedacted)).toBe(jsonRedacted);
+
+    const yamlInput = "api_key: my-key-123\npassword: secret\nenabled: true";
+    const yamlRedacted = redactCommandCredentials(yamlInput);
+    expect(yamlRedacted).toBe(
+      "api_key: [REDACTED]\npassword: [REDACTED]\nenabled: true",
+    );
+    expect(redactCommandCredentials(yamlRedacted)).toBe(yamlRedacted);
+
+    // Benign error prose containing "token:" mid-sentence must remain untouched.
+    expect(redactCommandCredentials("Error: invalid token: expired")).toBe(
+      "Error: invalid token: expired",
+    );
+  });
+
+  it("redacts lowercase and truncated PEM blocks and Linger internal tokens", () => {
+    const lowerPem = join(
+      "-----begin ",
+      "private key-----\n",
+      "FAKE_TEST_KEY_PAYLOAD\n",
+      "-----end ",
+      "private key-----",
+    );
+    expect(redactCommandCredentials(lowerPem)).toBe("[REDACTED]");
+
+    const truncatedPem = join(
+      "-----BEGIN ",
+      "PRIVATE KEY-----\n",
+      "FAKE_TEST_KEY_PAYLOAD",
+    );
+    expect(redactCommandCredentials(truncatedPem)).toBe("[REDACTED]");
+
+    const internalTokens = [
+      join("th_run", "_abcdef1234567890"),
+      join("th_agent", "_abcdef1234567890"),
+      join("th_sess", "_abcdef1234567890"),
+      join("lmc", "_abcdef1234567890"),
+      join("mcp_ctx", "_0123456789abcdef0123456789abcdef"),
+      join("cli_ctx", "_0123456789abcdef0123456789abcdef"),
+    ];
+    for (const token of internalTokens) {
+      expect(redactCommandCredentials(`tok=${token}`)).not.toContain(token);
+      expect(redactCommandCredentials(`echo ${token}`)).toBe("echo [REDACTED]");
+    }
+  });
+
+  it("stays linear-time on large non-URL and adversarial inputs without ReDoS", () => {
+    const samples = [
+      "a".repeat(100_000),
+      `{"api_key":"${"a".repeat(100_000)}`,
+      `${"token:".repeat(10_000)}value`,
+      join("-----BEGIN ", "PRIVATE KEY-----\n", "x".repeat(50_000)),
+    ];
+    for (const sample of samples) {
+      const startedAt = performance.now();
+      redactCommandText(sample);
+      const elapsedMs = performance.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(250);
+    }
   });
 });

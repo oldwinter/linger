@@ -1,5 +1,7 @@
 import { Cancel01Icon, Download04Icon } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { redactCommandText } from "@linger/service-kit/command-redaction";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Icon } from "@/components/ui/icon";
 import type {
@@ -50,19 +52,8 @@ const DEFAULT_OPTIONS: FailureDiagnosticPackageOptions = {
   includeTimeline: true,
 };
 
-const SECRET_PATTERNS = [
-  /(Bearer\s+)[^\s]+/gi,
-  /(sk-|ghp_|github_pat_)[A-Za-z0-9_-]+/gi,
-  /([?&](?:access[_-]?token|token|api[_-]?key|password|secret)=)[^&#\s]+/gi,
-  /((?:["']?(?:access[_-]?token|token|api[_-]?key|password|secret)["']?\s*[:=]\s*["']?))[^"'\s,}]+/gi,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi,
-];
-
 export function redactDiagnosticText(value: string): string {
-  return SECRET_PATTERNS.reduce(
-    (current, pattern) => current.replace(pattern, "$1[REDACTED]"),
-    value,
-  );
+  return redactCommandText(value);
 }
 
 function contentText(
@@ -78,7 +69,7 @@ function contentText(
 }
 
 function activityLabel(kind: string, title: string): string {
-  return `${kind.replaceAll("_", " ")} · ${title}`;
+  return redactDiagnosticText(`${kind.replaceAll("_", " ")} · ${title}`);
 }
 
 /** Projects only committed public events into a diagnostic, preserving ordinal order. */
@@ -183,12 +174,11 @@ export function buildFailureDiagnosticTimeline(
   return rows;
 }
 
-export function buildFailureDiagnosticPackage(
-  records: readonly TeamHubRuntimePresentationEventRecord[],
+function buildFailureDiagnosticPackageFromTimeline(
+  timeline: readonly FailureDiagnosticTimelineRow[],
   metadata: FailureDiagnosticPackageMetadata,
   options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
 ) {
-  const timeline = buildFailureDiagnosticTimeline(records);
   const firstFailure = timeline.find((row) => row.kind === "failure");
   const hasDelivery = timeline.some((row) => row.kind === "delivery");
   const unfinished = timeline.filter(
@@ -285,6 +275,18 @@ export function buildFailureDiagnosticPackage(
   };
 }
 
+export function buildFailureDiagnosticPackage(
+  records: readonly TeamHubRuntimePresentationEventRecord[],
+  metadata: FailureDiagnosticPackageMetadata,
+  options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
+) {
+  return buildFailureDiagnosticPackageFromTimeline(
+    buildFailureDiagnosticTimeline(records),
+    metadata,
+    options,
+  );
+}
+
 export function FailureDiagnosticsPackageButton({
   metadata,
   records,
@@ -328,12 +330,31 @@ function FailureDiagnosticsPackageDialog({
 }) {
   const { t } = useTranslation();
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
-  const packageValue = useMemo(
-    () => buildFailureDiagnosticPackage(records, metadata, options),
-    [metadata, options, records],
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+    };
+  }, [onClose]);
+  const timeline = useMemo(
+    () => buildFailureDiagnosticTimeline(records),
+    [records],
   );
-  const preview = JSON.stringify(packageValue, null, 2);
-  const timeline = buildFailureDiagnosticTimeline(records);
+  const packageValue = useMemo(
+    () =>
+      buildFailureDiagnosticPackageFromTimeline(timeline, metadata, options),
+    [metadata, options, timeline],
+  );
+  const preview = useMemo(
+    () => JSON.stringify(packageValue, null, 2),
+    [packageValue],
+  );
   const exportPackage = () => {
     triggerArtifactDownload(
       new Blob([preview], { type: "application/json;charset=utf-8" }),
@@ -342,9 +363,15 @@ function FailureDiagnosticsPackageDialog({
       }.json`,
     );
   };
-  return (
+  const dialog = (
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4"
+      data-testid="failure-diagnostics-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
       role="presentation"
     >
       <div
@@ -527,4 +554,7 @@ function FailureDiagnosticsPackageDialog({
       </div>
     </div>
   );
+  return typeof document !== "undefined"
+    ? createPortal(dialog, document.body)
+    : dialog;
 }

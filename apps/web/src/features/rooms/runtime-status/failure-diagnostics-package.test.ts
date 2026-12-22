@@ -129,16 +129,64 @@ describe("failure diagnostics package", () => {
     });
   });
 
-  it("redacts credential-shaped values in exported details", () => {
+  it("redacts credential-shaped values in exported details and timeline labels", () => {
+    const join = (...parts: readonly string[]) => parts.join("");
     expect(
       redactDiagnosticText(
-        "Bearer super-secret https://example.test/?api_key=key-value sk-proj-1234567890",
+        join(
+          "Bearer super-secret https://example.test/?api_key=key-value ",
+          "sk-",
+          "proj-1234567890",
+        ),
       ),
     ).toBe(
-      "Bearer [REDACTED] https://example.test/?api_key=[REDACTED] sk-[REDACTED]",
+      "Bearer [REDACTED] https://example.test/?api_key=[REDACTED] [REDACTED]",
     );
     expect(redactDiagnosticText('{"api_key":"secret","password":"pw"}')).toBe(
       '{"api_key":"[REDACTED]","password":"[REDACTED]"}',
+    );
+    expect(
+      redactDiagnosticText(
+        join(
+          "-----BEGIN ",
+          "PRIVATE KEY-----\n",
+          "FAKE_TEST_KEY_PAYLOAD\n",
+          "-----END ",
+          "PRIVATE KEY-----",
+        ),
+      ),
+    ).toBe("[REDACTED]");
+    expect(
+      redactDiagnosticText(
+        join("-----BEGIN ", "PRIVATE KEY-----\n", "FAKE_TEST_KEY_PAYLOAD"),
+      ),
+    ).toBe("[REDACTED]");
+    expect(
+      redactDiagnosticText(
+        join(
+          "https://",
+          "alice:topsecret",
+          "@git.example.com/org/repo Authorization: Basic ",
+          "dXNlcjpw",
+          "YXNz ",
+          "th_run",
+          "_abcdef1234567890 /Users/alice/linger/file.ts",
+        ),
+      ),
+    ).toBe(
+      "https://[REDACTED]@git.example.com/org/repo Authorization: Basic [REDACTED] [REDACTED] ~/linger/file.ts",
+    );
+
+    const rows = buildFailureDiagnosticTimeline([
+      record(1, {
+        type: "activity.started",
+        activity_id: "cmd-1",
+        kind: "command",
+        title: "curl -H 'Authorization: Bearer secret-xyz' https://api.test",
+      }),
+    ]);
+    expect(rows[0]?.label).toBe(
+      "command · curl -H 'Authorization: Bearer [REDACTED]' https://api.test",
     );
   });
 });
