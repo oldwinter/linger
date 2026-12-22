@@ -2002,4 +2002,179 @@ describe("SystemModelsPage", () => {
     // Voice row was NOT clobbered back to Follow Another Me by the stale preset payload!
     expect(within(voiceCard).getByText("Custom route")).toBeVisible();
   });
+
+  it("disables temperature for claude-opus-4-7, thinking-enabled Claude 4.x, and unknown cloud models wearing local display labels", async () => {
+    const computersWithStrictCloudModels: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  id: "localmodels-byok/claude-opus-4-7",
+                  is_default: true,
+                  label: "Claude Opus 4.7 (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  id: "localmodels-byok/claude-sonnet-4-6",
+                  label: "Claude Sonnet 4.6 (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/unknown-cloud-v1",
+                  label: "Qwen3-4B",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseRoutes = allTenRoutesFixture();
+    const routes: TeamHubSystemModelRouteList = {
+      ...baseRoutes,
+      items: baseRoutes.items.map((item) => {
+        if (item.workload_kind === "triage") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-opus-4-7",
+              runtime_reasoning_effort: "none",
+              runtime_temperature: 0.27,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-opus-4-7",
+              runtime_reasoning_effort: "none",
+              runtime_temperature: 0.27,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "approval") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-sonnet-4-6",
+              runtime_reasoning_effort: "low",
+              runtime_temperature: 0.27,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-sonnet-4-6",
+              runtime_reasoning_effort: "low",
+              runtime_temperature: 0.27,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "agent_memory") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/unknown-cloud-v1",
+              runtime_temperature: 0.27,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/unknown-cloud-v1",
+              runtime_temperature: 0.27,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        return item;
+      }),
+    };
+
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
+        configured:
+          body.mode === "custom"
+            ? {
+                computer_id: body.computer_id!,
+                local_runtime_type: body.local_runtime_type!,
+                ...(body.runtime_model
+                  ? { runtime_model: body.runtime_model }
+                  : {}),
+                ...(body.runtime_reasoning_effort
+                  ? { runtime_reasoning_effort: body.runtime_reasoning_effort }
+                  : {}),
+              }
+            : undefined,
+        effective: {
+          computer_id: body.computer_id ?? "comp_studio",
+          computer_name: "Mac Studio",
+          local_runtime_type: body.local_runtime_type ?? "antigravity",
+          ...(body.runtime_model ? { runtime_model: body.runtime_model } : {}),
+          source: body.mode === "custom" ? "custom" : "another_me",
+        },
+        mode: body.mode,
+        updated_at: "2026-12-22T08:00:00Z",
+        workload_kind: workloadKind,
+      }),
+    );
+
+    renderSystemModelsPage(putSpy, {
+      computers: computersWithStrictCloudModels,
+      routes,
+    });
+
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+
+    // Claude Opus 4.7 (even with effort=none), thinking-enabled Claude Sonnet 4.6,
+    // and unknown-cloud-v1 wearing label "Qwen3-4B" ALL disable temperature controls.
+    for (const kind of ["triage", "approval", "agent_memory"]) {
+      const card = workloadsRegion.querySelector(
+        `[data-workload-kind="${kind}"]`,
+      ) as HTMLElement;
+      expect(
+        within(card).getByTestId("workload-temperature-panel"),
+      ).toHaveAttribute("data-temperature-supported", "false");
+      expect(
+        within(card).getByTestId("workload-temperature-input"),
+      ).toBeDisabled();
+      fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+    }
+
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(3));
+    for (const call of putSpy.mock.calls) {
+      expect(call[1]).not.toHaveProperty("runtime_temperature");
+    }
+
+    // Switching Claude Sonnet 4.6 thinking effort to Off enables temperature controls.
+    await selectOption("Thinking effort for Permission review", "Off");
+    const approvalCard = workloadsRegion.querySelector(
+      '[data-workload-kind="approval"]',
+    ) as HTMLElement;
+    expect(
+      within(approvalCard).getByTestId("workload-temperature-panel"),
+    ).toHaveAttribute("data-temperature-supported", "true");
+    expect(
+      within(approvalCard).getByTestId("workload-temperature-input"),
+    ).toBeEnabled();
+  });
 });

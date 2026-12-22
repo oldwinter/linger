@@ -242,6 +242,21 @@ func piCatalogReplyFrame(frame []byte) (piReplyFrame, bool) {
 	return reply, reply.Type == "response"
 }
 
+// IsLocalManagedPiProvider reports whether provider names a Linger-managed
+// local model provider (excluding BYOK proxies and external gateways).
+func IsLocalManagedPiProvider(provider string) bool {
+	trimmed := strings.TrimSpace(provider)
+	return piIsLocalModelsProvider(trimmed) && !IsByokPiProvider(trimmed) && !strings.EqualFold(trimmed, "extgw-magpie")
+}
+
+// IsLocalManagedPiModel reports whether model names a qualified Linger-managed
+// local Pi model (<local-provider>/<model-id>), rejecting BYOK proxies and
+// external gateways.
+func IsLocalManagedPiModel(model string) bool {
+	provider, id, ok := strings.Cut(normalizePiModelSelector(model), "/")
+	return ok && strings.TrimSpace(id) != "" && IsLocalManagedPiProvider(provider)
+}
+
 // IsManagedPiProvider reports whether provider names a Linger-managed local
 // model, BYOK, or external gateway (extgw-magpie) provider in pi-home/models.json
 // rather than a built-in provider activated by ambient host environment variables.

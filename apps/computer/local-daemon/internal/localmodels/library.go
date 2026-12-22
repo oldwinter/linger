@@ -203,18 +203,19 @@ type Library struct {
 	probeUnknown    map[string]probeFingerprint
 	polySlots       map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations        map[string]uint64
-	engineTelemetryAuthBackoff map[string]engineAuthBackoffEntry
-	prober                     *concurrencyProber
-	warmupPrefix               func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	warmupOMLXPrefix           func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	beforeModelTeardown        func()
-	prefetchCancel             context.CancelFunc
-	prefetchActive             bool
-	prefetchUserPreempt        int
-	stagedPrefetchTargets      map[string]string
-	prefixWarmups              map[string]*activePrefixWarmup
-	prefixWarmed               map[string]prefixWarmupFingerprint
+	polySlotGenerations          map[string]uint64
+	engineTelemetryAuthBackoff   map[string]engineAuthBackoffEntry
+	engineTelemetryPreferredAuth map[string]enginePreferredAuthEntry
+	prober                       *concurrencyProber
+	warmupPrefix                 func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix             func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	beforeModelTeardown          func()
+	prefetchCancel               context.CancelFunc
+	prefetchActive               bool
+	prefetchUserPreempt          int
+	stagedPrefetchTargets        map[string]string
+	prefixWarmups                map[string]*activePrefixWarmup
+	prefixWarmed                 map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -401,6 +402,9 @@ func New(options Options) *Library {
 	}
 	library.prober = newConcurrencyProber(probeCacheDir, toolStateDir)
 	library.prober.authLookup = library.lookupProbeAuth
+	if options.Now != nil {
+		library.prober.now = options.Now
+	}
 	if library.ensureLoadTimeout <= 0 {
 		library.ensureLoadTimeout = defaultEnsureLoadTimeout
 	}
@@ -4456,13 +4460,19 @@ func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (reques
 		}
 	}
 	normalizedBase := normalizeEndpointURL(baseURL)
+	if normalizedBase == "" {
+		return "", "", false
+	}
 	l.mu.Lock()
 	specs := slices.Clone(l.specs)
 	l.mu.Unlock()
 	for _, spec := range specs {
+		if !sameEndpointRoot(spec.BaseURL, baseURL) {
+			continue
+		}
 		matchesPi := model.PiModel != "" && sameLocalPiModel(spec.PiModel, model.PiModel)
-		matchesURL := normalizedBase != "" && normalizeEndpointURL(spec.BaseURL) == normalizedBase
-		if !matchesPi && !matchesURL {
+		matchesID := model.ID != "" && (strings.TrimSpace(spec.Model) == strings.TrimSpace(model.ID) || strings.TrimSpace(spec.PiModel) == strings.TrimSpace(model.ID))
+		if !matchesPi && !matchesID {
 			continue
 		}
 		reqModel := strings.TrimSpace(spec.Model)

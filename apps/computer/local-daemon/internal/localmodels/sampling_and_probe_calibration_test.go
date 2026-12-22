@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestClassifyLlamaPropsPrefersEnableThinkingForDualTemplates(t *testing.T) {
@@ -97,10 +99,13 @@ func TestConcurrencyProbeV3CalibratedThresholdPromotesPrefillContendedParallelAn
 		t.Fatalf("1.95x serialized probe = (%d, %v), want (1, true)", detected, measured)
 	}
 
-	// Small baseline (20ms) with strictly serialized 20ms/40ms (2.0x) must NOT
-	// falsely promote to 2 because fixed noise allowance is capped relative to baseline.
-	if detected, measured := runWithRatio(t, 20*time.Millisecond, 40*time.Millisecond); detected != 1 || !measured {
-		t.Fatalf("20ms serialized 2.0x probe = (%d, %v), want (1, true)", detected, measured)
+	// Small baselines (9ms, 10ms, 20ms) with strictly serialized 2.0x must NOT
+	// falsely promote to 2: relative noise cap applies uniformly without a 10ms cliff.
+	for _, baseMs := range []int{9, 10, 20} {
+		base := time.Duration(baseMs) * time.Millisecond
+		if detected, measured := runWithRatio(t, base, 2*base); detected != 1 || !measured {
+			t.Fatalf("%dms serialized 2.0x probe = (%d, %v), want (1, true)", baseMs, detected, measured)
+		}
 	}
 }
 
@@ -510,33 +515,168 @@ func TestScrapeEngineTelemetryBacksOffAllFailedKeysAcrossSources(t *testing.T) {
 		t.Fatalf("round 2 expected unauthorized, got %+v", snap2.Models)
 	}
 
-	// Once deploy key rotates to valid-key-C, backoff clears and fresh slots/metrics are returned immediately.
-	if err := os.WriteFile(indexKeyFile, []byte("valid-key-C\n"), 0o600); err != nil {
+	// Once ONLY the deploy api-key rotates to valid-key-C (leaving indexKeyFile stale
+	// at stale-key-A!), backoff lifts immediately, round 3 succeeds with valid-key-C,
+	// and round 4 reuses the preferred deploy source directly without hitting stale-key-A.
+	if err := os.WriteFile(filepath.Join(deployDir, "api-key"), []byte("valid-key-C\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(5 * time.Second)
 	snap3, _ := lib.ScrapeEngineTelemetry(context.Background())
 	if len(snap3.Models) != 1 || !snap3.Models[0].SlotsAvailable || !snap3.Models[0].MetricsAvailable {
-		t.Fatalf("round 3 expected immediate refreshed success, got %+v", snap3.Models)
+		t.Fatalf("round 3 expected immediate refreshed success on deploy-only rotation, got %+v", snap3.Models)
+	}
+	hitsAfterRound3 := hits.Load()
+	now = now.Add(5 * time.Second)
+	snap4, _ := lib.ScrapeEngineTelemetry(context.Background())
+	if len(snap4.Models) != 1 || !snap4.Models[0].SlotsAvailable || !snap4.Models[0].MetricsAvailable {
+		t.Fatalf("round 4 expected preferred deploy source success, got %+v", snap4.Models)
+	}
+	// Exactly 2 requests (/slots + /metrics) with valid-key-C — zero wasted 401 on stale-key-A!
+	if gotExtra := hits.Load() - hitsAfterRound3; gotExtra != 2 {
+		t.Fatalf("round 4 hits = %d, want 2 (preferred deploy key without retrying stale index key)", gotExtra)
 	}
 }
 
-func TestConcurrencyProbeVersion4InvalidatesV3Cache(t *testing.T) {
+func TestStrictTripleMatchingAcrossProbeLookupOMLXAndTelemetryKeyPath(t *testing.T) {
 	t.Parallel()
 
-	if concurrencyProbeVersion < 4 {
-		t.Fatalf("concurrencyProbeVersion = %d, want >= 4", concurrencyProbeVersion)
+	// 1. Sanitized-filename collision ("foo:bar" vs "foo/bar") must NOT match in lookupDeployAuth.
+	stateDir := t.TempDir()
+	deployDir := filepath.Join(stateDir, "deploy", "foo")
+	modelsDir := filepath.Join(stateDir, "library", "models")
+	if err := os.MkdirAll(deployDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(modelsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deployDir, "api-key"), []byte("foo-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := json.Marshal(map[string]any{
+		"id": "foo:bar",
+		"plan": map[string]any{
+			"endpoint": map[string]any{"base_url": "http://127.0.0.1:18300/v1", "model": "Foo-Bar"},
+			"service":  map[string]any{"deploy_dir": deployDir},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelsDir, "foo_bar.json"), rec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, key := lookupDeployAuth(stateDir, "foo:bar", "http://127.0.0.1:18300/v1"); key != "foo-secret" {
+		t.Fatalf("exact id+url lookup = %q, want foo-secret", key)
+	}
+	if _, key := lookupDeployAuth(stateDir, "foo/bar", "http://127.0.0.1:18300/v1"); key != "" {
+		t.Fatalf("sanitized-collision id lookup = %q, want empty", key)
+	}
+	if _, key := lookupDeployAuth(stateDir, "foo:bar", "http://127.0.0.1:18399/v1"); key != "" {
+		t.Fatalf("mismatched port lookup = %q, want empty", key)
+	}
+
+	// 2. Library.lookupProbeAuth and OMLXBackend.LookupProbeAuth require BOTH endpoint AND model.
+	lib := &Library{
+		specs: []DirectPiModelSpec{{
+			Provider: "localmodels-lib-spark",
+			Model:    "Spark-X2.6-4B",
+			PiModel:  "localmodels-lib-spark/Spark-X2.6-4B",
+			BaseURL:  "http://127.0.0.1:18301/v1",
+			APIKey:   "spec-secret",
+		}},
+	}
+	if _, _, ok := lib.lookupProbeAuth(wire.LocalModel{ID: "other", PiModel: "localmodels-lib-other/Other"}, "http://127.0.0.1:18301/v1"); ok {
+		t.Fatal("Library.lookupProbeAuth must not match unrelated model sharing endpoint URL")
+	}
+	if _, _, ok := lib.lookupProbeAuth(wire.LocalModel{ID: "Spark-X2.6-4B", PiModel: "localmodels-lib-spark/Spark-X2.6-4B"}, "http://127.0.0.1:18399/v1"); ok {
+		t.Fatal("Library.lookupProbeAuth must not match known model on different endpoint URL")
+	}
+	if _, key, ok := lib.lookupProbeAuth(wire.LocalModel{ID: "Spark-X2.6-4B", PiModel: "localmodels-lib-spark/Spark-X2.6-4B"}, "http://127.0.0.1:18301/v1"); !ok || key != "spec-secret" {
+		t.Fatalf("Library.lookupProbeAuth exact match = (%q, %v), want (spec-secret, true)", key, ok)
+	}
+
+	omlx := &OMLXBackend{
+		baseURL:      "http://127.0.0.1:18302",
+		apiKey:       "omlx-secret",
+		servedModels: map[string]string{"qwen3-9b": "mlx-community/Qwen3.5-9B"},
+	}
+	if _, _, ok := omlx.LookupProbeAuth(wire.LocalModel{ID: "unrelated-model"}, "http://127.0.0.1:18302/v1"); ok {
+		t.Fatal("OMLXBackend.LookupProbeAuth must not match unknown model sharing URL")
+	}
+	if _, _, ok := omlx.LookupProbeAuth(wire.LocalModel{ID: "qwen3-9b"}, "http://127.0.0.1:18399/v1"); ok {
+		t.Fatal("OMLXBackend.LookupProbeAuth must not match known model on wrong port")
+	}
+	if served, key, ok := omlx.LookupProbeAuth(wire.LocalModel{ID: "qwen3-9b"}, "http://127.0.0.1:18302/v1"); !ok || key != "omlx-secret" || served != "mlx-community/Qwen3.5-9B" {
+		t.Fatalf("OMLXBackend.LookupProbeAuth exact match = (%q, %q, %v)", served, key, ok)
+	}
+
+	// 3. engine_telemetry 401 refresh aborts immediately when api_key_file path shifts on disk.
+	shiftDir := t.TempDir()
+	keyPathOld := filepath.Join(shiftDir, "key-old")
+	keyPathNew := filepath.Join(shiftDir, "key-new")
+	if err := os.WriteFile(keyPathOld, []byte("old-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPathNew, []byte("new-path-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sawShiftedKey atomic.Bool
+	var shiftOnce sync.Once
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer new-path-secret" {
+			sawShiftedKey.Store(true)
+		}
+		shiftOnce.Do(func() {
+			writeRuntimeIndex(t, shiftDir, map[string]any{
+				"schema": runtimeIndexSchemaV1,
+				"models": []any{map[string]any{
+					"id":           "spark-shift",
+					"state":        "loaded",
+					"pool":         "unified",
+					"engine":       "llama.cpp",
+					"base_url":     srvURL + "/v1",
+					"api_key_file": keyPathNew,
+				}},
+			})
+		})
+		http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+	writeRuntimeIndex(t, shiftDir, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{map[string]any{
+			"id":           "spark-shift",
+			"state":        "loaded",
+			"pool":         "unified",
+			"engine":       "llama.cpp",
+			"base_url":     srv.URL + "/v1",
+			"api_key_file": keyPathOld,
+		}},
+	})
+	shiftLib := &Library{stateDir: shiftDir, now: time.Now}
+	_, _ = shiftLib.ScrapeEngineTelemetry(context.Background())
+	if sawShiftedKey.Load() {
+		t.Fatal("engine_telemetry retried old scrape using a shifted api_key_file path")
+	}
+}
+
+func TestConcurrencyProbeVersion5InvalidatesV4Cache(t *testing.T) {
+	t.Parallel()
+
+	if concurrencyProbeVersion < 5 {
+		t.Fatalf("concurrencyProbeVersion = %d, want >= 5", concurrencyProbeVersion)
 	}
 	cache := newProbeCache(t.TempDir())
-	v3FP := probeFingerprint{
-		ModelID:               "spark-v3",
+	v4FP := probeFingerprint{
+		ModelID:               "spark-v4",
 		ConfiguredConcurrency: 2,
-		ProbeVersion:          3,
+		ProbeVersion:          4,
 	}
-	cache.put(v3FP, 2, time.Now().UTC())
-	v4FP := v3FP
-	v4FP.ProbeVersion = concurrencyProbeVersion
-	if _, ok := cache.get(v4FP); ok {
-		t.Fatal("stale ProbeVersion=3 cache entry must miss under concurrencyProbeVersion >= 4")
+	cache.put(v4FP, 2, time.Now().UTC())
+	v5FP := v4FP
+	v5FP.ProbeVersion = concurrencyProbeVersion
+	if _, ok := cache.get(v5FP); ok {
+		t.Fatal("stale ProbeVersion=4 cache entry must miss under concurrencyProbeVersion >= 5")
 	}
 }

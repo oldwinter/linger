@@ -411,7 +411,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
-		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.Temperature),
+		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.ReasoningEffort, reasoningEffort, piDisableThinking, request.Temperature),
 		MaxTokens:               request.MaxTokens,
 		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
@@ -710,12 +710,24 @@ func matchesModelTokenPrefix(name, prefix string, allowDigits bool) bool {
 	return allowDigits && next >= '0' && next <= '9'
 }
 
+func isThinkingDisabledEffort(effort string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(effort))
+	return normalized == "none" || normalized == "off"
+}
+
 func isFixedTemperatureModel(model string) bool {
 	base := modelBasenameLower(model)
 	if base == "" {
 		return false
 	}
-	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+	for _, prefix := range []string{
+		"o1", "o3", "o4", "gpt-5",
+		"deepseek-reasoner",
+		"gemini-2.0-flash-thinking",
+		"claude-opus-4-7", "claude-opus-4.7",
+		"claude-opus-4-8", "claude-opus-4.8",
+		"claude-opus-5", "claude-5",
+	} {
 		if matchesModelTokenPrefix(base, prefix, false) {
 			return true
 		}
@@ -752,7 +764,28 @@ func isTrustedLocalPiModelID(model string) bool {
 	return false
 }
 
-func isKnownTemperatureCapableCloudModel(model string) bool {
+func isHybridThinkingClaudeCloudModel(base string) bool {
+	for _, prefix := range []string{
+		"claude-3-7-sonnet", "claude-3.7-sonnet",
+		"claude-sonnet-4-6", "claude-sonnet-4.6",
+		"claude-sonnet-4-5", "claude-sonnet-4.5",
+		"claude-sonnet-4-0", "claude-sonnet-4.0",
+		"claude-sonnet-4",
+		"claude-haiku-4-5", "claude-haiku-4.5",
+		"claude-opus-4-6", "claude-opus-4.6",
+		"claude-opus-4-5", "claude-opus-4.5",
+		"claude-opus-4-1", "claude-opus-4.1",
+		"claude-opus-4-0", "claude-opus-4.0",
+		"claude-opus-4",
+	} {
+		if matchesModelTokenPrefix(base, prefix, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownTemperatureCapableCloudModel(model, requestedEffort, resolvedEffort string, piDisableThinking bool) bool {
 	if isFixedTemperatureModel(model) {
 		return false
 	}
@@ -760,25 +793,33 @@ func isKnownTemperatureCapableCloudModel(model string) bool {
 	if base == "" {
 		return false
 	}
+	// Strictly verified non-thinking classic cloud model versions only.
 	for _, prefix := range []string{
-		"gpt-4o", "gpt-4", "gpt-3.5",
-		"claude", "gemini", "deepseek",
-		"qwen", "qwq", "llama", "meta-llama",
-		"mistral", "mixtral", "codestral", "devstral", "ministral",
-		"gemma", "glm", "chatglm", "grok", "kimi", "moonshot", "spark",
+		"gpt-4o-mini", "gpt-4o",
+		"gpt-4.1-mini", "gpt-4.1-nano", "gpt-4.1",
+		"gpt-4-turbo", "gpt-4-0613", "gpt-3.5-turbo",
+		"claude-3-5-sonnet", "claude-3.5-sonnet",
+		"claude-3-5-haiku", "claude-3.5-haiku",
+		"claude-3-haiku", "claude-3-sonnet", "claude-3-opus",
+		"deepseek-chat", "deepseek-v3",
+		"gemini-1.5-pro", "gemini-1.5-flash",
+		"gemini-2.0-flash-lite", "gemini-2.0-flash-001", "gemini-2.0-flash",
 	} {
-		if matchesModelTokenPrefix(base, prefix, true) {
+		if matchesModelTokenPrefix(base, prefix, false) {
 			return true
 		}
+	}
+	if isHybridThinkingClaudeCloudModel(base) {
+		return piDisableThinking || isThinkingDisabledEffort(resolvedEffort) || (strings.TrimSpace(resolvedEffort) == "" && isThinkingDisabledEffort(requestedEffort))
 	}
 	return false
 }
 
-func filterModelInvokeTemperature(runtimeType, model string, temp *float64) *float64 {
+func filterModelInvokeTemperature(runtimeType, model, requestedEffort, resolvedEffort string, piDisableThinking bool, temp *float64) *float64 {
 	if temp == nil || runtimeType != "pi" || isFixedTemperatureModel(model) {
 		return nil
 	}
-	if !isTrustedLocalPiModelID(model) && !isKnownTemperatureCapableCloudModel(model) {
+	if !isTrustedLocalPiModelID(model) && !isKnownTemperatureCapableCloudModel(model, requestedEffort, resolvedEffort, piDisableThinking) {
 		return nil
 	}
 	return temp

@@ -171,10 +171,23 @@ const LOCAL_PROVIDER_PREFIXES: readonly string[] = [
 ];
 
 const FIXED_TEMPERATURE_REASONING_MODEL_PATTERN =
-  /(?:^|[/:])(?:o1|o3|o4|gpt-5)(?:[-_.\s:]|$)/iu;
+  /(?:^|[/:])(?:o1|o3|o4|gpt-5|deepseek-reasoner|gemini-2\.0-flash-thinking|claude-opus-4[-_.]7|claude-opus-4[-_.]8|claude-opus-5|claude-5)(?:[-_.\s:]|$)/iu;
 
-const KNOWN_CLOUD_TEMPERATURE_CAPABLE_PATTERN =
-  /(?:^|[/:])(?:gpt-4o?|gpt-3\.5|claude|gemini|deepseek|qwen|qwq|llama|meta-llama|mistral|mixtral|codestral|devstral|ministral|gemma|glm|chatglm|grok|kimi|moonshot|spark)(?:[-_.\s:\d]|$)/iu;
+/**
+ * Strictly verified non-thinking classic cloud model versions known to accept
+ * custom `temperature` overrides reliably without returning HTTP 400.
+ */
+const VERIFIED_NON_THINKING_CLOUD_TEMPERATURE_PATTERN =
+  /(?:^|[/:])(?:gpt-4o(?:-mini)?|gpt-4\.1(?:-mini|-nano)?|gpt-4-turbo|gpt-4-0613|gpt-3\.5-turbo|claude-3(?:[-_.]5)?-(?:sonnet|haiku|opus)|claude-3-haiku|claude-3-sonnet|claude-3-opus|deepseek-chat|deepseek-v3|gemini-1\.5-(?:pro|flash)|gemini-2\.0-flash(?:-lite|-001)?)(?:[-_.\s:]|$)/iu;
+
+/**
+ * Hybrid-thinking Anthropic Claude versions that reject custom `temperature`
+ * when adaptive/extended thinking is enabled, and only accept custom
+ * `temperature` when thinking is explicitly disabled (`reasoningEffort="none"`).
+ * Explicitly excludes Claude Opus 4.7+ (caught by FIXED_TEMPERATURE_REASONING_MODEL_PATTERN).
+ */
+const HYBRID_THINKING_CLAUDE_CLOUD_PATTERN =
+  /(?:^|[/:])(?:claude-3[-_.]7-sonnet|claude-sonnet-4(?:[-_.](?:0|5|6))?|claude-haiku-4[-_.]5|claude-opus-4(?:[-_.](?:0|1|5|6))?)(?:[-_.\s:]|$)/iu;
 
 /** Hard output token ceilings for local Pi background calls so small local
  * models cannot spin to 16K runaway completions. */
@@ -559,37 +572,40 @@ export function isLocalModelTarget(
 }
 
 /**
- * Returns true for fixed-temperature reasoning / GPT-5 models (`o1`, `o3`,
- * `o4*`, `gpt-5*`) that reject arbitrary sampling temperature overrides.
+ * Returns true for fixed-temperature reasoning / GPT-5 / Claude Opus 4.7+
+ * models that unconditionally reject arbitrary sampling temperature overrides.
+ * Strictly evaluates canonical `modelId` only (never display labels).
  */
-export function isFixedTemperatureReasoningModel(
-  modelId?: string,
-  modelLabel?: string,
-): boolean {
-  for (const candidate of modelNameCandidates(modelId, modelLabel)) {
-    if (FIXED_TEMPERATURE_REASONING_MODEL_PATTERN.test(candidate)) {
-      return true;
-    }
-  }
-  return false;
+export function isFixedTemperatureReasoningModel(modelId?: string): boolean {
+  const canonical = modelId?.trim();
+  if (!canonical) return false;
+  return FIXED_TEMPERATURE_REASONING_MODEL_PATTERN.test(canonical);
 }
 
 /**
- * Allowlist of known non-local (cloud/BYOK) model families that reliably accept
- * custom sampling `temperature` overrides. Unknown cloud models and fixed-temp
- * reasoning models (`gpt-5*`, `o1`, `o3`, `o4*`) are rejected by default.
+ * Strict allowlist of verified non-local (cloud/BYOK) model versions that
+ * accept custom sampling `temperature` overrides.
+ *
+ * Strictly evaluates canonical `modelId` only (display labels NEVER unlock
+ * unknown cloud models). Hybrid-thinking Claude versions (3.7 / 4.0-4.6) are
+ * allowed only when `reasoningEffort` explicitly disables thinking (`"none"` /
+ * `"off"`). Claude Opus 4.7+, `o1`/`o3`/`o4*`, `gpt-5*`, `deepseek-reasoner`,
+ * and any unverified cloud model return `false`.
  */
 export function isKnownTemperatureCapableCloudModel(
   modelId?: string,
-  modelLabel?: string,
+  reasoningEffort?: string,
 ): boolean {
-  if (isFixedTemperatureReasoningModel(modelId, modelLabel)) {
+  const canonical = modelId?.trim();
+  if (!canonical || isFixedTemperatureReasoningModel(canonical)) {
     return false;
   }
-  for (const candidate of modelNameCandidates(modelId, modelLabel)) {
-    if (KNOWN_CLOUD_TEMPERATURE_CAPABLE_PATTERN.test(candidate)) {
-      return true;
-    }
+  if (VERIFIED_NON_THINKING_CLOUD_TEMPERATURE_PATTERN.test(canonical)) {
+    return true;
+  }
+  if (HYBRID_THINKING_CLAUDE_CLOUD_PATTERN.test(canonical)) {
+    const normalizedEffort = reasoningEffort?.trim().toLowerCase();
+    return normalizedEffort === "none" || normalizedEffort === "off";
   }
   return false;
 }
@@ -666,23 +682,23 @@ export function resolveModelSamplingCapabilities(options: {
   readonly modelLink?: string;
   readonly workloadKind?: string;
   readonly allowedEfforts?: readonly string[];
+  readonly reasoningEffort?: string;
 }): ModelSamplingCapabilities {
-  const profile = resolveModelSamplingProfile(
-    options.modelId,
-    options.modelLabel,
-  );
   const isLocalModel = isLocalModelTarget(
     options.runtimeType,
     options.modelId,
     options.modelLink,
   );
+  // Display labels only assist family/temperature recommendations for verified
+  // trusted local models; cloud/BYOK models strictly evaluate canonical modelId.
+  const profile = resolveModelSamplingProfile(
+    options.modelId,
+    isLocalModel ? options.modelLabel : undefined,
+  );
   const normalizedAllowed = normalizeAllowedReasoningEfforts(
     options.allowedEfforts,
   );
-  const fixedTempModel = isFixedTemperatureReasoningModel(
-    options.modelId,
-    options.modelLabel,
-  );
+  const fixedTempModel = isFixedTemperatureReasoningModel(options.modelId);
 
   let supportsTemperature: boolean;
   let temperatureUnsupportedReason: TemperatureUnsupportedReason | undefined;
@@ -697,7 +713,10 @@ export function resolveModelSamplingCapabilities(options: {
     temperatureUnsupportedReason = "model_fixed_temperature";
   } else if (
     isLocalModel ||
-    isKnownTemperatureCapableCloudModel(options.modelId, options.modelLabel)
+    isKnownTemperatureCapableCloudModel(
+      options.modelId,
+      options.reasoningEffort,
+    )
   ) {
     supportsTemperature = true;
   } else {

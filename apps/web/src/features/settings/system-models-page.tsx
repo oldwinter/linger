@@ -565,7 +565,7 @@ function WorkloadRouteCard({
   const draftModelLabel =
     selectedModelMeta?.label?.trim() || draftModelId || defaultModelLabel;
 
-  const draftCapabilities = resolveModelSamplingCapabilities({
+  const baseDraftCapabilities = resolveModelSamplingCapabilities({
     allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
     modelId: draftModelId,
     modelLabel: selectedModelMeta?.label,
@@ -573,11 +573,11 @@ function WorkloadRouteCard({
     runtimeType: draft.runtimeType,
     workloadKind: item.workload_kind,
   });
-  const availableEffortOptions = draftCapabilities.allowedEfforts
+  const availableEffortOptions = baseDraftCapabilities.allowedEfforts
     ? EFFORT_OPTIONS.filter((option) =>
-        draftCapabilities.allowedEfforts!.includes(option.value),
+        baseDraftCapabilities.allowedEfforts!.includes(option.value),
       )
-    : draftCapabilities.supportsThinkingNone
+    : baseDraftCapabilities.supportsThinkingNone
       ? EFFORT_OPTIONS
       : EFFORT_OPTIONS.filter((option) => option.value !== "none");
   const effectiveDraftEffort =
@@ -586,12 +586,27 @@ function WorkloadRouteCard({
       ? draft.effort
       : TASK_DEFAULT_EFFORT_SENTINEL;
 
+  const draftCapabilities = resolveModelSamplingCapabilities({
+    allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
+    modelId: draftModelId,
+    modelLabel: selectedModelMeta?.label,
+    modelLink: selectedModelMeta?.link,
+    reasoningEffort:
+      effectiveDraftEffort === TASK_DEFAULT_EFFORT_SENTINEL
+        ? undefined
+        : effectiveDraftEffort,
+    runtimeType: draft.runtimeType,
+    workloadKind: item.workload_kind,
+  });
+
   const draftTemperatureResolution = resolveEffectiveTemperature({
     configuredTemperature: draftCapabilities.supportsTemperature
       ? draft.customTemperature
       : null,
     modelId: draftModelId,
-    modelLabel: selectedModelMeta?.label,
+    modelLabel: draftCapabilities.isLocalModel
+      ? selectedModelMeta?.label
+      : undefined,
     workloadKind: item.workload_kind,
   });
   const activeEffectiveModelId = item.effective?.runtime_model;
@@ -610,6 +625,7 @@ function WorkloadRouteCard({
     modelId: activeEffectiveModelId,
     modelLabel: activeEffectiveModelMeta?.label,
     modelLink: activeEffectiveModelMeta?.link,
+    reasoningEffort: item.effective?.runtime_reasoning_effort,
     runtimeType: item.effective?.local_runtime_type,
     workloadKind: item.workload_kind,
   });
@@ -618,7 +634,9 @@ function WorkloadRouteCard({
       ? item.effective?.runtime_temperature
       : null,
     modelId: activeEffectiveModelId,
-    modelLabel: activeEffectiveModelMeta?.label,
+    modelLabel: activeCapabilities.isLocalModel
+      ? activeEffectiveModelMeta?.label
+      : undefined,
     workloadKind: item.workload_kind,
   });
 

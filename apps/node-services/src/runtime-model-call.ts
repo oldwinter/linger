@@ -1206,7 +1206,6 @@ export function resolveTarget(
       baseResult.runtimeType,
       baseResult.model,
       baseResult.wireModel,
-      placement.model,
     )
   ) {
     return baseResult;
@@ -1483,6 +1482,16 @@ async function invokeAttempt(
   const callLog = state.options.callLog;
   const timeoutMs = call.timeoutMs ?? policy.timeoutMs;
   for (;;) {
+    if (
+      localOnlyConstraint &&
+      !isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel)
+    ) {
+      throw new ModelCallError(
+        "runtime_unavailable",
+        "Local-only model routing requires a ready, explicitly bound local Pi model",
+        { runtimeOutcome: "runtime_unavailable" },
+      );
+    }
     const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
     const modelsFingerprint = buildBackgroundBreakerFingerprint(
       state.options.gateway.localModelsSnapshot?.(placement.computerId),
@@ -1541,27 +1550,40 @@ async function invokeAttempt(
         wireModel ?? targetModel?.id ?? placement.model,
       );
     try {
+      if (
+        localOnlyConstraint &&
+        !isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel)
+      ) {
+        throw new ModelCallError(
+          "runtime_unavailable",
+          "Local-only model routing requires a ready, explicitly bound local Pi model",
+          { runtimeOutcome: "runtime_unavailable" },
+        );
+      }
       if (entry.chain) lease = await entry.chain.acquire(call.key, signal);
       if (call.budget?.spent)
         throw new ModelBudgetSpentError("The model step's budget is spent");
       stopBudget = call.budget?.run();
       const targetModelId = targetModel?.id ?? wireModel ?? placement.model;
       const targetModelLabel = targetModel?.label;
-      if (
-        localOnlyConstraint &&
-        !isTrustedLocalFinalTarget(
-          runtimeType,
-          targetModel,
-          wireModel,
-          placement.model,
-        )
-      ) {
-        throw new ModelCallError(
-          "runtime_unavailable",
-          "Local-only model routing requires a ready local Pi model",
-          { runtimeOutcome: "runtime_unavailable" },
-        );
-      }
+      const requestedEffort: ModelCallEffort =
+        fallbackApplied && !loadedLocalFallback
+          ? (call.effort ?? "low")
+          : (placement.reasoningEffort ?? call.effort ?? "low");
+      const baseSamplingCaps = resolveModelSamplingCapabilities({
+        runtimeType,
+        modelId: targetModelId,
+        modelLabel: targetModelLabel,
+        modelLink: targetModel?.link,
+        workloadKind: call.target.workloadKind ?? call.kind,
+        allowedEfforts: targetModel?.allowedReasoningEffort,
+      });
+      const resolvedReasoningEffort = resolveModelCallEffort(
+        requestedEffort,
+        policy.interactive,
+        targetModel,
+        baseSamplingCaps.supportsThinkingNone,
+      );
       const samplingCaps = resolveModelSamplingCapabilities({
         runtimeType,
         modelId: targetModelId,
@@ -1569,6 +1591,7 @@ async function invokeAttempt(
         modelLink: targetModel?.link,
         workloadKind: call.target.workloadKind ?? call.kind,
         allowedEfforts: targetModel?.allowedReasoningEffort,
+        reasoningEffort: resolvedReasoningEffort,
       });
       const isLocalPiTarget =
         runtimeType === "pi" &&
@@ -1588,10 +1611,6 @@ async function invokeAttempt(
         isLocalPiTarget && call.mode !== "workspace"
           ? resolveLocalBackgroundMaxTokens(call.kind)
           : undefined;
-      const requestedEffort: ModelCallEffort =
-        fallbackApplied && !loadedLocalFallback
-          ? (call.effort ?? "low")
-          : (placement.reasoningEffort ?? call.effort ?? "low");
       outcome = await state.options.gateway.invokeModel(placement.computerId, {
         tenantId: placement.tenantId,
         ownerActorId: placement.ownerActorId,
@@ -1599,12 +1618,7 @@ async function invokeAttempt(
         runtimeType,
         ...(wireModel ? { model: wireModel } : {}),
         mode: call.mode,
-        reasoningEffort: resolveModelCallEffort(
-          requestedEffort,
-          policy.interactive,
-          targetModel,
-          samplingCaps.supportsThinkingNone,
-        ),
+        reasoningEffort: resolvedReasoningEffort,
         ...(effectiveTemperature !== undefined
           ? { temperature: effectiveTemperature }
           : {}),
@@ -2464,12 +2478,11 @@ async function runModelChain<T>(
         resolved.runtimeType,
         resolved.model,
         resolved.wireModel,
-        placement.model,
       )
     ) {
       throw new ModelCallError(
         "runtime_unavailable",
-        "Local-only model routing requires a ready local Pi model",
+        "Local-only model routing requires a ready, explicitly bound local Pi model",
         { runtimeOutcome: "runtime_unavailable" },
       );
     }

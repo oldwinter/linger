@@ -16,6 +16,7 @@ type cachedDeployFile struct {
 	id            string
 	piModel       string
 	gatewayModel  string
+	endpointModel string
 	normalizedURL string
 	deployDir     string
 	valid         bool
@@ -25,6 +26,7 @@ type cachedRuntimeIndexEntry struct {
 	id            string
 	piModel       string
 	gatewayModel  string
+	endpointModel string
 	normalizedURL string
 	apiKeyFile    string
 }
@@ -88,7 +90,6 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 	if stateDir == "" {
 		return ""
 	}
-	sanitizedTarget := sanitizeFilenameRE.ReplaceAllString(modelID, "_")
 	normalizedTarget := normalizeLoopbackKeyURL(baseURL)
 
 	k.mu.Lock()
@@ -156,7 +157,7 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		if !ok || !rec.valid {
 			continue
 		}
-		if !matchesLoopbackKeyTarget(rec.id, rec.piModel, rec.gatewayModel, rec.normalizedURL, strings.TrimSuffix(name, ".json"), modelID, sanitizedTarget, normalizedTarget) {
+		if !matchesLoopbackKeyTarget(rec.id, rec.piModel, rec.gatewayModel, rec.endpointModel, rec.normalizedURL, modelID, normalizedTarget) {
 			continue
 		}
 		if rec.deployDir == "" {
@@ -172,21 +173,18 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 	return ""
 }
 
-// matchesLoopbackKeyTarget requires BOTH normalized endpoint match (when a
-// target URL is provided) AND model/known-alias match (when a model ID is
-// provided), preventing both cross-port credential leaks after redeploy and
-// wrong-model hits when multiple records share one loopback endpoint.
+// matchesLoopbackKeyTarget requires BOTH normalized endpoint match AND exact
+// model/registered-alias match (never matching via lossy filename sanitization
+// that can collide across distinct model IDs like "foo:bar" vs "foo/bar").
 func matchesLoopbackKeyTarget(
-	entryID, entryPiModel, entryGatewayModel, entryNormalizedURL, fileBase, modelID, sanitizedTarget, normalizedTarget string,
+	entryID, entryPiModel, entryGatewayModel, entryEndpointModel, entryNormalizedURL, modelID, normalizedTarget string,
 ) bool {
-	if normalizedTarget != "" {
-		if entryNormalizedURL == "" || entryNormalizedURL != normalizedTarget {
-			return false
-		}
+	if normalizedTarget == "" || entryNormalizedURL == "" || entryNormalizedURL != normalizedTarget {
+		return false
 	}
 	trimmedModel := strings.TrimSpace(modelID)
 	if trimmedModel == "" {
-		return normalizedTarget != ""
+		return false
 	}
 	if entryID != "" && entryID == trimmedModel {
 		return true
@@ -197,8 +195,7 @@ func matchesLoopbackKeyTarget(
 	if entryGatewayModel != "" && entryGatewayModel == trimmedModel {
 		return true
 	}
-	return sanitizedTarget != "" && (fileBase == sanitizedTarget ||
-		(entryID != "" && sanitizeFilenameRE.ReplaceAllString(entryID, "_") == sanitizedTarget))
+	return entryEndpointModel != "" && entryEndpointModel == trimmedModel
 }
 
 func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normalizedTarget string) string {
@@ -222,6 +219,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 				ID           string `json:"id"`
 				PiModel      string `json:"pi_model"`
 				GatewayModel string `json:"gateway_model"`
+				Model        string `json:"model"`
 				BaseURL      string `json:"base_url"`
 				APIKeyFile   string `json:"api_key_file"`
 			} `json:"models"`
@@ -241,6 +239,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 				id:            strings.TrimSpace(m.ID),
 				piModel:       strings.TrimSpace(m.PiModel),
 				gatewayModel:  strings.TrimSpace(m.GatewayModel),
+				endpointModel: strings.TrimSpace(m.Model),
 				normalizedURL: normalizeLoopbackKeyURL(m.BaseURL),
 				apiKeyFile:    filepath.Clean(keyFile),
 			})
@@ -250,9 +249,8 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 		k.runtimeIndexValid = true
 		k.runtimeIndexModels = entries
 	}
-	sanitizedTarget := sanitizeFilenameRE.ReplaceAllString(modelID, "_")
 	for _, entry := range k.runtimeIndexModels {
-		if !matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.normalizedURL, "", modelID, sanitizedTarget, normalizedTarget) {
+		if !matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, modelID, normalizedTarget) {
 			continue
 		}
 		if key := k.loadKeyFileLocked(entry.apiKeyFile); key != "" {
@@ -316,12 +314,10 @@ func (k *loopbackAPIKeyCache) loadDeployFileLocked(modelsDir, name string) (cach
 				entry.piModel = strings.TrimSpace(parsed.Plan.Endpoint.PiModel)
 			}
 			entry.gatewayModel = strings.TrimSpace(parsed.Plan.Endpoint.GatewayModel)
-			if entry.gatewayModel == "" {
-				entry.gatewayModel = strings.TrimSpace(parsed.Plan.Endpoint.Model)
-			}
+			entry.endpointModel = strings.TrimSpace(parsed.Plan.Endpoint.Model)
 		}
-		if entry.gatewayModel == "" && parsed.Registration != nil {
-			entry.gatewayModel = strings.TrimSpace(parsed.Registration.Model)
+		if entry.endpointModel == "" && parsed.Registration != nil {
+			entry.endpointModel = strings.TrimSpace(parsed.Registration.Model)
 		}
 	}
 	k.files[name] = entry

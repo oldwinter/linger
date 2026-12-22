@@ -29,9 +29,9 @@ const (
 	concurrencyProbeTempPrefix = ".concurrency-probes-"
 	// concurrencyProbeVersion invalidates cached entries written by older
 	// probe logic without changing the file schema.
-	// v4 invalidates early v3 caches and enforces the short-baseline relative
-	// noise allowance cap alongside calibrated unified-memory thresholds.
-	concurrencyProbeVersion = uint64(4)
+	// v5 removes the sub-10ms noise-allowance cliff so short baselines (e.g.
+	// 9ms serialized) cannot falsely promote to concurrency 2.
+	concurrencyProbeVersion = uint64(5)
 
 	maxProbedConcurrency     = uint64(2)
 	maxLocalModelConcurrency = uint64(64) // Runner Gateway LocalModel.concurrency
@@ -325,40 +325,37 @@ type deployRecord struct {
 	} `json:"registration"`
 }
 
-func deployRecordMatchesModelAlias(rec deployRecord, fileBase, modelID, sanitizedTarget string) (int, bool) {
+func deployRecordMatchesModelAlias(rec deployRecord, modelID string) bool {
 	trimmedTarget := strings.TrimSpace(modelID)
 	if trimmedTarget == "" {
-		return 1, true
+		return false
 	}
 	if rec.ID != "" && rec.ID == trimmedTarget {
-		return 3, true
+		return true
 	}
 	if rec.PiModel != "" && rec.PiModel == trimmedTarget {
-		return 3, true
+		return true
 	}
 	if rec.Registration != nil {
 		if rec.Registration.PiModel != "" && rec.Registration.PiModel == trimmedTarget {
-			return 3, true
+			return true
 		}
 		if rec.Registration.Model != "" && rec.Registration.Model == trimmedTarget {
-			return 3, true
+			return true
 		}
 	}
 	if rec.Plan != nil && rec.Plan.Endpoint != nil {
 		if rec.Plan.Endpoint.PiModel != "" && rec.Plan.Endpoint.PiModel == trimmedTarget {
-			return 3, true
+			return true
 		}
 		if rec.Plan.Endpoint.GatewayModel != "" && rec.Plan.Endpoint.GatewayModel == trimmedTarget {
-			return 3, true
+			return true
 		}
 		if rec.Plan.Endpoint.Model != "" && rec.Plan.Endpoint.Model == trimmedTarget {
-			return 3, true
+			return true
 		}
 	}
-	if sanitizedTarget != "" && (fileBase == sanitizedTarget || (rec.ID != "" && sanitizeModelFilename(rec.ID) == sanitizedTarget)) {
-		return 2, true
-	}
-	return 0, false
+	return false
 }
 
 func sanitizeModelFilename(id string) string {
@@ -366,14 +363,11 @@ func sanitizeModelFilename(id string) string {
 }
 
 // lookupDeployRecord scans <LOCALMODELS_STATE>/library/models/*.json and
-// returns the highest-ranked matching deploy record. When requireEndpointMatch
-// is true, only records whose endpoint shares the same loopback root as baseURL
-// are considered so credentials from another server are never returned.
-func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMatch bool) *deployRecord {
-	if toolStateDir == "" {
-		return nil
-	}
-	if requireEndpointMatch && strings.TrimSpace(baseURL) == "" {
+// returns the deploy record matching BOTH exact model ID/registered alias AND
+// normalized loopback endpoint root. Records on different endpoints or with
+// unrelated model IDs (including colliding sanitized filenames) are rejected.
+func lookupDeployRecord(toolStateDir, modelID, baseURL string) *deployRecord {
+	if toolStateDir == "" || strings.TrimSpace(modelID) == "" || strings.TrimSpace(baseURL) == "" {
 		return nil
 	}
 	modelsDir := filepath.Join(toolStateDir, "library", "models")
@@ -389,11 +383,6 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMa
 	}
 	sort.Strings(names)
 
-	sanitizedTarget := sanitizeModelFilename(modelID)
-	normalizedTargetURL := normalizeEndpointURL(baseURL)
-
-	var bestRecord *deployRecord
-	bestRank := 0
 	for _, name := range names {
 		path := filepath.Join(modelsDir, name)
 		info, err := os.Lstat(path)
@@ -408,81 +397,109 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMa
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
-		if requireEndpointMatch {
-			if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
-				continue
-			}
+		if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
+			continue
 		}
-		fileBase := strings.TrimSuffix(name, ".json")
-		rank, modelMatched := deployRecordMatchesModelAlias(rec, fileBase, modelID, sanitizedTarget)
-		if requireEndpointMatch {
-			if !modelMatched {
-				continue
-			}
-		} else if !modelMatched {
-			if normalizedTargetURL != "" && rec.Plan != nil && rec.Plan.Endpoint != nil &&
-				normalizeEndpointURL(rec.Plan.Endpoint.BaseURL) == normalizedTargetURL {
-				rank = 1
-			}
+		if !deployRecordMatchesModelAlias(rec, modelID) {
+			continue
 		}
-		if rank > bestRank {
-			bestRank = rank
-			copied := rec
-			bestRecord = &copied
-			if bestRank == 3 {
-				break
-			}
-		}
+		copied := rec
+		return &copied
 	}
-	return bestRecord
+	return nil
 }
 
-func readDeployRecordAPIKey(rec *deployRecord) string {
+func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) {
 	if rec == nil || rec.Plan == nil || rec.Plan.Service == nil {
-		return ""
+		return "", ""
 	}
 	deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
 	if !isSafeAbsolutePath(deployDir) {
-		return ""
+		return "", ""
 	}
-	if key := readTelemetryAPIKey(filepath.Join(deployDir, "api-key")); key != "" {
-		return key
+	primaryPath := filepath.Clean(filepath.Join(deployDir, "api-key"))
+	if key := readTelemetryAPIKey(primaryPath); key != "" {
+		return primaryPath, key
 	}
-	return readTelemetryAPIKey(filepath.Join(deployDir, ".pinned-api-key"))
+	pinnedPath := filepath.Clean(filepath.Join(deployDir, ".pinned-api-key"))
+	if key := readTelemetryAPIKey(pinnedPath); key != "" {
+		return pinnedPath, key
+	}
+	return "", ""
+}
+
+// lookupEndpointBoundDeployAuthWithPath resolves the deploy record's endpoint
+// model, bearer token, and cleaned key file path strictly bound to BOTH exact
+// model/registered alias AND normalized loopback endpoint root.
+func lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
+	requestModel = modelID
+	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	if bestRecord == nil || bestRecord.Plan == nil {
+		return requestModel, "", ""
+	}
+	if bestRecord.Plan.Endpoint != nil {
+		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
+			requestModel = m
+		}
+	}
+	keyPath, apiKey = readDeployRecordAPIKeyWithPath(bestRecord)
+	return requestModel, apiKey, keyPath
 }
 
 // lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
-// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token.
-// Missing records or api-key files return empty credentials gracefully.
+// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token,
+// strictly requiring BOTH exact model/registered-alias and normalized endpoint
+// match so credentials from another port or model are never returned.
 func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
-	requestModel = modelID
-	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, false)
-	if bestRecord == nil || bestRecord.Plan == nil {
-		return requestModel, ""
-	}
-	if bestRecord.Plan.Endpoint != nil {
-		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
-			requestModel = m
-		}
-	}
-	return requestModel, readDeployRecordAPIKey(bestRecord)
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
 }
 
 // lookupEndpointBoundDeployAuth resolves the deploy record API key strictly
-// bound to the normalized loopback endpoint root so a stale telemetry snapshot
-// for an old port cannot grab a newly redeployed port's API key for the same model ID.
+// bound to BOTH exact model/registered alias and normalized loopback endpoint root.
 func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
-	requestModel = modelID
-	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, strings.TrimSpace(baseURL) != "")
-	if bestRecord == nil || bestRecord.Plan == nil {
-		return requestModel, ""
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
+}
+
+func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiKey, keyPath string) {
+	trimmedModel := strings.TrimSpace(modelID)
+	if toolStateDir == "" || trimmedModel == "" || strings.TrimSpace(baseURL) == "" {
+		return "", ""
 	}
-	if bestRecord.Plan.Endpoint != nil {
-		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
-			requestModel = m
+	index, ok := readRuntimeIndex(toolStateDir)
+	if !ok {
+		return "", ""
+	}
+	for _, record := range index.models {
+		if !sameEndpointRoot(record.BaseURL, baseURL) {
+			continue
+		}
+		if record.ID != trimmedModel && (record.PiModel == "" || record.PiModel != trimmedModel) {
+			continue
+		}
+		cleanPath := strings.TrimSpace(record.APIKeyFile)
+		if !isSafeAbsolutePath(cleanPath) {
+			continue
+		}
+		cleanPath = filepath.Clean(cleanPath)
+		if key := readTelemetryAPIKey(cleanPath); key != "" {
+			return key, cleanPath
 		}
 	}
-	return requestModel, readDeployRecordAPIKey(bestRecord)
+	return "", ""
+}
+
+func verifyProbeDiskBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
+	if toolStateDir == "" || expectedKeyPath == "" {
+		return true
+	}
+	cleanExpected := filepath.Clean(expectedKeyPath)
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" && idxPath == cleanExpected {
+		return true
+	}
+	_, _, deployPath := lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return deployPath != "" && deployPath == cleanExpected
 }
 
 func normalizeEndpointURL(raw string) string {
@@ -538,15 +555,9 @@ func parsePolyStrataStatusDoc(status map[string]any) polyStatusProbeResult {
 func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, baseURL string) (uint64, polyStatusProbeResult) {
 	// The managed endpoint is the OpenAI API base, which can already end in /v1.
 	root := strings.TrimSuffix(baseURL, "/v1")
-	var apiKey string
-	if index, ok := readRuntimeIndex(p.toolStateDir); ok {
-		if record, found := matchDiskModelByID(index.models, modelID); found &&
-			strings.TrimSuffix(normalizeEndpointURL(record.BaseURL), "/v1") == normalizeEndpointURL(root) {
-			apiKey = readTelemetryAPIKey(record.APIKeyFile)
-		}
-	}
+	apiKey, keyPath := lookupRuntimeIndexAuthWithPath(p.toolStateDir, modelID, baseURL)
 	if apiKey == "" {
-		_, apiKey = lookupDeployAuth(p.toolStateDir, modelID, baseURL)
+		_, apiKey, keyPath = lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, modelID, baseURL)
 	}
 	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
 	defer cancel()
@@ -558,6 +569,9 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	}
 	var opErr *net.OpError
 	if ctx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
+		return 0, statusInfo
+	}
+	if keyPath != "" && !verifyProbeDiskBinding(p.toolStateDir, modelID, baseURL, keyPath) {
 		return 0, statusInfo
 	}
 	props, _ := p.readSlotsJSON(ctx, root+"/props", apiKey)
@@ -674,16 +688,16 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 	return p.probeModel(ctx, wire.LocalModel{ID: modelID}, rawBaseURL, configured, p.cfg.promptWords)
 }
 
-func (p *concurrencyProber) resolveAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string) {
+func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string) {
 	if p != nil && p.authLookup != nil {
 		if reqModel, key, ok := p.authLookup(model, baseURL); ok {
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			return reqModel, key
+			return reqModel, key, ""
 		}
 	}
-	return lookupDeployAuth(p.toolStateDir, model.ID, baseURL)
+	return lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
 }
 
 func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (uint64, bool) {
@@ -698,29 +712,31 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 		slog.Warn("local_models.concurrency_probe_rejected_url", "model", model.ID)
 		return 0, false
 	}
-	requestModel, apiKey := p.resolveAuth(model, baseURL)
+	requestModel, apiKey, keyPath := p.resolveAuthWithBinding(model, baseURL)
+	bindingValid := func() bool {
+		return keyPath == "" || verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, keyPath)
+	}
 	cacheStoreOff := isOMLXOrMLXEngine(model.Engine)
 
-	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff)
-	if authFailed || !ready || ctx.Err() != nil {
+	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff, bindingValid)
+	if authFailed || !ready || ctx.Err() != nil || !bindingValid() {
 		return 0, false
 	}
 
 	baselineCtx, cancelBaseline := context.WithTimeout(ctx, p.cfg.baselineTimeout)
 	t1, err := p.runChatCompletion(baselineCtx, baseURL, requestModel, apiKey, buildProbePrompt(probeVariantBaseline, promptWords), cacheStoreOff)
 	cancelBaseline()
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || !bindingValid() {
 		slog.Warn("local_models.concurrency_probe_baseline_failed", "model", model.ID, "error", err)
 		return 0, false
 	}
 
-	// Cap default fixed noise allowance as a bounded share of the baseline (15%)
-	// for real inference baselines (>= 10ms) so fast baselines (e.g. 20ms) cannot
+	// Cap default fixed noise allowance as a strict bounded share of the baseline
+	// (15%) across ALL baselines so short baselines (e.g. 9ms, 10ms, 20ms) cannot
 	// let a strictly serialized 2.0x second request slip under threshold
-	// (1.6x + 0.15x = 1.75x < 2.0x), while preserving the small fixed loopback
-	// jitter cushion for sub-10ms synthetic/instant responses.
+	// (1.6x + 0.15x = 1.75x < 2.0x).
 	effectiveNoise := p.cfg.noiseAllowance
-	if t1 >= defaultProbeNoiseAllowance && effectiveNoise <= defaultProbeNoiseAllowance {
+	if effectiveNoise <= defaultProbeNoiseAllowance {
 		effectiveNoise = min(effectiveNoise, time.Duration(0.15*float64(t1)))
 	}
 	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + effectiveNoise
@@ -799,11 +815,11 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 	return min(configured, maxProbedConcurrency), true
 }
 
-func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool) (ready, authFailed bool) {
+func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool, bindingValid func() bool) (ready, authFailed bool) {
 	deadline := time.Now().Add(p.cfg.readinessTimeout)
 	modelsURL := baseURL + "/models"
 	for {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (bindingValid != nil && !bindingValid()) {
 			return false, false
 		}
 		remaining := time.Until(deadline)

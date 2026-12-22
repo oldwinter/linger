@@ -363,28 +363,31 @@ export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
 
 /**
  * Verifies that a concrete final execution target has trusted local Pi
- * provenance (never a cloud runtime, BYOK proxy, subscription link, or
- * untrusted model name carrying `-FP16` / `-Q4` suffixes).
+ * provenance AND an explicitly bound local `wireModel` from the live catalog
+ * (never trusting a stale `placement.model` or letting an empty `wireModel`
+ * fall through to Pi's default/BYOK model).
  */
 export function isTrustedLocalFinalTarget(
   runtimeType: LocalRuntimeType,
   model: StandbyRuntimeModelInfo | undefined,
   wireModel: string | undefined,
-  placementModel: string | undefined,
 ): boolean {
   if (runtimeType !== "pi") return false;
-  if (model) {
-    return isLocalPiModel(model);
-  }
-  return isTrustedLocalModelTarget("pi", wireModel ?? placementModel);
+  if (!model || !isLocalPiModel(model)) return false;
+  const boundWire = wireModel?.trim();
+  const modelWire = model.runtimeModel?.trim();
+  if (!boundWire || !modelWire || boundWire !== modelWire) return false;
+  return isTrustedLocalModelTarget("pi", boundWire, model.link);
 }
 
 export function isAddressableLocalPiModel(
   model: StandbyRuntimeModelInfo,
 ): boolean {
+  const runtimeModel = model.runtimeModel?.trim();
   return (
     isLocalPiModel(model) &&
-    (model.runtimeModel !== undefined || model.isDefault === true)
+    Boolean(runtimeModel) &&
+    isTrustedLocalModelTarget("pi", runtimeModel, model.link)
   );
 }
 

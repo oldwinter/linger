@@ -289,6 +289,57 @@ describe("local-model-sampling", () => {
     expect(ollamaCaps.isLocalModel).toBe(true);
     expect(ollamaCaps.supportsTemperature).toBe(true);
     expect(ollamaCaps.supportsThinkingNone).toBe(true);
+
+    // Round 3 P1-2 & P2-2: Claude Opus 4.7 unconditionally blocks temperature,
+    // thinking-enabled Claude 4.x blocks temperature unless effort="none", and
+    // display labels never unlock temperature on unknown cloud/BYOK models.
+    expect(
+      isFixedTemperatureReasoningModel("localmodels-byok/claude-opus-4-7"),
+    ).toBe(true);
+    expect(isFixedTemperatureReasoningModel("anthropic/claude-opus-4.7")).toBe(
+      true,
+    );
+    for (const effort of [undefined, "none", "low", "high"]) {
+      const opus47Caps = resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId: "localmodels-byok/claude-opus-4-7",
+        reasoningEffort: effort,
+      });
+      expect(opus47Caps.supportsTemperature).toBe(false);
+      expect(opus47Caps.temperatureUnsupportedReason).toBe(
+        "model_fixed_temperature",
+      );
+    }
+    expect(
+      resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId: "localmodels-byok/claude-sonnet-4-6",
+        reasoningEffort: "low",
+      }).supportsTemperature,
+    ).toBe(false);
+    expect(
+      resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId: "localmodels-byok/claude-sonnet-4-6",
+      }).supportsTemperature,
+    ).toBe(false);
+    expect(
+      resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId: "localmodels-byok/claude-sonnet-4-6",
+        reasoningEffort: "none",
+      }).supportsTemperature,
+    ).toBe(true);
+    const labeledUnknownCloud = resolveModelSamplingCapabilities({
+      runtimeType: "pi",
+      modelId: "localmodels-byok/unknown-cloud-v1",
+      modelLabel: "Qwen3-4B",
+    });
+    expect(labeledUnknownCloud.isLocalModel).toBe(false);
+    expect(labeledUnknownCloud.supportsTemperature).toBe(false);
+    expect(labeledUnknownCloud.temperatureUnsupportedReason).toBe(
+      "model_fixed_temperature",
+    );
   });
 
   it("distinguishes custom override vs model recommendation vs generic default and validates temperature bounds", () => {

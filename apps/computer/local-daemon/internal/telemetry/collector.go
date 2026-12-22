@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +29,6 @@ const (
 	maxDeployFileSize      = 1 << 20
 	maxDeployKeySize       = 64 << 10
 )
-
-var sanitizeFilenameRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // CompanionMemorySample holds point-in-time non-LLM local AI memory footprints
 // reconciled into SystemTelemetryMemory without double-counting against OS/app pages.

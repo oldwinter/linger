@@ -186,7 +186,16 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	if err != nil {
 		return Outcome{}, "", err
 	}
-	if model != "" && model != piDefaultModel && !IsManagedPiModel(model) {
+	requireLocalModel := strings.TrimSpace(profile.LocalEngine) != ""
+	if requireLocalModel {
+		if isPiDefaultModelAlias(model) || !IsLocalManagedPiModel(model) {
+			return Outcome{}, "", errors.New("Pi local model constraint requires an explicit managed local model")
+		}
+	} else if requiredEndpoint != nil {
+		if isPiDefaultModelAlias(model) || !IsManagedPiModel(model) {
+			return Outcome{}, "", errors.New("Pi pinned endpoint constraint requires an explicit managed model")
+		}
+	} else if model != "" && model != piDefaultModel && !IsManagedPiModel(model) {
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
 	}
 	args := append([]string{"--mode", "rpc", "--no-session", "--no-tools"}, PiRPCResourceArgs(instructionsFile)...)
@@ -256,6 +265,10 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	if !IsManagedPiProvider(catalog.Model.Provider) {
 		cancelProbe()
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
+	}
+	if requireLocalModel && !IsLocalManagedPiProvider(catalog.Model.Provider) {
+		cancelProbe()
+		return Outcome{}, "", errors.New("Pi local model constraint rejected non-local resolved provider")
 	}
 	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
 	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(model, reportedModel) {

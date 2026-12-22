@@ -1443,5 +1443,170 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     } finally {
       aliasAndColonHarness.modelCall.close();
     }
+
+    // 4. Round 3 P1-1: localOnly=true pointing to removed local override with
+    //    empty Pi catalog OR two non-default BYOK models MUST reject BEFORE
+    //    acquiring any queue slot or sending an empty-model Pi invocation.
+    for (const scenario of [
+      { name: "empty-catalog", piCatalog: [] as const },
+      {
+        name: "two-non-default-byok",
+        piCatalog: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            link: "api" as const,
+          },
+          {
+            id: "localmodels-byok/gpt-4o",
+            runtimeModel: "localmodels-byok/gpt-4o",
+            link: "api" as const,
+          },
+        ] as const,
+      },
+    ]) {
+      const h = createHarness({
+        readyRuntimes: ["pi"],
+        catalogs: { pi: scenario.piCatalog },
+        snapshot: () => makeSnapshot({ available: false, models: [] }),
+      });
+      const removedPlacement: ModelPlacement = {
+        ...piPlacement,
+        model: "localmodels-lib-removed/old-model",
+        workloadOverrides: {
+          wiki_lint: {
+            computerId: "computer-1",
+            runtimeType: "pi",
+            model: "localmodels-lib-removed/old-model",
+          },
+        },
+      };
+      try {
+        await expect(
+          h.modelCall.text({
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: `wiki:lint:r3-single:${scenario.name}`,
+            placement: removedPlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+            input: "Strictly local single",
+          }),
+        ).rejects.toMatchObject({
+          kind: "runtime_unavailable",
+          runtimeOutcome: "runtime_unavailable",
+        });
+        await expect(
+          h.modelCall.chain(
+            {
+              kind: "wiki",
+              workloadKind: "wiki_lint",
+              key: `wiki:lint:r3-chain:${scenario.name}`,
+              placement: removedPlacement,
+              preferHeterogeneousFrom: { localOnly: true },
+            },
+            async (chain) =>
+              chain.text({ step: "s1", input: "Strictly local chain" }),
+          ),
+        ).rejects.toMatchObject({
+          kind: "runtime_unavailable",
+          runtimeOutcome: "runtime_unavailable",
+        });
+        expect(h.acquiredEndpoints).toEqual([]);
+        expect(h.invokeModel).not.toHaveBeenCalled();
+      } finally {
+        h.modelCall.close();
+      }
+    }
+
+    // 5. Round 3 P1-2 & P2-2: claude-opus-4-7 (any effort), thinking-enabled
+    //    claude-sonnet-4-6, and unknown-cloud-v1 labeled "Qwen3-4B" omit temperature.
+    const strictCloudTempHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/claude-opus-4-7",
+            runtimeModel: "localmodels-byok/claude-opus-4-7",
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/claude-sonnet-4-6",
+            runtimeModel: "localmodels-byok/claude-sonnet-4-6",
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/unknown-cloud-v1",
+            label: "Qwen3-4B",
+            runtimeModel: "localmodels-byok/unknown-cloud-v1",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:opus-4-7-none",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-opus-4-7",
+          reasoningEffort: "none",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:sonnet-4-6-low",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-sonnet-4-6",
+          reasoningEffort: "low",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:sonnet-4-6-none",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-sonnet-4-6",
+          reasoningEffort: "none",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBe(0.27);
+
+      await strictCloudTempHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:unknown-cloud-qwen-label",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/unknown-cloud-v1",
+          temperature: 0.27,
+        },
+        input: "Summarize",
+      });
+      expect(
+        strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBeUndefined();
+    } finally {
+      strictCloudTempHarness.modelCall.close();
+    }
   });
 });

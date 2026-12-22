@@ -225,7 +225,7 @@ export function TokenSavingPresetCard({
   );
   const temperatureResolution = resolveEffectiveTemperature({
     modelId: effectiveModelId,
-    modelLabel: selectedModelMeta?.label,
+    modelLabel: localModelSelected ? selectedModelMeta?.label : undefined,
     workloadKind: "triage",
   });
 
