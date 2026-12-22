@@ -26,6 +26,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
+import { FORBIDDEN_SIMPLE_JARGON_RE } from "./health-checkup/checkup-rules";
 import { engineNameCopy } from "./local-model-engine";
 import { LocalModelEngineUpgradeSection } from "./local-model-engine-upgrade";
 import {
@@ -970,15 +971,41 @@ export function ModelFacts({
     model.forced ||
     model.memory_pressure_warning,
   );
-  const degradationLabel = degradationReasonLabel(model.degradation_reason, t);
-  const pressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
+  const rawDegradationLabel = degradationReasonLabel(
+    model.degradation_reason,
+    t,
+  );
+  const hasSimpleJargon = (text: string | undefined): boolean =>
+    Boolean(
+      text &&
+      (FORBIDDEN_SIMPLE_JARGON_RE.test(text) ||
+        /\b(?:MoE|Dense|quant)\b|\u91cf\u5316/iu.test(text)),
+    );
+  const degradationLabel =
+    isSimpleMode &&
+    (model.degradation_reason === "oom_retry" ||
+      hasSimpleJargon(rawDegradationLabel))
+      ? t(ux.simpleDegradationMemoryAdjusted)
+      : rawDegradationLabel;
+  const rawPressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
+  const pressureCopy =
+    isSimpleMode && rawPressureCopy && hasSimpleJargon(rawPressureCopy.detail)
+      ? {
+          detail: t(ux.simpleDegradationMemoryAdjusted),
+          label: rawPressureCopy.label,
+        }
+      : rawPressureCopy;
   const showPostureSection = isSimpleMode
     ? hasDegradationAlert
     : Boolean(effectivePosture || requestedPosture || hasDegradationAlert);
 
   // Provenance.
   const safeSourceHref = safeModelSourceUrl(model.source_url);
-  const descriptionText = model.description?.trim();
+  const rawDescriptionText = model.description?.trim();
+  const descriptionText =
+    isSimpleMode && hasSimpleJargon(rawDescriptionText)
+      ? undefined
+      : rawDescriptionText;
   const showProvenance = Boolean(
     descriptionText || model.publisher || model.license || safeSourceHref,
   );

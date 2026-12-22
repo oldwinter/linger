@@ -63,6 +63,7 @@ import {
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
+import { FORBIDDEN_SIMPLE_JARGON_RE } from "./health-checkup/checkup-rules";
 import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
 import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
@@ -293,9 +294,11 @@ function RowMetadataPills({
 
 function DownloadProgress({
   model,
+  modelName,
   progress,
 }: {
   model: LocalModel;
+  modelName?: string;
   progress: number;
 }) {
   const t = useT();
@@ -331,7 +334,7 @@ function DownloadProgress({
   return (
     <div className="space-y-1.5 px-4 pb-3" data-download-telemetry="">
       <span
-        aria-label={t(m.downloadProgress, { name: model.name })}
+        aria-label={t(m.downloadProgress, { name: modelName ?? model.name })}
         aria-valuemax={100}
         aria-valuemin={0}
         aria-valuenow={shownProgress}
@@ -423,11 +426,33 @@ export function ModelRow({
   const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const panelId = useId();
   // What is wrong, if anything, shows on the info icon in its color.
-  const issue = modelIssue(entry, view, t, computer);
+  const rawIssue = modelIssue(entry, view, t, computer);
+  const hasSimpleJargon = (text: string | undefined): boolean =>
+    Boolean(
+      text &&
+      (FORBIDDEN_SIMPLE_JARGON_RE.test(text) ||
+        /\b(?:MoE|Dense|quant)\b|\u91cf\u5316/iu.test(text)),
+    );
+  const issue =
+    isSimpleMode && rawIssue && hasSimpleJargon(rawIssue.text)
+      ? {
+          text:
+            entry.status === "failed"
+              ? t(ux.simpleIssueLoadFailed)
+              : entry.status === "unavailable"
+                ? t(ux.simpleIssueUnavailable)
+                : t(ux.simpleMemoryAdjustedBadge),
+          tone: rawIssue.tone,
+        }
+      : rawIssue;
   // The info icon shows the issue on hover; assistive technology reads it as
   // the row button's description.
   const issueId = useId();
   const { model } = entry;
+  const hintDescription =
+    isSimpleMode && hasSimpleJargon(model.description)
+      ? undefined
+      : model.description;
   const { download: steadyDownload } = useSteadyModelDownload(
     model.id,
     model.state,
@@ -634,12 +659,12 @@ export function ModelRow({
               <span className="truncate text-sm font-medium text-foreground">
                 {displayName}
               </span>
-              {issue || model.description ? (
+              {issue || hintDescription ? (
                 <Hint
                   align="start"
                   floating
                   placement="top"
-                  text={issue?.text ?? model.description}
+                  text={issue?.text ?? hintDescription}
                 >
                   <span
                     aria-hidden
@@ -750,6 +775,7 @@ export function ModelRow({
               onSelectVariant={onSelectVariant}
               selectedId={model.id}
               variants={variants}
+              view={view}
             />
           ) : null}
           {showsSwitchButton ? (
@@ -817,7 +843,11 @@ export function ModelRow({
         </div>
       </div>
       {entry.status === "downloading" ? (
-        <DownloadProgress model={steadyModel} progress={progress} />
+        <DownloadProgress
+          model={steadyModel}
+          modelName={accessibleModelName}
+          progress={progress}
+        />
       ) : null}
       <AutoHeight open={expanded}>
         <div

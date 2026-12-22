@@ -309,14 +309,28 @@ export function ByokPanel({
     : null;
   const aliasUnsupported = status.byok_display_name_supported !== true;
   const trimmedModelId = modelId.trim();
-  const sanitizedDisplayName = aliasUnsupported
-    ? ""
-    : sanitizeByokDisplayName(displayName);
+  const sanitizedDisplayName = sanitizeByokDisplayName(displayName);
+  const sanitizedInitialDisplayName =
+    sanitizeByokDisplayName(initialDisplayName);
+  const aliasEdited = sanitizedDisplayName !== sanitizedInitialDisplayName;
+  // Tri-state display_name wire semantics:
+  // - undefined (omitted): preserve existing alias (or alias unsupported)
+  // - "": explicit clear when user emptied an existing saved alias
+  // - non-empty string: explicit set/rename
+  const wireDisplayName: string | undefined = aliasUnsupported
+    ? undefined
+    : aliasEdited
+      ? sanitizedDisplayName
+      : sanitizedDisplayName !== ""
+        ? sanitizedDisplayName
+        : undefined;
   const input: ByokInput | null = address
     ? {
         ...address,
         model_id: trimmedModelId,
-        ...(sanitizedDisplayName ? { display_name: sanitizedDisplayName } : {}),
+        ...(wireDisplayName !== undefined
+          ? { display_name: wireDisplayName }
+          : {}),
       }
     : null;
   // The Computer decides whether the endpoint needs a key: one on this

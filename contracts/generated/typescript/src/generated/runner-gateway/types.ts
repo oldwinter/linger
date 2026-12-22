@@ -2427,7 +2427,7 @@ export interface ByokConfigInput {
   api_key?: string;
   model_id?: string;
   /**
-   * Optional user-defined display alias for UI only; upstream API requests always send model_id.
+   * Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.
    */
   display_name?: string;
   context_window?: number;

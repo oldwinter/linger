@@ -1560,30 +1560,33 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	if err != nil {
 		return wire.ModelSourceStatus{}, err
 	}
+	hasDisplayNameUpdate := input != nil && input.DisplayName != nil
 	requestedDisplayName := ""
-	if input != nil {
-		requestedDisplayName = input.DisplayName
+	if hasDisplayNameUpdate {
+		requestedDisplayName = *input.DisplayName
 	}
 	previous, prevErr := LoadByokCredentials(m.stateDir)
 	// Display-alias-only fast path: when BYOK is already active on the exact
-	// same endpoint (URL/RequestURL, protocol, key, model_id) and only the
-	// display alias changed (without explicit context_window or concurrency
-	// edits), update ONLY the local alias sidecar and Pi catalog label — never
-	// re-probing upstream, altering stored URL parts, or resetting manual
-	// concurrency back to auto.
+	// same endpoint (URL/RequestURL, protocol, key, model_id) and the caller
+	// explicitly provided display_name (non-empty set OR "" explicit clear)
+	// without context_window or concurrency edits, update ONLY the local alias
+	// sidecar and Pi catalog label — never re-probing upstream, altering stored
+	// URL parts, or resetting manual concurrency back to auto.
 	sameTarget := prevErr == nil && previous != nil && (endpoint.matches(previous) ||
 		(endpoint.ModelID == previous.ModelID &&
 			endpoint.Protocol == previous.Protocol &&
 			endpoint.APIKey == previous.APIKey &&
 			endpoint.RequestURL() == previous.RequestURL()))
+	preservedAlias := ""
 	if sameTarget {
+		preservedAlias = LoadByokAlias(m.stateDir, previous)
 		overlay := ReadOverlay(m.stateDir)
 		alreadyActiveByok := overlay != nil && overlay.Mode == "byok"
 		contextUnchanged := input == nil || input.ContextWindow == nil ||
 			(previous.ExplicitContextWindow && *input.ContextWindow == previous.ContextWindow)
 		concurrencyUnchanged := input == nil || input.Concurrency == nil ||
 			*input.Concurrency == previous.Concurrency
-		aliasChanged := SanitizeByokDisplayName(requestedDisplayName) != LoadByokAlias(m.stateDir, previous)
+		aliasChanged := hasDisplayNameUpdate && SanitizeByokDisplayName(requestedDisplayName) != preservedAlias
 		if alreadyActiveByok && contextUnchanged && concurrencyUnchanged && aliasChanged {
 			return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 				if err := SaveByokAlias(m.stateDir, *previous, requestedDisplayName); err != nil {
@@ -1622,7 +1625,17 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 		if err := SaveByokCredentials(m.stateDir, creds); err != nil {
 			return wire.ModelSourceStatus{}, err
 		}
-		if err := SaveByokAlias(m.stateDir, creds, requestedDisplayName); err != nil {
+		// Tri-state display_name handling:
+		// - explicit non-nil pointer -> set (non-empty) or clear ("")
+		// - nil pointer (omitted, e.g. CLI) -> preserve existing alias on same
+		//   target; clear stale alias when switching to a different target.
+		nextAlias := ""
+		if hasDisplayNameUpdate {
+			nextAlias = requestedDisplayName
+		} else if sameTarget {
+			nextAlias = preservedAlias
+		}
+		if err := SaveByokAlias(m.stateDir, creds, nextAlias); err != nil {
 			return wire.ModelSourceStatus{}, &ModelSourceError{
 				Code:    CodeToolFailed,
 				Message: "Could not save BYOK model alias on this Computer.",

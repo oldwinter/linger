@@ -11,7 +11,101 @@ import (
 
 	lh "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+var (
+	resetDefaultsReloadWaitTimeout  = 25 * time.Second
+	resetDefaultsReloadPollInterval = 100 * time.Millisecond
+)
+
+func findSnapshotModel(snap *wire.LocalModelsSnapshot, modelID string) (wire.LocalModel, bool) {
+	if snap == nil {
+		return wire.LocalModel{}, false
+	}
+	for _, m := range snap.Models {
+		if m.ID == modelID {
+			return m, true
+		}
+	}
+	return wire.LocalModel{}, false
+}
+
+// waitForReloadTerminalLoaded waits until target modelID genuinely reaches
+// terminal "loaded" state after Act(ActionLoad) accepts the request. Because
+// Library.Act answers on initial "loading"/progress before the engine finishes
+// starting, failing or timing out here aborts ResetToDefaults BEFORE any
+// overrides are deleted or collecting verifications are cancelled.
+func waitForReloadTerminalLoaded(
+	ctx context.Context,
+	sp localModelSnapshotProvider,
+	modelID string,
+	preObservedAt string,
+	preState string,
+	timeout time.Duration,
+	pollInterval time.Duration,
+) error {
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
+	if pollInterval <= 0 {
+		pollInterval = 100 * time.Millisecond
+	}
+	sawLoading := preState == "loading"
+	checkOnce := func() (done bool, err error) {
+		snap := sp.Snapshot()
+		row, found := findSnapshotModel(snap, modelID)
+		if !found {
+			return false, nil
+		}
+		if row.State == "loaded" {
+			return true, nil
+		}
+		if row.State == "loading" {
+			sawLoading = true
+			return false, nil
+		}
+		fresh := preObservedAt == "" || snap.ObservedAt != preObservedAt || row.State != preState
+		if !fresh && !sawLoading {
+			return false, nil
+		}
+		if row.State == "failed" {
+			if row.Error != nil && row.Error.Code != "" {
+				return true, fmt.Errorf("reload %s failed (%s): %s", modelID, row.Error.Code, row.Error.Detail)
+			}
+			return true, fmt.Errorf("reload %s entered failed state", modelID)
+		}
+		if sawLoading && (row.State == "idle" || row.State == "absent" || row.State == "unavailable") {
+			return true, fmt.Errorf("reload %s ended in state %s instead of loaded", modelID, row.State)
+		}
+		return false, nil
+	}
+
+	if done, err := checkOnce(); done {
+		return err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			if done, err := checkOnce(); done {
+				return err
+			}
+			return fmt.Errorf("reload %s timed out waiting to reach loaded state", modelID)
+		case <-ticker.C:
+			if done, err := checkOnce(); done {
+				return err
+			}
+		}
+	}
+}
 
 // ResetLocalModelDefaults serializes one-click recovery, restores controllable
 // local-model runtime parameters (real startup idle TTL, foreground quiet
@@ -128,15 +222,28 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		return true, nil
 	}
 
-	// Confirm target model reload strictly BEFORE deleting persisted overrides
-	// or cancelling collecting verifications so unanswered loads or LOAD_NO_ROOM
-	// refusals never drop override tracking or falsely mark snapshots rolled_back.
+	// Confirm target model reload reaches terminal "loaded" state strictly
+	// BEFORE deleting persisted overrides or cancelling collecting verifications
+	// so unanswered loads, immediate refusals, delayed loading->failed exits, or
+	// timeouts never drop override tracking or falsely mark snapshots rolled_back.
 	trimmedModel := strings.TrimSpace(modelID)
 	var confirmReload func(rctx context.Context) error
 	if trimmedModel != "" {
 		confirmReload = func(rctx context.Context) error {
 			if d.localModels == nil {
 				return fmt.Errorf("local model engine is unavailable to reload %s", trimmedModel)
+			}
+			sp, hasSnap := d.localModels.(localModelSnapshotProvider)
+			if !hasSnap {
+				return fmt.Errorf("local model snapshot provider is unavailable to confirm reload of %s", trimmedModel)
+			}
+			preObservedAt := ""
+			preState := ""
+			if preSnap := sp.Snapshot(); preSnap != nil {
+				preObservedAt = preSnap.ObservedAt
+				if preRow, ok := findSnapshotModel(preSnap, trimmedModel); ok {
+					preState = preRow.State
+				}
 			}
 			refusal, answered := d.localModels.Act(rctx, localmodels.Action{
 				Name:  localmodels.ActionLoad,
@@ -147,6 +254,17 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			}
 			if refusal != nil {
 				return fmt.Errorf("reload %s refused (%s): %s", trimmedModel, refusal.Code, refusal.Detail)
+			}
+			if err := waitForReloadTerminalLoaded(
+				rctx,
+				sp,
+				trimmedModel,
+				preObservedAt,
+				preState,
+				resetDefaultsReloadWaitTimeout,
+				resetDefaultsReloadPollInterval,
+			); err != nil {
+				return err
 			}
 			resp.ReloadedModelID = trimmedModel
 			return nil

@@ -1090,7 +1090,7 @@ type ByokConfigInput struct {
 	Protocol      string  `json:"protocol"`
 	APIKey        string  `json:"api_key,omitempty"`
 	ModelID       string  `json:"model_id,omitempty"`
-	DisplayName   string  `json:"display_name,omitempty"`
+	DisplayName   *string `json:"display_name,omitempty"`
 	ContextWindow *uint64 `json:"context_window,omitempty"`
 	Concurrency   *uint64 `json:"concurrency,omitempty"`
 	ReuseSavedKey *bool   `json:"reuse_saved_key,omitempty"`

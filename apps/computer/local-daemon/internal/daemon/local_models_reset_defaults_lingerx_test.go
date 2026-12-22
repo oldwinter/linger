@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,9 +18,32 @@ type unansweredActTunableLibrary struct {
 	fakeTunableLibrary
 	answered bool
 	refusal  *wire.LocalModelActionRefusal
+	mu       sync.Mutex
+	snap     *wire.LocalModelsSnapshot
+	onAct    func()
+}
+
+func (u *unansweredActTunableLibrary) Snapshot() *wire.LocalModelsSnapshot {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.snap == nil {
+		return nil
+	}
+	copied := *u.snap
+	copied.Models = append([]wire.LocalModel(nil), u.snap.Models...)
+	return &copied
+}
+
+func (u *unansweredActTunableLibrary) setSnapshot(snap *wire.LocalModelsSnapshot) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.snap = snap
 }
 
 func (u *unansweredActTunableLibrary) Act(_ context.Context, _ localmodels.Action, _ time.Time) (*wire.LocalModelActionRefusal, bool) {
+	if u.onAct != nil {
+		u.onAct()
+	}
 	return u.refusal, u.answered
 }
 
@@ -254,4 +279,197 @@ func TestDaemonResetLocalModelDefaultsFailsClosedOnInFlightUnavailableBackendOrU
 			}
 		})
 	}
+}
+
+func TestDaemonResetLocalModelDefaultsWaitsForTerminalLoadedAndPreservesOverridesOnDelayedFailure(t *testing.T) {
+	origTimeout := resetDefaultsReloadWaitTimeout
+	origPoll := resetDefaultsReloadPollInterval
+	resetDefaultsReloadWaitTimeout = 250 * time.Millisecond
+	resetDefaultsReloadPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		resetDefaultsReloadWaitTimeout = origTimeout
+		resetDefaultsReloadPollInterval = origPoll
+	})
+
+	const modelID = "qwen3-14b:4bit"
+
+	seedDaemon := func(t *testing.T, lib *unansweredActTunableLibrary) (*Daemon, *lh.Service) {
+		t.Helper()
+		d := &Daemon{
+			computerID:           "comp-delayed-reload",
+			localModels:          lib,
+			defaultIdleUnloadTTL: 10 * time.Minute,
+		}
+		svc, err := lh.NewService(lh.ServiceOptions{
+			DBPath:        filepath.Join(t.TempDir(), "lh-delayed.sqlite"),
+			ComputerID:    d.computerID,
+			KnobApplier:   &daemonHealthAdapter{daemon: d},
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close() })
+		d.healthService = svc
+
+		nowMs := time.Now().UnixMilli()
+		if _, err := svc.Store().SetOverride(lh.KnobIdleUnloadTTLSec, "1800", "snap-delayed", true); err != nil {
+			t.Fatalf("SetOverride: %v", err)
+		}
+		if err := svc.Store().CreateSnapshot(lh.SnapshotRecord{
+			Snapshot: lh.TuningSnapshot{
+				SnapshotID:     "snap-delayed",
+				IdempotencyKey: "idem-delayed",
+				ReportID:       "rep-delayed",
+				FindingIDs:     []string{"f-delayed"},
+				ComputerID:     d.computerID,
+				ExecutionMode:  lh.ExecutionModeUserConfirmed,
+				Status:         lh.SnapshotStatusApplied,
+				CanRollback:    true,
+				CreatedAtMs:    nowMs,
+			},
+			DiffSteps: []lh.MutationStep{
+				{KnobKey: lh.KnobIdleUnloadTTLSec, Layer: lh.LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+			},
+			UpdatedAtMs: nowMs,
+		}); err != nil {
+			t.Fatalf("CreateSnapshot: %v", err)
+		}
+		if err := svc.Store().UpsertVerification(lh.VerificationRecord{
+			Verification: lh.Verification{
+				VerificationID:  "ver-delayed",
+				SnapshotID:      "snap-delayed",
+				ReportID:        "rep-delayed",
+				ComputerID:      d.computerID,
+				EvalTargetEndMs: nowMs + int64(time.Hour/time.Millisecond),
+				Verdict:         lh.VerdictCollecting,
+			},
+		}); err != nil {
+			t.Fatalf("UpsertVerification: %v", err)
+		}
+		return d, svc
+	}
+
+	t.Run("accepted Act transitioning loading -> failed does NOT delete overrides or mark rolled_back", func(t *testing.T) {
+		lib := &unansweredActTunableLibrary{
+			fakeTunableLibrary: fakeTunableLibrary{
+				ttl:     30 * time.Minute,
+				standby: lh.StandbyPolicySkipWhenStandby,
+			},
+			answered: true,
+			snap: &wire.LocalModelsSnapshot{
+				Available:  true,
+				ObservedAt: "2026-12-22T02:00:00Z",
+				Models:     []wire.LocalModel{{ID: modelID, State: "failed"}},
+			},
+		}
+		lib.onAct = func() {
+			lib.setSnapshot(&wire.LocalModelsSnapshot{
+				Available:  true,
+				ObservedAt: "2026-12-22T02:00:01Z",
+				Models:     []wire.LocalModel{{ID: modelID, State: "loading"}},
+			})
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				lib.setSnapshot(&wire.LocalModelsSnapshot{
+					Available:  true,
+					ObservedAt: "2026-12-22T02:00:02Z",
+					Models: []wire.LocalModel{{
+						ID:    modelID,
+						State: "failed",
+						Error: &wire.LocalModelError{Code: "ENGINE_START_FAILED", Detail: "engine exited"},
+					}},
+				})
+			}()
+		}
+
+		d, svc := seedDaemon(t, lib)
+		_, err := d.ResetLocalModelDefaults(context.Background(), modelID)
+		if err == nil || !strings.Contains(err.Error(), "ENGINE_START_FAILED") {
+			t.Fatalf("expected ENGINE_START_FAILED error, got %v", err)
+		}
+		overrides, _ := svc.Store().ListOverrides()
+		if len(overrides) != 1 || overrides[lh.KnobIdleUnloadTTLSec].SnapshotID != "snap-delayed" {
+			t.Fatalf("override was deleted despite delayed load failure: %+v", overrides)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-delayed")
+		if err != nil || !ok || ver.Verification.Verdict != lh.VerdictCollecting {
+			t.Fatalf("verification mutated despite delayed load failure: %+v (err=%v)", ver, err)
+		}
+	})
+
+	t.Run("accepted Act stuck in loading times out without deleting overrides or marking rolled_back", func(t *testing.T) {
+		lib := &unansweredActTunableLibrary{
+			fakeTunableLibrary: fakeTunableLibrary{
+				ttl:     30 * time.Minute,
+				standby: lh.StandbyPolicySkipWhenStandby,
+			},
+			answered: true,
+			snap: &wire.LocalModelsSnapshot{
+				Available:  true,
+				ObservedAt: "2026-12-22T02:00:00Z",
+				Models:     []wire.LocalModel{{ID: modelID, State: "loading"}},
+			},
+		}
+		d, svc := seedDaemon(t, lib)
+		_, err := d.ResetLocalModelDefaults(context.Background(), modelID)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got %v", err)
+		}
+		overrides, _ := svc.Store().ListOverrides()
+		if len(overrides) != 1 {
+			t.Fatalf("override was deleted despite reload timeout: %+v", overrides)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-delayed")
+		if err != nil || !ok || ver.Verification.Verdict != lh.VerdictCollecting {
+			t.Fatalf("verification mutated despite reload timeout: %+v (err=%v)", ver, err)
+		}
+	})
+
+	t.Run("accepted Act transitioning failed -> loading -> loaded commits atomically", func(t *testing.T) {
+		lib := &unansweredActTunableLibrary{
+			fakeTunableLibrary: fakeTunableLibrary{
+				ttl:     30 * time.Minute,
+				standby: lh.StandbyPolicySkipWhenStandby,
+			},
+			answered: true,
+			snap: &wire.LocalModelsSnapshot{
+				Available:  true,
+				ObservedAt: "2026-12-22T02:00:00Z",
+				Models:     []wire.LocalModel{{ID: modelID, State: "failed"}},
+			},
+		}
+		lib.onAct = func() {
+			lib.setSnapshot(&wire.LocalModelsSnapshot{
+				Available:  true,
+				ObservedAt: "2026-12-22T02:00:01Z",
+				Models:     []wire.LocalModel{{ID: modelID, State: "loading"}},
+			})
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				lib.setSnapshot(&wire.LocalModelsSnapshot{
+					Available:  true,
+					ObservedAt: "2026-12-22T02:00:02Z",
+					Models:     []wire.LocalModel{{ID: modelID, State: "loaded"}},
+				})
+			}()
+		}
+
+		d, svc := seedDaemon(t, lib)
+		res, err := d.ResetLocalModelDefaults(context.Background(), modelID)
+		if err != nil {
+			t.Fatalf("ResetLocalModelDefaults: %v", err)
+		}
+		if res.ReloadedModelID != modelID {
+			t.Fatalf("ReloadedModelID = %q, want %q", res.ReloadedModelID, modelID)
+		}
+		overrides, _ := svc.Store().ListOverrides()
+		if len(overrides) != 0 {
+			t.Fatalf("expected overrides cleared after terminal loaded, got %+v", overrides)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-delayed")
+		if err != nil || !ok || ver.Verification.Verdict != lh.VerdictRolledBack {
+			t.Fatalf("expected rolled_back after terminal loaded, got %+v (err=%v)", ver, err)
+		}
+	})
 }

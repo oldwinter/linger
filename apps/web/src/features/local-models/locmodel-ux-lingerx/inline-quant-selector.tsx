@@ -7,9 +7,38 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { useCheckupInterfaceMode } from "../health-checkup/checkup-command-copy";
-import type { LocalModel } from "../local-models-queries";
-import { formatGigabytes, type ModelEntry } from "../local-models-rules";
+import { engineNameCopy } from "../local-model-engine";
+import type { LocalModel, LocalModelsView } from "../local-models-queries";
+import {
+  blockedReason,
+  formatGigabytes,
+  isStandbyNoRoomModel,
+  modelFitsCurrentMemory,
+  modelFitsPoolCapacity,
+  type ModelEntry,
+} from "../local-models-rules";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
+
+export type VariantFitLevel = "fits_now" | "tight" | "exceeds";
+
+export function evaluateVariantFit(
+  view: LocalModelsView,
+  entry: ModelEntry,
+): VariantFitLevel {
+  const { model, status } = entry;
+  if (model.fit === "none") return "exceeds";
+  if (status === "unavailable" && blockedReason(model) !== "disk") {
+    return "exceeds";
+  }
+  if (!modelFitsPoolCapacity(view, model)) return "exceeds";
+  if (status === "unavailable" || isStandbyNoRoomModel(model)) {
+    return "tight";
+  }
+  if (typeof model.fits_now === "boolean") {
+    return model.fits_now ? "fits_now" : "tight";
+  }
+  return modelFitsCurrentMemory(view, model) ? "fits_now" : "tight";
+}
 
 export type QuantTier =
   | "ultra_light"
@@ -86,6 +115,10 @@ export function formatInlineQuantOptionLabel(
   variant: ModelEntry,
   isSimpleMode: boolean,
   t: Translate,
+  options?: {
+    readonly showEngine?: boolean;
+    readonly view?: LocalModelsView;
+  },
 ): string {
   const vm = variant.model;
   const size = formatGigabytes(vm.download_bytes, t);
@@ -94,6 +127,19 @@ export function formatInlineQuantOptionLabel(
     Boolean(vm.best_for_tier) ||
     Boolean(vm.best_for_host) ||
     vm.recommended;
+  const fitSuffix = options?.view
+    ? (() => {
+        const fitLevel = evaluateVariantFit(options.view, variant);
+        return fitLevel === "fits_now"
+          ? ` · ${t(ux.inlineQuantFitFitsNow)}`
+          : fitLevel === "tight"
+            ? ` · ${t(ux.inlineQuantFitTight)}`
+            : ` · ${t(ux.inlineQuantFitExceeds)}`;
+      })()
+    : "";
+  const engineLabel =
+    !isSimpleMode && options?.showEngine ? engineNameCopy(vm) : undefined;
+  const engineSuffix = engineLabel ? ` · ${engineLabel}` : "";
   const stateSuffix =
     variant.status === "loaded"
       ? ` · ${t(ux.inlineQuantLoadedTag)}`
@@ -104,7 +150,7 @@ export function formatInlineQuantOptionLabel(
   const primary = isSimpleMode
     ? quantTierLabel(resolveQuantTier(vm), t)
     : vm.quant;
-  return `${primary} · ${size}${recSuffix}${stateSuffix}`;
+  return `${primary} · ${size}${fitSuffix}${engineSuffix}${recSuffix}${stateSuffix}`;
 }
 
 /**
@@ -118,16 +164,26 @@ export function InlineQuantSelector({
   onSelectVariant,
   selectedId,
   variants,
+  view,
 }: {
   readonly disabled?: boolean;
   readonly modelName: string;
   readonly onSelectVariant?: (modelId: string) => void;
   readonly selectedId: string;
   readonly variants?: readonly ModelEntry[];
+  readonly view?: LocalModelsView;
 }) {
   const t = useT();
   const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   if (!variants || variants.length <= 1 || !onSelectVariant) return null;
+
+  // Surface engine labels in Expert Mode only when sibling variants span >1 engine.
+  const distinctEngines = new Set(
+    variants
+      .map((item) => engineNameCopy(item.model))
+      .filter((label): label is string => Boolean(label)),
+  );
+  const showEngine = !isSimpleMode && distinctEngines.size > 1;
 
   return (
     <div className="relative inline-flex max-w-full min-w-0 shrink items-center">
@@ -150,7 +206,10 @@ export function InlineQuantSelector({
       >
         {variants.map((variant) => (
           <option key={variant.model.id} value={variant.model.id}>
-            {formatInlineQuantOptionLabel(variant, isSimpleMode, t)}
+            {formatInlineQuantOptionLabel(variant, isSimpleMode, t, {
+              showEngine,
+              view,
+            })}
           </option>
         ))}
       </select>

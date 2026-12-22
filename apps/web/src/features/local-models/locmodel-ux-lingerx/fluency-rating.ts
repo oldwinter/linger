@@ -6,27 +6,44 @@ import {
   type ModelEntry,
 } from "../local-models-rules";
 
-export type ModelFluencyTier = "smooth" | "usable" | "strained" | "too_large";
+export type ModelFluencyTier =
+  | "silky"
+  | "smooth"
+  | "moderate"
+  | "strained"
+  | "too_large";
 
 export interface ModelFluencyAssessment {
   readonly kind: "measured" | "estimated" | "unfit";
   readonly tier: ModelFluencyTier;
-  readonly bars: 0 | 1 | 2 | 3;
+  readonly bars: 0 | 1 | 2 | 3 | 4;
   readonly measuredTokS?: number;
   readonly estimatedTokS?: number;
 }
 
+function classifySpeedTier(tokPerSec: number): {
+  readonly bars: 1 | 2 | 3 | 4;
+  readonly tier: Exclude<ModelFluencyTier, "too_large">;
+} {
+  if (tokPerSec >= 40) return { bars: 4, tier: "silky" };
+  if (tokPerSec >= 18) return { bars: 3, tier: "smooth" };
+  if (tokPerSec >= 8) return { bars: 2, tier: "moderate" };
+  return { bars: 1, tier: "strained" };
+}
+
 /**
- * Classifies a local model's runtime fluency.
+ * Classifies a local model's runtime fluency into 4 speed tiers (`silky`,
+ * `smooth`, `moderate`, `strained`) plus `too_large` for memory-unfit rows.
  *
  * Rules:
  * 1. Real measured `tokens_per_second` always takes precedence and is
- *    highlighted with its qualitative tier.
+ *    highlighted with its qualitative tier (`>=40` silky, `>=18` smooth,
+ *    `>=8` moderate, `>0` strained).
  * 2. Models that cannot fit in memory (`fit === "none"` or memory shortfall)
  *    report `"too_large"`. Models unavailable only for disk space or
  *    unsupported platform/driver are NEVER mislabeled as `"too_large"`.
  * 3. When neither measured nor valid positive estimated speed exists, returns
- *    `null` (honest empty state) instead of fabricating a `"Smooth"` rating.
+ *    `null` (honest empty state) instead of fabricating a fluency rating.
  */
 export function classifyModelFluency(
   entry: ModelEntry,
@@ -47,26 +64,11 @@ export function classifyModelFluency(
       : undefined;
 
   if (measured !== undefined) {
-    if (measured >= 30) {
-      return {
-        kind: "measured",
-        tier: "smooth",
-        bars: 3,
-        measuredTokS: measured,
-      };
-    }
-    if (measured >= 12) {
-      return {
-        kind: "measured",
-        tier: "usable",
-        bars: 2,
-        measuredTokS: measured,
-      };
-    }
+    const { bars, tier } = classifySpeedTier(measured);
     return {
       kind: "measured",
-      tier: "strained",
-      bars: 1,
+      tier,
+      bars,
       measuredTokS: measured,
     };
   }
@@ -110,7 +112,7 @@ export function classifyModelFluency(
     model.fit === "system" ||
     Boolean(model.degraded) ||
     isHybridOffload ||
-    estimated < 15
+    estimated < 8
   ) {
     return {
       kind: "estimated",
@@ -120,11 +122,10 @@ export function classifyModelFluency(
     };
   }
 
-  if (
-    fitsNow &&
-    (model.fit === "gpu" || model.fit === "unified") &&
-    estimated >= 25
-  ) {
+  const { bars, tier } = classifySpeedTier(estimated);
+  // Cap unmeasured estimate at "smooth" when memory is tight right now so we
+  // do not over-promise "silky" before real local measurement.
+  if (!fitsNow && tier === "silky") {
     return {
       kind: "estimated",
       tier: "smooth",
@@ -132,11 +133,10 @@ export function classifyModelFluency(
       estimatedTokS: estimated,
     };
   }
-
   return {
     kind: "estimated",
-    tier: "usable",
-    bars: 2,
+    tier,
+    bars,
     estimatedTokS: estimated,
   };
 }

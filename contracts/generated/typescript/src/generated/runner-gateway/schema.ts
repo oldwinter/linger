@@ -2456,8 +2456,9 @@ export const runnerGatewayEnvelopeSchema = {
         },
         display_name: {
           description:
-            "Optional user-defined display alias for UI only; upstream API requests always send model_id.",
+            "Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.",
           type: "string",
+          minLength: 0,
           maxLength: 64,
         },
         context_window: {

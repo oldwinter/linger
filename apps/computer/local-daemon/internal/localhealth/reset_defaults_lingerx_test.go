@@ -535,6 +535,155 @@ func TestResetToDefaultsDoesNotCancelEmptyLiveOnlyOrMixedSnapshotIDs(t *testing.
 	}
 }
 
+func TestResetToDefaultsAtomicSQLiteRollbackOnInjectedDeleteAndVerificationFailure(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	seedService := func(t *testing.T) *Service {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "lh-atomic-tx.sqlite")
+		applier := newMockKnobApplier(map[string]string{
+			KnobIdleUnloadTTLSec:     "1800",
+			KnobOMLXMaxContextTokens: "32768",
+		})
+		svc, err := NewService(ServiceOptions{
+			DBPath:        dbPath,
+			ComputerID:    "comp-tx",
+			KnobApplier:   applier,
+			Now:           func() time.Time { return now },
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close() })
+
+		if _, err := svc.Store().SetOverride(KnobIdleUnloadTTLSec, "1800", "snap-tx", true); err != nil {
+			t.Fatalf("SetOverride 1: %v", err)
+		}
+		if _, err := svc.Store().SetOverride(KnobOMLXMaxContextTokens, "32768", "snap-tx", true); err != nil {
+			t.Fatalf("SetOverride 2: %v", err)
+		}
+		if err := svc.Store().CreateSnapshot(SnapshotRecord{
+			Snapshot: TuningSnapshot{
+				SnapshotID:     "snap-tx",
+				IdempotencyKey: "idem-tx",
+				ReportID:       "rep-tx",
+				FindingIDs:     []string{"f-tx"},
+				ComputerID:     "comp-tx",
+				ExecutionMode:  ExecutionModeUserConfirmed,
+				Status:         SnapshotStatusApplied,
+				CanRollback:    true,
+				CreatedAtMs:    now.UnixMilli(),
+			},
+			DiffSteps: []MutationStep{
+				{KnobKey: KnobIdleUnloadTTLSec, Layer: LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+				{KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon, BeforeValue: "0", AfterValue: "32768"},
+			},
+			UpdatedAtMs: now.UnixMilli(),
+		}); err != nil {
+			t.Fatalf("CreateSnapshot: %v", err)
+		}
+		if err := svc.Store().UpsertVerification(VerificationRecord{
+			Verification: Verification{
+				VerificationID:  "ver-tx",
+				SnapshotID:      "snap-tx",
+				ReportID:        "rep-tx",
+				ComputerID:      "comp-tx",
+				EvalTargetEndMs: now.Add(24 * time.Hour).UnixMilli(),
+				Verdict:         VerdictCollecting,
+			},
+		}); err != nil {
+			t.Fatalf("UpsertVerification: %v", err)
+		}
+		return svc
+	}
+
+	t.Run("injected second override delete failure rolls back first delete, gen bump, and verification", func(t *testing.T) {
+		svc := seedService(t)
+		_, genBefore, err := svc.Store().GetPolicyAndGen()
+		if err != nil {
+			t.Fatalf("GetPolicyAndGen: %v", err)
+		}
+		// Inject a SQLite trigger that aborts when deleting the 2nd sorted override key.
+		if _, err := svc.Store().db.Exec(`
+CREATE TRIGGER fail_second_override_delete
+BEFORE DELETE ON tuning_overrides
+WHEN OLD.override_key = '` + KnobOMLXMaxContextTokens + `'
+BEGIN
+  SELECT RAISE(ABORT, 'injected second delete failure');
+END;`); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+
+		_, err = svc.ResetToDefaults(context.Background(), "comp-tx", ResetDefaultsOptions{
+			DefaultIdleUnloadTTLSec: 600,
+		})
+		if err == nil {
+			t.Fatal("expected ResetToDefaults error on injected second override delete failure")
+		}
+		overrides, err := svc.Store().ListOverrides()
+		if err != nil {
+			t.Fatalf("ListOverrides: %v", err)
+		}
+		if len(overrides) != 2 {
+			t.Fatalf("partial override deletion leaked after rollback! overrides=%+v, want 2", overrides)
+		}
+		_, genAfter, err := svc.Store().GetPolicyAndGen()
+		if err != nil {
+			t.Fatalf("GetPolicyAndGen after: %v", err)
+		}
+		if genAfter != genBefore {
+			t.Fatalf("daemon_config_gen mutated despite rollback: before=%d after=%d", genBefore, genAfter)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-tx")
+		if err != nil || !ok || ver.Verification.Verdict != VerdictCollecting {
+			t.Fatalf("verification verdict mutated despite rollback: %+v (err=%v)", ver, err)
+		}
+	})
+
+	t.Run("injected verification update failure rolls back all override deletes and gen bump", func(t *testing.T) {
+		svc := seedService(t)
+		_, genBefore, err := svc.Store().GetPolicyAndGen()
+		if err != nil {
+			t.Fatalf("GetPolicyAndGen: %v", err)
+		}
+		if _, err := svc.Store().db.Exec(`
+CREATE TRIGGER fail_verification_cancel
+BEFORE UPDATE ON tuning_verifications
+WHEN NEW.snapshot_id = 'snap-tx' AND NEW.verdict = '` + string(VerdictRolledBack) + `'
+BEGIN
+  SELECT RAISE(ABORT, 'injected verification cancel failure');
+END;`); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+
+		_, err = svc.ResetToDefaults(context.Background(), "comp-tx", ResetDefaultsOptions{
+			DefaultIdleUnloadTTLSec: 600,
+		})
+		if err == nil {
+			t.Fatal("expected ResetToDefaults error on injected verification cancel failure")
+		}
+		overrides, err := svc.Store().ListOverrides()
+		if err != nil {
+			t.Fatalf("ListOverrides: %v", err)
+		}
+		if len(overrides) != 2 {
+			t.Fatalf("overrides were deleted despite verification failure! overrides=%+v, want 2", overrides)
+		}
+		_, genAfter, err := svc.Store().GetPolicyAndGen()
+		if err != nil {
+			t.Fatalf("GetPolicyAndGen after: %v", err)
+		}
+		if genAfter != genBefore {
+			t.Fatalf("daemon_config_gen mutated despite rollback: before=%d after=%d", genBefore, genAfter)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-tx")
+		if err != nil || !ok || ver.Verification.Verdict != VerdictCollecting {
+			t.Fatalf("verification verdict mutated despite rollback: %+v (err=%v)", ver, err)
+		}
+	})
+}
+
 func TestResetToDefaultsConcurrentWithBackgroundAutoRollbackNoDeadlock(t *testing.T) {
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 	dbPath := filepath.Join(t.TempDir(), "lh-lock-order.sqlite")

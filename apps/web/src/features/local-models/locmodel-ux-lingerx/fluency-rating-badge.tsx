@@ -18,12 +18,17 @@ const TIER_STYLES: Readonly<
     { readonly badge: string; readonly barActive: string }
   >
 > = {
+  silky: {
+    badge:
+      "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-app-success",
+    barActive: "bg-app-success",
+  },
   smooth: {
     badge:
       "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-app-success",
     barActive: "bg-app-success",
   },
-  usable: {
+  moderate: {
     badge:
       "border-[var(--app-status-info-border)] bg-[var(--app-status-info-surface)] text-app-info",
     barActive: "bg-app-info",
@@ -39,7 +44,7 @@ const TIER_STYLES: Readonly<
   },
 };
 
-const BAR_HEIGHTS = ["h-1.5", "h-2", "h-2.5"] as const;
+const BAR_HEIGHTS = ["h-1.5", "h-2", "h-2.5", "h-3"] as const;
 
 export function FluencyRatingBadge({
   entry,
@@ -56,13 +61,15 @@ export function FluencyRatingBadge({
   const tone = TIER_STYLES[assessment.tier];
 
   const tierLabel =
-    assessment.tier === "smooth"
-      ? t(ux.fluencyTierSmooth)
-      : assessment.tier === "usable"
-        ? t(ux.fluencyTierUsable)
-        : assessment.tier === "strained"
-          ? t(ux.fluencyTierStrained)
-          : t(ux.fluencyTierTooLarge);
+    assessment.tier === "silky"
+      ? t(ux.fluencyTierSilky)
+      : assessment.tier === "smooth"
+        ? t(ux.fluencyTierSmooth)
+        : assessment.tier === "moderate"
+          ? t(ux.fluencyTierModerate)
+          : assessment.tier === "strained"
+            ? t(ux.fluencyTierStrained)
+            : t(ux.fluencyTierTooLarge);
 
   const badgeNode = (
     <span

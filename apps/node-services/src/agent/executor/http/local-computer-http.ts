@@ -1198,7 +1198,9 @@ const parseByokInput = (value: unknown): ByokConfigInput => {
     ...address,
     ...(value.api_key !== undefined ? { api_key: value.api_key } : {}),
     model_id: value.model_id.trim(),
-    ...(trimmedDisplayName ? { display_name: trimmedDisplayName } : {}),
+    ...(trimmedDisplayName !== undefined
+      ? { display_name: trimmedDisplayName }
+      : {}),
     ...(value.context_window !== undefined
       ? { context_window: Number(value.context_window) }
       : {}),

@@ -2,6 +2,7 @@ package localhealth
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -115,6 +116,144 @@ func snapshotFullyRestoredForVerification(
 		}
 	}
 	return true
+}
+
+// CommitLocalModelResetTx atomically re-verifies override ownership, deletes
+// the specified local-model overrides, increments daemon_config_gen, and marks
+// eligible collecting verifications as rolled_back within ONE SQLite
+// transaction. Any error rolls back the entire transaction cleanly.
+func (s *Store) CommitLocalModelResetTx(
+	ctx context.Context,
+	computerID string,
+	expectedOverrides map[string]OverrideRecord,
+	nowMs int64,
+) (cleared int, cancelled int, err error) {
+	if s == nil || len(expectedOverrides) == 0 {
+		return 0, 0, nil
+	}
+
+	keys := make([]string, 0, len(expectedOverrides))
+	for k := range expectedOverrides {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin local-model reset transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	restoredByKeySnapshot := make(map[string]string, len(keys))
+	for _, key := range keys {
+		expected := expectedOverrides[key]
+		var currentSnapID string
+		var currentGen int64
+		scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT snapshot_id, generation FROM tuning_overrides WHERE override_key = ?`,
+			key,
+		).Scan(&currentSnapID, &currentGen)
+		if errors.Is(scanErr, sql.ErrNoRows) || (scanErr == nil && (currentSnapID != expected.SnapshotID || currentGen != expected.Generation)) {
+			return 0, 0, &ConflictError{
+				ConflictCode: ConflictConfigDrifted,
+				DriftedKeys:  []string{key},
+				Message:      fmt.Sprintf("override %s changed concurrently before commit", key),
+			}
+		}
+		if scanErr != nil {
+			return 0, 0, fmt.Errorf("verify override %s before delete: %w", key, scanErr)
+		}
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM tuning_overrides WHERE override_key = ?`, key); delErr != nil {
+			return 0, 0, fmt.Errorf("clear override %s: %w", key, delErr)
+		}
+		restoredByKeySnapshot[key] = currentSnapID
+		cleared++
+	}
+
+	if cleared > 0 {
+		if _, genErr := tx.ExecContext(
+			ctx,
+			`UPDATE health_policy SET daemon_config_gen = daemon_config_gen + 1, updated_at_ms = ? WHERE id = 1`,
+			nowMs,
+		); genErr != nil {
+			return 0, 0, fmt.Errorf("increment daemon config generation: %w", genErr)
+		}
+	}
+
+	targetComputer := strings.TrimSpace(computerID)
+	if targetComputer != "" && len(restoredByKeySnapshot) > 0 {
+		rows, listErr := tx.QueryContext(
+			ctx,
+			`SELECT snapshot_id FROM tuning_verifications WHERE verdict = ? AND computer_id = ?`,
+			VerdictCollecting,
+			targetComputer,
+		)
+		if listErr != nil {
+			return 0, 0, fmt.Errorf("list collecting verifications: %w", listErr)
+		}
+		var collectingSnapIDs []string
+		for rows.Next() {
+			var snapID string
+			if scanErr := rows.Scan(&snapID); scanErr != nil {
+				_ = rows.Close()
+				return 0, 0, fmt.Errorf("scan collecting verification snapshot_id: %w", scanErr)
+			}
+			collectingSnapIDs = append(collectingSnapIDs, snapID)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return 0, 0, fmt.Errorf("iterate collecting verifications: %w", rowsErr)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return 0, 0, fmt.Errorf("close collecting verifications rows: %w", closeErr)
+		}
+
+		for _, snapID := range collectingSnapIDs {
+			snapRec, snapErr := scanSnapshotRecord(tx.QueryRowContext(
+				ctx,
+				selectSnapshotSQL+` WHERE snapshot_id = ?`,
+				snapID,
+			))
+			if errors.Is(snapErr, sql.ErrNoRows) {
+				continue
+			}
+			if snapErr != nil {
+				return 0, 0, fmt.Errorf("read snapshot %s for verification cancellation: %w", snapID, snapErr)
+			}
+			if snapRec.Snapshot.Status != SnapshotStatusApplied {
+				continue
+			}
+			if !snapshotFullyRestoredForVerification(snapRec, restoredByKeySnapshot) {
+				continue
+			}
+			res, updErr := tx.ExecContext(
+				ctx,
+				`UPDATE tuning_verifications
+				 SET verdict = ?, rollback_recommended = 0, evaluated_at_ms = ?, updated_at_ms = ?
+				 WHERE snapshot_id = ? AND verdict = ?`,
+				VerdictRolledBack,
+				nowMs,
+				nowMs,
+				snapID,
+				VerdictCollecting,
+			)
+			if updErr != nil {
+				return 0, 0, fmt.Errorf("cancel verification for snapshot %s: %w", snapID, updErr)
+			}
+			if affected, _ := res.RowsAffected(); affected > 0 {
+				cancelled++
+			}
+		}
+	}
+
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, 0, fmt.Errorf("commit local-model reset transaction: %w", commitErr)
+	}
+	return cleared, cancelled, nil
 }
 
 // ResetToDefaults serializes with background verification and the Saga Executor
@@ -238,63 +377,42 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		}
 	}
 
-	// Phase 3: Hot restores, live restores, any required oMLX restart, and
-	// target model reload confirmation all succeeded; now delete ONLY the
-	// local-model override records restored here.
-	restoredByKeySnapshot := make(map[string]string, len(localKeys))
+	// Phase 3 & 4: Hot restores, live restores, any required oMLX restart, and
+	// target model reload confirmation all succeeded. Atomically re-verify
+	// override ownership, delete local-model override records, increment
+	// daemon_config_gen, and cancel ONLY fully-restored same-SnapshotID
+	// collecting verifications in a SINGLE SQLite transaction. Any failure rolls
+	// back the entire transaction and propagates the error.
 	allRestoredKeys := make(map[string]struct{}, len(localKeys)+len(liveRestoredKeys))
-	for _, key := range localKeys {
-		restoredByKeySnapshot[key] = overrides[key].SnapshotID
-		if _, delErr := s.store.DeleteOverride(key, false); delErr != nil {
-			return result, fmt.Errorf("clear override %s: %w", key, delErr)
+	if len(localKeys) > 0 {
+		expectedOverrides := make(map[string]OverrideRecord, len(localKeys))
+		for _, key := range localKeys {
+			expectedOverrides[key] = overrides[key]
 		}
-		result.ClearedOverrides++
-		allRestoredKeys[key] = struct{}{}
+		cleared, cancelled, commitErr := s.store.CommitLocalModelResetTx(
+			ctx,
+			targetComputer,
+			expectedOverrides,
+			s.now().UnixMilli(),
+		)
+		if commitErr != nil {
+			return result, commitErr
+		}
+		result.ClearedOverrides = cleared
+		result.CancelledSnapshots = cancelled
+		for _, key := range localKeys {
+			allRestoredKeys[key] = struct{}{}
+		}
 	}
 	for _, key := range liveRestoredKeys {
 		if key != "" {
 			allRestoredKeys[key] = struct{}{}
 		}
 	}
-	if result.ClearedOverrides > 0 {
-		if _, genErr := s.store.IncrementDaemonConfigGen(); genErr != nil {
-			return result, fmt.Errorf("increment daemon config generation: %w", genErr)
-		}
-	}
 	for key := range allRestoredKeys {
 		result.RestoredKeys = append(result.RestoredKeys, key)
 	}
 	slices.Sort(result.RestoredKeys)
-
-	// Phase 4: Cancel ONLY collecting verifications whose ENTIRE snapshot diff
-	// consists of persisted local-model daemon overrides restored here with
-	// non-empty, strictly matching SnapshotIDs. Never touch unrelated snapshots,
-	// live-only restores, empty-SnapshotID overrides, mixed TeamHub snapshots,
-	// partial snapshots, or failed_needs_reconcile.
-	if targetComputer != "" && len(restoredByKeySnapshot) > 0 {
-		if verifs, listErr := s.store.ListCollectingVerifications(targetComputer); listErr == nil {
-			nowMs := s.now().UnixMilli()
-			for _, v := range verifs {
-				snapRec, found, snapErr := s.store.GetSnapshot(v.Verification.SnapshotID)
-				if snapErr != nil || !found {
-					continue
-				}
-				if snapRec.Snapshot.Status != SnapshotStatusApplied {
-					continue
-				}
-				if !snapshotFullyRestoredForVerification(snapRec, restoredByKeySnapshot) {
-					continue
-				}
-				v.Verification.Verdict = VerdictRolledBack
-				v.Verification.RollbackRecommended = false
-				v.Verification.EvaluatedAtMs = &nowMs
-				v.Verification.UpdatedAtMs = nowMs
-				if s.store.UpsertVerification(v) == nil {
-					result.CancelledSnapshots++
-				}
-			}
-		}
-	}
 
 	result.Noop = len(result.RestoredKeys) == 0 && !result.RestartedOMLX
 	return result, nil

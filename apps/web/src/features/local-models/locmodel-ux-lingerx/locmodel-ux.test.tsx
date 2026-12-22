@@ -269,6 +269,25 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           ),
           modelView(
             localModel({
+              estimated_tokens_per_second: 24.5,
+              fits_now: true,
+              id: "qwen3-smooth-tier:Q4_K_M",
+              name: "Qwen3 Smooth Tier",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              estimated_tokens_per_second: 11.2,
+              fit: "gpu",
+              fits_now: true,
+              id: "qwen3-moderate-tier:Q4_K_M",
+              name: "Qwen3 Moderate Tier",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
               estimated_tokens_per_second: 11.2,
               fit: "system",
               fits_now: true,
@@ -338,9 +357,9 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         view,
       );
       expect(measured).toMatchObject({
-        bars: 3,
+        bars: 4,
         kind: "measured",
-        tier: "smooth",
+        tier: "silky",
       });
 
       const unmeasured = classifyModelFluency(
@@ -348,9 +367,29 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         view,
       );
       expect(unmeasured).toMatchObject({
+        bars: 4,
+        kind: "estimated",
+        tier: "silky",
+      });
+
+      const smoothTier = classifyModelFluency(
+        byId("qwen3-smooth-tier:Q4_K_M"),
+        view,
+      );
+      expect(smoothTier).toMatchObject({
         bars: 3,
         kind: "estimated",
         tier: "smooth",
+      });
+
+      const moderateTier = classifyModelFluency(
+        byId("qwen3-moderate-tier:Q4_K_M"),
+        view,
+      );
+      expect(moderateTier).toMatchObject({
+        bars: 2,
+        kind: "estimated",
+        tier: "moderate",
       });
 
       const strained = classifyModelFluency(byId("llama-70b:Q4_K_M"), view);
@@ -360,7 +399,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         tier: "strained",
       });
 
-      // P2-2: No measured and no estimated speed -> null (never fabricate Smooth!).
+      // P2-2: No measured and no estimated speed -> null (never fabricate fluency!).
       expect(
         classifyModelFluency(byId("no-speed-data:Q4_K_M"), view),
       ).toBeNull();
@@ -371,7 +410,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         view,
       );
       expect(diskWithEst?.tier).not.toBe("too_large");
-      expect(diskWithEst).toMatchObject({ kind: "estimated", tier: "smooth" });
+      expect(diskWithEst).toMatchObject({ kind: "estimated", tier: "silky" });
       expect(
         classifyModelFluency(byId("disk-blocked-no-est:Q4_K_M"), view),
       ).toBeNull();
@@ -392,7 +431,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         />,
       );
       expect(screen.getByText(/Measured 86\.4 tok\/s/u)).toBeVisible();
-      expect(screen.getByText("Smooth")).toBeVisible();
+      expect(screen.getByText("Silky")).toBeVisible();
 
       rerender(
         <FluencyRatingBadge
@@ -401,7 +440,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         />,
       );
       const badge = document.querySelector("[data-fluency-rating]")!;
-      expect(badge).toHaveTextContent("Smooth");
+      expect(badge).toHaveTextContent("Silky");
       expect(badge).not.toHaveTextContent(/61\.5 tok\/s/u);
       expect(screen.getByRole("tooltip")).toHaveTextContent(
         /Static reference ~61\.5 tok\/s/u,
@@ -467,6 +506,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               onSelectVariant={() => {}}
               selectedId={entries[0]!.model.id}
               variants={entries}
+              view={view}
             />
           </div>
         </InterfaceContext>,
@@ -478,7 +518,54 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       const select = screen.getByLabelText("Choose version for Qwen3 14B");
       expect(select.textContent ?? "").toContain("Balanced");
       expect(select.textContent ?? "").toContain("Light");
+      expect(select.textContent ?? "").toContain("Fits");
       expect(select.textContent ?? "").not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+
+      // Expert mode multi-engine options surface engine disambiguator + fit status.
+      const multiEngineView = labView({
+        models: [
+          modelView(
+            localModel({
+              download_bytes: gb(8.5),
+              engine: "omlx",
+              fit: "unified",
+              fits_now: true,
+              group_id: "dual-eng",
+              id: "dual-eng:4bit",
+              name: "Dual Eng",
+              quant: "4-bit",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              download_bytes: gb(9.2),
+              engine: "llama.cpp",
+              fit: "unified",
+              fits_now: false,
+              group_id: "dual-eng",
+              id: "dual-eng:Q4_K_M",
+              name: "Dual Eng",
+              quant: "Q4_K_M",
+              state: "absent",
+            }),
+          ),
+        ],
+      });
+      const dualEntries = modelEntries(multiEngineView);
+      const expertSelectRender = render(
+        <InlineQuantSelector
+          modelName="Dual Eng"
+          onSelectVariant={() => {}}
+          selectedId={dualEntries[0]!.model.id}
+          variants={dualEntries}
+          view={multiEngineView}
+        />,
+      );
+      const expertText = expertSelectRender.container.textContent ?? "";
+      expect(expertText).toContain("oMLX");
+      expect(expertText).toContain("Fits");
+      expect(expertText).toContain("Tight");
 
       // Verify Simple Mode messages in both en and zh-CN against FORBIDDEN_SIMPLE_JARGON_RE.
       const simpleKeys = [
@@ -489,11 +576,16 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         "fluencyEstimatedHintSimple",
         "fluencyMeasuredHintSimple",
         "fluencyMeasuredSimple",
+        "fluencyTierModerate",
+        "fluencyTierSilky",
         "fluencyTierSmooth",
         "fluencyTierStrained",
         "fluencyTierTooLarge",
         "fluencyTierUsable",
         "inlineQuantAriaSimple",
+        "inlineQuantFitExceeds",
+        "inlineQuantFitFitsNow",
+        "inlineQuantFitTight",
         "makeRoomVariantNoLongerFitsNotice",
         "makeRoomVariantNoLongerFitsToast",
         "quantTierBalanced",
@@ -501,6 +593,9 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         "quantTierLight",
         "quantTierNearLossless",
         "quantTierUltraLight",
+        "simpleDegradationMemoryAdjusted",
+        "simpleIssueLoadFailed",
+        "simpleIssueUnavailable",
         "simpleMemoryAdjustedBadge",
         "simpleQualityHeading",
         "simpleVariantsColSpeed",
@@ -1410,7 +1505,9 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               architecture: "moe",
               bits_per_weight: 4.35,
               capabilities: ["coding", "reasoning", "vision"],
-              description: "Fast local model for daily chat and coding.",
+              degradation_reason: "oom_retry",
+              degraded: true,
+              description: "Powered by oMLX with UD-Q4_K_XL GGUF weights.",
               download_bytes: gb(13.8),
               effective_posture: {
                 context_tokens: 32768,
@@ -1511,7 +1608,56 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(enText).not.toMatch(/\b(?:MoE|Dense|quant)\b/iu);
       expect(enText).toContain("Available versions (2)");
       expect(enText).toContain("High quality");
-      expect(enText).toContain("Smooth · Measured");
+      expect(enText).toContain("Silky · Measured");
+      expect(enText).toContain(
+        "Adjusted automatically to fit available memory",
+      );
+      expect(enText).not.toContain("oMLX");
+      expect(enText).not.toContain("OOM");
+
+      // Also verify downloading progressbar aria-label omits quant suffix in Simple Mode (P1-3).
+      const downloadingView = labView({
+        models: [
+          modelView(
+            localModel({
+              download: {
+                bytes_per_second: 50_000_000,
+                done_bytes: gb(3),
+                step: "download",
+                total_bytes: gb(10),
+              },
+              id: "qwen3.5-30b-a3b:ud-q4_k_xl",
+              name: "Qwen3.5 30B-A3B (UD-Q4_K_XL)",
+              quant: "UD-Q4_K_XL",
+              state: "downloading",
+            }),
+          ),
+        ],
+      });
+      const dlEntry = modelEntries(downloadingView)[0]!;
+      const dlRender = render(
+        <InterfaceContext value={{ simple: true } as never}>
+          <ModelRow
+            disabled={false}
+            entry={dlEntry}
+            expanded={false}
+            onCancel={noop}
+            onDownload={noop}
+            onLoad={noop}
+            onRemove={noop}
+            onToggle={noop}
+            onUnload={noop}
+            view={downloadingView}
+          />
+        </InterfaceContext>,
+      );
+      const progressbar = within(dlRender.container).getByRole("progressbar");
+      expect(progressbar.getAttribute("aria-label") ?? "").not.toMatch(
+        FORBIDDEN_SIMPLE_JARGON_RE,
+      );
+      expect(progressbar.getAttribute("aria-label") ?? "").toContain(
+        "Qwen3.5 30B-A3B",
+      );
 
       await setLanguage("zh-CN");
       const zhRender = render(
@@ -1542,8 +1688,11 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(zhText).toContain(
         zhShard.localModelsUx.fluencyMeasuredSimple.replace(
           "{tier}",
-          zhShard.localModelsUx.fluencyTierSmooth,
+          zhShard.localModelsUx.fluencyTierSilky,
         ),
+      );
+      expect(zhText).toContain(
+        zhShard.localModelsUx.simpleDegradationMemoryAdjusted,
       );
     });
 
@@ -1885,6 +2034,43 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           mode: "byok",
         });
       }
+    });
+
+    it("sends explicit empty string display_name when clearing a saved alias (tri-state clear vs keep, P1-2)", async () => {
+      const switchPayloads: unknown[] = [];
+      await renderModelsPage({
+        onSourceSwitch: (body) => switchPayloads.push(body),
+        source: {
+          byok: {
+            base_url: "https://gw.acme.test",
+            configured: true,
+            display_name: "Saved Alias",
+            endpoint: "/chat/completions",
+            key_saved: true,
+            model_id: "vendor/custom-model",
+            path: "/v1",
+            protocol: "openai-chat",
+          },
+          byok_display_name_supported: true,
+          mode: "byok",
+          runtime: "pi",
+          runtime_model: "vendor/custom-model",
+        },
+        view: labView(),
+      });
+
+      const aliasInput = await screen.findByLabelText("Display alias");
+      expect(aliasInput).toHaveValue("Saved Alias");
+      fireEvent.change(aliasInput, { target: { value: "" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+
+      await waitFor(() => {
+        expect(switchPayloads).toHaveLength(1);
+      });
+      const firstPayload = switchPayloads[0] as {
+        byok?: Record<string, unknown>;
+      };
+      expect(firstPayload.byok).toHaveProperty("display_name", "");
     });
 
     it("sanitizes aliases up to 64 chars, falls back to model_id when empty, and sends real model_id on save", async () => {

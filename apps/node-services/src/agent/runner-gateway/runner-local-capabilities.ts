@@ -484,11 +484,7 @@ export class RunnerLocalCapabilities {
     }
     const byokDisplayNameSupported =
       connection.byokDisplayNameSupported === true;
-    if (
-      command.byok?.display_name !== undefined &&
-      command.byok.display_name.trim() !== "" &&
-      !byokDisplayNameSupported
-    ) {
+    if (command.byok?.display_name !== undefined && !byokDisplayNameSupported) {
       throw new LocalComputerCapabilityError(
         "Local Computer must be upgraded to configure BYOK model display aliases",
       );
@@ -498,15 +494,7 @@ export class RunnerLocalCapabilities {
         ? MODEL_SOURCE_APPLY_TIMEOUT_MS
         : MODEL_SOURCE_STATUS_TIMEOUT_MS;
     const commandId = this.context.createId();
-    const wireByok =
-      command.byok &&
-      command.byok.display_name !== undefined &&
-      !byokDisplayNameSupported
-        ? (() => {
-            const { display_name: _omitted, ...compat } = command.byok;
-            return compat;
-          })()
-        : command.byok;
+    const wireByok = command.byok;
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "model_source",

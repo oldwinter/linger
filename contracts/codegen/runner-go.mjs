@@ -132,12 +132,15 @@ export function renderRunnerGo(schema) {
       const field = goField(key);
       let type = goType(value, name, field);
       const optional = !required.has(key);
+      // An optional string that declares minLength 0 treats "" as a value
+      // distinct from omitted (e.g. explicit clear vs keep), so it uses *string.
       const pointer =
         optional &&
         (type === "bool" ||
           type === "uint64" ||
           type === "int64" ||
           type === "float64" ||
+          (type === "string" && resolve(value).minLength === 0) ||
           (!type.startsWith("[]") &&
             !type.startsWith("map[") &&
             type !== "string" &&

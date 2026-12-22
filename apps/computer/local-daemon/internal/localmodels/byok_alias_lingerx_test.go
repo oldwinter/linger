@@ -91,6 +91,8 @@ func TestSaveLoadAndAttachByokAliasIsolationAndCompat(t *testing.T) {
 	}
 }
 
+func strPtr(s string) *string { return &s }
+
 func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *testing.T) {
 	var upstreamHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +119,7 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 		Endpoint:    "/chat/completions",
 		APIKey:      "sk-test-key",
 		ModelID:     "vendor/very-long-model-id",
-		DisplayName: "Initial Alias",
+		DisplayName: strPtr("Initial Alias"),
 		Concurrency: &manualConc,
 	}
 
@@ -153,7 +155,7 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 			Endpoint:      "/chat/completions",
 			ReuseSavedKey: &reuseKey,
 			ModelID:       "vendor/very-long-model-id",
-			DisplayName:   "Renamed Alias",
+			DisplayName:   strPtr("Renamed Alias"),
 		},
 	})
 	if err != nil {
@@ -174,6 +176,60 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 	loaded, err := LoadByokCredentials(stateDir)
 	if err != nil || loaded == nil || loaded.Concurrency != 4 {
 		t.Fatalf("persisted byok.json concurrency = %+v (err=%v), want 4", loaded, err)
+	}
+
+	// Tri-state KEEP: CLI/non-alias apply omitting DisplayName (nil) MUST preserve
+	// existing alias "Renamed Alias" even when updating context_window!
+	newCtx := uint64(65536)
+	status3, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok: &wire.ByokConfigInput{
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ReuseSavedKey: &reuseKey,
+			ModelID:       "vendor/very-long-model-id",
+			DisplayName:   nil,
+			ContextWindow: &newCtx,
+			Concurrency:   &manualConc,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CLI omitted-alias Apply: %v", err)
+	}
+	if status3.Byok.DisplayName != "Renamed Alias" {
+		t.Fatalf("omitted DisplayName cleared existing alias! got %q, want %q", status3.Byok.DisplayName, "Renamed Alias")
+	}
+
+	// Tri-state CLEAR: explicit empty string "" MUST clear the alias via the fast
+	// path with 0 upstream probes and preserve manual concurrency=4!
+	hitsBeforeClear := upstreamHits.Load()
+	status4, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok: &wire.ByokConfigInput{
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ReuseSavedKey: &reuseKey,
+			ModelID:       "vendor/very-long-model-id",
+			DisplayName:   strPtr(""),
+		},
+	})
+	if err != nil {
+		t.Fatalf("explicit clear Apply: %v", err)
+	}
+	if upstreamHits.Load() != hitsBeforeClear {
+		t.Fatalf("explicit clear triggered %d upstream probes, want 0", upstreamHits.Load()-hitsBeforeClear)
+	}
+	if status4.Byok.DisplayName != "" {
+		t.Fatalf("explicit clear left DisplayName = %q, want empty", status4.Byok.DisplayName)
+	}
+	if status4.Byok.Concurrency == nil || *status4.Byok.Concurrency != 4 {
+		t.Fatalf("explicit clear reset manual concurrency! got %v, want 4", status4.Byok.Concurrency)
 	}
 }
 
@@ -236,7 +292,7 @@ func TestApplyByokAliasOnlyPreservesEmptyAndCustomEndpointsWithZeroProbes(t *tes
 					Endpoint:    tc.initialEndpt,
 					APIKey:      "sk-test-key",
 					ModelID:     "vendor/custom-model",
-					DisplayName: "Before Rename",
+					DisplayName: strPtr("Before Rename"),
 					Concurrency: &manualConc,
 				},
 			})
@@ -258,7 +314,7 @@ func TestApplyByokAliasOnlyPreservesEmptyAndCustomEndpointsWithZeroProbes(t *tes
 					Endpoint:      tc.renameEndpoint,
 					ReuseSavedKey: &reuseKey,
 					ModelID:       "vendor/custom-model",
-					DisplayName:   "After Rename",
+					DisplayName:   strPtr("After Rename"),
 				},
 			})
 			if err != nil {
