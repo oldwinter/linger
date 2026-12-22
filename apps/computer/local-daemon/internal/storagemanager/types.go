@@ -51,6 +51,7 @@ type LiveResident struct {
 	AgentID     string
 	ContextKey  string
 	RuntimeHome string
+	Parked      bool
 }
 
 // StorageDirectoryStat reports usage for one managed directory under StateDirectory.

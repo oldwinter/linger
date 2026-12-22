@@ -482,6 +482,9 @@ type Daemon struct {
 	// after its off-lock MCP preparation needs no second Resolve.
 	authorityRevision uint64
 	activeOperations  map[string]*activeOperation
+	// migratingAgents tracks per-agent legacy output migrations holding an
+	// admission gate under activeMu so operations and migrations never race.
+	migratingAgents map[string]int
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
 	uncleanOperations        []OperationIdentity

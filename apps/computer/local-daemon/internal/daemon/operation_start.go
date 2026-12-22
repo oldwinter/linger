@@ -162,6 +162,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	d.activeMu.Lock()
 	stopped := d.locallyStopped[command.AgentID]
+	migrating := d.migratingAgents[command.AgentID] > 0
 	d.activeMu.Unlock()
 	if d.runtimeCleanupUnconfirmed(command.RuntimeType) {
 		return finishDeferred(d.finishFailure(ctx, deferred, command, cleanupUnconfirmedCode, cleanupUnconfirmedMessage))
@@ -169,6 +170,9 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	_, contextBusy := d.operationOccupancy(identity)
 	if stopped {
 		return finishDeferred(d.finishFailure(ctx, deferred, command, operationCodeRunnerStopped, "Agent Runner is locally stopped"))
+	}
+	if migrating {
+		return finishDeferred(d.finishAdmissionBusy(ctx, deferred, command, "Assistant is currently migrating workspace files"))
 	}
 	if contextBusy {
 		return finishDeferred(d.finishAdmissionBusy(ctx, deferred, command, "Context already has an active Operation"))

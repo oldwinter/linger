@@ -37,6 +37,10 @@ import {
   ResourceManagerBridge,
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
+import {
+  AssistantWorkspacesBridge,
+  type AssistantWorkspacesGrantAuthorizer,
+} from "./assistant-workspaces.js";
 import { StorageManagerBridge } from "./storage-manager.js";
 import type {
   UpdaterScanBudget,
@@ -66,7 +70,7 @@ export interface DeepLinkAppLike {
 
 export interface DialogLike extends Pick<Dialog, "showMessageBox"> {
   showOpenDialog(options: {
-    properties: Array<"openDirectory">;
+    properties: Array<"openDirectory" | "createDirectory">;
   }): Promise<{ canceled: boolean; filePaths: string[] }>;
   showSaveDialog?(options: {
     defaultPath?: string;
@@ -197,6 +201,7 @@ export interface DesktopLocalVaultsDeps {
     ): Promise<UpdaterStaleDownloadsInspection>;
     pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
   };
+  readonly workspaceGrants?: AssistantWorkspacesGrantAuthorizer;
 }
 
 export function createDesktopLocalVaultsHost(options: {
@@ -208,7 +213,7 @@ export function createDesktopLocalVaultsHost(options: {
   readonly daemonDirectory: string;
   readonly daemonExecutable: () => string | Promise<string>;
   readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
-  readonly config: Pick<ConfigStore, "get">;
+  readonly config: Pick<ConfigStore, "get" | "update">;
   readonly userData: string;
   readonly home: string;
   readonly lifecycle: { handleActivate: () => void };
@@ -417,6 +422,33 @@ export function createDesktopLocalVaultsHost(options: {
     openPath: (dir) => shell.openPath(dir),
   });
 
+  const pickDirectoryCreatable = async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return result.canceled ? undefined : result.filePaths[0];
+  };
+
+  const assistantWorkspaces = new AssistantWorkspacesBridge({
+    requestDaemon,
+    config,
+    ...(resourceDeps.workspaceGrants
+      ? { workspaceGrants: resourceDeps.workspaceGrants }
+      : {}),
+    pickDirectory: pickDirectoryCreatable,
+    openPath: (dir) => shell.openPath(dir),
+    userDataDir: options.userData,
+    homeDir: electronApp.getPath("home"),
+    lingerHomeDir: options.home,
+    resolveLingerHome: async () => {
+      if (resourceDeps.localServer?.activeHome) {
+        return await resourceDeps.localServer.activeHome();
+      }
+      return resourceDeps.localServer?.home ?? options.home;
+    },
+    resolveDaemonStateDir,
+  });
+
   const unifiedGateway = new UnifiedGatewayBridge({
     requestDaemon,
   });
@@ -429,6 +461,7 @@ export function createDesktopLocalVaultsHost(options: {
     openKitchen,
     resourceManager,
     storageManager,
+    assistantWorkspaces,
     unifiedGateway,
     recheckRuntimeHealth:
       async (): Promise<DesktopRuntimeHealthRecheckResult> => {

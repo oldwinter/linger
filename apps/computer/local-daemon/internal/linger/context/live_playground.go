@@ -103,8 +103,9 @@ func (s *ViewStore) roomPlaygroundDirectory(ctx context.Context, tenantID, agent
 	if record.View.TenantID != tenantID || record.View.AgentID != agentID {
 		return "", ErrPlaygroundFolder
 	}
-	return filepath.Join(record.WorkspacePath, sharedTaskPlayground, roomID),
-		realDirectories(record.WorkspacePath, filepath.Join(sharedTaskPlayground, roomID))
+	effectiveWorkspace := record.EffectiveWorkspacePath()
+	return filepath.Join(effectiveWorkspace, sharedTaskPlayground, roomID),
+		realDirectories(effectiveWorkspace, filepath.Join(sharedTaskPlayground, roomID))
 }
 
 // realDirectories requires every component of relative under root to be a

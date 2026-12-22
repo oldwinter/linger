@@ -327,6 +327,18 @@ func (s *ViewStore) sharedTaskLinkState(ctx context.Context, key, workspace, tas
 	if err != nil {
 		return "", "", false, err
 	}
+	if !found {
+		// Multiple Contexts of the same assistant (such as Meta and AlterEgo)
+		// may share one user-visible workspace folder. Recognize a link already
+		// registered by this daemon at the exact link_path so neither Context
+		// treats our own managed link as an unmanaged path conflict.
+		if sharedTarget, sharedFound, sharedErr := s.registeredSharedTaskLinkByPath(ctx, link, taskID); sharedErr != nil {
+			return "", "", false, sharedErr
+		} else if sharedFound {
+			registered = sharedTarget
+			found = true
+		}
+	}
 	info, err := os.Lstat(link)
 	if errors.Is(err, os.ErrNotExist) {
 		return link, registered, false, nil
@@ -370,6 +382,11 @@ func (s *ViewStore) ensureSharedTaskLink(ctx context.Context, key, workspaceDir,
 		return err
 	}
 	if exists && registered == target {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO shared_task_links(execution_context_key,task_id,link_path,target_path) VALUES(?,?,?,?)
+			ON CONFLICT(execution_context_key,task_id) DO UPDATE SET link_path=excluded.link_path,target_path=excluded.target_path`,
+			key, taskID, link, target); err != nil {
+			return err
+		}
 		return nil
 	}
 	if err := os.Mkdir(filepath.Dir(link), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -393,6 +410,18 @@ func (s *ViewStore) ensureSharedTaskLink(ctx context.Context, key, workspaceDir,
 func (s *ViewStore) registeredSharedTaskLink(ctx context.Context, key, taskID string) (string, bool, error) {
 	var target string
 	err := s.db.QueryRowContext(ctx, `SELECT target_path FROM shared_task_links WHERE execution_context_key=? AND task_id=?`, key, taskID).Scan(&target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return target, true, nil
+}
+
+func (s *ViewStore) registeredSharedTaskLinkByPath(ctx context.Context, linkPath, taskID string) (string, bool, error) {
+	var target string
+	err := s.db.QueryRowContext(ctx, `SELECT target_path FROM shared_task_links WHERE link_path=? AND task_id=? LIMIT 1`, linkPath, taskID).Scan(&target)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -496,16 +525,17 @@ func (s *ViewStore) UseSharedTaskStorage(storage SharedTaskStorage) error {
 
 // refreshSharedTaskOnReuse brings a reused ready View's shared Task links up
 // to date before an Operation starts and restarts Meta discovery when stopped
-// (for example, after ForgetAgent or right after a delegated Task started or
-// finished before the next discovery tick).
-func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRecord) {
+// (for example, after ForgetAgent, right after a delegated Task started or
+// finished before the next discovery tick, or after an externally deleted
+// visible workspace was restored on same-digest reuse).
+func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRecord) error {
 	scope := record.View.SharedTaskScope
 	if scope == nil {
-		return
+		return nil
 	}
 	storage := s.sharedTaskStorage()
 	if storage == nil {
-		return
+		return nil
 	}
 	if scope.Role == sharedTaskRoleMeta {
 		logger := s.sharedTaskLogger()
@@ -532,9 +562,28 @@ func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRec
 			}
 		}
 		s.startMetaDiscovery(record.View.ExecutionContextKey, *scope)
-		return
+		return nil
+	}
+	// AlterEgo reuse: repair the AlterEgo's own task link and any missing room
+	// task links in its effective workspace (including after external deletion
+	// of a bound visible workspace), then notify Meta and sibling tasks.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrContextClosed
+	}
+	tasks, err := s.prepareSharedTask(*scope)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	err = s.linkSharedTasks(ctx, record.View, record.EffectiveWorkspacePath(), tasks)
+	s.mu.Unlock()
+	if err != nil {
+		return err
 	}
 	s.afterSharedTaskApply(record)
+	return nil
 }
 
 // afterSharedTaskApply runs without s.mu once a View has been published.
@@ -609,7 +658,7 @@ func (s *ViewStore) linkIntoSiblingTasks(key string, scope SharedTaskScope) {
 			record.View.SharedTaskScope.OriginRoomID != scope.OriginRoomID {
 			continue
 		}
-		if err := s.ensureSharedTaskLink(ctx, sibling, record.WorkspacePath, scope.TaskID, target, false); err != nil {
+		if err := s.ensureSharedTaskLink(ctx, sibling, record.EffectiveWorkspacePath(), scope.TaskID, target, false); err != nil {
 			logger.Warn("runner.shared_task.link_failed", "execution_context_key", sibling, "task_id", scope.TaskID, "role", sharedTaskRoleAlterEgo, "stage", "siblings", "error", err)
 		}
 	}
@@ -817,9 +866,10 @@ func (s *ViewStore) linkMetaTasks(ctx context.Context, key string, scope SharedT
 	if !sameSharedTaskScope(record.View.SharedTaskScope, &scope) {
 		return "", nil, errMetaDiscoveryStopped
 	}
+	effectiveWorkspace := record.EffectiveWorkspacePath()
 	results := make([]error, len(taskIDs))
 	for index, taskID := range taskIDs {
-		results[index] = s.ensureSharedTaskLink(ctx, key, record.WorkspacePath, taskID, storage.taskDirectory(scope, taskID), false)
+		results[index] = s.ensureSharedTaskLink(ctx, key, effectiveWorkspace, taskID, storage.taskDirectory(scope, taskID), false)
 	}
-	return record.WorkspacePath, results, nil
+	return effectiveWorkspace, results, nil
 }

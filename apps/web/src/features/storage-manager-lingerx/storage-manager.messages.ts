@@ -68,6 +68,7 @@ export const storageManagerMessages = defineMessages("storageManager", {
   // Sub-navigation sections
   sectionTabsAria: "Storage manager sections",
   sectionOverview: "Overview & cleanup",
+  sectionAssistantFolders: "Assistant folders",
   sectionLargeFiles: "Large files & helpers",
   sectionLocalFolders: "Local folders",
 
@@ -267,4 +268,132 @@ export const storageManagerMessages = defineMessages("storageManager", {
   loadFailedBody:
     "Check your connection or try refreshing to inspect storage usage again.",
   retry: "Try again",
+
+  // Phase 3: Assistant working folders (zero developer jargon in Simple mode)
+  assistantDefaultLocationTitle: "Default file save location",
+  assistantDefaultLocationNote:
+    "Changes apply only to new chats and tasks, without interrupting running assistants. System settings remain in a protected folder.",
+  assistantDefaultBadge: "Default location",
+  assistantCustomBadge: "Custom location",
+  assistantChangeDefaultAction: "Change default location",
+  assistantOpenFolderAction: "Open folder",
+  assistantResetDefaultAction: "Reset to default",
+  assistantCustomizeLocationAction: "Custom location",
+  assistantChangeLocationAction: "Change location",
+  assistantPathDetailsAction: "Path details",
+  assistantFoldersListTitle: "Assistant working folders",
+  assistantFoldersListSubtitleSimple:
+    "Files each assistant creates are saved in its own folder so you can view and organize them anytime.",
+  assistantFoldersListSubtitleExpert:
+    "Per-assistant save paths, folder sizes, active status, and previous-folder file migration.",
+  assistantFoldersWebOnlyTitle: "Available in the LingerX desktop app",
+  assistantFoldersWebOnlyBody:
+    "Default file save locations and folder migration live on your computer. Open LingerX Desktop to view or change where assistants save files.",
+  assistantFoldersDaemonOfflineBanner:
+    "The local helper service is offline. Saved locations and existing folders remain accessible; live folder sizes and file migration resume once reconnected.",
+  assistantFoldersLoadErrorTitle: "Could not load assistant working folders",
+  assistantFoldersLoadErrorBody:
+    "Check that the local app is ready and try again.",
+  assistantFoldersEmptyTitle: "No assistants yet",
+  assistantFoldersEmptyBody:
+    "Once you create an assistant, its working folder will appear here automatically.",
+  assistantActiveBadge: "Working",
+  assistantLegacyFoundBadge: "Previous folder files ({size})",
+  assistantLegacyOpenAction: "Previous folder",
+  assistantMigrateAction: "Migrate previous files",
+  assistantMigrateBusyHint:
+    "Wait for this assistant to finish its active task before migrating previous files.",
+  assistantFolderNotCreatedYet: "Created when first file is saved",
+  assistantFolderItemCount: "{count} items",
+  assistantPartialSizeHint: "Partial scan",
+  assistantMigratedPreviously: "Previous files copied {time}",
+
+  assistantMigrateDialogTitle: "Migrate previous files",
+  assistantMigrateDialogBody:
+    "Copy {count} file(s) ({size}) from {name}'s previous folder into a new Migrated subfolder inside its current working folder.",
+  assistantMigrateDialogSafety:
+    "Safe copy only: existing files with the same name are automatically numbered to avoid overwriting, and original files in the previous folder stay untouched.",
+  assistantMigrateDialogCancel: "Cancel",
+  assistantMigrateDialogConfirm: "Start safe migration",
+  assistantMigrateRunning: "Migrating…",
+
+  assistantMigrateReceiptTitle: "Previous files migrated",
+  assistantMigrateReceiptPartialTitle: "Migration completed with notes",
+  assistantMigrateReceiptSummary:
+    "Safely copied {count} file(s) ({size}) for {name}. Original files were kept intact.",
+  assistantMigrateReceiptZero: "No user files were found to copy for {name}.",
+  assistantMigrateReceiptSkipped:
+    "{count} internal or unsupported items were safely skipped.",
+  assistantMigrateReceiptOpenDest: "Open destination folder",
+  assistantMigrateReceiptDismiss: "Dismiss",
+
+  assistantDefaultUpdatedToast:
+    "Default file save location updated. Applies to new chats and tasks.",
+  assistantDefaultSavedPendingToast:
+    "Saved locally. The new default location will apply once the local helper service reconnects.",
+  assistantDefaultResetToast: "Restored default file save location.",
+  assistantDefaultResetPendingToast:
+    "Saved locally. The default location will be restored once the local helper service reconnects.",
+  assistantOverrideUpdatedToast:
+    "Updated custom location for {name}. Applies to new chats and tasks.",
+  assistantOverrideSavedPendingToast:
+    "Saved custom location for {name} locally. Will apply once the local helper service reconnects.",
+  assistantOverrideResetToast:
+    "Restored {name} to the default file save location.",
+  assistantOverrideResetPendingToast:
+    "Saved locally. {name} will return to the default location once the local helper service reconnects.",
+  assistantPendingSyncBadge: "Pending sync",
+  assistantFolderUnmanagedHint:
+    "Folder settings unavailable for this assistant",
+  assistantMigrateDialogTargetLabel: "Destination folder",
+  assistantMigrateConflictError:
+    "Folder settings changed while confirming. Please refresh and confirm again.",
+  assistantActionErrorToast: "Could not update folder location: {reason}",
+  assistantMigrateActiveError:
+    "{name} is currently running a task. Wait until it finishes before migrating.",
+  assistantMigrateOfflineError:
+    "The local helper service is offline. Reconnect to migrate previous files.",
+  assistantMigrateFailedError: "Could not migrate previous files: {reason}",
+
+  assistantErrUnsafePath:
+    "This folder is protected by the system or app and cannot be used. Please choose another folder.",
+  assistantErrReadOnlyGrant:
+    "This folder is currently read-only. Choose another folder or allow write access first.",
+  assistantErrSymlinkBlocked:
+    "Linked or shortcut folders are blocked for safety.",
+  assistantErrInvalidAgent:
+    "Assistant information is out of date. Refresh and try again.",
+  assistantErrConfigConflict:
+    "Folder settings changed elsewhere. Refresh and try again.",
+  assistantErrPendingQueueFull:
+    "Too many unsynced folder changes are waiting. Reconnect and refresh before making more changes.",
+  assistantErrFolderAllocationExhausted:
+    "Could not create a unique folder name because too many folders already use that name. Choose a custom location or tidy up conflicting folders first.",
+  assistantErrInstanceMismatch:
+    "Local folder settings are switching to the active workspace. Refresh and try again.",
+  assistantErrDaemonOffline:
+    "The local helper service is offline. Reconnect and try again.",
+  assistantErrOutcomeUnknown:
+    "Could not confirm the result. Refresh to check the latest folder state.",
+  assistantErrMigrationLimit:
+    "Reached the single-migration size limit. Remaining files stayed safely in the previous folder.",
+  assistantErrAtomicPublishUnsupported:
+    "This drive does not support safe non-overwriting file transfer. Original files remain untouched in the previous folder.",
+  assistantErrMetadataSaveFailed:
+    "Your files were copied safely, but recording the migration history did not finish. Refresh to check the latest state.",
+  assistantErrPermissionDenied:
+    "Permission was denied while reading or writing some files.",
+  assistantErrReadError: "Some files in the previous folder could not be read.",
+  assistantErrCopyFailed: "Some files could not be copied safely.",
+  assistantErrUnsafeLink: "Skipped linked entries pointing outside the folder.",
+  assistantErrCancelled: "Migration was cancelled before all files finished.",
+  assistantErrNotFound: "This folder does not exist yet.",
+  assistantErrOpenFailed: "Could not open this folder in your file manager.",
+  assistantErrGeneric: "Something went wrong. Please try again.",
+
+  assistantDialogSectionLabel: "File location",
+  assistantDialogSectionNote:
+    "Applies to new chats and tasks only; running tasks are not interrupted.",
+  assistantDialogDefaultLocation: "Default location",
+  assistantDialogCustomLocation: "Custom location",
 });
