@@ -8637,7 +8637,11 @@ it("self-heals max_output_tokens truncated write calls, resets consecutive retri
       // Run 8 (M4): Daemon budget dialog denial prevents retry across continuation prompts,
       // and once daemon budget support has latched, a timeout/undefined verdict fails closed.
       const budgetCalls = [];
-      let budgetResponse = JSON.stringify({ allow: false, runAttempt: 6 });
+      let budgetResponse = JSON.stringify({
+        allow: false,
+        exhausted: true,
+        runAttempt: 6,
+      });
       await session.bindExtensions({
         uiContext: {
           setStatus() {},
@@ -12033,6 +12037,19 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     [{ type: "text", text: "<think>private chain of thought cut off" }],
     [{ type: "text", text: 'Calling call:bash{"command":"ls' }],
     [{ type: "text", text: "Partial prose <tool_cal" }],
+    // Round-2 P1-1/P1-2 mirrors: truncated JSON control envelopes, a
+    // private harmony channel, and scratchpad reasoning fail closed.
+    [{ type: "text", text: '{"action":"NO_REPLY","content":"private-note' }],
+    [
+      {
+        type: "text",
+        text: '{"tool_call":{"name":"read","args":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|channel|>analysis<|message|> private-note" }],
+    [{ type: "text", text: "<scratchpad>private-note" }],
+    [{ type: "text", text: "<thought>private-note" }],
+    [{ type: "text", text: '<tool_call>{"name":"bash"' }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },
@@ -12138,11 +12155,15 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     settleDecision?.entries?.some((entry) => entry.type === "custom_message"),
   ).toBe(true);
 
-  // Timeout (undefined after Daemon support latched) and inactive denial (runAttempt=1,
-  // exhausted=false) MUST fail closed rather than preserving prose.
+  // Timeout (undefined after Daemon support latched) and inactive denial
+  // (exhausted omitted or false, even at runAttempt 6) MUST fail closed
+  // rather than preserving prose: exhaustion is never inferred from
+  // runAttempt alone.
   for (const failClosedVerdict of [
     undefined,
     JSON.stringify({ allow: false, exhausted: false, runAttempt: 1 }),
+    JSON.stringify({ allow: false, runAttempt: 6 }),
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 6 }),
   ]) {
     budgetHandlers.get("session_start")?.({}, budgetCtx);
     nextBudgetVerdict = failClosedVerdict;
@@ -12162,4 +12183,45 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     expect(failClosed?.message?.stopReason).toBe("error");
     expect(failClosed?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
   }
+
+  // Round-2 P2-1(a): abort checked BEFORE local exhaustion. With retries
+  // locally exhausted (0/0) an aborted signal must fail closed (error /
+  // omitted) instead of preserving prose as stopReason="length".
+  const abortHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        abortHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const abortController2 = new AbortController();
+  const abortCtx = {
+    signal: abortController2.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+  };
+  abortHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    abortCtx,
+  );
+  abortController2.abort();
+  const abortedExhausted = (await abortHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [
+          { type: "text", text: "Must omit when aborted at exhaustion" },
+        ],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    abortCtx,
+  )) as MessageEndResult;
+  expect(abortedExhausted?.message?.stopReason).toBe("error");
+  expect(abortedExhausted?.message?.errorMessage).toBe(
+    INCOMPLETE_RESPONSE_ERROR,
+  );
 });

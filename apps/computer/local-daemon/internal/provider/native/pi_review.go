@@ -46,7 +46,10 @@ type piIncompleteResponseRetryMeta struct {
 type piIncompleteResponseRetryVerdict struct {
 	Allow      bool `json:"allow"`
 	RunAttempt int  `json:"runAttempt"`
-	Exhausted  bool `json:"exhausted,omitempty"`
+	// Always serialized (never omitted): the extension preserves truncated
+	// prose only on explicit exhausted:true and must not infer exhaustion
+	// from runAttempt for inactive denials.
+	Exhausted bool `json:"exhausted"`
 }
 
 type piPrefillProgressMeta struct {

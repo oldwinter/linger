@@ -86,7 +86,7 @@ const (
 )
 
 var piReplyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|analysis|reasoning|tool_call|tool_response)\b`)
+var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response)\b`)
 
 // piHasVisibleText reports whether s contains at least one rune that is neither
 // Unicode whitespace nor an invisible format character (unicode.Cf).
@@ -274,15 +274,11 @@ func piSafeTruncatedPublicBody(raw string) (body, reason string) {
 		piReplyControl.MatchString(body) {
 		return "", piReplyInvalidContent
 	}
-	if strings.HasPrefix(body, "{") && strings.HasSuffix(body, "}") && json.Valid([]byte(body)) {
-		var envelope map[string]any
-		if json.Unmarshal([]byte(body), &envelope) == nil {
-			for _, key := range []string{"action", "no_reply", "tool", "tool_call", "tool_name", "function_call"} {
-				if _, exists := envelope[key]; exists {
-					return "", piReplyInvalidContent
-				}
-			}
-		}
+	// Complete and truncated (mid-JSON) control/tool envelopes fail closed:
+	// a truncated prefix such as {"action":"NO_REPLY","content":"... never
+	// parses as valid JSON, so key-prefix inspection must not require it.
+	if strings.HasPrefix(body, "{") && piHasControlEnvelope(body) {
+		return "", piReplyInvalidContent
 	}
 	return body, ""
 }

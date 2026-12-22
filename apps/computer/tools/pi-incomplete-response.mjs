@@ -32,6 +32,8 @@ export const DEFAULT_INCOMPLETE_RESPONSE_MAX_RUN_RETRIES = 6;
 const CONTROL_TAG_NAMES = [
   "think",
   "thinking",
+  "scratchpad",
+  "thought",
   "analysis",
   "reasoning",
   "tool_call",
@@ -39,7 +41,96 @@ const CONTROL_TAG_NAMES = [
 ];
 
 const UNSAFE_CONTROL_TAG_PATTERN =
-  /<\/?(?:think|thinking|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)/i;
+  /<\/?(?:think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)/i;
+
+const UNSAFE_CHANNEL_PATTERN =
+  /<\|channel\|>|<\|(?:analysis|commentary|thought|internal)\|>/i;
+
+const CONTROL_ENVELOPE_KEY_PATTERN =
+  /"(?:action|no_reply|tool_call|tool_calls|tool_name|function_call)"\s*:/;
+
+const CONTROL_ENVELOPE_FIRST_KEYS = [
+  "action",
+  "no_reply",
+  "tool_call",
+  "tool_calls",
+  "tool",
+  "tool_name",
+  "function_call",
+  "function",
+  "name",
+  "arguments",
+  "args",
+  "type",
+  "content",
+  "input",
+  "parameters",
+];
+
+function hasControlEnvelope(text) {
+  // Complete and truncated (mid-JSON) control/tool envelopes fail closed:
+  // a truncated prefix never parses, so inspect the first-key prefix.
+  if (CONTROL_ENVELOPE_KEY_PATTERN.test(text)) {
+    return true;
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "{") {
+      continue;
+    }
+    const isLead = text.slice(0, i).trim() === "";
+    let j = i + 1;
+    while (j < text.length && /\s/.test(text[j])) {
+      j += 1;
+    }
+    if (j >= text.length) {
+      if (isLead) {
+        return true;
+      }
+      continue;
+    }
+    if (text[j] !== '"') {
+      continue;
+    }
+    let k = j + 1;
+    let escaped = false;
+    let closed = false;
+    while (k < text.length) {
+      const c = text[k];
+      if (escaped) {
+        escaped = false;
+        k += 1;
+        continue;
+      }
+      if (c === "\\") {
+        escaped = true;
+        k += 1;
+        continue;
+      }
+      if (c === '"') {
+        closed = true;
+        break;
+      }
+      k += 1;
+    }
+    if (!closed) {
+      const partial = text.slice(j + 1);
+      if (partial === "") {
+        if (isLead) {
+          return true;
+        }
+        continue;
+      }
+      if (CONTROL_ENVELOPE_FIRST_KEYS.some((key) => key.startsWith(partial))) {
+        return true;
+      }
+      continue;
+    }
+    if (CONTROL_ENVELOPE_FIRST_KEYS.includes(text.slice(j + 1, k))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const PI_ALT_QUOTE = '<|"|>';
 
@@ -66,9 +157,6 @@ function hasTrailingPartialControlTag(raw) {
     return true;
   }
   const lower = tail.toLowerCase();
-  if (lower.length < 4) {
-    return false;
-  }
   for (const tag of CONTROL_TAG_NAMES) {
     if (`<${tag}`.startsWith(lower) || `</${tag}`.startsWith(lower)) {
       return true;
@@ -223,6 +311,8 @@ function hasUnsafeTruncatedControlMarkup(content) {
   }
   return (
     UNSAFE_CONTROL_TAG_PATTERN.test(combinedText) ||
+    UNSAFE_CHANNEL_PATTERN.test(combinedText) ||
+    hasControlEnvelope(combinedText) ||
     hasTrailingPartialControlTag(combinedText) ||
     hasUnclosedInlineCallObject(combinedText)
   );
@@ -436,12 +526,10 @@ async function negotiateDaemonRetryBudget(ctx, request, state) {
       if (isPlainRecord(parsed) && typeof parsed.allow === "boolean") {
         state.daemonBudgetSupported = true;
         const runAttempt = positiveInt(parsed.runAttempt);
-        const exhausted =
-          !parsed.allow &&
-          (parsed.exhausted === true ||
-            (runAttempt !== undefined &&
-              positiveInt(request?.maxRunRetries) !== undefined &&
-              runAttempt >= request.maxRunRetries));
+        // Preservation requires the daemon's explicit exhausted:true; never
+        // infer exhaustion from runAttempt (an inactive daemon can report
+        // runAttempt 6 with exhausted omitted/false).
+        const exhausted = !parsed.allow && parsed.exhausted === true;
         return {
           allow: parsed.allow,
           handled: true,
@@ -612,6 +700,19 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
       runRetries >= maxRetriesPerRun;
     let preApprovedBudget = null;
     if (hasSafeVisibleText) {
+      if (abortedDuringRun || ctx?.signal?.aborted) {
+        // Cancellation always wins over local exhaustion: an aborted final
+        // retry must fail closed (omitted) instead of preserving prose.
+        incompleteMessages.add(message);
+        pendingRetry = null;
+        return {
+          message: {
+            ...message,
+            stopReason: "error",
+            errorMessage: INCOMPLETE_RESPONSE_ERROR,
+          },
+        };
+      }
       if (localExhausted) {
         // Local automatic retries are exhausted on safe visible prose: keep
         // stopReason="length" so the Daemon preserves the partial reply and

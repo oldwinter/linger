@@ -26,6 +26,35 @@ var piMarkupExamples = map[string]string{
 	`X <tool_response>{"ok":true}</tool_response> Y`:                                                        "X  Y",
 	`keep <tool_call>unterminated json`:                                                                     `keep <tool_call>unterminated json`,
 	`<tool_c|>visible <tool_call>{"name":"ls"}</tool_call> done`:                                            "visible  done",
+
+	// Round-2 P1-2: private reasoning tags and non-final channels suppress
+	// their payloads (including split across chunks via invariance below);
+	// unclosed private content is dropped at flush, never released literal.
+	`<think>secret</think>visible`:                                           "visible",
+	`<thinking>secret</thinking>visible`:                                     "visible",
+	`<scratchpad>secret</scratchpad>visible`:                                 "visible",
+	`<thought>secret</thought>visible`:                                       "visible",
+	`<reasoning>secret</reasoning>visible`:                                   "visible",
+	`<analysis>secret</analysis>visible`:                                     "visible",
+	`<think>private-note`:                                                    "",
+	`<think mode="x">secret</think>visible`:                                  "visible",
+	`<scratchpad data-y="1">secret</scratchpad>visible`:                      "visible",
+	`<think/>visible`:                                                        "visible",
+	`<scratchpad>private-note`:                                               "",
+	`<|channel|>analysis<|message|>secret<|end|>visible`:                     "visible",
+	`<|channel|>commentary<|message|>secret<|return|>visible`:                "visible",
+	`<|channel|>final<|message|>visible<|return|>`:                           "visible",
+	`<|channel|>analysis<|message|>private-note`:                             "",
+	`<|channel|>analysis<|message|>secret<|channel|>final<|message|>visible`: "visible",
+	`Partial answer <tool_cal`:                                               `Partial answer <tool_cal`,
+
+	// Round-2 P1-1: a leading control/tool JSON envelope is held while
+	// incomplete (flushed literal only for completed turns), dropped when it
+	// completes as a control envelope, and released when it diverges.
+	`{"action":"NO_REPLY","content":"private-note`:     `{"action":"NO_REPLY","content":"private-note`,
+	`{"tool_call":{"name":"read","args":"private-note`: `{"tool_call":{"name":"read","args":"private-note`,
+	`{"action":"send_message","content":"hi"}visible`:  "visible",
+	`{"key":"value"} rest`:                             `{"key":"value"} rest`,
 }
 
 func piStreamChunks(chunks []string) string {

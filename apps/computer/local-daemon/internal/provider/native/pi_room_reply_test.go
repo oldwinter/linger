@@ -529,6 +529,20 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{`Halfway <tool_call>{"name":"bash"`, piReplyInvalidContent},
 		{`{"action":"send_message","content":"raw json"}`, piReplyInvalidContent},
 		{`{"tool_call":"bash","args":{}}`, piReplyInvalidContent},
+		// Round-2 P1-1: truncated mid-JSON control envelopes never parse, so
+		// they must fail closed on prefix inspection alone.
+		{`{"action":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{`{"tool_call":{"name":"read","args":"private-note`, piReplyInvalidContent},
+		{`{"tool_calls":[{"name":"read","arguments":{"path":"x`, piReplyInvalidContent},
+		{`{"name":"read","arguments":{"path":"private-note`, piReplyInvalidContent},
+		{`{"function":{"name":"read","arguments":"private-note`, piReplyInvalidContent},
+		{`{"type":"tool_call","name":"read","arguments":"private-note`, piReplyInvalidContent},
+		{`{"act`, piReplyInvalidContent},
+		// Round-2 P1-2: private channels and scratchpad/thought reasoning.
+		{"<|channel|>analysis<|message|>private-note", piReplyInvalidContent},
+		{"<scratchpad>private-note", piReplyInvalidContent},
+		{"<thought>private-note", piReplyInvalidContent},
+		{"<think>private-note", piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
 			t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want (\"\", %q)", tc.raw, body, reason, tc.wantReason)
