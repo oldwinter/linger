@@ -660,49 +660,38 @@ func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayl
 	}
 }
 
-// UpdateSavedHostRelay updates a saved host's E2EE Relay URL, pinned computer
-// static public key, and preferred 3-tier route, ensuring a Noise phone keypair
-// exists in keychain when relay credentials are configured.
-func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferredRoute string) error {
-	prof, ok := s.cfg.Host(hostID)
+// UpdateSavedHostRelay applies a partial native form and ensures a Noise
+// phone keypair exists when a computer public key is supplied.
+func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUpdate) error {
+	if update.RelayURL != nil {
+		if url := strings.TrimRight(strings.TrimSpace(*update.RelayURL), "/"); url != "" {
+			if err := discovery.ValidateRelayURL(url); err != nil {
+				s.SetTransientError(api.PresentError(err))
+				return err
+			}
+		}
+	}
+	ok, err := s.cfg.UpdateHostRelayConfig(hostID, update)
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
 	if !ok {
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
-	relayURL = strings.TrimRight(strings.TrimSpace(relayURL), "/")
-	if relayURL != "" {
-		if err := discovery.ValidateRelayURL(relayURL); err != nil {
-			s.SetTransientError(api.PresentError(err))
-			return err
-		}
-	}
-	hostPublicKey = strings.TrimSpace(hostPublicKey)
-	relayHostID := prof.RelayHostID
-	if hostPublicKey != "" {
-		pub, err := relaytransport.ParseKey(hostPublicKey)
-		if err != nil {
-			s.SetTransientError(api.PresentError(err))
-			return err
-		}
-		hostPublicKey = relaytransport.EncodeKey(pub)
-		relayHostID = relaytransport.HostIDOf(pub)
+	if update.HostPublicKey != nil && strings.TrimSpace(*update.HostPublicKey) != "" {
 		if _, err := s.cfg.LoadNoisePrivateKey(hostID); err != nil {
 			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
 				_ = s.cfg.SaveNoisePrivateKey(hostID, kp.Private)
 			}
 		}
 	}
-	pref := config.NormalizeRoutePreference(preferredRoute)
-	if _, err := s.cfg.UpdateHostRelayConfig(hostID, relayURL, hostPublicKey, pref); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	if relayHostID != "" {
-		_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, nil, nil, "", relayHostID)
-	}
 	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
 		if client := s.Client(); client != nil {
-			client.SetPreferredRoute(pref)
-			if client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs()) {
+			if update.PreferredRoute != nil {
+				client.SetPreferredRoute(ah.EffectivePreferredRoute())
+			}
+			if update.RelayURL != nil && client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs()) {
 				// Invalidate stale status before the next request or SSE
 				// reconnect selects a remaining route through the dialer.
 				s.mu.Lock()

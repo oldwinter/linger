@@ -38,7 +38,11 @@ func TestStoreRelayProfileAndKeychainSecretLifecycle(t *testing.T) {
 	}
 
 	// Update relay config & push settings atomically.
-	ok, err := store.UpdateHostRelayConfig(profile.ID, "wss://relay2.example.com/", saved.HostPublicKey, RoutePreferenceRelay)
+	ok, err := store.UpdateHostRelayConfig(profile.ID, HostRelayUpdate{
+		RelayURL:       new("wss://relay2.example.com/"),
+		HostPublicKey:  &saved.HostPublicKey,
+		PreferredRoute: new(RoutePreferenceRelay),
+	})
 	if err != nil || !ok {
 		t.Fatalf("UpdateHostRelayConfig: ok=%v err=%v", ok, err)
 	}
@@ -182,7 +186,7 @@ func TestRelayUpgradeAndDiscoveryChanges(t *testing.T) {
 	}
 	assertRoutes()
 	for _, manual := range []string{"wss://relay.heylinger.com", "wss://manual.example"} {
-		if _, err := s.UpdateHostRelayConfig("paired", manual, "host", RoutePreferenceLAN); err != nil {
+		if _, err := s.UpdateHostRelayConfig("paired", HostRelayUpdate{RelayURL: &manual}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.UpdateHostRelayDiscovery("paired", nil, []string{}, "", ""); err != nil {
@@ -200,7 +204,7 @@ func TestRelayUpgradeFormKeepsFallbackDiscovered(t *testing.T) {
 	if err := store.UpsertHost(h); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.UpdateHostRelayConfig(h.ID, fallback, "key", RoutePreferenceLAN); err != nil {
+	if _, err := store.UpdateHostRelayConfig(h.ID, HostRelayUpdate{RelayURL: new(fallback), PreferredRoute: new(RoutePreferenceLAN)}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := store.Host(h.ID)
@@ -226,11 +230,11 @@ func TestRelayClearingManualPreservesDiscovery(t *testing.T) {
 		}
 		// Start with an explicit override, including when discovery later
 		// advertises the same URL.
-		if _, err := store.UpdateHostRelayConfig(p.ID, "wss://temp.example", "key", p.PreferredRoute); err != nil {
+		if _, err := store.UpdateHostRelayConfig(p.ID, HostRelayUpdate{RelayURL: new("wss://temp.example")}); err != nil {
 			t.Fatal(err)
 		}
 		for _, url := range []string{manual, ""} {
-			if _, err := store.UpdateHostRelayConfig(p.ID, url, "key", p.PreferredRoute); err != nil {
+			if _, err := store.UpdateHostRelayConfig(p.ID, HostRelayUpdate{RelayURL: &url}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -238,5 +242,34 @@ func TestRelayClearingManualPreservesDiscovery(t *testing.T) {
 		if got.ManualRelayURL != "" || got.RelayURL != found || !slices.Equal(got.RelayURLs, p.RelayURLs) || got.PreferredRoute != p.PreferredRoute || got.PhoneID != "phone" {
 			t.Fatalf("clearing %q discarded discovered routes or pairing: %+v", manual, got)
 		}
+	}
+}
+
+func TestRelayFormPreservesInterveningUpdates(t *testing.T) {
+	prefs := NewMemoryPreferencesBackend()
+	secrets := NewMemorySecretsBackend()
+	store := NewStore(prefs, secrets)
+	h := HostProfile{ID: "paired", PrimaryURL: "https://desktop.invalid", ManualRelayURL: "wss://manual.invalid"}
+	h.SetAdvertisedRelays([]string{"wss://old.invalid"})
+	if err := store.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	clear := HostRelayUpdate{RelayURL: new("")}
+
+	// A welcome and a separate route selection arrive after the form opened.
+	latest := []string{"wss://latest.invalid"}
+	if ok, err := store.UpdateHostRelayDiscovery(h.ID, nil, latest, "new-phone", "new-host"); !ok || err != nil {
+		t.Fatalf("welcome: %v", err)
+	}
+	if ok, err := store.UpdateHostRoutePreference(h.ID, RoutePreferenceTailscale); !ok || err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	if ok, err := store.UpdateHostRelayConfig(h.ID, clear); !ok || err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	got, _ := NewStore(prefs, secrets).Host(h.ID)
+	if got.PhoneID != "new-phone" || got.RelayHostID != "new-host" || got.PreferredRoute != RoutePreferenceTailscale ||
+		got.ManualRelayURL != "" || got.RelayURL != latest[0] || !slices.Equal(got.EffectiveRelayURLs(), latest) {
+		t.Fatal("the form overwrote a more recent welcome or route selection")
 	}
 }

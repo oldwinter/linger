@@ -703,52 +703,72 @@ func (s *Store) RecordHostConnection(id string, rttMs int) error {
 	return nil
 }
 
-// UpdateHostRelayConfig atomically updates a saved host's E2EE Relay URL,
-// pinned computer static public key, and 3-tier route preference.
-func (s *Store) UpdateHostRelayConfig(id, relayURL, hostPublicKey, preferredRoute string) (bool, error) {
-	relayURL = strings.TrimRight(strings.TrimSpace(relayURL), "/")
-	hostPublicKey = strings.TrimSpace(hostPublicKey)
-	pref := NormalizeRoutePreference(preferredRoute)
+// HostRelayUpdate distinguishes omitted native form fields from explicit
+// empty strings, which clear an override, clear a key or reset routing to auto.
+type HostRelayUpdate struct {
+	RelayURL       *string `json:"relay_url"`
+	HostPublicKey  *string `json:"host_public_key"`
+	PreferredRoute *string `json:"preferred_route"`
+}
+
+// UpdateHostRelayConfig applies only submitted fields under the store lock.
+// A concurrently refreshed discovery list or route preference stays intact.
+func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, error) {
+	var publicKey, relayHostID string
+	if update.HostPublicKey != nil && strings.TrimSpace(*update.HostPublicKey) != "" {
+		key, err := relaytransport.ParseKey(*update.HostPublicKey)
+		if err != nil {
+			return false, err
+		}
+		publicKey, relayHostID = relaytransport.EncodeKey(key), relaytransport.HostIDOf(key)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
-		if s.hosts[i].ID == id {
-			h := &s.hosts[i]
-			// An unchanged form value is not a new manual override. In
-			// particular, saving only the route preference must not pin a
-			// discovered endpoint or bring back a retired default.
-			visible := ""
-			if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
-				visible = routes[0]
-			}
-			if relayURL != visible {
-				h.ManualRelayURL = relayURL
-				h.RelayURL = relayURL
-				if relayURL == "" {
-					if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
-						h.RelayURL = routes[0]
-					}
-				}
-			}
-			s.hosts[i].HostPublicKey = hostPublicKey
-			s.hosts[i].PreferredRoute = pref
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		h := &s.hosts[i]
+		if h.ID != id {
+			continue
 		}
+		if update.RelayURL != nil {
+			h.setManualRelayURL(*update.RelayURL)
+		}
+		if update.HostPublicKey != nil {
+			h.HostPublicKey = publicKey
+			if relayHostID != "" {
+				h.RelayHostID = relayHostID
+			}
+		}
+		if update.PreferredRoute != nil {
+			h.PreferredRoute = NormalizeRoutePreference(*update.PreferredRoute)
+		}
+		return true, s.prefs.Set(prefsHostsKey, s.hosts)
 	}
 	return false, nil
 }
 
-// UpdateHostRoutePreference never promotes a stale cached URL to a manual choice.
-func (s *Store) UpdateHostRoutePreference(id, route string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.hosts {
-		if s.hosts[i].ID == id {
-			s.hosts[i].PreferredRoute = NormalizeRoutePreference(route)
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+func (h *HostProfile) setManualRelayURL(raw string) {
+	relayURL := strings.TrimRight(strings.TrimSpace(raw), "/")
+	// An unchanged form must not pin a discovered fallback or promote
+	// a previously suppressed built-in to a manual override.
+	visible := ""
+	if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
+		visible = routes[0]
+	}
+	if relayURL == visible {
+		return
+	}
+	h.ManualRelayURL = relayURL
+	h.RelayURL = relayURL
+	if relayURL == "" {
+		if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
+			h.RelayURL = routes[0]
 		}
 	}
-	return false, nil
+}
+
+// UpdateHostRoutePreference never promotes a stale cached URL to a manual choice.
+func (s *Store) UpdateHostRoutePreference(id, route string) (bool, error) {
+	return s.UpdateHostRelayConfig(id, HostRelayUpdate{PreferredRoute: &route})
 }
 
 // SetAdvertisedRelays replaces discovered routes while keeping a manual override.

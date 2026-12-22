@@ -165,10 +165,11 @@ func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
 	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
 		i18n.SetPreference(lang)
 		if err := store.UpdateSavedHostRelay(
-			"host_relay_toast",
-			"wss://relay.heylinger.com",
-			relaytransport.EncodeKey(kp.Public),
-			config.RoutePreferenceAuto,
+			"host_relay_toast", config.HostRelayUpdate{
+				RelayURL:       new("wss://relay.heylinger.com"),
+				HostPublicKey:  new(relaytransport.EncodeKey(kp.Public)),
+				PreferredRoute: new(config.RoutePreferenceAuto),
+			},
 		); err != nil {
 			t.Fatalf("locale %s: UpdateSavedHostRelay: %v", lang, err)
 		}
@@ -473,7 +474,11 @@ func TestRelayUpgradeSnapshotAndFormSave(t *testing.T) {
 			t.Fatal("snapshot mutated storage")
 		}
 		form := snap.Hosts[0]
-		if err := app.UpdateSavedHostRelay(host.ID, form.RelayURL, form.HostPublicKey, form.PreferredRoute); err != nil {
+		if err := app.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{
+			RelayURL:       &form.RelayURL,
+			HostPublicKey:  &form.HostPublicKey,
+			PreferredRoute: &form.PreferredRoute,
+		}); err != nil {
 			t.Fatal(err)
 		}
 		raw, _ := cfg.Host(host.ID)

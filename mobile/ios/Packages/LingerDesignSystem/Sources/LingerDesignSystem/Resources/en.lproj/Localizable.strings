@@ -1581,7 +1581,7 @@
 "ios_w9_settings_radio_public_dir_label" = "Public World Radio directory";
 "ios_w9_settings_relay_saved_toast" = "Relay endpoint updated";
 "ios_w9_settings_relay_url_label" = "Relay server URL";
-"ios_w9_settings_relay_url_ph" = "https://relay.heylinger.com";
+"ios_w9_settings_relay_url_ph" = "wss://relay.example.invalid";
 "ios_w9_settings_search_empty_body" = "Try searching for appearance, privacy, rules, notifications, Live Activity, Action Button, widgets, Edge AI, or cache.";
 "ios_w9_settings_search_empty_title" = "No matching settings";
 "ios_w9_settings_system_section" = "System";
