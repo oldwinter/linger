@@ -2,7 +2,7 @@ import { useNavigate } from "react-router";
 import { workItemStoryPath } from "@/features/work-items/work-item-story";
 import type { TerminalTarget } from "./terminal-navigation";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Select, SelectItem } from "@/components/ui/select";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -14,7 +14,9 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { isInsideXterm } from "@/lib/modal-presence";
+import { cn } from "@/lib/cn";
 
+import { EXPANDED_TERMINAL_MODAL_CLASS } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   terminalProjectScope,
@@ -33,6 +35,8 @@ export interface HerdrCoreRoomPanelProps {
   readonly onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   readonly hidden?: boolean;
   readonly dialogOpen?: boolean;
+  readonly fullscreen?: boolean;
+  readonly onToggleFullscreen?: () => void;
 }
 
 /**
@@ -50,6 +54,8 @@ export function HerdrCoreRoomPanel({
   roomId,
   hidden = false,
   dialogOpen = true,
+  fullscreen,
+  onToggleFullscreen,
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
   const navigate = useNavigate();
@@ -121,6 +127,7 @@ export function HerdrCoreRoomPanel({
           <Select
             aria-label={t(m.selectComputer)}
             className="min-h-0 h-7 max-w-[200px] shrink-0 rounded-md border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+            disabled={!dialogOpen}
             id="herdr-room-computer-picker"
             onValueChange={(value) => {
               setChosenComputerId(value);
@@ -156,6 +163,8 @@ export function HerdrCoreRoomPanel({
         key={JSON.stringify([scope, preferredComputer.computer_id])}
         dialogOpen={dialogOpen}
         directOpen={directOpen}
+        fullscreen={fullscreen}
+        onToggleFullscreen={onToggleFullscreen}
         initialAddress={target?.address}
         defaultWorkItemId={target?.workItemId}
         onOpenWorkItem={(id) => {
@@ -185,7 +194,11 @@ export function ProjectTerminalDialog({
   readonly open?: boolean;
 }) {
   const t = useT();
+  const [fullscreen, setFullscreen] = useState(false);
   const cancelHandlerRef = useRef<(() => boolean) | null>(null);
+  useEffect(() => {
+    if (!open) setFullscreen(false);
+  }, [open]);
   const registerCancelHandler = useCallback(
     (handler: (() => boolean) | null) => {
       cancelHandlerRef.current = handler;
@@ -210,13 +223,24 @@ export function ProjectTerminalDialog({
       onCancel={handleCancel}
       onClose={onClose}
       open={open}
-      className="w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
+      className={
+        fullscreen
+          ? EXPANDED_TERMINAL_MODAL_CLASS
+          : "w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
+      }
     >
-      <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3 pb-3">
+      <div
+        className={cn(
+          "min-h-0 px-3 pb-3",
+          fullscreen ? "flex-1 h-full" : "h-[min(760px,calc(92dvh-88px))]",
+        )}
+      >
         <HerdrCoreRoomPanel
           {...props}
           dialogOpen={open}
           directOpen
+          fullscreen={fullscreen}
+          onToggleFullscreen={() => setFullscreen((prev) => !prev)}
           onDismiss={onClose}
           onRegisterCancelHandler={registerCancelHandler}
         />

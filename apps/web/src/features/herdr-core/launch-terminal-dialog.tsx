@@ -28,6 +28,7 @@ import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   formatCompactPathLabel,
@@ -182,6 +183,7 @@ export function LaunchTerminalDialog({
   onLaunch,
 }: LaunchTerminalDialogProps) {
   const t = useT();
+  const { ownerId } = useHerdrFullscreenPortal();
   const interfaceMode = useHerdrInterfaceMode();
   // Novice-first: in Simple mode (and the inline empty state by default), hide
   // git/worktree/project jargon and present the 1-click launcher.
@@ -1288,6 +1290,7 @@ export function LaunchTerminalDialog({
   const formContent = (
     <form
       className={cn("flex flex-col gap-3.5", inline ? "p-5" : "px-5 py-4")}
+      data-herdr-owned-portal={!inline && ownerId ? ownerId : undefined}
       id={resolvedFormId}
       onSubmit={handleSubmit}
       ref={formRef}

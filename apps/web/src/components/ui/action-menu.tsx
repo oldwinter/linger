@@ -1020,6 +1020,7 @@ function ActionMenuItemButton({
           onSelect();
         }}
         onKeyDown={(event) => {
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
           if (
             item.children &&
             (event.key === "ArrowRight" ||
@@ -1175,6 +1176,7 @@ function ActionSubmenu({
       aria-label={label}
       className="app-popover-card workspace-scrollbar fixed z-[101] max-h-[min(28rem,calc(100dvh-16px))] min-w-[200px] max-w-[280px] overflow-y-auto overscroll-contain p-1"
       onKeyDown={(event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (event.key === "ArrowLeft" || event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();

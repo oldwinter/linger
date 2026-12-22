@@ -700,4 +700,33 @@ describe("Select", () => {
     expect(trigger).toBeEnabled();
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
+
+  it("consumes Escape while expanded before the lazy SelectPopup finishes mounting", async () => {
+    const windowEscapes = vi.fn();
+    window.addEventListener("keydown", windowEscapes);
+    try {
+      render(
+        <Select aria-label="Runtime" onValueChange={vi.fn()} value="codex">
+          <SelectItem value="codex">Codex</SelectItem>
+          <SelectItem value="claude">Claude</SelectItem>
+        </Select>,
+      );
+
+      const trigger = screen.getByRole("combobox", { name: "Runtime" });
+      trigger.focus();
+      fireEvent.click(trigger);
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+      // Press Escape synchronously before any lazy popup resolves.
+      fireEvent.keyDown(trigger, { key: "Escape" });
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(windowEscapes).not.toHaveBeenCalled();
+
+      // Flushing microtasks must not mount a late orphaned listbox.
+      await Promise.resolve();
+      expect(document.querySelector("[data-select-portal]")).toBeNull();
+    } finally {
+      window.removeEventListener("keydown", windowEscapes);
+    }
+  });
 });

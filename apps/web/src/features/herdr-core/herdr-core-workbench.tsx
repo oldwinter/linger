@@ -20,11 +20,14 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -44,7 +47,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
-import { hasNestedOpenModalDialog, isInsideXterm } from "@/lib/modal-presence";
+import { isInsideXterm } from "@/lib/modal-presence";
 
 import {
   createHerdrCoreClient,
@@ -53,6 +56,7 @@ import {
   isHerdrCoreNotInstalledError,
   type HerdrCoreClient,
 } from "./api";
+import { HerdrFullscreenPortalContext } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   useHerdrCoreEvents,
@@ -95,6 +99,164 @@ const LazyXtermView = lazy(() =>
 
 const EMPTY_TERMINALS: readonly HerdrCoreTerminal[] = [];
 const START_COMMAND = "hc server start";
+const FULLSCREEN_FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+function isVisibleNonInertElement(
+  element: Element | null,
+): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.closest("[hidden], [inert], [aria-hidden='true']")) return false;
+  if (element.inert) return false;
+  if (typeof element.checkVisibility === "function") {
+    return element.checkVisibility({ checkVisibilityCSS: true });
+  }
+  for (let cur: HTMLElement | null = element; cur; cur = cur.parentElement) {
+    const style = window.getComputedStyle(cur);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isVisibleFullscreenFocusable(element: HTMLElement): boolean {
+  if (!isVisibleNonInertElement(element)) return false;
+  if (
+    element.hasAttribute("disabled") ||
+    element.getAttribute("aria-disabled") === "true"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function getFullscreenFocusables(root: HTMLElement | null): HTMLElement[] {
+  if (!root) return [];
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(FULLSCREEN_FOCUSABLE_SELECTOR),
+  ).filter(isVisibleFullscreenFocusable);
+}
+
+function getOwnedBodyModals(ownerId: string): HTMLElement[] {
+  if (!ownerId || typeof document === "undefined") return [];
+  const markerSelector = `[data-herdr-owned-portal="${escapeAttrValue(ownerId)}"]`;
+  const owned: HTMLElement[] = [];
+  for (const child of Array.from(document.body.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (
+      child.matches(markerSelector) ||
+      child.querySelector(markerSelector) !== null
+    ) {
+      owned.push(child);
+    }
+  }
+  return owned;
+}
+
+function isOwnedDocumentBodyChild(
+  element: HTMLElement,
+  portalHost: HTMLElement,
+  ownerId: string,
+): boolean {
+  if (element === portalHost) return true;
+  const markerSelector = ownerId
+    ? `[data-herdr-owned-portal="${escapeAttrValue(ownerId)}"]`
+    : "";
+  if (
+    markerSelector &&
+    (element.matches(markerSelector) ||
+      element.querySelector(markerSelector) !== null)
+  ) {
+    return true;
+  }
+  if (!element.id) return false;
+  const triggerSelector = `[aria-expanded="true"][aria-controls="${escapeAttrValue(element.id)}"]`;
+  const ownedContainers = [portalHost, ...getOwnedBodyModals(ownerId)];
+  return ownedContainers.some(
+    (container) => container.querySelector(triggerSelector) !== null,
+  );
+}
+
+function hasActiveOwnedFullscreenOverlay(
+  portalHost: HTMLElement | null,
+  ownerId: string,
+  options?: { readonly includeLoadingTriggers?: boolean },
+): boolean {
+  if (!portalHost) return false;
+  const fullscreenDialog = portalHost.querySelector<HTMLElement>(
+    '[data-testid="herdr-fullscreen-dialog"]',
+  );
+  const ownedBodyModals = getOwnedBodyModals(ownerId);
+
+  for (const modal of ownedBodyModals) {
+    if (
+      modal !== fullscreenDialog &&
+      isVisibleNonInertElement(modal) &&
+      (modal.tagName !== "DIALOG" || modal.hasAttribute("open"))
+    ) {
+      return true;
+    }
+  }
+  for (const nestedModal of Array.from(
+    portalHost.querySelectorAll(
+      'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"]',
+    ),
+  )) {
+    if (
+      nestedModal !== fullscreenDialog &&
+      isVisibleNonInertElement(nestedModal)
+    ) {
+      return true;
+    }
+  }
+
+  const ownedContainers = [portalHost, ...ownedBodyModals];
+  for (const container of ownedContainers) {
+    for (const overlay of Array.from(
+      container.querySelectorAll('[role="menu"], [role="listbox"]'),
+    )) {
+      if (isVisibleNonInertElement(overlay)) {
+        return true;
+      }
+    }
+    for (const trigger of Array.from(
+      container.querySelectorAll<HTMLElement>(
+        '[aria-expanded="true"][aria-controls]',
+      ),
+    )) {
+      if (!isVisibleNonInertElement(trigger)) continue;
+      const targetId = trigger.getAttribute("aria-controls");
+      if (!targetId) continue;
+      const target = document.getElementById(targetId);
+      if (isVisibleNonInertElement(target)) {
+        return true;
+      }
+      const popupKind = trigger.getAttribute("aria-haspopup");
+      if (
+        options?.includeLoadingTriggers &&
+        target === null &&
+        (popupKind === "listbox" || popupKind === "menu")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export interface HerdrCoreWorkbenchProps {
   readonly computerId: string;
@@ -225,9 +387,11 @@ export function HerdrCoreWorkbench({
   const [launchOpen, setLaunchOpen] = useState(false);
   const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const effectiveInternalFullscreen =
+    !onToggleFullscreen && internalFullscreen && dialogOpen;
   const isFullscreen = onToggleFullscreen
     ? Boolean(controlledFullscreen)
-    : internalFullscreen;
+    : effectiveInternalFullscreen;
   const handleToggleFullscreen = () => {
     if (onToggleFullscreen) {
       onToggleFullscreen();
@@ -236,18 +400,227 @@ export function HerdrCoreWorkbench({
     }
   };
   const contentRef = useRef<HTMLDivElement>(null);
+  const inlineSlotRef = useRef<HTMLDivElement>(null);
+  const workspaceCancelRef = useRef<(() => boolean) | null>(null);
+  const prevInternalFullscreenRef = useRef(false);
+  const fullscreenOwnerId = useId();
+  // Keep one stable portal host DOM node per workbench instance so toggling
+  // fullscreen escapes ancestor clip-path/overflow/stacking contexts via
+  // document.body without unmounting React subtrees or live PTY WebSockets.
+  const [portalHost] = useState<HTMLDivElement | null>(() =>
+    typeof document === "undefined" ? null : document.createElement("div"),
+  );
+  const fullscreenPortalContext = useMemo(
+    () => ({
+      active: dialogOpen,
+      ownerId: fullscreenOwnerId,
+      portalContainer: effectiveInternalFullscreen ? portalHost : null,
+    }),
+    [dialogOpen, effectiveInternalFullscreen, fullscreenOwnerId, portalHost],
+  );
+  const handleRegisterWorkspaceCancel = useCallback(
+    (handler: (() => boolean) | null) => {
+      workspaceCancelRef.current = handler;
+      onRegisterCancelHandler?.(handler);
+    },
+    [onRegisterCancelHandler],
+  );
   useEffect(() => {
-    if (!internalFullscreen) return;
+    if (!dialogOpen) {
+      setInternalFullscreen(false);
+      setLaunchOpen(false);
+    }
+  }, [dialogOpen]);
+  useLayoutEffect(
+    () => () => {
+      portalHost?.remove();
+    },
+    [portalHost],
+  );
+  useLayoutEffect(() => {
+    if (!portalHost) return;
+    if (onToggleFullscreen) {
+      portalHost.remove();
+      prevInternalFullscreenRef.current = false;
+      return;
+    }
+    const wasFullscreen = prevInternalFullscreenRef.current;
+    prevInternalFullscreenRef.current = effectiveInternalFullscreen;
+    const prevActive =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const focusWasInside = Boolean(
+      prevActive && portalHost.contains(prevActive),
+    );
+    if (effectiveInternalFullscreen) {
+      portalHost.className = "contents";
+      portalHost.dataset.testid = "herdr-fullscreen-portal";
+      if (portalHost.parentNode !== document.body) {
+        document.body.appendChild(portalHost);
+      }
+      // Mark all unrelated document.body siblings (both pre-existing and
+      // late-mounted) inert while fullscreen is open, recording each element's
+      // pre-existing inert state for exact restoration on exit/unmount/StrictMode.
+      const inerted = new Map<
+        HTMLElement,
+        { readonly hadAttr: boolean; readonly prop: boolean }
+      >();
+      const markSiblingInert = (node: Node) => {
+        if (!(node instanceof HTMLElement)) return;
+        if (
+          inerted.has(node) ||
+          node.tagName === "SCRIPT" ||
+          node.tagName === "STYLE" ||
+          isOwnedDocumentBodyChild(node, portalHost, fullscreenOwnerId)
+        ) {
+          return;
+        }
+        const hadAttr = node.hasAttribute("inert");
+        const prop = Boolean(node.inert);
+        if (hadAttr || prop) return;
+        inerted.set(node, { hadAttr, prop });
+        node.inert = true;
+        node.setAttribute("inert", "");
+      };
+      for (const child of Array.from(document.body.children)) {
+        markSiblingInert(child);
+      }
+      const observer =
+        typeof MutationObserver === "function"
+          ? new MutationObserver((records) => {
+              for (const record of records) {
+                for (const added of Array.from(record.addedNodes)) {
+                  markSiblingInert(added);
+                }
+              }
+            })
+          : null;
+      observer?.observe(document.body, { childList: true });
+      if (!wasFullscreen) {
+        const toggleBtn = portalHost.querySelector<HTMLButtonElement>(
+          '[data-testid="herdr-toggle-fullscreen"]',
+        );
+        if (focusWasInside && prevActive && prevActive.isConnected) {
+          prevActive.focus();
+        } else if (toggleBtn) {
+          toggleBtn.focus();
+        } else {
+          const dialogEl = portalHost.querySelector<HTMLElement>(
+            '[data-testid="herdr-fullscreen-dialog"]',
+          );
+          (getFullscreenFocusables(dialogEl)[0] ?? dialogEl)?.focus();
+        }
+      }
+      return () => {
+        observer?.disconnect();
+        for (const [el, prev] of inerted) {
+          el.inert = prev.prop;
+          if (prev.hadAttr) {
+            el.setAttribute("inert", "");
+          } else {
+            el.removeAttribute("inert");
+          }
+        }
+        inerted.clear();
+      };
+    }
+
+    portalHost.className = "h-full min-h-0 w-full";
+    delete portalHost.dataset.testid;
+    const slot = inlineSlotRef.current;
+    if (slot && portalHost.parentNode !== slot) {
+      slot.appendChild(portalHost);
+    }
+    if (
+      wasFullscreen &&
+      dialogOpen &&
+      (focusWasInside ||
+        !prevActive ||
+        prevActive === document.body ||
+        prevActive === document.documentElement)
+    ) {
+      portalHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="herdr-toggle-fullscreen"]',
+        )
+        ?.focus();
+    }
+  }, [
+    dialogOpen,
+    effectiveInternalFullscreen,
+    fullscreenOwnerId,
+    onToggleFullscreen,
+    portalHost,
+  ]);
+  useEffect(() => {
+    if (!effectiveInternalFullscreen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (isInsideXterm(event.target) || hasNestedOpenModalDialog()) return;
+      if (
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.defaultPrevented
+      ) {
+        return;
+      }
+      if (event.key === "Tab") {
+        if (
+          isInsideXterm(event.target) ||
+          hasActiveOwnedFullscreenOverlay(portalHost, fullscreenOwnerId)
+        ) {
+          return;
+        }
+        const dialogEl = portalHost?.querySelector<HTMLElement>(
+          '[data-testid="herdr-fullscreen-dialog"]',
+        );
+        if (!dialogEl) return;
+        const focusables = getFullscreenFocusables(dialogEl);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialogEl.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        if (!active || !dialogEl.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+        if (event.shiftKey) {
+          if (active === first || active === dialogEl) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key !== "Escape") return;
+      if (
+        isInsideXterm(event.target) ||
+        hasActiveOwnedFullscreenOverlay(portalHost, fullscreenOwnerId, {
+          includeLoadingTriggers: true,
+        })
+      ) {
+        return;
+      }
+      if (workspaceCancelRef.current?.()) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       setInternalFullscreen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [internalFullscreen]);
+  }, [effectiveInternalFullscreen, fullscreenOwnerId, portalHost]);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
@@ -851,6 +1224,57 @@ export function HerdrCoreWorkbench({
       tenantId={tenantId}
     />
   );
+  // Keep one stable portal host across fullscreen toggles so live PTY
+  // WebSockets never unmount, while reparenting the host onto document.body in
+  // fullscreen to escape ancestor clip-path/overflow/stacking contexts
+  // (e.g. desktop .panel-content-surface) without placing a non-modal
+  // `<dialog open>` in the DOM.
+  const wrapFullscreen = (node: ReactNode) => {
+    const providedNode = (
+      <HerdrFullscreenPortalContext.Provider value={fullscreenPortalContext}>
+        {node}
+      </HerdrFullscreenPortalContext.Provider>
+    );
+    if (onToggleFullscreen) return providedNode;
+    const fullscreenShell = (
+      <>
+        {effectiveInternalFullscreen ? (
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-[60] bg-[var(--app-overlay)] backdrop-blur-sm"
+            data-testid="herdr-fullscreen-backdrop"
+            onClick={() => setInternalFullscreen(false)}
+          />
+        ) : null}
+        <div
+          aria-label={t(m.workbenchTitle)}
+          aria-modal={effectiveInternalFullscreen ? "true" : undefined}
+          className={cn(
+            "text-foreground",
+            effectiveInternalFullscreen
+              ? "fixed inset-2 z-[61] flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[var(--town-shadow-lg)] sm:inset-3 [[data-desktop-chrome='inset']_&]:top-[calc(var(--desktop-inset-top,38px)+6px)] [[data-desktop-chrome='overlay']_&]:top-[calc(max(env(titlebar-area-height,44px),44px)_+_6px)]"
+              : "h-full min-h-0 w-full",
+          )}
+          data-fullscreen={effectiveInternalFullscreen ? "true" : undefined}
+          data-testid={
+            effectiveInternalFullscreen ? "herdr-fullscreen-dialog" : undefined
+          }
+          role={effectiveInternalFullscreen ? "dialog" : "region"}
+          tabIndex={effectiveInternalFullscreen ? -1 : undefined}
+        >
+          {providedNode}
+        </div>
+      </>
+    );
+    return (
+      <>
+        <div className="h-full min-h-0 w-full" ref={inlineSlotRef} />
+        {portalHost
+          ? createPortal(fullscreenShell, portalHost)
+          : fullscreenShell}
+      </>
+    );
+  };
   if (directOpen && isAvailable) {
     if (
       !terminalsQuery.isFetchedAfterMount ||
@@ -860,16 +1284,16 @@ export function HerdrCoreWorkbench({
         !bridgeChecked &&
         !providedClient)
     )
-      return (
+      return wrapFullscreen(
         <div
           className="flex h-full min-h-40 flex-1 items-center justify-center gap-2 text-xs text-muted-foreground"
           role="status"
         >
           <Spinner size={14} />
           <span>{t(m.loadingWorkbench)}</span>
-        </div>
+        </div>,
       );
-    return (
+    return wrapFullscreen(
       <TerminalWorkspace
         key={JSON.stringify([projectKey, coreId])}
         storageKey={projectKey}
@@ -878,6 +1302,8 @@ export function HerdrCoreWorkbench({
         client={client}
         desktopApi={desktopApi}
         dialogOpen={dialogOpen}
+        fullscreen={isFullscreen}
+        onToggleFullscreen={handleToggleFullscreen}
         initialTarget={
           initialAddress || defaultWorkItemId
             ? {
@@ -887,7 +1313,7 @@ export function HerdrCoreWorkbench({
             : undefined
         }
         isDesktopLocalComputer={isDesktopLocalComputer}
-        onRegisterCancelHandler={onRegisterCancelHandler}
+        onRegisterCancelHandler={handleRegisterWorkspaceCancel}
         onSendToRoomChat={onSendToRoomChat}
         onShowAllRooms={() =>
           setFilters((prev) => ({ ...prev, roomOnly: false }))
@@ -906,7 +1332,7 @@ export function HerdrCoreWorkbench({
           setLaunchError(null);
           setLaunchOpen(value);
         }}
-      />
+      />,
     );
   }
   const workbenchContent = (
@@ -955,7 +1381,7 @@ export function HerdrCoreWorkbench({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
           {isAvailable && narrowPane === "detail" ? (
             <Button
               className="@[720px]:hidden"
@@ -1395,7 +1821,7 @@ export function HerdrCoreWorkbench({
         </div>
       )}
 
-      {launchOpen
+      {dialogOpen && launchOpen
         ? renderLaunch(
             projectCwd ||
               (selectedTerminal && terminalMachine(selectedTerminal) !== "local"
@@ -1406,32 +1832,5 @@ export function HerdrCoreWorkbench({
     </div>
   );
 
-  if (onToggleFullscreen) return workbenchContent;
-  // Keep one stable container element across fullscreen toggles so live PTY
-  // WebSockets never unmount, without placing a non-modal `<dialog open>` in
-  // the DOM that would lock global keyboard shortcuts.
-  return (
-    <>
-      {internalFullscreen ? (
-        <div
-          aria-hidden="true"
-          className="fixed inset-0 z-40 bg-black/40"
-          onClick={() => setInternalFullscreen(false)}
-        />
-      ) : null}
-      <div
-        aria-label={t(m.workbenchTitle)}
-        aria-modal={internalFullscreen ? "true" : undefined}
-        className={cn(
-          "text-foreground",
-          internalFullscreen
-            ? "fixed inset-3 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
-            : "h-full min-h-0 w-full",
-        )}
-        role={internalFullscreen ? "dialog" : "region"}
-      >
-        {workbenchContent}
-      </div>
-    </>
-  );
+  return wrapFullscreen(workbenchContent);
 }

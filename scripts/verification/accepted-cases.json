@@ -121,6 +121,8 @@
     "web › tests/rooms-and-messaging.e2e.ts › test › rooms and messaging journeys › navigates rooms, sends a message, and preserves it across reload",
     "web › tests/rooms-and-messaging.e2e.ts › test › rooms and messaging journeys › pins a message, jumps to it from Pinned messages, and unpins it",
     "web › tests/teach-task.e2e.ts › test › Local Teach-a-Task end-to-end journey › launches from the Room menu, masks password and OTP during recording, saves Skill to Agent Vault, runs safe dry run, and prefills /automations",
+    "web › tests/terminal-fullscreen-visibility.e2e.ts › test › real-time terminal fullscreen expand visibility (#2032) › expands an isolated running terminal session to fullscreen and restores 518px sidebar without reconnecting",
+    "web › tests/terminal-fullscreen-visibility.e2e.ts › test › real-time terminal fullscreen expand visibility (#2032) › renders visible, hit-testable not-running terminal content in fullscreen from both normal 518px and maximized desktop sidebars at 1573x820 and 1280x800",
     "web › tests/web-smoke.e2e.ts › test › web shell smoke › a revoked share link is explained",
     "web › tests/web-smoke.e2e.ts › test › web shell smoke › an unknown standalone route explains not found and links home",
     "web › tests/web-smoke.e2e.ts › test › web shell smoke › an unreachable TeamHub offers auto-retry controls and copies diagnostics",

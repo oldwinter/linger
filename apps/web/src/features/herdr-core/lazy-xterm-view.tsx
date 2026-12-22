@@ -223,6 +223,12 @@ export function LazyXtermView({
     readonly hasSelection: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    if (!visible) {
+      setContextMenu(null);
+    }
+  }, [visible]);
+
   useLayoutEffect(() => {
     fontSizeRef.current = fontSize;
   }, [fontSize]);
@@ -1296,7 +1302,7 @@ export function LazyXtermView({
           setContextMenu(null);
           restoreFocus();
         }}
-        open={contextMenu !== null}
+        open={visible && contextMenu !== null}
         position={contextMenu}
       />
     </div>
