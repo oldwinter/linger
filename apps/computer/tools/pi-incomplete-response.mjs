@@ -29,6 +29,205 @@ export const INCOMPLETE_RESPONSE_RETRY_BUDGET_DIALOG =
 export const DEFAULT_INCOMPLETE_RESPONSE_MAX_RETRIES = 2;
 export const DEFAULT_INCOMPLETE_RESPONSE_MAX_RUN_RETRIES = 6;
 
+const CONTROL_TAG_NAMES = [
+  "think",
+  "thinking",
+  "analysis",
+  "reasoning",
+  "tool_call",
+  "tool_response",
+];
+
+const UNSAFE_CONTROL_TAG_PATTERN =
+  /<\/?(?:think|thinking|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)/i;
+
+const PI_ALT_QUOTE = '<|"|>';
+
+function isNameChar(c) {
+  return (
+    (c >= "a" && c <= "z") ||
+    (c >= "A" && c <= "Z") ||
+    (c >= "0" && c <= "9") ||
+    c === "_" ||
+    c === "-"
+  );
+}
+
+function hasTrailingPartialControlTag(raw) {
+  const idx = raw.lastIndexOf("<");
+  if (idx < 0) {
+    return false;
+  }
+  const tail = raw.slice(idx);
+  if (tail.includes(">")) {
+    return false;
+  }
+  if (tail.startsWith("<|")) {
+    return true;
+  }
+  const lower = tail.toLowerCase();
+  if (lower.length < 4) {
+    return false;
+  }
+  for (const tag of CONTROL_TAG_NAMES) {
+    if (`<${tag}`.startsWith(lower) || `</${tag}`.startsWith(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnclosedInlineCallObject(raw) {
+  // Mirror piMarkupFilter's call:<name>{...} / response:<name>{...} scanner so
+  // truncated inline tool JSON fails closed before preservation.
+  let state = "plain";
+  let prefix = "";
+  let held = "";
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  let alternate = false;
+  let altMatch = 0;
+
+  const objectChar = (c) => {
+    if (quoted) {
+      if (c === "\\") {
+        escaped = true;
+      } else if (c === '"') {
+        quoted = false;
+      }
+      return;
+    }
+    if (alternate) {
+      if (c === "|") {
+        alternate = false;
+      }
+      return;
+    }
+    if (c === '"') {
+      quoted = true;
+    } else if (c === "{") {
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+    }
+  };
+
+  const consume = (c) => {
+    if (state === "plain") {
+      if (c === "c") {
+        prefix = "call:";
+        held = c;
+        state = "prefix";
+      } else if (c === "r") {
+        prefix = "response:";
+        held = c;
+        state = "prefix";
+      }
+      return;
+    }
+    if (state === "prefix") {
+      if (c === prefix[held.length]) {
+        held += c;
+        if (held.length === prefix.length) {
+          state = "name";
+        }
+        return;
+      }
+      held = "";
+      state = "plain";
+      consume(c);
+      return;
+    }
+    if (state === "name") {
+      if (isNameChar(c)) {
+        held += c;
+        return;
+      }
+      if (c === "{" && held.length > prefix.length) {
+        held += c;
+        state = "object";
+        depth = 1;
+        quoted = false;
+        escaped = false;
+        alternate = false;
+        altMatch = 0;
+        return;
+      }
+      held = "";
+      state = "plain";
+      consume(c);
+      return;
+    }
+    if (state === "object") {
+      if (escaped) {
+        escaped = false;
+        return;
+      }
+      if (c === PI_ALT_QUOTE[altMatch]) {
+        altMatch += 1;
+        if (altMatch === PI_ALT_QUOTE.length) {
+          if (!quoted) {
+            alternate = !alternate;
+          }
+          altMatch = 0;
+        }
+        return;
+      }
+      for (let i = 0; i < altMatch; i += 1) {
+        objectChar(PI_ALT_QUOTE[i]);
+      }
+      altMatch = 0;
+      if (c === PI_ALT_QUOTE[0]) {
+        altMatch = 1;
+        return;
+      }
+      objectChar(c);
+      if (depth === 0) {
+        held = "";
+        state = "plain";
+      }
+    }
+  };
+
+  for (let i = 0; i < raw.length; i += 1) {
+    consume(raw[i]);
+  }
+  return state === "object";
+}
+
+function hasUnsafeTruncatedControlMarkup(content) {
+  if (!Array.isArray(content)) {
+    return false;
+  }
+  let lastSubstantiveType = "";
+  let combinedText = "";
+  for (const block of content) {
+    if (!block || typeof block.type !== "string") {
+      continue;
+    }
+    if (block.type === "text") {
+      if (typeof block.text === "string" && block.text.length > 0) {
+        lastSubstantiveType = "text";
+        combinedText += block.text;
+      }
+      continue;
+    }
+    lastSubstantiveType = block.type;
+  }
+  if (lastSubstantiveType === "thinking") {
+    return true;
+  }
+  if (!combinedText) {
+    return false;
+  }
+  return (
+    UNSAFE_CONTROL_TAG_PATTERN.test(combinedText) ||
+    hasTrailingPartialControlTag(combinedText) ||
+    hasUnclosedInlineCallObject(combinedText)
+  );
+}
+
 function hasVisibleAssistantText(content) {
   if (!Array.isArray(content)) {
     return false;
@@ -220,6 +419,7 @@ async function negotiateDaemonRetryBudget(ctx, request, state) {
     return {
       allow: !state.daemonBudgetSupported,
       handled: false,
+      exhausted: false,
     };
   }
   try {
@@ -229,23 +429,31 @@ async function negotiateDaemonRetryBudget(ctx, request, state) {
       { signal: ctx?.signal, timeout: 1000 },
     );
     if (state.isAborted() || ctx?.signal?.aborted) {
-      return { allow: false, handled: false };
+      return { allow: false, handled: false, exhausted: false };
     }
     if (typeof rawVerdict === "string" && rawVerdict.trim()) {
       const parsed = JSON.parse(rawVerdict);
       if (isPlainRecord(parsed) && typeof parsed.allow === "boolean") {
         state.daemonBudgetSupported = true;
+        const runAttempt = positiveInt(parsed.runAttempt);
+        const exhausted =
+          !parsed.allow &&
+          (parsed.exhausted === true ||
+            (runAttempt !== undefined &&
+              positiveInt(request?.maxRunRetries) !== undefined &&
+              runAttempt >= request.maxRunRetries));
         return {
           allow: parsed.allow,
           handled: true,
-          runAttempt: positiveInt(parsed.runAttempt),
+          exhausted,
+          runAttempt,
         };
       }
       if (state.daemonBudgetSupported) {
-        return { allow: false, handled: false };
+        return { allow: false, handled: false, exhausted: false };
       }
     } else if (state.daemonBudgetSupported) {
-      return { allow: false, handled: false };
+      return { allow: false, handled: false, exhausted: false };
     }
   } catch {
     if (
@@ -253,12 +461,12 @@ async function negotiateDaemonRetryBudget(ctx, request, state) {
       ctx?.signal?.aborted ||
       state.daemonBudgetSupported
     ) {
-      return { allow: false, handled: false };
+      return { allow: false, handled: false, exhausted: false };
     }
     // Older Daemons or standalone hosts cancel/ignore unknown dialogs;
     // fall back cleanly to the local per-prompt budget.
   }
-  return { allow: true, handled: false };
+  return { allow: true, handled: false, exhausted: false };
 }
 
 /**
@@ -362,7 +570,7 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
     return undefined;
   });
 
-  pi.on("message_end", (event, ctx) => {
+  pi.on("message_end", async (event, ctx) => {
     const message = event?.message;
     if (message?.role !== "assistant") {
       return undefined;
@@ -394,20 +602,70 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
       pendingRetry = null;
       return undefined;
     }
-    const retriesExhausted =
-      consecutiveRetries >= maxConsecutiveRetries ||
-      runRetries >= maxRetriesPerRun;
-    if (
+    const hasSafeVisibleText =
       !isOverflow &&
       !hasToolCalls &&
-      retriesExhausted &&
-      hasVisibleAssistantText(message.content)
-    ) {
-      // Automatic retries are exhausted on a plain-text output-cap truncation:
-      // keep stopReason="length" and preserve the visible prose in context so
-      // the Daemon keeps the reply and surfaces one-click Continue.
-      pendingRetry = null;
-      return undefined;
+      hasVisibleAssistantText(message.content) &&
+      !hasUnsafeTruncatedControlMarkup(message.content);
+    const localExhausted =
+      consecutiveRetries >= maxConsecutiveRetries ||
+      runRetries >= maxRetriesPerRun;
+    let preApprovedBudget = null;
+    if (hasSafeVisibleText) {
+      if (localExhausted) {
+        // Local automatic retries are exhausted on safe visible prose: keep
+        // stopReason="length" so the Daemon preserves the partial reply and
+        // surfaces one-click Continue.
+        pendingRetry = null;
+        return undefined;
+      }
+      if (!abortedDuringRun && !ctx?.signal?.aborted) {
+        const budget = await negotiateDaemonRetryBudget(
+          ctx,
+          {
+            attempt: consecutiveRetries + 1,
+            maxRetries: maxConsecutiveRetries,
+            maxRunRetries: maxRetriesPerRun,
+            hadToolCalls: false,
+          },
+          budgetState,
+        );
+        if (abortedDuringRun || ctx?.signal?.aborted) {
+          incompleteMessages.add(message);
+          pendingRetry = null;
+          return {
+            message: {
+              ...message,
+              stopReason: "error",
+              errorMessage: INCOMPLETE_RESPONSE_ERROR,
+            },
+          };
+        }
+        if (budget.allow) {
+          preApprovedBudget = budget;
+        } else if (budget.exhausted) {
+          // Daemon confirmed operation-wide retry budget exhaustion across
+          // continuation prompts (e.g. 6/6): preserve safe visible prose rather
+          // than discarding it before agent_before_settle stops retrying.
+          runRetries = Math.max(
+            runRetries,
+            budget.runAttempt ?? maxRetriesPerRun,
+          );
+          pendingRetry = null;
+          return undefined;
+        } else {
+          // Timeout, malformed verdict, or inactive/cancelled turn: fail closed.
+          incompleteMessages.add(message);
+          pendingRetry = null;
+          return {
+            message: {
+              ...message,
+              stopReason: "error",
+              errorMessage: INCOMPLETE_RESPONSE_ERROR,
+            },
+          };
+        }
+      }
     }
     incompleteMessages.add(message);
     if (isOverflow) {
@@ -422,6 +680,7 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
           : [],
         maxTokens:
           lengthContext.requestMaxTokens ?? lengthContext.modelMaxTokens,
+        preApprovedBudget,
       };
     }
     return {
@@ -515,16 +774,18 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
     if (!canRetry) {
       return cleanupOnly();
     }
-    const budget = await negotiateDaemonRetryBudget(
-      ctx,
-      {
-        attempt: consecutiveRetries + 1,
-        maxRetries: maxConsecutiveRetries,
-        maxRunRetries: maxRetriesPerRun,
-        hadToolCalls: retry.hadToolCalls,
-      },
-      budgetState,
-    );
+    const budget =
+      retry.preApprovedBudget ??
+      (await negotiateDaemonRetryBudget(
+        ctx,
+        {
+          attempt: consecutiveRetries + 1,
+          maxRetries: maxConsecutiveRetries,
+          maxRunRetries: maxRetriesPerRun,
+          hadToolCalls: retry.hadToolCalls,
+        },
+        budgetState,
+      ));
     if (!budget.allow) {
       return cleanupOnly();
     }

@@ -1193,6 +1193,7 @@ type byorACPTurn struct {
 	mu                        sync.Mutex
 	textID                    string
 	output                    strings.Builder
+	postToolOutput            strings.Builder
 	sawActivity               bool
 	tools                     map[byorToolCallKey]BackgroundTool
 	toolCalls                 map[byorToolCallKey]acpUpdate
@@ -1454,10 +1455,14 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		if t.textID == "" {
 			t.textID = t.spec.Kind + "-text-" + piRandomHex(12)
 			t.output.Reset()
+			t.postToolOutput.Reset()
 		}
 		id := t.textID
 		t.sawActivity = true
 		t.output.WriteString(text)
+		if len(t.tools) == 0 {
+			t.postToolOutput.WriteString(text)
+		}
 		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
 		if t.requests != nil {
@@ -1486,6 +1491,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.sawActivity = true
 		t.toolCallCount++
 		t.textID = ""
+		t.postToolOutput.Reset()
 		if t.tools == nil {
 			t.tools = map[byorToolCallKey]BackgroundTool{}
 		}
@@ -1577,6 +1583,7 @@ func (t *byorACPTurn) mergeNonTerminalToolCallUpdate(sessionID string, update ac
 			ToolName:  resolvedName,
 			StartedAt: observed,
 		}
+		t.postToolOutput.Reset()
 	}
 }
 
@@ -1595,6 +1602,7 @@ func (t *byorACPTurn) emitToolResult(sessionID string, update acpUpdate, observe
 	}
 	delete(t.tools, key)
 	delete(t.toolCalls, key)
+	t.postToolOutput.Reset()
 	t.mu.Unlock()
 	if !open {
 		return
@@ -2230,6 +2238,8 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	t.mu.Lock()
 	t.prompting = false
 	output := t.output.String()
+	canPreserveMaxTokens := t.canPreserveMaxTokensLocked()
+	truncatedOutput := t.postToolOutput.String()
 	latestUsed := t.latestUsedTokens
 	discoveredSize := t.discoveredContextWindow
 	activeModel := t.activeModel
@@ -2253,7 +2263,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		byorEngine = "acp"
 	}
 	truncatedReason := ""
-	if promptRes.StopReason == "max_tokens" && piHasVisibleText(output) {
+	if promptRes.StopReason == "max_tokens" && canPreserveMaxTokens {
 		truncatedReason = TruncatedReasonMaxTokens
 	}
 	emittedModelResponse := false
@@ -2324,8 +2334,8 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	case "", "end_turn":
 		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
 	case "max_tokens":
-		if piHasVisibleText(output) {
-			return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
+		if canPreserveMaxTokens {
+			return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: truncatedOutput, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
 		}
 		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: "", Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	case "cancelled":
@@ -2333,4 +2343,12 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	default:
 		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	}
+}
+
+func (t *byorACPTurn) canPreserveMaxTokensLocked() bool {
+	if len(t.tools) > 0 {
+		return false
+	}
+	text := t.postToolOutput.String()
+	return piHasVisibleText(text) && !piTextHasUnsafeTruncatedControl(text)
 }

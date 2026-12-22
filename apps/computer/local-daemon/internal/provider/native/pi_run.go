@@ -509,8 +509,9 @@ func (t *piTurn) admitIncompleteResponseRetry(payload string) piIncompleteRespon
 	active := t.active && !t.stopping && (t.runCtx == nil || t.runCtx.Err() == nil)
 	if !active || t.incompleteResponseRetries >= maxRun {
 		count := t.incompleteResponseRetries
+		exhausted := active && count >= maxRun
 		t.mu.Unlock()
-		return piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: count}
+		return piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: count, Exhausted: exhausted}
 	}
 	t.incompleteResponseRetries++
 	runAttempt := t.incompleteResponseRetries

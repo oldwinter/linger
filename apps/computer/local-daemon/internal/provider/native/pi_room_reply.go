@@ -20,6 +20,22 @@ type piRoomQuestion struct {
 	Body      string `json:"body"`
 }
 
+// piTruncatedReplyTarget identifies the unanswered Human message (and optional
+// Thread) that may receive a single reviewed partial Room reply after an
+// output-limit truncation (stopReason=length).
+type piTruncatedReplyTarget struct {
+	MessageID        string `json:"messageId"`
+	ThreadID         string `json:"threadId,omitempty"`
+	SkipIfUnanswered bool   `json:"skipIfUnanswered,omitempty"`
+}
+
+func (t *piTurn) canCommitTruncatedRoomReply() bool {
+	return t.profile != nil &&
+		filepath.IsAbs(t.profile.TeamHubCLIBin) &&
+		t.profile.Env["TEAMHUB_CONFIG"] != "" &&
+		t.profile.ExecutionRunRef != ""
+}
+
 func (t *piTurn) canDraftRoomReply() bool {
 	if t.profile == nil || !filepath.IsAbs(t.profile.TeamHubCLIBin) || t.profile.Env["TEAMHUB_CONFIG"] == "" || t.profile.ExecutionRunRef == "" {
 		return false
@@ -235,6 +251,158 @@ func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) piRo
 	}
 	t.timing("pi.room_reply_commit", "status", status)
 	t.emit(Event{Kind: EventToolOutput, ObservedAt: time.Now(), ToolName: "send_message", InvocationID: invocationID, Status: status, IsError: err != nil})
+	if err != nil {
+		return piRoomReplyFailed
+	}
+	return piRoomReplyDelivered
+}
+
+// piSafeTruncatedPublicBody validates that a max_tokens-truncated assistant
+// output is safe visible prose rather than private scratchpad, control/thinking
+// markup, NO_REPLY silence, or an internal JSON tool/action envelope.
+func piSafeTruncatedPublicBody(raw string) (body, reason string) {
+	body = strings.TrimSpace(raw)
+	if !piHasVisibleText(body) {
+		return "", piReplyEmpty
+	}
+	if piExplicitSilence(body) {
+		return "", piReplySilent
+	}
+	if len(body) > 50000 ||
+		piTextHasUnsafeTruncatedControl(raw) ||
+		piFilterMarkup(raw) != raw ||
+		piReplyControl.MatchString(body) {
+		return "", piReplyInvalidContent
+	}
+	if strings.HasPrefix(body, "{") && strings.HasSuffix(body, "}") && json.Valid([]byte(body)) {
+		var envelope map[string]any
+		if json.Unmarshal([]byte(body), &envelope) == nil {
+			for _, key := range []string{"action", "no_reply", "tool", "tool_call", "tool_name", "function_call"} {
+				if _, exists := envelope[key]; exists {
+					return "", piReplyInvalidContent
+				}
+			}
+		}
+	}
+	return body, ""
+}
+
+func (t *piTurn) safeTruncatedPublicBody() (string, string) {
+	t.mu.Lock()
+	raw := t.output
+	t.mu.Unlock()
+	return piSafeTruncatedPublicBody(raw)
+}
+
+func piExtractDeliveredMessageID(stdout []byte) string {
+	trimmed := strings.TrimSpace(string(stdout))
+	if trimmed == "" {
+		return ""
+	}
+	var payload struct {
+		MessageID      string `json:"message_id"`
+		CamelMessageID string `json:"messageId"`
+		Data           *struct {
+			MessageID      string `json:"message_id"`
+			CamelMessageID string `json:"messageId"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(trimmed), &payload) != nil {
+		return ""
+	}
+	for _, candidate := range []string{
+		payload.MessageID,
+		payload.CamelMessageID,
+	} {
+		id := strings.TrimSpace(candidate)
+		if id != "" && len(id) <= 128 {
+			return id
+		}
+	}
+	if payload.Data != nil {
+		for _, candidate := range []string{
+			payload.Data.MessageID,
+			payload.Data.CamelMessageID,
+		} {
+			id := strings.TrimSpace(candidate)
+			if id != "" && len(id) <= 128 {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// deliverTruncatedRoomReply commits a single reviewed, idempotent partial Room
+// (or Thread) reply for safe visible prose after stopReason=length, emitting a
+// structured truncated_message_id receipt on tool.returned so telemetry binds
+// strictly to the delivered message ID.
+func (t *piTurn) deliverTruncatedRoomReply(ctx context.Context, target piTruncatedReplyTarget, body string) piRoomReplyOutcome {
+	if !piReplyID.MatchString(target.MessageID) ||
+		(target.ThreadID != "" && !piReplyID.MatchString(target.ThreadID)) ||
+		!piHasVisibleText(body) ||
+		ctx.Err() != nil ||
+		!t.canCommitTruncatedRoomReply() {
+		return piRoomReplyFailed
+	}
+	invocationID := "truncated-reply-" + target.MessageID
+	var args []string
+	if target.ThreadID != "" {
+		args = []string{"message", "send", "--thread", target.ThreadID, "--reply-to", target.MessageID, "--operation-id", invocationID, "--message-file", "-", "--json"}
+	} else if target.SkipIfUnanswered {
+		args = []string{"message", "send", "--reply-to", target.MessageID, "--operation-id", invocationID, "--message-file", "-", "--json"}
+	} else {
+		args = []string{"message", "send", "--if-unanswered", "--reply-to", target.MessageID, "--operation-id", invocationID, "--message-file", "-", "--json"}
+	}
+	input := map[string]any{"command": "teamhub " + strings.Join(args, " ")}
+	review, _ := json.Marshal(map[string]any{"toolCallId": invocationID, "toolName": "bash", "input": input})
+	if ctx.Err() != nil {
+		return piRoomReplyFailed
+	}
+	if !t.review(string(review)).Allow {
+		if ctx.Err() != nil {
+			return piRoomReplyFailed
+		}
+		t.timing("pi.truncated_room_reply_skipped", "reason", piReplyReviewDenied)
+		return piRoomReplyReviewDenied
+	}
+	t.mu.Lock()
+	interrupted := t.aborted || t.steering != nil
+	t.mu.Unlock()
+	if interrupted || ctx.Err() != nil || !t.proc.alive() {
+		return piRoomReplyFailed
+	}
+	name := "teamhub"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	profile := t.profile
+	invocation := profileInvocation(filepath.Join(profile.TeamHubCLIBin, name), nil, profile.Env).WithSandbox(profile.SandboxPolicy, profile.SandboxApplyOptions, profile.OnSandboxCleanup)
+	command := ownedCommand(ctx, invocation, args...)
+	payload, _ := json.Marshal(map[string]any{"segments": []map[string]string{{"type": "text", "content": body}}})
+	command.Dir = t.dir
+	command.Stdin = bytes.NewReader(payload)
+	t.emit(Event{Kind: EventToolCall, ObservedAt: time.Now(), ToolName: "send_message", InvocationID: invocationID, Input: input, ActivityKind: ActivityMessage})
+	out, err := runOutput(ctx, command)
+	status := "completed"
+	receiptJSON := ""
+	if err != nil {
+		status = "failed"
+	} else if deliveredID := piExtractDeliveredMessageID(out); deliveredID != "" {
+		if encoded, mErr := json.Marshal(map[string]string{"truncated_message_id": deliveredID}); mErr == nil {
+			receiptJSON = string(encoded)
+		}
+	}
+	t.timing("pi.truncated_room_reply_commit", "status", status)
+	t.emit(Event{
+		Kind:         EventToolOutput,
+		ObservedAt:   time.Now(),
+		ToolName:     "send_message",
+		InvocationID: invocationID,
+		Status:       status,
+		IsError:      err != nil,
+		Output:       receiptJSON,
+	})
 	if err != nil {
 		return piRoomReplyFailed
 	}

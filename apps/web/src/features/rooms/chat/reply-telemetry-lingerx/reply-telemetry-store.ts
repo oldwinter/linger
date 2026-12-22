@@ -25,8 +25,11 @@ export interface RunTelemetryBinding {
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
   readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly persistedTruncatedMessageId?: string;
   readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly liveTruncatedMessageId?: string;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly truncatedMessageId?: string;
   readonly usageOrdinal?: bigint;
   readonly runFinal?: boolean;
 }
@@ -43,7 +46,9 @@ export interface RoomRunTelemetryObservation {
   readonly hasTargetUpdate?: boolean;
   readonly usageOrdinal?: bigint;
   readonly usageTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly liveTruncatedMessageId?: string;
   readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly persistedTruncatedMessageId?: string;
   readonly persistedBaselineOnly?: boolean;
   readonly runFinal?: boolean;
   readonly supersededByOtherRoom?: boolean;
@@ -189,6 +194,9 @@ function sameRunBinding(
     a.targetMarkedContinuing === b.targetMarkedContinuing &&
     a.usageOrdinal === b.usageOrdinal &&
     a.runFinal === b.runFinal &&
+    a.persistedTruncatedMessageId === b.persistedTruncatedMessageId &&
+    a.liveTruncatedMessageId === b.liveTruncatedMessageId &&
+    a.truncatedMessageId === b.truncatedMessageId &&
     sameTelemetry(a.persistedBaselineTelemetry, b.persistedBaselineTelemetry) &&
     sameTelemetry(a.liveUsageTelemetry, b.liveUsageTelemetry) &&
     sameTelemetry(a.latestTelemetry, b.latestTelemetry)
@@ -266,15 +274,69 @@ function compareTelemetryVolume(
   return (a.duration_ms ?? 0) - (b.duration_ms ?? 0);
 }
 
+function withResolvedTruncatedReason(
+  base: TeamHubMessageReplyTelemetry,
+  truncatedReason: TeamHubMessageReplyTelemetry["truncated_reason"],
+): TeamHubMessageReplyTelemetry {
+  if (base.truncated_reason === truncatedReason) {
+    return base;
+  }
+  if (truncatedReason === undefined) {
+    const { truncated_reason: _omitted, ...rest } = base;
+    return rest;
+  }
+  return { ...base, truncated_reason: truncatedReason };
+}
+
+/**
+ * Resolves `truncated_reason` strictly by finality (and authority/recency on
+ * equal finality), completely independent of numeric token totals. A clean
+ * `final: true` update always clears a provisional `max_tokens` reason even
+ * when token counts are equal or lower, and a provisional `max_tokens` never
+ * overrides a clean `final: true` snapshot.
+ */
+function resolveTruncatedReasonByFinality(
+  first: TeamHubMessageReplyTelemetry,
+  second: TeamHubMessageReplyTelemetry,
+  preferSecondOnEqualFinality: boolean,
+): {
+  readonly reason: TeamHubMessageReplyTelemetry["truncated_reason"];
+  readonly source: "first" | "second";
+} {
+  const firstFinal = Boolean(first.final);
+  const secondFinal = Boolean(second.final);
+  if (firstFinal !== secondFinal) {
+    return secondFinal
+      ? { reason: second.truncated_reason, source: "second" }
+      : { reason: first.truncated_reason, source: "first" };
+  }
+  return preferSecondOnEqualFinality
+    ? { reason: second.truncated_reason, source: "second" }
+    : { reason: first.truncated_reason, source: "first" };
+}
+
+function projectTelemetryForMessage(
+  telemetry: TeamHubMessageReplyTelemetry | undefined,
+  messageId: string,
+  boundTruncatedMessageId: string | undefined,
+): TeamHubMessageReplyTelemetry | undefined {
+  if (!telemetry) return undefined;
+  if (telemetry.truncated_reason !== "max_tokens") return telemetry;
+  if (boundTruncatedMessageId === messageId) return telemetry;
+  const stripped = withResolvedTruncatedReason(telemetry, undefined);
+  return hasRenderableReplyTelemetry(stripped) ? stripped : undefined;
+}
+
 /**
  * Selects the single authoritative snapshot between persisted
  * `message.reply_telemetry` and a volatile live snapshot.
  *
  * Cross-Run snapshots are never merged: if both carry distinct `run_id`s, the
  * persisted snapshot owned by the message wins unconditionally. Within the
- * same Run, snapshots are compared by effective total token volume first with
- * `final` monotonically elevated as an independent flag so elevating `final`
- * can never downgrade a higher token baseline (e.g. 210 -> 100).
+ * same Run, numeric metrics are compared by effective total token volume first
+ * with `final` monotonically elevated, while `truncated_reason` is resolved
+ * strictly by finality independently of token totals so a clean `final: true`
+ * snapshot clears any superseded provisional `max_tokens` reason.
  */
 export function mergeReplyTelemetry(
   persisted: TeamHubMessageReplyTelemetry | undefined,
@@ -292,29 +354,25 @@ export function mergeReplyTelemetry(
 
   const volumeCmp = compareTelemetryVolume(live, persisted);
   const anyFinal = Boolean(persisted.final || live.final);
+  const resolvedTruncation = resolveTruncatedReasonByFinality(
+    persisted,
+    live,
+    !persisted.final,
+  );
 
-  if (volumeCmp < 0) {
-    return anyFinal && !persisted.final
-      ? { ...persisted, final: true }
-      : persisted;
-  }
-  if (volumeCmp > 0) {
-    return anyFinal && !live.final ? { ...live, final: true } : live;
-  }
-
-  if (live.final && !persisted.final) {
-    return live;
-  }
-  if (persisted.final && !live.final) {
-    return persisted;
-  }
-  if (
-    live.truncated_reason === "max_tokens" &&
-    persisted.truncated_reason === undefined
-  ) {
-    return { ...persisted, truncated_reason: "max_tokens" };
-  }
-  return persisted;
+  const metricsBase =
+    volumeCmp < 0
+      ? persisted
+      : volumeCmp > 0
+        ? live
+        : live.final && !persisted.final
+          ? live
+          : persisted;
+  const withFinal =
+    anyFinal && !metricsBase.final
+      ? { ...metricsBase, final: true }
+      : metricsBase;
+  return withResolvedTruncatedReason(withFinal, resolvedTruncation.reason);
 }
 
 /**
@@ -716,8 +774,11 @@ function resolveRunTarget(
 
 interface ResolvedRunUsage {
   readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly persistedTruncatedMessageId?: string;
   readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly liveTruncatedMessageId?: string;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly truncatedMessageId?: string;
   readonly usageOrdinal?: bigint;
   readonly runFinal?: boolean;
 }
@@ -725,32 +786,68 @@ interface ResolvedRunUsage {
 function applyPersistedUsageFloor(
   floor: TeamHubMessageReplyTelemetry | undefined,
   live: TeamHubMessageReplyTelemetry | undefined,
-): TeamHubMessageReplyTelemetry | undefined {
-  const hasFloor = hasRenderableReplyTelemetry(floor);
-  const hasLive = hasRenderableReplyTelemetry(live);
-  if (!hasFloor && !hasLive) return undefined;
-  if (!hasFloor) return live;
-  if (!hasLive) return floor;
+  floorTruncatedMessageId: string | undefined,
+  liveTruncatedMessageId: string | undefined,
+): {
+  readonly telemetry?: TeamHubMessageReplyTelemetry;
+  readonly truncatedMessageId?: string;
+} {
+  const validFloor = hasRenderableReplyTelemetry(floor) ? floor : undefined;
+  const validLive = hasRenderableReplyTelemetry(live) ? live : undefined;
+  if (!validFloor && !validLive) return {};
+  if (!validFloor && validLive) {
+    return {
+      telemetry: validLive,
+      ...(validLive.truncated_reason === "max_tokens" &&
+      liveTruncatedMessageId !== undefined
+        ? { truncatedMessageId: liveTruncatedMessageId }
+        : {}),
+    };
+  }
+  if (validFloor && !validLive) {
+    return {
+      telemetry: validFloor,
+      ...(validFloor.truncated_reason === "max_tokens" &&
+      floorTruncatedMessageId !== undefined
+        ? { truncatedMessageId: floorTruncatedMessageId }
+        : {}),
+    };
+  }
+  if (!validFloor || !validLive) return {};
 
-  const volumeCmp = compareTelemetryVolume(live, floor);
-  const anyFinal = Boolean(floor.final || live.final);
-
-  if (volumeCmp < 0) {
-    return anyFinal && !floor.final ? { ...floor, final: true } : floor;
-  }
-  if (volumeCmp > 0) {
-    return anyFinal && !live.final ? { ...live, final: true } : live;
-  }
-  if (floor.final && !live.final) {
-    return floor;
-  }
-  if (
-    floor.truncated_reason === "max_tokens" &&
-    live.truncated_reason === undefined
-  ) {
-    return { ...live, truncated_reason: "max_tokens" };
-  }
-  return live;
+  const volumeCmp = compareTelemetryVolume(validLive, validFloor);
+  const anyFinal = Boolean(validFloor.final || validLive.final);
+  const resolvedTruncation = resolveTruncatedReasonByFinality(
+    validFloor,
+    validLive,
+    !validFloor.final,
+  );
+  const metricsBase =
+    volumeCmp < 0
+      ? validFloor
+      : volumeCmp > 0
+        ? validLive
+        : validFloor.final && !validLive.final
+          ? validFloor
+          : validLive;
+  const withFinal =
+    anyFinal && !metricsBase.final
+      ? { ...metricsBase, final: true }
+      : metricsBase;
+  const telemetry = withResolvedTruncatedReason(
+    withFinal,
+    resolvedTruncation.reason,
+  );
+  const truncatedMessageId =
+    telemetry.truncated_reason === "max_tokens"
+      ? resolvedTruncation.source === "second"
+        ? liveTruncatedMessageId
+        : floorTruncatedMessageId
+      : undefined;
+  return {
+    ...(hasRenderableReplyTelemetry(telemetry) ? { telemetry } : {}),
+    ...(truncatedMessageId !== undefined ? { truncatedMessageId } : {}),
+  };
 }
 
 /**
@@ -763,14 +860,18 @@ function applyPersistedUsageFloor(
  *
  * The effective `latestTelemetry` is always the envelope of both axes so
  * promoting a stale live snapshot (100 tok) to `final` on `completed` can
- * never downgrade a higher persisted baseline (210 tok), and older out-of-order
- * live events (e.g. #1=300 after #3=100) are rejected by `usageOrdinal`.
+ * never downgrade a higher persisted baseline (210 tok), older out-of-order
+ * live events (e.g. #1=300 after #3=100) are rejected by `usageOrdinal`, and
+ * `truncated_reason` / `truncatedMessageId` resolve strictly by finality and
+ * ordinal independently of token totals.
  */
 function resolveRunUsage(
   existing: RunTelemetryBinding | undefined,
   incomingTelemetry: TeamHubMessageReplyTelemetry | undefined,
   incomingUsageOrdinal: bigint | undefined,
+  incomingLiveTruncatedMessageId: string | undefined,
   persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry,
+  incomingPersistedTruncatedMessageId?: string,
   incomingRunFinal?: boolean,
 ): ResolvedRunUsage {
   const existingPersistedBaseline = hasRenderableReplyTelemetry(
@@ -787,10 +888,32 @@ function resolveRunUsage(
     existingPersistedBaseline,
     incomingPersistedBaseline,
   );
+  let nextPersistedTruncatedMessageId: string | undefined;
+  if (nextPersistedBaseline?.truncated_reason === "max_tokens") {
+    if (existingPersistedBaseline && incomingPersistedBaseline) {
+      const winner = resolveTruncatedReasonByFinality(
+        existingPersistedBaseline,
+        incomingPersistedBaseline,
+        !existingPersistedBaseline.final,
+      );
+      nextPersistedTruncatedMessageId =
+        winner.source === "second"
+          ? incomingPersistedTruncatedMessageId
+          : existing?.persistedTruncatedMessageId;
+    } else if (incomingPersistedBaseline) {
+      nextPersistedTruncatedMessageId = incomingPersistedTruncatedMessageId;
+    } else {
+      nextPersistedTruncatedMessageId = existing?.persistedTruncatedMessageId;
+    }
+  }
 
   let nextLiveUsage = hasRenderableReplyTelemetry(existing?.liveUsageTelemetry)
     ? existing.liveUsageTelemetry
     : undefined;
+  let nextLiveTruncatedMessageId =
+    nextLiveUsage?.truncated_reason === "max_tokens"
+      ? existing?.liveTruncatedMessageId
+      : undefined;
   let nextUsageOrdinal = existing?.usageOrdinal;
 
   if (
@@ -803,6 +926,10 @@ function resolveRunUsage(
   } else if (hasRenderableReplyTelemetry(incomingTelemetry)) {
     if (!nextLiveUsage) {
       nextLiveUsage = incomingTelemetry;
+      nextLiveTruncatedMessageId =
+        incomingTelemetry.truncated_reason === "max_tokens"
+          ? incomingLiveTruncatedMessageId
+          : undefined;
       nextUsageOrdinal = incomingUsageOrdinal ?? nextUsageOrdinal;
     } else if (
       nextUsageOrdinal !== undefined &&
@@ -810,30 +937,62 @@ function resolveRunUsage(
     ) {
       if (incomingUsageOrdinal > nextUsageOrdinal) {
         nextLiveUsage = incomingTelemetry;
+        nextLiveTruncatedMessageId =
+          incomingTelemetry.truncated_reason === "max_tokens"
+            ? incomingLiveTruncatedMessageId
+            : undefined;
         nextUsageOrdinal = incomingUsageOrdinal;
       } else {
-        nextLiveUsage =
-          mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ??
-          nextLiveUsage;
+        const merged = mergeReplyTelemetry(nextLiveUsage, incomingTelemetry);
+        const winner = resolveTruncatedReasonByFinality(
+          nextLiveUsage,
+          incomingTelemetry,
+          !nextLiveUsage.final,
+        );
+        nextLiveUsage = merged ?? nextLiveUsage;
+        nextLiveTruncatedMessageId =
+          nextLiveUsage.truncated_reason === "max_tokens"
+            ? winner.source === "second"
+              ? incomingLiveTruncatedMessageId
+              : nextLiveTruncatedMessageId
+            : undefined;
       }
     } else if (
       nextUsageOrdinal === undefined &&
       incomingUsageOrdinal !== undefined
     ) {
       nextLiveUsage = incomingTelemetry;
+      nextLiveTruncatedMessageId =
+        incomingTelemetry.truncated_reason === "max_tokens"
+          ? incomingLiveTruncatedMessageId
+          : undefined;
       nextUsageOrdinal = incomingUsageOrdinal;
     } else if (
       nextUsageOrdinal !== undefined &&
       incomingUsageOrdinal === undefined
     ) {
       if (incomingTelemetry.final && !nextLiveUsage.final) {
-        nextLiveUsage =
-          mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ??
-          nextLiveUsage;
+        const merged = mergeReplyTelemetry(nextLiveUsage, incomingTelemetry);
+        nextLiveUsage = merged ?? nextLiveUsage;
+        nextLiveTruncatedMessageId =
+          nextLiveUsage.truncated_reason === "max_tokens"
+            ? incomingLiveTruncatedMessageId
+            : undefined;
       }
     } else {
-      nextLiveUsage =
-        mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ?? nextLiveUsage;
+      const merged = mergeReplyTelemetry(nextLiveUsage, incomingTelemetry);
+      const winner = resolveTruncatedReasonByFinality(
+        nextLiveUsage,
+        incomingTelemetry,
+        !nextLiveUsage.final,
+      );
+      nextLiveUsage = merged ?? nextLiveUsage;
+      nextLiveTruncatedMessageId =
+        nextLiveUsage.truncated_reason === "max_tokens"
+          ? winner.source === "second"
+            ? incomingLiveTruncatedMessageId
+            : nextLiveTruncatedMessageId
+          : undefined;
     }
   } else if (
     incomingUsageOrdinal !== undefined &&
@@ -849,23 +1008,34 @@ function resolveRunUsage(
     nextLiveUsage?.final,
   );
 
-  const baseLatest = applyPersistedUsageFloor(
+  const floored = applyPersistedUsageFloor(
     nextPersistedBaseline,
     nextLiveUsage,
+    nextPersistedTruncatedMessageId,
+    nextLiveTruncatedMessageId,
   );
   const latestTelemetry =
-    baseLatest && nextRunFinal && !baseLatest.final
-      ? { ...baseLatest, final: true }
-      : baseLatest;
+    floored.telemetry && nextRunFinal && !floored.telemetry.final
+      ? { ...floored.telemetry, final: true }
+      : floored.telemetry;
 
   return {
     ...(nextPersistedBaseline !== undefined
       ? { persistedBaselineTelemetry: nextPersistedBaseline }
       : {}),
+    ...(nextPersistedTruncatedMessageId !== undefined
+      ? { persistedTruncatedMessageId: nextPersistedTruncatedMessageId }
+      : {}),
     ...(nextLiveUsage !== undefined
       ? { liveUsageTelemetry: nextLiveUsage }
       : {}),
+    ...(nextLiveTruncatedMessageId !== undefined
+      ? { liveTruncatedMessageId: nextLiveTruncatedMessageId }
+      : {}),
     ...(latestTelemetry !== undefined ? { latestTelemetry } : {}),
+    ...(floored.truncatedMessageId !== undefined
+      ? { truncatedMessageId: floored.truncatedMessageId }
+      : {}),
     ...(nextUsageOrdinal !== undefined
       ? { usageOrdinal: nextUsageOrdinal }
       : {}),
@@ -1007,7 +1177,9 @@ function applyRunObservationUnlocked(
     existingBinding,
     incomingUsage,
     incomingUsageOrdinal,
+    obs.liveTruncatedMessageId,
     obs.persistedBaselineTelemetry,
+    obs.persistedTruncatedMessageId,
     obs.runFinal,
   );
 
@@ -1041,11 +1213,20 @@ function applyRunObservationUnlocked(
     ...(nextUsage.persistedBaselineTelemetry !== undefined
       ? { persistedBaselineTelemetry: nextUsage.persistedBaselineTelemetry }
       : {}),
+    ...(nextUsage.persistedTruncatedMessageId !== undefined
+      ? { persistedTruncatedMessageId: nextUsage.persistedTruncatedMessageId }
+      : {}),
     ...(nextUsage.liveUsageTelemetry !== undefined
       ? { liveUsageTelemetry: nextUsage.liveUsageTelemetry }
       : {}),
+    ...(nextUsage.liveTruncatedMessageId !== undefined
+      ? { liveTruncatedMessageId: nextUsage.liveTruncatedMessageId }
+      : {}),
     ...(nextUsage.latestTelemetry !== undefined
       ? { latestTelemetry: nextUsage.latestTelemetry }
+      : {}),
+    ...(nextUsage.truncatedMessageId !== undefined
+      ? { truncatedMessageId: nextUsage.truncatedMessageId }
       : {}),
     ...(nextUsage.usageOrdinal !== undefined
       ? { usageOrdinal: nextUsage.usageOrdinal }
@@ -1078,28 +1259,37 @@ function applyRunObservationUnlocked(
     (existingTargetLive !== undefined &&
       existingTargetLive.telemetry.run_id === obs.runId);
 
-  if (
-    shouldSyncLiveEntry &&
-    nextBinding.targetMessageId &&
-    hasRenderableReplyTelemetry(nextBinding.latestTelemetry)
-  ) {
-    writeMessageLiveEntry(
-      {
-        messageId: nextBinding.targetMessageId,
-        roomId: obs.roomId,
-        telemetry: nextBinding.latestTelemetry,
-        ...(nextBinding.usageOrdinal !== undefined
-          ? { eventOrdinal: nextBinding.usageOrdinal }
-          : {}),
-        ...(nextBinding.outputOrdinal !== undefined
-          ? { outputOrdinal: nextBinding.outputOrdinal }
-          : {}),
-        ...(nextBinding.targetRoomSeq !== undefined
-          ? { targetRoomSeq: nextBinding.targetRoomSeq }
-          : {}),
-      },
-      changedMessageIds,
+  if (shouldSyncLiveEntry && nextBinding.targetMessageId) {
+    const projectedTargetTelemetry = projectTelemetryForMessage(
+      nextBinding.latestTelemetry,
+      nextBinding.targetMessageId,
+      nextBinding.truncatedMessageId,
     );
+    if (hasRenderableReplyTelemetry(projectedTargetTelemetry)) {
+      writeMessageLiveEntry(
+        {
+          messageId: nextBinding.targetMessageId,
+          roomId: obs.roomId,
+          telemetry: projectedTargetTelemetry,
+          ...(nextBinding.usageOrdinal !== undefined
+            ? { eventOrdinal: nextBinding.usageOrdinal }
+            : {}),
+          ...(nextBinding.outputOrdinal !== undefined
+            ? { outputOrdinal: nextBinding.outputOrdinal }
+            : {}),
+          ...(nextBinding.targetRoomSeq !== undefined
+            ? { targetRoomSeq: nextBinding.targetRoomSeq }
+            : {}),
+        },
+        changedMessageIds,
+      );
+    } else if (
+      existingTargetLive !== undefined &&
+      existingTargetLive.telemetry.run_id === obs.runId
+    ) {
+      liveTelemetryByMessageId.delete(nextBinding.targetMessageId);
+      changedMessageIds.add(nextBinding.targetMessageId);
+    }
   }
 }
 
@@ -1130,6 +1320,9 @@ function upsertEntryUnlocked(
           ? { usageOrdinal: incoming.eventOrdinal }
           : {}),
         usageTelemetry: incoming.telemetry,
+        ...(incoming.telemetry.truncated_reason === "max_tokens"
+          ? { liveTruncatedMessageId: incoming.messageId }
+          : {}),
         entry: incoming,
       },
       changedMessageIds,
@@ -1285,7 +1478,8 @@ function computeRoomLiveTruncatedKey(roomId: string): string {
     if (!key.startsWith(roomPrefix)) continue;
     if (
       binding.targetMessageId &&
-      binding.latestTelemetry?.truncated_reason === "max_tokens"
+      binding.latestTelemetry?.truncated_reason === "max_tokens" &&
+      binding.truncatedMessageId === binding.targetMessageId
     ) {
       ids.add(binding.targetMessageId);
     }
@@ -1360,12 +1554,19 @@ export function getRunTargetReplyTelemetry(
   if (
     !binding ||
     binding.targetMessageId !== messageId ||
-    !binding.latestTelemetry ||
-    sameTelemetry(binding.latestTelemetry, persistedTelemetry)
+    !binding.latestTelemetry
   ) {
     return undefined;
   }
-  return binding.latestTelemetry;
+  const projected = projectTelemetryForMessage(
+    binding.latestTelemetry,
+    messageId,
+    binding.truncatedMessageId,
+  );
+  if (!projected || sameTelemetry(projected, persistedTelemetry)) {
+    return undefined;
+  }
+  return projected;
 }
 
 /**

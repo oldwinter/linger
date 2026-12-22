@@ -601,6 +601,7 @@ type usageUpdatedEvent struct {
 	DecodeMs                  *int64                     `json:"decode_ms,omitempty"`
 	TokensPerSecond           *float64                   `json:"tokens_per_second,omitempty"`
 	TruncatedReason           *string                    `json:"truncated_reason,omitempty"`
+	TruncatedMessageID        *string                    `json:"truncated_message_id,omitempty"`
 	Final                     *bool                      `json:"final,omitempty"`
 	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
 	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
@@ -869,6 +870,12 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	}
 	if event.TruncatedReason != nil && !validUsageUpdatedTruncatedReason(*event.TruncatedReason) {
 		return false
+	}
+	if event.TruncatedMessageID != nil {
+		trimmed := strings.TrimSpace(*event.TruncatedMessageID)
+		if trimmed == "" || len([]rune(trimmed)) > 128 || event.TruncatedReason == nil {
+			return false
+		}
 	}
 	for _, step := range event.Steps {
 		if step.Sequence < 1 || !validUsageUpdatedGranularity(step.Granularity) ||

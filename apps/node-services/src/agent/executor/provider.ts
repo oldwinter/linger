@@ -131,6 +131,7 @@ export interface RuntimeStopHookEvent {
   readonly attempt: number;
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
+  readonly truncatedPartialReply?: true;
 }
 
 export type RuntimeStopHookDecision =
@@ -141,6 +142,11 @@ export type RuntimeStopHookDecision =
       readonly roomReply?: {
         readonly messageId: string;
         readonly body: string;
+      };
+      readonly truncatedReplyTarget?: {
+        readonly messageId: string;
+        readonly threadId?: string;
+        readonly skipIfUnanswered?: true;
       };
     };
 

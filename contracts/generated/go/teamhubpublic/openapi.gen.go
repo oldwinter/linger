@@ -18796,8 +18796,11 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
-	TruncatedReason   *AgentRuntimeTruncatedReason   `json:"truncated_reason,omitempty"`
-	Type              string                         `json:"type"`
+
+	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
+	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
+	TruncatedReason    *AgentRuntimeTruncatedReason `json:"truncated_reason,omitempty"`
+	Type               string                       `json:"type"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.

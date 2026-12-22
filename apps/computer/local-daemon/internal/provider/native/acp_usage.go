@@ -210,10 +210,10 @@ func (t *antigravityTurn) recordPromptUsage(
 		delete(last, model)
 		if result.StopReason == "max_tokens" {
 			t.mu.Lock()
-			hasVisible := piHasVisibleText(t.output.String())
+			canPreserve := t.canPreserveMaxTokensLocked()
 			toolCalls := t.promptToolCalls
 			t.mu.Unlock()
-			if hasVisible {
+			if canPreserve {
 				now := time.Now()
 				response := t.requests.respond(ModelResponse{Model: model, Engine: "antigravity", TruncatedReason: TruncatedReasonMaxTokens}, now)
 				if toolCalls > 0 {
@@ -256,10 +256,10 @@ func (t *antigravityTurn) recordPromptUsage(
 	contextSize := t.latestContextSize
 	toolCalls := t.promptToolCalls
 	firstItemAt := t.promptFirstItemAt
-	hasVisibleOutput := piHasVisibleText(t.output.String())
+	canPreserveMaxTokens := t.canPreserveMaxTokensLocked()
 	t.mu.Unlock()
 	truncatedReason := ""
-	if result.StopReason == "max_tokens" && hasVisibleOutput {
+	if result.StopReason == "max_tokens" && canPreserveMaxTokens {
 		truncatedReason = TruncatedReasonMaxTokens
 	}
 
@@ -371,4 +371,12 @@ func (t *antigravityTurn) recordPromptUsage(
 		}
 	}
 	return result.StopReason, true, result.Usage.nonzero()
+}
+
+func (t *antigravityTurn) canPreserveMaxTokensLocked() bool {
+	if len(t.tools) > 0 {
+		return false
+	}
+	text := t.postToolOutput.String()
+	return piHasVisibleText(text) && !piTextHasUnsafeTruncatedControl(text)
 }

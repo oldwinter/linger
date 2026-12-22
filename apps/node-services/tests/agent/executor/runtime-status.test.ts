@@ -1306,6 +1306,7 @@ describe("TeamHub Runtime status publisher", () => {
       decodeMs: 3_200,
       tokensPerSecond: 64,
       truncatedReason: "max_tokens" as const,
+      truncatedMessageId: "msg_partial_9",
       final: true,
       steps: [
         {
@@ -1337,16 +1338,18 @@ describe("TeamHub Runtime status publisher", () => {
       type: "usage.updated",
       engine: "llama.cpp",
       truncated_reason: "max_tokens",
+      truncated_message_id: "msg_partial_9",
       steps: [{ sequence: 1, truncated_reason: "max_tokens" }],
     });
 
-    // Phase 1A TeamHub (knows engine/decode_ms/tokens_per_second, rejects unknown truncated_reason via strictJSON HTTP 400):
-    // strips ONLY truncated_reason while preserving all Phase 1A telemetry fields.
+    // Phase 1A TeamHub (knows engine/decode_ms/tokens_per_second, rejects unknown truncated_reason/truncated_message_id via strictJSON HTTP 400):
+    // strips ONLY truncation fields while preserving all Phase 1A telemetry fields.
     const phase1ATeamHub = createClientFixture((offered) => {
       const ev = offered.event;
       if (
         ev.type === "usage.updated" &&
         ("truncated_reason" in ev ||
+          "truncated_message_id" in ev ||
           (Array.isArray(ev.steps) &&
             ev.steps.some((step) => "truncated_reason" in step)))
       ) {
@@ -1372,6 +1375,9 @@ describe("TeamHub Runtime status publisher", () => {
     expect(downgradedPhase1A && "truncated_reason" in downgradedPhase1A).toBe(
       false,
     );
+    expect(
+      downgradedPhase1A && "truncated_message_id" in downgradedPhase1A,
+    ).toBe(false);
     if (
       downgradedPhase1A &&
       downgradedPhase1A.type === "usage.updated" &&

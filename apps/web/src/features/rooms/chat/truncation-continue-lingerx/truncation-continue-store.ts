@@ -67,6 +67,7 @@ const DEFAULT_MESSAGE_STATE: MessageTruncationContinueState = Object.freeze({
 
 const roomContextByRoomId = new Map<string, RoomTruncationContext>();
 const inFlightMessageIdByRoomId = new Map<string, string>();
+const latchedContinueMessageKeys = new Set<string>();
 const errorByRoomMessageKey = new Map<string, string>();
 const cachedSnapshotByRoomMessageKey = new Map<
   string,
@@ -107,15 +108,27 @@ function notifyRoom(roomId: string): void {
   }
 }
 
-function isEligibleConversationAssistantMessage(
-  message: TeamHubMessage,
-): boolean {
+function isEligibleConversationMessage(message: TeamHubMessage): boolean {
   return (
-    message.author.kind === "agent" &&
     message.message_kind === "conversation" &&
     !message.card &&
     !message.continues
   );
+}
+
+/**
+ * Returns a deterministic TeamHub `Idempotency-Key` (matching
+ * `^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`) per `(roomId, messageId)` so rapid
+ * double-clicks or post-failure retries never duplicate the continuation
+ * message on the outbox or TeamHub server.
+ */
+export function buildContinueIdempotencyKey(
+  roomId: string,
+  messageId: string,
+): string {
+  const safeRoom = roomId.replace(/[^A-Za-z0-9._:-]/gu, "_").slice(0, 40);
+  const safeMessage = messageId.replace(/[^A-Za-z0-9._:-]/gu, "_").slice(0, 64);
+  return `web:trunc-cont:${safeRoom}:${safeMessage}`.slice(0, 128);
 }
 
 function parseLiveTruncatedSet(key: string): ReadonlySet<string> {
@@ -177,25 +190,36 @@ export function resolveRoomTruncationEligibility(
 
   const liveTruncatedIds = parseLiveTruncatedSet(liveTruncatedMessageIdsKey);
 
-  const latestAssistantByAuthor = new Map<string, string>();
   let latestTruncatedMessage: TeamHubMessage | undefined;
+  let supersededByFollowUp = false;
 
   for (const message of messages) {
-    if (!isEligibleConversationAssistantMessage(message)) continue;
-    latestAssistantByAuthor.set(message.author.id, message.id);
-    if (hasEffectiveMaxTokensTruncation(message, liveTruncatedIds)) {
-      latestTruncatedMessage = message;
+    if (!isEligibleConversationMessage(message)) continue;
+    if (message.author.kind === "human") {
+      // Any Human follow-up message after a truncated Assistant reply
+      // immediately supersedes the Continue CTA.
+      if (latestTruncatedMessage) {
+        supersededByFollowUp = true;
+      }
+      continue;
+    }
+    if (message.author.kind === "agent") {
+      if (hasEffectiveMaxTokensTruncation(message, liveTruncatedIds)) {
+        latestTruncatedMessage = message;
+        supersededByFollowUp = false;
+      } else if (
+        latestTruncatedMessage &&
+        message.author.id === latestTruncatedMessage.author.id
+      ) {
+        supersededByFollowUp = true;
+      }
     }
   }
 
-  let eligibleMessageId: string | undefined;
-  if (
-    latestTruncatedMessage &&
-    latestAssistantByAuthor.get(latestTruncatedMessage.author.id) ===
-      latestTruncatedMessage.id
-  ) {
-    eligibleMessageId = latestTruncatedMessage.id;
-  }
+  const eligibleMessageId =
+    latestTruncatedMessage && !supersededByFollowUp
+      ? latestTruncatedMessage.id
+      : undefined;
 
   let baseDisableReason: TruncationContinueDisableReason | undefined;
   if (room.archived_at) {
@@ -213,7 +237,7 @@ export function resolveRoomTruncationEligibility(
     baseDisableReason = "agent_unavailable";
   } else if (
     runStatuses.some(isRunWorking) ||
-    pendingMessages.some((item) => item.status === "sending")
+    pendingMessages.some((item) => item.status !== "failed")
   ) {
     baseDisableReason = "running";
   }
@@ -245,11 +269,12 @@ function computeMessageState(
   const ctx = roomContextByRoomId.get(roomId);
   if (!ctx) return DEFAULT_MESSAGE_STATE;
 
+  const cacheKey = roomMessageKey(roomId, messageId);
   const isLatestEligible = ctx.eligibleMessageId === messageId;
-  const isSending = inFlightMessageIdByRoomId.get(roomId) === messageId;
-  const sendError = errorByRoomMessageKey.get(
-    roomMessageKey(roomId, messageId),
-  );
+  const isSending =
+    inFlightMessageIdByRoomId.get(roomId) === messageId ||
+    latchedContinueMessageKeys.has(cacheKey);
+  const sendError = errorByRoomMessageKey.get(cacheKey);
 
   let disableReason: TruncationContinueDisableReason | undefined =
     ctx.baseDisableReason;
@@ -270,7 +295,6 @@ function computeMessageState(
     ...(sendError !== undefined ? { sendError } : {}),
   };
 
-  const cacheKey = roomMessageKey(roomId, messageId);
   const cached = cachedSnapshotByRoomMessageKey.get(cacheKey);
   if (cached && sameMessageState(cached, next)) {
     return cached;
@@ -334,11 +358,11 @@ export function syncRoomTruncationContinueContext(
   };
   roomContextByRoomId.set(roomId, next);
 
-  // Clear stale error for a message that is no longer eligible.
+  // Clear stale error and latch for a message that is no longer eligible.
   if (prev?.eligibleMessageId && prev.eligibleMessageId !== eligibleMessageId) {
-    errorByRoomMessageKey.delete(
-      roomMessageKey(roomId, prev.eligibleMessageId),
-    );
+    const staleKey = roomMessageKey(roomId, prev.eligibleMessageId);
+    errorByRoomMessageKey.delete(staleKey);
+    latchedContinueMessageKeys.delete(staleKey);
   }
 
   if (!sameContextEffectiveState(prev, next)) {
@@ -350,6 +374,11 @@ export function clearRoomTruncationContinueContext(roomId: string): void {
   const hadRoom = roomContextByRoomId.delete(roomId);
   const hadInFlight = inFlightMessageIdByRoomId.delete(roomId);
   const prefix = `${roomId}\0`;
+  for (const key of latchedContinueMessageKeys) {
+    if (key.startsWith(prefix)) {
+      latchedContinueMessageKeys.delete(key);
+    }
+  }
   for (const key of errorByRoomMessageKey.keys()) {
     if (key.startsWith(prefix)) {
       errorByRoomMessageKey.delete(key);
@@ -377,6 +406,7 @@ export function purgeTruncationContinueState(roomId?: string): void {
   ]);
   roomContextByRoomId.clear();
   inFlightMessageIdByRoomId.clear();
+  latchedContinueMessageKeys.clear();
   errorByRoomMessageKey.clear();
   cachedSnapshotByRoomMessageKey.clear();
   for (const id of rooms) {
@@ -387,8 +417,9 @@ export function purgeTruncationContinueState(roomId?: string): void {
 /**
  * Builds the continuation `MessageComposition` for either a Direct Room or a
  * Group Room (explicitly `@mention`ing the truncated Assistant in Group Rooms
- * so TeamHub wakes that exact Assistant, and setting explicit `contextMessages`
- * so unrelated composer quotes are never inherited).
+ * so TeamHub wakes that exact Assistant, binding a deterministic
+ * `messageIdempotencyKey` per truncated source message, and setting explicit
+ * `contextMessages` so unrelated composer quotes are never inherited).
  */
 export function buildContinueMessageComposition(
   ctx: Pick<
@@ -398,12 +429,17 @@ export function buildContinueMessageComposition(
   message: TeamHubMessage,
   promptText: string,
 ): MessageComposition {
+  const messageIdempotencyKey = buildContinueIdempotencyKey(
+    ctx.room.id,
+    message.id,
+  );
   if (ctx.room.kind === "direct") {
     return {
       body: promptText,
       contextMessages: [],
       files: [],
       mentions: [],
+      messageIdempotencyKey,
     };
   }
   const mentionTarget = ctx.mentionableAgentById.get(message.author.id) ?? {
@@ -418,18 +454,24 @@ export function buildContinueMessageComposition(
     files: [],
     mentions: [mentionTarget],
     mentionTokens: { [mentionTarget.id]: token },
+    messageIdempotencyKey,
   };
 }
 
 /**
- * Sends a continuation prompt through the Room's existing send pipeline with
- * synchronous re-entry protection against rapid double-clicks.
+ * Sends a continuation prompt through the Room's dedicated send path with
+ * immediate per-message latching and a deterministic `messageIdempotencyKey`
+ * so rapid double-clicks before Run SSE arrives never enqueue duplicates.
  */
 export async function triggerContinueTruncatedReply(
   roomId: string,
   message: TeamHubMessage,
 ): Promise<boolean> {
-  if (inFlightMessageIdByRoomId.has(roomId)) {
+  const key = roomMessageKey(roomId, message.id);
+  if (
+    inFlightMessageIdByRoomId.has(roomId) ||
+    latchedContinueMessageKeys.has(key)
+  ) {
     return false;
   }
   const ctx = roomContextByRoomId.get(roomId);
@@ -441,8 +483,8 @@ export async function triggerContinueTruncatedReply(
     return false;
   }
 
-  const key = roomMessageKey(roomId, message.id);
   inFlightMessageIdByRoomId.set(roomId, message.id);
+  latchedContinueMessageKeys.add(key);
   errorByRoomMessageKey.delete(key);
   notifyRoom(roomId);
 
@@ -456,6 +498,7 @@ export async function triggerContinueTruncatedReply(
     await ctx.sendMessage(composition);
     return true;
   } catch (error) {
+    latchedContinueMessageKeys.delete(key);
     const detail =
       error instanceof Error && error.message.trim()
         ? error.message.trim()

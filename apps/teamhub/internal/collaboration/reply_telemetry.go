@@ -65,6 +65,7 @@ type storedUsageUpdatedPayload struct {
 	DecodeMs              *int64                        `json:"decode_ms,omitempty"`
 	TokensPerSecond       *float64                      `json:"tokens_per_second,omitempty"`
 	TruncatedReason       *string                       `json:"truncated_reason,omitempty"`
+	TruncatedMessageID    *string                       `json:"truncated_message_id,omitempty"`
 	Final                 *bool                         `json:"final,omitempty"`
 	Steps                 []storedUsageUpdatedStep      `json:"steps,omitempty"`
 }
@@ -250,7 +251,8 @@ func projectReplyTelemetryFromUsageEvent(
 	}
 
 	var truncatedReason *httpapi.MessageReplyTelemetryTruncatedReason
-	if payload.TruncatedReason != nil {
+	if payload.TruncatedReason != nil && payload.TruncatedMessageID != nil &&
+		strings.TrimSpace(*payload.TruncatedMessageID) == row.MessageID {
 		if r, ok := toPublicTruncatedReason(*payload.TruncatedReason); ok {
 			truncatedReason = &r
 		}

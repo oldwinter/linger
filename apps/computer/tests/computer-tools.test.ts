@@ -11981,10 +11981,10 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     content: [{ type: "text", text: "Chapter 1: Distributed Consensus..." }],
     usage: { input: 200, output: 4096 },
   };
-  const plainResult = handlers.get("message_end")?.(
+  const plainResult = (await handlers.get("message_end")?.(
     { message: plainTextMsg },
     ctx,
-  ) as MessageEndResult;
+  )) as MessageEndResult;
   expect(plainResult).toBeUndefined();
 
   // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
@@ -12001,10 +12001,10 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     ],
     usage: { input: 200, output: 4096 },
   };
-  const toolResult = handlers.get("message_end")?.(
+  const toolResult = (await handlers.get("message_end")?.(
     { message: toolCallMsg },
     ctx,
-  ) as MessageEndResult;
+  )) as MessageEndResult;
   expect(toolResult?.message?.stopReason).toBe("error");
   expect(toolResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
 
@@ -12019,10 +12019,147 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     content: [{ type: "thinking", thinking: "pondering deeply..." }],
     usage: { input: 200, output: 4096 },
   };
-  const thinkingResult = handlers.get("message_end")?.(
+  const thinkingResult = (await handlers.get("message_end")?.(
     { message: thinkingOnlyMsg },
     ctx,
-  ) as MessageEndResult;
+  )) as MessageEndResult;
   expect(thinkingResult?.message?.stopReason).toBe("error");
   expect(thinkingResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 4. P1-3: Unclosed <tool_call> JSON, unclosed <think> blocks, inline call: JSON,
+  // partial control tags at EOF, and trailing thinking blocks ALWAYS fail closed.
+  for (const unsafeContent of [
+    [{ type: "text", text: 'Running <tool_call>{"name":"bash","args":' }],
+    [{ type: "text", text: "<think>private chain of thought cut off" }],
+    [{ type: "text", text: 'Calling call:bash{"command":"ls' }],
+    [{ type: "text", text: "Partial prose <tool_cal" }],
+    [
+      { type: "text", text: "Pre-thought text" },
+      { type: "thinking", thinking: "Cut off mid-thinking" },
+    ],
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const unsafeResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: unsafeContent,
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(unsafeResult?.message?.stopReason).toBe("error");
+    expect(unsafeResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
+
+  // 5. P2-1: Negotiates Daemon retry budget in message_end BEFORE discarding safe prose:
+  // explicit 6/6 exhaustion preserves safe prose; pre-approved retries do not double-charge
+  // in agent_before_settle; timeout / inactive denial / abort still fail closed.
+  const budgetHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        budgetHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 2, maxRetriesPerRun: 6 },
+    deps,
+  );
+  let nextBudgetVerdict: string | undefined = JSON.stringify({
+    allow: false,
+    exhausted: true,
+    runAttempt: 6,
+  });
+  let budgetDialogCalls = 0;
+  const abortController = new AbortController();
+  const budgetCtx = {
+    hasUI: true,
+    signal: abortController.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+    ui: {
+      setStatus() {},
+      async input() {
+        budgetDialogCalls += 1;
+        return nextBudgetVerdict;
+      },
+    },
+  };
+
+  // Explicit Daemon exhaustion (6/6 across continuation prompts) preserves safe prose.
+  budgetHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    budgetCtx,
+  );
+  const exhaustedProse = (await budgetHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [{ type: "text", text: "Preserved prose at 6/6 exhaustion." }],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(exhaustedProse).toBeUndefined();
+  expect(budgetDialogCalls).toBe(1);
+
+  // Reset local run counter for a fresh prompt where Daemon allows retry 1:
+  // message_end pre-approves it once and agent_before_settle consumes it without re-querying.
+  budgetHandlers.get("session_start")?.({}, budgetCtx);
+  nextBudgetVerdict = JSON.stringify({ allow: true, runAttempt: 1 });
+  const allowedMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Retryable prose attempt 1" }],
+    usage: { input: 200, output: 4096 },
+  };
+  const allowedRewrite = (await budgetHandlers.get("message_end")?.(
+    { message: allowedMsg },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(allowedRewrite?.message?.stopReason).toBe("error");
+  expect(budgetDialogCalls).toBe(2);
+  budgetHandlers.get("turn_end")?.(
+    { message: allowedMsg, messageEntryId: "entry-1", entries: [] },
+    budgetCtx,
+  );
+  const settleDecision = (await budgetHandlers.get("agent_before_settle")?.(
+    { outcome: "error", entries: [], context: { contextEntries: [] } },
+    budgetCtx,
+  )) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(budgetDialogCalls).toBe(2);
+  expect(
+    settleDecision?.entries?.some((entry) => entry.type === "custom_message"),
+  ).toBe(true);
+
+  // Timeout (undefined after Daemon support latched) and inactive denial (runAttempt=1,
+  // exhausted=false) MUST fail closed rather than preserving prose.
+  for (const failClosedVerdict of [
+    undefined,
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 1 }),
+  ]) {
+    budgetHandlers.get("session_start")?.({}, budgetCtx);
+    nextBudgetVerdict = failClosedVerdict;
+    const failClosed = (await budgetHandlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [
+            { type: "text", text: "Must not preserve on timeout/cancel" },
+          ],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      budgetCtx,
+    )) as MessageEndResult;
+    expect(failClosed?.message?.stopReason).toBe("error");
+    expect(failClosed?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
 });

@@ -28,12 +28,16 @@ import {
   clearReplyTelemetryVisibility,
   writeReplyTelemetryVisibility,
 } from "../reply-telemetry-lingerx/reply-telemetry-preference";
-import { purgeMessageReplyTelemetry } from "../reply-telemetry-lingerx/reply-telemetry-store";
+import {
+  mergeReplyTelemetry,
+  purgeMessageReplyTelemetry,
+} from "../reply-telemetry-lingerx/reply-telemetry-store";
 import type { projectDirectPeerState } from "../room-composer-dock";
 import { TruncationContinueRoomBridge } from "./truncation-continue-bridge";
 import { truncationContinueMessages } from "./truncation-continue.messages";
 import { MessageTruncationContinueSlot } from "./truncation-continue-slot";
 import {
+  buildContinueIdempotencyKey,
   purgeTruncationContinueState,
   resolveRoomTruncationEligibility,
   type TruncationPendingMessageLike,
@@ -504,19 +508,24 @@ describe("truncation-continue-lingerx", () => {
       contextMessages: [],
       files: [],
       mentions: [],
+      messageIdempotencyKey: buildContinueIdempotencyKey(room.id, truncated.id),
     });
     expect(button).toBeDisabled();
     expect(button).toHaveTextContent("Continuing…");
 
+    // P1-5: Even after sendMessage resolves before Run SSE arrives, the
+    // per-message latch stays engaged so rapid follow-up clicks cannot send a
+    // second duplicate request.
     await act(async () => {
       resolveFirst();
     });
-    await waitFor(() => {
-      expect(button).toBeEnabled();
-    });
+    fireEvent.click(button);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
     view.unmount();
 
-    // Group room explicitly @mentions the truncated author and binds contextMessages.
+    // Group room explicitly @mentions the truncated author, binds contextMessages,
+    // and re-uses the exact same deterministic Idempotency-Key across retry after failure.
     purgeTruncationContinueState();
     const groupRoom = makeRoom({
       direct_peer: undefined,
@@ -566,10 +575,334 @@ describe("truncation-continue-lingerx", () => {
     await waitFor(() => {
       expect(failingThenSucceedingSend).toHaveBeenCalledTimes(2);
     });
+    const expectedGroupKey = buildContinueIdempotencyKey(
+      groupRoom.id,
+      groupTruncated.id,
+    );
+    expect(failingThenSucceedingSend.mock.calls[0]?.[0]).toMatchObject({
+      messageIdempotencyKey: expectedGroupKey,
+    });
     expect(failingThenSucceedingSend.mock.calls[1]?.[0]).toMatchObject({
       body: expect.stringContaining("@Reviewer"),
       contextMessages: [groupTruncated],
       mentions: [SECOND_AGENT_ACTOR],
+      messageIdempotencyKey: expectedGroupKey,
+    });
+  });
+
+  it("P1-5: immediately disables/collapses Continue when a Human follow-up message arrives or is pending", async () => {
+    const room = makeRoom();
+    const truncated = makeMessage("msg-trunc-human-followup", AGENT_ACTOR, {
+      roomSeq: 2,
+      replyTelemetry: makeTruncatedTelemetry(),
+    });
+    const humanFollowUp = makeMessage("msg-human-followup", HUMAN_ACTOR, {
+      body: "Actually let us switch topics.",
+      roomSeq: 3,
+    });
+    const sendMessage = vi.fn(async (_value: MessageComposition) => undefined);
+
+    // 1. Queued/sending pending Human message disables Continue immediately.
+    expect(
+      resolveRoomTruncationEligibility({
+        directPeerState: makeDirectPeerState(),
+        liveTruncatedMessageIdsKey: "",
+        messages: [truncated],
+        pendingMessages: [{ status: "queued" }],
+        room,
+        runStatuses: [],
+      }),
+    ).toEqual({
+      baseDisableReason: "running",
+      eligibleMessageId: truncated.id,
+    });
+
+    // 2. Committed Human follow-up message immediately collapses Continue to read-only.
+    const view = render(
+      <>
+        <TruncationContinueRoomBridge
+          actorDisplayNames={{ [AGENT_ACTOR.id]: AGENT_ACTOR.display_name }}
+          directPeerState={makeDirectPeerState()}
+          members={makeMembers([HUMAN_ACTOR, AGENT_ACTOR])}
+          mentionOptions={[AGENT_ACTOR]}
+          messages={[truncated]}
+          pendingMessages={[]}
+          room={room}
+          runStatuses={[]}
+          sendMessage={sendMessage}
+        />
+        <MessageTruncationContinueSlot message={truncated} />
+      </>,
+    );
+    await screen.findByTestId("truncation-continue-banner");
+
+    view.rerender(
+      <>
+        <TruncationContinueRoomBridge
+          actorDisplayNames={{ [AGENT_ACTOR.id]: AGENT_ACTOR.display_name }}
+          directPeerState={makeDirectPeerState()}
+          members={makeMembers([HUMAN_ACTOR, AGENT_ACTOR])}
+          mentionOptions={[AGENT_ACTOR]}
+          messages={[truncated, humanFollowUp]}
+          pendingMessages={[]}
+          room={room}
+          runStatuses={[]}
+          sendMessage={sendMessage}
+        />
+        <MessageTruncationContinueSlot message={truncated} />
+      </>,
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("truncation-continue-banner"),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("truncation-continue-readonly")).toBeVisible();
+  });
+
+  it("P1-2 & P2-2: never labels an earlier complete message without matching truncated_message_id and clears provisional max_tokens on equal-volume clean final", async () => {
+    const room = makeRoom();
+    const earlierComplete = makeMessage("msg-complete-earlier", AGENT_ACTOR, {
+      roomSeq: 10,
+    });
+    const runStatus = makeRunStatus({
+      id: "rs-p12-p22",
+      run_id: "run-p12-p22",
+      status: "active",
+    });
+    const sendMessage = vi.fn(async (_value: MessageComposition) => undefined);
+
+    // 1. P1-2: Unbound truncated_reason (missing truncated_message_id) OR mismatched
+    // truncated_message_id MUST NOT show a truncation banner on earlierComplete.
+    const unboundEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          output_id: "out-earlier",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "1",
+        message_id: earlierComplete.id,
+        message_room_id: room.id,
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 200,
+            output: 800,
+          },
+          engine: "llama.cpp",
+          final: false,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 200,
+            output: 800,
+          },
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          request_count: 2,
+          responded_at_unix_ms: 4000,
+          started_at_unix_ms: 1000,
+          tool_count: 1,
+          tool_error_count: 0,
+          tool_total_ms: 50,
+          truncated_reason: "max_tokens",
+          type: "usage.updated",
+        },
+        event_ordinal: "2",
+        segment_id: "seg-1",
+      },
+    ];
+
+    const view = render(
+      <>
+        <ReplyTelemetryCollector
+          messages={[earlierComplete]}
+          roomId={room.id}
+          runStatuses={[runStatus]}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: unboundEvents,
+          }}
+        />
+        <TruncationContinueRoomBridge
+          actorDisplayNames={{ [AGENT_ACTOR.id]: AGENT_ACTOR.display_name }}
+          directPeerState={makeDirectPeerState()}
+          members={makeMembers([HUMAN_ACTOR, AGENT_ACTOR])}
+          mentionOptions={[AGENT_ACTOR]}
+          messages={[earlierComplete]}
+          pendingMessages={[]}
+          room={room}
+          runStatuses={[runStatus]}
+          sendMessage={sendMessage}
+        />
+        <MessageTruncationContinueSlot message={earlierComplete} />
+      </>,
+    );
+    expect(
+      screen.queryByTestId("truncation-continue-banner"),
+    ).not.toBeInTheDocument();
+
+    // 2. P2-2: Equal-volume clean final:true clears earlier provisional max_tokens
+    // both in mergeReplyTelemetry and across live SSE ordinal updates.
+    const provisional = makeTruncatedTelemetry({
+      final: false,
+      input_tokens: 200,
+      output_tokens: 800,
+      run_id: "run-eq-vol",
+      total_tokens: 1000,
+      truncated_reason: "max_tokens",
+    });
+    const cleanFinalSameVolume: TeamHubMessageReplyTelemetry = {
+      final: true,
+      input_tokens: 200,
+      output_tokens: 800,
+      run_id: "run-eq-vol",
+      step_count: 1,
+      total_tokens: 1000,
+    };
+    expect(
+      mergeReplyTelemetry(provisional, cleanFinalSameVolume)?.truncated_reason,
+    ).toBeUndefined();
+    expect(
+      mergeReplyTelemetry(cleanFinalSameVolume, provisional)?.truncated_reason,
+    ).toBeUndefined();
+
+    // Live SSE: provisional bound max_tokens at ordinal 3 (1000 tok) ->
+    // clean final:true at ordinal 4 with the EXACT SAME 1000 tok clears banner.
+    const withProvisional: readonly TeamHubRuntimePresentationEventRecord[] = [
+      unboundEvents[0]!,
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 200,
+            output: 800,
+          },
+          engine: "llama.cpp",
+          final: false,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 200,
+            output: 800,
+          },
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          request_count: 2,
+          responded_at_unix_ms: 4000,
+          started_at_unix_ms: 1000,
+          tool_count: 1,
+          tool_error_count: 0,
+          tool_total_ms: 50,
+          truncated_message_id: earlierComplete.id,
+          truncated_reason: "max_tokens",
+          type: "usage.updated",
+        },
+        event_ordinal: "3",
+        segment_id: "seg-1",
+      },
+    ];
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[earlierComplete]}
+          roomId={room.id}
+          runStatuses={[runStatus]}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: withProvisional,
+          }}
+        />
+        <TruncationContinueRoomBridge
+          actorDisplayNames={{ [AGENT_ACTOR.id]: AGENT_ACTOR.display_name }}
+          directPeerState={makeDirectPeerState()}
+          members={makeMembers([HUMAN_ACTOR, AGENT_ACTOR])}
+          mentionOptions={[AGENT_ACTOR]}
+          messages={[earlierComplete]}
+          pendingMessages={[]}
+          room={room}
+          runStatuses={[runStatus]}
+          sendMessage={sendMessage}
+        />
+        <MessageTruncationContinueSlot message={earlierComplete} />
+      </>,
+    );
+    await screen.findByTestId("truncation-continue-banner");
+
+    const withCleanFinalSameVolume: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        ...withProvisional,
+        {
+          event: {
+            cumulative_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 200,
+              output: 800,
+            },
+            engine: "llama.cpp",
+            final: true,
+            granularity: "delta",
+            is_local: true,
+            last_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 200,
+              output: 800,
+            },
+            model: "localmodels-lib-qwen/Qwen3-14B",
+            request_count: 2,
+            responded_at_unix_ms: 4000,
+            started_at_unix_ms: 1000,
+            tool_count: 1,
+            tool_error_count: 0,
+            tool_total_ms: 50,
+            type: "usage.updated",
+          },
+          event_ordinal: "4",
+          segment_id: "seg-1",
+        },
+      ];
+    const completedRun = makeRunStatus({
+      id: runStatus.id,
+      run_id: runStatus.run_id,
+      status: "completed",
+    });
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[earlierComplete]}
+          roomId={room.id}
+          runStatuses={[completedRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: withCleanFinalSameVolume,
+          }}
+        />
+        <TruncationContinueRoomBridge
+          actorDisplayNames={{ [AGENT_ACTOR.id]: AGENT_ACTOR.display_name }}
+          directPeerState={makeDirectPeerState()}
+          members={makeMembers([HUMAN_ACTOR, AGENT_ACTOR])}
+          mentionOptions={[AGENT_ACTOR]}
+          messages={[earlierComplete]}
+          pendingMessages={[]}
+          room={room}
+          runStatuses={[completedRun]}
+          sendMessage={sendMessage}
+        />
+        <MessageTruncationContinueSlot message={earlierComplete} />
+      </>,
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("truncation-continue-banner"),
+      ).not.toBeInTheDocument();
     });
   });
 
@@ -627,6 +960,7 @@ describe("truncation-continue-lingerx", () => {
           tool_count: 0,
           tool_error_count: 0,
           tool_total_ms: 0,
+          truncated_message_id: liveMessage.id,
           truncated_reason: "max_tokens",
           type: "usage.updated",
         },
@@ -792,7 +1126,10 @@ describe("truncation-continue-lingerx", () => {
               tool_error_count: 0,
               tool_total_ms: 0,
               ...(tick === 20
-                ? { truncated_reason: "max_tokens" as const }
+                ? {
+                    truncated_message_id: liveMessage.id,
+                    truncated_reason: "max_tokens" as const,
+                  }
                 : {}),
               type: "usage.updated",
             },

@@ -188,6 +188,35 @@ function parseKVCacheDegradedActivity(
   }
 }
 
+const TRUNCATED_REPLY_CALL_ID_PREFIX = "truncated-reply-";
+
+function parseTruncatedReplyMessageId(
+  event: Extract<RunEvent, { type: "tool.returned" }>,
+): string | undefined {
+  if (
+    event.isError ||
+    typeof event.callId !== "string" ||
+    !event.callId.startsWith(TRUNCATED_REPLY_CALL_ID_PREFIX) ||
+    typeof event.output !== "string"
+  ) {
+    return undefined;
+  }
+  const trimmed = event.output.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const rawId = (parsed as { truncated_message_id?: unknown })
+      .truncated_message_id;
+    if (typeof rawId !== "string") return undefined;
+    const id = rawId.trim();
+    if (!id || [...id].length > 128 || /\s/u.test(id)) return undefined;
+    return id;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Logs each model request and tool call of one Run attempt under its run_id,
  * aggregates compact numeric turn metrics for phase waterfalls, and produces
@@ -246,12 +275,14 @@ export class RunTimeline {
   #cumulativeKvHitRatio: number | undefined;
   #kvDegradedReason: string | undefined;
   #lastTruncatedReason: RuntimeTruncatedReason | undefined;
+  #truncatedMessageId: string | undefined;
   readonly #steps: RuntimeTurnMetricsStep[] = [];
   #lastEmittedRequestCount = 0;
   #lastEmittedToolCount = 0;
   #lastEmittedAtMs = 0;
   #lastEmittedKvDegradedReason: string | undefined;
   #lastEmittedTruncatedReason: RuntimeTruncatedReason | undefined;
+  #lastEmittedTruncatedMessageId: string | undefined;
   #finalEmitted = false;
 
   constructor(
@@ -523,9 +554,11 @@ export class RunTimeline {
               event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
             this.#lastMainResponseContextUsed = isContextUsedOnlyStep;
             this.#lastMainResponseUsageSource = explicitUsageSource;
-            // Reflect the main agent's latest step truncation status so a
-            // self-healed or continued step clears any superseded truncation.
+            // Reflect the main agent's latest step truncation status and clear
+            // any prior truncated-message binding so an earlier complete reply
+            // is never mis-labeled by a subsequent private cutoff.
             this.#lastTruncatedReason = stepTruncatedReason;
+            this.#truncatedMessageId = undefined;
           }
           this.#lastUsage = usageRecord;
           if (trimmedModel) this.#lastModel = trimmedModel;
@@ -680,6 +713,12 @@ export class RunTimeline {
         this.#returnedToolsSinceLastMainResponse += 1;
         if (event.isError) this.#toolErrorCount += 1;
         if (durationMs !== undefined) this.#toolTotalMs += durationMs;
+        if (this.#lastTruncatedReason === "max_tokens") {
+          const deliveredMessageId = parseTruncatedReplyMessageId(event);
+          if (deliveredMessageId !== undefined) {
+            this.#truncatedMessageId = deliveredMessageId;
+          }
+        }
         this.#logger.log("info", "agent.tool_call", {
           run_id: this.#runId,
           execution_attempt_count: this.#attempt,
@@ -713,8 +752,10 @@ export class RunTimeline {
     const kvDegradedChanged =
       this.#kvDegradedReason !== undefined &&
       this.#kvDegradedReason !== this.#lastEmittedKvDegradedReason;
+    const boundTruncated = this.#boundTruncatedReply();
     const truncatedReasonChanged =
-      this.#lastTruncatedReason !== this.#lastEmittedTruncatedReason;
+      boundTruncated.reason !== this.#lastEmittedTruncatedReason ||
+      boundTruncated.messageId !== this.#lastEmittedTruncatedMessageId;
     const hasProgress =
       this.#requestCount > this.#lastEmittedRequestCount ||
       this.#toolCount > this.#lastEmittedToolCount;
@@ -732,7 +773,8 @@ export class RunTimeline {
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedAtMs = nowMs;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
-    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
     return this.#snapshotUsageEvent(false);
   }
 
@@ -747,11 +789,13 @@ export class RunTimeline {
     if (this.#requestCount === 0 && this.#toolCount === 0) {
       return undefined;
     }
+    const boundTruncated = this.#boundTruncatedReply();
     if (
       this.#requestCount === this.#lastEmittedRequestCount &&
       this.#toolCount === this.#lastEmittedToolCount &&
       this.#kvDegradedReason === this.#lastEmittedKvDegradedReason &&
-      this.#lastTruncatedReason === this.#lastEmittedTruncatedReason
+      boundTruncated.reason === this.#lastEmittedTruncatedReason &&
+      boundTruncated.messageId === this.#lastEmittedTruncatedMessageId
     ) {
       return undefined;
     }
@@ -759,7 +803,8 @@ export class RunTimeline {
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedAtMs = nowMs;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
-    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
     return this.#snapshotUsageEvent(false);
   }
 
@@ -774,12 +819,30 @@ export class RunTimeline {
     ) {
       return undefined;
     }
+    const boundTruncated = this.#boundTruncatedReply();
     this.#finalEmitted = true;
     this.#lastEmittedRequestCount = this.#requestCount;
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
-    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
+    this.#lastEmittedTruncatedReason = boundTruncated.reason;
+    this.#lastEmittedTruncatedMessageId = boundTruncated.messageId;
     return this.#snapshotUsageEvent(true);
+  }
+
+  #boundTruncatedReply(): {
+    readonly reason: RuntimeTruncatedReason | undefined;
+    readonly messageId: string | undefined;
+  } {
+    if (
+      this.#lastTruncatedReason === "max_tokens" &&
+      this.#truncatedMessageId !== undefined
+    ) {
+      return {
+        reason: this.#lastTruncatedReason,
+        messageId: this.#truncatedMessageId,
+      };
+    }
+    return { reason: undefined, messageId: undefined };
   }
 
   #hasTrustedSingleStepLastUsage(): boolean {
@@ -938,9 +1001,14 @@ export class RunTimeline {
       ...(aggregateTokensPerSecond === undefined
         ? {}
         : { tokensPerSecond: aggregateTokensPerSecond }),
-      ...(this.#lastTruncatedReason === undefined
-        ? {}
-        : { truncatedReason: this.#lastTruncatedReason }),
+      ...(() => {
+        const bound = this.#boundTruncatedReply();
+        if (!bound.reason || !bound.messageId) return {};
+        return {
+          truncatedReason: bound.reason,
+          truncatedMessageId: bound.messageId,
+        };
+      })(),
       ...(final ? { final: true } : {}),
       ...(this.#steps.length > 0
         ? {

@@ -1404,6 +1404,100 @@ func TestPiEventsLengthTruncationPreservesVisibleTextAndSetsReason(t *testing.T)
 	}
 }
 
+func TestPiLengthTruncationRejectsUnsafeControlAndThinkingMarkup(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		name         string
+		streamDelta  string
+		streamThink  bool
+		content      []any
+		wantNoOutput bool
+	}{
+		{
+			name:        "unclosed XML tool_call JSON streamed then length-truncated",
+			streamDelta: `Checking files... <tool_call>{"name":"bash","arguments":{"command":"ls`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Checking files... <tool_call>{"name":"bash","arguments":{"command":"ls`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "unclosed think tag leaked into text block",
+			streamDelta: `<think>private scratchpad reasoning that hit token limit`,
+			content: []any{
+				map[string]any{"type": "text", "text": `<think>private scratchpad reasoning that hit token limit`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "unclosed inline call JSON object",
+			streamDelta: `Running call:bash{"command":"git status`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Running call:bash{"command":"git status`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "truncated partial control tag prefix at EOF",
+			streamDelta: `Partial answer <tool_cal`,
+			content: []any{
+				map[string]any{"type": "text", "text": `Partial answer <tool_cal`},
+			},
+			wantNoOutput: true,
+		},
+		{
+			name:        "truncated mid-thinking block after earlier text block",
+			streamThink: true,
+			content: []any{
+				map[string]any{"type": "text", "text": "Preliminary note"},
+				map[string]any{"type": "thinking", "thinking": "Unfinished private reasoning..."},
+			},
+			wantNoOutput: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			turn.contextWindow = 128000
+			turn.maxTokens = 4096
+			turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, now)
+			if tc.streamDelta != "" {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "text_delta", Delta: tc.streamDelta},
+				}, now)
+			}
+			if tc.streamThink {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "thinking_delta", Delta: "private..."},
+				}, now)
+			}
+			_ = piDrainEmitted(turn)
+			turn.apply(piAssistantEndFrame(t, "length", "", tc.content, 4096), now)
+
+			if turn.failure == "" {
+				t.Fatalf("expected failure on unsafe truncated control/thinking output, got empty failure (output=%q, truncatedReason=%q)", turn.output, turn.truncatedReason)
+			}
+			if turn.truncatedReason != "" {
+				t.Fatalf("truncatedReason = %q, want empty", turn.truncatedReason)
+			}
+			if tc.wantNoOutput && turn.output != "" {
+				t.Fatalf("output = %q, want empty on fail-closed truncation", turn.output)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && (strings.Contains(ev.Body, "<tool_call>") || strings.Contains(ev.Body, "<think>")) {
+					t.Fatalf("flushed unclosed control markup to EventText: %+v", ev)
+				}
+				if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
+					t.Fatalf("stamped TruncatedReason=%q on failed unsafe response", ev.Response.TruncatedReason)
+				}
+			}
+		})
+	}
+}
+
 func TestPiTurnRetriesInvalidToolCall(t *testing.T) {
 	t.Run("recovers on targeted retry", func(t *testing.T) {
 		h := piNewHarness(t, "invalid-tool-call-recover", nil)
@@ -2340,8 +2434,8 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 			t.Fatalf("v2 = %+v, want Allow=true RunAttempt=2", v2)
 		}
 		v3 := turn.admitIncompleteResponseRetry(`{"attempt":2,"maxRetries":2,"maxRunRetries":2,"hadToolCalls":true}`)
-		if v3.Allow || v3.RunAttempt != 2 {
-			t.Fatalf("v3 = %+v, want Allow=false RunAttempt=2 after budget exhausted across continuation", v3)
+		if v3.Allow || !v3.Exhausted || v3.RunAttempt != 2 {
+			t.Fatalf("v3 = %+v, want Allow=false Exhausted=true RunAttempt=2 after budget exhausted across continuation", v3)
 		}
 		turn.apply(piAssistantEndFrameWithUsage(t, "stop", "", []any{map[string]any{"type": "text", "text": "done"}}, 1200, 40, 1000, 0), now.Add(5*time.Second))
 
@@ -2394,8 +2488,8 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 		turn.apply(piEventFrame{Type: "agent_start"}, now)
 		turn.cancel()
 		verdict := turn.admitIncompleteResponseRetry(`{"attempt":1,"maxRetries":2,"maxRunRetries":6,"hadToolCalls":true}`)
-		if verdict.Allow || verdict.RunAttempt != 0 {
-			t.Fatalf("verdict after runCtx cancel = %+v, want Allow=false RunAttempt=0", verdict)
+		if verdict.Allow || verdict.Exhausted || verdict.RunAttempt != 0 {
+			t.Fatalf("verdict after runCtx cancel = %+v, want Allow=false Exhausted=false RunAttempt=0", verdict)
 		}
 	})
 

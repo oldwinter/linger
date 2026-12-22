@@ -61,15 +61,17 @@ function makeRoomMessage(options: {
   readonly authorType?: string;
   readonly messageKind?: string;
   readonly inboxId?: string;
+  readonly id?: string;
 }): Message {
   return {
-    messageId: "msg-1",
+    messageId: options.id ?? "msg-1",
     rawMessage: "hello",
     segments: [{ type: "text", content: "hello" }],
     acceptedNotification: {
       ...(options.inboxId ? { inboxId: options.inboxId } : {}),
       messages: [
         {
+          ...(options.id ? { id: options.id } : {}),
           mentioned: options.mentioned,
           authorType: options.authorType ?? "user",
           messageKind: options.messageKind ?? "conversation",
@@ -463,6 +465,108 @@ describe("room-reply-guard feature", () => {
     expect(result).toEqual({
       decision: { action: "block", reason: "finish checklist" },
       blockedBy: "zzz-blocker",
+    });
+  });
+
+  it("returns truncatedReplyTarget for unanswered Human mentions on max_tokens stops and allows when already answered", async () => {
+    // 1. Unanswered Group Room Human mention -> returns truncatedReplyTarget.
+    const unanswered = composeContextFeatures({
+      context: { ...makeContext("meta"), roomKind: "collaboration" },
+      features: [
+        createRoomReplyGuardFeature({
+          readReplyStatus: async () => ({
+            replied: false,
+            repliedInboxIds: [],
+          }),
+        }),
+      ],
+    });
+    const roomDecision = await unanswered.evaluateRunBeforeStop(
+      {
+        runId: "run-trunc-room",
+        attempt: 0,
+        stopHookActive: false,
+        truncatedPartialReply: true,
+        canUseIfUnanswered: true,
+        inputs: [
+          makeRoomMessage({
+            mentioned: true,
+            id: "msg-human-1",
+            inboxId: "room:room-1",
+          }),
+        ],
+      },
+      new AbortController().signal,
+    );
+    expect(roomDecision).toEqual({
+      decision: {
+        action: "block",
+        reason: ROOM_REPLY_REMINDER,
+        truncatedReplyTarget: { messageId: "msg-human-1" },
+      },
+      blockedBy: ROOM_REPLY_GUARD_FEATURE_ID,
+    });
+
+    // 2. Already answered Run (e.g. earlier complete Room reply followed by
+    // private post-reply cutoff) -> allows without truncatedReplyTarget.
+    const alreadyAnswered = composeContextFeatures({
+      context: makeContext("meta"),
+      features: [
+        createRoomReplyGuardFeature({
+          readReplyStatus: async () => ({
+            replied: true,
+            repliedInboxIds: ["room:room-1"],
+          }),
+        }),
+      ],
+    });
+    const allowDecision = await alreadyAnswered.evaluateRunBeforeStop(
+      {
+        runId: "run-trunc-answered",
+        attempt: 0,
+        stopHookActive: false,
+        truncatedPartialReply: true,
+        canUseIfUnanswered: true,
+        inputs: [
+          makeRoomMessage({
+            mentioned: true,
+            id: "msg-human-2",
+            inboxId: "room:room-1",
+          }),
+        ],
+      },
+      new AbortController().signal,
+    );
+    expect(allowDecision).toEqual({
+      decision: { action: "allow" },
+      replyConfirmed: true,
+    });
+
+    // 3. Thread inbox Human mention -> includes threadId on truncatedReplyTarget.
+    const threadDecision = await unanswered.evaluateRunBeforeStop(
+      {
+        runId: "run-trunc-thread",
+        attempt: 0,
+        stopHookActive: false,
+        truncatedPartialReply: true,
+        canUseIfUnanswered: true,
+        inputs: [
+          makeRoomMessage({
+            mentioned: true,
+            id: "msg-thread-1",
+            inboxId: "thread:th-42",
+          }),
+        ],
+      },
+      new AbortController().signal,
+    );
+    expect(threadDecision).toEqual({
+      decision: {
+        action: "block",
+        reason: ROOM_REPLY_REMINDER,
+        truncatedReplyTarget: { messageId: "msg-thread-1", threadId: "th-42" },
+      },
+      blockedBy: ROOM_REPLY_GUARD_FEATURE_ID,
     });
   });
 });

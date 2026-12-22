@@ -542,6 +542,9 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	if message.Role != "assistant" {
 		return
 	}
+	t.mu.Lock()
+	wasThinkingOpen := t.thinkingOpen
+	t.mu.Unlock()
 	t.finishThinking("", observed)
 	hadOpenCompositions := t.hasOpenCompositions()
 	switch message.StopReason {
@@ -596,6 +599,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	t.mu.Lock()
 	requestMaxTokens := t.requestMaxTokens
 	t.requestMaxTokens = 0
+	hadUnclosedFilterControl := t.filter.hasUnclosedControl()
 	rest, id := t.filter.flush(), t.textID
 	if id == "" && rest != "" {
 		id = "pi-text-" + piRandomHex(12)
@@ -610,9 +614,10 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.assistantStopReason = "unknown"
 	}
 	t.modelPending = t.modelPending && message.StopReason == "aborted"
-	t.output = piMessageText(message.Content)
+	rawText := piMessageText(message.Content)
+	t.output = rawText
 	if !t.oneShot {
-		t.output = piFilterMarkup(t.output)
+		t.output = piFilterMarkup(rawText)
 	}
 	if t.compactionAbortRequested && message.StopReason == "aborted" {
 		t.aborted = true
@@ -645,13 +650,18 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			t.lengthTruncated = true
 			isOverflow := piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens)
 			hasToolCalls := hadOpenCompositions || piMessageHasToolCall(message.Content)
+			hasUnsafeControl := hadUnclosedFilterControl ||
+				wasThinkingOpen ||
+				piMessageEndsInThinking(message.Content) ||
+				piTextHasUnsafeTruncatedControl(rawText)
 			hasVisibleOutput := piHasVisibleText(t.output)
-			if !t.oneShot && !isOverflow && !hasToolCalls && hasVisibleOutput {
+			if !t.oneShot && !isOverflow && !hasToolCalls && !hasUnsafeControl && hasVisibleOutput {
 				// Preserve visible prose generated before the single-response
 				// output limit was reached so the user keeps the partial reply
 				// and can trigger one-click continuation. Context overflows,
-				// truncated tool calls, empty/thinking-only turns, and one-shot
-				// background calls still fail closed.
+				// truncated tool calls, unclosed control/thinking markup,
+				// empty/thinking-only turns, and one-shot background calls
+				// still fail closed.
 				t.truncatedReason = TruncatedReasonMaxTokens
 			} else {
 				t.failure = "Pi assistant response truncated by token limit (stopReason=length)"
@@ -786,6 +796,29 @@ func piMessageHasToolCall(content json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+func piMessageEndsInThinking(content json.RawMessage) bool {
+	var parts []json.RawMessage
+	if json.Unmarshal(content, &parts) != nil {
+		return false
+	}
+	lastType := ""
+	for _, raw := range parts {
+		var part struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
+		}
+		if json.Unmarshal(raw, &part) != nil || part.Type == "" {
+			continue
+		}
+		if part.Type == "text" && part.Text == "" {
+			continue
+		}
+		lastType = part.Type
+	}
+	return lastType == "thinking"
 }
 
 func piMessageText(content json.RawMessage) string {

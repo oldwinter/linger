@@ -46,6 +46,7 @@ type piIncompleteResponseRetryMeta struct {
 type piIncompleteResponseRetryVerdict struct {
 	Allow      bool `json:"allow"`
 	RunAttempt int  `json:"runAttempt"`
+	Exhausted  bool `json:"exhausted,omitempty"`
 }
 
 type piPrefillProgressMeta struct {

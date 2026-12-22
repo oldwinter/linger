@@ -677,7 +677,7 @@ func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
 }
 
 func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
-	// 1. Standard usage.updated carrying truncated_reason="max_tokens" projects cleanly.
+	// 1. usage.updated carrying truncated_reason="max_tokens" AND matching truncated_message_id projects cleanly.
 	row := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_trunc_1",
 		RunID:     "run_trunc_1",
@@ -698,6 +698,7 @@ func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
 			"decode_ms":2800,
 			"tokens_per_second":73.14,
 			"truncated_reason":"max_tokens",
+			"truncated_message_id":"msg_trunc_1",
 			"final":true
 		}`),
 	}
@@ -712,7 +713,41 @@ func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
 		t.Fatalf("OutputTokens = %v, want 2048", got.OutputTokens)
 	}
 
-	// 2. Minimal zero-count payload with truncated_reason="max_tokens" still projects truncated_reason.
+	// 2. P1-2: Unbound truncated_reason (missing truncated_message_id) OR mismatched
+	// truncated_message_id MUST NEVER mis-label an earlier complete Room message.
+	for _, tc := range []struct {
+		name      string
+		messageID string
+		payload   string
+	}{
+		{
+			name:      "missing truncated_message_id on post-reply private cutoff",
+			messageID: "msg_complete_earlier",
+			payload:   `{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":2048},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":2048},"request_count":2,"tool_count":1,"truncated_reason":"max_tokens","final":true}`,
+		},
+		{
+			name:      "mismatched truncated_message_id",
+			messageID: "msg_complete_earlier",
+			payload:   `{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":2048},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":2048},"request_count":2,"tool_count":1,"truncated_reason":"max_tokens","truncated_message_id":"msg_other_partial","final":true}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotUnbound := projectMessageReplyTelemetry(store.ListMessageReplyTelemetryRow{
+				MessageID:         tc.messageID,
+				RunID:             "run_post_reply_cutoff",
+				RunStatus:         "succeeded",
+				UsageEventPayload: []byte(tc.payload),
+			})
+			if gotUnbound == nil {
+				t.Fatal("expected base numeric telemetry to still project")
+			}
+			if gotUnbound.TruncatedReason != nil {
+				t.Fatalf("TruncatedReason = %v, want nil when truncated_message_id does not match row.MessageID", *gotUnbound.TruncatedReason)
+			}
+		})
+	}
+
+	// 3. Minimal zero-count payload with matching truncated_message_id still projects truncated_reason.
 	minimalRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_trunc_min",
 		RunID:     "run_trunc_min",
@@ -723,7 +758,8 @@ func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
 			"cumulative_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},
 			"request_count":0,
 			"tool_count":0,
-			"truncated_reason":"max_tokens"
+			"truncated_reason":"max_tokens",
+			"truncated_message_id":"msg_trunc_min"
 		}`),
 	}
 	gotMin := projectMessageReplyTelemetry(minimalRow)
@@ -731,10 +767,10 @@ func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
 		t.Fatalf("minimal truncated telemetry = %+v, want max_tokens", gotMin)
 	}
 
-	// 3. Legacy payload without truncated_reason and unknown values omit TruncatedReason.
+	// 4. Legacy payload without truncated_reason and unknown values omit TruncatedReason.
 	for _, rawPayload := range []string{
 		`{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"request_count":1,"tool_count":0}`,
-		`{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"request_count":1,"tool_count":0,"truncated_reason":"unknown"}`,
+		`{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"request_count":1,"tool_count":0,"truncated_reason":"unknown","truncated_message_id":"msg_legacy"}`,
 	} {
 		gotLegacy := projectMessageReplyTelemetry(store.ListMessageReplyTelemetryRow{
 			MessageID:         "msg_legacy",

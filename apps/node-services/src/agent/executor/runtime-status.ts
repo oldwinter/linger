@@ -73,6 +73,7 @@ export interface RuntimeUsageUpdatedEvent {
   readonly decodeMs?: number;
   readonly tokensPerSecond?: number;
   readonly truncatedReason?: RuntimeTruncatedReason;
+  readonly truncatedMessageId?: string;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -286,6 +287,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         ({ event }) =>
           event.type === "usage.updated" &&
           ("truncated_reason" in event ||
+            "truncated_message_id" in event ||
             (Array.isArray(event.steps) &&
               event.steps.some((step) => "truncated_reason" in step))),
       );
@@ -324,6 +326,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
           if (event.type === "usage.updated") {
             const {
               truncated_reason: _truncatedReason,
+              truncated_message_id: _truncatedMessageId,
               steps,
               ...rest
             } = event;
@@ -738,6 +741,14 @@ const toContractUsageUpdatedEvent = (
   ) {
     throw new TypeError("Runtime usage truncated_reason is invalid");
   }
+  if (
+    update.truncatedMessageId !== undefined &&
+    (update.truncatedMessageId.trim().length === 0 ||
+      [...update.truncatedMessageId.trim()].length > 128 ||
+      update.truncatedReason !== "max_tokens")
+  ) {
+    throw new TypeError("Runtime usage truncated_message_id is invalid");
+  }
   if (update.steps !== undefined && update.steps.length > 32) {
     throw new TypeError("Runtime usage steps must contain at most 32 items");
   }
@@ -908,6 +919,9 @@ const toContractUsageUpdatedEvent = (
         ...(update.truncatedReason === undefined
           ? {}
           : { truncated_reason: update.truncatedReason }),
+        ...(update.truncatedMessageId === undefined
+          ? {}
+          : { truncated_message_id: update.truncatedMessageId.trim() }),
       };
     })(),
     ...(update.final === undefined ? {} : { final: update.final }),

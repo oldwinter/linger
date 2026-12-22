@@ -256,8 +256,8 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 		}
 	}
 
-	// truncated_reason accepts "max_tokens" on top-level and steps, and rejects unknown values or explicit nulls.
-	validTruncated := `{"type":"usage.updated","last_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"cumulative_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"max_tokens","steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":4200,"usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"truncated_reason":"max_tokens"}]}`
+	// truncated_reason + truncated_message_id accept valid bindings and reject unknown values, mismatches, or explicit nulls.
+	validTruncated := `{"type":"usage.updated","last_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"cumulative_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"max_tokens","truncated_message_id":"msg_trunc_42","steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":4200,"usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"truncated_reason":"max_tokens"}]}`
 	normalizedTruncated, err := normalizeOfferedPresentationEvent(json.RawMessage(validTruncated))
 	if err != nil {
 		t.Fatalf("valid truncated_reason rejected: %v", err)
@@ -268,6 +268,9 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 	}
 	if decodedTruncated.TruncatedReason == nil || *decodedTruncated.TruncatedReason != "max_tokens" {
 		t.Fatalf("top-level truncated_reason = %v, want max_tokens", decodedTruncated.TruncatedReason)
+	}
+	if decodedTruncated.TruncatedMessageID == nil || *decodedTruncated.TruncatedMessageID != "msg_trunc_42" {
+		t.Fatalf("top-level truncated_message_id = %v, want msg_trunc_42", decodedTruncated.TruncatedMessageID)
 	}
 	if len(decodedTruncated.Steps) != 1 || decodedTruncated.Steps[0].TruncatedReason == nil || *decodedTruncated.Steps[0].TruncatedReason != "max_tokens" {
 		t.Fatalf("step truncated_reason = %+v, want max_tokens", decodedTruncated.Steps)
@@ -284,6 +287,18 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 		{
 			name: "explicit null top-level truncated_reason",
 			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":null}`,
+		},
+		{
+			name: "explicit null truncated_message_id",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"max_tokens","truncated_message_id":null}`,
+		},
+		{
+			name: "empty truncated_message_id",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"max_tokens","truncated_message_id":"   "}`,
+		},
+		{
+			name: "truncated_message_id without truncated_reason",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_message_id":"msg_orphan"}`,
 		},
 		{
 			name: "invalid step truncated_reason",

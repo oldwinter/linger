@@ -1,9 +1,24 @@
 package native
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // An angle token's closing '>' must lie within the first 64 bytes.
 const piAngleLimit = 64
+
+var (
+	piControlTagNames = []string{
+		"think",
+		"thinking",
+		"analysis",
+		"reasoning",
+		"tool_call",
+		"tool_response",
+	}
+	piTruncatedControlTagPattern = regexp.MustCompile(`(?i)</?(?:think|thinking|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)`)
+)
 
 // piToolBlockLimit bounds a leaked XML tool block (<tool_call>...</tool_call>
 // or <tool_response>...</tool_response>). Blocks longer than this or left
@@ -51,6 +66,59 @@ func (f *piMarkupFilter) flush() string {
 	literal := string(f.held)
 	*f = piMarkupFilter{}
 	return literal
+}
+
+// hasUnclosedControl reports whether the filter is currently holding an
+// unterminated model control fragment (<tool_call>, <tool_response>,
+// call:name{..., response:name{..., or <|... / truncated control tag) at EOF.
+func (f *piMarkupFilter) hasUnclosedControl() bool {
+	switch f.state {
+	case piXMLToolBlock, piObject:
+		return true
+	case piAngle:
+		return piHasTrailingPartialControlTag(string(f.held))
+	default:
+		return false
+	}
+}
+
+func piHasTrailingPartialControlTag(raw string) bool {
+	idx := strings.LastIndexByte(raw, '<')
+	if idx < 0 {
+		return false
+	}
+	tail := raw[idx:]
+	if strings.ContainsRune(tail, '>') {
+		return false
+	}
+	if strings.HasPrefix(tail, "<|") {
+		return true
+	}
+	lower := strings.ToLower(tail)
+	if len(lower) < 4 {
+		return false
+	}
+	for _, tag := range piControlTagNames {
+		if strings.HasPrefix("<"+tag, lower) || strings.HasPrefix("</"+tag, lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// piTextHasUnsafeTruncatedControl reports whether raw assistant text contains
+// control/thinking/tool markup or an unclosed tool-call/control fragment that
+// must fail closed when a response hits stopReason=length/max_tokens.
+func piTextHasUnsafeTruncatedControl(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if piTruncatedControlTagPattern.MatchString(raw) || piHasTrailingPartialControlTag(raw) {
+		return true
+	}
+	var f piMarkupFilter
+	_ = f.push(raw)
+	return f.hasUnclosedControl()
 }
 
 func piNameByte(c byte) bool {

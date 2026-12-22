@@ -78,8 +78,36 @@ func (t *piTurn) drive(prompt string) {
 			}
 			t.mu.Lock()
 			clean := t.failure == "" && !t.lengthTruncated && t.sawAssistant && t.steering == nil
+			truncatedCandidate := t.failure == "" &&
+				t.lengthTruncated &&
+				t.truncatedReason == TruncatedReasonMaxTokens &&
+				t.sawAssistant &&
+				t.steering == nil &&
+				!stopHookActive
 			t.mu.Unlock()
-			if !clean || t.runCtx.Err() != nil || !t.proc.alive() {
+			if (!clean && !truncatedCandidate) || t.runCtx.Err() != nil || !t.proc.alive() {
+				break
+			}
+			if truncatedCandidate {
+				body, skipReason := t.safeTruncatedPublicBody()
+				if body == "" || !t.canCommitTruncatedRoomReply() {
+					if skipReason != "" {
+						t.timing("pi.truncated_room_reply_skipped", "reason", skipReason)
+					}
+					break
+				}
+				request := StopHookRequest{
+					Runtime:               "pi",
+					StopHookActive:        stopHookActive,
+					TruncatedPartialReply: true,
+				}
+				decision := t.stopHook(t.runCtx, request)
+				if decision.Action == "block" && decision.TruncatedReplyTarget != nil && t.runCtx.Err() == nil && t.proc.alive() {
+					deliverCtx, cancel := context.WithTimeout(t.runCtx, 30*time.Second)
+					t.deliverTruncatedRoomReply(deliverCtx, *decision.TruncatedReplyTarget, body)
+					cancel()
+				}
+				// Never auto-continue a truncated turn with a hidden continuation prompt.
 				break
 			}
 			request := StopHookRequest{Runtime: "pi", StopHookActive: stopHookActive}

@@ -6,6 +6,7 @@ import type {
 import {
   awaitedReplyInboxIds,
   firstRoomQuestion,
+  firstTruncatedReplyTarget,
   awaitsReply,
   ReplyDelivery,
   stopHookInput,
@@ -565,5 +566,84 @@ describe("ReplyDelivery", () => {
 
     expect(inputs.map(awaitsReply)).toEqual([false, true, true, true]);
     expect(awaitedReplyInboxIds(inputs)).toEqual(["room:room-1", "thread:t1"]);
+  });
+
+  it("extracts firstTruncatedReplyTarget for Room/Thread Human mentions and gates truncatedPartialReply on eligible Pi chat turns", () => {
+    expect(
+      firstTruncatedReplyTarget([humanMention("m1", "room:room-1")], "room-1"),
+    ).toEqual({
+      messageId: "m1-msg",
+      allInputsMatchRoomInbox: true,
+    });
+    expect(
+      firstTruncatedReplyTarget([humanMention("m2", "thread:th-9")], "room-1", [
+        "thread:th-9",
+      ]),
+    ).toEqual({
+      messageId: "m2-msg",
+      threadId: "th-9",
+      allInputsMatchRoomInbox: false,
+    });
+    expect(
+      firstTruncatedReplyTarget(
+        [
+          {
+            messageId: "ext",
+            rawMessage: "external",
+            segments: [{ type: "text", content: "external" }],
+            acceptedNotification: {
+              inboxId: "room:room-1",
+              messages: [
+                {
+                  id: "ext-msg",
+                  authorType: "user",
+                  messageKind: "conversation",
+                  mentioned: true,
+                  externalTrigger: true,
+                },
+              ],
+            },
+          } as unknown as Message,
+        ],
+        "room-1",
+      ),
+    ).toBeUndefined();
+
+    const messages = [humanMention()];
+    const active = {
+      runId: "run-trunc",
+      steerOperations: new Set<Promise<void>>(),
+      replyDelivery: new ReplyDelivery(),
+    };
+    const execution = {
+      runId: "run-trunc",
+      kind: "chat",
+      startedFreshSession: false,
+      attemptCount: 1,
+      priorAttemptInterrupted: false,
+      resumesAttempt: false,
+      hasYielded: false,
+      observedMessages: messages,
+      messages,
+    };
+    const event = {
+      runtime: "pi",
+      attempt: 0,
+      stopHookActive: false,
+      truncatedPartialReply: true as const,
+    };
+    expect(stopHookInput(event, execution, active, "pi")).toMatchObject({
+      truncatedPartialReply: true,
+      canUseIfUnanswered: true,
+    });
+    expect(
+      stopHookInput(event, { ...execution, kind: "task" }, active, "pi"),
+    ).not.toHaveProperty("truncatedPartialReply");
+    expect(
+      stopHookInput(event, { ...execution, attemptCount: 2 }, active, "pi"),
+    ).toMatchObject({ truncatedPartialReply: true });
+    expect(
+      stopHookInput(event, { ...execution, attemptCount: 2 }, active, "pi"),
+    ).not.toHaveProperty("canUseIfUnanswered");
   });
 });
