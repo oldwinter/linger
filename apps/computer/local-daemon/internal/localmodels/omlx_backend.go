@@ -509,6 +509,7 @@ var (
 type omlxAsyncLoadOp struct {
 	served string
 	done   chan struct{}
+	gen    uint64
 }
 
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
@@ -553,6 +554,12 @@ type OMLXBackend struct {
 	// Stop intent, so readiness waiters can atomically recheck whether
 	// the process they are waiting on is still the current deliberate one.
 	processGeneration uint64
+	// externalStopGen is the generation recorded by the last external
+	// Stop(); recoveryStopGen is the generation transition owned by the
+	// recovery path's private stop. They let spawn checks tell an
+	// external deliberate stop apart from recovery's own internal stop.
+	externalStopGen uint64
+	recoveryStopGen uint64
 	// asyncLoads tracks accepted HTTP 202 load operations per wire model
 	// ID until the backend confirms a terminal state (loaded, gone, or
 	// tracked timeout). Ownership outlives the LoadModel caller's context.
@@ -780,14 +787,53 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	exited := b.exited
 	running := b.running
 	// Deliberate intent is recorded even when the process is already down,
-	// so a readiness waiter racing a replacement spawn always loses.
+	// so a readiness waiter racing a replacement spawn always loses. The
+	// external intent is stamped with its own generation so recovery can
+	// tell it apart from its internal stop.
 	b.deliberateStop = true
 	b.processGeneration++
+	b.externalStopGen = b.processGeneration
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
 	if !running || cmd == nil || cmd.Process == nil {
 		return nil
 	}
+	return b.signalAndWaitStop(ctx, cmd, exited, gracefulTimeout)
+}
+
+// stopForRecovery is Stop's private recovery-only sibling: it stops the
+// process only if the generation still equals expectGen and no deliberate
+// (external) stop intent exists, recording the transition under
+// recoveryStopGen. It never clears deliberateStop for a newer generation:
+// an external Stop landing during the signal wait bumps the generation
+// (and externalStopGen), so the replacement-spawn generation check fails
+// and no new child is spawned. Returns (genAfterStop, stopped, err).
+func (b *OMLXBackend) stopForRecovery(ctx context.Context, expectGen uint64) (uint64, bool, error) {
+	if b == nil {
+		return 0, false, nil
+	}
+	b.mu.Lock()
+	if b.processGeneration != expectGen || b.deliberateStop {
+		b.mu.Unlock()
+		return 0, false, nil
+	}
+	cmd := b.cmd
+	exited := b.exited
+	running := b.running
+	b.deliberateStop = true
+	b.processGeneration++
+	b.recoveryStopGen = b.processGeneration
+	genAfter := b.processGeneration
+	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
+	b.mu.Unlock()
+	if !running || cmd == nil || cmd.Process == nil {
+		return genAfter, true, nil
+	}
+	err := b.signalAndWaitStop(ctx, cmd, exited, gracefulTimeout)
+	return genAfter, true, err
+}
+
+func (b *OMLXBackend) signalAndWaitStop(ctx context.Context, cmd *exec.Cmd, exited chan struct{}, gracefulTimeout time.Duration) error {
 	_ = signalOMLXGracefulStop(cmd)
 	timer := time.NewTimer(gracefulTimeout)
 	defer timer.Stop()
@@ -1033,7 +1079,7 @@ func (b *OMLXBackend) trackAsyncLoad(served string) chan struct{} {
 		b.mu.Unlock()
 		return done
 	}
-	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{})}
+	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{}), gen: b.processGeneration}
 	b.asyncLoads[wireID] = op
 	b.mu.Unlock()
 	go b.runAsyncLoadTracker(wireID, op)
@@ -1049,42 +1095,39 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 		b.mu.Unlock()
 		close(op.done)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	missing := 0
+	// Ownership is NEVER dropped on poll timeouts or missing rows: a
+	// queued async load may commit at any later time. The tracker exits
+	// only on confirmed terminal loaded, or on process-generation change
+	// (deliberate stop / replacement spawn = confirmed cancellation of
+	// the queued operation with the old process).
 	ticker := time.NewTicker(defaultOMLXLoadPollInterval)
 	defer ticker.Stop()
 	for {
-		entries, _, ok, _ := b.fetchModelsStatus(ctx, "/v1/models/status")
-		if !ok {
-			entries, _, ok, _ = b.fetchModelsStatus(ctx, "/admin/api/models")
+		b.mu.Lock()
+		genChanged := b.processGeneration != op.gen
+		b.mu.Unlock()
+		if genChanged {
+			return
 		}
+		pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		entries, _, ok, _ := b.fetchModelsStatus(pollCtx, "/v1/models/status")
+		if !ok {
+			entries, _, ok, _ = b.fetchModelsStatus(pollCtx, "/admin/api/models")
+		}
+		cancel()
 		if ok {
-			found := false
 			for _, entry := range entries {
 				entryID := strings.TrimSpace(entry.ID)
 				if entryID == op.served || normalizeOMLXWireModelID(entryID) == wireID {
-					found = true
 					if entry.Loaded {
 						return
 					}
 					break
 				}
 			}
-			if found {
-				missing = 0
-			} else {
-				missing++
-				if missing >= 12 {
-					return
-				}
-			}
+			// Missing or not-yet-loaded: still unresolved. Keep ownership.
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+		<-ticker.C
 	}
 }
 
@@ -1195,16 +1238,26 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if !needsRestart {
 		return errors.New("omlx managed process not ready")
 	}
-	if err := b.Stop(ctx); err != nil && ctx.Err() != nil {
+	// Private generation-checked stop: never public Stop(), never an
+	// unconditional deliberateStop clear. The recovery-owned generation
+	// transition must still hold (with no external Stop stamped on it)
+	// for the replacement spawn below.
+	b.mu.Lock()
+	curGen := b.processGeneration
+	b.mu.Unlock()
+	genAfterStop, stopped, stopErr := b.stopForRecovery(ctx, curGen)
+	if stopErr != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// Our own Stop recorded deliberate intent + bumped the generation.
-	// Atomically clear that intent and capture the generation the
-	// replacement spawn must still match; any external Stop after this
-	// point bumps the generation again and aborts the spawn.
+	if !stopped {
+		return errOMLXGenerationChanged
+	}
 	b.mu.Lock()
+	if b.processGeneration != genAfterStop || b.externalStopGen == genAfterStop {
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
+	}
 	b.deliberateStop = false
-	genAfterStop := b.processGeneration
 	b.mu.Unlock()
 	if err := b.startInternal(ctx, env, genAfterStop, true); err != nil {
 		if errors.Is(err, errOMLXGenerationChanged) {
@@ -2622,7 +2675,14 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
-	b.servedModels = servedByWireID
+	// Merge (do not replace): a model temporarily omitted from the
+	// catalog (e.g. queued async load) stays resolvable/handlable.
+	if b.servedModels == nil {
+		b.servedModels = make(map[string]string, len(servedByWireID))
+	}
+	for wireID, servedID := range servedByWireID {
+		b.servedModels[wireID] = servedID
+	}
 	b.configModelTypes = configTypes
 	b.pinnedModels = pinnedByID
 	b.embeddingModels = embeddingModels

@@ -216,6 +216,11 @@ type loadReservation struct {
 	owner   string
 	token   uint64
 	done    chan struct{}
+	// workerDone, when set (automatic backend attempts), closes only after
+	// the worker goroutine and its corrective cleanup actually finish.
+	// Retained on the reservation until release so fence/unload retries
+	// can always wait on it — never dropped on cancel or drain timeout.
+	workerDone chan struct{}
 }
 
 // crashTeardownSettleTimeout bounds how long a teardown path waits for an
@@ -612,10 +617,16 @@ const (
 	crashKindPermanent
 )
 
-// crashFailureKindForError derives the typed kind from structured error
-// fields alone: clean HEALTH_CHECK_FAILED is the producer's transient
-// signal; fatal/structured-vetoed HEALTH failures are permanent; other
-// codes are outcome-classified by callers.
+// transientCrashTokenPattern matches explicit producer exit/liveness-loss
+// vocabulary as whole words/phrases (never substrings inside other words).
+// Generic health-check prose without such a token is untyped/unknown.
+var transientCrashTokenPattern = regexp.MustCompile(`(?i)(\b(crash|crashed|died|dead|exit|exited|exiting|terminated|segfault|signal|abort|panic|hang|hung|unresponsive|unreachable|vanished|disappeared|disconnect|timeout|socket|eof|killed)\b|\b(process exited|engine exit|unexpected exit|did not answer|not responding|stopped responding|no longer running|connection refused|connection lost|broken pipe|timed out|probe failed|never became ready|did not become ready|no response)\b)`)
+
+// crashFailureKindForError derives the typed kind at the producer boundary:
+// fatal/structured-vetoed HEALTH failures are permanent; HEALTH failures
+// with an explicit exit/liveness-loss token are transient; any other
+// HEALTH failure is UNKNOWN (untyped) and must stay ineligible — there is
+// no generic HEALTH_CHECK_FAILED fallback.
 func crashFailureKindForError(modelErr *wire.LocalModelError) crashFailureKind {
 	if modelErr == nil {
 		return crashKindUnknown
@@ -624,10 +635,22 @@ func crashFailureKindForError(modelErr *wire.LocalModelError) crashFailureKind {
 	if code != "HEALTH_CHECK_FAILED" {
 		return crashKindUnknown
 	}
-	if retryable, _ := classifyCrashTriggerError(modelErr); retryable {
+	if fatal, _ := isFatalNonRetryableDetail(modelErr.Detail); fatal {
+		return crashKindPermanent
+	}
+	if modelErr.ShortfallBytes != nil && *modelErr.ShortfallBytes > 0 {
+		return crashKindPermanent
+	}
+	if strings.TrimSpace(modelErr.Cause) != "" {
+		return crashKindPermanent
+	}
+	if modelErr.NeedBytes != nil && modelErr.FreeBytes != nil && *modelErr.NeedBytes > *modelErr.FreeBytes {
+		return crashKindPermanent
+	}
+	if transientCrashTokenPattern.MatchString(modelErr.Detail) {
 		return crashKindTransientCrash
 	}
-	return crashKindPermanent
+	return crashKindUnknown
 }
 
 // crashErrorVetoesLaunchKind is crashErrorVetoesLaunch with the producer's
@@ -646,11 +669,9 @@ func crashErrorVetoesLaunchKind(modelErr *wire.LocalModelError, kind crashFailur
 	}
 	code := strings.TrimSpace(modelErr.Code)
 	if code == "HEALTH_CHECK_FAILED" {
-		if kind == crashKindTransientCrash {
-			return false
-		}
-		retryable, _ := classifyCrashTriggerError(modelErr)
-		return !retryable
+		// Strict typed requirement: only an explicit producer transient
+		// classification launches. Untyped/unknown HEALTH errors veto.
+		return kind != crashKindTransientCrash
 	}
 	retryable, _ := classifyCrashOutcome(modelErr.Code, modelErr.Detail, modelErr.ShortfallBytes, modelErr.Cause)
 	return !retryable
@@ -951,6 +972,17 @@ func (l *Library) crashSettleChansLocked(modelID string) []chan struct{} {
 		}
 		if st.pending.handle != nil && st.pending.handle.done != nil {
 			chans = append(chans, st.pending.handle.done)
+		}
+	}
+	if res := l.loadReservations[modelID]; res != nil && res.workerDone != nil {
+		dup := false
+		for _, ch := range chans {
+			if ch == res.workerDone {
+				dup = true
+			}
+		}
+		if !dup {
+			chans = append(chans, res.workerDone)
 		}
 	}
 	if jb := l.jobs[modelID]; jb != nil && jb.autoHandle != nil && jb.autoHandle.done != nil {
@@ -1264,6 +1296,15 @@ func (l *Library) observeCrashAutoRestartSnapshotGen(snapshot wire.LocalModelsSn
 				}
 				continue
 			}
+			if l.carriedRows[row.ID] {
+				// Stale carried failed row (owning backend read failed,
+				// peer answered): freshness veto — never schedule from it,
+				// and cancel any non-in-flight pending timer.
+				if st.pending != nil && !st.pending.inFlight {
+					st.cancelPendingLocked()
+				}
+				continue
+			}
 			// Revalidate the FULL current failure before coalescing into a
 			// pending backoff: a veto that arrives during backoff (structured
 			// shortfall/cause, fatal detail, rollback flag, manual load
@@ -1521,6 +1562,9 @@ func (l *Library) isCrashRestartEligibleToStartLocked(modelID string, epoch, sto
 	if l.loadReservationHeldLocked(modelID) {
 		return false
 	}
+	if l.carriedRows[modelID] {
+		return false
+	}
 	if notice := l.engineUpgradeNotices[modelID]; notice != nil &&
 		(notice.state == engineUpgradeStateRolledBack || notice.state == engineUpgradeStateFailed) {
 		return false
@@ -1745,6 +1789,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 	}
 	pending.reservation = reservation
 	pending.workerDone = make(chan struct{})
+	reservation.workerDone = pending.workerDone
 	st.attemptTimestamps = append(st.attemptTimestamps, now)
 	attemptNum := len(st.attemptTimestamps)
 	pending.attempt = attemptNum
@@ -1985,18 +2030,13 @@ func (l *Library) handleCrashAutoRestartOutcome(
 	// provisional loaded row, and a load publishing "failed" on its settled
 	// refresh is a failed attempt, not a success.
 	settledRow := l.rowByIDLocked(modelID)
-	succeeded := loadErr == nil
-	if settledRow != nil && settledRow.State == "loaded" {
-		succeeded = true
-	} else if settledRow != nil && loadErr == nil {
-		succeeded = false
-		if errCode == "" {
-			errCode = CodeLoadFailed
-		}
+	if settledRow != nil && settledRow.State != "loaded" && loadErr == nil && errCode == "" {
+		errCode = CodeLoadFailed
 	}
-	if l.carriedRows[modelID] {
-		succeeded = false
-	}
+	// Strict success predicate: error-free completion AND confirmed
+	// settled loaded AND fresh (non-carried) row. A provisional loaded
+	// row with a retryable load error is NOT success.
+	succeeded := loadErr == nil && settledRow != nil && settledRow.State == "loaded" && !l.carriedRows[modelID]
 
 	// Revalidate the full current failure and upgrade state before any
 	// success or next attempt: the preserved backend refusal outcome, the

@@ -2820,16 +2820,6 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if !ok {
 		return
 	}
-	// Accepted async (HTTP 202) operations are owned by the backend until
-	// confirmed terminal settlement; a queued loaded:false snapshot is not
-	// settlement. Wait for the owner's terminal signal first.
-	if settler, ok := backend.(interface {
-		WaitModelLoadSettled(ctx context.Context, modelID string) error
-	}); ok {
-		settleCtx, settleCancel := context.WithTimeout(context.Background(), crashBackendDrainTimeout)
-		_ = settler.WaitModelLoadSettled(settleCtx, modelID)
-		settleCancel()
-	}
 	owns := func() bool {
 		if ownReservation == nil {
 			return true
@@ -2837,6 +2827,28 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
+	}
+	// Accepted async (HTTP 202) operations are owned by the backend until
+	// confirmed terminal settlement; a queued loaded:false snapshot is not
+	// settlement. Wait for the owner's terminal signal first.
+	if settler, ok := backend.(interface {
+		WaitModelLoadSettled(ctx context.Context, modelID string) error
+	}); ok {
+		// Ownership is retained by the backend across polling timeouts:
+		// keep waiting (fresh bounded contexts) until actual settlement,
+		// ownership loss, or library shutdown. A settlement timeout is
+		// never treated as settled.
+		for {
+			if !owns() || l.ctx.Err() != nil {
+				break
+			}
+			settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
+			err := settler.WaitModelLoadSettled(settleCtx, modelID)
+			settleCancel()
+			if err == nil {
+				break
+			}
+		}
 	}
 	refreshRow := func() *wire.LocalModel {
 		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

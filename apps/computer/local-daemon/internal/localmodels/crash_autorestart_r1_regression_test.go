@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,6 +33,7 @@ func runFakeOMLXServer(args []string) int {
 	type fakeModel struct {
 		loaded  bool
 		loading bool
+		hidden  bool
 	}
 	modelIDs := []string{"fake/Model-Q4"}
 	if os.Getenv("LINGER_FAKE_OMLX_TWO_MODELS") == "1" {
@@ -72,6 +75,7 @@ func runFakeOMLXServer(args []string) int {
 		for _, m := range models {
 			m.loading = false
 			m.loaded = true
+			m.hidden = false
 		}
 		mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
@@ -83,11 +87,16 @@ func runFakeOMLXServer(args []string) int {
 		mu.Lock()
 		var sb strings.Builder
 		sb.WriteString(`{"models":[`)
-		for i, id := range modelIDs {
-			if i > 0 {
+		first := true
+		for _, id := range modelIDs {
+			m := models[id]
+			if m.hidden {
+				continue
+			}
+			if !first {
 				sb.WriteString(",")
 			}
-			m := models[id]
+			first = false
 			_, _ = fmt.Fprintf(&sb, `{"id":%q,"loaded":%t,"is_loading":%t,"memory_bytes":1048576,"context_length":32768}`, id, m.loaded, m.loading)
 		}
 		sb.WriteString(`]}`)
@@ -125,6 +134,12 @@ func runFakeOMLXServer(args []string) int {
 					m.loaded = false
 					m.loading = false
 					status = http.StatusAccepted
+				} else if holdMode == "3" {
+					// Queued and omitted from status entirely until release.
+					m.loaded = false
+					m.loading = false
+					m.hidden = true
+					status = http.StatusAccepted
 				} else {
 					m.loaded = true
 					m.loading = false
@@ -141,6 +156,17 @@ func runFakeOMLXServer(args []string) int {
 		}
 		_, _ = w.Write([]byte(`{}`))
 	})
+	if delayMS := os.Getenv("LINGER_FAKE_OMLX_SIGINT_DELAY_MS"); delayMS != "" {
+		if ms, err := strconv.Atoi(delayMS); err == nil && ms > 0 {
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+			go func() {
+				<-sigCh
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+				os.Exit(0)
+			}()
+		}
+	}
 	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
 	if err := server.ListenAndServe(); err != nil {
 		return 1

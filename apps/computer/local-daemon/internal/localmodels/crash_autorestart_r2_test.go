@@ -74,6 +74,8 @@ func TestR2BackendFatalWrapped(t *testing.T) {
 		{name: "worker_exited_oom", detail: "worker exited: OOM"},
 		{name: "unchanged_configuration", detail: "unchanged configuration"},
 		{name: "invalid_startup_options", detail: "health check failed: invalid startup options"},
+		{name: "invalid_launch_parameters", detail: "health check failed: invalid launch parameters"},
+		{name: "unspecified_health_error", detail: "unspecified health error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -94,6 +96,8 @@ func TestR2LegacyFatal(t *testing.T) {
 	for _, tc := range []struct{ name, detail string }{
 		{name: "worker_exited_oom", detail: "worker exited: OOM"},
 		{name: "unchanged_configuration", detail: "unchanged configuration"},
+		{name: "invalid_launch_parameters", detail: "health check failed: invalid launch parameters"},
+		{name: "unspecified_health_error", detail: "unspecified health error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeTool(t)
