@@ -629,18 +629,7 @@ export const createAgentManagerApplication = (
     contextKey: string,
     mode: "work" | "changed",
     stateRevision?: string,
-    wakeSource: "event" | "scan" = "event",
   ): Promise<boolean> => {
-    if (mode === "work") {
-      try {
-        agentManager.noteInputArrived(
-          decodeExecutionContextKey(contextKey),
-          wakeSource === "scan" ? "scan" : "steered",
-        );
-      } catch {
-        // Invalid context keys are rejected by the store call below.
-      }
-    }
     const record = await runtimeStateContextStore?.claimByKey(
       contextKey,
       mode === "changed",
@@ -660,8 +649,17 @@ export const createAgentManagerApplication = (
   const runWakes =
     stateBackend.kind === "teamhub"
       ? new RunWakeDispatcher({
-          claimContext: (contextKey, source) =>
-            bindRuntimeContext(contextKey, "work", undefined, source),
+          claimContext: (contextKey) => bindRuntimeContext(contextKey, "work"),
+          onEarlyWake: (contextKey, kind, source) => {
+            try {
+              agentManager.noteInputArrived(
+                decodeExecutionContextKey(contextKey),
+                source === "scan" ? "scan" : kind,
+              );
+            } catch {
+              // Invalid context keys are rejected by the store call in claimContext.
+            }
+          },
           listWaitingContexts: (signal) =>
             stateBackend.client.listWaitingContexts(signal),
           logger: createAgentLogger({ component: "run-wake" }),

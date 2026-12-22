@@ -183,9 +183,12 @@ export interface FailPendingRunsOptions {
 }
 
 export type FailPendingRunsResult =
-  | { readonly status: "completed" }
-  | { readonly status: "aborted" }
-  | { readonly status: "snapshot_unavailable" };
+  | { readonly status: "completed"; readonly failedCount?: number }
+  | { readonly status: "aborted"; readonly failedCount?: number }
+  | {
+      readonly status: "snapshot_unavailable";
+      readonly reason?: "boundary_unknown" | "snapshot_error";
+    };
 
 export interface ContextExecutorOptions<TRuntimeSettings> {
   readonly host: ExecutorHost<
@@ -392,6 +395,20 @@ export class ContextExecutor<TRuntimeSettings> {
       this.#state !== null &&
       (this.#state.hasPendingWork() || this.#state.hasQueuedRuns())
     );
+  }
+
+  hasWorkStateAuthority(): boolean {
+    return typeof this.#state?.peekWorkStateSnapshot === "function";
+  }
+
+  peekWorkStateSnapshot() {
+    return this.#state?.peekWorkStateSnapshot?.();
+  }
+
+  async refreshWorkState(signal?: AbortSignal): Promise<boolean> {
+    if (this.#stopped || !this.#state?.refreshWorkState) return false;
+    await this.#state.refreshWorkState(signal);
+    return true;
   }
 
   hasUnsettledFailureClaim(): boolean {
@@ -784,7 +801,14 @@ export class ContextExecutor<TRuntimeSettings> {
     kind: RunWakeKind,
     source: RunWakeSource = "event",
   ): Promise<void> {
-    this.#host.noteInputArrived(this.ref, source === "scan" ? "scan" : kind);
+    // An early wake replayed synchronously inside unpublished `bindSources()`
+    // was already stamped at its true arrival instant (before state.initialize
+    // read work state); never re-stamp it after initialize() and poison the
+    // brand-new pre-attempt work-state snapshot as stale.
+    const replayedBeforePublish = !this.#published;
+    if (!replayedBeforePublish) {
+      this.#host.noteInputArrived(this.ref, source === "scan" ? "scan" : kind);
+    }
     // An unused preparation takes the slow path, which re-reads the Agent's
     // configuration once: a profile edit does not notify Agent Service, and
     // TeamHub accepts the first Session only at the revision its Run was
@@ -798,7 +822,12 @@ export class ContextExecutor<TRuntimeSettings> {
       return;
     }
     await this.#ready;
-    await this.#host.takeUpQueuedInputSlow(this, kind, source);
+    await this.#host.takeUpQueuedInputSlow(
+      this,
+      kind,
+      source,
+      replayedBeforePublish,
+    );
   }
 
   #isReadyForQueuedInput(): boolean {
@@ -867,7 +896,8 @@ export class ContextExecutor<TRuntimeSettings> {
         options.expectedRevision !== undefined ||
         options.onUpdatedRevision !== undefined ||
         options.onOwnershipNotAcquired !== undefined ||
-        options.onPersisted !== undefined)
+        options.onPersisted !== undefined ||
+        options.signal !== undefined)
         ? {
             ...(options.shouldAbort
               ? { shouldAbort: options.shouldAbort }
@@ -884,16 +914,23 @@ export class ContextExecutor<TRuntimeSettings> {
             ...(options.onPersisted
               ? { onPersisted: options.onPersisted }
               : {}),
+            ...(options.signal !== undefined ? { signal: options.signal } : {}),
           }
         : undefined;
     const operation = this.#appendTransition(async () => {
       const transitionStartedAt = performance.now();
       if (persistTarget && !(alreadyActive && this.#isReadyForQueuedInput())) {
-        await this.#host.persistTargetResidency(
+        const persisted = await this.#host.persistTargetResidency(
           this.ref,
           "active",
           persistOptions,
         );
+        if (persisted === "aborted") {
+          throw new ActivationCancelledError();
+        }
+      }
+      if (this.#host.isClosing()) {
+        throw new ActivationCancelledError();
       }
       if (
         this.#status === "active" &&
@@ -2519,6 +2556,7 @@ export class ContextExecutor<TRuntimeSettings> {
     const batch: FrozenFailureBatch = options?.batch ?? {
       failure,
       sequenceAuthorityAvailable: false,
+      workStateAuthorityAvailable: false,
       freshInputRevisionAtStart: 0,
       readyWakeGenerationAtStart: 0,
       wasRuntimeReadyAtStart: false,
@@ -2530,19 +2568,19 @@ export class ContextExecutor<TRuntimeSettings> {
     const signal = options?.signal;
     if (shouldAbort?.()) {
       await this.requeueUnsettledFailureClaim(claimAccessor, signal);
-      return { status: "aborted" };
+      return { status: "aborted", failedCount: 0 };
     }
-    const boundary = checkAuthoritativeSequenceBoundary(batch, shouldAbort);
+    const boundary = checkFrozenSweepBoundary(batch, shouldAbort);
     if (boundary === "aborted") {
       await this.requeueUnsettledFailureClaim(claimAccessor, signal);
-      return { status: "aborted" };
+      return { status: "aborted", failedCount: 0 };
     }
     if (boundary === "boundary_unknown") {
       batch.steerSnapshotTaken = true;
       if (claimAccessor.get() !== null) {
         await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       }
-      return { status: "snapshot_unavailable" };
+      return { status: "snapshot_unavailable", reason: "boundary_unknown" };
     }
     const steerOutcome = await this.#settleOrphanedSteersForFailure(
       activationId,
@@ -2555,11 +2593,11 @@ export class ContextExecutor<TRuntimeSettings> {
       },
     );
     if (steerOutcome.status === "snapshot_unavailable") {
-      return { status: "snapshot_unavailable" };
+      return { status: "snapshot_unavailable", reason: "snapshot_error" };
     }
     if (steerOutcome.status === "aborted") {
       await this.requeueUnsettledFailureClaim(claimAccessor, signal);
-      return { status: "aborted" };
+      return { status: "aborted", failedCount: 0 };
     }
     const sweepOutcome = await this.#failQueuedRunsInternal(
       batch,
@@ -2572,17 +2610,17 @@ export class ContextExecutor<TRuntimeSettings> {
         rethrowOnError: true,
       },
     );
-    if (sweepOutcome === "aborted") {
-      return { status: "aborted" };
+    if (sweepOutcome.status === "aborted") {
+      return { status: "aborted", failedCount: sweepOutcome.failedCount };
     }
     if (shouldAbort?.()) {
-      return { status: "aborted" };
+      return { status: "aborted", failedCount: sweepOutcome.failedCount };
     }
     await state.refreshWorkState?.(signal);
     if (shouldAbort?.() || state.hasPendingWork() || state.hasQueuedRuns()) {
-      return { status: "aborted" };
+      return { status: "aborted", failedCount: sweepOutcome.failedCount };
     }
-    return { status: "completed" };
+    return { status: "completed", failedCount: sweepOutcome.failedCount };
   }
 
   async #settleOrphanedSteersForFailure(
@@ -2746,6 +2784,11 @@ export class ContextExecutor<TRuntimeSettings> {
         : {}),
       sequenceAuthorityAvailable:
         observedBefore?.sequenceAuthorityAvailable ?? false,
+      ...(observedBefore?.workStateBoundary !== undefined
+        ? { workStateBoundary: observedBefore.workStateBoundary }
+        : {}),
+      workStateAuthorityAvailable:
+        observedBefore?.workStateAuthorityAvailable ?? false,
       freshInputRevisionAtStart: observedBefore?.freshInputRevisionAtStart ?? 0,
       readyWakeGenerationAtStart:
         observedBefore?.readyWakeGenerationAtStart ?? 0,
@@ -2763,11 +2806,11 @@ export class ContextExecutor<TRuntimeSettings> {
     const shouldAbort = session?.shouldAbort;
     const sweepSignal = session?.signal;
     try {
-      const boundary = checkAuthoritativeSequenceBoundary(batch, shouldAbort);
+      const boundary = checkFrozenSweepBoundary(batch, shouldAbort);
       if (boundary === "aborted") {
         await this.requeueUnsettledFailureClaim(claimAccessor, sweepSignal);
         this.#lastInlineFailureAborted = true;
-        session?.complete("aborted");
+        session?.complete("aborted", 0);
         return;
       }
       if (boundary === "boundary_unknown") {
@@ -2777,13 +2820,13 @@ export class ContextExecutor<TRuntimeSettings> {
         }
         if (shouldAbort?.()) {
           this.#lastInlineFailureAborted = true;
-          session?.complete("aborted");
+          session?.complete("aborted", 0);
           return;
         }
         this.#lastInlineFailureAborted = true;
         session?.onSnapshotUnavailable(
           new Error(
-            "Authoritative pre-attempt input sequence boundary unavailable",
+            "Authoritative pre-attempt work-state boundary unavailable",
           ),
           "boundary_unknown",
         );
@@ -2802,7 +2845,7 @@ export class ContextExecutor<TRuntimeSettings> {
       if (steerOutcome.status === "snapshot_unavailable") {
         if (shouldAbort?.()) {
           this.#lastInlineFailureAborted = true;
-          session?.complete("aborted");
+          session?.complete("aborted", 0);
           return;
         }
         if (!isNonRetryableClaimReconcileError(steerOutcome.error)) {
@@ -2814,7 +2857,7 @@ export class ContextExecutor<TRuntimeSettings> {
       if (steerOutcome.status === "aborted") {
         await this.requeueUnsettledFailureClaim(claimAccessor, sweepSignal);
         this.#lastInlineFailureAborted = true;
-        session?.complete("aborted");
+        session?.complete("aborted", 0);
         return;
       }
       const sweepOutcome = await this.#failQueuedRunsInternal(
@@ -2828,10 +2871,10 @@ export class ContextExecutor<TRuntimeSettings> {
           rethrowOnError: session !== undefined,
         },
       );
-      if (sweepOutcome === "aborted") {
+      if (sweepOutcome.status === "aborted") {
         this.#lastInlineFailureAborted = true;
       }
-      session?.complete(sweepOutcome);
+      session?.complete(sweepOutcome.status, sweepOutcome.failedCount);
     } catch (error) {
       if (session) {
         if (
@@ -2843,7 +2886,7 @@ export class ContextExecutor<TRuntimeSettings> {
           session.scheduleReconcile(error);
         } else if (shouldAbort?.()) {
           this.#lastInlineFailureAborted = true;
-          session.complete("aborted");
+          session.complete("aborted", 0);
         } else {
           session.onSnapshotUnavailable(error);
         }
@@ -2861,7 +2904,10 @@ export class ContextExecutor<TRuntimeSettings> {
       readonly rethrowOnError?: boolean;
       readonly signal?: AbortSignal;
     },
-  ): Promise<"completed" | "aborted"> {
+  ): Promise<{
+    readonly status: "completed" | "aborted";
+    readonly failedCount: number;
+  }> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
     const signal = options?.signal;
@@ -2870,6 +2916,7 @@ export class ContextExecutor<TRuntimeSettings> {
       error: "Runtime activation failed",
       failure: batch.failure,
     } as const;
+    let failedCount = 0;
     try {
       for (;;) {
         const existingClaim = claimAccessor.get();
@@ -2879,7 +2926,7 @@ export class ContextExecutor<TRuntimeSettings> {
             claimAccessor.set(existingClaim);
             await requeueOrVerifySettled(state, existingClaim.runId, signal);
             claimAccessor.set(null);
-            return "aborted";
+            return { status: "aborted", failedCount };
           }
           const settled = await state.finishLocalRun(
             existingClaim.runId,
@@ -2889,7 +2936,9 @@ export class ContextExecutor<TRuntimeSettings> {
             { maxTransientAttempts: 1 },
           );
           const finishedRunId = existingClaim.runId;
+          recordSettledInputSequence(batch, existingClaim.maxInputSequence);
           claimAccessor.set(null);
+          failedCount += 1;
           this.#log("info", "runtime.activation.queued_run_failed", {
             activationId,
             runId: finishedRunId,
@@ -2911,7 +2960,10 @@ export class ContextExecutor<TRuntimeSettings> {
             signal,
           );
           if (!claimed) {
-            return abortedBeforeClaim ? "aborted" : "completed";
+            return {
+              status: abortedBeforeClaim ? "aborted" : "completed",
+              failedCount,
+            };
           }
           if (
             abortedBeforeClaim ||
@@ -2925,7 +2977,7 @@ export class ContextExecutor<TRuntimeSettings> {
             }
             await requeueOrVerifySettled(state, claimed.runId, signal);
             claimAccessor.set(null);
-            return "aborted";
+            return { status: "aborted", failedCount };
           }
           const outcome = await this.#openStatusAndFinishFailedRun(
             state,
@@ -2938,11 +2990,15 @@ export class ContextExecutor<TRuntimeSettings> {
             options?.shouldAbort,
             signal,
           );
-          if (outcome === "aborted") return "aborted";
+          if (outcome === "aborted") {
+            return { status: "aborted", failedCount };
+          }
+          recordSettledInputSequence(batch, claimed.maxInputSequence);
+          failedCount += 1;
           continue;
         }
         if (options?.shouldAbort?.()) {
-          return "aborted";
+          return { status: "aborted", failedCount };
         }
         const claimed = await claimForFailureSweep(
           state,
@@ -2950,7 +3006,7 @@ export class ContextExecutor<TRuntimeSettings> {
           signal,
         );
         if (!claimed) {
-          return "completed";
+          return { status: "completed", failedCount };
         }
         if (
           options?.shouldAbort?.() === true ||
@@ -2963,7 +3019,7 @@ export class ContextExecutor<TRuntimeSettings> {
           }
           await requeueOrVerifySettled(state, claimed.runId, signal);
           claimAccessor.set(null);
-          return "aborted";
+          return { status: "aborted", failedCount };
         }
         const outcome = await this.#openStatusAndFinishFailedRun(
           state,
@@ -2976,7 +3032,11 @@ export class ContextExecutor<TRuntimeSettings> {
           options?.shouldAbort,
           signal,
         );
-        if (outcome === "aborted") return "aborted";
+        if (outcome === "aborted") {
+          return { status: "aborted", failedCount };
+        }
+        recordSettledInputSequence(batch, claimed.maxInputSequence);
+        failedCount += 1;
       }
     } catch (error) {
       // The activation error stays the outcome for inline activation failures;
@@ -2987,7 +3047,7 @@ export class ContextExecutor<TRuntimeSettings> {
         error,
       });
       if (options?.rethrowOnError) throw error;
-      return "completed";
+      return { status: "completed", failedCount };
     }
   }
 
@@ -3544,40 +3604,88 @@ const parseNonNegativeSequence = (
     ? BigInt(value)
     : undefined;
 
+const recordSettledInputSequence = (
+  batch: FrozenFailureBatch,
+  sequence: string | undefined,
+): void => {
+  const seq = parseNonNegativeSequence(sequence);
+  if (seq === undefined) return;
+  const prev = parseNonNegativeSequence(batch.maxSettledInputSequence);
+  if (prev === undefined || seq > prev) {
+    batch.maxSettledInputSequence = seq.toString();
+  }
+};
+
 const isPostBoundarySteer = (
   steer: MessageSteer,
   batch: FrozenFailureBatch,
 ): boolean => {
-  if (!batch.sequenceAuthorityAvailable) return false;
+  if (!batch.workStateAuthorityAvailable && !batch.sequenceAuthorityAvailable) {
+    return false;
+  }
+  if (batch.workStateBoundary?.steerInputIds.has(steer.inputId)) {
+    return false;
+  }
   const bound = parseNonNegativeSequence(batch.maxInputSequence);
-  if (bound === undefined) return true;
   const seq = parseNonNegativeSequence(steer.sequence);
-  if (seq === undefined) return true;
-  return seq > bound;
+  if (bound !== undefined && seq !== undefined && seq <= bound) {
+    return false;
+  }
+  return true;
 };
 
 const isPostBoundaryClaimedRun = (
   claimed: ClaimedLocalRun,
   batch: FrozenFailureBatch,
 ): boolean => {
-  if (!batch.sequenceAuthorityAvailable) return false;
+  if (!batch.workStateAuthorityAvailable && !batch.sequenceAuthorityAvailable) {
+    return false;
+  }
+  // 1. Runs created by enqueuing frozen pre-attempt steers in this sweep belong
+  //    to this frozen batch even when ordinary Inbox never advanced
+  //    context.next_input_sequence beforehand.
+  if (batch.enqueuedSteerRunIds.has(claimed.runId)) {
+    return false;
+  }
+  // 2. The head queued Run observed in the pre-attempt work-state snapshot
+  //    belongs to this batch unless new unobserved source inbox IDs coalesced
+  //    into it after the snapshot was taken.
+  const nextQueued = batch.workStateBoundary?.nextQueuedRun;
+  if (nextQueued !== undefined && nextQueued.runId === claimed.runId) {
+    if (nextQueued.sourceInboxIds.size === 0) {
+      return false;
+    }
+    const claimedSources = claimed.messages.flatMap(
+      (message) => message.sourceInboxIds ?? [],
+    );
+    return claimedSources.some(
+      (sourceId) => !nextQueued.sourceInboxIds.has(sourceId),
+    );
+  }
+  // 3. Auxiliary sequence bound: covers multi-Run trusted-turn/document batches
+  //    that advanced context.next_input_sequence on enqueue before this attempt.
   const bound = parseNonNegativeSequence(batch.maxInputSequence);
-  if (bound === undefined) return true;
   const seq = parseNonNegativeSequence(claimed.maxInputSequence);
-  if (seq === undefined) return true;
-  return seq > bound;
+  if (bound !== undefined && seq !== undefined && seq <= bound) {
+    return false;
+  }
+  return true;
 };
 
-function checkAuthoritativeSequenceBoundary(
+function checkFrozenSweepBoundary(
   batch: FrozenFailureBatch,
   shouldAbort?: () => boolean,
 ): "ready" | "aborted" | "boundary_unknown" {
-  if (!batch.sequenceAuthorityAvailable) return "ready";
-  if (shouldAbort?.()) return "aborted";
-  if (parseNonNegativeSequence(batch.maxInputSequence) === undefined) {
-    return "boundary_unknown";
+  if (!batch.workStateAuthorityAvailable && !batch.sequenceAuthorityAvailable) {
+    return "ready";
   }
-  return "ready";
+  if (shouldAbort?.()) return "aborted";
+  if (batch.workStateAuthorityAvailable) {
+    return batch.workStateBoundary !== undefined ? "ready" : "boundary_unknown";
+  }
+  return parseNonNegativeSequence(batch.maxInputSequence) !== undefined
+    ? "ready"
+    : "boundary_unknown";
 }
 
 async function requeueOrVerifySettled(
@@ -3635,6 +3743,9 @@ async function claimForFailureSweep(
     return null;
   }
   activeClaim.runId = claimed.runId;
+  if (claimed.maxInputSequence !== undefined) {
+    activeClaim.maxInputSequence = claimed.maxInputSequence;
+  }
   activeClaim.possiblyCommitted = true;
   claimAccessor.set(activeClaim);
   return claimed;

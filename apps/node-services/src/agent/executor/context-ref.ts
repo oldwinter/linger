@@ -307,6 +307,13 @@ export interface SetTargetResidencyOptions {
    * 409), return `"aborted"` so a stale suspend never overwrites newer input.
    */
   readonly maxInputSequence?: string;
+  /**
+   * Optional async pre-write barrier invoked AFTER the pre-write `get(ref)`
+   * read completes and strictly BEFORE sending `setContextResidency`. Return
+   * `false` to abort the mutation (e.g. when `getWorkState` observes newly
+   * arrived ordinary Inbox work that does not advance `next_input_sequence`).
+   */
+  readonly beforeWrite?: (signal?: AbortSignal) => Promise<boolean>;
   /** Cancels in-flight residency reads/writes (e.g. on registry close). */
   readonly signal?: AbortSignal;
 }
@@ -364,6 +371,12 @@ export interface ExecutionContextStore {
   bind?(ref: ExecutionContextRef): Promise<ExecutionContextRecord | null>;
   /** Stops holding a suspended Context; queued work binds it again. */
   releaseIfIdle?(ref: ExecutionContextRef): Promise<boolean>;
+  /**
+   * Binds a lifecycle abort signal (e.g. ExecutorRegistry's closeAbort) so
+   * residency reads and writes cancel promptly on shutdown without changing
+   * per-call options passed to test doubles.
+   */
+  bindAbortSignal?(signal: AbortSignal): void;
   close(): Promise<void>;
 }
 

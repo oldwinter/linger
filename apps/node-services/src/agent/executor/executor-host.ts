@@ -25,28 +25,56 @@ export interface UnsettledFailureClaim {
   readonly claimId: string;
   possiblyCommitted: boolean;
   runId?: string;
+  maxInputSequence?: string;
   aborted?: boolean;
 }
 
 /**
- * Snapshot of input revision, runtime readiness generation, and authoritative
- * TeamHub `next_input_sequence` boundary captured at the start of a
- * restore/activation attempt (before any async authority reads), so concurrent
+ * Pre-attempt TeamHub work-state boundary frozen before an activation or
+ * failure sweep begins. Because ordinary Inbox enqueues and steers do not
+ * advance `agent_execution_contexts.next_input_sequence` until `claim`, this
+ * snapshot proves which queued Run and pending steers genuinely existed before
+ * the attempt started.
+ */
+export interface FrozenWorkStateBoundary {
+  readonly observationSeq: number;
+  readonly hasQueuedRuns: boolean;
+  readonly hasPendingWork: boolean;
+  readonly nextQueuedRun?: {
+    readonly runId: string;
+    readonly sourceInboxIds: ReadonlySet<string>;
+  };
+  readonly steerInputIds: ReadonlySet<string>;
+  readonly steerGroupIds: ReadonlySet<string>;
+}
+
+/**
+ * Snapshot of input revision, runtime readiness generation, and pre-attempt
+ * work-state / sequence boundaries captured at the start of a restore or
+ * activation attempt (before any async authority reads), so concurrent
  * arrivals during blocked reads are never swept into an exhausted or failed
- * batch — independent of cross-machine wall-clock skew.
+ * batch — independent of cross-machine wall-clock skew and ordinary Inbox
+ * semantics.
  */
 export interface RestoreAttemptObservation {
   readonly freshInputRevisionAtStart: number;
   readonly readyWakeGenerationAtStart: number;
   /**
    * Authoritative TeamHub `next_input_sequence` (int64 decimal string) proven
-   * BEFORE the attempt started. Undefined when the store cache was missing or
-   * predated a recent input arrival — destructive sweeps MUST NOT widen this
-   * bound via a post-start `getContext` read.
+   * BEFORE the attempt started. Auxiliary upper bound for trusted-turn and
+   * document inputs; ordinary Inbox inputs rely on `workStateBoundary`.
    */
   readonly maxInputSequence?: string;
   /** True when the backing Context store supports authoritative TeamHub input sequences. */
   readonly sequenceAuthorityAvailable: boolean;
+  /**
+   * Pre-attempt work-state snapshot proven strictly newer than the last input
+   * arrival on this Context. Undefined when stale or absent — destructive
+   * sweeps MUST abandon (`boundary_unknown`) rather than widening post-start.
+   */
+  readonly workStateBoundary?: FrozenWorkStateBoundary;
+  /** True when the Context's runtime state port supports work-state snapshots. */
+  readonly workStateAuthorityAvailable: boolean;
 }
 
 /** Frozen steer group captured once at the start of a failure sweep. */
@@ -68,14 +96,27 @@ export interface FrozenFailureBatch {
   readonly failure: RuntimeExecutionFailure;
   /**
    * Immutable authoritative TeamHub `next_input_sequence` upper bound (int64
-   * decimal string) proven BEFORE the attempt started. Any steer or claimed
-   * Run with `sequence > maxInputSequence` arrived after the batch boundary
-   * and must never be failed; when undefined on a sequence-capable store,
-   * destructive sweeping is abandoned rather than widened post-start.
+   * decimal string) proven BEFORE the attempt started (auxiliary bound for
+   * trusted-turn/document batches).
    */
   readonly maxInputSequence?: string;
+  /**
+   * Highest TeamHub `input.sequence` claimed and settled by this sweep itself
+   * (since TeamHub's `claimRun` advances `context.next_input_sequence` for
+   * ordinary Inbox Runs). Used with `maxInputSequence` as the upper bound for
+   * the post-sweep conditional suspend CAS.
+   */
+  maxSettledInputSequence?: string;
   /** True when the backing Context store supports authoritative TeamHub input sequences. */
   readonly sequenceAuthorityAvailable: boolean;
+  /**
+   * Immutable pre-attempt TeamHub work-state snapshot proving which queued head
+   * Run and pending steers existed BEFORE the attempt started (even for
+   * ordinary Inbox inputs that do not advance `context.next_input_sequence`).
+   */
+  readonly workStateBoundary?: FrozenWorkStateBoundary;
+  /** True when work-state boundary authority is required before destructive sweeps. */
+  readonly workStateAuthorityAvailable: boolean;
   readonly freshInputRevisionAtStart: number;
   readonly readyWakeGenerationAtStart: number;
   readonly wasRuntimeReadyAtStart: boolean;
@@ -101,7 +142,7 @@ export interface InlineFailureSweepSession {
     error: unknown,
     reason?: "snapshot_error" | "boundary_unknown",
   ): void;
-  complete(outcome: "completed" | "aborted"): void;
+  complete(outcome: "completed" | "aborted", failedCount?: number): void;
 }
 
 /**
@@ -183,7 +224,7 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
    */
   noteInputArrived(
     ref: ExecutionContextRef,
-    source?: "queued" | "steered" | "foreground" | "scan",
+    source?: "queued" | "steered" | "foreground" | "control" | "scan",
   ): void;
   /**
    * Queued input that the executor cannot take up directly: activation and
@@ -193,6 +234,7 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
     executor: TExecutor,
     kind: RunWakeKind,
     source?: RunWakeSource,
+    replayedBeforePublish?: boolean,
   ): Promise<void>;
   /**
    * Captures the attempt-start input revision, runtime-ready generation, and

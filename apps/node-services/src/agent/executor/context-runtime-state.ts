@@ -139,6 +139,29 @@ export interface QueuedLocalRunPreview {
   readonly sourceInboxIds: readonly string[];
 }
 
+/**
+ * Immutable snapshot of TeamHub work state observed by `getWorkState`, paired
+ * with a process-global monotonic observation counter captured BEFORE the RPC
+ * started so callers can prove whether a snapshot predated or followed an input
+ * arrival.
+ */
+export interface WorkStateSnapshot {
+  readonly observationSeq: number;
+  readonly hasQueuedRuns: boolean;
+  readonly hasPendingWork: boolean;
+  readonly nextQueuedRun?: {
+    readonly runId: string;
+    readonly sourceInboxIds: ReadonlySet<string>;
+  };
+  readonly steerInputIds: ReadonlySet<string>;
+  readonly steerGroupIds: ReadonlySet<string>;
+}
+
+let nextWorkStateObservationSeq = 0;
+
+export const currentWorkStateObservationSeq = (): number =>
+  nextWorkStateObservationSeq;
+
 export interface ContextRuntimeStatePort {
   /** The Agent Service epoch a Runner execution checkpoint names. */
   executionEpoch?(): string;
@@ -186,6 +209,8 @@ export interface ContextRuntimeStatePort {
   > | null>;
   /** Re-read queued Local Runs after MCP resolve can make a Document Run claimable. */
   refreshWorkState?(signal?: AbortSignal): RuntimeStateAwaitable<void>;
+  /** Last server-authoritative work-state snapshot observed by this state port. */
+  peekWorkStateSnapshot?(): WorkStateSnapshot | undefined;
   /** Message steers the last work-state read listed, each handed out once. */
   takeMessageSteers?(): readonly MessageSteer[];
   /** Read-only view of message steers from the last work-state read without marking them taken. */
@@ -465,6 +490,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   readonly #acceptedAt = new Map<string, number>();
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
+  #lastWorkStateSnapshot: WorkStateSnapshot | undefined = undefined;
   #externalQueuedPending = false;
   // Claim ID of an in-flight claimRun whose server commit outcome is unknown
   // after a transport or 5xx error. Once `possiblyCommitted` is true, it is
@@ -1293,6 +1319,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#acceptedAt.clear();
     this.#locallyQueuedRuns.clear();
     this.#nextQueuedRun = null;
+    this.#lastWorkStateSnapshot = undefined;
     this.#externalQueuedPending = false;
     this.#unconfirmedClaim = null;
     this.#terminalRecoveryStop.abort();
@@ -1356,6 +1383,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     };
   }
 
+  peekWorkStateSnapshot(): WorkStateSnapshot | undefined {
+    return this.#lastWorkStateSnapshot;
+  }
+
   async refreshWorkState(signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
     await this.#refreshWorkState(signal);
@@ -1363,6 +1394,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   async #refreshWorkState(signal?: AbortSignal): Promise<void> {
     const seq = ++this.#workStateSeq;
+    // Capture the process-global observation counter BEFORE starting the RPC
+    // so any noteInputArrived firing while getWorkState is in flight records
+    // `>= startedAtObservationSeq` and conservatively marks this snapshot stale.
+    const startedAtObservationSeq = ++nextWorkStateObservationSeq;
     const mark = this.#queuedWorkMark;
     const state =
       signal !== undefined
@@ -1417,6 +1452,21 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     for (const groupId of this.#takenSteerGroups)
       if (!listed.has(groupId)) this.#takenSteerGroups.delete(groupId);
     this.#messageSteers = steers;
+    this.#lastWorkStateSnapshot = Object.freeze({
+      observationSeq: startedAtObservationSeq,
+      hasQueuedRuns: state.has_queued_runs,
+      hasPendingWork: state.has_pending_work,
+      ...(state.next_queued_run
+        ? {
+            nextQueuedRun: Object.freeze({
+              runId: state.next_queued_run.run_id,
+              sourceInboxIds: new Set(state.next_queued_run.initial_source_ids),
+            }),
+          }
+        : {}),
+      steerInputIds: new Set(steers.map((steer) => steer.inputId)),
+      steerGroupIds: new Set(steers.map((steer) => steer.groupId)),
+    });
   }
 
   takeMessageSteers(): readonly MessageSteer[] {

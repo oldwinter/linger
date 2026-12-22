@@ -20,6 +20,16 @@ export interface RunWakeDispatcherOptions {
     contextKey: string,
     source?: RunWakeSource,
   ) => Promise<unknown>;
+  /**
+   * Optional synchronous hook invoked at the exact instant an early wake
+   * arrives for an unregistered Context (before claim/materialization), so
+   * arrival ordering against initial work-state reads is exact.
+   */
+  readonly onEarlyWake?: (
+    contextKey: string,
+    kind: RunWakeKind,
+    source: RunWakeSource,
+  ) => void;
   /** Contexts whose queued Run or Message steer outlived its hint. */
   readonly listWaitingContexts: (
     signal: AbortSignal,
@@ -51,6 +61,7 @@ export const RUN_WAKE_LOG_EVENTS = Object.freeze({
  */
 export class RunWakeDispatcher implements RunWakeTargetRegistrar {
   readonly #claimContext: RunWakeDispatcherOptions["claimContext"];
+  readonly #onEarlyWake: RunWakeDispatcherOptions["onEarlyWake"];
   readonly #listWaitingContexts: RunWakeDispatcherOptions["listWaitingContexts"];
   readonly #logger: AgentLogger;
   readonly #scanInterval: { readonly min: number; readonly max: number };
@@ -71,6 +82,7 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
 
   constructor(options: RunWakeDispatcherOptions) {
     this.#claimContext = options.claimContext;
+    this.#onEarlyWake = options.onEarlyWake;
     this.#listWaitingContexts = options.listWaitingContexts;
     this.#logger =
       options.logger ?? createAgentLogger({ component: "run-wake" });
@@ -115,6 +127,7 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       return;
     }
     this.#recordEarlyWake(contextKey, kind, source);
+    this.#onEarlyWake?.(contextKey, kind, source);
     void Promise.resolve()
       .then(() => {
         if (this.#stop.signal.aborted) return;

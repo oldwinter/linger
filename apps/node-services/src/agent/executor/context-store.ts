@@ -95,10 +95,22 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   #starting: Promise<TeamHubContextStoreStartup> | null = null;
   #refreshing: Promise<ContextRefreshResult> | null = null;
   readonly #startupAbort = new AbortController();
+  #boundAbortSignal: AbortSignal | undefined = undefined;
   #closed = false;
 
   constructor(options: TeamHubExecutionContextStoreOptions) {
     this.#client = options.client;
+  }
+
+  bindAbortSignal(signal: AbortSignal): void {
+    this.#boundAbortSignal = signal;
+  }
+
+  #composeSignal(signal?: AbortSignal): AbortSignal | undefined {
+    if (signal && this.#boundAbortSignal) {
+      return AbortSignal.any([signal, this.#boundAbortSignal]);
+    }
+    return signal ?? this.#boundAbortSignal;
   }
 
   get epoch(): string {
@@ -521,12 +533,18 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     signal?: AbortSignal,
   ): Promise<ExecutionContextRecord | null> {
     this.#assertOpen();
+    const effectiveSignal = this.#composeSignal(signal);
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason instanceof Error
+        ? effectiveSignal.reason
+        : new Error("Execution Context read aborted");
+    }
     const key = encodeExecutionContextRef(ref);
     const observation = this.#beginObservation();
     try {
       const context =
-        signal !== undefined
-          ? await this.#client.getContext(key, signal)
+        effectiveSignal !== undefined
+          ? await this.#client.getContext(key, effectiveSignal)
           : await this.#client.getContext(key);
       if (this.#closed || !this.#isCurrentObservation(key, observation))
         return this.#records.get(key) ?? null;
@@ -586,14 +604,21 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   ): Promise<"updated" | "not_found" | "aborted"> {
     this.#assertOpen();
     assertResidency(targetResidency);
-    if (options?.shouldAbort?.()) return "aborted";
+    const effectiveSignal = this.#composeSignal(options?.signal);
+    if (options?.shouldAbort?.() || effectiveSignal?.aborted) return "aborted";
     const contextKey = encodeExecutionContextRef(ref);
     if (options?.expectedRevision !== undefined) {
       const beforeNextInputSequence =
         this.#contexts.get(contextKey)?.next_input_sequence;
       const observation = this.#beginObservation();
       try {
-        if (options.shouldAbort?.() || options.signal?.aborted) {
+        if (options.beforeWrite !== undefined) {
+          const proceed = await options.beforeWrite(effectiveSignal);
+          if (!proceed || options.shouldAbort?.() || effectiveSignal?.aborted) {
+            return "aborted";
+          }
+        }
+        if (options.shouldAbort?.() || effectiveSignal?.aborted) {
           return "aborted";
         }
         const request = {
@@ -602,8 +627,8 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           target_residency: targetResidency,
         };
         const updated =
-          options.signal !== undefined
-            ? await this.#client.setContextResidency(request, options.signal)
+          effectiveSignal !== undefined
+            ? await this.#client.setContextResidency(request, effectiveSignal)
             : await this.#client.setContextResidency(request);
         const inputAdvancedInFlight =
           beforeNextInputSequence !== undefined &&
@@ -621,7 +646,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         );
         return "updated";
       } catch (error) {
-        if (options.signal?.aborted) return "aborted";
+        if (effectiveSignal?.aborted) return "aborted";
         if (isTeamHubNotFound(error)) return "not_found";
         if (isConflict(error)) return "aborted";
         throw error;
@@ -633,14 +658,14 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     let current: ExecutionContextRecord | null;
     try {
       current =
-        options?.signal !== undefined
-          ? await this.get(ref, options.signal)
+        effectiveSignal !== undefined
+          ? await this.get(ref, effectiveSignal)
           : await this.get(ref);
     } catch (error) {
-      if (options?.signal?.aborted) return "aborted";
+      if (effectiveSignal?.aborted) return "aborted";
       throw error;
     }
-    if (options?.shouldAbort?.() || options?.signal?.aborted) return "aborted";
+    if (options?.shouldAbort?.() || effectiveSignal?.aborted) return "aborted";
     const alreadyAtTargetBeforeWrite =
       targetResidency === "active" && current?.targetResidency === "active";
     const initialNextInputSequence =
@@ -653,16 +678,27 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       return "aborted";
     }
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (options?.shouldAbort?.() || options?.signal?.aborted)
+      if (options?.shouldAbort?.() || effectiveSignal?.aborted)
         return "aborted";
       if (!current) return "not_found";
+      if (options?.beforeWrite !== undefined) {
+        let proceed: boolean;
+        try {
+          proceed = await options.beforeWrite(effectiveSignal);
+        } catch {
+          return "aborted";
+        }
+        if (!proceed || options.shouldAbort?.() || effectiveSignal?.aborted) {
+          return "aborted";
+        }
+      }
       const revision = this.#contexts.get(contextKey)?.state_revision;
       if (!revision)
         throw new Error("Execution Context CAS revision was not retained");
       let conflictError: unknown;
       const observation = this.#beginObservation();
       try {
-        if (options?.shouldAbort?.() || options?.signal?.aborted)
+        if (options?.shouldAbort?.() || effectiveSignal?.aborted)
           return "aborted";
         const request = {
           context_key: contextKey,
@@ -670,8 +706,8 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           target_residency: targetResidency,
         };
         const updated =
-          options?.signal !== undefined
-            ? await this.#client.setContextResidency(request, options.signal)
+          effectiveSignal !== undefined
+            ? await this.#client.setContextResidency(request, effectiveSignal)
             : await this.#client.setContextResidency(request);
         const inputAdvancedInFlight =
           initialNextInputSequence !== undefined &&
@@ -690,7 +726,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         );
         return "updated";
       } catch (error) {
-        if (options?.signal?.aborted) return "aborted";
+        if (effectiveSignal?.aborted) return "aborted";
         if (isTeamHubNotFound(error)) return "not_found";
         if (
           targetResidency === "suspended" &&
@@ -716,14 +752,14 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       let refreshed: ExecutionContextRecord | null;
       try {
         refreshed =
-          options?.signal !== undefined
-            ? await this.get(ref, options.signal)
+          effectiveSignal !== undefined
+            ? await this.get(ref, effectiveSignal)
             : await this.get(ref);
       } catch (error) {
-        if (options?.signal?.aborted) return "aborted";
+        if (effectiveSignal?.aborted) return "aborted";
         throw error;
       }
-      if (options?.shouldAbort?.() || options?.signal?.aborted)
+      if (options?.shouldAbort?.() || effectiveSignal?.aborted)
         return "aborted";
       if (!refreshed) return "not_found";
       if (refreshed.terminalReason !== undefined) throw conflictError;
