@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -49,6 +50,35 @@ async function findRoomComposer(): Promise<HTMLTextAreaElement> {
     }
     return textarea;
   }, LAZY_ROUTE_WAIT);
+}
+
+async function expectOpenRightTaskPanel(): Promise<void> {
+  await waitFor(() => {
+    const sidebar = document.querySelector<HTMLElement>(".panel-sidebar");
+    expect(sidebar).not.toBeNull();
+    expect(sidebar).toHaveAttribute("data-open", "true");
+    expect(sidebar).not.toHaveAttribute("inert");
+    const taskPanel = within(sidebar!).getByTestId("agent-task-sidebar-panel");
+    expect(taskPanel).toBeVisible();
+    expect(taskPanel).not.toHaveAttribute("inert");
+    const taskList = within(taskPanel).getByTestId("agent-task-sidebar-list");
+    expect(taskList).toBeVisible();
+    expect(within(taskList).getByRole("heading", { level: 2 })).toBeVisible();
+  }, LAZY_ROUTE_WAIT);
+}
+
+async function clickStandaloneWorldRadioBackLink(): Promise<void> {
+  const stage = await screen.findByTestId(
+    "world-radio-stage",
+    {},
+    LAZY_ROUTE_WAIT,
+  );
+  expect(stage).toBeVisible();
+  expect(stage.tagName).toBe("MAIN");
+  const backLink = within(stage).getByRole("link", { name: /Back.*Esc/i });
+  expect(backLink).toHaveClass("wr-hud-btn");
+  expect(backLink).toHaveAttribute("href", `/t/${TENANT_ID}/rooms`);
+  fireEvent.click(backLink);
 }
 
 function setupIsolatedEnvironment() {
@@ -214,17 +244,53 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       ).toBeVisible();
       const composer = await findRoomComposer();
       fireEvent.change(composer, { target: { value: UNSENT_DRAFT_TEXT } });
-      await waitFor(
-        () => expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-        LAZY_ROUTE_WAIT,
-      );
+      await expectOpenRightTaskPanel();
 
       // Long path: catch-up -> awake -> surprise -> catch-up -> briefing (switch tabs) -> standalone radio
       await router.navigate(`/t/${TENANT_ID}/rooms/catch-up`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Catch up" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
+
       await router.navigate(`/t/${TENANT_ID}/awake`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Who is awake" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
+
       await router.navigate(`/t/${TENANT_ID}/surprise`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Surprise me" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
+
       await router.navigate(`/t/${TENANT_ID}/rooms/catch-up`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Catch up" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
+
       await router.navigate(`/t/${TENANT_ID}/briefing`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Bot FM & Briefing" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
 
       await waitFor(() => {
         const cached = queryClient.getQueryData(
@@ -242,26 +308,32 @@ describe("Room return after multi-page browsing through Briefing and World Radio
         LAZY_ROUTE_WAIT,
       );
       fireEvent.click(radioTab);
-      expect(
-        await screen.findByTestId("world-radio-stage", {}, LAZY_ROUTE_WAIT),
-      ).toBeVisible();
+      const embeddedStage = await screen.findByTestId(
+        "world-radio-stage",
+        {},
+        LAZY_ROUTE_WAIT,
+      );
+      expect(embeddedStage).toBeVisible();
+      expect(embeddedStage.tagName).toBe("SECTION");
 
       const briefingTab = screen.getByRole("tab", {
         name: "Commute Briefing",
       });
       fireEvent.click(briefingTab);
-
-      await router.navigate(`/t/${TENANT_ID}/radio`);
+      await waitFor(() => {
+        expect(screen.queryByTestId("world-radio-stage")).toBeNull();
+        expect(briefingTab).toHaveAttribute("aria-selected", "true");
+      }, LAZY_ROUTE_WAIT);
       expect(
-        await screen.findByTestId("world-radio-stage", {}, LAZY_ROUTE_WAIT),
+        await screen.findByRole(
+          "button",
+          { name: "Generate briefing" },
+          LAZY_ROUTE_WAIT,
+        ),
       ).toBeVisible();
 
-      // Click top-left Back Esc link back to /t/:tenantId/rooms -> redirects to original room.
-      const backLink = document.querySelector<HTMLAnchorElement>(
-        `a[href="/t/${TENANT_ID}/rooms"]`,
-      );
-      expect(backLink).not.toBeNull();
-      fireEvent.click(backLink!);
+      await router.navigate(`/t/${TENANT_ID}/radio`);
+      await clickStandaloneWorldRadioBackLink();
 
       await waitFor(
         () =>
@@ -276,12 +348,12 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       expect(
         screen.queryByRole("heading", { name: "Couldn't load this page" }),
       ).toBeNull();
-      await waitFor(
-        () => expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-        LAZY_ROUTE_WAIT,
-      );
+      await expectOpenRightTaskPanel();
       const restoredComposer = await findRoomComposer();
       expect(restoredComposer).toHaveValue(UNSENT_DRAFT_TEXT);
+      const updatedDraft = `${UNSENT_DRAFT_TEXT} Confirmed.`;
+      fireEvent.change(restoredComposer, { target: { value: updatedDraft } });
+      expect(restoredComposer).toHaveValue(updatedDraft);
     } finally {
       router.dispose();
       queryClient.clear();
@@ -295,11 +367,16 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
       const composer = await findRoomComposer();
       fireEvent.change(composer, { target: { value: UNSENT_DRAFT_TEXT } });
-      await waitFor(() =>
-        expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-      );
+      await expectOpenRightTaskPanel();
 
       await router.navigate(`/t/${TENANT_ID}/briefing`);
+      expect(
+        await screen.findByRole(
+          "heading",
+          { level: 1, name: "Bot FM & Briefing" },
+          LAZY_ROUTE_WAIT,
+        ),
+      ).toBeVisible();
       await waitFor(() => {
         expect(
           queryClient.getQueryData(
@@ -312,7 +389,13 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       });
 
       await router.navigate(`/t/${TENANT_ID}/radio`);
-      expect(await screen.findByTestId("world-radio-stage")).toBeVisible();
+      const stage = await screen.findByTestId(
+        "world-radio-stage",
+        {},
+        LAZY_ROUTE_WAIT,
+      );
+      expect(stage).toBeVisible();
+      expect(stage.tagName).toBe("MAIN");
 
       // Simulate staying away past gcTime so inactive room queries are evicted
       // while the Briefing-populated room routines cache remains warm.
@@ -330,11 +413,7 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       });
 
       const requestsBeforeReturn = getMessageListRequests();
-      const backLink = document.querySelector<HTMLAnchorElement>(
-        `a[href="/t/${TENANT_ID}/rooms"]`,
-      );
-      expect(backLink).not.toBeNull();
-      fireEvent.click(backLink!);
+      await clickStandaloneWorldRadioBackLink();
 
       await waitFor(() =>
         expect(router.state.location.pathname).toBe(
@@ -346,9 +425,7 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       expect(
         screen.queryByRole("heading", { name: "Couldn't load this page" }),
       ).toBeNull();
-      await waitFor(() =>
-        expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-      );
+      await expectOpenRightTaskPanel();
       expect(await findRoomComposer()).toHaveValue(UNSENT_DRAFT_TEXT);
     } finally {
       router.dispose();
@@ -362,18 +439,10 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       expect(await screen.findByText(SEED_MESSAGE_TEXT)).toBeVisible();
       const composer = await findRoomComposer();
       fireEvent.change(composer, { target: { value: UNSENT_DRAFT_TEXT } });
-      await waitFor(() =>
-        expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-      );
+      await expectOpenRightTaskPanel();
 
       await router.navigate(`/t/${TENANT_ID}/radio`);
-      expect(await screen.findByTestId("world-radio-stage")).toBeVisible();
-
-      const backLink = document.querySelector<HTMLAnchorElement>(
-        `a[href="/t/${TENANT_ID}/rooms"]`,
-      );
-      expect(backLink).not.toBeNull();
-      fireEvent.click(backLink!);
+      await clickStandaloneWorldRadioBackLink();
 
       await waitFor(() =>
         expect(router.state.location.pathname).toBe(
@@ -384,9 +453,7 @@ describe("Room return after multi-page browsing through Briefing and World Radio
       expect(
         screen.queryByRole("heading", { name: "Couldn't load this page" }),
       ).toBeNull();
-      await waitFor(() =>
-        expect(document.querySelector(".panel-sidebar")).not.toBeNull(),
-      );
+      await expectOpenRightTaskPanel();
       expect(await findRoomComposer()).toHaveValue(UNSENT_DRAFT_TEXT);
     } finally {
       router.dispose();

@@ -1,5 +1,9 @@
 import { requestUrlText } from "@linger/service-kit";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -7,6 +11,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +28,8 @@ import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import {
   anotherMeQueryKey,
   roomRoutinesQueryKey,
+  routineRunsQueryKey,
+  tenantRoutinesQueryKey,
 } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -1480,5 +1487,567 @@ describe("VoiceCompanionPage", () => {
       agent_actor_id: "actor-another-me-1",
       room_id: "room-another-me-1",
     });
+  });
+
+  it("performs a fresh post-click routines fetch so a stale in-flight GET on Client B never creates a duplicate morning routine", async () => {
+    const serverRoutines: Array<Record<string, unknown>> = [];
+    let postCount = 0;
+
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const runtimeA = createTestTeamHubRuntime();
+    runtimeA.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-another-me-1",
+      room_id: "room-another-me-1",
+    }));
+    runtimeA.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+      items: [...serverRoutines],
+      page: { has_more: false },
+    }));
+    runtimeA.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+      postCount += 1;
+      const record = {
+        id: `routine-morning-${postCount}`,
+        revision: 1,
+        enabled: true,
+        ...(body as Record<string, unknown>),
+      };
+      serverRoutines.push(record);
+      return record;
+    });
+
+    let clientBGetCount = 0;
+    let clientBInitialGetCompleted = false;
+    let releaseClientBInitialGet!: () => void;
+    const clientBInitialGetGate = new Promise<void>((resolve) => {
+      releaseClientBInitialGet = resolve;
+    });
+
+    const runtimeB = createTestTeamHubRuntime();
+    runtimeB.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-another-me-1",
+      room_id: "room-another-me-1",
+    }));
+    runtimeB.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+      clientBGetCount += 1;
+      if (clientBGetCount === 1) {
+        // Hold Client B's initial pre-click empty snapshot in flight.
+        await clientBInitialGetGate;
+        clientBInitialGetCompleted = true;
+        return {
+          items: [],
+          page: { has_more: false },
+        };
+      }
+      return {
+        items: [...serverRoutines],
+        page: { has_more: false },
+      };
+    });
+    runtimeB.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+      postCount += 1;
+      const record = {
+        id: `routine-morning-${postCount}`,
+        revision: 1,
+        enabled: true,
+        ...(body as Record<string, unknown>),
+      };
+      serverRoutines.push(record);
+      return record;
+    });
+
+    const queryClientA = createQueryClient();
+    const queryClientB = createQueryClient();
+
+    render(
+      <>
+        <div data-testid="client-a">
+          <QueryClientProvider client={queryClientA}>
+            <TeamHubRuntimeProvider runtime={runtimeA}>
+              <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
+                <Routes>
+                  <Route
+                    element={
+                      <VoiceCompanionPage
+                        client={createCompanionClient()}
+                        scope="client-a"
+                      />
+                    }
+                    path="/t/:tenantId/briefing"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </div>
+        <div data-testid="client-b">
+          <QueryClientProvider client={queryClientB}>
+            <TeamHubRuntimeProvider runtime={runtimeB}>
+              <MemoryRouter initialEntries={["/t/tenant-northstar/briefing"]}>
+                <Routes>
+                  <Route
+                    element={
+                      <VoiceCompanionPage
+                        client={createCompanionClient()}
+                        scope="client-b"
+                      />
+                    }
+                    path="/t/:tenantId/briefing"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </div>
+      </>,
+    );
+
+    const clientARegion = screen.getByTestId("client-a");
+    const clientBRegion = screen.getByTestId("client-b");
+
+    // Wait until Client B has started its hanging initial GET and both clients rendered the schedule button.
+    await waitFor(() => {
+      expect(clientBGetCount).toBe(1);
+    });
+    const scheduleButtonA = await within(clientARegion).findByRole("button", {
+      name: "Schedule daily 07:30 morning briefing",
+    });
+    const scheduleButtonB = await within(clientBRegion).findByRole("button", {
+      name: "Schedule daily 07:30 morning briefing",
+    });
+
+    // Client A schedules first and creates the single morning routine on the server.
+    fireEvent.click(scheduleButtonA);
+    await within(clientARegion).findByRole("button", {
+      name: "Daily 07:30 briefing scheduled",
+    });
+    expect(postCount).toBe(1);
+    expect(serverRoutines).toHaveLength(1);
+
+    // Client B clicks schedule while its initial empty GET is still pending.
+    fireEvent.click(scheduleButtonB);
+
+    // Client B must fire a brand-new post-click GET instead of coalescing onto its hanging GET.
+    await waitFor(() => {
+      expect(clientBGetCount).toBe(2);
+    });
+
+    // Release Client B's stale initial empty GET after the click and wait for it to settle.
+    releaseClientBInitialGet();
+    await waitFor(() => {
+      expect(clientBInitialGetCompleted).toBe(true);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await within(clientBRegion).findByRole("button", {
+      name: "Daily 07:30 briefing scheduled",
+    });
+
+    expect(postCount).toBe(1);
+    expect(serverRoutines).toHaveLength(1);
+    expect(
+      queryClientB.getQueryData(
+        roomRoutinesQueryKey("tenant-northstar", "room-another-me-1"),
+      ),
+    ).toEqual({
+      items: [serverRoutines[0]],
+      page: { has_more: false },
+    });
+  });
+
+  it("scopes routine invalidation to the target routineId on create and resume, and skips bulk invalidation when already enabled", async () => {
+    function ActiveQueryObserver({
+      queryKey,
+      onFetch,
+    }: {
+      queryKey: readonly unknown[];
+      onFetch: () => void;
+    }) {
+      useQuery({
+        queryKey,
+        queryFn: async () => {
+          onFetch();
+          return { items: [], page: { has_more: false } };
+        },
+        staleTime: 60_000,
+      });
+      return null;
+    }
+
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+    const unrelatedRoutineId = "routine-unrelated-other";
+
+    // 1. Create path: invalidates only the created routine's runs, never unrelated routine runs.
+    {
+      const serverRoutines: Array<Record<string, unknown>> = [];
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [...serverRoutines],
+        page: { has_more: false },
+      }));
+      runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+        const record = {
+          id: "routine-morning-created",
+          revision: 1,
+          enabled: true,
+          ...(body as Record<string, unknown>),
+        };
+        serverRoutines.push(record);
+        return record;
+      });
+
+      const queryClient = createQueryClient();
+      const unrelatedKey = routineRunsQueryKey(tenantId, unrelatedRoutineId);
+      const targetKey = routineRunsQueryKey(
+        tenantId,
+        "routine-morning-created",
+      );
+      queryClient.setQueryData(unrelatedKey, {
+        items: [],
+        page: { has_more: false },
+      });
+      queryClient.setQueryData(targetKey, {
+        items: [],
+        page: { has_more: false },
+      });
+
+      let unrelatedFetches = 0;
+      let targetFetches = 0;
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ActiveQueryObserver
+              onFetch={() => {
+                unrelatedFetches += 1;
+              }}
+              queryKey={unrelatedKey}
+            />
+            <ActiveQueryObserver
+              onFetch={() => {
+                targetFetches += 1;
+              }}
+              queryKey={targetKey}
+            />
+            <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+              <Routes>
+                <Route
+                  element={
+                    <VoiceCompanionPage
+                      client={createCompanionClient()}
+                      scope="invalidation-create"
+                    />
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const scheduleButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      fireEvent.click(scheduleButton);
+      await screen.findByRole("button", {
+        name: "Daily 07:30 briefing scheduled",
+      });
+      await waitFor(() => {
+        expect(targetFetches).toBe(1);
+      });
+      expect(unrelatedFetches).toBe(0);
+      view.unmount();
+    }
+
+    // 2. Resume path: invalidates only the resumed routine's runs, never unrelated routine runs.
+    {
+      const pausedRoutine = {
+        id: "routine-morning-paused",
+        revision: 2,
+        enabled: false,
+        name: "Morning Commute Briefing",
+        instruction: "Deliver morning briefing.",
+        cadence: { kind: "daily", timezone: "UTC", hour: 7, minute: 30 },
+        mention_actor_id: "actor-another-me-1",
+      };
+      const serverRoutines: Array<Record<string, unknown>> = [pausedRoutine];
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [...serverRoutines],
+        page: { has_more: false },
+      }));
+      runtime.server.on("PATCH", "/v0/routines/{routineId}", ({ params }) => {
+        const updated = {
+          ...pausedRoutine,
+          id: params.routineId ?? pausedRoutine.id,
+          revision: 3,
+          enabled: true,
+        };
+        serverRoutines[0] = updated;
+        return updated;
+      });
+
+      const queryClient = createQueryClient();
+      const unrelatedKey = routineRunsQueryKey(tenantId, unrelatedRoutineId);
+      const targetKey = routineRunsQueryKey(tenantId, pausedRoutine.id);
+      queryClient.setQueryData(unrelatedKey, {
+        items: [],
+        page: { has_more: false },
+      });
+      queryClient.setQueryData(targetKey, {
+        items: [],
+        page: { has_more: false },
+      });
+
+      let unrelatedFetches = 0;
+      let targetFetches = 0;
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ActiveQueryObserver
+              onFetch={() => {
+                unrelatedFetches += 1;
+              }}
+              queryKey={unrelatedKey}
+            />
+            <ActiveQueryObserver
+              onFetch={() => {
+                targetFetches += 1;
+              }}
+              queryKey={targetKey}
+            />
+            <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+              <Routes>
+                <Route
+                  element={
+                    <VoiceCompanionPage
+                      client={createCompanionClient()}
+                      scope="invalidation-resume"
+                    />
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const scheduleButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      fireEvent.click(scheduleButton);
+      await screen.findByRole("button", {
+        name: "Daily 07:30 briefing scheduled",
+      });
+      await waitFor(() => {
+        expect(targetFetches).toBe(1);
+      });
+      expect(unrelatedFetches).toBe(0);
+      view.unmount();
+    }
+
+    // 3. Already-enabled no-op path: skips bulk invalidation and syncs canonical room routines cache.
+    {
+      const activeRoutine = {
+        id: "routine-morning-active",
+        revision: 4,
+        enabled: true,
+        name: "Morning Commute Briefing",
+        instruction: "Deliver morning briefing.",
+        cadence: { kind: "daily", timezone: "UTC", hour: 7, minute: 30 },
+        mention_actor_id: "actor-another-me-1",
+      };
+      let getCount = 0;
+      let writeCount = 0;
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => {
+        getCount += 1;
+        return {
+          items: getCount === 1 ? [] : [activeRoutine],
+          page: { has_more: false },
+        };
+      });
+      runtime.server.on("POST", "/v0/rooms/{roomId}/routines", () => {
+        writeCount += 1;
+        return activeRoutine;
+      });
+      runtime.server.on("PATCH", "/v0/routines/{routineId}", () => {
+        writeCount += 1;
+        return activeRoutine;
+      });
+
+      const queryClient = createQueryClient();
+      const unrelatedKey = routineRunsQueryKey(tenantId, unrelatedRoutineId);
+      const targetKey = routineRunsQueryKey(tenantId, activeRoutine.id);
+      const tenantRoutinesKey = tenantRoutinesQueryKey(tenantId);
+      queryClient.setQueryData(unrelatedKey, {
+        items: [],
+        page: { has_more: false },
+      });
+      queryClient.setQueryData(targetKey, {
+        items: [],
+        page: { has_more: false },
+      });
+      queryClient.setQueryData(tenantRoutinesKey, {
+        items: [],
+        page: { has_more: false },
+      });
+
+      let unrelatedFetches = 0;
+      let targetFetches = 0;
+      let tenantRoutinesFetches = 0;
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ActiveQueryObserver
+              onFetch={() => {
+                unrelatedFetches += 1;
+              }}
+              queryKey={unrelatedKey}
+            />
+            <ActiveQueryObserver
+              onFetch={() => {
+                targetFetches += 1;
+              }}
+              queryKey={targetKey}
+            />
+            <ActiveQueryObserver
+              onFetch={() => {
+                tenantRoutinesFetches += 1;
+              }}
+              queryKey={tenantRoutinesKey}
+            />
+            <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+              <Routes>
+                <Route
+                  element={
+                    <VoiceCompanionPage
+                      client={createCompanionClient()}
+                      scope="invalidation-noop"
+                    />
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // Wait for initial empty GET so the button starts unscheduled before the remote routine appears.
+      const scheduleButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      await waitFor(() => {
+        expect(getCount).toBe(1);
+      });
+
+      fireEvent.click(scheduleButton);
+      await screen.findByRole("button", {
+        name: "Daily 07:30 briefing scheduled",
+      });
+
+      expect(writeCount).toBe(0);
+      expect(unrelatedFetches).toBe(0);
+      expect(targetFetches).toBe(0);
+      expect(tenantRoutinesFetches).toBe(0);
+      expect(
+        queryClient.getQueryData(roomRoutinesQueryKey(tenantId, roomId)),
+      ).toEqual({
+        items: [activeRoutine],
+        page: { has_more: false },
+      });
+      view.unmount();
+    }
   });
 });

@@ -398,33 +398,39 @@ export function roomDocumentsQueryOptions(
   });
 }
 
+export function fetchAllRoomRoutines(
+  client: Pick<TeamHubClient, "api">,
+  roomId: string,
+) {
+  return collectTeamHubCursorPages(
+    async (page) => {
+      const result = await teamHubData(
+        client.api.GET("/v0/rooms/{roomId}/routines", {
+          params: { path: { roomId }, query: page },
+        }),
+      );
+      const items = Array.isArray(result?.items)
+        ? result.items.filter(
+            (routine): routine is TeamHubRoutine =>
+              Boolean(routine) && typeof routine === "object",
+          )
+        : [];
+      return Array.isArray(result?.items) &&
+        items.length === result.items.length
+        ? result
+        : { ...result, items };
+    },
+    { pageSize: 100 },
+  );
+}
+
 export function roomRoutinesQueryOptions(
   client: TeamHubClient,
   tenantId: string,
   roomId: string,
 ) {
   return queryOptions({
-    queryFn: () =>
-      collectTeamHubCursorPages(
-        async (page) => {
-          const result = await teamHubData(
-            client.api.GET("/v0/rooms/{roomId}/routines", {
-              params: { path: { roomId }, query: page },
-            }),
-          );
-          const items = Array.isArray(result?.items)
-            ? result.items.filter(
-                (routine): routine is TeamHubRoutine =>
-                  Boolean(routine) && typeof routine === "object",
-              )
-            : [];
-          return Array.isArray(result?.items) &&
-            items.length === result.items.length
-            ? result
-            : { ...result, items };
-        },
-        { pageSize: 100 },
-      ),
+    queryFn: () => fetchAllRoomRoutines(client, roomId),
     queryKey: roomRoutinesQueryKey(tenantId, roomId),
     staleTime: 5_000,
   });

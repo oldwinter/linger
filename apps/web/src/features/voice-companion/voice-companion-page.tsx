@@ -38,6 +38,7 @@ import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
   anotherMeQueryKey,
   anotherMeQueryOptions,
+  fetchAllRoomRoutines,
   invalidateRoutineQueries,
   roomRoutinesQueryKey,
   roomRoutinesQueryOptions,
@@ -516,18 +517,19 @@ function VoiceCompanionPageContent({
       if (!runtime || !tenantId || !anotherMeRoomId) {
         throw new Error(t(m.anotherMeUnavailableError));
       }
-      // Recheck existing routines before creating to prevent duplicates.
-      const latest = await queryClient.fetchQuery({
-        ...roomRoutinesQueryOptions(runtime.client, tenantId, anotherMeRoomId),
-        staleTime: 0,
-      });
+      // Perform a fresh post-click paginated fetch instead of queryClient.fetchQuery
+      // so we never coalesce onto an older in-flight GET that started before the click.
+      const latest = await fetchAllRoomRoutines(
+        runtime.client,
+        anotherMeRoomId,
+      );
       const existing = findMorningBriefingRoutine(
         safeArray(latest?.items),
         localizedMorningRoutineName,
       );
       if (existing) {
         if (!existing.enabled) {
-          await teamHubData(
+          const resumed = await teamHubData(
             runtime.client.api.PATCH("/v0/routines/{routineId}", {
               params: { path: { routineId: existing.id } },
               body: {
@@ -540,13 +542,24 @@ function VoiceCompanionPageContent({
               },
             }),
           );
+          return {
+            kind: "updated" as const,
+            roomId: anotherMeRoomId,
+            routineId: resumed?.id || existing.id,
+            tenantId,
+          };
         }
-        return;
+        return {
+          kind: "unchanged" as const,
+          latest,
+          roomId: anotherMeRoomId,
+          tenantId,
+        };
       }
 
       const timezone =
         Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-      await teamHubData(
+      const created = await teamHubData(
         runtime.client.api.POST("/v0/rooms/{roomId}/routines", {
           params: { path: { roomId: anotherMeRoomId } },
           body: {
@@ -562,11 +575,32 @@ function VoiceCompanionPageContent({
           },
         }),
       );
+      return {
+        kind: "updated" as const,
+        roomId: anotherMeRoomId,
+        routineId: created.id,
+        tenantId,
+      };
     },
-    onSuccess: async () => {
-      if (tenantId && anotherMeRoomId) {
-        await invalidateRoutineQueries(queryClient, tenantId, anotherMeRoomId);
+    onSuccess: async (result) => {
+      const roomRoutinesKey = roomRoutinesQueryKey(
+        result.tenantId,
+        result.roomId,
+      );
+      await queryClient.cancelQueries({
+        exact: true,
+        queryKey: roomRoutinesKey,
+      });
+      if (result.kind === "unchanged") {
+        queryClient.setQueryData(roomRoutinesKey, result.latest);
+        return;
       }
+      await invalidateRoutineQueries(
+        queryClient,
+        result.tenantId,
+        result.roomId,
+        result.routineId,
+      );
     },
   });
 
