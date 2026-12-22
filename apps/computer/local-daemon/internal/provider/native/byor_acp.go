@@ -1900,7 +1900,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {
 				now := time.Now()
-				msgID := ""
+				msgID := "usage-step-1"
 				if observedUsed > 0 {
 					msgID = "usage-verified-step-1"
 				}

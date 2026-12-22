@@ -2549,11 +2549,42 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     return undefined;
   });
 
-  pi.on("before_provider_request", (event, ctx) => {
-    // Ignore mid-stream background requests (such as CacheWarmer refreshes) so
-    // they cannot overwrite the active assistant turn's snapshot.
-    if (assistantStreaming) {
+  const stripDisabledStreamingUsageFromPayload = (payload, model) => {
+    if (
+      !isPlainRecord(payload) ||
+      !isStreamingUsageExplicitlyDisabled(model) ||
+      !isPlainRecord(payload.stream_options) ||
+      !Object.prototype.hasOwnProperty.call(
+        payload.stream_options,
+        "include_usage",
+      )
+    ) {
       return undefined;
+    }
+    const restStreamOptions = { ...payload.stream_options };
+    delete restStreamOptions.include_usage;
+    const nextPayload = { ...payload };
+    if (Object.keys(restStreamOptions).length > 0) {
+      nextPayload.stream_options = restStreamOptions;
+    } else {
+      delete nextPayload.stream_options;
+    }
+    return nextPayload;
+  };
+
+  pi.on("before_provider_request", (event, ctx) => {
+    // Strip pre-filled stream_options.include_usage before any early return so
+    // background or mid-stream provider requests on disabled upstreams never
+    // send stream_options upstream.
+    const strippedPayload = stripDisabledStreamingUsageFromPayload(
+      event?.payload,
+      ctx?.model,
+    );
+    // Ignore mid-stream background requests (such as CacheWarmer refreshes) for
+    // KV-cache snapshot tracking so they cannot overwrite the active assistant
+    // turn's snapshot.
+    if (assistantStreaming) {
+      return strippedPayload;
     }
     pendingStreamTimings = undefined;
     pendingStreamUsage = undefined;
@@ -2567,35 +2598,19 @@ export function registerKvCacheTelemetry(pi, options = {}) {
           : undefined,
       model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
     };
-    if (isPlainRecord(event?.payload)) {
-      if (
-        isStreamingUsageExplicitlyDisabled(ctx?.model) &&
-        isPlainRecord(event.payload.stream_options) &&
-        Object.prototype.hasOwnProperty.call(
-          event.payload.stream_options,
-          "include_usage",
-        )
-      ) {
-        const restStreamOptions = { ...event.payload.stream_options };
-        delete restStreamOptions.include_usage;
-        const nextPayload = { ...event.payload };
-        if (Object.keys(restStreamOptions).length > 0) {
-          nextPayload.stream_options = restStreamOptions;
-        } else {
-          delete nextPayload.stream_options;
-        }
-        return nextPayload;
-      }
-      if (
-        shouldInjectLoopbackStreamingUsage(ctx?.model) &&
-        event.payload.stream === true &&
-        event.payload.stream_options === undefined
-      ) {
-        return {
-          ...event.payload,
-          stream_options: { include_usage: true },
-        };
-      }
+    if (strippedPayload !== undefined) {
+      return strippedPayload;
+    }
+    if (
+      isPlainRecord(event?.payload) &&
+      shouldInjectLoopbackStreamingUsage(ctx?.model) &&
+      event.payload.stream === true &&
+      event.payload.stream_options === undefined
+    ) {
+      return {
+        ...event.payload,
+        stream_options: { include_usage: true },
+      };
     }
     return undefined;
   });

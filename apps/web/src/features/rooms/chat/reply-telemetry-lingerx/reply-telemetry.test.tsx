@@ -1470,6 +1470,273 @@ describe("reply-telemetry-lingerx", () => {
       expect(footers).toHaveLength(1);
       expect(footers[0]?.textContent).toContain("210 tok");
     });
+
+    // Regression: a newer output ordinal targeting B paired with an older
+    // usage.updated (ordinal 3 = 100 tok) must NEVER downgrade B from 210 tok
+    // back to 100 tok.
+    const newerOutputWithOlderUsage: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        {
+          event: {
+            output_id: "out-b-redelivered",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
+          },
+          event_ordinal: "6",
+          message_id: newerMsgB.id,
+          message_room_id: "room-1",
+          segment_id: "seg-2",
+        },
+        {
+          event: {
+            cumulative_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            engine: "llama.cpp",
+            final: false,
+            granularity: "delta",
+            is_local: true,
+            last_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            model: "Qwen3-14B",
+            request_count: 1,
+            responded_at_unix_ms: 2200,
+            started_at_unix_ms: 1000,
+            tool_count: 0,
+            tool_error_count: 0,
+            tool_total_ms: 0,
+            type: "usage.updated",
+          },
+          event_ordinal: "3",
+          segment_id: "seg-1",
+        },
+      ];
+
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA, newerMsgB]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{
+            [runSame.id]: newerOutputWithOlderUsage,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+
+    // Regression: a missing-page replay where `messages` omits `newerMsgB`
+    // (only `[persistedMsgA]` is loaded) MUST NOT retract `newerMsgB` or
+    // resurrect `persistedMsgA`.
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{
+            [runSame.id]: newerBatchEvents,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+
+    // Even when a missing-page replay carries no presentation events yet and
+    // only sees persistedMsgA in `messages`, newerMsgB stays bound at 210 tok.
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{}}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+  });
+
+  it("preserves monotonic Run usage (210 tok) when advancing from A to new target B with an older usage snapshot (100 tok)", async () => {
+    const msgA = makeMessage({
+      id: "msg-advance-a",
+      room_seq: 10,
+    });
+    const msgB = makeMessage({
+      id: "msg-advance-b",
+      room_seq: 11,
+    });
+    const runAdv = makeRunStatus({
+      id: "run-status-adv",
+      run_id: "run-adv",
+      status: "completed",
+    });
+
+    // First batch: target A (output ordinal 2) with usage ordinal 5 (210 tok).
+    const view = render(
+      <>
+        <ReplyTelemetryCollector
+          messages={[msgA, msgB]}
+          roomId="room-1"
+          runStatuses={[runAdv]}
+          runtimePresentationEventsByRunStatusId={{
+            [runAdv.id]: [
+              {
+                event: {
+                  output_id: "out-adv-a",
+                  output_kind: "message",
+                  surface: "room_timeline",
+                  type: "presentation.output_created",
+                },
+                event_ordinal: "2",
+                message_id: msgA.id,
+                message_room_id: "room-1",
+                segment_id: "seg-1",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 150,
+                    output: 60,
+                  },
+                  engine: "llama.cpp",
+                  final: true,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 150,
+                    output: 60,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 2,
+                  responded_at_unix_ms: 4000,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "5",
+                segment_id: "seg-2",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgA} />
+        <MessageReplyTelemetrySlot message={msgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+    });
+
+    // Second batch: target advances to B (output ordinal 4), paired with an
+    // older usage snapshot (usage ordinal 3 = 100 tok). Target B must inherit
+    // Run's monotonic 210 tok (never regress to 100 tok) and retract A.
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[msgA, msgB]}
+          roomId="room-1"
+          runStatuses={[runAdv]}
+          runtimePresentationEventsByRunStatusId={{
+            [runAdv.id]: [
+              {
+                event: {
+                  output_id: "out-adv-b",
+                  output_kind: "message",
+                  surface: "room_timeline",
+                  type: "presentation.output_created",
+                },
+                event_ordinal: "4",
+                message_id: msgB.id,
+                message_room_id: "room-1",
+                segment_id: "seg-2",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  engine: "llama.cpp",
+                  final: false,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 1,
+                  responded_at_unix_ms: 2000,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "3",
+                segment_id: "seg-1",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgA} />
+        <MessageReplyTelemetrySlot message={msgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
   });
 
   it("cancels pending 180ms hover open timer when Escape is pressed before the popover opens", () => {

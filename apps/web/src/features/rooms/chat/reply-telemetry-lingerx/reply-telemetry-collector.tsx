@@ -10,6 +10,7 @@ import type {
 
 import {
   hasRenderableReplyTelemetry,
+  mergeReplyTelemetry,
   syncRoomReplyTelemetry,
   type LiveReplyTelemetryEntry,
   type RoomRunTelemetryObservation,
@@ -407,8 +408,38 @@ export function deriveRoomReplyTelemetryObservations(
   }
 
   const messageById = new Map<string, TeamHubMessage>();
+  const persistedTargetByRunId = new Map<
+    string,
+    {
+      readonly messageId: string;
+      readonly roomSeq?: number;
+      readonly telemetry: TeamHubMessageReplyTelemetry;
+    }
+  >();
   for (const message of messages) {
     messageById.set(message.id, message);
+    const persisted = message.reply_telemetry;
+    if (
+      persisted?.run_id &&
+      hasRenderableReplyTelemetry(persisted) &&
+      isEligibleFinalReplyMessage(message)
+    ) {
+      const prev = persistedTargetByRunId.get(persisted.run_id);
+      const isNewer =
+        !prev ||
+        (message.room_seq !== undefined &&
+          (prev.roomSeq === undefined || message.room_seq >= prev.roomSeq)) ||
+        (message.room_seq === undefined && prev.roomSeq === undefined);
+      if (isNewer) {
+        persistedTargetByRunId.set(persisted.run_id, {
+          messageId: message.id,
+          ...(message.room_seq !== undefined
+            ? { roomSeq: message.room_seq }
+            : {}),
+          telemetry: persisted,
+        });
+      }
+    }
   }
 
   const observations: RoomRunTelemetryObservation[] = [];
@@ -416,7 +447,8 @@ export function deriveRoomReplyTelemetryObservations(
   for (const runStatus of runStatuses) {
     const rawRecords =
       runtimePresentationEventsByRunStatusId[runStatus.id] ?? [];
-    if (rawRecords.length === 0) continue;
+    const persistedTarget = persistedTargetByRunId.get(runStatus.run_id);
+    if (rawRecords.length === 0 && !persistedTarget) continue;
 
     const sortedRecords = sortRecordsByOrdinal(rawRecords);
 
@@ -429,16 +461,19 @@ export function deriveRoomReplyTelemetryObservations(
       }
     }
 
-    // Walk presentation outputs in ascending event_ordinal order to find the
-    // Run's globally latest non-continuing conversation message and its exact
-    // output ordinal so older batches can never retract or overwrite newer
-    // targets and newer targets supersede persisted older messages.
+    // Walk presentation outputs in ascending event_ordinal order to track the
+    // Run's globally latest non-continuing conversation message independently
+    // from usage snapshots. Messages absent from the currently loaded page are
+    // NEVER treated as cross-room moves (only an explicit `message_room_id !==
+    // roomId` retracts for another room) so paginated replays cannot retract B.
     const continuingMessageIds = new Set<string>();
     let targetMessageId: string | undefined;
     let targetRoomSeq: number | undefined;
     let latestOutputOrdinal: bigint | undefined;
+    let hasTargetUpdate = false;
     let supersededByOtherRoom = false;
     let targetMarkedContinuing = false;
+    let targetVisibleInMessages = false;
 
     for (const record of sortedRecords) {
       if (record.event.type !== "presentation.output_created") continue;
@@ -459,7 +494,9 @@ export function deriveRoomReplyTelemetryObservations(
           if (targetMessageId === record.message_id) {
             targetMessageId = undefined;
             targetRoomSeq = undefined;
+            targetVisibleInMessages = false;
             targetMarkedContinuing = true;
+            hasTargetUpdate = true;
           }
         }
         continue;
@@ -468,8 +505,10 @@ export function deriveRoomReplyTelemetryObservations(
       if (record.message_room_id && record.message_room_id !== roomId) {
         targetMessageId = undefined;
         targetRoomSeq = undefined;
+        targetVisibleInMessages = false;
         supersededByOtherRoom = true;
         targetMarkedContinuing = false;
+        hasTargetUpdate = true;
         continue;
       }
 
@@ -479,10 +518,18 @@ export function deriveRoomReplyTelemetryObservations(
 
       const candidate = messageById.get(record.message_id);
       if (!candidate) {
-        targetMessageId = undefined;
-        targetRoomSeq = undefined;
-        supersededByOtherRoom = true;
-        targetMarkedContinuing = false;
+        // The output message is in this Room (or unspecified) and simply not
+        // loaded in the current `messages` page. Preserve its messageId as the
+        // target so missing-page replays never retract an established target B
+        // and still suppress any older persisted message A.
+        if (!continuingMessageIds.has(record.message_id)) {
+          targetMessageId = record.message_id;
+          targetRoomSeq = undefined;
+          targetVisibleInMessages = false;
+          supersededByOtherRoom = false;
+          targetMarkedContinuing = false;
+          hasTargetUpdate = true;
+        }
         continue;
       }
       if (candidate.continues) {
@@ -490,7 +537,9 @@ export function deriveRoomReplyTelemetryObservations(
         if (targetMessageId === record.message_id) {
           targetMessageId = undefined;
           targetRoomSeq = undefined;
+          targetVisibleInMessages = false;
           targetMarkedContinuing = true;
+          hasTargetUpdate = true;
         }
         continue;
       }
@@ -500,41 +549,81 @@ export function deriveRoomReplyTelemetryObservations(
       ) {
         targetMessageId = record.message_id;
         targetRoomSeq = candidate.room_seq;
+        targetVisibleInMessages = true;
         supersededByOtherRoom = false;
         targetMarkedContinuing = false;
+        hasTargetUpdate = true;
+      }
+    }
+
+    // Reconcile persisted targets present in the loaded Room messages so an
+    // older stale event batch can never downgrade a persisted higher-seq target.
+    let overriddenByNewerPersistedTarget = false;
+    if (
+      persistedTarget &&
+      !continuingMessageIds.has(persistedTarget.messageId)
+    ) {
+      const persistedOutranksTarget =
+        targetMessageId !== undefined &&
+        targetRoomSeq !== undefined &&
+        persistedTarget.roomSeq !== undefined &&
+        persistedTarget.roomSeq > targetRoomSeq;
+      if (!hasTargetUpdate || persistedOutranksTarget) {
+        if (persistedOutranksTarget) {
+          overriddenByNewerPersistedTarget = true;
+        }
+        targetMessageId = persistedTarget.messageId;
+        targetRoomSeq = persistedTarget.roomSeq;
+        targetVisibleInMessages = true;
+        supersededByOtherRoom = false;
+        targetMarkedContinuing = false;
+        hasTargetUpdate = true;
+      } else if (
+        targetMessageId === persistedTarget.messageId &&
+        targetRoomSeq === undefined &&
+        persistedTarget.roomSeq !== undefined
+      ) {
+        targetRoomSeq = persistedTarget.roomSeq;
+        targetVisibleInMessages = true;
       }
     }
 
     const usageOrdinal = latestUsageRecord
       ? parseEventOrdinal(latestUsageRecord.event_ordinal)
       : undefined;
+    const rawUsageTelemetry =
+      latestUsageRecord && latestUsageRecord.event.type === "usage.updated"
+        ? buildReplyTelemetryFromUsageEvent(latestUsageRecord.event, runStatus)
+        : undefined;
+    // Never downgrade a newer persisted target (e.g. 210 tok) with usage from
+    // an older stale batch (e.g. 100 tok) that only referenced an older seq.
+    const usageTelemetry =
+      overriddenByNewerPersistedTarget &&
+      persistedTarget &&
+      rawUsageTelemetry &&
+      mergeReplyTelemetry(persistedTarget.telemetry, rawUsageTelemetry) ===
+        persistedTarget.telemetry
+        ? undefined
+        : rawUsageTelemetry;
 
     let entry: LiveReplyTelemetryEntry | undefined;
-    if (
-      targetMessageId &&
-      latestUsageRecord &&
-      latestUsageRecord.event.type === "usage.updated"
-    ) {
-      const telemetry = buildReplyTelemetryFromUsageEvent(
-        latestUsageRecord.event,
-        runStatus,
-      );
-      if (telemetry) {
-        entry = {
-          messageId: targetMessageId,
-          roomId,
-          telemetry,
-          ...(usageOrdinal !== undefined ? { eventOrdinal: usageOrdinal } : {}),
-          ...(latestOutputOrdinal !== undefined
-            ? { outputOrdinal: latestOutputOrdinal }
-            : {}),
-          ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
-        };
-      }
+    if (targetMessageId && targetVisibleInMessages && usageTelemetry) {
+      entry = {
+        messageId: targetMessageId,
+        roomId,
+        telemetry: usageTelemetry,
+        ...(usageOrdinal !== undefined ? { eventOrdinal: usageOrdinal } : {}),
+        ...(latestOutputOrdinal !== undefined
+          ? { outputOrdinal: latestOutputOrdinal }
+          : {}),
+        ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+      };
     }
 
     if (
       entry ||
+      usageTelemetry ||
+      hasTargetUpdate ||
       supersededByOtherRoom ||
       targetMarkedContinuing ||
       latestOutputOrdinal !== undefined
@@ -547,7 +636,9 @@ export function deriveRoomReplyTelemetryObservations(
           ? { outputOrdinal: latestOutputOrdinal }
           : {}),
         ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+        ...(hasTargetUpdate ? { hasTargetUpdate: true } : {}),
         ...(usageOrdinal !== undefined ? { usageOrdinal } : {}),
+        ...(usageTelemetry !== undefined ? { usageTelemetry } : {}),
         ...(supersededByOtherRoom ? { supersededByOtherRoom: true } : {}),
         ...(targetMarkedContinuing ? { targetMarkedContinuing: true } : {}),
         ...(entry !== undefined ? { entry } : {}),

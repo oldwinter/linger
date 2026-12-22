@@ -337,13 +337,104 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 		if err := RemoveProxyByokPiProvider(stateDir); err != nil {
 			t.Fatalf("RemoveProxyByokPiProvider: %v", err)
 		}
+		// Switching to subscription mode removes the proxy entry and rebuilds
+		// direct localmodels-byok via SyncLocalPiProfileWithUserHome: it must
+		// retain supportsUsageInStreaming=false for the same real upstream.
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, "", nil, ""); err != nil {
+			t.Fatalf("SyncLocalPiProfileWithUserHome after RemoveProxyByokPiProvider: %v", err)
+		}
+		rebuiltDirectCompat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if got, ok := rebuiltDirectCompat["supportsUsageInStreaming"].(bool); !ok || got {
+			t.Fatalf("subscription-rebuilt direct supportsUsageInStreaming = %#v, want false", rebuiltDirectCompat["supportsUsageInStreaming"])
+		}
+
+		// Even if an intermediate models.json entry omits supportsUsageInStreaming
+		// (nil, not explicitly true), restarting Airlock on the same real upstream
+		// must NOT delete the stored disable bit.
+		rawDoc, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatalf("read models.json before Airlock restart: %v", err)
+		}
+		var omittedParsed map[string]any
+		if err := json.Unmarshal(rawDoc, &omittedParsed); err != nil {
+			t.Fatalf("unmarshal models.json before Airlock restart: %v", err)
+		}
+		omittedProvs := omittedParsed["providers"].(map[string]any)
+		omittedByok := omittedProvs[byokPiProviderID].(map[string]any)
+		omittedModels := omittedByok["models"].([]any)
+		omittedModel := omittedModels[0].(map[string]any)
+		delete(omittedModel["compat"].(map[string]any), "supportsUsageInStreaming")
+		omittedEncoded, err := json.MarshalIndent(omittedParsed, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal models.json before Airlock restart: %v", err)
+		}
+		if err := os.WriteFile(modelsPath, omittedEncoded, 0o600); err != nil {
+			t.Fatalf("write models.json before Airlock restart: %v", err)
+		}
+
 		proxyURL3 := "http://127.0.0.1:41003/p/11112222333344445555666677778888/v1"
 		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL3, "openai-completions"); err != nil {
-			t.Fatalf("WriteByokPiProfile(proxyURL3 after shutdown): %v", err)
+			t.Fatalf("WriteByokPiProfile(proxyURL3 after Airlock restart): %v", err)
 		}
 		p3Compat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
 		if got, ok := p3Compat["supportsUsageInStreaming"].(bool); !ok || got {
-			t.Fatalf("proxyURL3 after RemoveProxyByokPiProvider supportsUsageInStreaming = %#v, want false", p3Compat["supportsUsageInStreaming"])
+			t.Fatalf("proxyURL3 after Airlock restart supportsUsageInStreaming = %#v, want false", p3Compat["supportsUsageInStreaming"])
+		}
+
+		// Only an explicit supportsUsageInStreaming=true on the same upstream
+		// clears the stored disable override.
+		rawDoc, err = os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatalf("read models.json for explicit enable: %v", err)
+		}
+		var enabledParsed map[string]any
+		if err := json.Unmarshal(rawDoc, &enabledParsed); err != nil {
+			t.Fatalf("unmarshal models.json for explicit enable: %v", err)
+		}
+		enabledProvs := enabledParsed["providers"].(map[string]any)
+		enabledByok := enabledProvs[byokPiProviderID].(map[string]any)
+		enabledModels := enabledByok["models"].([]any)
+		enabledModel := enabledModels[0].(map[string]any)
+		enabledModel["compat"].(map[string]any)["supportsUsageInStreaming"] = true
+		enabledEncoded, err := json.MarshalIndent(enabledParsed, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal models.json for explicit enable: %v", err)
+		}
+		if err := os.WriteFile(modelsPath, enabledEncoded, 0o600); err != nil {
+			t.Fatalf("write models.json for explicit enable: %v", err)
+		}
+		proxyURL4 := "http://127.0.0.1:41005/p/22223333444455556666777788889999/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL4, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(proxyURL4 after explicit enable): %v", err)
+		}
+		p4Compat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if _, exists := p4Compat["supportsUsageInStreaming"]; exists {
+			t.Fatalf("proxyURL4 after explicit enable still had supportsUsageInStreaming = %#v, want cleared", p4Compat["supportsUsageInStreaming"])
+		}
+
+		// Re-disable creds upstream before checking isolation against a distinct upstream.
+		rawDoc, err = os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatalf("read models.json to re-disable: %v", err)
+		}
+		var redisableParsed map[string]any
+		if err := json.Unmarshal(rawDoc, &redisableParsed); err != nil {
+			t.Fatalf("unmarshal models.json to re-disable: %v", err)
+		}
+		redisableProvs := redisableParsed["providers"].(map[string]any)
+		redisableByok := redisableProvs[byokPiProviderID].(map[string]any)
+		redisableModels := redisableByok["models"].([]any)
+		redisableModel := redisableModels[0].(map[string]any)
+		redisableModel["compat"].(map[string]any)["supportsUsageInStreaming"] = false
+		redisableEncoded, err := json.MarshalIndent(redisableParsed, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal models.json to re-disable: %v", err)
+		}
+		if err := os.WriteFile(modelsPath, redisableEncoded, 0o600); err != nil {
+			t.Fatalf("write models.json to re-disable: %v", err)
+		}
+		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL4, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(re-disable): %v", err)
 		}
 
 		// Switching to a different real remote upstream must NOT inherit the old upstream's false bit.

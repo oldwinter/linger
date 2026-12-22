@@ -4480,6 +4480,41 @@ it("preserves llama.cpp timings telemetry and injects stream_options.include_usa
     stream_options: { continuous_usage_stats: true },
   });
 
+  // Even mid-stream while assistantStreaming=true (before early return),
+  // before_provider_request must strip pre-filled stream_options.include_usage
+  // without clobbering the active turn's pending KV snapshot.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0 }, localCtx);
+  handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true },
+    },
+    localCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    localCtx,
+  );
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+  });
+  handlers.get("agent_end")!({ type: "agent_end" }, localCtx);
+
   // Timings-only payloads (no AssistantMessage.usage) are preserved without dropping telemetry.
   expect(
     summarizeTurnKvUsage(undefined, {

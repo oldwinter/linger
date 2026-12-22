@@ -21,6 +21,7 @@ const ACP_RUNTIME_TYPES = new Set([
   "dsh",
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
+const USAGE_STEP_MESSAGE_ID_PREFIX = "usage-step-";
 const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
 const CONTEXT_USED_STEP_MESSAGE_ID_PREFIX = "context-used-step-";
 const MIN_CLIENT_DECODE_MS = 50;
@@ -209,6 +210,7 @@ export class RunTimeline {
   #lastMainResponseTranscriptVerified = false;
   #lastMainResponseUsageVerified = false;
   #lastMainResponseContextUsed = false;
+  #lastMainResponseUsageSource: "usage" | "context_used" | undefined;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
   #firstStepGranularity: RuntimeTurnMetricsGranularity | undefined;
@@ -298,21 +300,24 @@ export class RunTimeline {
           ...(reasoning === undefined ? {} : { reasoning }),
         };
         // Strictly distinguish per-step context-window occupancy readings
-        // (`context_used`) from real token consumption so an occupancy reading
-        // (e.g. 8192 context used) is never summed with real step consumption
-        // (e.g. 150 tokens -> must stay 150, never 8342).
-        const isContextUsedOnlyStep =
-          (typeof event.messageId === "string" &&
-            event.messageId.startsWith(CONTEXT_USED_STEP_MESSAGE_ID_PREFIX)) ||
-          (isACPRuntimeType(this.#runtimeType) &&
-            !(
-              typeof event.messageId === "string" &&
-              (event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX) ||
-                event.messageId.startsWith(
-                  USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX,
-                ))
-            ) &&
-            isUsedOnlyUsage(usageRecord));
+        // (`context_used`) from real token consumption using explicit source
+        // provenance (never by guessing from `output === 0`) so real input-only
+        // usage (e.g. 150 input / 0 output) is preserved while pure occupancy
+        // readings (e.g. 8192 context_used) are excluded from consumption sums.
+        const explicitUsageSource: "usage" | "context_used" | undefined =
+          event.usageSource ??
+          (typeof event.messageId === "string"
+            ? event.messageId.startsWith(CONTEXT_USED_STEP_MESSAGE_ID_PREFIX)
+              ? "context_used"
+              : event.messageId.startsWith(USAGE_STEP_MESSAGE_ID_PREFIX) ||
+                  event.messageId.startsWith(
+                    USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX,
+                  ) ||
+                  event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX)
+                ? "usage"
+                : undefined
+            : undefined);
+        const isContextUsedOnlyStep = explicitUsageSource === "context_used";
 
         this.#requestCount += 1;
         if (agent !== MAIN_AGENT) {
@@ -435,7 +440,6 @@ export class RunTimeline {
           event.granularity === "delta" &&
           !hasUnisolatedToolSpan &&
           !isContextUsedOnlyStep &&
-          !isUsedOnlyUsage(usageRecord) &&
           firstItemAt !== undefined &&
           respondedAt - firstItemAt >= MIN_CLIENT_DECODE_MS &&
           output >= MIN_CLIENT_DECODE_OUTPUT_TOKENS
@@ -496,6 +500,7 @@ export class RunTimeline {
               typeof event.messageId === "string" &&
               event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
             this.#lastMainResponseContextUsed = isContextUsedOnlyStep;
+            this.#lastMainResponseUsageSource = explicitUsageSource;
           }
           this.#lastUsage = usageRecord;
           if (trimmedModel) this.#lastModel = trimmedModel;
@@ -590,8 +595,19 @@ export class RunTimeline {
         const kv = parseKVCacheDegradedActivity(event);
         if (!kv) return;
         if (kv.kvHitRatio !== undefined) this.#kvHitRatio = kv.kvHitRatio;
-        if (kv.cumulativeKvHitRatio !== undefined) {
-          this.#cumulativeKvHitRatio = kv.cumulativeKvHitRatio;
+        const mustRecomputeRunWideKvRatio =
+          this.#hasSubAgentRequests || this.#hasRecovered;
+        const cumPromptTokens =
+          this.#cumulativeInput +
+          this.#cumulativeCacheRead +
+          this.#cumulativeCacheWrite;
+        const effectiveCumulativeKvHitRatio = mustRecomputeRunWideKvRatio
+          ? cumPromptTokens > 0
+            ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+            : this.#cumulativeKvHitRatio
+          : kv.cumulativeKvHitRatio;
+        if (effectiveCumulativeKvHitRatio !== undefined) {
+          this.#cumulativeKvHitRatio = effectiveCumulativeKvHitRatio;
         }
         if (kv.kvDegradedReason !== undefined) {
           this.#kvDegradedReason = kv.kvDegradedReason;
@@ -603,9 +619,9 @@ export class RunTimeline {
             ...(kv.kvHitRatio === undefined
               ? {}
               : { kvHitRatio: kv.kvHitRatio }),
-            ...(kv.cumulativeKvHitRatio === undefined
+            ...(effectiveCumulativeKvHitRatio === undefined
               ? {}
-              : { cumulativeKvHitRatio: kv.cumulativeKvHitRatio }),
+              : { cumulativeKvHitRatio: effectiveCumulativeKvHitRatio }),
             ...(kv.kvDegradedReason === undefined
               ? {}
               : { kvDegradedReason: kv.kvDegradedReason }),
@@ -774,9 +790,14 @@ export class RunTimeline {
     }
     if (
       this.#lastMainResponseContextUsed ||
-      this.#lastMainResponseUsageVerified ||
-      isUsedOnlyUsage(this.#lastUsage)
+      this.#lastMainResponseUsageVerified
     ) {
+      return "context_used";
+    }
+    if (this.#lastMainResponseUsageSource === "usage") {
+      return undefined;
+    }
+    if (isUsedOnlyUsage(this.#lastUsage)) {
       return "context_used";
     }
     if (this.#runtimeType && !isACPRuntimeType(this.#runtimeType)) {

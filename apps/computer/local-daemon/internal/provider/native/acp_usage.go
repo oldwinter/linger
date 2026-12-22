@@ -316,7 +316,7 @@ func (t *antigravityTurn) recordPromptUsage(
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case len(scan.Steps) == 0 && scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
-		msgID := ""
+		msgID := "usage-step-1"
 		if observedUsed > 0 {
 			msgID = "usage-verified-step-1"
 		}

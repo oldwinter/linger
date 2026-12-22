@@ -853,6 +853,7 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       granularity: "item",
       model: "cursor-model",
       engine: "cursor",
+      usageSource: "context_used",
       usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
     });
     const mixedRealFirstFinal = mixedRealFirst.takeFinalUsageUpdate();
@@ -869,6 +870,77 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       output: 0,
     });
     expect(mixedRealFirstFinal?.lastUsageSource).toBe("context_used");
+
+    // 10b. Real input-only ACP usage (150 input, 0 output) must NOT be guessed
+    //      as context_used occupancy and dropped from cumulative totals.
+    const realInputOnly = new RunTimeline(logger, "run-acp-input-only", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "gemini",
+    });
+    realInputOnly.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_400,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "usage-step-1",
+      usageSource: "usage",
+      usage: { input: 150, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const realInputOnlyFinal = realInputOnly.takeFinalUsageUpdate();
+    expect(realInputOnlyFinal?.cumulativeUsage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(realInputOnlyFinal?.steps?.[0]?.usage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(realInputOnlyFinal?.lastUsageSource).toBeUndefined();
+
+    // Even when mixed with an explicit context_used reading (8192), only the
+    // explicit context_used step is excluded; real 150-input/0-output survives.
+    const realInputPlusContext = new RunTimeline(
+      logger,
+      "run-acp-input-plus-ctx",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    realInputPlusContext.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_300,
+      granularity: "item",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "context-used-step-1",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    realInputPlusContext.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_400,
+      respondedAtUnixMs: 1_700,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      usage: { input: 150, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const realInputPlusContextFinal =
+      realInputPlusContext.takeFinalUsageUpdate();
+    expect(realInputPlusContextFinal?.cumulativeUsage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
 
     // 11. Empty-turn recovery defers final:true via takePendingUsageUpdate and
     //     recomputes run-wide cache hit ratio (900 / 1000 = 0.9, NOT 0%).
@@ -918,5 +990,73 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       cumulativeKvHitRatio: 0.9,
     });
     expect(postRecoveryFinal?.steps?.[1]?.cumulativeKvHitRatio).toBe(0.9);
+
+    // 12. A post-recovery kv_cache_degraded activity carrying single-turn 60%
+    //     cumulative ratio must NOT overwrite the run-wide 96% cumulative ratio.
+    const degradedRecovery = new RunTimeline(
+      logger,
+      "run-degraded-recovery",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "pi",
+      },
+    );
+    degradedRecovery.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_100,
+      respondedAtUnixMs: 1_800,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      kvHitRatio: 1,
+      cumulativeKvHitRatio: 1,
+      usage: { input: 0, cacheRead: 900, cacheWrite: 0, output: 10 },
+    });
+    degradedRecovery.reopenForRecovery();
+    degradedRecovery.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_000,
+      firstItemAtUnixMs: 2_100,
+      respondedAtUnixMs: 2_800,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      kvHitRatio: 0.6,
+      cumulativeKvHitRatio: 0.6,
+      usage: { input: 40, cacheRead: 60, cacheWrite: 0, output: 50 },
+    });
+    degradedRecovery.observe({
+      type: "activity.started",
+      activityId: "kv-deg-1",
+      kind: "recovery",
+      title: "kv_cache_degraded",
+      content: [
+        {
+          format: "json",
+          content: JSON.stringify({
+            kv_hit_ratio: 0.6,
+            cumulative_kv_hit_ratio: 0.6,
+            kv_degraded_reason: "prefix_shift",
+          }),
+        },
+      ],
+    });
+    const degradedFinal = degradedRecovery.takeFinalUsageUpdate();
+    expect(degradedFinal).toMatchObject({
+      final: true,
+      cumulativeUsage: {
+        input: 40,
+        cacheRead: 960,
+        cacheWrite: 0,
+        output: 60,
+      },
+      kvHitRatio: 0.6,
+      cumulativeKvHitRatio: 0.96,
+      kvDegradedReason: "prefix_shift",
+    });
+    expect(degradedFinal?.steps?.[1]?.cumulativeKvHitRatio).toBe(0.96);
+    expect(degradedFinal?.steps?.[1]?.kvDegradedReason).toBe("prefix_shift");
   });
 });

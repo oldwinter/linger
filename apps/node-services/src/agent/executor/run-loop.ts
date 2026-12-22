@@ -2856,16 +2856,35 @@ export class RunLoop {
     const finalUsage = execution.runTimeline?.takeFinalUsageUpdate();
     if (!finalUsage) return;
     if (execution.runtimeStatusOpening) {
-      execution.runtimeStatus ??= await execution.runtimeStatusOpening;
+      try {
+        execution.runtimeStatus ??= await execution.runtimeStatusOpening;
+      } catch (error) {
+        this.#logger.log("warn", "runtime_status.final_usage_failed", {
+          runId: execution.runId,
+          error,
+        });
+      }
       execution.runtimeStatusOpening = null;
     }
     const status = execution.runtimeStatus;
     if (!status) return;
+    const reconcileRevocation = (error: unknown) =>
+      this.#reconcileRevocation(execution, error);
     try {
-      await status.publish([finalUsage]);
+      await status.publish(
+        [finalUsage],
+        this.#state.reconcileRevokedLocalRun ? reconcileRevocation : undefined,
+      );
     } catch (error) {
-      if (await this.#reconcileRevocation(execution, error)) {
-        return;
+      try {
+        if (await reconcileRevocation(error)) {
+          return;
+        }
+      } catch (reconcileError) {
+        this.#logger.log("warn", "runtime_status.revocation_reconcile_failed", {
+          runId: execution.runId,
+          error: reconcileError,
+        });
       }
       this.#logger.log("warn", "runtime_status.final_usage_failed", {
         runId: execution.runId,
