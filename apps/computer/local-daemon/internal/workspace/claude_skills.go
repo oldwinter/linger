@@ -61,6 +61,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 				continue
 			}
 			if err != nil {
+				if isPermissionError(err) {
+					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				}
 				return err
 			}
 			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
@@ -68,6 +71,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
+				if isPermissionError(err) {
+					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				}
 				return err
 			}
 			meta, ok := parseSkillFrontmatter(raw)
@@ -76,6 +82,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			}
 			canonical, err := filepath.EvalSymlinks(path)
 			if err != nil {
+				if isPermissionError(err) {
+					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				}
 				return err
 			}
 			if seen[canonical] {

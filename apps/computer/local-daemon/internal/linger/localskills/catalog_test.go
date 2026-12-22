@@ -832,4 +832,40 @@ func TestCatalogScanClassifiesAndSanitizesPermissionErrorsWithoutPathLeak(t *tes
 		t.Cleanup(func() { _ = os.Chmod(claudeDir, 0o700) })
 		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "claude", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
 	})
+
+	t.Run("unreadable_claude_child_skill_dir", func(t *testing.T) {
+		home := t.TempDir()
+		childDir := filepath.Join(home, ".claude", "skills", "child")
+		writeSkillFile(t, filepath.Join(childDir, "SKILL.md"), "---\nname: child\ndescription: Child skill\n---\n", 0o600)
+		if err := os.Chmod(childDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(childDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "claude", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
+
+	t.Run("unreadable_codex_plugin_cache_org_dir", func(t *testing.T) {
+		home := t.TempDir()
+		orgDir := filepath.Join(home, ".codex", "plugins", "cache", "company")
+		writeSkillFile(t, filepath.Join(orgDir, "addon", "v1", "skills", "plug-skill", "SKILL.md"),
+			"---\nname: plug-skill\ndescription: Plugin skill\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+			"[plugins.\"addon@company\"]\nenabled = true\n", 0o600)
+		if err := os.Chmod(orgDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(orgDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "codex", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
+
+	t.Run("unreadable_cursor_child_skill_dir", func(t *testing.T) {
+		home := t.TempDir()
+		childDir := filepath.Join(home, ".cursor", "skills", "child")
+		writeSkillFile(t, filepath.Join(childDir, "SKILL.md"), "---\nname: child\ndescription: Child skill\n---\n", 0o600)
+		if err := os.Chmod(childDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(childDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "cursor", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
 }

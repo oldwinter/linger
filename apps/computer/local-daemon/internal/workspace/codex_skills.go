@@ -304,7 +304,12 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 
 	var canonicalPluginsCache string
 	if sharedHome != "" {
-		if resolved, err := filepath.EvalSymlinks(filepath.Join(sharedHome, "plugins", "cache")); err == nil {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(sharedHome, "plugins", "cache"))
+		if err != nil {
+			if isPermissionError(err) {
+				return codexSkillCatalog{}, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+			}
+		} else {
 			canonicalPluginsCache = filepath.Clean(resolved)
 		}
 	}
@@ -317,6 +322,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		if canonicalPluginsCache != "" {
 			resolvedPluginDir, resolveErr := filepath.EvalSymlinks(pluginDir)
 			if resolveErr != nil {
+				if isPermissionError(resolveErr) {
+					return codexSkillCatalog{}, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, resolveErr)
+				}
 				continue
 			}
 			if !isWithinAnyCanonicalRoot([]string{canonicalPluginsCache}, filepath.Clean(resolvedPluginDir)) {
@@ -352,6 +360,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			if canonicalPluginsCache != "" {
 				resolvedSkillsDir, err := filepath.EvalSymlinks(candidateSkillsDir)
 				if err != nil {
+					if isPermissionError(err) {
+						return codexSkillCatalog{}, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+					}
 					break
 				}
 				resolvedSkillsDir = filepath.Clean(resolvedSkillsDir)
@@ -373,11 +384,20 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 	for _, root := range roots {
 		resolved, err := filepath.EvalSymlinks(root.dir)
 		if err != nil {
+			if isPermissionError(err) {
+				return codexSkillCatalog{}, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+			}
 			continue
 		}
 		resolved = filepath.Clean(resolved)
 		info, err := os.Stat(resolved)
-		if err != nil || !info.IsDir() {
+		if err != nil {
+			if isPermissionError(err) {
+				return codexSkillCatalog{}, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+			}
+			continue
+		}
+		if !info.IsDir() {
 			continue
 		}
 		if !seenAllowedRoot[resolved] {
@@ -389,6 +409,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 	var (
 		allDiscovered       []*codexDiscoveredSkill
 		unprojectedByPath   = make(map[string]*codexUnprojectedManifest)
+		dirAliasEdges       = make(map[string][]string)
 		unsafeSubtreeDirs   []string
 		duplicateCount      int
 		skippedInvalidCount int
@@ -583,16 +604,40 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 			canonicalDir, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
+				if isPermissionError(err) {
+					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				}
 				skippedInvalidCount++
 				continue
 			}
 			canonicalDir = filepath.Clean(canonicalDir)
 			dirInfo, err := os.Stat(canonicalDir)
-			if err != nil || !dirInfo.IsDir() {
+			if err != nil {
+				if isPermissionError(err) {
+					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				}
+				skippedInvalidCount++
+				continue
+			}
+			if !dirInfo.IsDir() {
 				skippedInvalidCount++
 				continue
 			}
 			dirFold := strings.ToLower(canonicalDir)
+			withinAllowed := isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) || seenAllowedRoot[canonicalDir]
+			if !withinAllowed {
+				skippedInvalidCount++
+				recordUnsafeDir(currentCanonicalDir, root.isNativeRoot, "symlink resolves outside allowed Skill roots")
+				continue
+			}
+			// Preserve every safe directory symlink edge in the projection
+			// reachability graph BEFORE cycle/visited skips so already-visited
+			// sibling subtrees reachable through a projected directory symlink
+			// remain tracked for suppression, unsafe-subtree fail-closed checks,
+			// and SkillDigest accounting.
+			if entryInfo.Mode()&os.ModeSymlink != 0 {
+				dirAliasEdges[currentCanonicalDir] = appendUniquePath(dirAliasEdges[currentCanonicalDir], canonicalDir)
+			}
 			if hasVisitedDir(activeAncestors, dirFold, dirInfo) {
 				// Self-root or ancestor symlink cycle back to an active directory.
 				skippedInvalidCount++
@@ -601,12 +646,6 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			if !root.isNativeRoot && seenAllowedRoot[canonicalDir] {
 				// Non-native root pointing back to another already-scanned Skill root.
 				skippedInvalidCount++
-				continue
-			}
-			withinAllowed := isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) || (root.isNativeRoot && seenAllowedRoot[canonicalDir])
-			if !withinAllowed {
-				skippedInvalidCount++
-				recordUnsafeDir(currentCanonicalDir, root.isNativeRoot, "symlink resolves outside allowed Skill roots")
 				continue
 			}
 
@@ -769,15 +808,11 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		projectedEnabled[i] = orderedEnabled[i].skill
 		projectedDirs = append(projectedDirs, filepath.Dir(orderedEnabled[i].skill.Path))
 	}
+	reachableProjectedRoots := computeReachableDirRoots(projectedDirs, dirAliasEdges)
 	if nativeVisibilityErr == nil && len(unsafeSubtreeDirs) > 0 {
 		for _, unsafeDir := range unsafeSubtreeDirs {
-			for _, projectedDir := range projectedDirs {
-				if isWithinOrEqualCanonicalRoot(projectedDir, unsafeDir) {
-					nativeVisibilityErr = fmt.Errorf("%w: projected Skill subtree contains unsafe symlink or exceeds walk depth", ErrCodexNativeVisibilityUnsafe)
-					break
-				}
-			}
-			if nativeVisibilityErr != nil {
+			if isReachableFromDirRoots(reachableProjectedRoots, unsafeDir) {
+				nativeVisibilityErr = fmt.Errorf("%w: projected Skill subtree contains unsafe symlink or exceeds walk depth", ErrCodexNativeVisibilityUnsafe)
 				break
 			}
 		}
@@ -802,21 +837,13 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		suppressedDuplicates[i] = rec.skill
 	}
 
-	// Collect all native-visible or projected-subtree unprojected manifests
-	// (e.g., >64 KiB or invalid frontmatter SKILL.md) so they receive exact
-	// path disable rules in config.toml and contribute to SkillDigest (P1-1).
+	// Collect all native-visible or projected-reachable unprojected manifests
+	// (including those reachable via same-root directory symlink alias edges)
+	// so they receive exact path disable rules in config.toml and contribute
+	// to SkillDigest.
 	var unprojectedSuppressed []codexUnprojectedManifest
 	for _, unproj := range unprojectedByPath {
-		visible := unproj.nativeVisible
-		if !visible {
-			for _, projectedDir := range projectedDirs {
-				if isWithinOrEqualCanonicalRoot(projectedDir, unproj.canonicalDir) {
-					visible = true
-					break
-				}
-			}
-		}
-		if !visible {
+		if !unproj.nativeVisible && !isReachableFromDirRoots(reachableProjectedRoots, unproj.canonicalDir) {
 			continue
 		}
 		unprojectedSuppressed = append(unprojectedSuppressed, *unproj)
@@ -880,6 +907,52 @@ func isWithinOrEqualCanonicalRoot(root, target string) bool {
 		return false
 	}
 	return rel != ".." && !filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func isPermissionError(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrPermission) || os.IsPermission(err))
+}
+
+// computeReachableDirRoots expands startDirs across normal directory containment
+// and recorded safe symlink alias edges using cycle-safe BFS.
+func computeReachableDirRoots(startDirs []string, aliasEdges map[string][]string) []string {
+	if len(startDirs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(startDirs))
+	queue := make([]string, 0, len(startDirs))
+	for _, dir := range startDirs {
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		queue = append(queue, dir)
+	}
+	for head := 0; head < len(queue); head++ {
+		current := queue[head]
+		for edgeParent, targets := range aliasEdges {
+			if !isWithinOrEqualCanonicalRoot(current, edgeParent) {
+				continue
+			}
+			for _, target := range targets {
+				if target == "" || seen[target] {
+					continue
+				}
+				seen[target] = true
+				queue = append(queue, target)
+			}
+		}
+	}
+	return queue
+}
+
+func isReachableFromDirRoots(roots []string, targetDir string) bool {
+	for _, root := range roots {
+		if isWithinOrEqualCanonicalRoot(root, targetDir) {
+			return true
+		}
+	}
+	return false
 }
 
 func compareCodexDiscoveredSkill(a, b codexDiscoveredSkill) int {

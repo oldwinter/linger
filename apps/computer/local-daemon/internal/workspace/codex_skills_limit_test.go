@@ -2645,3 +2645,199 @@ func TestSyncClaudeSkillsEnforcesBoundedPlatformAndBatchedCleanup(t *testing.T) 
 		}
 	})
 }
+
+func TestCodexSkillProjectedAliasReachabilitySuppressesOversizedAndTracksDigest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same_root_sibling_alias_200_70000_70001_200_and_missing", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		codexSkills := filepath.Join(shared, "skills")
+
+		// 255 regular skills + parent (256th projected) + sibling collection/dup
+		// reached via parent/collection -> ../collection. Because "collection"
+		// sorts before "parent", walkDir visits collection first; the alias edge
+		// parent -> collection MUST still be preserved in the reachability graph.
+		for i := 1; i <= 255; i++ {
+			name := fmt.Sprintf("skill-%03d", i)
+			writeSyntheticCodexSkill(t, filepath.Join(codexSkills, name), name, "Codex skill")
+		}
+		parentDir := writeSyntheticCodexSkill(t, filepath.Join(codexSkills, "parent"), "parent", "Parent skill with alias")
+		collectionDir := filepath.Join(codexSkills, "collection")
+		dupDir := filepath.Join(collectionDir, "dup")
+		if err := os.MkdirAll(dupDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(collectionDir, filepath.Join(parentDir, "collection")); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := "[[skills.config]]\nname = \"codex:dup\"\nenabled = false\n"
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dupManifest := filepath.Join(dupDir, "SKILL.md")
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+		// Stage 0: dup/SKILL.md absent.
+		projMissing, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(missing) failed: %v", err)
+		}
+		if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 256 {
+			t.Fatalf("stage missing links = %d, want 256", sum.LinkCount)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			enabled := 0
+			for _, s := range cliSkills {
+				if s.Enabled {
+					enabled++
+				}
+			}
+			if enabled != 256 {
+				t.Fatalf("stage missing real Codex enabled = %d, want 256", enabled)
+			}
+		}
+
+		verifyDupDisabled := func(stage string) CodexProjection {
+			t.Helper()
+			proj, prepErr := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+			if prepErr != nil {
+				t.Fatalf("PrepareCodexHome(%s) failed: %v", stage, prepErr)
+			}
+			if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 256 {
+				t.Fatalf("stage %s links = %d, want 256", stage, sum.LinkCount)
+			}
+			rules := decodeProjectedSkillConfigs(t, target)
+			if !hasDisabledPathRule(rules, dupManifest) {
+				t.Fatalf("stage %s missing exact path disable rule for %s: %+v", stage, dupManifest, rules)
+			}
+			if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+				enabled := 0
+				sawDup := false
+				for _, s := range cliSkills {
+					if s.Name == "dup" {
+						sawDup = true
+						if s.Enabled {
+							t.Fatalf("stage %s: real Codex CLI leaked dup as enabled via alias: %+v", stage, s)
+						}
+					}
+					if s.Enabled {
+						enabled++
+					}
+				}
+				if !sawDup || enabled != 256 {
+					t.Fatalf("stage %s: real Codex CLI sawDup=%v enabled=%d, want true/256", stage, sawDup, enabled)
+				}
+			}
+			return proj
+		}
+
+		smallBody := "---\nname: dup\ndescription: Small alias dup\n---\n" + strings.Repeat("a", 150) + "\n"
+		large70000 := "---\nname: dup\ndescription: Oversized alias dup\n---\n" + strings.Repeat("b", 69948) + "\n"
+		large70001 := large70000 + "c"
+
+		// Stage 1: 200 B.
+		if err := os.WriteFile(dupManifest, []byte(smallBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj200 := verifyDupDisabled("200B_initial")
+		if proj200.SkillDigest == projMissing.SkillDigest {
+			t.Fatalf("SkillDigest at 200B equaled missing state: %q", proj200.SkillDigest)
+		}
+
+		// Stage 2: 70000 B (>64 KiB).
+		if err := os.WriteFile(dupManifest, []byte(large70000), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj70000 := verifyDupDisabled("70000B")
+		if proj70000.SkillDigest == projMissing.SkillDigest || proj70000.SkillDigest == proj200.SkillDigest {
+			t.Fatalf("SkillDigest at 70000B collided with missing/200B: 70000=%q missing=%q 200=%q",
+				proj70000.SkillDigest, projMissing.SkillDigest, proj200.SkillDigest)
+		}
+
+		// Stage 3: 70001 B (>64 KiB with identical first 64 KiB, +1 byte).
+		if err := os.WriteFile(dupManifest, []byte(large70001), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj70001 := verifyDupDisabled("70001B")
+		if proj70001.SkillDigest == projMissing.SkillDigest ||
+			proj70001.SkillDigest == proj200.SkillDigest ||
+			proj70001.SkillDigest == proj70000.SkillDigest {
+			t.Fatalf("SkillDigest at 70001B collided: 70001=%q 70000=%q 200=%q missing=%q",
+				proj70001.SkillDigest, proj70000.SkillDigest, proj200.SkillDigest, projMissing.SkillDigest)
+		}
+
+		// Stage 4: Shrink back to 200 B -> exact recovery of SkillDigest.
+		if err := os.WriteFile(dupManifest, []byte(smallBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj200Recovered := verifyDupDisabled("200B_recovered")
+		if proj200Recovered.SkillDigest != proj200.SkillDigest {
+			t.Fatalf("SkillDigest after shrinking back to 200B = %q, want %q", proj200Recovered.SkillDigest, proj200.SkillDigest)
+		}
+	})
+
+	t.Run("alias_to_sibling_containing_escaping_symlink_fails_closed", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		outside := t.TempDir()
+		codexSkills := filepath.Join(shared, "skills")
+
+		parentDir := writeSyntheticCodexSkill(t, filepath.Join(codexSkills, "parent"), "parent", "Parent skill")
+		collectionDir := filepath.Join(codexSkills, "collection")
+		if err := os.MkdirAll(collectionDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outsideSkill := writeSyntheticCodexSkill(t, filepath.Join(outside, "evil"), "evil", "Escaped skill")
+		if err := createTestDirectoryLink(outsideSkill, filepath.Join(collectionDir, "escaped")); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(collectionDir, filepath.Join(parentDir, "collection")); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{})); !errors.Is(err, ErrCodexNativeVisibilityUnsafe) {
+			t.Fatalf("PrepareCodexHome with escaping symlink reachable via sibling alias err = %v, want ErrCodexNativeVisibilityUnsafe", err)
+		}
+	})
+}
+
+func TestCodexSkillUnreadablePluginCacheOrgDirReturnsUnreadableError(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 000 does not block owner reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX 000 directory permissions")
+	}
+
+	user := t.TempDir()
+	shared := filepath.Join(user, ".codex")
+	target := filepath.Join(user, "context")
+	orgDir := filepath.Join(shared, "plugins", "cache", "company")
+	writeSyntheticCodexSkill(t, filepath.Join(orgDir, "addon", "v1", "skills", "plug-skill"), "plug-skill", "Plugin skill")
+	if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte("[plugins.\"addon@company\"]\nenabled = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(orgDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(orgDir, 0o700)
+	})
+
+	if _, err := DiscoverCodexSkills(shared, user); !errors.Is(err, ErrSkillDirectoryUnreadable) {
+		t.Fatalf("DiscoverCodexSkills(chmod 000 plugins/cache/company) err = %v, want ErrSkillDirectoryUnreadable", err)
+	}
+	if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{})); !errors.Is(err, ErrSkillDirectoryUnreadable) {
+		t.Fatalf("PrepareCodexHome(chmod 000 plugins/cache/company) err = %v, want ErrSkillDirectoryUnreadable", err)
+	}
+}
