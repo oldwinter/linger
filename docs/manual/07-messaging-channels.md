@@ -1,20 +1,23 @@
 # 外部个人 IM 通道
 
-LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进行双向私聊。所有通道都遵循单人认主、出站发送前授权检查、Air-Gapped Mode 硬阻断和 Network Activity 脱敏记录。
+LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进行双向私聊。本页详细说明 7 种纯出站配置型通道；它们与桌面端集成的 **WeChat（微信）**、**macOS iMessage** 共同构成 LingerX 的 **9 大外部个人 IM 渠道**（完整总览另见 [05 · 外部个人 IM 渠道](./05-terminal-and-power-features.md#外部个人-im-渠道9-大通道融入-another-me-旁聊树)）。所有通道都遵循单人认主、出站发送前授权检查、Air-Gapped Mode 硬阻断和 Network Activity 脱敏记录。
 
 ## 支持的通道
 
-| 通道        | 接入模式                         | 首次配置凭据                   |
-| ----------- | -------------------------------- | ------------------------------ |
-| Telegram    | Bot API 纯出站长轮询             | BotFather Bot Token            |
-| Discord     | Gateway + REST 纯出站            | Bot Token 和必要 Intent        |
-| 飞书 / Lark | 长连接 + REST                    | App ID、App Secret 和区域      |
-| Slack       | Socket Mode + Web API            | App-Level Token 和 Bot Token   |
-| 钉钉        | Stream + REST                    | Client ID 和 Client Secret     |
-| Matrix      | Client-Server API `/sync` 长轮询 | Homeserver URL 和 Access Token |
-| Mattermost  | API v4 + WebSocket               | Server URL 和 Bot Access Token |
+| 通道        | 接入模式                         | 首次配置凭据                                      |
+| ----------- | -------------------------------- | ------------------------------------------------- |
+| Telegram    | Bot API 纯出站长轮询             | BotFather Bot Token                               |
+| Discord     | Gateway + REST 纯出站            | Bot Token 和必要 Intent（Message Content）        |
+| 飞书 / Lark | 长连接 + REST                    | App ID、App Secret 和区域（`feishu.cn`/`lark`）   |
+| Slack       | Socket Mode + Web API            | App-Level Token（`xapp-`）和 Bot Token（`xoxb-`） |
+| 钉钉        | Stream + REST                    | Client ID、Client Secret 与可选 Card Template ID  |
+| Matrix      | Client-Server API `/sync` 长轮询 | Homeserver URL 和 Access Token                    |
+| Mattermost  | API v4 + WebSocket               | Server URL 和 Bot Access Token                    |
 
-进入 **Settings › Channels**，打开对应通道的 3 步配置向导。连接测试只使用本地 Mock 或用户明确提供的服务器地址，不会把凭据写入浏览器持久化状态。凭据在 TeamHub 由 secretbox 加密保存。
+进入 **Settings › 设备与渠道 › 渠道（Channels）**（`/t/:tenantId/settings/channels`），打开对应通道的 3 步配置向导。连接测试只使用本地 Mock 或用户明确提供的服务器地址，不会把凭据写入浏览器持久化状态。凭据在 TeamHub 由 secretbox 加密保存，保存后不再明文回显。
+
+> [!NOTE]
+> **左侧栏集成位置**：左侧栏不再单列独立的「渠道」大分区。完成配对后，全部 9 个外部渠道都会统一呈现在 **Another Me** 节点下的旁聊树中，以离线品牌微标区分并与普通旁聊按最近活跃度混排（子项超过 4 项时，已断开且零未读的历史渠道会自动折叠为「历史渠道」）；进入渠道对话后，顶栏展示返回 Another Me 主对话的面包屑与 **渠道设置** 快捷入口。
 
 ## 六位配对码和单人认主
 
@@ -24,14 +27,15 @@ LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进�
 
 ## Matrix 和 Mattermost 自托管地址
 
-默认只接受 HTTPS 公网地址。启用 **允许私网/局域网自托管地址** 后，Matrix 可以使用 HTTP 内网地址，Mattermost 的 WebSocket 也会使用 `ws://`。无论开关状态如何，以下地址始终被拒绝：
+- **默认策略（关闭私网开关）**：只接受公网 `https://` 地址（Mattermost WebSocket 使用 `wss://`），自动拒绝 `localhost`、回环、RFC1918 私网、链路本地、CGNAT、ULA 以及 `.local` / `.internal` 地址。
+- **启用「允许私网/局域网自托管地址」后**：允许连接你所控制的可信私网或本地自托管实例，Matrix 可使用 `http://` 内网地址，Mattermost 也会相应允许 `http://` 与 `ws://`。
+- **无论开关状态如何，以下地址始终被硬拒绝**：
+  - 云元数据端点（如 `169.254.169.254`、`169.254.170.2`、`fd00:ec2::254` 及云元数据主机名）
+  - 非法主机语法与被禁止的特殊地址段
+  - 非 `http`、`https`、`ws` 或 `wss` 协议
+  - 包含 `user:pass@` 凭据的 URL
 
-- `localhost`、回环、RFC1918、链路本地、CGNAT 和 ULA 地址
-- `.local`、`.internal` 和云元数据地址
-- 非 HTTP、HTTPS、WS 或 WSS scheme
-- 包含 `user:pass@` 的 URL
-
-请求使用手动重定向模式，并在发送前校验主机和解析出的地址。建议为自托管服务使用专用域名和 TLS，限制服务端访问范围，避免把私网开关用于不受信任的地址。
+请求使用手动重定向模式，并在 DNS 解析及建连阶段重复校验实际拨号地址以防 DNS 重绑定。建议为自托管服务使用专用域名和 TLS，限制服务端访问范围，仅在可信局域网开启私网开关。
 
 ## 纯本地飞行模式和网络透明度
 
