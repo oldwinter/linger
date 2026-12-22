@@ -159,6 +159,11 @@ type pendingCrashRestart struct {
 	// (legacy attempts have no backend worker; their attempt cleanup
 	// closes it so reservation waiters never hang).
 	workerDoneOnce sync.Once
+	// expectGen/expectExited are the immutable original-load binding
+	// captured at backend admission (via the binding slot), carried into
+	// retention and corrective drain without ever being recaptured.
+	expectGen    uint64
+	expectExited chan struct{}
 	// attemptStamp is the policy-clock timestamp charged at Phase 4, used
 	// to uncharge a stale-admission-deferred attempt.
 	attemptStamp time.Time
@@ -1704,10 +1709,9 @@ type backendLoadOptions struct {
 	workerDone        chan struct{}
 	workerDoneClose   func()
 	workerReservation *loadReservation
-	// expectGen/expectExited carry the ORIGINAL load's process generation
-	// and child exit channel into corrective drain binding.
-	expectGen    uint64
-	expectExited chan struct{}
+	// bindingSlot, when set, holds the immutable (gen, exited, done)
+	// captured at backend admission for corrective drain binding.
+	bindingSlot *asyncLoadBindingSlot
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome
@@ -1902,12 +1906,13 @@ func (l *Library) runCrashAutoRestartAttempt(
 	retained := false
 	if backend, _ := l.backendForModelLoad(modelID); backend != nil {
 		if checker, ok := backend.(interface{ PendingAsyncLoad(string) bool }); ok && checker.PendingAsyncLoad(modelID) {
-			var handoffGen uint64
-			var handoffExited chan struct{}
-			if genBackend, ok := backend.(interface {
-				ProcessGenerationAndExited() (uint64, chan struct{})
-			}); ok {
-				handoffGen, handoffExited = genBackend.ProcessGenerationAndExited()
+			handoffGen, handoffExited := pending.expectGen, pending.expectExited
+			if handoffGen == 0 {
+				if genBackend, ok := backend.(interface {
+					ProcessGenerationAndExited() (uint64, chan struct{})
+				}); ok {
+					handoffGen, handoffExited = genBackend.ProcessGenerationAndExited()
+				}
 			}
 			l.wg.Add(1)
 			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen, handoffGen, handoffExited)
@@ -1993,26 +1998,25 @@ func (l *Library) executeCrashAutoRestartLoad(
 		if admission == crashAdmitStale {
 			return crashAttemptOutcome{code: CodeModelBusy, err: &LocalModelLoadError{Code: CodeModelBusy, ModelID: modelID}, deferUntilFresh: true, deferUncharge: true}
 		}
-		// Binding (gen, exited) is resolved inside the drain from the
-		// backend's async operation record — capturing it here, before
-		// LoadModel's ensure-restart, would bind to the dead process.
-		var expectGen uint64
-		var expectExited chan struct{}
+		// The binding slot captures the immutable (gen, exited, done)
+		// handle at backend admission inside LoadModel (after ensure),
+		// immune to later replacement overwrites.
+		bindingSlot := &asyncLoadBindingSlot{}
+		boundCtx := context.WithValue(attemptCtx, asyncBindingCtxKey{}, bindingSlot)
 		refusal, answered := l.runBackendLoadActionWithOptions(
-			attemptCtx,
+			boundCtx,
 			modelID,
 			backend,
 			engine,
 			time.Now().Add(l.actionTimeout),
 			backendLoadOptions{
 				autoRestart:       true,
-				attemptCtx:        attemptCtx,
+				attemptCtx:        boundCtx,
 				fenceLocked:       fenceLocked,
 				workerDone:        pending.workerDone,
 				workerDoneClose:   pending.closeWorkerDone,
 				workerReservation: pending.reservation,
-				expectGen:         expectGen,
-				expectExited:      expectExited,
+				bindingSlot:       bindingSlot,
 			},
 		)
 		// The worker goroutine owns the reservation through reconciliation:
@@ -2021,6 +2025,10 @@ func (l *Library) executeCrashAutoRestartLoad(
 		// attempt context was cancelled underneath it.
 		if pending.workerDone != nil {
 			<-pending.workerDone
+		}
+		if bindingSlot.gen != 0 {
+			pending.expectGen = bindingSlot.gen
+			pending.expectExited = bindingSlot.exited
 		}
 		if attemptCtx.Err() != nil {
 			return cancelled(attemptCtx.Err())

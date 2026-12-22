@@ -2845,28 +2845,12 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		defer l.mu.Unlock()
 		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
 	}
-	// Corrective cleanup stays bound to the ORIGINAL load's captured
-	// (generation, exited) carried in by the caller — never recaptured
-	// here, so a Stop()+Start() landing between handoff and drain polls
-	// ends cleanup instead of POSTing against the replacement. Callers
-	// that did not capture at handoff (goroutine fence path) resolve the
-	// binding from the backend's pending/last async operation record.
-	if expectGen == 0 {
-		if bindingBackend, ok := backend.(interface {
-			AsyncLoadBinding(modelID string) (uint64, chan struct{}, bool)
-		}); ok {
-			if gen, exited, found := bindingBackend.AsyncLoadBinding(modelID); found {
-				expectGen, expectExited = gen, exited
-			}
-		}
-	}
-	if expectGen == 0 {
-		if genBackend, ok := backend.(interface {
-			ProcessGenerationAndExited() (uint64, chan struct{})
-		}); ok {
-			expectGen, expectExited = genBackend.ProcessGenerationAndExited()
-		}
-	}
+	// Corrective cleanup stays bound to the ORIGINAL load's immutable
+	// (generation, exited) captured at admission and carried in by the
+	// caller — never resolved or recaptured here, so a replacement
+	// generation's async operation overwriting backend records can never
+	// rebind this drain. A zero expectGen (non-202 synchronous loads)
+	// disables generation fencing for this drain.
 	genStale := func() bool {
 		if expectGen == 0 {
 			return false
@@ -3066,7 +3050,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 			allowed := opts.fenceLocked()
 			l.mu.Unlock()
 			if !allowed {
-				l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, opts.expectGen, opts.expectExited)
+				func() {
+					var drainGen uint64
+					var drainExited chan struct{}
+					if opts.bindingSlot != nil {
+						drainGen, drainExited = opts.bindingSlot.gen, opts.bindingSlot.exited
+					}
+					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited)
+				}()
 				fenced := crashRestartFencedRefusal
 				answer.give(&fenced)
 				return

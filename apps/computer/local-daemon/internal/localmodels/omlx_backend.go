@@ -505,6 +505,28 @@ var (
 	errOMLXGenerationChanged = errors.New("omlx process generation changed")
 )
 
+// asyncBindingCtxKey carries the caller's binding slot in LoadModel ctx.
+type asyncBindingCtxKey struct{}
+
+// asyncLoadBindingSlot receives the immutable (generation, exited, done)
+// operation handle captured at admission, written by the LoadModel call
+// itself before it returns — later replacements can never overwrite it.
+type asyncLoadBindingSlot struct {
+	gen    uint64
+	exited chan struct{}
+	done   chan struct{}
+}
+
+func asyncBindingSlotFromCtx(ctx context.Context) *asyncLoadBindingSlot {
+	if ctx == nil {
+		return nil
+	}
+	if slot, ok := ctx.Value(asyncBindingCtxKey{}).(*asyncLoadBindingSlot); ok {
+		return slot
+	}
+	return nil
+}
+
 // omlxAsyncLoadOp tracks one accepted async (HTTP 202) load operation.
 type omlxAsyncLoadOp struct {
 	served string
@@ -514,6 +536,9 @@ type omlxAsyncLoadOp struct {
 	// exited is the child process exit channel captured at accept time;
 	// unexpected child exit settles the operation immediately.
 	exited chan struct{}
+	// slot, when set, receives this operation's immutable binding at
+	// admission/accept time (written by the admitting goroutine only).
+	slot *asyncLoadBindingSlot
 }
 
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
@@ -1080,21 +1105,29 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // model BEFORE any POST is issued. If an operation is already admitted, it
 // returns that operation with joined=true and the caller must not POST a
 // second load; it joins the existing operation instead.
-func (b *OMLXBackend) admitAsyncLoad(served string) (*omlxAsyncLoadOp, bool) {
+func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxAsyncLoadOp, bool) {
 	wireID := normalizeOMLXWireModelID(served)
 	if wireID == "" {
 		wireID = served
 	}
+	slot := asyncBindingSlotFromCtx(ctx)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.asyncLoads == nil {
 		b.asyncLoads = make(map[string]*omlxAsyncLoadOp)
 	}
 	if op, ok := b.asyncLoads[wireID]; ok {
+		if slot != nil {
+			slot.gen, slot.exited, slot.done = op.gen, op.exited, op.done
+			op.slot = slot
+		}
 		return op, true
 	}
-	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{}), gen: b.processGeneration}
+	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{}), gen: b.processGeneration, slot: slot}
 	b.asyncLoads[wireID] = op
+	if slot != nil {
+		slot.gen, slot.done = op.gen, op.done
+	}
 	return op, false
 }
 
@@ -1106,6 +1139,11 @@ func (b *OMLXBackend) acceptAsyncLoad(op *omlxAsyncLoadOp) {
 	}
 	b.mu.Lock()
 	op.exited = b.exited
+	if op.slot != nil {
+		op.slot.exited = op.exited
+		op.slot.gen = op.gen
+		op.slot.done = op.done
+	}
 	b.mu.Unlock()
 	wireID := normalizeOMLXWireModelID(op.served)
 	if wireID == "" {
@@ -1566,7 +1604,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 
 	// Single admission BEFORE POST: joiners wait on the existing operation
 	// instead of issuing a second HTTP load.
-	op, joined := b.admitAsyncLoad(served)
+	op, joined := b.admitAsyncLoad(ctx, served)
 	if joined {
 		select {
 		case <-op.done:
@@ -1825,20 +1863,24 @@ func (b *OMLXBackend) waitModelLoadedState(
 	defer cancel()
 	wireID := normalizeOMLXWireModelID(servedID)
 	check := func() (done bool, supported bool) {
-		entries, _, ok, transportFailed := b.fetchModelsStatusTyped(waitCtx, "/v1/models/status")
-		if !ok && !transportFailed {
-			var ok2, transportFailed2 bool
-			entries, _, ok2, transportFailed2 = b.fetchModelsStatusTyped(waitCtx, "/admin/api/models")
-			ok, transportFailed = ok2, transportFailed2
-		}
-		if transportFailed {
-			// Transport failure (refused/EOF/cancelled) is NOT an
-			// unsupported endpoint: keep waiting (exited/deliberate
-			// checks in the loop terminate the wait correctly).
-			return false, true
-		}
+		entries, _, ok, status1, transportFailed1 := b.fetchModelsStatusTyped(waitCtx, "/v1/models/status")
 		if !ok {
-			return false, false
+			var status2 int
+			var transportFailed2 bool
+			entries, _, ok, status2, transportFailed2 = b.fetchModelsStatusTyped(waitCtx, "/admin/api/models")
+			if !ok {
+				if isUnsupportedStatusCode(status1) && isUnsupportedStatusCode(status2) {
+					// Genuinely unsupported on BOTH endpoints: the only
+					// case that ever counts as unsupported.
+					return false, false
+				}
+				// Any other failure (transport, truncated body, 5xx) is
+				// NOT unsupported: keep waiting; exited/deliberate checks
+				// in the loop terminate the wait correctly.
+				_ = transportFailed1
+				_ = transportFailed2
+				return false, true
+			}
 		}
 		for _, entry := range entries {
 			entryID := strings.TrimSpace(entry.ID)
@@ -3098,21 +3140,21 @@ func (b *OMLXBackend) listCatalogModels(ctx context.Context) (entries []omlxCata
 }
 
 func (b *OMLXBackend) fetchModelsStatus(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, error) {
-	entries, poolUsed, ok, _ := b.fetchModelsStatusTyped(ctx, path)
+	entries, poolUsed, ok, _, _ := b.fetchModelsStatusTyped(ctx, path)
 	return entries, poolUsed, ok, nil
 }
 
 // fetchModelsStatusTyped additionally reports transport failure (dial/EOF/
 // context errors) distinctly from genuine unsupported HTTP statuses: a
 // transport failure is never an "unsupported endpoint" signal.
-func (b *OMLXBackend) fetchModelsStatusTyped(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, bool) {
+func (b *OMLXBackend) fetchModelsStatusTyped(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, int, bool) {
 	endpoint := b.baseURL + path
 	if validatedLoopbackURL(endpoint) == "" {
-		return nil, 0, false, false
+		return nil, 0, false, 0, false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, 0, false, false
+		return nil, 0, false, 0, false
 	}
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
@@ -3120,31 +3162,32 @@ func (b *OMLXBackend) fetchModelsStatusTyped(ctx context.Context, path string) (
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, 0, false, true
+		return nil, 0, false, 0, true
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed ||
-		resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusUnauthorized ||
-		resp.StatusCode == http.StatusForbidden {
+	statusCode := resp.StatusCode
+	if statusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, 0, false, false
-	}
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, 0, false, false
+		return nil, 0, false, statusCode, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
 	if err != nil {
-		return nil, 0, false, false
+		return nil, 0, false, statusCode, false
 	}
 	if len(body) > maxOMLXModelsBodyBytes {
-		return nil, 0, false, false
+		return nil, 0, false, statusCode, false
 	}
 	entries, poolUsed, ok := decodeOMLXModelsStatus(body)
 	if !ok {
-		return nil, 0, false, false
+		return nil, 0, false, statusCode, false
 	}
-	return entries, poolUsed, true, false
+	return entries, poolUsed, true, statusCode, false
+}
+
+// isUnsupportedStatusCode reports whether an HTTP status explicitly means
+// the status endpoint is unsupported (only 404/405/501 ever count).
+func isUnsupportedStatusCode(statusCode int) bool {
+	return statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented
 }
 
 func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry, error) {
