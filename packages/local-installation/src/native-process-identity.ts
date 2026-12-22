@@ -95,11 +95,11 @@ function runProcess(
       args,
       // Inspectors run in the background, including during Windows startup.
       {
+        ...(options.signal ? { signal: options.signal } : {}),
         env,
         timeout: timeoutMs,
         maxBuffer: MAX_INSPECTION_BUFFER,
         windowsHide: true,
-        ...(options.signal ? { signal: options.signal } : {}),
       },
       (error, stdout, stderr) => {
         if (error && error.code !== 1) {
