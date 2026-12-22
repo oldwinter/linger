@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -295,5 +296,163 @@ func TestCatalogCodexBoundary255_256_257PluginsAndRecovery(t *testing.T) {
 	}
 	if !foundPluginA || !foundSkill257 {
 		t.Fatalf("recovered scan missing expected skills: plugin-a=%v skill-257=%v", foundPluginA, foundSkill257)
+	}
+}
+
+func TestCatalogCodexReservesSlotsForExplicitlyPinnedAndEnabledOverLeadingDisabledAndInvalid(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
+	t.Run("256_user_plus_explicitly_enabled_codex_zz_pinned", func(t *testing.T) {
+		home := t.TempDir()
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+		codexRoot := filepath.Join(home, ".codex", "skills")
+
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("skill-%03d", i)
+			writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+				fmt.Sprintf("---\nname: %s\ndescription: User skill %03d\n---\n", name, i), 0o600)
+		}
+		writeSkillFile(t, filepath.Join(codexRoot, "zz-pinned", "SKILL.md"),
+			"---\nname: zz-pinned\ndescription: Explicitly enabled codex skill\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+			"[[skills.config]]\npath = \"skills/zz-pinned/SKILL.md\"\nenabled = true\n", 0o600)
+
+		catalog := openTestCatalog(t, home, now)
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		out := handleOutcome[scannedOutcome](t, catalog, scan)
+		if out.Outcome != wire.OutcomeSucceeded || len(out.Items) != 256 {
+			t.Fatalf("scan outcome=%q len=%d, want succeeded/256", out.Outcome, len(out.Items))
+		}
+		byName := make(map[string]Candidate, len(out.Items))
+		for _, item := range out.Items {
+			byName[item.Name] = item
+		}
+		pinned, ok := byName["zz-pinned"]
+		if !ok {
+			t.Fatal("explicitly enabled codex skill zz-pinned was omitted from catalog scan")
+		}
+		if pinned.Importability != "ready" || pinned.NativeSource != "codex" || pinned.NativeEnabled == nil || !*pinned.NativeEnabled {
+			t.Fatalf("zz-pinned metadata incomplete: %+v", pinned)
+		}
+		if _, hasOmitted := byName["skill-256"]; hasOmitted {
+			t.Fatal("displaced skill-256 should not have crowded out zz-pinned")
+		}
+	})
+
+	t.Run("leading_disabled_and_invalid_entries_never_crowd_out_256_enabled", func(t *testing.T) {
+		home := t.TempDir()
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+
+		var cfg strings.Builder
+		for i := 1; i <= 60; i++ {
+			name := fmt.Sprintf("aaa-disabled-%03d", i)
+			writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+				fmt.Sprintf("---\nname: %s\ndescription: Disabled skill %03d\n---\n", name, i), 0o600)
+			fmt.Fprintf(&cfg, "[[skills.config]]\nname = %q\nenabled = false\n", name)
+		}
+		for i := 1; i <= 40; i++ {
+			name := fmt.Sprintf("bbb-invalid-%03d", i)
+			writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+				"---\nname: [broken-yaml\n---\n", 0o600)
+		}
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("zzz-enabled-%03d", i)
+			writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+				fmt.Sprintf("---\nname: %s\ndescription: Enabled skill %03d\n---\n", name, i), 0o600)
+		}
+		writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"), cfg.String(), 0o600)
+
+		catalog := openTestCatalog(t, home, now)
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		out := handleOutcome[scannedOutcome](t, catalog, scan)
+		if out.Outcome != wire.OutcomeSucceeded || len(out.Items) != 256 {
+			t.Fatalf("scan outcome=%q len=%d, want succeeded/256", out.Outcome, len(out.Items))
+		}
+		byName := make(map[string]Candidate, len(out.Items))
+		for _, item := range out.Items {
+			byName[item.Name] = item
+		}
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("zzz-enabled-%03d", i)
+			cand, ok := byName[name]
+			if !ok {
+				t.Fatalf("enabled skill %s was crowded out by leading disabled/invalid entries", name)
+			}
+			if cand.NativeEnabled == nil || !*cand.NativeEnabled || cand.NativeSource != "user" {
+				t.Fatalf("enabled skill %s lost native metadata: %+v", name, cand)
+			}
+		}
+	})
+}
+
+func TestCatalogScanExceeding4096ReportsLimitErrorAndRecoversWithDisabledMetadata(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	writeSkillFile(t, filepath.Join(agentsRoot, "off-skill", "SKILL.md"),
+		"---\nname: off-skill\ndescription: Disabled skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(agentsRoot, "on-skill", "SKILL.md"),
+		"---\nname: on-skill\ndescription: Enabled skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+		"[[skills.config]]\nname = \"off-skill\"\nenabled = false\n", 0o600)
+
+	// Populate > 4096 raw entries in ~/.agents/skills so scan hits the bounded
+	// limit rather than swallowing native errors and falling back to unbounded
+	// os.ReadDir without native_enabled=false.
+	for i := 0; i < 4100; i++ {
+		if err := os.WriteFile(filepath.Join(agentsRoot, fmt.Sprintf("junk-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+
+	codexScan := testCommand(now)
+	codexScan.RuntimeType = "codex"
+	failedCodex := handleOutcome[failedOutcome](t, catalog, codexScan)
+	if failedCodex.Outcome != wire.OutcomeFailed || failedCodex.Error.Code != "LOCAL_SKILL_LIMIT_EXCEEDED" {
+		t.Fatalf("expected LOCAL_SKILL_LIMIT_EXCEEDED for >4096 codex root, got %+v", failedCodex)
+	}
+
+	// Non-codex runtime scan must also enforce the bounded 4096-entry limit.
+	claudeRoot := filepath.Join(home, ".claude", "skills")
+	if err := os.MkdirAll(claudeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4100; i++ {
+		if err := os.WriteFile(filepath.Join(claudeRoot, fmt.Sprintf("junk-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claudeScan := testCommand(now)
+	claudeScan.RuntimeType = "claude"
+	failedClaude := handleOutcome[failedOutcome](t, catalog, claudeScan)
+	if failedClaude.Outcome != wire.OutcomeFailed || failedClaude.Error.Code != "LOCAL_SKILL_LIMIT_EXCEEDED" {
+		t.Fatalf("expected LOCAL_SKILL_LIMIT_EXCEEDED for >4096 claude root, got %+v", failedClaude)
+	}
+
+	// Remove excess entries -> codex scan recovers and preserves native_enabled=false.
+	for i := 0; i < 4100; i++ {
+		if err := os.Remove(filepath.Join(agentsRoot, fmt.Sprintf("junk-%04d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recovered := handleOutcome[scannedOutcome](t, catalog, codexScan)
+	if recovered.Outcome != wire.OutcomeSucceeded || len(recovered.Items) != 2 {
+		t.Fatalf("recovered scan outcome=%q len=%d, want succeeded/2", recovered.Outcome, len(recovered.Items))
+	}
+	byName := make(map[string]Candidate, len(recovered.Items))
+	for _, item := range recovered.Items {
+		byName[item.Name] = item
+	}
+	off, ok := byName["off-skill"]
+	if !ok || off.NativeEnabled == nil || *off.NativeEnabled {
+		t.Fatalf("recovered scan lost native_enabled=false on off-skill: %+v", off)
+	}
+	on, ok := byName["on-skill"]
+	if !ok || on.NativeEnabled == nil || !*on.NativeEnabled {
+		t.Fatalf("recovered scan lost native_enabled=true on on-skill: %+v", on)
 	}
 }

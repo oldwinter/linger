@@ -21,15 +21,27 @@ const (
 	// projected into an isolated CODEX_HOME and returned as enabled native
 	// entries, aligned with the local-skills wire contract (maxItems: 256).
 	maxCodexSkillCatalogEntries = 256
-	// maxCodexSkillScanEntries caps the total raw directory entries inspected
+	// MaxCodexSkillScanEntries caps the total raw directory entries inspected
 	// across all Codex Skill roots and plugin cache directories so a huge or
 	// adversarial tree cannot exhaust memory, CPU, or file descriptors.
-	maxCodexSkillScanEntries = 4096
+	MaxCodexSkillScanEntries = 4096
 	maxCodexConfigBytes      = 4 * 1024 * 1024
 
 	codexSourcePriorityUser   = 1
 	codexSourcePriorityCodex  = 2
 	codexSourcePriorityPlugin = 3
+
+	codexManagedSkillLinkPrefix = "linger-local-"
+	codexManagedSkillHashLen    = 24
+)
+
+var (
+	// ErrCodexSkillScanLimitExceeded reports that scanning Codex Skill roots
+	// exceeded MaxCodexSkillScanEntries and stopped before completing.
+	ErrCodexSkillScanLimitExceeded = errors.New("Codex Skill directory scan exceeds limit")
+	// ErrCodexConfigLimitExceeded reports that Codex config.toml exceeds the
+	// bounded discovery size limit.
+	ErrCodexConfigLimitExceeded = errors.New("Codex config exceeds discovery limit")
 )
 
 // CodexSkill is local discovery metadata. Path never crosses the wire.
@@ -48,8 +60,15 @@ type codexSkillConfigEntry struct {
 type compiledCodexSkillRule struct {
 	configuredPath string
 	canonicalPath  string
+	fileInfo       os.FileInfo
 	name           string
 	enabled        bool
+	matched        bool
+}
+
+type codexSkillDisableEntry struct {
+	Path string
+	Name string
 }
 
 type codexSkillRoot struct {
@@ -59,19 +78,28 @@ type codexSkillRoot struct {
 }
 
 type codexDiscoveredSkill struct {
-	skill             CodexSkill
-	sourcePriority    int
-	explicitlyEnabled bool
+	skill              CodexSkill
+	sourcePriority     int
+	explicitlyEnabled  bool
+	nativeDiscoverable bool
 }
 
 type codexSkillCatalog struct {
-	ProjectedEnabled    []CodexSkill
-	Disabled            []CodexSkill
-	TotalEnabledCount   int
-	OmittedCount        int
-	DuplicateCount      int
-	SkippedInvalidCount int
-	Truncated           bool
+	ProjectedEnabled     []CodexSkill
+	Disabled             []CodexSkill
+	Omitted              []CodexSkill
+	SuppressedDuplicates []CodexSkill
+	UnmatchedDisabled    []codexSkillDisableEntry
+	TotalEnabledCount    int
+	OmittedCount         int
+	DuplicateCount       int
+	SkippedInvalidCount  int
+	Truncated            bool
+}
+
+type codexSkillSyncResult struct {
+	SkillDigest    string
+	DisableConfigs []map[string]any
 }
 
 // DiscoverCodexSkills reads user-owned Skill trees, without importing their files
@@ -81,7 +109,15 @@ type codexSkillCatalog struct {
 // budget. When more than 256 unique enabled Skills exist, the top 256 are
 // returned in deterministic priority order alongside all disabled Skills.
 func DiscoverCodexSkills(sharedHome, userHome string) ([]CodexSkill, error) {
-	catalog, err := discoverCodexSkillCatalog(sharedHome, userHome)
+	var rawConfig []byte
+	if sharedHome != "" {
+		var err error
+		rawConfig, err = readBoundedRegularFile(filepath.Join(sharedHome, "config.toml"), maxCodexConfigBytes, ErrCodexConfigLimitExceeded)
+		if err != nil {
+			return nil, err
+		}
+	}
+	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, rawConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -91,31 +127,35 @@ func DiscoverCodexSkills(sharedHome, userHome string) ([]CodexSkill, error) {
 	return result, nil
 }
 
-func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, error) {
+func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig []byte) (codexSkillCatalog, error) {
+	if int64(len(rawConfig)) > maxCodexConfigBytes {
+		return codexSkillCatalog{}, ErrCodexConfigLimitExceeded
+	}
 	var config struct {
 		Skills struct {
 			Config []codexSkillConfigEntry
 		}
 		Plugins map[string]struct{ Enabled bool }
 	}
-	if sharedHome != "" {
-		raw, err := readBoundedRegularFile(filepath.Join(sharedHome, "config.toml"), maxCodexConfigBytes, "Codex config exceeds discovery limit")
-		if err != nil {
-			return codexSkillCatalog{}, err
-		}
-		if len(raw) > 0 {
-			if err := toml.Unmarshal(raw, &config); err != nil {
-				return codexSkillCatalog{}, fmt.Errorf("read Codex Skill settings: %w", err)
-			}
+	if len(rawConfig) > 0 {
+		if err := toml.Unmarshal(rawConfig, &config); err != nil {
+			return codexSkillCatalog{}, fmt.Errorf("read Codex Skill settings: %w", err)
 		}
 	}
 
 	rules := compileCodexSkillRules(config.Skills.Config, sharedHome, userHome)
 
-	var roots []codexSkillRoot
+	var (
+		roots               []codexSkillRoot
+		canonicalUserSkills string
+	)
 	if userHome != "" {
+		userSkillsDir := filepath.Join(userHome, ".agents", "skills")
+		if resolved, err := filepath.EvalSymlinks(userSkillsDir); err == nil {
+			canonicalUserSkills = filepath.Clean(resolved)
+		}
 		roots = append(roots, codexSkillRoot{
-			dir:            filepath.Join(userHome, ".agents", "skills"),
+			dir:            userSkillsDir,
 			source:         "user",
 			sourcePriority: codexSourcePriorityUser,
 		})
@@ -158,12 +198,12 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 				continue
 			}
 		}
-		versions, exceeded, err := readBoundedDirEntries(pluginDir, maxCodexSkillScanEntries-scannedEntries)
+		versions, exceeded, err := readBoundedDirEntries(pluginDir, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return codexSkillCatalog{}, err
 		}
 		if exceeded {
-			return codexSkillCatalog{}, fmt.Errorf("Codex Skill directory scan exceeds %d entries", maxCodexSkillScanEntries)
+			return codexSkillCatalog{}, fmt.Errorf("%w (%d entries)", ErrCodexSkillScanLimitExceeded, MaxCodexSkillScanEntries)
 		}
 		scannedEntries += len(versions)
 		// An installed cache normally contains one revision. If there are several,
@@ -228,22 +268,18 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 		skippedInvalidCount int
 	)
 	seenCanonical := make(map[string]bool)
-	type enabledCopyKey struct {
-		name       string
-		contentSHA string
-	}
-	seenEnabledCopy := make(map[enabledCopyKey]int)
+	seenManifestsByFold := make(map[string][]os.FileInfo)
 
 	// Hidden directories are skipped, .system included: Codex unpacks its
 	// bundled Skills there, and they describe Codex itself (image generation,
 	// OpenAI docs, Skill authoring) rather than the Agent.
 	for _, root := range roots {
-		entries, exceeded, err := readBoundedDirEntries(root.dir, maxCodexSkillScanEntries-scannedEntries)
+		entries, exceeded, err := readBoundedDirEntries(root.dir, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return codexSkillCatalog{}, err
 		}
 		if exceeded {
-			return codexSkillCatalog{}, fmt.Errorf("Codex Skill directory scan exceeds %d entries", maxCodexSkillScanEntries)
+			return codexSkillCatalog{}, fmt.Errorf("%w (%d entries)", ErrCodexSkillScanLimitExceeded, MaxCodexSkillScanEntries)
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
@@ -285,9 +321,21 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 				duplicateCount++
 				continue
 			}
-			raw, ok := readConfinedSkillManifest(canonicalDir)
+			raw, manifestInfo, ok := readConfinedSkillManifestWithInfo(canonicalDir)
 			if !ok {
 				skippedInvalidCount++
+				continue
+			}
+			foldKey := strings.ToLower(canonicalManifest)
+			alreadySeen := false
+			for _, prior := range seenManifestsByFold[foldKey] {
+				if os.SameFile(prior, manifestInfo) {
+					alreadySeen = true
+					break
+				}
+			}
+			if alreadySeen {
+				duplicateCount++
 				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
@@ -296,7 +344,8 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 				continue
 			}
 			seenCanonical[canonicalManifest] = true
-			enabled, explicitlyEnabled := resolveCodexSkillEnabled(rules, canonicalManifest, canonicalDir, meta.Name, root.source)
+			seenManifestsByFold[foldKey] = append(seenManifestsByFold[foldKey], manifestInfo)
+			enabled, explicitlyEnabled := resolveCodexSkillEnabled(rules, canonicalManifest, canonicalDir, manifestInfo, dirInfo, meta.Name, root.source)
 			content := sha256.Sum256(raw)
 			contentHex := hex.EncodeToString(content[:])
 			skill := CodexSkill{
@@ -311,19 +360,12 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 				disabledEntries = append(disabledEntries, skill)
 				continue
 			}
-			copyKey := enabledCopyKey{name: skill.Name, contentSHA: contentHex}
-			if existingIdx, exists := seenEnabledCopy[copyKey]; exists {
-				if explicitlyEnabled {
-					enabledEntries[existingIdx].explicitlyEnabled = true
-				}
-				duplicateCount++
-				continue
-			}
-			seenEnabledCopy[copyKey] = len(enabledEntries)
+			nativeDiscoverable := canonicalUserSkills != "" && isWithinAnyCanonicalRoot([]string{canonicalUserSkills}, canonicalDir)
 			enabledEntries = append(enabledEntries, codexDiscoveredSkill{
-				skill:             skill,
-				sourcePriority:    root.sourcePriority,
-				explicitlyEnabled: explicitlyEnabled,
+				skill:              skill,
+				sourcePriority:     root.sourcePriority,
+				explicitlyEnabled:  explicitlyEnabled,
+				nativeDiscoverable: nativeDiscoverable,
 			})
 		}
 	}
@@ -337,45 +379,98 @@ func discoverCodexSkillCatalog(sharedHome, userHome string) (codexSkillCatalog, 
 		}
 		return strings.Compare(a.Source, b.Source)
 	})
-	slices.SortFunc(enabledEntries, func(a, b codexDiscoveredSkill) int {
-		if a.explicitlyEnabled != b.explicitlyEnabled {
-			if a.explicitlyEnabled {
-				return -1
-			}
-			return 1
-		}
-		if a.sourcePriority != b.sourcePriority {
-			if a.sourcePriority < b.sourcePriority {
-				return -1
-			}
-			return 1
-		}
-		if c := strings.Compare(a.skill.Name, b.skill.Name); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.skill.Source, b.skill.Source); c != 0 {
-			return c
-		}
-		return strings.Compare(a.skill.Path, b.skill.Path)
-	})
+	// Sort enabled skills by complete priority BEFORE deduplicating copies so
+	// an explicitly enabled copy in a lower-priority root keeps its exact
+	// directory and companion files rather than transferring priority to a
+	// different directory.
+	slices.SortFunc(enabledEntries, compareCodexDiscoveredSkill)
 
-	totalEnabled := len(enabledEntries)
+	type enabledCopyKey struct {
+		name       string
+		contentSHA string
+	}
+	seenEnabledCopy := make(map[enabledCopyKey]bool, len(enabledEntries))
+	dedupedEnabled := make([]codexDiscoveredSkill, 0, len(enabledEntries))
+	var suppressedDuplicates []CodexSkill
+	for _, entry := range enabledEntries {
+		key := enabledCopyKey{name: entry.skill.Name, contentSHA: entry.skill.contentSHA}
+		if seenEnabledCopy[key] {
+			duplicateCount++
+			if entry.nativeDiscoverable {
+				suppressedDuplicates = append(suppressedDuplicates, entry.skill)
+			}
+			continue
+		}
+		seenEnabledCopy[key] = true
+		dedupedEnabled = append(dedupedEnabled, entry)
+	}
+
+	// Prefer distinct invocable Skill names within the 256-entry cap so
+	// multiple manifests sharing a name never displace another unique Skill.
+	seenNames := make(map[string]bool, len(dedupedEnabled))
+	primaryByName := make([]codexDiscoveredSkill, 0, len(dedupedEnabled))
+	var sameNameOverflow []codexDiscoveredSkill
+	for _, entry := range dedupedEnabled {
+		if !seenNames[entry.skill.Name] {
+			seenNames[entry.skill.Name] = true
+			primaryByName = append(primaryByName, entry)
+		} else {
+			sameNameOverflow = append(sameNameOverflow, entry)
+		}
+	}
+	orderedEnabled := make([]codexDiscoveredSkill, 0, len(dedupedEnabled))
+	orderedEnabled = append(orderedEnabled, primaryByName...)
+	orderedEnabled = append(orderedEnabled, sameNameOverflow...)
+
+	totalEnabled := len(orderedEnabled)
 	truncated := totalEnabled > maxCodexSkillCatalogEntries
 	selectedCount := min(totalEnabled, maxCodexSkillCatalogEntries)
 	projectedEnabled := make([]CodexSkill, selectedCount)
 	for i := range selectedCount {
-		projectedEnabled[i] = enabledEntries[i].skill
+		projectedEnabled[i] = orderedEnabled[i].skill
+	}
+	var omitted []CodexSkill
+	if totalEnabled > selectedCount {
+		omitted = make([]CodexSkill, totalEnabled-selectedCount)
+		for i := selectedCount; i < totalEnabled; i++ {
+			omitted[i-selectedCount] = orderedEnabled[i].skill
+		}
 	}
 
 	return codexSkillCatalog{
-		ProjectedEnabled:    projectedEnabled,
-		Disabled:            disabledEntries,
-		TotalEnabledCount:   totalEnabled,
-		OmittedCount:        totalEnabled - selectedCount,
-		DuplicateCount:      duplicateCount,
-		SkippedInvalidCount: skippedInvalidCount,
-		Truncated:           truncated,
+		ProjectedEnabled:     projectedEnabled,
+		Disabled:             disabledEntries,
+		Omitted:              omitted,
+		SuppressedDuplicates: suppressedDuplicates,
+		UnmatchedDisabled:    unmatchedCodexDisableRules(rules),
+		TotalEnabledCount:    totalEnabled,
+		OmittedCount:         len(omitted),
+		DuplicateCount:       duplicateCount,
+		SkippedInvalidCount:  skippedInvalidCount,
+		Truncated:            truncated,
 	}, nil
+}
+
+func compareCodexDiscoveredSkill(a, b codexDiscoveredSkill) int {
+	if a.explicitlyEnabled != b.explicitlyEnabled {
+		if a.explicitlyEnabled {
+			return -1
+		}
+		return 1
+	}
+	if a.sourcePriority != b.sourcePriority {
+		if a.sourcePriority < b.sourcePriority {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(a.skill.Name, b.skill.Name); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.skill.Source, b.skill.Source); c != 0 {
+		return c
+	}
+	return strings.Compare(a.skill.Path, b.skill.Path)
 }
 
 func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHome string) []compiledCodexSkillRule {
@@ -391,7 +486,11 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 		if entry.Enabled == nil {
 			continue
 		}
-		var configured, canonical string
+		var (
+			configured string
+			canonical  string
+			fileInfo   os.FileInfo
+		)
 		rawPath := strings.TrimSpace(entry.Path)
 		if rawPath != "" {
 			switch {
@@ -401,7 +500,7 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 				} else {
 					configured = rawPath
 				}
-			case filepath.IsAbs(rawPath):
+			case filepath.IsAbs(rawPath) || isWindowsDrivePath(rawPath):
 				configured = rawPath
 			default:
 				configured = filepath.Join(sharedHome, rawPath)
@@ -409,11 +508,17 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 			configured = filepath.Clean(configured)
 			if resolved, err := filepath.EvalSymlinks(configured); err == nil {
 				canonical = filepath.Clean(resolved)
+				if info, statErr := os.Stat(canonical); statErr == nil {
+					fileInfo = info
+				}
+			} else if info, statErr := os.Stat(configured); statErr == nil {
+				fileInfo = info
 			}
 		}
 		rules = append(rules, compiledCodexSkillRule{
 			configuredPath: configured,
 			canonicalPath:  canonical,
+			fileInfo:       fileInfo,
 			name:           strings.TrimSpace(entry.Name),
 			enabled:        *entry.Enabled,
 		})
@@ -421,11 +526,14 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 	return rules
 }
 
-func resolveCodexSkillEnabled(rules []compiledCodexSkillRule, canonicalManifest, canonicalDir, name, source string) (enabled, explicitlyEnabled bool) {
+func resolveCodexSkillEnabled(rules []compiledCodexSkillRule, canonicalManifest, canonicalDir string, manifestInfo, dirInfo os.FileInfo, name, source string) (enabled, explicitlyEnabled bool) {
 	enabled = true
-	for _, rule := range rules {
+	for i := range rules {
+		rule := &rules[i]
 		matched := false
-		if rule.canonicalPath != "" && (rule.canonicalPath == canonicalManifest || rule.canonicalPath == canonicalDir) {
+		if rule.fileInfo != nil && ((manifestInfo != nil && os.SameFile(rule.fileInfo, manifestInfo)) || (dirInfo != nil && os.SameFile(rule.fileInfo, dirInfo))) {
+			matched = true
+		} else if rule.canonicalPath != "" && (rule.canonicalPath == canonicalManifest || rule.canonicalPath == canonicalDir) {
 			matched = true
 		} else if rule.configuredPath != "" && (rule.configuredPath == canonicalManifest || rule.configuredPath == canonicalDir) {
 			matched = true
@@ -433,6 +541,7 @@ func resolveCodexSkillEnabled(rules []compiledCodexSkillRule, canonicalManifest,
 			matched = true
 		}
 		if matched {
+			rule.matched = true
 			enabled = rule.enabled
 			explicitlyEnabled = rule.enabled
 		}
@@ -440,7 +549,56 @@ func resolveCodexSkillEnabled(rules []compiledCodexSkillRule, canonicalManifest,
 	return enabled, explicitlyEnabled
 }
 
-func readBoundedRegularFile(path string, maxBytes int64, limitErr string) ([]byte, error) {
+func unmatchedCodexDisableRules(rules []compiledCodexSkillRule) []codexSkillDisableEntry {
+	if len(rules) == 0 {
+		return nil
+	}
+	type ruleState struct {
+		entry   codexSkillDisableEntry
+		enabled bool
+	}
+	effective := make(map[string]ruleState)
+	for _, rule := range rules {
+		if rule.matched {
+			continue
+		}
+		var (
+			key   string
+			entry codexSkillDisableEntry
+		)
+		switch {
+		case rule.canonicalPath != "":
+			key = "path\x00" + rule.canonicalPath
+			entry.Path = rule.canonicalPath
+		case rule.configuredPath != "":
+			key = "path\x00" + rule.configuredPath
+			entry.Path = rule.configuredPath
+		case rule.name != "":
+			key = "name\x00" + rule.name
+			entry.Name = rule.name
+		default:
+			continue
+		}
+		effective[key] = ruleState{entry: entry, enabled: rule.enabled}
+	}
+	var disabled []codexSkillDisableEntry
+	for _, state := range effective {
+		if !state.enabled {
+			disabled = append(disabled, state.entry)
+		}
+	}
+	slices.SortFunc(disabled, compareCodexDisableEntry)
+	return disabled
+}
+
+func compareCodexDisableEntry(a, b codexSkillDisableEntry) int {
+	if c := strings.Compare(a.Path, b.Path); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
+func readBoundedRegularFile(path string, maxBytes int64, limitErr error) ([]byte, error) {
 	file, err := os.OpenFile(path, antigravitySeedReadFlags, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -457,14 +615,14 @@ func readBoundedRegularFile(path string, maxBytes int64, limitErr string) ([]byt
 		return nil, errors.New("Codex config must be a regular file")
 	}
 	if info.Size() > maxBytes {
-		return nil, errors.New(limitErr)
+		return nil, limitErr
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, errors.New(limitErr)
+		return nil, limitErr
 	}
 	return raw, nil
 }
@@ -532,9 +690,39 @@ func safeSkillComponent(value string) bool {
 	return value != "" && value != "." && value != ".." && !strings.ContainsAny(value, "/\\")
 }
 
-// cleanupProjectedCodexSkills removes all daemon-owned linger-local-* entries
-// under <root>/skills while leaving Codex-owned entries (such as .system) intact.
-func cleanupProjectedCodexSkills(root *os.Root) error {
+func isWindowsDrivePath(value string) bool {
+	if len(value) < 3 {
+		return false
+	}
+	drive := value[0]
+	isLetter := (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+	return isLetter && value[1] == ':' && (value[2] == '\\' || value[2] == '/')
+}
+
+// isManagedCodexSkillLinkName reports whether name matches the exact
+// daemon-managed `linger-local-<24 lowercase hex>` projection link format.
+func isManagedCodexSkillLinkName(name string) bool {
+	if !strings.HasPrefix(name, codexManagedSkillLinkPrefix) {
+		return false
+	}
+	suffix := name[len(codexManagedSkillLinkPrefix):]
+	if len(suffix) != codexManagedSkillHashLen {
+		return false
+	}
+	for i := range len(suffix) {
+		ch := suffix[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanupProjectedCodexSkills removes all daemon-owned `linger-local-<24hex>`
+// symbolic links under <root>/skills while preserving Codex-owned entries
+// (such as .system) and any unknown non-symlink files or directories.
+// Removal continues past individual failures and returns all errors via errors.Join.
+func cleanupProjectedCodexSkills(root *os.Root, logger *slog.Logger) error {
 	skillsRoot, err := root.OpenRoot("skills")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -547,79 +735,150 @@ func cleanupProjectedCodexSkills(root *os.Root) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, "linger-local-") {
+		if !isManagedCodexSkillLinkName(name) {
 			continue
 		}
-		if _, linkErr := skillsRoot.Readlink(name); linkErr == nil {
-			if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+		if _, linkErr := skillsRoot.Readlink(name); linkErr != nil {
+			if logger != nil {
+				logger.Warn("Preserving non-symlink entry in Codex skills directory", "entry", name)
 			}
 			continue
 		}
-		if err := skillsRoot.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale inherited Skill entry %s: %w", name, err)
+		if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove stale inherited Skill link %s: %w", name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func collectCodexDisableEntries(catalog codexSkillCatalog) []codexSkillDisableEntry {
+	seen := make(map[codexSkillDisableEntry]bool)
+	var entries []codexSkillDisableEntry
+	add := func(entry codexSkillDisableEntry) {
+		if entry.Path == "" && entry.Name == "" {
+			return
+		}
+		if seen[entry] {
+			return
+		}
+		seen[entry] = true
+		entries = append(entries, entry)
+	}
+	for _, skill := range catalog.Disabled {
+		add(codexSkillDisableEntry{Path: skill.Path})
+	}
+	for _, skill := range catalog.Omitted {
+		add(codexSkillDisableEntry{Path: skill.Path})
+	}
+	for _, skill := range catalog.SuppressedDuplicates {
+		add(codexSkillDisableEntry{Path: skill.Path})
+	}
+	for _, rule := range catalog.UnmatchedDisabled {
+		add(rule)
+	}
+	slices.SortFunc(entries, compareCodexDisableEntry)
+	return entries
+}
+
+func buildCodexSkillDisableConfigs(entries []codexSkillDisableEntry) []map[string]any {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		item := map[string]any{"enabled": false}
+		if entry.Path != "" {
+			item["path"] = entry.Path
+		}
+		if entry.Name != "" {
+			item["name"] = entry.Name
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func formatCodexDisableDigest(entries []codexSkillDisableEntry) string {
+	var b strings.Builder
+	for _, entry := range entries {
+		b.WriteString("disable\x00")
+		if entry.Path != "" {
+			b.WriteString("path=")
+			b.WriteString(tomlString(entry.Path))
+		}
+		if entry.Name != "" {
+			b.WriteString("name=")
+			b.WriteString(tomlString(entry.Name))
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // syncCodexSkills projects only Skill directories; sessions, plugin
 // executors, hooks and credentials remain outside this projection. It returns
-// the digest of what it projected: each link and its source, each linked
-// Skill's content, and the disable rules. Entries outside the Daemon's
-// linger-local-* namespace, such as Skills Codex installs itself, are not
-// projected and do not count. On any error, daemon-owned linger-local-* links
-// are cleared so stale projections never survive a failed sync.
-func syncCodexSkills(root *os.Root, target, sharedHome, userHome string, projectedConfig []byte, logger *slog.Logger) (digest string, retErr error) {
+// the digest and the merged disable rules to serialize atomically into
+// config.toml. Entries outside the Daemon's exact linger-local-<24hex> symlink
+// namespace, such as Skills Codex installs itself or ordinary directories, are
+// never removed. On any error, daemon-owned links are cleaned up and all errors
+// (including cleanup errors) are joined and returned so callers fail closed.
+func syncCodexSkills(root *os.Root, target, sharedHome, userHome string, rawConfig []byte, logger *slog.Logger) (result codexSkillSyncResult, retErr error) {
 	defer func() {
 		if retErr != nil {
-			if cleanErr := cleanupProjectedCodexSkills(root); cleanErr != nil && logger != nil {
-				logger.Warn("Codex Skill stale projection cleanup failed", "error", cleanErr)
+			if cleanErr := cleanupProjectedCodexSkills(root, logger); cleanErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("cleanup stale Codex Skill projections: %w", cleanErr))
 			}
 		}
 	}()
 
-	catalog, err := discoverCodexSkillCatalog(sharedHome, userHome)
+	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, rawConfig)
 	if err != nil {
-		return "", err
+		return codexSkillSyncResult{}, err
 	}
 	skillsRoot, err := root.OpenRoot("skills")
 	if err != nil {
-		return "", err
+		return codexSkillSyncResult{}, err
 	}
 	defer skillsRoot.Close()
 
 	expected := make(map[string]string, len(catalog.ProjectedEnabled))
 	for _, skill := range catalog.ProjectedEnabled {
 		sum := sha256.Sum256([]byte(skill.Path))
-		expected["linger-local-"+hex.EncodeToString(sum[:12])] = filepath.Dir(skill.Path)
+		expected[codexManagedSkillLinkPrefix+hex.EncodeToString(sum[:12])] = filepath.Dir(skill.Path)
 	}
 	entries, err := readAllRootDirEntries(skillsRoot)
 	if err != nil {
-		return "", err
+		return codexSkillSyncResult{}, err
 	}
+	var removeErrs []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, "linger-local-") {
+		if !isManagedCodexSkillLinkName(name) {
 			continue
 		}
-		linked, err := skillsRoot.Readlink(name)
-		if err != nil {
-			// The linger-local-* namespace is daemon-owned; anything that is no
-			// longer a link there is stale state to replace, not a Run failure.
-			if err := skillsRoot.RemoveAll(name); err != nil {
-				return "", fmt.Errorf("replace stale inherited Skill entry %s: %w", name, err)
+		linked, linkErr := skillsRoot.Readlink(name)
+		if linkErr != nil {
+			if logger != nil {
+				logger.Warn("Preserving non-symlink entry in Codex skills directory", "entry", name)
+			}
+			if _, needed := expected[name]; needed {
+				removeErrs = append(removeErrs, fmt.Errorf("projected Skill slot %s is occupied by a non-symlink entry", name))
 			}
 			continue
 		}
 		if expected[name] != linked {
-			if err := skillsRoot.Remove(name); err != nil {
-				return "", err
+			if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				removeErrs = append(removeErrs, fmt.Errorf("remove stale inherited Skill link %s: %w", name, err))
 			}
 		}
 	}
+	if len(removeErrs) > 0 {
+		return codexSkillSyncResult{}, errors.Join(removeErrs...)
+	}
+
 	names := make([]string, 0, len(expected))
 	for name := range expected {
 		names = append(names, name)
@@ -628,22 +887,14 @@ func syncCodexSkills(root *os.Root, target, sharedHome, userHome string, project
 	skillsDirPath := filepath.Join(target, "skills")
 	for _, name := range names {
 		if err := ensureSymlink(expected[name], filepath.Join(skillsDirPath, name)); err != nil {
-			return "", err
+			return codexSkillSyncResult{}, err
 		}
 	}
-	// Preserve disable rules for native discovery through the real HOME too.
-	var disabled strings.Builder
-	for _, skill := range catalog.Disabled {
-		fmt.Fprintf(&disabled, "\n[[skills.config]]\npath = %q\nenabled = false\n", skill.Path)
-	}
-	if disabled.Len() > 0 {
-		combined := make([]byte, 0, len(projectedConfig)+disabled.Len())
-		combined = append(combined, projectedConfig...)
-		combined = append(combined, disabled.String()...)
-		if err := replaceProjectionFile(root, "config.toml", combined); err != nil {
-			return "", err
-		}
-	}
+
+	disableEntries := collectCodexDisableEntries(catalog)
+	disableConfigs := buildCodexSkillDisableConfigs(disableEntries)
+	disableDigest := formatCodexDisableDigest(disableEntries)
+
 	if catalog.Truncated && logger != nil {
 		logger.Warn(
 			"Codex Skill projection truncated to catalog limit",
@@ -652,13 +903,17 @@ func syncCodexSkills(root *os.Root, target, sharedHome, userHome string, project
 			"total_enabled_count", catalog.TotalEnabledCount,
 			"omitted_count", catalog.OmittedCount,
 			"disabled_count", len(catalog.Disabled),
+			"suppressed_omitted_count", len(catalog.Omitted),
 			"duplicate_count", catalog.DuplicateCount,
 			"skipped_invalid_count", catalog.SkippedInvalidCount,
-			"impact", "top 256 enabled skills remain projected in deterministic priority order; omitted enabled skills are not projected into CODEX_HOME; disable rules and workspace skills remain enforced",
+			"impact", "top 256 enabled skills remain projected in deterministic priority order; omitted enabled skills are suppressed for this run via CODEX_HOME config.toml so native discovery honors the 256 cap; user disable rules and workspace skills remain enforced",
 			"remediation", "disable unused skills via [[skills.config]] (enabled = false) or reduce enabled skills across ~/.agents/skills, ~/.codex/skills, and enabled plugins to at most 256; projection recovers automatically on the next run",
 		)
 	}
-	return codexSkillDigest(catalog.ProjectedEnabled, expected, disabled.String()), nil
+	return codexSkillSyncResult{
+		SkillDigest:    codexSkillDigest(catalog.ProjectedEnabled, expected, disableDigest),
+		DisableConfigs: disableConfigs,
+	}, nil
 }
 
 // codexSkillDigest identifies a Skill projection in a stable order.

@@ -23,15 +23,16 @@ import (
 )
 
 const (
-	maxFiles                = 256
-	maxFileBytes            = 8 * 1024 * 1024
-	maxTotalBytes           = 32 * 1024 * 1024
-	maxImportArchiveBytes   = 2_700_000
-	maxPathBytes            = 1024
-	maxDepth                = 16
-	maxManifestExcerptBytes = 16 * 1024
-	maxManifestExcerptRunes = 4096
-	maxShebangInspectBytes  = 256
+	maxFiles                 = 256
+	maxFileBytes             = 8 * 1024 * 1024
+	maxTotalBytes            = 32 * 1024 * 1024
+	maxImportArchiveBytes    = 2_700_000
+	maxPathBytes             = 1024
+	maxDepth                 = 16
+	maxManifestExcerptBytes  = 16 * 1024
+	maxManifestExcerptRunes  = 4096
+	maxShebangInspectBytes   = 256
+	maxLocalSkillScanEntries = workspace.MaxCodexSkillScanEntries
 )
 
 var packageNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
@@ -68,14 +69,43 @@ func skillRoots(home, runtimeType, piAgentDir string) []string {
 	}
 }
 
-func immediateDirectories(root string) ([]string, error) {
-	entries, err := os.ReadDir(root)
+func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bool, error) {
+	dirRoot, err := os.OpenRoot(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return []string{}, nil
+		return []string{}, 0, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
+	defer dirRoot.Close()
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer f.Close()
+	if maxEntries < 0 {
+		return nil, 0, true, nil
+	}
+	var entries []os.DirEntry
+	for len(entries) <= maxEntries {
+		chunk, readErr := f.ReadDir(maxEntries + 1 - len(entries))
+		entries = append(entries, chunk...)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, 0, false, readErr
+		}
+		if len(chunk) == 0 {
+			break
+		}
+	}
+	if len(entries) > maxEntries {
+		return nil, len(entries), true, nil
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
 	result := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), ".") {
@@ -85,7 +115,7 @@ func immediateDirectories(root string) ([]string, error) {
 			result = append(result, filepath.Join(root, entry.Name()))
 		}
 	}
-	return result, nil
+	return result, len(entries), false, nil
 }
 
 func inspectCandidate(root, source string, currentUID int) *Candidate {

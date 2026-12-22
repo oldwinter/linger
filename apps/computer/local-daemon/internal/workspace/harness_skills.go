@@ -187,27 +187,32 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 }
 
 func readConfinedSkillManifest(canonicalDir string) ([]byte, bool) {
+	raw, _, ok := readConfinedSkillManifestWithInfo(canonicalDir)
+	return raw, ok
+}
+
+func readConfinedSkillManifestWithInfo(canonicalDir string) ([]byte, os.FileInfo, bool) {
 	dirRoot, err := os.OpenRoot(canonicalDir)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	defer dirRoot.Close()
 	info, err := dirRoot.Lstat("SKILL.md")
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
-		return nil, false
+		return nil, nil, false
 	}
 	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags, 0)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	defer file.Close()
 	statInfo, err := file.Stat()
 	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
-		return nil, false
+		return nil, nil, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
 	if err != nil || len(raw) > 64*1024 {
-		return nil, false
+		return nil, nil, false
 	}
-	return raw, true
+	return raw, statInfo, true
 }

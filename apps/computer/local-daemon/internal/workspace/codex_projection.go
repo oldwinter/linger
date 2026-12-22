@@ -99,9 +99,12 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		files[name] = nil
 	}
 	// Parse and serialize the tree once. Desktop Skill entries are regenerated
-	// from discovered paths.
+	// from the same config snapshot and merged before config.toml is published.
 	if table, ok := settings["skills"].(map[string]any); ok {
 		delete(table, "config")
+		if len(table) == 0 {
+			delete(settings, "skills")
+		}
 	}
 	if err := collectConfigAssets(settings, home, opts, files, references, "root"); err != nil {
 		return CodexProjection{}, err
@@ -163,6 +166,45 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
+	var skillDigest string
+	if !opts.probeOnly {
+		userHome := opts.UserHome
+		if userHome == "" {
+			userHome = filepath.Dir(opts.SharedHome)
+		}
+		if err := localProjectionDirectory(root, "skills"); err != nil {
+			return CodexProjection{}, err
+		}
+		// Compute skills and merged disable rules BEFORE publishing config.toml
+		// so no stripped intermediate config.toml is ever written to disk, and
+		// fail closed if scanning or stale-link cleanup fails.
+		syncResult, syncErr := syncCodexSkills(root, home, opts.SharedHome, userHome, config, logger)
+		if syncErr != nil {
+			if logger != nil {
+				logger.Warn(
+					"Codex Skill projection unavailable",
+					"error", syncErr,
+					"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+					"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+				)
+			}
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", syncErr)
+		}
+		skillDigest = syncResult.SkillDigest
+		if len(syncResult.DisableConfigs) > 0 {
+			skillsTable, _ := settings["skills"].(map[string]any)
+			if skillsTable == nil {
+				skillsTable = make(map[string]any, 1)
+				settings["skills"] = skillsTable
+			}
+			skillsTable["config"] = syncResult.DisableConfigs
+			merged, marshalErr := toml.Marshal(settings)
+			if marshalErr != nil {
+				return CodexProjection{}, marshalErr
+			}
+			files["config.toml"] = merged
+		}
+	}
 	var previous projectionRecord
 	previousBytes, readErr := root.ReadFile(projectionState)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
@@ -217,29 +259,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
-	var skillDigest string
 	if !opts.probeOnly {
-		userHome := opts.UserHome
-		if userHome == "" {
-			userHome = filepath.Dir(opts.SharedHome)
-		}
-		if err := localProjectionDirectory(root, "skills"); err != nil {
-			return CodexProjection{}, err
-		}
-		skillDigest, err = syncCodexSkills(root, home, opts.SharedHome, userHome, files["config.toml"], logger)
-		if err != nil {
-			if logger != nil {
-				logger.Warn(
-					"Codex Skill projection unavailable",
-					"error", err,
-					"impact", "stale inherited skill links were cleared from CODEX_HOME; workspace skills and Codex execution remain unaffected",
-					"remediation", "fix the Codex config.toml or skill directory error and re-run; skill projection recovers automatically",
-				)
-			}
-			// Skills that could not be projected stay unprojected the same way for
-			// every Operation until the source is fixed, so the identity does too.
-			skillDigest = "unavailable"
-		}
 		// Plugins reference installed files through their cache. Do not create or
 		// mutate anything in the user's source home when the cache is absent.
 		if err := localProjectionDirectory(root, "plugins"); err != nil {
