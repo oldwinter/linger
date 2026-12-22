@@ -491,7 +491,13 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer views.Close()
-	views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
+	if adopted, err := configureViewStoreInstanceOwnership(context.Background(), views, computer); err != nil {
+		return err
+	} else if adopted > 0 {
+		slog.Info("runner.context_view.legacy_instance_adopted",
+			"instance_id", computer.AssistantWorkspacesInstanceID,
+			"adopted_count", adopted)
+	}
 	if err := views.UseSharedTaskStorage(lingercontext.LocalSharedTaskStorage(filepath.Join(computer.StateDirectory, "task-workspaces"))); err != nil {
 		return err
 	}
