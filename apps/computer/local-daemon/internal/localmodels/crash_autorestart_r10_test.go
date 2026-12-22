@@ -222,7 +222,7 @@ func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
 	tm.Fire(clock.Now())
 	waitFor(t, "gen2 accepted and pending", func() bool {
 		gen, exited, ok := backend.AsyncLoadBinding(modelID)
-		return ok && gen == 2 && exited != nil && backend.PendingAsyncLoad(modelID)
+		return ok && gen == 2 && exited != nil && backend.PendingAsyncLoad(modelID) && fakeOMLXLoadPosts(t, backend) >= 1
 	})
 
 	// Hold l.mu so the worker's fence check blocks after LoadModel returns.

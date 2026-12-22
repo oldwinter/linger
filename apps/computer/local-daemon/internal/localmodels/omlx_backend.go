@@ -2022,10 +2022,22 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	statusCode, err := b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
 	reqDone()
 	if err != nil {
-		b.releaseAsyncAdmission(op, false)
 		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			b.releaseAsyncAdmission(op, false)
 			return cause
 		}
+		if ctx.Err() != nil {
+			// Cancellation landed while the POST was in flight: the
+			// server may already have accepted the load even though
+			// the client saw an error. Publish the failure to
+			// callers but RETAIN ownership under the tracker until a
+			// terminal signal or termination — releasing here would
+			// let an unload succeed that the queued load then undoes.
+			b.publishAsyncResult(op, false, false)
+			b.acceptAsyncLoad(op)
+			return errors.New("omlx load request failed")
+		}
+		b.releaseAsyncAdmission(op, false)
 		return errors.New("omlx load request failed")
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
