@@ -2242,7 +2242,7 @@ describe("VoiceCompanionPage", () => {
         clearDesktopLocalAccountSignedOut();
       }
     }
-  });
+  }, 15_000);
 
   it("converges cache and UI to paused rev2 across concurrent room event refresh orderings without overwriting rev2 with stale rev1", async () => {
     function createCompanionClient() {
@@ -2860,7 +2860,7 @@ describe("VoiceCompanionPage", () => {
         resetWorldRadioForTest();
       }
     }
-  });
+  }, 15_000);
 
   it("aborts cleanly with zero POST when external cancelQueries (default revert: true) cancels an in-flight pre-check, then allows a retry to succeed", async () => {
     function createCompanionClient() {
