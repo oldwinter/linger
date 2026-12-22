@@ -167,7 +167,7 @@ func TestTrashDeleteSurfacesPendingForUnreadableJSONRecord(t *testing.T) {
 			library.Refresh(context.Background())
 			// Post-delete refresh must report the model absent (real
 			// deletion outcome), so any warning can only come from prune.
-			fake.write("status.json", statusAfterAbsent())
+			fake.write("status.json", json.RawMessage(statusAfterAbsent()))
 			result, err := library.TrashDeleteModel(context.Background(), storageTestModel, false)
 			if err != nil {
 				t.Fatalf("TrashDeleteModel: %v", err)
@@ -177,6 +177,15 @@ func TestTrashDeleteSurfacesPendingForUnreadableJSONRecord(t *testing.T) {
 			}
 			if result.Warning != tc.wantWarning {
 				t.Fatalf("warning = %q, want %q", result.Warning, tc.wantWarning)
+			}
+			snap := library.Snapshot()
+			if snap == nil || !snap.Available {
+				t.Fatalf("post-delete snapshot must be Available=true, got %+v", snap)
+			}
+			for _, row := range snap.Models {
+				if row.ID == storageTestModel && row.State != "absent" {
+					t.Fatalf("deleted model must be absent after refresh, got state %q", row.State)
+				}
 			}
 			rawIndex, err := os.ReadFile(filepath.Join(fake.tool.StateDirectory, "runtime-index.json"))
 			if err != nil {

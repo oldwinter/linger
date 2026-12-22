@@ -712,9 +712,6 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 	if info, err := os.Lstat(canonModels); err != nil || !info.IsDir() {
 		return nil, ErrModelStorageUnknown
 	}
-	if inventoryMalformed(modelID) {
-		return nil, fmt.Errorf("%w: model file inventory is malformed; refusing Trash delete", ErrModelStorageUnknown)
-	}
 
 	validateInModels := func(p string) (string, error) {
 		cleaned := filepath.Clean(strings.TrimSpace(p))
