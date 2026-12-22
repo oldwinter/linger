@@ -709,6 +709,52 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Point & Chat tuning lived in generic shortcut settings without interactive preview or sensitive-app exclusions, and region-scoped web automations required manual setup.",
   node_point_chat_shield_region_auto_v012_after:
     "Preview and customize Point & Chat actions with 4-layer sensitive-app exclusions, configure selected-region web automations directly, and review local profile cards clearly.",
+
+  // v0.13.0 Shipped Milestones
+  node_multimodal_hub_hardware_fit_v013_title:
+    "Multimodal Models Hub, Hardware-Fit Filter & Gateway Timings",
+  node_multimodal_hub_hardware_fit_v013_summary:
+    "Opens custom local model onboarding with a multi-modality Hub, VAD card, memory pool breakdown, one-click hardware-fit filtering, inline quant switching, dedicated engine logs, BYOK custom aliases, and gateway latency timings.",
+  node_multimodal_hub_hardware_fit_v013_before:
+    "Picking quantization sizes for local hardware, onboarding custom multimodal weights, inspecting engine logs, and diagnosing gateway latencies required trial-and-error across multiple tools.",
+  node_multimodal_hub_hardware_fit_v013_after:
+    "Filter models tailored to your machine in one click, switch quantizations inline, monitor memory pools and engine logs directly, and trace unified gateway timings with custom BYOK aliases.",
+
+  node_dsh_extensions_bridge_streaming_v013_title:
+    "DeepSeek Harness Extensions & Streaming Bridge",
+  node_dsh_extensions_bridge_streaming_v013_summary:
+    "Adds visual DeepSeek Harness (dsh) plugin management inside Settings › Extensions plus a built-in bridge plugin delivering token-by-token streaming replies and strict read-only Look Around, alongside hardened Codex skill catalog projection.",
+  node_dsh_extensions_bridge_streaming_v013_before:
+    "DeepSeek Harness runs lacked streaming reply bridges, strict read-only sweep verification, and a visual Settings surface for installing and toggling plugins.",
+  node_dsh_extensions_bridge_streaming_v013_after:
+    "Install, toggle, and audit DeepSeek extensions visually in Settings › Extensions while the built-in bridge streams replies token by token with verified read-only boundaries.",
+
+  node_cua_human_takeover_guard_v013_title:
+    "Human-Takeover CUA Guard & Seamless Upgrade Continuity",
+  node_cua_human_takeover_guard_v013_summary:
+    "Automatically pauses Computer Use the instant mouse or keyboard input is detected and smoothly resumes 3 seconds after input stops, paired with lossless pre-v0.12.0 context adoption after upgrades.",
+  node_cua_human_takeover_guard_v013_before:
+    "Moving the pointer or typing while an Agent operated the desktop risked fighting for control, and upgrading across instances could surface context ownership conflicts.",
+  node_cua_human_takeover_guard_v013_after:
+    "Touch your mouse or keyboard anytime to reclaim instant control with calm 3-second auto-resume, while upgraded assistants continue conversations cleanly without losing strict instance isolation.",
+
+  node_markdown_inline_preview_editor_v013_title:
+    "Inline Markdown Preview Editing & Properties Table",
+  node_markdown_inline_preview_editor_v013_summary:
+    "Brings WYSIWYG inline editing and a structured properties table straight into local Markdown previews without switching back to raw source, alongside reliable manual HTML preview refreshes.",
+  node_markdown_inline_preview_editor_v013_before:
+    "Tweaking a paragraph or frontmatter property inside a local Markdown preview required toggling back to raw source mode, and refreshed HTML previews could retain stale expiry banners.",
+  node_markdown_inline_preview_editor_v013_after:
+    "Edit body text and document properties directly inside the rendered preview surface and refresh HTML previews cleanly without stale notices.",
+
+  node_single_reply_read_aloud_atlas_v013_title:
+    "Single-Reply Read Aloud, v0.12.0 Film & Chat Polish",
+  node_single_reply_read_aloud_atlas_v013_summary:
+    "Adds local-first one-click read aloud per assistant reply with a compact playback bar, publishes the v0.12.0 Evolution Atlas release film with semantic minor-series matching, and resolves Briefing return, slash-skill filtering, and localization rough edges.",
+  node_single_reply_read_aloud_atlas_v013_before:
+    "Listening to a single assistant reply required launching a full voice session, and double-digit minor versions could falsely highlight v0.1.0 on the Evolution Atlas spine.",
+  node_single_reply_read_aloud_atlas_v013_after:
+    "Tap once on any reply to listen with local-first speech and a compact bar, watch the published v0.12.0 Atlas film, and enjoy semantic spine ticks plus smoother Briefing, Skill, and Live Center polish.",
 });
 
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;

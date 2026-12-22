@@ -2,6 +2,78 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.13.0",
+      "publishedAt": "2026-12-22",
+      "zh": {
+        "headline": "本地模型多模态中心与硬件适配调优、DeepSeek 插件生态与流式桥接、电脑操控人类接管防打扰、Markdown 预览直编与单条回复一键朗读",
+        "summary": "本次里程碑更新进一步打磨本地模型生态、原生引擎扩展与日常交互手感：带来开放式自定义多模态模型中心与按硬件一键筛选调优，落地 DeepSeek 插件可视化管理与逐字流式桥接，新增电脑操控期间的人类键鼠接管防打扰保护，支持本地 Markdown 预览态所见即所得直编与属性表、单条回复本地语音优先一键朗读，并同步上架 v0.12.0 正式版本影片与进化星图 v0.13.0 里程碑。",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "本地模型多模态中心、自定义模型接入与硬件适配全能调优",
+            "summary": "全新多模态本地模型中心开放自定义模型接入，新增语音活动检测（VAD）卡片与显存池分布拆解，并与命令行能力保持一致；支持按本机硬件一键筛选适配模型、行内直接切换量化版本，提供独立引擎运行日志面板、BYOK 自定义模型别名与统一网关延迟遥测，从挑模型到排查推理耗时一气呵成。"
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/deepseek-extensions",
+            "title": "DeepSeek 插件可视化扩展、流式桥接与电脑操控（CUA）人类接管防打扰",
+            "summary": "在「设置 › 扩展」中可视化浏览、安装、启停与管理 DeepSeek Harness（dsh）插件生态，并内置桥接插件补齐逐字流式回复与严格只读 Look Around 巡检能力；AI 执行电脑操控期间一旦检测到用户移动鼠标或敲击键盘即刻自动暂停并让出控制权，停止操作 3 秒后平滑恢复续跑，彻底告别抢鼠抢键打扰。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "本地 Markdown 预览态直编与属性表、单条回复一键朗读与进化星图升级",
+            "summary": "预览本地 Markdown 文档时无需切回源码模式，即可在预览界面直接编辑正文与结构化文档属性表；每条助手回复支持本地语音优先的一键朗读与紧凑悬浮播放控制条，听读切换更轻巧；进化星图升级至 v0.13.0，正式上架 v0.12.0 版本更新影片并新增本版核心演进里程碑。"
+          }
+        ],
+        "fixes": [
+          "升级续聊与运行引擎：修复升级后既有助手继续对话触发上下文归属冲突的问题，旧版已升级数据自动原地无损恢复，同时严守跨实例安全隔离边界",
+          "升级续聊与运行引擎：修复超大工作目录下 Codex 技能扫描投影不可用的问题并加固目录清理，同时消除 DeepSeek 插件加载时的输出竞争以提升稳定性",
+          "对话与界面：修复从远方电波返回原会话时聊天区报错的问题，以及 HTML 预览手动刷新后残留过期提示且未重新载入画面的异常",
+          "对话与界面：补齐 Antigravity 无可选模型引导与实时中心失败分布项的中文本地化文案，修复带前导斜杠的技能名称筛选偏差及进化星图两位数次版本高亮错位",
+          "手册与基础稳定性：同步最新使用手册内容，并完成多项后台运行与跨平台稳定性加固"
+        ]
+      },
+      "en": {
+        "headline": "Multimodal Local Models Hub & Hardware Tuning, DeepSeek Extensions & Streaming Bridge, Human-Takeover CUA Guard, Inline Markdown Editing & Single-Reply Read Aloud",
+        "summary": "This milestone release deepens local AI tuning, native runtime extensibility, and everyday interaction ergonomics: an open multimodal Local Models Hub with one-click hardware-fit filtering, visual DeepSeek plugin management with token-by-token streaming bridge support, automatic human-takeover protection during Computer Use, direct WYSIWYG preview editing with properties tables for local Markdown files, local-first single-reply read aloud, and Evolution Atlas upgraded to v0.13.0 with the published v0.12.0 release film.",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Multimodal Local Models Hub, open custom models & hardware-fit tuning",
+            "summary": "An expanded multimodal Local Models Hub opens up custom model onboarding with a Voice Activity Detection (VAD) card, memory pool breakdown, and CLI parity. Filter compatible models for your machine's hardware in one click, switch quantization variants inline, inspect dedicated engine runtime logs, configure BYOK custom model aliases, and view unified gateway latency timings from one surface."
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/deepseek-extensions",
+            "title": "DeepSeek Harness (dsh) Extensions, streaming bridge & human-takeover CUA protection",
+            "summary": "Discover, install, toggle, and manage DeepSeek Harness (dsh) extensions visually in Settings › Extensions, paired with a built-in bridge extension that adds token-by-token streaming replies and strict read-only Look Around support. During AI Computer Use, any mouse movement or keyboard input automatically pauses control to hand the machine back immediately, then resumes smoothly 3 seconds after input stops."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Inline local Markdown preview editing, single-reply read aloud & Evolution Atlas v0.13.0",
+            "summary": "Edit body content and structured properties tables directly inside local Markdown previews without switching back to raw source. Every assistant reply gains local-first one-click read aloud with a compact playback control bar. Evolution Atlas upgrades to v0.13.0, publishing the v0.12.0 release film alongside new v0.13.0 milestones."
+          }
+        ],
+        "fixes": [
+          "Upgrade Continuity & Runtimes: Fixed existing assistants hitting context ownership conflicts after upgrading so pre-upgrade conversation state recovers cleanly in place while preserving cross-instance isolation",
+          "Upgrade Continuity & Runtimes: Fixed Codex skill projection failures in large workspaces with hardened directory cleanup, and eliminated an output race during DeepSeek extension execution",
+          "Chat & Interface: Fixed a chat view crash when returning from Briefing, and cleared stale expiry notices while reloading the HTML preview frame on manual refresh",
+          "Chat & Interface: Localized the Antigravity empty-model notice and Live Center failure distribution labels, matched leading-slash skill names in filters, and fixed double-digit minor version highlighting in Evolution Atlas",
+          "Manual & Stability: Synced the latest user manual and hardened background reliability across platforms"
+        ]
+      }
+    },
+    {
       "version": "0.12.0",
       "publishedAt": "2026-12-22",
       "zh": {

@@ -57,7 +57,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "SHA-256 verification failed for the downloaded file. Nothing was cached.",
     fallbackKeyHighlightsLabel: "Release highlights",
 
-    // 12 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 13 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -119,6 +119,12 @@ export const evolutionReleaseVideoMessages = defineMessages(
     release_v0_12_0_motif: "The Continuous Signal Tape & Archival Folio",
     release_v0_12_0_summary:
       "Connects local voice and images into traceable desktop outputs: Local Models Hub with Kokoro v1.1, Qwen3-TTS, FunASR Nano, Qwen3-ASR, ONNX embeddings/reranker, PP-OCRv6, and dual-lane background queues; in-place Live Center popovers with voice dictation and pin/box annotation; per-reply inference telemetry and one-click code downloads; all 9 IM channels in the Another Me side-chat tree; visible ~/LingerX/Assistants/ folders and unified Storage & Files; and low-memory Gateway Mode with native DeepSeek Harness.",
+
+    release_v0_13_0_title:
+      "Multimodal Models Tuning, DeepSeek Extensions, CUA Takeover Guard & Inline Markdown",
+    release_v0_13_0_motif: "Production Cut Pending",
+    release_v0_13_0_summary:
+      "Expands Local Models Hub with open custom models, VAD card, memory pool breakdown, hardware-fit filter, inline quant picker, engine logs, BYOK aliases, and gateway timings; adds visual DeepSeek Harness Extensions with streaming and read-only bridge support; pauses Computer Use on human input with 3-second auto-resume; and brings WYSIWYG local Markdown preview editing plus local-first single-reply read aloud. Release showcase film is currently in production.",
   },
 );
 
