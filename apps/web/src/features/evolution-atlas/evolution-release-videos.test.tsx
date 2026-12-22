@@ -82,6 +82,10 @@ describe("evolution release videos manifest & cross-language parity", () => {
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("upcoming");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
+    expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
+    expect(resolveAtlasReleaseVideo("v0.1.2")?.version).toBe("v0.1.0");
+    expect(resolveAtlasReleaseVideo("v0.100.0")).toBeNull();
+    expect(resolveAtlasReleaseVideo("v0.1abc")).toBeNull();
     expect(resolveAtlasReleaseVideo("PR #4")).toBeNull();
 
     expect(ATLAS_RELEASE_VIDEOS_MANIFEST.defaultBaseUrl).toBe(

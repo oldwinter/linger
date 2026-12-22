@@ -108,9 +108,77 @@ export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
 export function parseSemverTuple(
   label: string,
 ): readonly [number, number, number] | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)/u.exec(label.trim());
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]*)?$/iu.exec(label.trim());
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export type VersionMinorTuple = readonly [major: number, minor: number];
+
+/**
+ * Parses a semantic version or minor-series tag into a numeric `[major, minor]`
+ * tuple (e.g. `"v0.10.4"`, `"0.10.0"`, `"v0.10"`, `"v0.12.0-beta.1"` -> `[0, 10]`).
+ * Rejects non-version labels such as `"PR #4"` and malformed trailing suffixes.
+ */
+export function parseVersionMinorSeries(
+  version: string | undefined,
+): VersionMinorTuple | null {
+  if (typeof version !== "string") return null;
+  const trimmed = version.trim();
+  if (!trimmed) return null;
+  const match = /^v?(\d+)\.(\d+)(?:\.\d+(?:[-+][^\s]*)?)?$/iu.exec(trimmed);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2])];
+}
+
+/**
+ * Formats any valid semantic version or minor-series tag into a canonical
+ * minor-series key (e.g. `"0.10.4"` -> `"v0.10"`, `"V0.1.2"` -> `"v0.1"`).
+ */
+export function formatVersionMinorKey(
+  version: string | undefined,
+): string | null {
+  const series = parseVersionMinorSeries(version);
+  if (!series) return null;
+  return `v${series[0]}.${series[1]}`;
+}
+
+/**
+ * Strictly compares two versions or minor-series tags by parsed `(major, minor)`
+ * integers so double/triple-digit minors (`v0.10.x`, `v0.11.x`, `v0.12.x`,
+ * `v0.100.x`, `v1.10.x`) never prefix-collide with `v0.1` or `v1.1`.
+ */
+export function matchesVersionMinorSeries(
+  version: string | undefined,
+  targetSeries: string | undefined,
+): boolean {
+  const left = parseVersionMinorSeries(version);
+  const right = parseVersionMinorSeries(targetSeries);
+  if (!left || !right) return false;
+  return left[0] === right[0] && left[1] === right[1];
+}
+
+/**
+ * Returns true when a milestone version belongs to a Genesis spine tick.
+ * Uses strict semantic `(major, minor)` matching when `versionMatch` is set
+ * (or when both are semver tags), and exact case-insensitive label equality
+ * for non-semver ticks such as `"PR #4"`.
+ */
+export function matchesSpineTickVersion(
+  version: string | undefined,
+  tick: Pick<FormalSpineRelease, "label" | "versionMatch">,
+): boolean {
+  if (typeof version !== "string") return false;
+  const trimmed = version.trim();
+  if (!trimmed) return false;
+  if (tick.versionMatch) {
+    if (matchesVersionMinorSeries(trimmed, tick.versionMatch)) {
+      return true;
+    }
+  } else if (matchesVersionMinorSeries(trimmed, tick.label)) {
+    return true;
+  }
+  return trimmed.toLowerCase() === tick.label.trim().toLowerCase();
 }
 
 export function compareReleaseLabels(left: string, right: string): number {
@@ -135,15 +203,15 @@ export function deriveFormalSpineReleases(
 ): readonly FormalSpineRelease[] {
   const entries = [...FORMAL_SPINE_RELEASES];
   const seenMinorKeys = new Set(
-    entries.map((entry) => entry.versionMatch).filter(Boolean),
+    entries
+      .map((entry) => formatVersionMinorKey(entry.versionMatch ?? entry.label))
+      .filter((key): key is string => Boolean(key)),
   );
 
   for (const node of nodes) {
     if (node.status !== "released") continue;
-    const tuple = parseSemverTuple(node.version);
-    if (!tuple) continue;
-    const minorKey = `v${tuple[0]}.${tuple[1]}`;
-    if (seenMinorKeys.has(minorKey)) continue;
+    const minorKey = formatVersionMinorKey(node.version);
+    if (!minorKey || seenMinorKeys.has(minorKey)) continue;
     seenMinorKeys.add(minorKey);
     entries.push({
       label: `${minorKey}.0`,

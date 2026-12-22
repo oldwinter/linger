@@ -532,12 +532,18 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			enabled := *event.DshExtensionsSupported
 			dshExtensionsSupported = &enabled
 		}
+		var byokDisplayName *bool
+		if event.ByokDisplayName != nil {
+			enabled := *event.ByokDisplayName
+			byokDisplayName = &enabled
+		}
 		frame := wire.RunnerRuntimeDiagnostics{
 			Type: wire.TypeRunnerRuntimeDiagnostics, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
 			WindowsGitBash:         windowsGitBash,
 			DshExtensionsSupported: dshExtensionsSupported,
+			ByokDisplayName:        byokDisplayName,
 		}
 		if len(event.ActiveOperations) > 0 {
 			if err := json.Unmarshal(event.ActiveOperations, &frame.ActiveOperations); err != nil {

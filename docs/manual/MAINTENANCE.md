@@ -35,7 +35,8 @@
 | `docs/manual/03-anotherme-and-assistants.md`    | AnotherMe、My Rules 与 Dreaming 自学习、多助手模板/分组/归档/My Helpers、Routines 全局自动化、群聊/`team.md`/任务委派/审批卡片/Wiki/记忆                                                                   |
 | `docs/manual/04-local-models-and-privacy.md`    | 本地模型（PolyStrata/oMLX/llama.cpp）与下载源、订阅制运行时/BYOK/Magpie 网关、后台模型路由与省流预设、上下文环形表、System Monitor、Privacy Airlock、Network Activity 与落盘隐私边界                       |
 | `docs/manual/05-terminal-and-power-features.md` | Herdr Core 集成终端与 Worktree Diff、Multi-Device Hub（LAN/Tailscale）、Compute Mesh/Game Mode、Android 伴侣配对、WeChat/iMessage/Chrome 扩展/Bean、数据导出导入、Evolution Atlas、Labs 开关与企业部署指引 |
-| `docs/manual/06-cli-and-troubleshooting.md`     | `linger-computer` / `lingerx-installer` / `install.sh` / `teamhub` / 运维 CLI 命令参考、日志路径与轮转、脱敏诊断包导出、常见故障排查                                                                       |
+| `docs/manual/06-cli-and-troubleshooting.md`     | `linger-computer` / `lingerx-installer` / `install.sh` / `teamhub` / 运维 CLI 命令参考、日志路径与轮转、脱敏诊断包与开发者调试面板、常见故障排查                                                           |
+| `docs/manual/07-messaging-channels.md`          | 7 种纯出站配置型个人 IM 通道（Telegram / Discord / 飞书(Lark) / Slack / 钉钉 / Matrix / Mattermost）配置、六位配对码、决策卡、自托管安全边界与故障排查                                                     |
 
 ## 4. 基于 `git diff` 的增量维护流程
 

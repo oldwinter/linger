@@ -648,7 +648,7 @@ type libraryEvent struct {
 	Total          float64         `json:"total"`
 	BytesPerSecond float64         `json:"bytes_per_second"`
 	Source         string          `json:"source"`
-	OK             bool            `json:"ok"`
+	OK             *bool           `json:"ok"`
 	Code           string          `json:"code"`
 	Detail         string          `json:"detail"`
 	Pool           string          `json:"pool"`

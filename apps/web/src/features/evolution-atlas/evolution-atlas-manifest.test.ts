@@ -19,7 +19,12 @@ import {
   buildLineageTrail,
   computeCausalClosure,
   deriveFormalSpineReleases,
+  formatVersionMinorKey,
+  matchesSpineTickVersion,
+  matchesVersionMinorSeries,
+  parseVersionMinorSeries,
   resolveCurrentVersionTag,
+  type FormalSpineRelease,
 } from "./evolution-manifest";
 import {
   epochSubtitleMessage,
@@ -276,6 +281,94 @@ describe("evolution-atlas manifest invariants", () => {
         expect(NODE_BY_ID[release.focusNodeId]).toBeDefined();
       }
     }
+  });
+
+  it("matches semantic minor series strictly without prefix collisions across single-, double-, and triple-digit minors (#2009)", () => {
+    expect(parseVersionMinorSeries("v0.1.0")).toEqual([0, 1]);
+    expect(parseVersionMinorSeries("0.1.2")).toEqual([0, 1]);
+    expect(parseVersionMinorSeries("v0.10.0")).toEqual([0, 10]);
+    expect(parseVersionMinorSeries("0.10.4")).toEqual([0, 10]);
+    expect(parseVersionMinorSeries("V0.12.0-beta.1")).toEqual([0, 12]);
+    expect(parseVersionMinorSeries("v0.100.0")).toEqual([0, 100]);
+    expect(parseVersionMinorSeries("v1.10.0")).toEqual([1, 10]);
+    expect(parseVersionMinorSeries("v0.1")).toEqual([0, 1]);
+    expect(parseVersionMinorSeries("PR #4")).toBeNull();
+    expect(parseVersionMinorSeries("v0.1abc")).toBeNull();
+    expect(parseVersionMinorSeries("v0.1.")).toBeNull();
+    expect(parseVersionMinorSeries("v0.1.0.1")).toBeNull();
+    expect(parseVersionMinorSeries("")).toBeNull();
+    expect(parseVersionMinorSeries(undefined)).toBeNull();
+
+    expect(formatVersionMinorKey("0.10.4")).toBe("v0.10");
+    expect(formatVersionMinorKey("V0.1.2")).toBe("v0.1");
+    expect(formatVersionMinorKey("PR #4")).toBeNull();
+
+    // Negative: double/triple-digit minors never collide with v0.1 or v1.1
+    for (const version of [
+      "v0.10.0",
+      "0.10.0",
+      "v0.10.4",
+      "v0.11.0",
+      "v0.12.0",
+      "v0.12.3",
+      "v0.100.0",
+      "v1.10.0",
+    ]) {
+      expect(matchesVersionMinorSeries(version, "v0.1")).toBe(false);
+      expect(matchesVersionMinorSeries(version, "v0.1.0")).toBe(false);
+    }
+    expect(matchesVersionMinorSeries("v1.10.0", "v1.1")).toBe(false);
+    expect(matchesVersionMinorSeries("v0.100.0", "v0.10")).toBe(false);
+
+    // Positive: v0.1.x matches v0.1 and never matches v0.10/v0.11/v0.12/v0.100/v1.1
+    for (const version of ["v0.1.0", "0.1.0", "v0.1.1", "v0.1.2", "v0.1.9"]) {
+      expect(matchesVersionMinorSeries(version, "v0.1")).toBe(true);
+      expect(matchesVersionMinorSeries(version, "v0.10")).toBe(false);
+      expect(matchesVersionMinorSeries(version, "v0.11")).toBe(false);
+      expect(matchesVersionMinorSeries(version, "v0.12")).toBe(false);
+      expect(matchesVersionMinorSeries(version, "v0.100")).toBe(false);
+      expect(matchesVersionMinorSeries(version, "v1.1")).toBe(false);
+    }
+
+    // Spine uniqueness: every version activates at most one tick across full + extended spines
+    const extendedReleases: readonly FormalSpineRelease[] = [
+      ...deriveFormalSpineReleases(),
+      { label: "v0.100.0", epochId: "craft", versionMatch: "v0.100" },
+      { label: "v1.1.0", epochId: "craft", versionMatch: "v1.1" },
+      { label: "v1.10.0", epochId: "craft", versionMatch: "v1.10" },
+    ];
+    const extendedTicks = buildSpineTicks("v0.12.0", extendedReleases);
+    const expectations: ReadonlyArray<readonly [string, string]> = [
+      ["PR #4", "PR #4"],
+      ["v0.1.0", "v0.1.0"],
+      ["0.1.0", "v0.1.0"],
+      ["v0.1.1", "v0.1.0"],
+      ["v0.1.9", "v0.1.0"],
+      ["v0.9.0", "v0.9.0"],
+      ["v0.10.0", "v0.10.0"],
+      ["0.10.0", "v0.10.0"],
+      ["v0.10.4", "v0.10.0"],
+      ["v0.11.0", "v0.11.0"],
+      ["v0.12.0", "v0.12.0"],
+      ["v0.100.0", "v0.100.0"],
+      ["v1.1.0", "v1.1.0"],
+      ["v1.10.0", "v1.10.0"],
+    ];
+    for (const [candidate, expectedTick] of expectations) {
+      const matched = extendedTicks
+        .filter((tick) => matchesSpineTickVersion(candidate, tick))
+        .map((tick) => tick.label);
+      expect(matched, `candidate ${candidate}`).toEqual([expectedTick]);
+    }
+
+    // Patch currentVersionTag collapses onto its existing minor tick without duplicating it
+    const patchNowTicks = buildSpineTicks("0.12.1");
+    expect(
+      patchNowTicks.filter((tick) => tick.versionMatch === "v0.12"),
+    ).toHaveLength(1);
+    const nowTick = patchNowTicks.find((tick) => tick.isNow);
+    expect(nowTick?.label).toBe("v0.12.1");
+    expect(nowTick?.focusNodeId).toBe("local-models-voice-gateway-v012");
   });
 
   it("strictly isolates open Horizon PRs inside the Horizon epoch", () => {

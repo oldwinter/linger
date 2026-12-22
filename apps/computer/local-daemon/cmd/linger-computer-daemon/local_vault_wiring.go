@@ -60,6 +60,7 @@ func startDaemonControlServer(
 	resourceHandler http.Handler,
 	storageHandler http.Handler,
 	unifiedGatewayHandler http.Handler,
+	localModelsHandlers ...http.Handler,
 ) (func(), error) {
 	server, err := ctrlserver.New(stateDir, controller)
 	if err != nil {
@@ -87,6 +88,9 @@ func startDaemonControlServer(
 	}
 	if unifiedGatewayHandler != nil {
 		server.SetUnifiedGatewayHandler(unifiedGatewayHandler)
+	}
+	if len(localModelsHandlers) > 0 && localModelsHandlers[0] != nil {
+		server.SetLocalModelsHandler(localModelsHandlers[0])
 	}
 	if err := server.Start(); err != nil {
 		return nil, err

@@ -360,6 +360,8 @@ export interface ConnectedRunner {
   windowsGitBash: boolean;
   /** Whether this Computer positively advertised dsh_extensions support post-welcome. */
   dshExtensionsSupported: boolean;
+  /** Whether the Computer explicitly advertised `byok_display_name` post-welcome. */
+  byokDisplayNameSupported: boolean;
   /**
    * Registration snapshots sent on this connection whose receipt has not
    * arrived. A diagnostics change can send a new snapshot before the Daemon

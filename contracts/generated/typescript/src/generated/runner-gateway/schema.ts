@@ -411,6 +411,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
         "byok_concurrency",
+        "byok_display_name",
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
@@ -2454,6 +2455,13 @@ export const runnerGatewayEnvelopeSchema = {
           minLength: 1,
           maxLength: 256,
         },
+        display_name: {
+          description:
+            "Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.",
+          type: "string",
+          minLength: 0,
+          maxLength: 64,
+        },
         context_window: {
           type: "integer",
           minimum: 1,
@@ -2497,6 +2505,12 @@ export const runnerGatewayEnvelopeSchema = {
         model_id: {
           type: "string",
           maxLength: 256,
+        },
+        display_name: {
+          description:
+            "Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.",
+          type: "string",
+          maxLength: 64,
         },
         context_window: {
           type: "integer",
@@ -9021,6 +9035,11 @@ export const runnerGatewayEnvelopeSchema = {
         dsh_extensions_supported: {
           description:
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
+        byok_display_name: {
+          description:
+            "Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.",
           type: "boolean",
         },
       },

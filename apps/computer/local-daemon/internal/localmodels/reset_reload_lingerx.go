@@ -1,0 +1,495 @@
+package localmodels
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+// ReloadAndWaitLoaded triggers an explicit load/reload action for modelID and
+// verifies BOTH that the exact reload job itself exited cleanly with zero
+// error (exit code 0, terminal "result" event, no refusal or error event) AND
+// that the subsequent post-job snapshot refresh confirms a fresh terminal
+// "loaded" state. Any refusal, error event, missing result event, non-zero
+// exit code, a "result" event with explicit ok:false, or a "result" naming a
+// different model fails closed even if status.json still reports a stale
+// "loaded" row.
+func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error {
+	if l == nil {
+		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = l.ensureLoadTimeout
+		if timeout <= 0 {
+			timeout = 25 * time.Second
+		}
+	}
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return errLibraryClosed
+	}
+	since := l.commits
+	known := l.current != nil
+	l.mu.Unlock()
+
+	budget, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Managed backends (for example oMLX) execute LoadModel synchronously inside
+	// runBackendLoadAction and only answer nil after LoadModel returns nil and
+	// Refresh completes.
+	if backend, engine := l.backendForModelLoad(id); backend != nil {
+		return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout)
+	}
+	if !known && l.hasLoadableBackend() {
+		l.Refresh(budget)
+		if backend, engine := l.backendForModelLoad(id); backend != nil {
+			return l.reloadViaManagedBackend(ctx, budget, id, backend, engine, since, timeout)
+		}
+	}
+
+	tool := l.currentTool()
+	if tool == nil || !tool.installed() {
+		return &LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id}
+	}
+	return l.runSupervisedReload(ctx, budget, id, since)
+}
+
+func (l *Library) reloadViaManagedBackend(
+	ctx, budget context.Context,
+	id string,
+	backend LoadableBackend,
+	engine string,
+	since uint64,
+	timeout time.Duration,
+) error {
+	refusal, answered := l.runBackendLoadAction(budget, id, backend, engine, l.now().Add(timeout))
+	if !answered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
+	}
+	if refusal != nil {
+		return l.reloadRefusalError(id, refusal)
+	}
+	return l.waitLoaded(ctx, budget, id, since, true)
+}
+
+func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRefusal) error {
+	if l.ctx.Err() != nil {
+		return errLibraryClosed
+	}
+	code := CodeLoadFailed
+	if refusal != nil && strings.TrimSpace(refusal.Code) != "" {
+		code = strings.TrimSpace(refusal.Code)
+	}
+	return &LocalModelLoadError{Code: code, ModelID: id}
+}
+
+func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64) error {
+	defer l.beginUserPrefetchPreemption()()
+
+	launchCtx, gen, refusal := l.enterPreLaunch()
+	if refusal != nil {
+		return l.reloadRefusalError(id, refusal)
+	}
+
+	action := Action{Name: ActionLoad, Model: id}
+	outcomeCh := make(chan error, 1)
+	var finishOnce sync.Once
+	finish := func(err error) {
+		finishOnce.Do(func() {
+			outcomeCh <- err
+		})
+	}
+
+	go func() {
+		defer l.wg.Done()
+		defer l.leavePreLaunch()
+
+		if !l.settled() {
+			if err := l.awaitSettled(launchCtx); err != nil {
+				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+					finish(l.reloadRefusalError(id, fenced))
+					return
+				}
+				finish(errLibraryClosed)
+				return
+			}
+		}
+
+		l.mu.Lock()
+		known := l.current != nil
+		settleWaited := l.settleWaited
+		snapshotTrusted := !settleWaited || l.postSettleSnapshot
+		l.mu.Unlock()
+		if !known || !snapshotTrusted {
+			l.Refresh(launchCtx)
+			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+				finish(l.reloadRefusalError(id, fenced))
+				return
+			}
+		}
+
+		if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+			finish(l.reloadRefusalError(id, fenced))
+			return
+		}
+
+		refreshOnRefusal := false
+		const forceBypassLeases = false
+		l.mu.Lock()
+		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
+		var releaseReset func()
+		if needsReset {
+			var reserveErr error
+			releaseReset, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
+			if reserveErr != nil {
+				l.mu.Unlock()
+				finish(&LocalModelLoadError{Code: CodeModelBusy, ModelID: id})
+				return
+			}
+			l.cancelPrefixWarmupLocked(action.Model)
+		}
+		l.mu.Unlock()
+		if needsReset {
+			resetReleased := false
+			defer func() {
+				if !resetReleased && releaseReset != nil {
+					releaseReset()
+				}
+			}()
+			l.cancelProbe(action.Model)
+			unloadCtx, cancel := context.WithTimeout(launchCtx, l.actionTimeout)
+			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
+			cancel()
+			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+				finish(l.reloadRefusalError(id, fenced))
+				return
+			}
+			unloadRefusal := documentRefusal(stdout, exitCode, err)
+			slog.Info("local_models.action_finished", "action", ActionUnload, "model", action.Model,
+				"exit_code", exitCode, "refused", unloadRefusal != nil, "reason", "reset_before_reload")
+			if unloadRefusal != nil {
+				if launchCtx.Err() == nil {
+					l.Refresh(launchCtx)
+				}
+				finish(l.reloadRefusalError(id, unloadRefusal))
+				return
+			}
+			l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			if releaseReset != nil {
+				resetReleased = true
+				releaseReset()
+			}
+			refreshOnRefusal = true
+		}
+
+		output, err := l.jobOutput()
+		if err != nil {
+			slog.Warn("local_models.job_output_failed", "action", action.Name, "error", err)
+			if refreshOnRefusal && launchCtx.Err() == nil {
+				l.Refresh(launchCtx)
+				l.runtimeChanged()
+			}
+			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
+			return
+		}
+
+		if fenced := l.reserveLaunch(gen); fenced != nil {
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+			finish(l.reloadRefusalError(id, fenced))
+			return
+		}
+		tool := l.currentTool()
+		if tool == nil {
+			l.wg.Add(-2)
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+			finish(&LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id})
+			return
+		}
+		cmd := tool.command(l.environment, action)
+		cmd.Stdout, cmd.Stderr = output, output
+		process.Prepare(cmd)
+		if err := cmd.Start(); err != nil {
+			l.wg.Add(-2)
+			_ = output.Close()
+			_ = os.Remove(output.Name())
+			slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
+			if refreshOnRefusal && launchCtx.Err() == nil {
+				l.Refresh(launchCtx)
+				l.runtimeChanged()
+			}
+			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
+			return
+		}
+		_ = output.Close()
+
+		l.mu.Lock()
+		fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+		l.mu.Unlock()
+		if fencedByStop {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			_ = os.Remove(output.Name())
+			l.wg.Add(-2)
+			ref := stoppingRefusal
+			finish(l.reloadRefusalError(id, &ref))
+			return
+		}
+
+		slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
+		exited := make(chan int, 1)
+		go func() {
+			_ = cmd.Wait()
+			exited <- cmd.ProcessState.ExitCode()
+		}()
+		events := make(chan libraryEvent, 64)
+		ended := make(chan jobTailResult, 1)
+		go func() {
+			defer l.wg.Done()
+			ended <- l.tail(action, output.Name(), exited, events)
+		}()
+		go func() {
+			defer l.wg.Done()
+			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish)
+		}()
+	}()
+
+	select {
+	case jobErr := <-outcomeCh:
+		if jobErr != nil {
+			return jobErr
+		}
+		return l.waitLoaded(ctx, budget, id, since, true)
+	case <-budget.Done():
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id}
+	case <-l.ctx.Done():
+		return errLibraryClosed
+	}
+}
+
+// reloadResultEventFailure reports whether a terminal "result" event must be
+// rejected as a reload failure: an explicit ok:false, or a returned model
+// (string form or object .id) that does not match the model the reload was
+// asked for. The returned code is the tool's own error code when present.
+func reloadResultEventFailure(event libraryEvent, wantModel string) (failed bool, code string) {
+	code = strings.TrimSpace(event.Code)
+	if code == "" {
+		code = CodeLoadFailed
+	}
+	if event.OK != nil && !*event.OK {
+		return true, code
+	}
+	if got := reloadResultModelID(event); got != "" && got != wantModel {
+		return true, code
+	}
+	return false, code
+}
+
+// reloadResultModelID extracts the model ID a result event names, accepting
+// both the string form ("model":"<id>") and the object form
+// ("model":{"id":"<id>"}). It returns "" when the event names no model.
+func reloadResultModelID(event libraryEvent) string {
+	if len(event.Model) == 0 {
+		return ""
+	}
+	var id string
+	if json.Unmarshal(event.Model, &id) == nil {
+		return strings.TrimSpace(id)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(event.Model, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
+}
+
+func (l *Library) superviseReloadJob(
+	action Action,
+	events <-chan libraryEvent,
+	ended <-chan jobTailResult,
+	refreshOnRefusal bool,
+	finish func(error),
+) {
+	answered := false
+	accepted := false
+	var initialRefusal *wire.LocalModelActionRefusal
+	var jobPtr *job
+	markOutcome := func(refusal *wire.LocalModelActionRefusal) {
+		if answered {
+			return
+		}
+		answered = true
+		accepted = refusal == nil
+		initialRefusal = refusal
+		if accepted {
+			jobPtr = &job{action: action}
+			l.mu.Lock()
+			l.cancelProbeLocked(action.Model)
+			l.cancelPrefixWarmupLocked(action.Model)
+			l.jobs[action.Model] = jobPtr
+			delete(l.causes, action.Model)
+			l.mu.Unlock()
+		}
+	}
+
+	var final *libraryEvent
+	var errorEvent *libraryEvent
+	phaseGroup := ""
+	for event := range events {
+		switch event.Event {
+		case "progress":
+			markOutcome(nil)
+			nextGroup := libraryEventPhaseGroup(event)
+			if nextGroup != phaseGroup {
+				phaseGroup = nextGroup
+				l.phaseStarted(event)
+			} else {
+				l.progress(event)
+			}
+		case "result":
+			ev := event
+			if failed, code := reloadResultEventFailure(event, action.Model); failed {
+				// A terminal "result" that reports ok:false or names a
+				// different model never counts as reload success: latch it
+				// as an error event (carrying the tool's own error code,
+				// mirroring setup_cli's prepare forwarding) BEFORE the
+				// post-job snapshot is trusted, so an unchanged stale
+				// "loaded" row cannot complete the reset.
+				markOutcome(nil)
+				ev.Code = code
+				errorEvent = &ev
+				final = &ev
+			} else {
+				markOutcome(nil)
+				final = &ev
+			}
+		case "error":
+			markOutcome(event.refusal())
+			ev := event
+			errorEvent = &ev
+			final = &ev
+		}
+	}
+
+	tailRes := <-ended
+	exitCode := tailRes.exitCode
+	if l.ctx.Err() != nil {
+		finish(errLibraryClosed)
+		return
+	}
+	if !answered {
+		noEventAttrs := []any{"action", action.Name, "model", action.Model, "exit_code", exitCode}
+		if len(tailRes.stderrTail) > 0 {
+			noEventAttrs = append(noEventAttrs, "stderr_tail", clipTail(strings.Join(tailRes.stderrTail, "\n"), 1000))
+		}
+		if tailRes.suppressed > 0 {
+			noEventAttrs = append(noEventAttrs, "stderr_suppressed", tailRes.suppressed)
+		}
+		slog.Warn("local_models.job_without_events", noEventAttrs...)
+		markOutcome(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "localmodels exited without a result"})
+	}
+
+	// Only accept the reload job as succeeded when it was accepted, emitted no
+	// error event, produced a terminal "result" event, and exited with code 0.
+	succeeded := accepted && errorEvent == nil && final != nil && final.Event == "result" && exitCode == 0
+	var jobErr error
+	if !succeeded {
+		switch {
+		case !accepted && initialRefusal != nil:
+			jobErr = l.reloadRefusalError(action.Model, initialRefusal)
+		case errorEvent != nil:
+			code := strings.TrimSpace(errorEvent.Code)
+			if code == "" {
+				code = CodeLoadFailed
+			}
+			jobErr = &LocalModelLoadError{Code: code, ModelID: action.Model}
+		default:
+			jobErr = &LocalModelLoadError{Code: CodeToolFailed, ModelID: action.Model}
+		}
+	}
+
+	outcome := "failed"
+	if succeeded {
+		outcome = "succeeded"
+	} else if errorEvent != nil && errorEvent.Code != "" {
+		outcome = errorEvent.Code
+	} else if final != nil && final.Code != "" {
+		outcome = final.Code
+	}
+	attrs := []any{"action", action.Name, "model", action.Model,
+		"exit_code", exitCode, "outcome", outcome, "accepted", accepted}
+	if errorEvent != nil && strings.TrimSpace(errorEvent.Detail) != "" {
+		attrs = append(attrs, "detail", redact.Text(clip(strings.TrimSpace(errorEvent.Detail), 500)))
+	}
+	if !succeeded && len(tailRes.stderrTail) > 0 {
+		attrs = append(attrs, "stderr_tail", clipTail(strings.Join(tailRes.stderrTail, "\n"), 1000))
+	}
+	if tailRes.suppressed > 0 {
+		attrs = append(attrs, "stderr_suppressed", tailRes.suppressed)
+	}
+	slog.Info("local_models.job_finished", attrs...)
+
+	if !accepted {
+		if refreshOnRefusal {
+			l.Refresh(l.ctx)
+			l.runtimeChanged()
+		}
+		finish(jobErr)
+		return
+	}
+
+	l.mu.Lock()
+	if l.jobs[action.Model] == jobPtr {
+		delete(l.jobs, action.Model)
+	}
+	l.downloadTracker.clear(action.Model)
+	l.jobEnded[action.Model] = l.commits
+	l.evictThinkingControlsForModelLocked(action.Model)
+	if succeeded {
+		delete(l.piInstances, action.Model)
+		l.touchActivityLocked(action.Model)
+	}
+	if errorEvent != nil {
+		if cause := errorEvent.cause(); cause != nil {
+			l.causes[action.Model] = cause
+		}
+	}
+	l.mu.Unlock()
+
+	if succeeded {
+		if tool := l.currentTool(); tool != nil {
+			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
+				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {
+					slog.Warn("local_models.standby_resume_clear_failed", "error", err)
+				}
+			}
+		}
+	}
+	l.Refresh(l.ctx)
+	l.runtimeChanged()
+	finish(jobErr)
+}

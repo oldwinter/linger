@@ -5,77 +5,77 @@
       "version": "0.12.0",
       "publishedAt": "2026-12-22",
       "zh": {
-        "headline": "多类型本地模型与语音引擎、统一本地模型网关、存储与设置重塑、全 9 渠道融入旁聊树及开发者模式上线",
-        "summary": "本次里程碑更新围绕本地算力、空间治理与日常效率全面进化：带来多类型本地模型中心与全维本地语音引擎、低内存超轻量网关模式、统一「存储与文件」与平铺设置中心、全 9 大个人 IM 渠道融入旁聊树，「指哪问哪」独立设置与 4 层隐私护盾，以及按需开启的开发者模式和多项对话工作流提效。",
+        "headline": "本地全模态模型与统一网关、DeepSeek Harness 引擎、实时中心弹出面板、回复推理遥测、工作文件夹与全 9 渠道旁聊融合",
+        "summary": "本次里程碑更新全面进化本地算力、对话交互与空间治理：带来多类型本地模型（语音、跨平台向量嵌入/重排与离线文字识别）、后台小模型分族控温与快慢双队列、低内存统一网关与原生 DeepSeek Harness 引擎；推出实时中心原地弹出交互面板、每条回复推理遥测条、视频悬停静音预览、全 9 大个人 IM 渠道融入旁聊树；同时上线可见可控的助手工作文件夹、统一「存储与文件」与平铺设置中心、「指哪问哪」4 层隐私护盾、运行期智能防休眠守卫与按需开启的开发者模式。",
         "highlights": [
           {
             "icon": "cpu",
             "module": "models",
-            "actionPath": "settings/gateway",
-            "title": "多类型本地模型中心、全维本地语音引擎与超轻量统一网关",
-            "summary": "全新多类别本地模型中心支持硬件加速按需切换，原生接入 Kokoro v1.1 与 Qwen3-TTS CustomVoice 语音合成及 FunASR Nano、Qwen3-ASR 1.7B 语音识别；内嵌兼容 OpenAI / Anthropic 与多模态端点的本地统一模型网关，新增低内存「网关模式」独立控制台与三态托盘，无需重载已加载模型即可显著释放内存。"
+            "actionPath": "settings/models",
+            "title": "本地全模态模型、后台分族控温、统一网关与 DeepSeek Harness 引擎",
+            "summary": "多类型本地模型中心支持硬件加速按需切换，原生接入 Kokoro v1.1、Qwen3-TTS CustomVoice 语音合成，FunASR Nano、Qwen3-ASR 1.7B 语音识别，以及跨平台 ONNX 向量嵌入（Qwen3-Embedding-0.6B）、重排（Qwen3-Reranker）与 PP-OCRv6 离线文字识别，自动接入本地检索并在加速异常时回退 CPU；后台模型页直观呈现按模型族推荐的最适温度与自定义调节，升级按能力分层的一键省 token 预设，开放后台关闭或低思考预算及快慢双队列避免任务互相阻塞；内嵌兼容 OpenAI / Anthropic 与多模态接口的本地统一网关，支持低内存「网关模式」独立控制台与三态托盘，释放内存且无需重载已加载模型；并原生接入 DeepSeek Harness 引擎，提供默认隔离托管、本地网关隐私保护、飞行模式预检与技能 / MCP 互通。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "实时中心弹出交互面板、每条回复推理遥测、全 9 渠道旁聊融合与对话提效",
+            "summary": "点击实时中心任意条目不再跳转离开当前对话，原地浮起右侧交互面板（窄窗与移动端自适应弹窗或抽屉），可直接回复、写备注、审批、重试并保留草稿；每条助手回复下方新增轻量推理遥测条，直观展示 token 用量、总耗时 / TTFT、生成速度（tok/s，无真实逐字速度的外部引擎诚实省略）、缓存命中率与多步步数，支持悬停明细与偏好切换；聊天本地视频支持悬停静音预览与进度条扫览，图片与视频帧支持点选/框选标注，代码块支持一键下载真实文件；新增钉钉 Stream、Matrix 与 Mattermost 纯出站渠道，全 9 大个人 IM 渠道融入 Another Me 旁聊树并支持外部 IM 使用 /status、/stop 快捷控单；同步带来多助手交接工作流与交班简报、按转写剪辑会议录音、本地证据决策草稿、网页选区自动化与本地档案审阅卡片。"
           },
           {
             "icon": "layout",
             "module": "settings",
             "actionPath": "settings/data",
-            "title": "统一「存储与文件」中心、知识库批量治理与设置/资源管理器重构",
-            "summary": "资料库新增文件批量管理以及带安全回收站与物理清理的非空文件夹删除，并推出统一「存储与文件」中心集中掌握工作区、模型与缓存占用；系统设置重构为清爽平铺分组并新增独立扩展中心（MCP / Skill / 二级工具菜单），进程与内存管理升级为平铺可排序资源树并配备 28 类原生进程与运行时图标。"
-          },
-          {
-            "icon": "sparkles",
-            "module": "rooms",
-            "actionPath": "settings/channels",
-            "title": "全 9 渠道融入旁聊树、「指哪问哪」4 层护盾、开发者模式与工作流提效",
-            "summary": "新增钉钉 Stream、Matrix 与 Mattermost 纯出站渠道，全 9 大个人 IM 渠道有机融入 Another Me 旁聊树，支持外部 IM 使用 /status、/stop 快捷控单及聊天代码块一键下载真实文件；「指哪问哪」迎来独立设置页、实时交互预览、自定义快捷动作与敏感应用 4 层隐私护盾；同步上线按需开启的开发者模式（本机回环 CDP、全链路调用追踪与调试面板）、图片与视频帧可视化点选/框选标注、按转写文本剪辑会议录音、多助手交接工作流与实时中心交班简报、本地证据决策草稿、网页选区自动化与本地档案审阅卡片。"
+            "title": "助手工作文件夹、统一「存储与文件」、设置与资源重塑、「指哪问哪」护盾与智能防休眠",
+            "summary": "每个助手的产出工作文件夹现已默认按助手归档至 ~/LingerX/Assistants/ 对应子文件夹，支持自定义全局根路径、单助手覆盖、一键打开以及旧隐藏目录产物的安全复制迁移；资料库新增文件批量管理与带安全回收站和物理清理的非空文件夹删除，统一「存储与文件」中心集中呈现工作区、模型与缓存占用；系统设置重构为清爽平铺分组并新增独立扩展中心（MCP / Skill / 二级工具菜单），资源管理升级为平铺可排序资源树并配备 28 类原生进程与运行时图标；「指哪问哪」迎来独立设置页、实时预览、自定义快捷动作与敏感应用 4 层隐私护盾；新增运行期智能防休眠守卫（兼容完整模式与网关模式，助手执行任务期间防系统误休眠，结束自动恢复）以及按需开启的开发者模式（本机回环浏览器调试、全链路调用追踪与调试面板）。"
           }
         ],
         "fixes": [
           "对话与界面：统一全站右键菜单与精简 macOS 菜单栏，升级对话跳转聚光高亮并消除启动瀑布、动画风暴与空闲轮询开销",
-          "对话与界面：精简实时中心行布局并去除重复回显，归档任务侧栏新增只读操作提示，修复 Markdown 表格表头提取与日程日期本地化显示",
-          "桌面与更新：加固自动更新断点续传重试与原地检查状态反馈，修复「设置 › 关于」更新日志入口误触更新检查的问题",
-          "桌面与更新：升级进化星图至 v0.12.0，新增本地模型语音、统一网关、存储设置重构、9 渠道旁聊融合与开发者模式等里程碑并优化标尺间距",
+          "对话与界面：精简实时中心行布局并去除重复回显，归档任务侧栏新增只读操作提示，修复 Markdown 表格表头提取与日程日期本地化，并为全局自动化数据源断连补齐中文本地化诊断与排查分流",
+          "桌面与更新：加固冷启动超时保护，超时时以带诊断步骤与一键重试的独立恢复界面替代白屏，并强化自动更新断点续传重试与原地检查反馈",
+          "桌面与更新：修复「设置 › 关于」更新日志入口误触更新检查的问题，并升级进化星图至 v0.12.0，补齐本版本重点里程碑与优化标尺间距",
           "手机配对与渠道：修复手机扫码配对停滞在确认码界面的问题，优化配对弹窗加载前取消、会话撤销原因识别与中继重连/静默暂停指引",
-          "手机配对与渠道：加固 Slack 文件上传限流退避与冷却状态同步及卡片发送校验，提升外部 IM 渠道消息投递稳定性",
+          "手机配对与渠道：优化钉钉 Stream 断线重连退避重置与统一渠道校验，加固 Slack 文件上传限流退避、冷却状态同步与卡片发送校验，提升外部 IM 消息投递稳定性",
           "运行引擎与存储安全：修复上下文压缩期间的运行与对话死锁，明确后台等待命令状态并新增空闲超时看门狗、一键失败诊断导出及运行时健康探针",
-          "运行引擎与存储安全：加固工作区删除权限校验与存储清理安全收据，延后夜间 Wiki 巡检至最新内容发布完成，并隔离原生运行通信与拒绝写入后的无效重试"
+          "运行引擎与存储安全：加固本地小模型后台结构化提取与记忆防误删保护，延后夜间 Wiki 巡检至最新内容发布完成，并强化工作区删除校验、清理安全收据、原生运行隔离与拒绝写入后停止无效重试"
         ]
       },
       "en": {
-        "headline": "Multi-category Local Models & Voice Engines, Unified Local Gateway, Storage & Settings Overhaul, All 9 IM Channels in Side-Chat Tree, and Developer Mode",
-        "summary": "This milestone release expands local AI, workspace governance, and daily flow across the board: a multi-category Local Models Hub with full-dimension voice engines, an ultra-lightweight local Gateway Mode, unified Storage & Files and flattened Settings with an Orca-style Resource Manager, all 9 personal IM channels folded into the Another Me side-chat tree, dedicated Point & Chat settings with a 4-layer privacy shield, and opt-in Developer Mode with rich chat and workflow upgrades.",
+        "headline": "Local Multimodal Models & Gateway, DeepSeek Harness Engine, Live Center Popover, Reply Telemetry, Assistant Working Folders & All 9 IM Channels",
+        "summary": "This milestone release expands local AI, daily chat flow, and workspace control: a multi-category Local Models Hub (voice, cross-platform embedding/reranking, and offline OCR), per-model background temperature controls with dual-lane queuing, a low-memory local Unified Gateway, and the native DeepSeek Harness engine; an Orca-style Live Center floating popover, per-reply inference telemetry, video hover preview, and all 9 personal IM channels folded into the side-chat tree; plus visible assistant working folders, unified Storage & Files, flattened Settings and Resource Manager, a 4-layer Point & Chat privacy shield, smart runtime keep-awake protection, and opt-in Developer Mode.",
         "highlights": [
           {
             "icon": "cpu",
             "module": "models",
-            "actionPath": "settings/gateway",
-            "title": "Multi-category Local Models Hub, full-dimension local voice engines, and ultra-lightweight Unified Gateway",
-            "summary": "Manage local models across categories with an on-demand hardware acceleration toggle and native support for Kokoro v1.1 and Qwen3-TTS CustomVoice speech synthesis alongside FunASR Nano and Qwen3-ASR 1.7B speech recognition. A built-in local Unified Gateway exposes OpenAI/Anthropic and multimodal endpoints, paired with a low-memory Gateway Mode standalone console and tri-state tray that reclaims memory without reloading loaded models."
+            "actionPath": "settings/models",
+            "title": "Local multimodal models, per-model background controls, Unified Gateway & DeepSeek Harness engine",
+            "summary": "Manage local models with an on-demand hardware acceleration toggle: Kokoro v1.1 and Qwen3-TTS CustomVoice TTS, FunASR Nano and Qwen3-ASR 1.7B ASR, plus cross-platform ONNX embedding (Qwen3-Embedding-0.6B), reranking (Qwen3-Reranker), and PP-OCRv6 offline OCR for local retrieval with automatic CPU fallback. Background Models adds explicit per-family temperature controls, capability-tiered token-saving presets, off/low thinking budgets, and a fast/slow dual-lane queue to prevent head-of-line blocking. The built-in Unified Gateway serves OpenAI/Anthropic and multimodal endpoints with a low-memory Gateway Mode console and tri-state tray that frees memory without reloading models, alongside native DeepSeek Harness engine support with isolated setup, local gateway privacy, air-gap preflight, and Skills/MCP interop."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Live Center interactive popover, per-reply telemetry, all 9 IM channels in side-chat tree & chat upgrades",
+            "summary": "Clicking any Live Center item opens a floating interactive panel in place (adaptive modal/drawer on narrow or mobile screens) to reply, add notes, approve, and retry with draft protection without leaving your chat. Each reply gains an inference telemetry footer showing tokens, duration/TTFT, speed (tok/s, honestly omitted when external engines lack per-token timing), cache hit rate, and steps, with hover breakdowns and visibility settings. Chat adds muted hover preview and scrubbing for local videos, pin/box annotation on images and video frames, and one-click code-block file downloads. All 9 personal IM channels (adding DingTalk Stream, Matrix, and Mattermost) merge into the Another Me side-chat tree with /status and /stop controls, alongside multi-agent handoffs, handoff briefs, transcript meeting audio editing, local evidence drafts, selected-region web automation, and local profile review cards."
           },
           {
             "icon": "layout",
             "module": "settings",
             "actionPath": "settings/data",
-            "title": "Unified Storage & Files center, batch Library management, and flattened Settings & Resource Manager",
-            "summary": "Library gains batch file operations and recursive folder deletion backed by a safe Trash and physical purge, paired with a unified Storage & Files center covering workspaces, models, and caches. Settings is reorganized into flat groups with a dedicated Extensions hub (MCP, Skills, and a two-level Tools submenu), while process and memory management transforms into a flat sortable resource tree with 28 native process and runtime icons."
-          },
-          {
-            "icon": "sparkles",
-            "module": "rooms",
-            "actionPath": "settings/channels",
-            "title": "All 9 IM channels in side-chat tree, Point & Chat 4-layer privacy shield, Developer Mode, and workflow upgrades",
-            "summary": "DingTalk Stream, Matrix, and Mattermost join pure-outbound personal IM channels as all 9 providers merge naturally into the Another Me side-chat tree, complete with /status and /stop run controls from external IM and one-click real file downloads from chat code blocks. Point & Chat adds a dedicated settings page with live interactive preview, custom quick actions, enhanced floating windows, and a 4-layer sensitive-app privacy shield. Opt-in Developer Mode brings loopback CDP, full-chain call tracing, and a global debug panel alongside visual pin/box annotation for chat images and video frames, transcript-driven meeting audio editing, reusable multi-agent workflow handoffs with Live Center handoff briefs, local evidence decision drafts, selected-region web automation, and local profile review cards."
+            "title": "Assistant working folders, unified Storage & Files, Settings & Resource Manager overhaul, privacy shield & keep-awake",
+            "summary": "Assistant working folders are now visible and controllable (defaulting to per-assistant folders under ~/LingerX/Assistants/), with global root and per-assistant overrides, one-click open, and safe migration for legacy outputs. Library adds batch file management and recursive folder deletion with safe Trash and physical purge, paired with a unified Storage & Files center. Settings moves to flat groups with a dedicated Extensions hub (MCP, Skills, and two-level Tools menu), and Resource Manager becomes a flat sortable tree with 28 native process icons. Point & Chat adds a dedicated settings page with live preview, custom actions, and a 4-layer privacy shield. Smart runtime keep-awake protection prevents unwanted sleep during active tasks across Full and Gateway modes and restores sleep automatically, alongside opt-in Developer Mode (local browser debugging, call tracing, and a debug panel)."
           }
         ],
         "fixes": [
           "Chat & Interface: Unified Web context menus and streamlined macOS app and tray menus, upgraded chat jump-target spotlight focus, and eliminated startup waterfalls, animation storms, and idle polling",
-          "Chat & Interface: Refined Live Center row layout without duplicate echoes, added archived read-only guidance in the task sidebar, skipped Markdown table headers during extraction, and localized day planner saved dates",
-          "Desktop & Updates: Hardened desktop updater resume retries with in-place check feedback and opened the release changelog dialog directly from Settings › About",
-          "Desktop & Updates: Upgraded Evolution Atlas to v0.12.0 with milestones for local voice engines, Unified Gateway, Storage & Settings overhaul, 9-channel side-chat integration, and Developer Mode",
-          "Phone Pairing & Channels: Fixed phone QR pairing getting stuck on confirmation codes, improved early pairing cancellation and session revocation clarity, and added relay retry and air-gap pause guidance in Phones",
-          "Phone Pairing & Channels: Improved Slack upload rate-limit backoff, cooldown sync, and pending card validation for reliable external IM delivery",
+          "Chat & Interface: Refined Live Center row layout without duplicate echoes, added archived read-only guidance in the task sidebar, skipped Markdown table headers during extraction, localized day planner dates, and localized global automation source-disconnect diagnostics and fault triage",
+          "Desktop & Updates: Hardened cold-start timeout recovery and replaced blank white screens with a standalone recovery interface offering diagnostics and one-click retry, alongside firmer updater resume retries and in-place check feedback",
+          "Desktop & Updates: Opened the release changelog dialog directly from Settings › About without triggering update checks, and upgraded Evolution Atlas to v0.12.0 with updated milestones and ruler spacing",
+          "Phone Pairing & Channels: Fixed Mobile App QR pairing getting stuck on confirmation codes, improved early pairing cancellation and session revocation clarity, and added Relay retry and air-gap pause guidance in Phones",
+          "Phone Pairing & Channels: Reset DingTalk Stream reconnect backoff after established disconnects with unified channel validation, and hardened Slack upload rate-limit backoff, cooldown sync, and pending card validation",
           "Runtime & Storage Safety: Resolved a run and conversation deadlock during context compaction, clarified background waiting commands with an idle timeout watchdog, added failure diagnostics export packages, and wired post-install runtime health probes",
-          "Runtime & Storage Safety: Hardened workspace deletion authorization and cleanup safety receipts, deferred nightly Wiki checks until the latest Wiki is published, isolated native run communication, and stopped retries after declined writes"
+          "Runtime & Storage Safety: Hardened local small-model background extraction and memory deletion safeguards, deferred nightly Wiki checks until the latest Wiki is published, hardened workspace deletion authorization and cleanup receipts, isolated native run communication, and stopped retries after declined writes"
         ]
       }
     },

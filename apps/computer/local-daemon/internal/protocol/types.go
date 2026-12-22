@@ -95,6 +95,7 @@ type Event struct {
 	DshExtensionsSupported *bool           `json:"dsh_extensions_supported,omitempty"`
 	ActiveOperations       json.RawMessage `json:"active_operations,omitempty"`
 	AgentRunners           json.RawMessage `json:"agent_runners,omitempty"`
+	ByokDisplayName        *bool           `json:"byok_display_name,omitempty"`
 	SentAt                 time.Time       `json:"sent_at"`
 	Payload                json.RawMessage `json:"payload,omitempty"`
 }
