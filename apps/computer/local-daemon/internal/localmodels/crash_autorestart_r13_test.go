@@ -268,8 +268,12 @@ func TestR13AttachedCloseStopsTracker(t *testing.T) {
 	held, release := make(chan bool, 1), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(release) })
 	var closed, final atomic.Bool
-	var afterClosePolls, afterCloseUnloads atomic.Int32
+	var afterClosePolls, afterCloseUnloads, afterCloseRequests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Count EVERY route arriving after Close, not just status polls.
+		if closed.Load() {
+			afterCloseRequests.Add(1)
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/load"):
 			w.WriteHeader(http.StatusAccepted)
@@ -322,6 +326,14 @@ func TestR13AttachedCloseStopsTracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed.Store(true)
+	// Settlement must complete while the status response is STILL held:
+	// Close cancels the registered poll and wakes waiters on shutdown.
+	settleCtx, settleCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	settleErr := b.WaitModelLoadSettled(settleCtx, id)
+	settleCancel()
+	if settleErr != nil {
+		t.Fatalf("settlement waiter outlived Close while response held: %v", settleErr)
+	}
 	resume()
 	a := <-owner
 	select {
@@ -329,8 +341,8 @@ func TestR13AttachedCloseStopsTracker(t *testing.T) {
 	case <-time.After(720 * time.Millisecond):
 	}
 	pending := b.PendingAsyncLoad(id)
-	t.Logf("owner=%v post-Close unloads=%d new status polls=%d pending=%v", a, afterCloseUnloads.Load(), afterClosePolls.Load(), pending)
-	if pending || afterCloseUnloads.Load() != 0 || afterClosePolls.Load() != 0 || errors.Is(a, errOMLXStatusUnsupported) {
+	t.Logf("owner=%v post-Close requests=%d unloads=%d new status polls=%d pending=%v", a, afterCloseRequests.Load(), afterCloseUnloads.Load(), afterClosePolls.Load(), pending)
+	if pending || afterCloseRequests.Load() != 0 || afterCloseUnloads.Load() != 0 || afterClosePolls.Load() != 0 || errors.Is(a, errOMLXStatusUnsupported) {
 		t.Error("closed backend still owns and operates on attached server")
 	}
 	final.Store(true)

@@ -1389,7 +1389,7 @@ func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
 // when BOTH status endpoints explicitly return 404/405/501; every other
 // failure (transport, truncated body, 5xx) is unresolved, never
 // unsupported. found reports whether the model entry was present.
-func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string) (loaded bool, found bool, unsupported bool) {
+func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string, expectGen uint64, exited chan struct{}) (loaded bool, found bool, unsupported bool) {
 	wireID := normalizeOMLXWireModelID(servedID)
 	scan := func(entries []omlxCatalogEntry) (bool, bool) {
 		for _, entry := range entries {
@@ -1405,6 +1405,12 @@ func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string)
 		loaded, found := scan(entries)
 		return loaded, found, false
 	}
+	// Guard the fallback GET: a cancelled context or a terminated
+	// original binding (generation change, deliberate stop, child
+	// exit, backend Close) must never reach the server after Close.
+	if ctx.Err() != nil || b.terminationCause(expectGen, exited) != nil {
+		return false, false, false
+	}
 	entries2, _, ok2, status2, _ := b.fetchModelsStatusTyped(ctx, "/admin/api/models")
 	if ok2 {
 		loaded, found := scan(entries2)
@@ -1416,33 +1422,54 @@ func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string)
 	return false, false, false
 }
 
+// legacyStateKind classifies one legacy /v1/models validation.
+type legacyStateKind int
+
+const (
+	// legacyStateUnknown: readable listing without explicit load state
+	// for the model (absent, ID-only, or loading). Proves nothing.
+	legacyStateUnknown legacyStateKind = iota
+	// legacyStateLoaded: explicit loaded=true and not loading.
+	legacyStateLoaded
+	// legacyStateIdle: explicit loaded=false and not loading. Proves
+	// nothing about a QUEUED load (it may still commit); only a
+	// standalone unload drain with zero load ownership may accept it.
+	legacyStateIdle
+	// legacyStateUnsupported: the legacy endpoint itself is permanently
+	// unsupported (explicit HTTP 404/405/501).
+	legacyStateUnsupported
+	// legacyStateTransient: transient read failure (5xx, transport,
+	// decode). Unresolved: retry, never publish unsupported and never
+	// issue destructive cleanup.
+	legacyStateTransient
+)
+
 // legacyModelState validates the legacy /v1/models listing for the
 // served model. Presence alone NEVER confirms a load: the OpenAI-style
 // listing enumerates the whole catalog regardless of load state, so only
-// an entry that explicitly supplied load state counts — loadedConfirmed
-// requires an explicit loaded state with loaded=true and not loading. An
-// ID-only entry (no load state supplied by the wire) is unknown, and an
-// explicit idle entry proves nothing about a queued operation (it may
-// still commit), so it is likewise not a confirmation. readFailed
-// reports a transient read failure (HTTP 5xx, transport, decode): the
-// poll is unresolved and must be retried — never treated as unsupported
-// and never as grounds for destructive cleanup.
-func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) (loadedConfirmed, readFailed bool) {
-	entries, err := b.listLegacyModels(ctx)
+// an entry that explicitly supplied load state counts.
+func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) legacyStateKind {
+	entries, statusCode, err := b.listLegacyModelsTyped(ctx)
 	if err != nil {
-		return false, true
+		if isUnsupportedStatusCode(statusCode) {
+			return legacyStateUnsupported
+		}
+		return legacyStateTransient
 	}
 	wireID := normalizeOMLXWireModelID(servedID)
 	for _, entry := range entries {
 		entryID := strings.TrimSpace(entry.ID)
 		if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
 			if !entry.HasLoadState || entry.IsLoading {
-				return false, false
+				return legacyStateUnknown
 			}
-			return entry.Loaded, false
+			if entry.Loaded {
+				return legacyStateLoaded
+			}
+			return legacyStateIdle
 		}
 	}
-	return false, false
+	return legacyStateUnknown
 }
 
 // asyncOpStillCurrentLocked revalidates an operation; caller holds b.mu.
@@ -1486,39 +1513,48 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 			b.publishAsyncResult(op, false, false)
 			return
 		}
-		pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		loaded, found, unsupported := b.pollModelLoadedState(pollCtx, op.served)
+		// Registered bounded poll: Stop/Close cancels it immediately
+		// even while the HTTP response is held, so settlement never
+		// waits on a dead-backend poll.
+		pollCtx, pollDone, pollErr := b.beginAsyncPoll(op.gen)
+		if pollErr != nil {
+			b.publishAsyncResult(op, false, false)
+			return
+		}
+		loaded, found, unsupported := b.pollModelLoadedState(pollCtx, op.served, op.gen, op.exited)
 		if unsupported {
 			// Process termination takes precedence over unsupported:
 			// recheck before trusting the poll or the legacy fallback.
 			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-				cancel()
+				pollDone()
 				b.publishAsyncResult(op, false, false)
 				return
 			}
-			// Keep pollCtx alive through the legacy GET; cancel only
-			// after the whole poll completes.
-			legacyLoaded, legacyFailed := b.legacyModelState(pollCtx, op.served)
-			cancel()
+			// Keep pollCtx alive through the legacy GET; release it
+			// only after the whole poll completes.
+			legacyState := b.legacyModelState(pollCtx, op.served)
+			pollDone()
 			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
 				b.publishAsyncResult(op, false, false)
 				return
 			}
-			if legacyLoaded {
+			switch legacyState {
+			case legacyStateLoaded:
 				resolveLoaded()
 				return
-			}
-			if legacyFailed {
+			case legacyStateTransient:
 				// Transient legacy read failure (HTTP 5xx, transport,
 				// decode): unresolved. Keep polling — never publish
 				// unsupported and never issue a destructive
 				// cancellation unload on a transient read failure.
-			} else {
-				// Dual-unsupported with a readable legacy listing and
-				// no confirmed load: publish the unsupported result
-				// to callers but RETAIN ownership. The queued load
-				// may still commit, so unload must refuse success
-				// and duplicate admissions stay blocked until a
+			default:
+				// Dual-unsupported with a readable legacy listing (or
+				// a permanently unsupported legacy endpoint) and no
+				// confirmed load: publish the unsupported result to
+				// callers but RETAIN ownership. The queued load may
+				// still commit (an explicit idle row proves
+				// nothing), so unload must refuse success and
+				// duplicate admissions stay blocked until a
 				// terminal signal or termination. One bounded
 				// generation-checked cancellation unload is
 				// attempted; its outcome never releases ownership.
@@ -1529,7 +1565,7 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 				}
 			}
 		} else {
-			cancel()
+			pollDone()
 			if found && loaded {
 				resolveLoaded()
 				return
@@ -1576,6 +1612,10 @@ func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) 
 	}
 	select {
 	case <-reported:
+		return nil
+	case <-b.backendShutdownCh():
+		// Backend Close settles every waiter immediately, even while
+		// an HTTP response is still held by the server.
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1852,10 +1892,12 @@ func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64,
 			b.mu.Unlock()
 			return nil, nil, errOMLXDeliberateStop
 		}
-		if requireGen && b.processGeneration != expectGen {
-			b.mu.Unlock()
-			return nil, nil, errOMLXGenerationChanged
-		}
+	}
+	// Generation fencing applies in attached mode too when the caller
+	// demands an exact generation (Stop/Close advance it there as well).
+	if requireGen && b.processGeneration != expectGen {
+		b.mu.Unlock()
+		return nil, nil, errOMLXGenerationChanged
 	}
 	if b.inflightCancels == nil {
 		b.inflightCancels = make(map[uint64]context.CancelFunc)
@@ -1875,6 +1917,45 @@ func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64,
 		})
 	}
 	return childCtx, done, nil
+}
+
+// beginAsyncPoll registers one bounded tracker poll context with the
+// backend in-flight cancellation mechanism: Stop/Close cancels it
+// immediately (even while the HTTP response is held), and admission
+// checks generation and shutdown under b.mu for BOTH managed and
+// attached backends. The returned done func unregisters and cancels.
+func (b *OMLXBackend) beginAsyncPoll(expectGen uint64) (context.Context, func(), error) {
+	b.mu.Lock()
+	if b.backendClosedLocked() {
+		b.mu.Unlock()
+		return nil, nil, errOMLXBackendClosed
+	}
+	if b.processGeneration != expectGen {
+		b.mu.Unlock()
+		return nil, nil, errOMLXGenerationChanged
+	}
+	if strings.TrimSpace(b.cfg.BinaryPath) != "" && b.deliberateStop {
+		b.mu.Unlock()
+		return nil, nil, errOMLXDeliberateStop
+	}
+	if b.inflightCancels == nil {
+		b.inflightCancels = make(map[uint64]context.CancelFunc)
+	}
+	b.nextInflightID++
+	id := b.nextInflightID
+	pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	b.inflightCancels[id] = cancel
+	b.mu.Unlock()
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.inflightCancels, id)
+			b.mu.Unlock()
+			cancel()
+		})
+	}
+	return pollCtx, done, nil
 }
 
 func (b *OMLXBackend) cancelInflightRequestsLocked() {
@@ -2182,7 +2263,10 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 		return nil
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		if err := b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
+		// Poll with the REGISTERED request context (reqCtx), not the
+		// raw caller context: Stop/Close cancels the in-flight
+		// registration and wakes the drain immediately.
+		if err := b.waitModelLoadedState(reqCtx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
 			return err
 		}
 		b.setCachedEmbeddingState(served, "idle")
@@ -2277,24 +2361,38 @@ func (b *OMLXBackend) waitModelLoadedState(
 	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	check := func() (done bool, unsupported bool) {
-		loaded, found, isUnsupported := b.pollModelLoadedState(waitCtx, servedID)
+		loaded, found, isUnsupported := b.pollModelLoadedState(waitCtx, servedID, expectGen, exited)
 		if isUnsupported {
 			// Dual-unsupported ONLY: settle via an explicitly validated
 			// legacy load state where available; otherwise surface
 			// unsupported explicitly — never falsely succeed. Presence
 			// in the legacy catalog alone never confirms anything.
-			loadedConfirmed, readFailed := b.legacyModelState(waitCtx, servedID)
-			if loadedConfirmed {
-				return wantLoaded, false
-			}
-			if readFailed {
-				// Transient legacy failure: unresolved, keep polling.
+			// Termination/shutdown is rechecked before the legacy GET.
+			if waitCtx.Err() != nil || b.terminationCause(expectGen, exited) != nil {
 				return false, false
 			}
-			// A readable legacy listing without a confirmed load —
-			// including an explicit idle row — never settles here:
-			// a queued operation may still commit.
-			return false, true
+			switch b.legacyModelState(waitCtx, servedID) {
+			case legacyStateLoaded:
+				return wantLoaded, false
+			case legacyStateIdle:
+				// Explicit idle settles ONLY a standalone unload
+				// drain (wantLoaded=false) with generation intact
+				// (doneResult rechecks) and ZERO outstanding load
+				// admission for the model. A queued load may still
+				// commit behind an idle row, so with any admission
+				// outstanding this never settles ownership.
+				if !wantLoaded && !b.PendingAsyncLoad(servedID) {
+					return true, false
+				}
+				return false, true
+			case legacyStateTransient:
+				// Transient legacy failure: unresolved, keep polling.
+				return false, false
+			default:
+				// Unknown or permanently unsupported legacy endpoint:
+				// surface unsupported explicitly.
+				return false, true
+			}
 		}
 		if !found {
 			// Missing row is incomplete for load AND unload waits alike.
@@ -3615,13 +3713,22 @@ func isUnsupportedStatusCode(statusCode int) bool {
 }
 
 func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry, error) {
+	entries, _, err := b.listLegacyModelsTyped(ctx)
+	return entries, err
+}
+
+// listLegacyModelsTyped additionally preserves the HTTP status code so
+// callers can distinguish a permanently unsupported legacy endpoint
+// (404/405/501) from transient failures (5xx, transport, decode).
+// statusCode is 0 for transport/build failures.
+func (b *OMLXBackend) listLegacyModelsTyped(ctx context.Context) ([]omlxCatalogEntry, int, error) {
 	endpoint := b.baseURL + "/v1/models"
 	if validatedLoopbackURL(endpoint) == "" {
-		return nil, errors.New("refusing non-loopback omlx models request")
+		return nil, 0, errors.New("refusing non-loopback omlx models request")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, errors.New("build omlx models request")
+		return nil, 0, errors.New("build omlx models request")
 	}
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
@@ -3629,24 +3736,24 @@ func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry,
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, errors.New("omlx models endpoint unreachable")
+		return nil, 0, errors.New("omlx models endpoint unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("omlx models endpoint returned HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("omlx models endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
 	if err != nil {
-		return nil, errors.New("read omlx models response")
+		return nil, resp.StatusCode, errors.New("read omlx models response")
 	}
 	if len(body) > maxOMLXModelsBodyBytes {
-		return nil, errors.New("omlx models response exceeded size cap")
+		return nil, resp.StatusCode, errors.New("omlx models response exceeded size cap")
 	}
 	entries, ok := decodeOMLXLegacyModelsList(body)
 	if !ok {
-		return nil, errors.New("decode omlx models response")
+		return nil, resp.StatusCode, errors.New("decode omlx models response")
 	}
-	return entries, nil
+	return entries, resp.StatusCode, nil
 }
 
 // NormalizeOMLXModelID converts a raw served oMLX model name (e.g.
