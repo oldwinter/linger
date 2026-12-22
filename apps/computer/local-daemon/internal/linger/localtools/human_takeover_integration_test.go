@@ -753,8 +753,9 @@ func TestRoundTwoDesktopPIDOnlyObserveDoesNotAuthorizeWindowClick(t *testing.T) 
 	h.ResumeNow()
 
 	// get_window_state with only pid=42 (fixture returns no window_id) MUST NOT
-	// grant wildcard freshness for desktop:42:7!
-	if _, err := s.call(ctx, "get_window_state", json.RawMessage(`{"pid":42}`)); err != nil {
+	// grant wildcard freshness for desktop:42:7! Include include_screenshot:false
+	// so the window-view fixture responds identically on both macOS and Linux.
+	if _, err := s.call(ctx, "get_window_state", json.RawMessage(`{"pid":42,"include_screenshot":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	if need, _ := h.RequiresFreshObservation(id, "desktop:42:7"); !need {
