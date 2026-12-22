@@ -42,6 +42,11 @@ const CONTROL_TAG_NAMES = [
   "invoke",
 ];
 
+// Any XML tool tag ever opened fails closed for max_tokens preservation
+// (mirrors Go sawToolTag), case-insensitive.
+const TOOL_TAG_PATTERN =
+  /<\/?(?:tool_call|tool_response|function_call|invoke)(?:\b|[\s>/]|$)/i;
+
 const STRICT_CONTROL_KEYS = new Set([
   "action",
   "no_reply",
@@ -685,6 +690,7 @@ function hasUnsafeTruncatedControlMarkup(content) {
   }
   const sanitized = stripClosedPrivateSpans(combinedText);
   return (
+    TOOL_TAG_PATTERN.test(combinedText) ||
     hasControlEnvelope(sanitized) ||
     hasUnclosedLeadingJSON(sanitized) ||
     hasUnclosedPrivateMarkup(combinedText) ||

@@ -1535,6 +1535,9 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"form feed prefix envelope", []string{"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\f{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
 		{"crossed nested private tags", []string{"<think><analysis>x</think>y</analysis>"}, "<think><analysis>x</think>y</analysis>", "y</analysis>"},
 		{"NEL prefix unfinished JSON", []string{"\u0085{\"summary\":\"ok"}, "\u0085{\"summary\":\"ok", `"summary"`},
+		{"nested uppercase tool tags", []string{"<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK"}, "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK", "private-note"},
+		{"crossed tool and think tags", []string{"<TOOL_CALL><think>x</TOOL_CALL>y</think>"}, "<TOOL_CALL><think>x</TOOL_CALL>y</think>", "y</think>"},
+		{"mixed nesting depth overflow", []string{strings.Repeat("<think><tool_call>", 17) + "private-note"}, strings.Repeat("<think><tool_call>", 17) + "private-note", "private-note"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1590,7 +1593,7 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 		{"id key first", []string{`{"id":1,"summary":"ok"}`}, `{"id":1,"summary":"ok"}`, `{"id":1,"summary":"ok"}`},
 		{"whitespace before channel name", []string{"<|channel|> analysis<|message|>private-note<|end|> OK"}, "<|channel|> analysis<|message|>private-note<|end|> OK", " OK"},
 		{"uppercase channel markers", []string{"<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK"}, "<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK", "OK"},
-		{"uppercase tool call tags", []string{"<TOOL_CALL>private-note</TOOL_CALL>OK"}, "<TOOL_CALL>private-note</TOOL_CALL>OK", "OK"},
+		{"NEL before channel name", []string{"<|channel|>\u0085analysis<|message|>private-note<|end|> OK"}, "<|channel|>\u0085analysis<|message|>private-note<|end|> OK", " OK"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

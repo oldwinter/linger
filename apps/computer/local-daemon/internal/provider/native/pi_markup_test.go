@@ -122,6 +122,16 @@ var piMarkupExamples = map[string]string{
 	`<TOOL_CALL>private-note</TOOL_CALL>OK`:        "OK",
 	`<Tool_Call Id="1">private-note</TOOL_CALL>OK`: "OK",
 	`<think><analysis>x</think>y</analysis>`:       "",
+
+	// Round-7 P1-1: multi-byte whitespace/Cf runes before the channel name
+	// are skipped across chunks (invariance splits cover every byte split).
+	"<|channel|>\u0085analysis<|message|>private-note<|end|> OK": " OK",
+	"<|channel|>\u200banalysis<|message|>private-note<|end|> OK": " OK",
+	"<|channel|>\u00a0analysis<|message|>private-note<|end|> OK": " OK",
+
+	// Round-7 P1-2: one unified stack for private + tool tags.
+	`<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK`: "OK",
+	`<TOOL_CALL><think>x</TOOL_CALL>y</think>`:                      "",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {

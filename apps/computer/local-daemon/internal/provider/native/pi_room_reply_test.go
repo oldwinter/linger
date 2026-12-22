@@ -552,6 +552,7 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{"<think><think>plan</think>private-note", piReplyInvalidContent},
 		{"<think><analysis>plan</think>private-note", piReplyInvalidContent},
 		{"<TOOL_CALL>private-note", piReplyInvalidContent},
+		{"<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK", piReplyInvalidContent},
 		{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {

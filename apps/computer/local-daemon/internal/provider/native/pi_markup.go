@@ -309,6 +309,8 @@ type piMarkupFilter struct {
 	privPendingName     string
 	privMismatch        bool
 	privPendingOpen     bool
+	channelRuneBuf      []byte
+	sawToolTag          bool
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
 }
@@ -446,6 +448,11 @@ func piTextHasUnclosedTruncatedControl(raw string) bool {
 	}
 	var f piMarkupFilter
 	_ = f.push(raw)
+	// Any XML tool tag ever opened fails closed for max_tokens preservation:
+	// raw tool payloads must never be stamped or delivered as prose.
+	if f.sawToolTag {
+		return true
+	}
 	return f.hasUnclosedControl()
 }
 
@@ -709,6 +716,11 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.held = append(f.held, c)
 				f.closeTag = closeTag
 				f.toolOverflow = false
+				f.sawToolTag = true
+				f.privStack = []string{strings.ToLower(body)}
+				f.privPendingName = ""
+				f.privMismatch = false
+				f.privPendingOpen = false
 				f.state = piXMLToolBlock
 				return
 			}
@@ -731,32 +743,70 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.consume(c, out)
 	case piXMLToolBlock:
 		f.held = append(f.held, c)
-		if c == '>' && len(f.held) >= len(f.closeTag) && strings.EqualFold(string(f.held[len(f.held)-len(f.closeTag):]), f.closeTag) {
-			f.held = f.held[:0]
-			f.closeTag = ""
-			f.toolOverflow = false
-			f.state = piPlain
-			return
-		}
-		if f.toolOverflow {
-			// Bounded suppression: keep only a rolling closing-tag suffix
-			// window. Oversized unclosed tool blocks are never replayed
-			// as literal text and never reset to plain.
-			if len(f.held) > len(f.closeTag)-1 {
-				trim := len(f.held) - (len(f.closeTag) - 1)
-				copy(f.held, f.held[trim:])
-				f.held = f.held[:len(f.closeTag)-1]
+		if f.privPendingOpen {
+			if c != '>' {
+				f.tagLastByte = c
+			} else {
+				f.privPendingOpen = false
+				if f.tagLastByte != '/' {
+					if piToolTagNames[f.privPendingName] {
+						f.sawToolTag = true
+					}
+					if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+						f.privMismatch = true
+						f.toolOverflow = true
+					} else {
+						f.privStack = append(f.privStack, f.privPendingName)
+					}
+				}
+				f.privPendingName = ""
 			}
+			f.trimXMLHeld()
 			return
 		}
-		if len(f.held) >= piToolBlockLimit {
+		if name, ok := piPrivateCloseSuffix(f.held); ok {
+			if !f.privMismatch {
+				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
+					f.privStack = f.privStack[:n-1]
+					if len(f.privStack) == 0 {
+						f.held = f.held[:0]
+						f.closeTag = ""
+						f.toolOverflow = false
+						f.privPendingName = ""
+						f.state = piPlain
+						return
+					}
+				} else {
+					f.privMismatch = true
+					f.toolOverflow = true
+				}
+			}
+			f.trimXMLHeld()
+			return
+		}
+		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
+			if exact {
+				if piToolTagNames[name] {
+					f.sawToolTag = true
+				}
+				if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+					f.privMismatch = true
+					f.toolOverflow = true
+				} else {
+					f.privStack = append(f.privStack, name)
+				}
+			} else {
+				f.privPendingOpen = true
+				f.privPendingName = name
+				f.tagLastByte = c
+			}
+			f.trimXMLHeld()
+			return
+		}
+		if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
 			f.toolOverflow = true
-			if len(f.held) > len(f.closeTag)-1 {
-				trim := len(f.held) - (len(f.closeTag) - 1)
-				copy(f.held, f.held[trim:])
-				f.held = f.held[:len(f.closeTag)-1]
-			}
 		}
+		f.trimXMLHeld()
 	case piSkipName:
 		if !piNameByte(c) {
 			f.state = piPlain
@@ -770,6 +820,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			} else {
 				f.privPendingOpen = false
 				if f.tagLastByte != '/' {
+					if piToolTagNames[f.privPendingName] {
+						f.sawToolTag = true
+					}
 					if len(f.privStack) >= piPrivateMaxDepth {
 						f.privMismatch = true
 					} else {
@@ -803,6 +856,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
 			if exact {
+				if piToolTagNames[name] {
+					f.sawToolTag = true
+				}
 				if len(f.privStack) >= piPrivateMaxDepth {
 					f.privMismatch = true
 				} else {
@@ -818,6 +874,30 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.trimPrivateWindow()
 	case piChannelName:
+		if len(f.channelBuf) == 0 && (len(f.channelRuneBuf) > 0 || c >= 0x80) {
+			// Buffer complete UTF-8 runes across chunks and skip ALL
+			// whitespace/Cf runes (U+0085, U+200B, U+00A0, U+3000, ...)
+			// before the channel name, reusing the chunk-safe decoder.
+			f.channelRuneBuf = append(f.channelRuneBuf, c)
+			if !utf8.FullRune(f.channelRuneBuf) {
+				return
+			}
+			r, _ := utf8.DecodeRune(f.channelRuneBuf)
+			buf := f.channelRuneBuf
+			f.channelRuneBuf = nil
+			if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+				return
+			}
+			// First visible rune: finalize an empty channel name and
+			// replay the rune bytes as public plain text.
+			f.hasChannel = true
+			f.channelPrivate = false
+			f.state = piPlain
+			for _, b := range buf {
+				f.consume(b, out)
+			}
+			return
+		}
 		if len(f.channelBuf) == 0 && unicode.IsSpace(rune(c)) {
 			// Skip whitespace between <|channel|> and the channel name so
 			// "<|channel|> analysis<|message|>" is the private channel.
@@ -857,17 +937,17 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		if f.tagTool {
 			f.held = append(f.held, c)
 			if f.toolOverflow {
-				if len(f.held) > len(f.closeTag)-1 {
-					trim := len(f.held) - (len(f.closeTag) - 1)
+				if len(f.held) > piPrivateWindowLimit {
+					trim := len(f.held) - piPrivateWindowLimit
 					copy(f.held, f.held[trim:])
-					f.held = f.held[:len(f.closeTag)-1]
+					f.held = f.held[:piPrivateWindowLimit]
 				}
 			} else if len(f.held) >= piToolBlockLimit {
 				f.toolOverflow = true
-				if len(f.held) > len(f.closeTag)-1 {
-					trim := len(f.held) - (len(f.closeTag) - 1)
+				if len(f.held) > piPrivateWindowLimit {
+					trim := len(f.held) - piPrivateWindowLimit
 					copy(f.held, f.held[trim:])
-					f.held = f.held[:len(f.closeTag)-1]
+					f.held = f.held[:piPrivateWindowLimit]
 				}
 			}
 		}
@@ -886,6 +966,11 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.state = piPlain
 			} else if f.tagTool {
 				f.tagTool = false
+				f.sawToolTag = true
+				f.privStack = []string{strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")}
+				f.privPendingName = ""
+				f.privMismatch = false
+				f.privPendingOpen = false
 				f.state = piXMLToolBlock
 			} else {
 				f.held = f.held[:0]
@@ -1068,10 +1153,28 @@ func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
 	}
 }
 
+// piToolTagNames are XML tool tags sharing the unified suppression stack
+// with private reasoning tags (one case-insensitive depth-32 stack).
+var piToolTagNames = map[string]bool{
+	"tool_call": true, "tool_response": true, "function_call": true, "invoke": true,
+}
+
+var piUnifiedTagNames = []string{
+	"think", "thinking", "scratchpad", "thought", "reasoning", "analysis",
+	"tool_call", "tool_response", "function_call", "invoke",
+}
+
+func piUnifiedCloseTag(name string) string {
+	if piIsPrivateBlockTag(name) {
+		return "</" + name + ">"
+	}
+	return piToolBlockCloseTag(name)
+}
+
 func piPrivateCloseSuffix(held []byte) (string, bool) {
-	for name := range piPrivateBlockTags {
-		tag := "</" + name + ">"
-		if len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag) {
+	for _, name := range piUnifiedTagNames {
+		tag := piUnifiedCloseTag(name)
+		if tag != "" && len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag) {
 			return name, true
 		}
 	}
@@ -1079,7 +1182,7 @@ func piPrivateCloseSuffix(held []byte) (string, bool) {
 }
 
 func piPrivateOpenSuffix(held []byte) (string, bool, bool) {
-	for name := range piPrivateBlockTags {
+	for _, name := range piUnifiedTagNames {
 		exact := "<" + name + ">"
 		if len(held) >= len(exact) && strings.EqualFold(string(held[len(held)-len(exact):]), exact) {
 			return name, true, true
@@ -1094,6 +1197,14 @@ func piPrivateOpenSuffix(held []byte) (string, bool, bool) {
 		}
 	}
 	return "", false, false
+}
+
+func (f *piMarkupFilter) trimXMLHeld() {
+	if f.toolOverflow && len(f.held) > piPrivateWindowLimit {
+		trim := len(f.held) - piPrivateWindowLimit
+		copy(f.held, f.held[trim:])
+		f.held = f.held[:piPrivateWindowLimit]
+	}
 }
 
 func (f *piMarkupFilter) trimPrivateWindow() {

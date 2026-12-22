@@ -12001,7 +12001,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     '{"summary":"ok","id":1}',
     '{"summary":"ok"}',
     "<|channel|> analysis<|message|>private-note<|end|> OK",
-    "<TOOL_CALL>private-note</TOOL_CALL>OK",
+    "<|channel|>\u0085analysis<|message|>private-note<|end|> OK",
   ]) {
     handlers.get("before_provider_request")?.(
       { payload: { max_tokens: 4096 } },
@@ -12162,6 +12162,21 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     ],
     [{ type: "text", text: '\u0085{"summary":"ok' }],
     [{ type: "text", text: "<TOOL_CALL>private-note" }],
+    // Round-7 mirrors: nested tool tags fail closed, crossed tool/think
+    // tags and mixed depth-34 nesting stick fail-closed.
+    [
+      {
+        type: "text",
+        text: "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL><think>x</TOOL_CALL>y</think>" }],
+    [
+      {
+        type: "text",
+        text: "<think><tool_call>".repeat(17) + "private-note",
+      },
+    ],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },
