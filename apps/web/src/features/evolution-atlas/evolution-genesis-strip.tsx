@@ -17,6 +17,8 @@ import {
   GENESIS_TELEMETRY,
   compareReleaseLabels,
   deriveFormalSpineReleases,
+  formatVersionMinorKey,
+  matchesSpineTickVersion,
   resolveCurrentVersionTag,
   type EvolutionEpochId,
   type FormalSpineRelease,
@@ -53,7 +55,7 @@ export function buildSpineTicks(
   let matchedExisting = false;
 
   for (const release of formalReleases) {
-    if (release.label.toLowerCase() === normalizedNow.toLowerCase()) {
+    if (!matchedExisting && matchesSpineTickVersion(normalizedNow, release)) {
       items.push({ ...release, label: normalizedNow, isNow: true });
       matchedExisting = true;
     } else {
@@ -61,11 +63,10 @@ export function buildSpineTicks(
     }
   }
   if (!matchedExisting) {
-    const versionPrefixMatch = /^(v\d+\.\d+)/iu.exec(normalizedNow);
     items.push({
       label: normalizedNow,
       epochId: "craft",
-      versionMatch: versionPrefixMatch?.[1]?.toLowerCase(),
+      versionMatch: formatVersionMinorKey(normalizedNow) ?? undefined,
       isNow: true,
     });
     items.sort((left, right) => compareReleaseLabels(left.label, right.label));
@@ -372,14 +373,9 @@ export function EvolutionGenesisStrip({
                   epoch: t(epochTitleMessage(tick.epochId)),
                   label: tick.label,
                 });
-                const matchesSelected = Boolean(
-                  activeNodeVersion &&
-                  ((tick.versionMatch &&
-                    activeNodeVersion
-                      .toLowerCase()
-                      .startsWith(tick.versionMatch.toLowerCase())) ||
-                    activeNodeVersion.toLowerCase() ===
-                      tick.label.toLowerCase()),
+                const matchesSelected = matchesSpineTickVersion(
+                  activeNodeVersion,
+                  tick,
                 );
                 const videoEntry = resolveAtlasReleaseVideo(
                   tick.versionMatch ?? tick.label,

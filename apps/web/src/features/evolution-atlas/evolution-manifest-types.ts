@@ -165,7 +165,7 @@ export interface EvolutionNodeDefinition {
 export interface FormalSpineRelease {
   readonly label: string;
   readonly epochId: EvolutionEpochId;
-  /** Version prefix matched against node.version (e.g. `"v0.7"` matches `v0.7.0` / `v0.7.1`). */
+  /** Semantic minor-series tag matched by parsed `(major, minor)` integers (e.g. `"v0.1"` matches `v0.1.0` / `v0.1.2`, never `v0.10.0`). */
   readonly versionMatch?: string;
   /** Preferred milestone node focused when clicking this spine tick. */
   readonly focusNodeId?: string;
