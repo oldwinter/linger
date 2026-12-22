@@ -53,21 +53,21 @@ func moveToTrashPlatform(ctx context.Context, path string) (string, error) {
 	// Trash must live on the same filesystem as the source or the move would
 	// silently become a copy-then-delete; fail closed instead.
 	if err := sameFilesystem(path, filesDir); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrTrashUnavailable, err)
+		return "", fmt.Errorf("%w: %w", ErrTrashUnavailable, err)
 	}
 	if err := os.MkdirAll(filesDir, 0o700); err != nil {
-		return "", fmt.Errorf("%w: cannot create Trash directory: %v", ErrTrashUnavailable, err)
+		return "", fmt.Errorf("%w: cannot create Trash directory: %w", ErrTrashUnavailable, err)
 	}
 	dest := uniqueTrashDest(filesDir, filepath.Base(path))
 	if err := os.Rename(path, dest); err != nil {
-		return "", fmt.Errorf("%w: cannot move into Trash on this volume: %v", ErrTrashUnavailable, err)
+		return "", fmt.Errorf("%w: cannot move into Trash on this volume: %w", ErrTrashUnavailable, err)
 	}
 	if runtime.GOOS != "darwin" {
 		if werr := writeTrashInfo(infoDir, dest, path); werr != nil {
 			// Best-effort rollback: an unlisted Trash entry is worse than
 			// restoring the source in place.
 			_ = os.Rename(dest, path)
-			return "", fmt.Errorf("%w: cannot register Trash entry: %v", ErrTrashUnavailable, werr)
+			return "", fmt.Errorf("%w: cannot register Trash entry: %w", ErrTrashUnavailable, werr)
 		}
 	}
 	return dest, nil

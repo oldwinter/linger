@@ -78,7 +78,7 @@ func (h *modelStorageHandler) serveHTTP(w http.ResponseWriter, r *http.Request) 
 			writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is allowed for model storage.")
 			return
 		}
-		h.handleGetStorage(w, timeoutCtx)
+		h.handleGetStorage(timeoutCtx, w)
 	case "/v1/local-models/storage/relocate/preflight":
 		if r.Method != http.MethodPost {
 			writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed for relocate preflight.")
@@ -294,7 +294,7 @@ func (h *modelStorageHandler) storageSnapshot(ctx context.Context) modelStorageS
 	}
 }
 
-func (h *modelStorageHandler) handleGetStorage(w http.ResponseWriter, ctx context.Context) {
+func (h *modelStorageHandler) handleGetStorage(ctx context.Context, w http.ResponseWriter) {
 	writeModelStorageOK(w, h.storageSnapshot(ctx))
 }
 
@@ -514,7 +514,7 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 				return result, ErrModelTrashPathRejected
 			}
 			if errors.Is(merr, ErrTrashUnavailable) {
-				return result, fmt.Errorf("%w: %v", ErrModelTrashUnavailable, merr)
+				return result, fmt.Errorf("%w: %w", ErrModelTrashUnavailable, merr)
 			}
 			return result, merr
 		}

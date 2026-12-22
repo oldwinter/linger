@@ -32,11 +32,16 @@ const (
 const relocationSafetyMarginBytes = 256 * 1024 * 1024
 
 var (
-	ErrRelocationInProgress        = errors.New("a models directory relocation is already in progress")
-	ErrRelocationBusyModels        = errors.New("stop or unload running local models before relocating the models folder")
-	ErrRelocationInvalidPath       = errors.New("invalid relocation target path")
+	// ErrRelocationInProgress reports a relocation job is already running.
+	ErrRelocationInProgress = errors.New("a models directory relocation is already in progress")
+	// ErrRelocationBusyModels reports a model must be stopped first.
+	ErrRelocationBusyModels = errors.New("stop or unload running local models before relocating the models folder")
+	// ErrRelocationInvalidPath reports an unusable target path.
+	ErrRelocationInvalidPath = errors.New("invalid relocation target path")
+	// ErrRelocationInsufficientSpace reports the destination drive is full.
 	ErrRelocationInsufficientSpace = errors.New("not enough free space on the destination drive")
-	ErrRelocationSymlinkEscape     = errors.New("models folder contains a symbolic link; relocation refuses to follow it")
+	// ErrRelocationSymlinkEscape reports a symlink inside the source folder.
+	ErrRelocationSymlinkEscape = errors.New("models folder contains a symbolic link; relocation refuses to follow it")
 )
 
 // RelocationStatus is a point-in-time view of the single relocation job.
@@ -224,7 +229,7 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 	}
 	parent := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return RelocationPreflight{}, fmt.Errorf("%w: cannot prepare target parent: %v", ErrRelocationInvalidPath, err)
+		return RelocationPreflight{}, fmt.Errorf("%w: cannot prepare target parent: %w", ErrRelocationInvalidPath, err)
 	}
 	sameFS := sameFilesystemForRelocate(source, parent)
 	if r.forceSameFilesystem != nil {
@@ -370,7 +375,7 @@ func (r *DirRelocator) runSameFilesystem(ctx context.Context, source, target str
 	if err := r.persist(ctx, target); err != nil {
 		// Roll the directory back so config and data stay consistent.
 		if rerr := os.Rename(target, source); rerr != nil {
-			r.fail("CONFIG_SWITCH_FAILED_ROLLBACK_FAILED", fmt.Errorf("persist failed (%v) and rollback failed: %w", err, rerr))
+			r.fail("CONFIG_SWITCH_FAILED_ROLLBACK_FAILED", fmt.Errorf("persist failed (%w) and rollback failed: %w", err, rerr))
 			return true
 		}
 		r.fail("CONFIG_SWITCH_FAILED", err)
