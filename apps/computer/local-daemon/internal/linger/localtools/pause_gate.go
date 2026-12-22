@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const defaultMaxPauseBudget = 10 * time.Minute
@@ -271,6 +273,62 @@ func (c *pauseBudgetContext) Deadline() (time.Time, bool) {
 // context.WithTimeout with zero extra goroutines.
 func pauseAwareBudgetContext(parent context.Context, activeBudget, maxPause time.Duration, gate *pauseGate) (context.Context, context.CancelFunc) {
 	return pauseAwareBudgetContextWithClock(parent, activeBudget, maxPause, gate, defaultPauseBudgetClock())
+}
+
+// pauseAwareBudgetContextWithTakeoverForLease freezes the active script budget
+// strictly according to the specified operation lease's pause state so a paused
+// room B never freezes room A's active budget timer after room A resumes.
+func pauseAwareBudgetContextWithTakeoverForLease(
+	parent context.Context,
+	activeBudget, maxPause time.Duration,
+	gate *pauseGate,
+	takeover *uiruntime.HumanTakeoverController,
+	leaseToken uint64,
+	opID string,
+) (context.Context, context.CancelFunc) {
+	if takeover == nil {
+		return pauseAwareBudgetContext(parent, activeBudget, maxPause, gate)
+	}
+	if maxPause <= 0 {
+		maxPause = defaultMaxPauseBudget
+	}
+	combined := newPauseGate(maxPause)
+	syncPaused := func() {
+		paused := takeover.IsPausedForLease(leaseToken, opID) || (gate != nil && gate.IsPaused())
+		combined.SetPaused(paused)
+	}
+	syncPaused()
+	unsubTakeover := takeover.Subscribe(func(uiruntime.HumanTakeoverSnapshot) {
+		syncPaused()
+	})
+	stopRelay := make(chan struct{})
+	if gate != nil {
+		go func() {
+			for {
+				_, closed, stateCh := gate.snapshotState()
+				syncPaused()
+				if closed || stateCh == nil {
+					return
+				}
+				select {
+				case <-stopRelay:
+					return
+				case <-stateCh:
+				}
+			}
+		}()
+	}
+	pctx, cancelBudget := pauseAwareBudgetContext(parent, activeBudget, maxPause, combined)
+	var stopOnce sync.Once
+	cancel := func() {
+		stopOnce.Do(func() {
+			close(stopRelay)
+			unsubTakeover()
+			cancelBudget()
+			combined.Close()
+		})
+	}
+	return pctx, cancel
 }
 
 func pauseAwareBudgetContextWithClock(parent context.Context, activeBudget, maxPause time.Duration, gate *pauseGate, clk pauseBudgetClock) (context.Context, context.CancelFunc) {

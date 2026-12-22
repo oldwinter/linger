@@ -1,0 +1,10 @@
+{
+  "runtimeDiagnosticsLingerx": {
+    "diagnosticDetailsHeading": "原始诊断",
+    "emptyCatalogWithApp": "{app} 暂未返回可用模型，请稍后重试或检查模型设置。",
+    "hideDiagnosticDetails": "收起详情",
+    "hideDiagnosticDetailsAria": "收起原始诊断详情",
+    "showDiagnosticDetails": "详情",
+    "showDiagnosticDetailsAria": "查看原始诊断详情"
+  }
+}

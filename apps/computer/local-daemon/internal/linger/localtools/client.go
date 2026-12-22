@@ -210,7 +210,41 @@ func (c *mcpClient) read() {
 	}
 }
 
+type mcpPreWriteCheckKey struct{}
+
+// withMCPPreWriteCheck attaches a non-blocking pre-stdio gate evaluated AFTER
+// acquiring writeSlot and immediately BEFORE stdin.Write so requests queued
+// behind an earlier write can never escape during a human-takeover pause or
+// replay stale post-resume arguments without a fresh observation.
+func withMCPPreWriteCheck(ctx context.Context, check func(method string, params any) error) context.Context {
+	if check == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, mcpPreWriteCheckKey{}, check)
+}
+
+func mcpPreWriteCheckFromContext(ctx context.Context) func(method string, params any) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(mcpPreWriteCheckKey{}).(func(method string, params any) error)
+	return fn
+}
+
+func mcpToolCallName(params any) string {
+	m, ok := params.(map[string]any)
+	if !ok {
+		return ""
+	}
+	name, _ := m["name"].(string)
+	return name
+}
+
 func (c *mcpClient) write(ctx context.Context, data []byte) error {
+	return c.writeWithPreCheck(ctx, "", nil, data)
+}
+
+func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params any, data []byte) error {
 	if len(data) > 1024*1024 {
 		return errors.New("local MCP request is too large")
 	}
@@ -224,6 +258,13 @@ func (c *mcpClient) write(ctx context.Context, data []byte) error {
 	defer func() { <-c.writeSlot }()
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
+	}
+	if method != "" {
+		if check := mcpPreWriteCheckFromContext(ctx); check != nil {
+			if err := check(method, params); err != nil {
+				return err
+			}
+		}
 	}
 	finished := make(chan error, 1)
 	go func() { _, err := c.stdin.Write(append(data, '\n')); finished <- err }()
@@ -258,7 +299,7 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 	c.mu.Unlock()
 	data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err == nil {
-		err = c.write(ctx, data)
+		err = c.writeWithPreCheck(ctx, method, params, data)
 	}
 	if err != nil {
 		c.mu.Lock()

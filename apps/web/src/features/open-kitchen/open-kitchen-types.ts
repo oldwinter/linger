@@ -70,26 +70,110 @@ export interface OpenKitchenSessionView {
   readonly takeoverCount?: number;
 }
 
+export type CuaHumanTakeoverResumeDelaySeconds = 0 | 2 | 3 | 5 | 10;
+
+export type CuaHumanTakeoverInputKind = "pointer" | "keyboard" | "scroll";
+
+export type CuaHumanTakeoverStatus =
+  | "idle"
+  | "monitoring"
+  | "paused_countdown"
+  | "paused_manual"
+  | "resuming";
+
+export type CuaHumanTakeoverListenerHealth =
+  | "idle"
+  | "active"
+  | "degraded"
+  | "unavailable";
+
+export interface CuaHumanTakeoverPreferences {
+  readonly enabled: boolean;
+  readonly resumeDelaySeconds: CuaHumanTakeoverResumeDelaySeconds;
+}
+
+export interface CuaHumanTakeoverRoomState {
+  readonly status: CuaHumanTakeoverStatus;
+  readonly paused: boolean;
+  readonly manualHold: boolean;
+  readonly pauseId?: string;
+  readonly faultStopToken?: string;
+  readonly remainingMs: number;
+  readonly lastInputKind?: CuaHumanTakeoverInputKind;
+  readonly activeOperations: number;
+}
+
+export interface CuaHumanTakeoverState {
+  readonly daemonInstanceId?: string;
+  readonly stateSeq?: number;
+  readonly pauseId?: string;
+  readonly faultStopToken?: string;
+  readonly status: CuaHumanTakeoverStatus;
+  readonly paused: boolean;
+  readonly manualHold: boolean;
+  readonly remainingMs: number;
+  readonly resumeDelayMs: number;
+  readonly lastInputKind?: CuaHumanTakeoverInputKind;
+  readonly activeOperations: number;
+  readonly activeRoomIds?: readonly string[];
+  readonly pausedRoomIds?: readonly string[];
+  readonly roomPauseIds?: Readonly<Record<string, string>>;
+  readonly roomStates?: Readonly<Record<string, CuaHumanTakeoverRoomState>>;
+  readonly activeOperationIds?: readonly string[];
+  readonly monitorGeneration?: number;
+  readonly listenerHealth?: CuaHumanTakeoverListenerHealth;
+  readonly listenerDegraded?: boolean;
+  readonly listenerDegradedReason?: string;
+  readonly pausedAt?: string;
+  readonly updatedAt: string;
+}
+
 export interface OpenKitchenSnapshot {
+  readonly daemonInstanceId?: string;
+  readonly stateSeq?: number;
   readonly available: boolean;
   readonly packInstalled: boolean;
   readonly packState?: OpenKitchenPackState;
   readonly airgapEnabled: boolean;
   readonly activeSessionId?: string;
   readonly sessions: readonly OpenKitchenSessionView[];
+  readonly humanTakeover?: CuaHumanTakeoverState;
+  readonly humanTakeoverPrefs?: CuaHumanTakeoverPreferences;
   readonly updatedAt: string;
 }
 
-export interface OpenKitchenTakeoverInput {
-  readonly type: "click" | "double_click" | "move" | "scroll" | "type" | "key";
-  readonly x?: number;
-  readonly y?: number;
-  readonly deltaX?: number;
-  readonly deltaY?: number;
-  readonly button?: "left" | "right" | "middle";
-  readonly text?: string;
-  readonly key?: string;
-}
+export type OpenKitchenTakeoverInput =
+  | {
+      readonly type:
+        | "click"
+        | "double_click"
+        | "move"
+        | "scroll"
+        | "type"
+        | "key";
+      readonly x?: number;
+      readonly y?: number;
+      readonly deltaX?: number;
+      readonly deltaY?: number;
+      readonly button?: "left" | "right" | "middle";
+      readonly text?: string;
+      readonly key?: string;
+    }
+  | {
+      readonly type: "human_takeover_prefs";
+      readonly enabled?: boolean;
+      readonly resumeDelaySeconds?: CuaHumanTakeoverResumeDelaySeconds;
+    }
+  | {
+      readonly type: "human_takeover_control";
+      readonly action: "resume_now" | "keep_control" | "stop_control";
+      readonly pauseId?: string;
+      readonly roomId?: string;
+      readonly scope?: "room" | "device";
+      readonly reason?: "listener_unavailable";
+      readonly faultStopToken?: string;
+      readonly monitorGeneration?: number;
+    };
 
 export interface OpenKitchenProfileSite {
   readonly domain: string;
