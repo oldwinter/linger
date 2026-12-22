@@ -1,0 +1,14 @@
+{
+  "selectionWatchLingerx": {
+    "relocateHintMultiSelect": "在预览中选择一个高亮区域。",
+    "relocateHintNone": "当前预览中没有可选区域。",
+    "relocateHintSingleConfirm": "当前只读预览仅提供「{region}」可选；点击预览中的「{region}」即可确认示例选区。",
+    "relocateHintSingleRestore": "在预览中点击「{region}」，恢复示例选区。",
+    "targetConfirmAria": "{region}，{value}，点击确认示例选区",
+    "targetRestoreAria": "{region}，{value}，点击恢复示例选区",
+    "targetRestoreBadge": "点击恢复",
+    "targetSelectableBadge": "可选",
+    "targetSelectedAria": "{region}，{value}，已选中",
+    "targetUnselectedAria": "{region}，{value}，未选中"
+  }
+}
