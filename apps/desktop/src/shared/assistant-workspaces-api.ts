@@ -128,6 +128,7 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
     | "INVALID_AGENT_ID"
     | "NOT_FOUND"
     | "SYMLINK_BLOCKED"
+    | "CONFIG_CONFLICT"
     | "PENDING_QUEUE_FULL"
     | "FOLDER_ALLOCATION_EXHAUSTED"
     | "INSTANCE_MISMATCH"

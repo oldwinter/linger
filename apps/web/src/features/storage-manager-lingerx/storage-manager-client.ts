@@ -249,6 +249,7 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
     | "INVALID_AGENT_ID"
     | "NOT_FOUND"
     | "SYMLINK_BLOCKED"
+    | "CONFIG_CONFLICT"
     | "PENDING_QUEUE_FULL"
     | "FOLDER_ALLOCATION_EXHAUSTED"
     | "INSTANCE_MISMATCH"
@@ -313,6 +314,43 @@ export interface WebDesktopAssistantWorkspacesApi {
     readonly expectedConfigRevision?: number;
     readonly expectedTargetPath?: string;
   }): Promise<DesktopAssistantWorkspaceMigrateResult>;
+}
+
+export interface AssistantFolderAvailability {
+  /** True when opening the current folder is blocked and no path may be fabricated. */
+  readonly openUnavailable: boolean;
+  /** Structured error code explaining why the folder path is unavailable. */
+  readonly unavailableCode?: string;
+}
+
+/**
+ * Shared availability rule for both Storage Settings and Edit Assistant dialog
+ * (Round 7 P2-06): blocks Open folder and forbids fabricating fallback paths
+ * whenever a row is explicitly `allocationUnavailable` OR the summary reported
+ * a non-offline sync error while this assistant has no confirmed path.
+ */
+export function resolveAssistantFolderAvailability(params: {
+  readonly item?: Pick<
+    DesktopAssistantWorkspaceItem,
+    "allocationUnavailable" | "effectivePath"
+  >;
+  readonly summarySyncErrorCode?: AssistantWorkspaceSyncErrorCode;
+}): AssistantFolderAvailability {
+  if (params.item?.allocationUnavailable === true) {
+    return {
+      openUnavailable: true,
+      unavailableCode: "FOLDER_ALLOCATION_EXHAUSTED",
+    };
+  }
+  const hasConfirmedPath = Boolean(params.item?.effectivePath?.trim());
+  const summaryCode = params.summarySyncErrorCode;
+  if (!hasConfirmedPath && summaryCode && summaryCode !== "DAEMON_OFFLINE") {
+    return {
+      openUnavailable: true,
+      unavailableCode: summaryCode,
+    };
+  }
+  return { openUnavailable: false };
 }
 
 /**

@@ -3,6 +3,7 @@ package storagemanager
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3156,5 +3157,173 @@ func TestMigrationMixedReadableAndUnreadableContextsAbortsBeforeCreatingDirOrReg
 		if it.AgentID == "agent-mixed" && it.Registered {
 			t.Fatalf("assistant MUST remain unregistered after pre-scan abort: %+v", it)
 		}
+	}
+}
+
+func TestColdStartEmptyPlaceholderMirrorPreservesExistingDaemonState(t *testing.T) {
+	// Round 7 Item 3 (P1 / P2-03 cold-start chain):
+	// Instance B already has rootR + customB at Revision 3 in its isolated state.
+	// After Instance A writes shared computer.json and Desktop cold-starts B
+	// with no confirmed baseline / no same-instance mirror, Desktop writes an
+	// explicit placeholder (`assistant_workspaces_mirror_placeholder: true`).
+	// Daemon MUST keep rootR, customB, and Revision 3 untouched on GET, preserve
+	// them across a failed PUT state-rename rollback, clear the placeholder flag
+	// on the next successful PUT, and still honor genuine manual clears afterwards.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := filepath.Join(base, "computer.json")
+	rootR := filepath.Join(homeDir, "RootBConfirmed")
+	rootR2 := filepath.Join(homeDir, "RootBNext")
+	customB := filepath.Join(homeDir, "CustomBPath")
+	for _, dir := range []string{homeDir, stateDir, rootR, rootR2, customB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeComputerJSON := func(extra map[string]any) {
+		doc := map[string]any{
+			"runner_id":        "r-b",
+			"display_name":     "Computer B",
+			"gateway":          map[string]any{"url": "wss://gw.example/v1", "token_env": "LINGER_TEST_TOKEN"},
+			"state_directory":  stateDir,
+			"workspace_grants": []any{},
+		}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		raw, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(cfgPath, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Seed Instance B to Revision 3 with rootR + customB.
+	writeComputerJSON(map[string]any{
+		"assistant_workspaces_instance_id": "inst-b",
+	})
+	svc := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		AssistantWorkspacesInstanceID: "inst-b",
+	})
+	if _, err := svc.AssistantWorkspacesSummary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rev0 := int64(0)
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot:   &rootR,
+		ExpectedRevision: &rev0,
+	}); err != nil {
+		t.Fatalf("set rootR rev0->1: %v", err)
+	}
+	rev1 := int64(1)
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:          "agent-b",
+		DisplayName:      "Bravo",
+		SetCustomPath:    &customB,
+		ExpectedRevision: &rev1,
+	}); err != nil {
+		t.Fatalf("set customB rev1->2: %v", err)
+	}
+	rev2 := int64(2)
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:          "agent-c",
+		DisplayName:      "Charlie",
+		EnsureAgent:      true,
+		ExpectedRevision: &rev2,
+	}); err != nil {
+		t.Fatalf("ensure agent-c rev2->3: %v", err)
+	}
+
+	// 2. Desktop cold-starts B after A wrote shared config.json, emitting an
+	// empty placeholder mirror for inst-b with assistant_workspaces_mirror_placeholder: true.
+	writeComputerJSON(map[string]any{
+		"assistant_workspaces_instance_id":        "inst-b",
+		"assistant_workspaces_mirror_placeholder": true,
+	})
+	// computerconfig.Load MUST accept the placeholder field cleanly.
+	validToken := "sr1." + base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"runner_id":"r-b","tenant_owners":[{"tenant_id":"ten-b","owner_actor_id":"owner-b"}]}`)) + ".signature"
+	loadedCfg, err := computerconfig.Load(cfgPath, map[string]string{"LINGER_TEST_TOKEN": validToken})
+	if err != nil {
+		t.Fatalf("computerconfig.Load rejected placeholder config: %v", err)
+	}
+	if !loadedCfg.AssistantWorkspacesMirrorPlaceholder {
+		t.Fatalf("expected AssistantWorkspacesMirrorPlaceholder=true from Load")
+	}
+
+	// 3. First GET MUST NOT wipe rootR or customB or bump revision!
+	sumCold, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("GET after placeholder cold start: %v", err)
+	}
+	if sumCold.ConfigRevision != 3 || sumCold.EffectiveDefaultRoot != rootR {
+		t.Fatalf("placeholder wiped B root/rev! got rev=%d root=%q", sumCold.ConfigRevision, sumCold.EffectiveDefaultRoot)
+	}
+	var foundB *AssistantWorkspaceItem
+	for i := range sumCold.Assistants {
+		if sumCold.Assistants[i].AgentID == "agent-b" {
+			foundB = &sumCold.Assistants[i]
+		}
+	}
+	if foundB == nil || foundB.CustomPath != customB || !foundB.IsCustomOverride {
+		t.Fatalf("placeholder wiped B customPath! got %+v", foundB)
+	}
+
+	// 4. Failed PUT rename rollback from placeholder MUST restore rootR/customB
+	// (NOT an unmarked empty mirror that would wipe state on the next GET!).
+	rev3 := int64(3)
+	svc.injectStateRenameError = func() error { return errors.New("simulated rename failure") }
+	_, renameErr := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot:   &rootR2,
+		ExpectedRevision: &rev3,
+	})
+	svc.injectStateRenameError = nil
+	if renameErr == nil {
+		t.Fatalf("expected injected state rename error")
+	}
+	sumAfterRollback, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("GET after rollback: %v", err)
+	}
+	if sumAfterRollback.ConfigRevision != 3 || sumAfterRollback.EffectiveDefaultRoot != rootR {
+		t.Fatalf("rollback from placeholder wiped state! got rev=%d root=%q", sumAfterRollback.ConfigRevision, sumAfterRollback.EffectiveDefaultRoot)
+	}
+
+	// 5. Real PUT succeeds, bumps rev 3 -> 4, clears placeholder flag, and a
+	// genuine manual offline clear afterwards is still honored.
+	writeComputerJSON(map[string]any{
+		"assistant_workspaces_instance_id":        "inst-b",
+		"assistant_workspaces_mirror_placeholder": true,
+	})
+	sumUpdated, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot:   &rootR2,
+		ExpectedRevision: &rev3,
+	})
+	if err != nil {
+		t.Fatalf("PUT rootR2: %v", err)
+	}
+	if sumUpdated.ConfigRevision != 4 || sumUpdated.EffectiveDefaultRoot != rootR2 {
+		t.Fatalf("expected rev=4 root=%q, got rev=%d root=%q", rootR2, sumUpdated.ConfigRevision, sumUpdated.EffectiveDefaultRoot)
+	}
+	rawMirrored, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(rawMirrored), "assistant_workspaces_mirror_placeholder") {
+		t.Fatalf("UpdateAssistantWorkspaces MUST clear placeholder flag, got:\n%s", string(rawMirrored))
+	}
+
+	// Genuine manual offline edit (no placeholder flag!) removing root & overrides
+	// is still honored as an explicit manual clear!
+	writeComputerJSON(map[string]any{
+		"assistant_workspaces_instance_id": "inst-b",
+	})
+	sumManualClear, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("GET after manual clear: %v", err)
+	}
+	if sumManualClear.ConfigRevision != 5 || sumManualClear.IsCustomDefaultRoot {
+		t.Fatalf("manual offline clear MUST still work (rev=5, default root), got rev=%d isCustom=%v root=%q",
+			sumManualClear.ConfigRevision, sumManualClear.IsCustomDefaultRoot, sumManualClear.EffectiveDefaultRoot)
 	}
 }

@@ -2598,10 +2598,13 @@ describe("AssistantWorkspacesBridge", () => {
           };
           if (replayRejects) {
             return {
-              status: 409,
+              status: 503,
               body: {
                 ok: false,
-                error: { code: "CONFIG_CONFLICT", message: "conflict" },
+                error: {
+                  code: "SERVICE_UNAVAILABLE",
+                  message: "temporarily unavailable",
+                },
               },
             };
           }
@@ -2612,7 +2615,11 @@ describe("AssistantWorkspacesBridge", () => {
             const taken = Array.from(serverFolders.values()).some(
               (f) => f.toLowerCase() === base.toLowerCase(),
             );
-            serverFolders.set(aid, taken ? `${base}-dedup` : base);
+            const shortHash = createHash("sha256")
+              .update(aid)
+              .digest("hex")
+              .slice(0, 6);
+            serverFolders.set(aid, taken ? `${base}-${shortHash}` : base);
           }
           rev += 1;
           return {
@@ -2704,8 +2711,8 @@ describe("AssistantWorkspacesBridge", () => {
       expect(path.basename(offA.path!)).toBe("Analyst");
       expect(path.basename(offB.path!)).toMatch(/^Analyst-[0-9a-f]{6}$/);
 
-      // 2. Daemon reconnects, replay fails 409 -> opening B MUST fall back to B's persisted
-      // suffixed path instead of bypassing queue with raw ensure_agent!
+      // 2. Daemon reconnects, replay fails transiently (503) -> opening B MUST fall back to
+      // B's persisted suffixed path instead of bypassing queue with raw ensure_agent!
       daemonOnline = true;
       replayRejects = true;
       const openBWhenReplayBlocked = await bridge.openFolder({
@@ -6254,6 +6261,7 @@ describe("AssistantWorkspacesBridge", () => {
         },
       });
       let putCount = 0;
+      const openCalls: string[] = [];
       const bridgePreflight = new AssistantWorkspacesBridge({
         requestDaemon: async (method) => {
           if (method === "PUT") putCount += 1;
@@ -6293,7 +6301,10 @@ describe("AssistantWorkspacesBridge", () => {
         },
         config: env.config,
         pickDirectory: async () => undefined,
-        openPath: async () => "",
+        openPath: async (target) => {
+          openCalls.push(target);
+          return "";
+        },
         userDataDir: env.userDataDir,
         homeDir: env.homeDir,
         lingerHomeDir: env.lingerHomeDir,
@@ -6310,6 +6321,32 @@ describe("AssistantWorkspacesBridge", () => {
           instId,
         ).overrides?.["mgmt-p108"]?.folderName,
       ).toBe("Analyst");
+
+      // Round 7 P1-08: Calling openFolder(assistant_current) while replay
+      // reports CONFIG_CONFLICT MUST immediately return CONFIG_CONFLICT without
+      // creating the stale "Analyst" directory, without calling openPath, and
+      // while preserving the pending queue!
+      const openConflict = await bridgePreflight.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-p108",
+        displayName: "Analyst",
+      });
+      expect(openConflict.ok).toBe(false);
+      expect(openConflict.code).toBe("CONFIG_CONFLICT");
+      expect(openCalls).toEqual([]);
+      const analystCreated = await fs
+        .stat(path.join(builtIn, "Analyst"))
+        .then(() => true)
+        .catch(() => false);
+      expect(analystCreated).toBe(false);
+      const afterOpenScoped = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(afterOpenScoped.pendingOps).toHaveLength(1);
+      expect(afterOpenScoped.overrides?.["mgmt-p108"]?.folderName).toBe(
+        "Analyst",
+      );
 
       // 2. Linux case-mismatch on 2xx: baselined ensure_agent expects "analyst",
       // Daemon returns 200 with registered "Analyst" -> MUST NOT silently dequeue!
@@ -6731,6 +6768,344 @@ describe("AssistantWorkspacesBridge", () => {
       expect(targetRow?.allocationUnavailable).toBe(true);
       expect(targetRow?.effectivePath).toBe("");
       expect(targetRow?.folderName).toBe("");
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("does not inherit unowned top-level assistantWorkspaces config onto a scoped instance (Round 7 P1-02)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const homeB = path.join(env.root, "p102-home-b");
+      const unownedRoot = path.join(env.homeDir, "LegacyUnownedRoot");
+      const unownedCustom = path.join(env.homeDir, "LegacyUnownedCustom");
+      await fs.mkdir(homeB, { recursive: true });
+      await fs.mkdir(unownedRoot, { recursive: true });
+      await fs.mkdir(unownedCustom, { recursive: true });
+
+      const instB = computeAssistantWorkspacesInstanceId({
+        activeHome: homeB,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Top-level config with NO instanceId and NO scoped map (unowned legacy input).
+      env.config.update({
+        assistantWorkspaces: {
+          defaultRoot: unownedRoot,
+          overrides: {
+            "mgmt-legacy": {
+              customPath: unownedCustom,
+              folderName: "Legacy",
+            },
+          },
+        },
+      });
+
+      const resolvedB = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instB,
+      );
+      expect(resolvedB).toEqual({});
+
+      const daemonCfgB = daemonConfig(
+        env.config.get(),
+        { computerId: "c-b", gatewayUrl: "wss://gw.example/v1", token: "tok" },
+        {
+          directory: path.dirname(env.daemonStateDir),
+          assistantWorkspacesInstanceId: instB,
+        },
+      );
+      expect(daemonCfgB.assistant_workspaces_instance_id).toBe(instB);
+      expect(daemonCfgB.default_assistant_workspace_root).toBeUndefined();
+      expect(daemonCfgB.assistant_workspace_overrides).toBeUndefined();
+      expect(daemonCfgB.assistant_workspaces_mirror_placeholder).toBe(true);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("commits verifiedSummary before revoking newly created auto-grant on first-op 409 (Round 7 P1-06)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const rootX = path.join(env.homeDir, "P106RootX");
+      const pathY = path.join(env.homeDir, "P106SharedY");
+      const pathZ = path.join(env.homeDir, "P106UnusedZ");
+      const rootW = path.join(env.homeDir, "P106OtherW");
+      for (const dir of [rootX, pathY, pathZ, rootW]) {
+        await fs.mkdir(dir, { recursive: true });
+      }
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      const grants = new WorkspaceGrantsModule({
+        pickDirectory: async () => undefined,
+        homeDir: env.homeDir,
+        protectedPaths: [env.userDataDir],
+      });
+      await grants.start({
+        config: env.config,
+        bus: new EventBus(),
+        log: {
+          info: vi.fn(),
+          warn: vi.fn(),
+          error: vi.fn(),
+          debug: vi.fn(),
+        } as never,
+        get: (() => undefined) as never,
+      });
+
+      const realRootX = await fs.realpath(rootX);
+      const realPathY = await fs.realpath(pathY);
+      const realPathZ = await fs.realpath(pathZ);
+      const realRootW = await fs.realpath(rootW);
+
+      // Case A: First-op 409 where another assistant in verifiedSummary already
+      // references Y -> newly created auto-grant G for Y MUST be preserved!
+      const grantXRes = await grants.ensureAuthorizedPath(realRootX, {
+        managedBy: "assistant_workspaces",
+      });
+      const grantXId = grantXRes.grant.grantId;
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              defaultRoot: realRootX,
+              hasConfirmedBaseline: true,
+              confirmedDefaultRoot: realRootX,
+              baseRevision: 1,
+              autoGrantRefs: {
+                [grantXId]: ["default_root"],
+              },
+            },
+          },
+        },
+      });
+
+      let pickedDir = realPathY;
+      let liveRev = 2;
+      let liveDefaultRoot = realRootX;
+      let liveAssistants: Array<Record<string, unknown>> = [
+        {
+          agent_id: "mgmt-other",
+          folder_name: "Other",
+          registered: true,
+          effective_path: realPathY,
+          is_custom_override: true,
+          custom_path: realPathY,
+          exists: true,
+          bytes: 0,
+          entry_count: 0,
+          incomplete: false,
+          active_task: false,
+          legacy: {
+            has_legacy_outputs: false,
+            bytes: 0,
+            file_count: 0,
+            incomplete: false,
+          },
+        },
+      ];
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, reqPath, body) => {
+          if (method === "GET") {
+            return {
+              status: 200,
+              body: {
+                scanned_at_ms: 1700000000000,
+                instance_id: instId,
+                config_revision: liveRev,
+                default_root: path.join(env.homeDir, "LingerX", "Assistants"),
+                effective_default_root: liveDefaultRoot,
+                is_custom_default_root: true,
+                incomplete: false,
+                assistants: liveAssistants,
+              },
+            };
+          }
+          if (
+            method === "PUT" &&
+            reqPath === "/v1/storage/assistant-workspaces/config"
+          ) {
+            const payload = body as { expected_revision?: number };
+            if (payload.expected_revision !== liveRev) {
+              return {
+                status: 409,
+                body: {
+                  error: {
+                    code: "CONFIG_CONFLICT",
+                    message: "revision mismatch",
+                  },
+                },
+              };
+            }
+          }
+          return { status: 500, body: {} };
+        },
+        config: env.config,
+        workspaceGrants: grants,
+        pickDirectory: async () => pickedDir,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const resA = await bridge.pickAndSetDefaultRoot();
+      expect(resA.ok).toBe(false);
+      expect(resA.code).toBe("CONFIG_CONFLICT");
+      // Auto-grant for pathY MUST still exist because mgmt-other uses pathY!
+      const grantForY = grants
+        .list()
+        .find(
+          (g) => g.path === realPathY && g.managedBy === "assistant_workspaces",
+        );
+      expect(grantForY).toBeDefined();
+      const scopedAfterA = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(scopedAfterA.autoGrantRefs?.[grantForY!.grantId]).toContain(
+        "agent:mgmt-other",
+      );
+      expect(scopedAfterA.baseRevision).toBe(2);
+
+      // Case B: First-op 409 where NOBODY in verifiedSummary references Z ->
+      // newly created auto-grant for Z MUST be revoked!
+      pickedDir = realPathZ;
+      liveRev = 3;
+      liveDefaultRoot = realRootW;
+      liveAssistants = [];
+      const resB = await bridge.pickAndSetDefaultRoot();
+      expect(resB.ok).toBe(false);
+      expect(resB.code).toBe("CONFIG_CONFLICT");
+      const grantForZ = grants
+        .list()
+        .find(
+          (g) => g.path === realPathZ && g.managedBy === "assistant_workspaces",
+        );
+      expect(grantForZ).toBeUndefined();
+      // Grant for Y is also no longer referenced in rev 3, so it was cleanly reclaimed too!
+      const grantForYAfterB = grants
+        .list()
+        .find(
+          (g) => g.path === realPathY && g.managedBy === "assistant_workspaces",
+        );
+      expect(grantForYAfterB).toBeUndefined();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("handles persisted registered-only folderName collision exhaustion without throwing across resolveScoped, getSummary, openFolder, and daemonConfig (Round 7 P2-06)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const confirmedRoot = path.join(env.homeDir, "P206ConfirmedRoot");
+      await fs.mkdir(confirmedRoot, { recursive: true });
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Pure registered folderNames ONLY (ZERO customPath entries!) saturating
+      // all 6 hash candidates + full default 1024 sequential probes (-2..-1024).
+      const exhaustedTarget = "mgmt-z-exhausted";
+      const targetHash = createHash("sha256")
+        .update(exhaustedTarget)
+        .digest("hex");
+      const pureRegisteredOverrides: Record<
+        string,
+        { readonly folderName?: string }
+      > = {
+        "mgmt-a-winner": { folderName: "Analyst" },
+        [exhaustedTarget]: { folderName: "Analyst" },
+      };
+      for (let hashLen = 6; hashLen <= 16; hashLen += 2) {
+        pureRegisteredOverrides[`mgmt-h-${hashLen}`] = {
+          folderName: `Analyst-${targetHash.slice(0, hashLen)}`,
+        };
+      }
+      for (let seq = 2; seq <= 1024; seq += 1) {
+        pureRegisteredOverrides[`mgmt-s-${String(seq).padStart(4, "0")}`] = {
+          folderName: `Analyst-${seq}`,
+        };
+      }
+
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: pureRegisteredOverrides,
+              hasConfirmedBaseline: true,
+              confirmedDefaultRoot: confirmedRoot,
+              confirmedOverrides: {
+                "mgmt-a-winner": { folderName: "Analyst" },
+              },
+              baseRevision: 4,
+            },
+          },
+        },
+      });
+
+      // 1. resolveScopedAssistantWorkspacesConfig MUST NOT throw!
+      expect(() =>
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ),
+      ).not.toThrow();
+
+      // 2. Cold-start daemonConfig MUST NOT throw and MUST retain confirmed baseline!
+      const coldCfg = daemonConfig(
+        env.config.get(),
+        { computerId: "c-1", gatewayUrl: "wss://gw.example/v1", token: "tok" },
+        {
+          directory: path.dirname(env.daemonStateDir),
+          assistantWorkspacesInstanceId: instId,
+        },
+      );
+      expect(coldCfg.default_assistant_workspace_root).toBe(confirmedRoot);
+      expect(coldCfg.assistant_workspaces_config_revision).toBe(4);
+      expect(coldCfg.assistant_workspace_overrides).toEqual({
+        "mgmt-a-winner": { folder_name: "Analyst" },
+      });
+
+      // 3. Offline getSummary() and openFolder() MUST NOT throw and MUST surface
+      // FOLDER_ALLOCATION_EXHAUSTED + allocationUnavailable cleanly!
+      const openCalls: string[] = [];
+      const bridge = new AssistantWorkspacesBridge({
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCalls.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const summary = await bridge.getSummary();
+      expect(summary.syncErrorCode).toBe("FOLDER_ALLOCATION_EXHAUSTED");
+      const exhaustedRow = summary.assistants.find(
+        (item) => item.agentId === exhaustedTarget,
+      );
+      expect(exhaustedRow?.allocationUnavailable).toBe(true);
+      expect(exhaustedRow?.effectivePath).toBe("");
+      expect(exhaustedRow?.folderName).toBe("");
+
+      const openRes = await bridge.openFolder({
+        target: "assistant_current",
+        agentId: exhaustedTarget,
+        displayName: "Analyst",
+      });
+      expect(openRes.ok).toBe(false);
+      expect(openRes.code).toBe("FOLDER_ALLOCATION_EXHAUSTED");
+      expect(openCalls).toEqual([]);
     } finally {
       await env.cleanup();
     }

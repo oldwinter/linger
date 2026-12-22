@@ -27,11 +27,18 @@ var (
 	// ErrContextConflict reports a Context that is not at the named View or
 	// belongs to another owner.
 	ErrContextConflict = errors.New("Context View conflicts with retained state")
+	// ErrContextViewInstanceConflict reports a retained Context View owned by a
+	// different (or unowned vs instanced) Assistant Workspaces instance.
+	ErrContextViewInstanceConflict = errors.New("Context View belongs to another instance")
 	// ErrContextClosed reports a call after the store closed.
 	ErrContextClosed = errors.New("Context View store is closed")
 	// ErrContextStorage wraps the SQLite cause of a failed View read.
 	ErrContextStorage = errors.New("Context View store read failed")
 )
+
+func contextInstanceConflict() error {
+	return fmt.Errorf("%w: %w", ErrContextConflict, ErrContextViewInstanceConflict)
+}
 
 // viewReadError keeps a storage failure distinct from a missing View. Reporting
 // a SQLite error as a conflict made a Run look like a permanent business
@@ -89,6 +96,7 @@ type ViewRecord struct {
 	WorkspacePath           string
 	VisibleWorkspacePath    string
 	VisibleWorkspacePending bool
+	InstanceID              string
 	Unready                 bool
 	Pending                 *pendingProjection
 }
@@ -211,10 +219,10 @@ func (s *ViewStore) SetAssistantWorkspaceValidator(validator func(dir string) er
 }
 
 // AgentContextSnapshots returns a read-only point-in-time list of retained
-// Context Views and their bound workspace paths for storage inspection. When
-// SetInstanceID configured a non-empty instance ID, only rows belonging to that
-// instance are returned so shared StateDirectories never leak contexts across
-// instances (P1-01).
+// Context Views and their bound workspace paths for storage inspection. Rows
+// are always filtered strictly by exact instance_id match (including empty ""
+// for uninstanced stores) so shared StateDirectories never leak contexts across
+// instances or between uninstanced and instanced stores (P1-01).
 func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -222,22 +230,11 @@ func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSn
 		return nil, ErrContextClosed
 	}
 	inst := strings.TrimSpace(s.instanceID)
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if inst != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
-			CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
-			FROM context_views_v3 cv
-			LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
-			WHERE cv.instance_id = ?`, inst)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
-			CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
-			FROM context_views_v3 cv
-			LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key`)
-	}
+	rows, err := s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
+		CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
+		FROM context_views_v3 cv
+		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
+		WHERE cv.instance_id = ?`, inst)
 	if err != nil {
 		return nil, err
 	}
@@ -484,6 +481,10 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 	}
 	current, readErr := s.read(ctx, request.ExecutionContextKey)
 	if readErr == nil {
+		if strings.TrimSpace(current.InstanceID) != strings.TrimSpace(s.instanceID) {
+			s.mu.Unlock()
+			return ViewRecord{}, contextInstanceConflict()
+		}
 		adopted, moved, err := s.adoptMovedWorkspace(current)
 		if err != nil {
 			s.mu.Unlock()
@@ -739,6 +740,9 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
 		return ViewRecord{}, readErr
 	}
+	if readErr == nil && strings.TrimSpace(current.InstanceID) != strings.TrimSpace(s.instanceID) {
+		return ViewRecord{}, contextInstanceConflict()
+	}
 	if readErr == nil && !sameContextOwner(current.View, view) {
 		return ViewRecord{}, contextConflict("the retained View belongs to another owner")
 	}
@@ -986,6 +990,9 @@ func (s *ViewStore) CurrentView(ctx context.Context, executionContextKey, viewDi
 	record, err := s.read(ctx, executionContextKey)
 	if err != nil {
 		return ViewRecord{}, viewReadError(err)
+	}
+	if strings.TrimSpace(record.InstanceID) != strings.TrimSpace(s.instanceID) {
+		return ViewRecord{}, contextInstanceConflict()
 	}
 	if record.Unready {
 		return ViewRecord{}, contextConflict("the View is still being published")
@@ -1461,11 +1468,11 @@ func (s *ViewStore) readOnce(ctx context.Context, key string) (ViewRecord, error
 	var visiblePath string
 	var visibleStatus string
 	err := s.db.QueryRowContext(ctx, `SELECT cv.view_json, cv.workspace_path, cv.ready, cv.pending_projection_json,
-		COALESCE(av.visible_workspace_path, ''), COALESCE(av.status, '')
+		cv.instance_id, COALESCE(av.visible_workspace_path, ''), COALESCE(av.status, '')
 		FROM context_views_v3 cv
 		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
 		WHERE cv.execution_context_key=?`, key).
-		Scan(&encoded, &record.WorkspacePath, &ready, &pending, &visiblePath, &visibleStatus)
+		Scan(&encoded, &record.WorkspacePath, &ready, &pending, &record.InstanceID, &visiblePath, &visibleStatus)
 	if err != nil {
 		return ViewRecord{}, err
 	}
@@ -1562,12 +1569,21 @@ func (s *ViewStore) writePendingTx(ctx context.Context, record ViewRecord, markV
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+	inst := strings.TrimSpace(s.instanceID)
+	res, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
 		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
-		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID); err != nil {
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json
+		WHERE context_views_v3.instance_id = excluded.instance_id`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, inst)
+	if err != nil {
 		return err
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return contextInstanceConflict()
 	}
 	nowMs := s.now().UnixMilli()
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO assistant_visible_workspaces(execution_context_key, agent_id, visible_workspace_path, status, created_at_ms)
@@ -1594,12 +1610,21 @@ func (s *ViewStore) writeReadyTx(ctx context.Context, record ViewRecord, bindVis
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+	inst := strings.TrimSpace(s.instanceID)
+	res, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
 		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
-		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID); err != nil {
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json
+		WHERE context_views_v3.instance_id = excluded.instance_id`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, inst)
+	if err != nil {
 		return err
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return contextInstanceConflict()
 	}
 	if s.visibleCommitFault != nil {
 		if faultErr := s.visibleCommitFault(); faultErr != nil {
@@ -1627,12 +1652,23 @@ func (s *ViewStore) write(ctx context.Context, record ViewRecord) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+	inst := strings.TrimSpace(s.instanceID)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
 		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
-		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID)
-	return err
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json
+		WHERE context_views_v3.instance_id = excluded.instance_id`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, inst)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return contextInstanceConflict()
+	}
+	return nil
 }
 
 func sameContextOwner(current, next View) bool {

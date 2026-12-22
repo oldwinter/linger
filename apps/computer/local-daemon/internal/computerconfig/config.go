@@ -52,6 +52,11 @@ type Config struct {
 	// revision of the Desktop mirror so a stale Desktop cold-start mirror never
 	// overwrites newer Daemon state as an offline edit.
 	AssistantWorkspacesConfigRevision *int64
+	// AssistantWorkspacesMirrorPlaceholder marks an empty Desktop cold-start
+	// config written when Desktop has neither a confirmed baseline nor a
+	// matching same-instance mirror on disk, telling the Daemon to preserve its
+	// existing isolated instance state instead of importing an empty tuple.
+	AssistantWorkspacesMirrorPlaceholder bool
 	// Desktop is set when the Linger Desktop app runs this Daemon as its child.
 	Desktop *Desktop
 	// LocalModels locates the localmodels tool the installer prepared; nil
@@ -174,24 +179,25 @@ func hasControlOrNul(value string) bool {
 }
 
 type encodedConfig struct {
-	RunnerID                            string                                `json:"runner_id"`
-	DisplayName                         string                                `json:"display_name"`
-	Gateway                             encodedGateway                        `json:"gateway"`
-	StateDirectory                      string                                `json:"state_directory"`
-	RuntimePaths                        map[string]string                     `json:"runtime_paths,omitempty"`
-	EnabledRuntimes                     json.RawMessage                       `json:"enabled_runtimes,omitempty"`
-	PreferredRuntime                    string                                `json:"preferred_runtime,omitempty"`
-	EnvPassthrough                      []string                              `json:"env_passthrough,omitempty"`
-	WorkspaceGrants                     []WorkspaceGrant                      `json:"workspace_grants"`
-	DefaultAssistantWorkspaceRoot       string                                `json:"default_assistant_workspace_root,omitempty"`
-	AssistantWorkspaceOverrides         map[string]AssistantWorkspaceOverride `json:"assistant_workspace_overrides,omitempty"`
-	AssistantWorkspacesInstanceID       string                                `json:"assistant_workspaces_instance_id,omitempty"`
-	AssistantWorkspacesConfigRevision   *int64                                `json:"assistant_workspaces_config_revision,omitempty"`
-	CredentialExpiresAt                 string                                `json:"credential_expires_at,omitempty"`
-	Codex                               *encodedCodex                         `json:"codex,omitempty"`
-	Desktop                             *encodedDesktop                       `json:"desktop,omitempty"`
-	LocalModels                         *encodedLocalModels                   `json:"local_models,omitempty"`
-	AllowHeadlessVaultPrivateFSFallback bool                                  `json:"allow_headless_vault_privatefs_fallback,omitempty"`
+	RunnerID                             string                                `json:"runner_id"`
+	DisplayName                          string                                `json:"display_name"`
+	Gateway                              encodedGateway                        `json:"gateway"`
+	StateDirectory                       string                                `json:"state_directory"`
+	RuntimePaths                         map[string]string                     `json:"runtime_paths,omitempty"`
+	EnabledRuntimes                      json.RawMessage                       `json:"enabled_runtimes,omitempty"`
+	PreferredRuntime                     string                                `json:"preferred_runtime,omitempty"`
+	EnvPassthrough                       []string                              `json:"env_passthrough,omitempty"`
+	WorkspaceGrants                      []WorkspaceGrant                      `json:"workspace_grants"`
+	DefaultAssistantWorkspaceRoot        string                                `json:"default_assistant_workspace_root,omitempty"`
+	AssistantWorkspaceOverrides          map[string]AssistantWorkspaceOverride `json:"assistant_workspace_overrides,omitempty"`
+	AssistantWorkspacesInstanceID        string                                `json:"assistant_workspaces_instance_id,omitempty"`
+	AssistantWorkspacesConfigRevision    *int64                                `json:"assistant_workspaces_config_revision,omitempty"`
+	AssistantWorkspacesMirrorPlaceholder bool                                  `json:"assistant_workspaces_mirror_placeholder,omitempty"`
+	CredentialExpiresAt                  string                                `json:"credential_expires_at,omitempty"`
+	Codex                                *encodedCodex                         `json:"codex,omitempty"`
+	Desktop                              *encodedDesktop                       `json:"desktop,omitempty"`
+	LocalModels                          *encodedLocalModels                   `json:"local_models,omitempty"`
+	AllowHeadlessVaultPrivateFSFallback  bool                                  `json:"allow_headless_vault_privatefs_fallback,omitempty"`
 }
 
 type encodedLocalModels struct {
@@ -403,13 +409,14 @@ func Load(path string, environment map[string]string) (Config, error) {
 		GatewayURL: value.Gateway.URL, GatewayToken: token, CodexAuthFile: codexAuthFile(value.Codex), StateDirectory: value.StateDirectory,
 		RuntimePaths:    value.RuntimePaths,
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
-		EnvPassthrough:                    slices.Clone(value.EnvPassthrough),
-		WorkspaceGrants:                   value.WorkspaceGrants,
-		DefaultAssistantWorkspaceRoot:     defaultAssistantRoot,
-		AssistantWorkspaceOverrides:       assistantOverrides,
-		AssistantWorkspacesInstanceID:     assistantWorkspacesInstanceID,
-		AssistantWorkspacesConfigRevision: assistantWorkspacesConfigRevision,
-		Owners:                            owners, Desktop: desktop, LocalModels: localModels,
+		EnvPassthrough:                       slices.Clone(value.EnvPassthrough),
+		WorkspaceGrants:                      value.WorkspaceGrants,
+		DefaultAssistantWorkspaceRoot:        defaultAssistantRoot,
+		AssistantWorkspaceOverrides:          assistantOverrides,
+		AssistantWorkspacesInstanceID:        assistantWorkspacesInstanceID,
+		AssistantWorkspacesConfigRevision:    assistantWorkspacesConfigRevision,
+		AssistantWorkspacesMirrorPlaceholder: value.AssistantWorkspacesMirrorPlaceholder,
+		Owners:                               owners, Desktop: desktop, LocalModels: localModels,
 		AllowHeadlessVaultPrivateFSFallback: desktop == nil && value.AllowHeadlessVaultPrivateFSFallback,
 		LocalModelsUpdateChannel:            localModelsUpdateChannel,
 		UIFeatures:                          UIFeaturesFromEnv(environment),
@@ -632,9 +639,11 @@ func UpdateAssistantWorkspaces(
 		}
 		fields["assistant_workspace_overrides"] = encodedOverrides
 	}
-	// Clear any older Desktop mirror baseline tag whenever the Daemon itself
-	// updates config.json so subsequent manual offline edits are still imported.
+	// Clear any older Desktop mirror baseline/placeholder tags whenever the
+	// Daemon itself updates config.json so subsequent manual offline edits are
+	// still imported normally.
 	delete(fields, "assistant_workspaces_config_revision")
+	delete(fields, "assistant_workspaces_mirror_placeholder")
 	encoded, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {
 		return err

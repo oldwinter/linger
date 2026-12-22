@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -105,11 +106,11 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 	dbPath := filepath.Join(stateDir, "context-views.sqlite")
 	cvDir := filepath.Join(stateDir, "context-views")
 
-	manifestJSON := func(ctxKey string) ([]byte, string) {
+	manifestJSON := func(ctxKey string, runtimeInstance string) ([]byte, string) {
 		doc := map[string]any{
 			"version":               1,
 			"execution_context_key": ctxKey,
-			"runtime_instance_id":   "rt-1",
+			"runtime_instance_id":   runtimeInstance,
 			"mappings":              []any{},
 			"skills":                []any{},
 		}
@@ -117,12 +118,15 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 		sum := sha256.Sum256(raw)
 		return raw, hex.EncodeToString(sum[:])
 	}
-	mLegacyRaw, mLegacyDigest := manifestJSON("ctx-unowned-legacy")
-	mARaw, mADigest := manifestJSON("ctx-inst-a-owned")
+	mLegacyRaw, mLegacyDigest := manifestJSON("ctx-unowned-legacy", "rt-1")
+	mLegacyV2Raw, mLegacyV2Digest := manifestJSON("ctx-unowned-legacy", "rt-2")
+	mARaw, mADigest := manifestJSON("ctx-inst-a-owned", "rt-1")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/views/" + mLegacyDigest:
 			_, _ = w.Write(mLegacyRaw)
+		case "/views/" + mLegacyV2Digest:
+			_, _ = w.Write(mLegacyV2Raw)
 		case "/views/" + mADigest:
 			_, _ = w.Write(mARaw)
 		default:
@@ -216,6 +220,39 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 		func() *daemon.Daemon { return nil },
 		func() *localtools.Manager { return nil },
 	)
+	// Round 7 P1-01: BEFORE querying or migrating, Instance B tries to:
+	// (a) reuse Instance A's key K with identical owner & digest,
+	// (b) re-project unowned key K with identical owner & NEW digest, and
+	// (c) read A's/unowned views via CurrentView.
+	// ALL MUST fail with ErrContextViewInstanceConflict and NEVER claim/mutate!
+	if _, err := viewsB.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-a",
+		RunnerID:            "run-1",
+		AgentID:             "agent-alpha",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-inst-a-owned",
+		RuntimeInstanceID:   "rt-1",
+		ViewDigest:          mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL}); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) || !errors.Is(err, lingercontext.ErrContextConflict) {
+		t.Fatalf("Instance B Ensure MUST reject reusing A's context key with instance conflict, got err=%v", err)
+	}
+	if _, err := viewsB.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-legacy",
+		RunnerID:            "run-1",
+		AgentID:             "agent-unowned",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-unowned-legacy",
+		RuntimeInstanceID:   "rt-2",
+		ViewDigest:          mLegacyV2Digest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL}); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) || !errors.Is(err, lingercontext.ErrContextConflict) {
+		t.Fatalf("Instance B Ensure MUST reject claiming unowned context key with new digest, got err=%v", err)
+	}
+	if _, err := viewsB.CurrentView(context.Background(), "ctx-inst-a-owned", mADigest); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		t.Fatalf("Instance B CurrentView MUST reject A's context key, got err=%v", err)
+	}
+	if _, err := viewsB.CurrentView(context.Background(), "ctx-unowned-legacy", mLegacyDigest); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		t.Fatalf("Instance B CurrentView MUST reject unowned context key, got err=%v", err)
+	}
 	sumB, err := svcB.AssistantWorkspacesSummary(context.Background())
 	if err != nil {
 		t.Fatalf("Summary B: %v", err)
@@ -223,19 +260,47 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 	if len(sumB.Assistants) != 0 {
 		t.Fatalf("Instance A or unowned contexts leaked into Instance B summary: %+v", sumB.Assistants)
 	}
-	// Attempting to migrate agent-alpha from Instance B MUST see Status=empty and copy 0 files!
-	migB, err := svcB.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
-		AgentID: "agent-alpha",
-	})
-	if err != nil {
-		t.Fatalf("Migrate B: %v", err)
-	}
-	if migB.Status != storagemanager.MigrationStatusEmpty || migB.CopiedFiles != 0 || migB.InstanceID != "inst-shared-b" {
-		t.Fatalf("Instance B migrated A's legacy files! got %+v", migB)
+	// Attempting to migrate agent-alpha or agent-unowned from Instance B MUST see Status=empty and copy 0 files!
+	for _, agentID := range []string{"agent-alpha", "agent-unowned"} {
+		migB, err := svcB.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
+			AgentID: agentID,
+		})
+		if err != nil {
+			t.Fatalf("Migrate B (%s): %v", agentID, err)
+		}
+		if migB.Status != storagemanager.MigrationStatusEmpty || migB.CopiedFiles != 0 || migB.InstanceID != "inst-shared-b" {
+			t.Fatalf("Instance B migrated %s legacy files! got %+v", agentID, migB)
+		}
 	}
 	_ = viewsB.Close()
 
-	// 4. Switch back to Instance A: agent-alpha's context and legacy file MUST still migrate cleanly!
+	// 4. Uninstanced ViewStore (instance_id == "") MUST see ONLY unowned rows in
+	// AgentContextSnapshots (exact match WHERE instance_id = '') and reject A's key!
+	viewsUnowned2, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore unowned2: %v", err)
+	}
+	unownedSnaps, err := viewsUnowned2.AgentContextSnapshots(context.Background())
+	if err != nil {
+		t.Fatalf("AgentContextSnapshots unowned2: %v", err)
+	}
+	if len(unownedSnaps) != 1 || unownedSnaps[0].AgentID != "agent-unowned" || unownedSnaps[0].ExecutionContextKey != "ctx-unowned-legacy" {
+		t.Fatalf("uninstanced AgentContextSnapshots MUST return ONLY unowned rows, got %+v", unownedSnaps)
+	}
+	if _, err := viewsUnowned2.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-a",
+		RunnerID:            "run-1",
+		AgentID:             "agent-alpha",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-inst-a-owned",
+		RuntimeInstanceID:   "rt-1",
+		ViewDigest:          mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL}); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		t.Fatalf("uninstanced Ensure MUST reject instanced A key, got err=%v", err)
+	}
+	_ = viewsUnowned2.Close()
+
+	// 5. Switch back to Instance A: agent-alpha's context and legacy file MUST still be intact and migrate cleanly!
 	viewsA2, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
 	if err != nil {
 		t.Fatalf("OpenViewStore A2: %v", err)
@@ -252,6 +317,17 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 		func() *daemon.Daemon { return nil },
 		func() *localtools.Manager { return nil },
 	)
+	if _, err := viewsA2.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-a",
+		RunnerID:            "run-1",
+		AgentID:             "agent-alpha",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-inst-a-owned",
+		RuntimeInstanceID:   "rt-1",
+		ViewDigest:          mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL}); err != nil {
+		t.Fatalf("Instance A2 Ensure after B rejection failed: %v", err)
+	}
 	migA, err := svcA2.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
 		AgentID: "agent-alpha",
 	})

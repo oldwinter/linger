@@ -17,6 +17,7 @@ import {
   assistantWorkspacesQueryKey,
   formatFriendlyHomePath,
   getDesktopAssistantWorkspacesApi,
+  resolveAssistantFolderAvailability,
   resolveAssistantWorkspaceErrorMessage,
   type DesktopAssistantWorkspacesSummary,
   type WebDesktopAssistantWorkspacesApi,
@@ -99,17 +100,30 @@ export function AssistantFileLocationRow({
   const item = summary?.assistants.find(
     (entry) => entry.agentId === trimmedAgentId,
   );
+  const availability = resolveAssistantFolderAvailability({
+    ...(item ? { item } : {}),
+    ...(summary?.syncErrorCode
+      ? { summarySyncErrorCode: summary.syncErrorCode }
+      : {}),
+  });
   const isCustom = item?.isCustomOverride === true;
   const isPendingSync = localPendingSync || summary?.hasPendingSync === true;
-  const rawPath =
-    item?.effectivePath ??
-    (summary?.effectiveDefaultRoot
-      ? `${summary.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${displayName.trim() || trimmedAgentId}`
-      : `~/LingerX/Assistants/${displayName.trim() || trimmedAgentId}`);
-  const displayPath = isExpert ? rawPath : formatFriendlyHomePath(rawPath);
+  const rawPath = availability.openUnavailable
+    ? ""
+    : (item?.effectivePath ??
+      (summary?.effectiveDefaultRoot
+        ? `${summary.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${displayName.trim() || trimmedAgentId}`
+        : `~/LingerX/Assistants/${displayName.trim() || trimmedAgentId}`));
+  const displayPath = rawPath
+    ? isExpert
+      ? rawPath
+      : formatFriendlyHomePath(rawPath)
+    : "";
 
   async function handleOpen() {
-    if (!api || !trimmedAgentId || busyAction) return;
+    if (!api || !trimmedAgentId || busyAction || availability.openUnavailable) {
+      return;
+    }
     const reqTenant = tenantId;
     const reqAgent = trimmedAgentId;
     const reqGen = ++requestGenRef.current;
@@ -374,15 +388,39 @@ export function AssistantFileLocationRow({
           className="mt-2 ml-0 space-y-2 rounded-lg border border-border/60 bg-muted/25 p-2.5 sm:ml-[calc(7rem+0.75rem)]"
           data-testid="assistant-dialog-file-location-panel"
         >
-          <p className="break-all font-mono text-[11px] text-foreground/90">
-            {displayPath}
-          </p>
+          {displayPath ? (
+            <p className="break-all font-mono text-[11px] text-foreground/90">
+              {displayPath}
+            </p>
+          ) : null}
+          {availability.openUnavailable ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-2.5 py-1.5 text-[11px] text-[var(--app-status-warning-text)]"
+              data-testid="assistant-dialog-location-unavailable-hint"
+              role="status"
+            >
+              <span className="leading-relaxed">
+                {resolveAssistantWorkspaceErrorMessage(
+                  availability.unavailableCode,
+                  t,
+                )}
+              </span>
+              <Button
+                disabled={busyAction !== null || summaryQuery.isFetching}
+                onClick={() => void summaryQuery.refetch()}
+                size="compact"
+                type="button"
+              >
+                {t(m.sourceRetry)}
+              </Button>
+            </div>
+          ) : null}
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {t(m.assistantDialogSectionNote)}
           </p>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || availability.openUnavailable}
               loading={busyAction === "open"}
               onClick={() => void handleOpen()}
               size="compact"

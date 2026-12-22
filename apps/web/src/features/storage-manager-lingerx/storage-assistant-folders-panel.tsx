@@ -24,6 +24,7 @@ import { cn } from "@/lib/cn";
 import {
   formatFriendlyHomePath,
   formatStorageBytes,
+  resolveAssistantFolderAvailability,
   resolveAssistantWorkspaceErrorMessage,
   type AllowedAssistantWorkspaceOpenTarget,
   type AssistantWorkspaceMigrationStatus,
@@ -60,6 +61,7 @@ interface MergedAssistantRow {
   readonly avatarActorId: string;
   readonly canManageFolder: boolean;
   readonly allocationUnavailable: boolean;
+  readonly unavailableCode?: string;
   readonly displayName: string;
   readonly folderName: string;
   readonly effectivePath: string;
@@ -230,7 +232,12 @@ export function StorageAssistantFoldersPanel({
 
       seenManagementIds.add(managementId);
       const local = byManagementId.get(managementId);
-      const allocationUnavailable = local?.allocationUnavailable === true;
+      const availability = resolveAssistantFolderAvailability({
+        ...(local ? { item: local } : {}),
+        ...(summary?.syncErrorCode
+          ? { summarySyncErrorCode: summary.syncErrorCode }
+          : {}),
+      });
       const fallbackFolder = sanitizeFallbackFolderSegment(
         displayName.trim() || managementId,
       );
@@ -239,13 +246,16 @@ export function StorageAssistantFoldersPanel({
         agentId: managementId,
         avatarActorId: agent.actor.id,
         canManageFolder: true,
-        allocationUnavailable,
+        allocationUnavailable: availability.openUnavailable,
+        ...(availability.unavailableCode
+          ? { unavailableCode: availability.unavailableCode }
+          : {}),
         displayName,
-        folderName: allocationUnavailable
+        folderName: availability.openUnavailable
           ? ""
           : local?.folderName || fallbackFolder,
-        effectivePath: allocationUnavailable
-          ? local?.effectivePath || ""
+        effectivePath: availability.openUnavailable
+          ? ""
           : local?.effectivePath ||
             joinFriendlyChildPath(defaultRoot, fallbackFolder),
         isCustomOverride: local?.isCustomOverride === true,
@@ -271,15 +281,24 @@ export function StorageAssistantFoldersPanel({
 
     for (const local of summary?.assistants ?? []) {
       if (seenManagementIds.has(local.agentId)) continue;
+      const availability = resolveAssistantFolderAvailability({
+        item: local,
+        ...(summary?.syncErrorCode
+          ? { summarySyncErrorCode: summary.syncErrorCode }
+          : {}),
+      });
       rows.push({
         rowKey: local.agentId,
         agentId: local.agentId,
         avatarActorId: local.agentId,
         canManageFolder: true,
-        allocationUnavailable: local.allocationUnavailable === true,
+        allocationUnavailable: availability.openUnavailable,
+        ...(availability.unavailableCode
+          ? { unavailableCode: availability.unavailableCode }
+          : {}),
         displayName: local.displayName || local.folderName || local.agentId,
-        folderName: local.folderName,
-        effectivePath: local.effectivePath,
+        folderName: availability.openUnavailable ? "" : local.folderName,
+        effectivePath: availability.openUnavailable ? "" : local.effectivePath,
         isCustomOverride: local.isCustomOverride,
         exists: local.exists,
         bytes: local.bytes,
@@ -361,6 +380,10 @@ export function StorageAssistantFoldersPanel({
   }
 
   const daemonOffline = summary?.daemonStatus === "offline";
+  const summarySyncErrorCode =
+    summary?.syncErrorCode && summary.syncErrorCode !== "DAEMON_OFFLINE"
+      ? summary.syncErrorCode
+      : undefined;
   const hasPendingSync = summary?.hasPendingSync === true;
   const effectiveDefaultPath =
     summary?.effectiveDefaultRoot ?? "~/LingerX/Assistants";
@@ -512,6 +535,25 @@ export function StorageAssistantFoldersPanel({
             <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
             <span className="leading-relaxed">
               {t(m.assistantFoldersDaemonOfflineBanner)}
+            </span>
+          </div>
+          <Button onClick={onRetry} size="compact" type="button">
+            {t(m.sourceRetry)}
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Summary-level Sync Error Banner (non-offline, e.g. FOLDER_ALLOCATION_EXHAUSTED) */}
+      {summarySyncErrorCode ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3.5 py-2.5 text-xs text-[var(--app-status-warning-text)]"
+          data-testid="assistant-folders-sync-error-banner"
+          role="status"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
+            <span className="leading-relaxed">
+              {resolveAssistantWorkspaceErrorMessage(summarySyncErrorCode, t)}
             </span>
           </div>
           <Button onClick={onRetry} size="compact" type="button">
@@ -733,7 +775,7 @@ export function StorageAssistantFoldersPanel({
                             {row.incomplete ? (
                               <span>{t(m.assistantPartialSizeHint)}</span>
                             ) : null}
-                            {mode === "simple" ? (
+                            {mode === "simple" && displayPath ? (
                               <button
                                 aria-expanded={expanded}
                                 className="inline-flex items-center gap-0.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
@@ -759,7 +801,11 @@ export function StorageAssistantFoldersPanel({
 
                       {row.canManageFolder && row.allocationUnavailable ? (
                         <p className="text-[11px] text-[var(--app-status-warning-text)]">
-                          {t(m.assistantErrFolderAllocationExhausted)}
+                          {resolveAssistantWorkspaceErrorMessage(
+                            row.unavailableCode ??
+                              "FOLDER_ALLOCATION_EXHAUSTED",
+                            t,
+                          )}
                         </p>
                       ) : null}
 
@@ -788,13 +834,14 @@ export function StorageAssistantFoldersPanel({
                           busyActionKey ===
                           `open:assistant_current:${row.agentId}`
                         }
-                        onClick={() =>
+                        onClick={() => {
+                          if (row.allocationUnavailable) return;
                           onOpenFolder(
                             "assistant_current",
                             row.agentId,
                             row.displayName,
-                          )
-                        }
+                          );
+                        }}
                         size="compact"
                         type="button"
                       >

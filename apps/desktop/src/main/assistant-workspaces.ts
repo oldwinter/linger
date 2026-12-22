@@ -360,8 +360,11 @@ export function computeAssistantWorkspacesInstanceId(options: {
 
 /**
  * Resolves the assistant workspaces config for a specific `instanceId` from
- * `config.scoped[instanceId]`, falling back to legacy top-level fields ONLY
- * when no multi-instance `scoped` entry conflicts with `instanceId`.
+ * `config.scoped[instanceId]`. Pure extraction and cloning ONLY (never throws
+ * allocation errors on persisted configs, Round 7 P2-06). When `instanceId` is
+ * specified, legacy top-level fallback is permitted ONLY when `saved.instanceId`
+ * explicitly equals `instanceId` so unowned top-level fields never leak onto an
+ * unrelated scoped instance (Round 7 P1-02).
  */
 export function resolveScopedAssistantWorkspacesConfig(
   saved: AssistantWorkspacesConfig | undefined,
@@ -374,18 +377,13 @@ export function resolveScopedAssistantWorkspacesConfig(
   if (instanceId) {
     const scopedEntry = saved.scoped?.[instanceId];
     if (scopedEntry) {
+      const overrides = cloneOverridesMap(scopedEntry.overrides);
       const confirmedOv = cloneOverridesMap(scopedEntry.confirmedOverrides);
       return {
         ...(scopedEntry.defaultRoot
           ? { defaultRoot: scopedEntry.defaultRoot }
           : {}),
-        ...(scopedEntry.overrides
-          ? {
-              overrides: reconcileOfflineFolderCollisions(
-                scopedEntry.overrides,
-              ),
-            }
-          : {}),
+        ...(overrides ? { overrides } : {}),
         ...(scopedEntry.hasConfirmedBaseline
           ? { hasConfirmedBaseline: true }
           : {}),
@@ -413,12 +411,11 @@ export function resolveScopedAssistantWorkspacesConfig(
           : {}),
       };
     }
-    if (!hasScoped && (!saved.instanceId || saved.instanceId === instanceId)) {
+    if (!hasScoped && saved.instanceId === instanceId) {
+      const overrides = cloneOverridesMap(saved.overrides);
       return {
         ...(saved.defaultRoot ? { defaultRoot: saved.defaultRoot } : {}),
-        ...(saved.overrides
-          ? { overrides: reconcileOfflineFolderCollisions(saved.overrides) }
-          : {}),
+        ...(overrides ? { overrides } : {}),
         ...(saved.pendingSync ? { pendingSync: true } : {}),
         ...(saved.autoGrantRefs
           ? { autoGrantRefs: cloneAutoGrantRefs(saved.autoGrantRefs) }
@@ -428,11 +425,10 @@ export function resolveScopedAssistantWorkspacesConfig(
     return {};
   }
   if (!hasScoped) {
+    const overrides = cloneOverridesMap(saved.overrides);
     return {
       ...(saved.defaultRoot ? { defaultRoot: saved.defaultRoot } : {}),
-      ...(saved.overrides
-        ? { overrides: reconcileOfflineFolderCollisions(saved.overrides) }
-        : {}),
+      ...(overrides ? { overrides } : {}),
       ...(saved.pendingSync ? { pendingSync: true } : {}),
       ...(saved.autoGrantRefs
         ? { autoGrantRefs: cloneAutoGrantRefs(saved.autoGrantRefs) }
@@ -4186,15 +4182,13 @@ export class AssistantWorkspacesBridge {
       preserveBaseRevisionOnConflict?: boolean,
     ): Promise<void> => {
       if (completedPrefixCount === 0) {
-        this.#writeScopedConfig(instanceId, previousScoped);
-        scope.pendingSync = (previousScoped.pendingOps?.length ?? 0) > 0;
-        if (newlyCreatedGrantId) {
-          await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
-        }
         if (
           verifiedSummary &&
           (!previousScoped.pendingOps || previousScoped.pendingOps.length === 0)
         ) {
+          // Commit the fresher verified summary FIRST so any auto-grant
+          // referenced by another assistant/field in verifiedSummary is claimed
+          // in autoGrantRefs BEFORE revoking the unused union (Round 7 P1-06).
           updateConfirmedRevision(scope, verifiedSummary.configRevision);
           scope.pendingSync = false;
           scope.summary = verifiedSummary;
@@ -4203,11 +4197,21 @@ export class AssistantWorkspacesBridge {
             instanceId,
           );
           const toRevoke = Array.from(
-            new Set([...allRetainedOnPending, ...lostGrantIds]),
+            new Set([
+              ...allRetainedOnPending,
+              ...(newlyCreatedGrantId ? [newlyCreatedGrantId] : []),
+              ...lostGrantIds,
+            ]),
           );
           if (toRevoke.length > 0) {
             await this.#revokeOrphanedAutoGrants(toRevoke);
           }
+          return;
+        }
+        this.#writeScopedConfig(instanceId, previousScoped);
+        scope.pendingSync = (previousScoped.pendingOps?.length ?? 0) > 0;
+        if (newlyCreatedGrantId) {
+          await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
         }
         return;
       }
@@ -4556,6 +4560,10 @@ export class AssistantWorkspacesBridge {
               readonly kind: "instance_mismatch";
               readonly message: string;
             }
+          | {
+              readonly kind: "config_conflict";
+              readonly message: string;
+            }
         > => {
           if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
             return { kind: "instance_changed" };
@@ -4589,6 +4597,17 @@ export class AssistantWorkspacesBridge {
                 message:
                   replayed.daemonError ??
                   "Local helper service instance mismatch; restart required",
+              };
+            }
+            if (replayed.syncErrorCode === "CONFIG_CONFLICT") {
+              // Confirmed folder-name/config conflict during replay: never fall
+              // through to offline allocation/mkdir/openPath of a stale folder
+              // name (Round 7 P1-08).
+              return {
+                kind: "config_conflict",
+                message:
+                  replayed.daemonError ??
+                  "Folder settings changed elsewhere; refresh to resolve conflict",
               };
             }
             if (replayed.hasPendingSync || replayed.daemonStatus !== "online") {
@@ -4755,6 +4774,14 @@ export class AssistantWorkspacesBridge {
                     "Local helper service instance mismatch; restart required",
                 };
               }
+              if (preflight.syncErrorCode === "CONFIG_CONFLICT") {
+                return {
+                  kind: "config_conflict",
+                  message:
+                    preflight.daemonError ??
+                    "Folder settings changed elsewhere; refresh to resolve conflict",
+                };
+              }
               if (preflight.daemonStatus === "online") {
                 const alreadyRegistered = preflight.assistants.find(
                   (item) =>
@@ -4811,6 +4838,14 @@ export class AssistantWorkspacesBridge {
                       "Local helper service instance mismatch; restart required",
                   };
                 }
+                if (refreshed.syncErrorCode === "CONFIG_CONFLICT") {
+                  return {
+                    kind: "config_conflict",
+                    message:
+                      refreshed.daemonError ??
+                      "Folder settings changed elsewhere; refresh to resolve conflict",
+                  };
+                }
                 if (refreshed.daemonStatus === "online") {
                   const found = refreshed.assistants.find(
                     (item) =>
@@ -4833,6 +4868,13 @@ export class AssistantWorkspacesBridge {
                     return {
                       kind: "allocation_exhausted",
                       message: retry.message,
+                    };
+                  }
+                  if (retry.status === "conflict") {
+                    return {
+                      kind: "config_conflict",
+                      message:
+                        "Folder settings changed elsewhere; refresh to resolve conflict",
                     };
                   }
                   if (retry.status === "ok") {
@@ -4946,6 +4988,13 @@ export class AssistantWorkspacesBridge {
         return {
           ok: false,
           code: "INSTANCE_MISMATCH",
+          message: openOutcome.message,
+        };
+      }
+      if (openOutcome.kind === "config_conflict") {
+        return {
+          ok: false,
+          code: "CONFIG_CONFLICT",
           message: openOutcome.message,
         };
       }

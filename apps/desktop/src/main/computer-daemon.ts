@@ -101,7 +101,9 @@ import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-prox
 
 import type { RuntimeState } from "../shared/api.js";
 import {
+  AssistantFolderAllocationError,
   computeAssistantWorkspacesInstanceId,
+  reconcileOfflineFolderCollisions,
   resolveScopedAssistantWorkspacesConfig,
 } from "./assistant-workspaces.js";
 import type {
@@ -418,6 +420,7 @@ export const MAX_COMPUTER_CONFIG_BYTES = 1024 * 1024;
 export interface ExistingAssistantWorkspacesMirror {
   readonly instanceId?: string;
   readonly configRevision?: number;
+  readonly mirrorPlaceholder?: boolean;
   readonly defaultRoot?: string;
   readonly overrides?: Readonly<
     Record<
@@ -425,6 +428,28 @@ export interface ExistingAssistantWorkspacesMirror {
       { readonly custom_path?: string; readonly folder_name?: string }
     >
   >;
+}
+
+function mapExistingMirrorOverrides(
+  raw: ExistingAssistantWorkspacesMirror["overrides"],
+):
+  | Record<
+      string,
+      { readonly customPath?: string; readonly folderName?: string }
+    >
+  | undefined {
+  if (!raw) return undefined;
+  const mapped: Record<
+    string,
+    { readonly customPath?: string; readonly folderName?: string }
+  > = {};
+  for (const [aid, ov] of Object.entries(raw)) {
+    mapped[aid] = {
+      ...(ov.custom_path ? { customPath: ov.custom_path } : {}),
+      ...(ov.folder_name ? { folderName: ov.folder_name } : {}),
+    };
+  }
+  return Object.keys(mapped).length > 0 ? mapped : undefined;
 }
 
 function readExistingAssistantWorkspacesMirror(
@@ -435,6 +460,7 @@ function readExistingAssistantWorkspacesMirror(
     const parsed = JSON.parse(raw) as {
       readonly assistant_workspaces_instance_id?: unknown;
       readonly assistant_workspaces_config_revision?: unknown;
+      readonly assistant_workspaces_mirror_placeholder?: unknown;
       readonly default_assistant_workspace_root?: unknown;
       readonly assistant_workspace_overrides?: unknown;
     };
@@ -451,6 +477,8 @@ function readExistingAssistantWorkspacesMirror(
       parsed.assistant_workspaces_config_revision >= 0
         ? parsed.assistant_workspaces_config_revision
         : undefined;
+    const mirrorPlaceholder =
+      parsed.assistant_workspaces_mirror_placeholder === true;
     const defaultRoot =
       typeof parsed.default_assistant_workspace_root === "string"
         ? parsed.default_assistant_workspace_root.trim() || undefined
@@ -493,6 +521,7 @@ function readExistingAssistantWorkspacesMirror(
     return {
       ...(instanceId ? { instanceId } : {}),
       ...(typeof configRevision === "number" ? { configRevision } : {}),
+      ...(mirrorPlaceholder ? { mirrorPlaceholder: true } : {}),
       ...(defaultRoot ? { defaultRoot } : {}),
       ...(overrides ? { overrides } : {}),
     };
@@ -565,44 +594,106 @@ export const daemonConfig = (
       >
     | undefined;
   let mirrorConfigRevision: number | undefined;
+  let mirrorPlaceholder = false;
+  const daemonPlatform: NodeJS.Platform =
+    platformPath === path.win32 ? "win32" : process.platform;
   if (hasPendingChanges) {
     if (existingMirrorMatchesInstance) {
       sourceDefaultRoot =
         options.existingAssistantWorkspacesMirror?.defaultRoot;
-      if (options.existingAssistantWorkspacesMirror?.overrides) {
-        const mapped: Record<
-          string,
-          { readonly customPath?: string; readonly folderName?: string }
-        > = {};
-        for (const [aid, ov] of Object.entries(
-          options.existingAssistantWorkspacesMirror.overrides,
-        )) {
-          mapped[aid] = {
-            ...(ov.custom_path ? { customPath: ov.custom_path } : {}),
-            ...(ov.folder_name ? { folderName: ov.folder_name } : {}),
-          };
-        }
-        sourceOverrides = mapped;
-      }
-      // Preserve the on-disk mirror's existing revision tag (including 0) if
-      // tagged; untagged Daemon-written mirrors remain untagged (P1-05).
+      sourceOverrides = mapExistingMirrorOverrides(
+        options.existingAssistantWorkspacesMirror?.overrides,
+      );
+      // Preserve the on-disk mirror's existing revision tag (including 0) and
+      // placeholder marker across repeated cold starts (P1-05, Round 7 P1).
       mirrorConfigRevision =
         options.existingAssistantWorkspacesMirror?.configRevision;
+      mirrorPlaceholder =
+        options.existingAssistantWorkspacesMirror?.mirrorPlaceholder === true;
     } else if (scopedAssistantWorkspaces.hasConfirmedBaseline) {
       sourceDefaultRoot = scopedAssistantWorkspaces.confirmedDefaultRoot;
       sourceOverrides = scopedAssistantWorkspaces.confirmedOverrides;
       mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
     } else {
-      // Never confirmed & no same-instance mirror on disk: omit unconfirmed
-      // pending values so they replay via controlled PUT with conflict checks.
+      // Never confirmed & no same-instance mirror on disk: emit an explicit
+      // placeholder marker so Go Daemon NEVER treats this empty config as a
+      // manual offline wipe of existing isolated instance state (Round 7 P1).
       sourceDefaultRoot = undefined;
       sourceOverrides = undefined;
       mirrorConfigRevision = undefined;
+      mirrorPlaceholder = true;
     }
   } else {
     sourceDefaultRoot = scopedAssistantWorkspaces.defaultRoot;
     sourceOverrides = scopedAssistantWorkspaces.overrides;
     mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
+    if (
+      Boolean(resolvedInstanceId) &&
+      !scopedAssistantWorkspaces.hasConfirmedBaseline &&
+      !sourceDefaultRoot &&
+      (!sourceOverrides || Object.keys(sourceOverrides).length === 0)
+    ) {
+      if (
+        existingMirrorMatchesInstance &&
+        !options.existingAssistantWorkspacesMirror?.mirrorPlaceholder &&
+        (options.existingAssistantWorkspacesMirror?.defaultRoot ||
+          options.existingAssistantWorkspacesMirror?.overrides)
+      ) {
+        sourceDefaultRoot =
+          options.existingAssistantWorkspacesMirror?.defaultRoot;
+        sourceOverrides = mapExistingMirrorOverrides(
+          options.existingAssistantWorkspacesMirror?.overrides,
+        );
+        mirrorConfigRevision =
+          options.existingAssistantWorkspacesMirror?.configRevision;
+      } else {
+        mirrorPlaceholder = true;
+      }
+    }
+  }
+
+  // Reconcile persisted folder collisions outside resolveScopedAssistantWorkspacesConfig
+  // with unified exhaustion handling so cold-start config generation never throws
+  // and falls back to confirmed baseline when candidates are exhausted (Round 7 P2-06).
+  if (sourceOverrides && Object.keys(sourceOverrides).length > 0) {
+    const effectiveRootForReconcile =
+      sourceDefaultRoot && platformPath.isAbsolute(sourceDefaultRoot)
+        ? sourceDefaultRoot
+        : undefined;
+    try {
+      sourceOverrides = reconcileOfflineFolderCollisions(
+        sourceOverrides,
+        effectiveRootForReconcile,
+        daemonPlatform,
+      );
+    } catch (err) {
+      if (!(err instanceof AssistantFolderAllocationError)) {
+        throw err;
+      }
+      if (scopedAssistantWorkspaces.hasConfirmedBaseline) {
+        sourceDefaultRoot = scopedAssistantWorkspaces.confirmedDefaultRoot;
+        sourceOverrides = scopedAssistantWorkspaces.confirmedOverrides;
+        mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
+        mirrorPlaceholder = false;
+      } else if (
+        existingMirrorMatchesInstance &&
+        !options.existingAssistantWorkspacesMirror?.mirrorPlaceholder
+      ) {
+        sourceDefaultRoot =
+          options.existingAssistantWorkspacesMirror?.defaultRoot;
+        sourceOverrides = mapExistingMirrorOverrides(
+          options.existingAssistantWorkspacesMirror?.overrides,
+        );
+        mirrorConfigRevision =
+          options.existingAssistantWorkspacesMirror?.configRevision;
+        mirrorPlaceholder = false;
+      } else {
+        sourceDefaultRoot = undefined;
+        sourceOverrides = undefined;
+        mirrorConfigRevision = undefined;
+        mirrorPlaceholder = true;
+      }
+    }
   }
 
   const assistantOverrides: Record<
@@ -674,6 +765,11 @@ export const daemonConfig = (
       : {}),
     ...(typeof mirrorConfigRevision === "number"
       ? { assistant_workspaces_config_revision: mirrorConfigRevision }
+      : {}),
+    ...(mirrorPlaceholder &&
+    !defaultAssistantRoot &&
+    Object.keys(assistantOverrides).length === 0
+      ? { assistant_workspaces_mirror_placeholder: true }
       : {}),
     desktop: {
       ...(options.teamhubCliDirectory

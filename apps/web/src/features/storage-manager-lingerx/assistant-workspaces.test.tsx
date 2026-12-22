@@ -1472,4 +1472,238 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
     );
     expect(zhToast).not.toMatch(/daemon|worktree|symlink|raw instance/i);
   });
+
+  it("disables Open folder and avoids fabricating paths on row-level allocationUnavailable in AssistantFileLocationRow and on summary-level syncErrorCode with empty assistants in both views (Round 7 P2-06)", async () => {
+    await setLanguage("en");
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    try {
+      // 1. AssistantFileLocationRow with row-level allocationUnavailable=true:
+      // Open folder disabled (0 openFolder calls), localized warning + Retry,
+      // Change location stays enabled, and no fallback path fabricated.
+      const rowUnavailClient = makeAssistantWorkspacesClient(
+        makeAssistantWorkspacesSummary({
+          assistants: [
+            {
+              agentId: "actor-codex",
+              displayName: "Codex",
+              folderName: "",
+              allocationUnavailable: true,
+              effectivePath: "",
+              isCustomOverride: false,
+              exists: false,
+              bytes: 0,
+              entryCount: 0,
+              incomplete: true,
+              activeTask: false,
+              legacy: {
+                hasLegacyOutputs: false,
+                bytes: 0,
+                fileCount: 0,
+                incomplete: true,
+              },
+            },
+          ],
+        }),
+      );
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: rowUnavailClient,
+      };
+      const qc1 = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const rendered1 = render(
+        <QueryClientProvider client={qc1}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const panel1 = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      const hint1 = await within(panel1).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(hint1).toHaveTextContent(/Could not create a unique folder name/i);
+      expect(panel1).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      const openBtn1 = within(panel1).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(openBtn1).toBeDisabled();
+      fireEvent.click(openBtn1);
+      expect(rowUnavailClient.openFolder).not.toHaveBeenCalled();
+      expect(
+        within(panel1).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      fireEvent.click(within(hint1).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(rowUnavailClient.getSummary).toHaveBeenCalledTimes(2),
+      );
+      rendered1.unmount();
+
+      // 2. Summary-level GET error (syncErrorCode: FOLDER_ALLOCATION_EXHAUSTED
+      // with assistants: []) on BOTH StorageAssistantFoldersPanel and
+      // AssistantFileLocationRow: neither fabricates ~/LingerX/Assistants/Codex,
+      // both show retryable localized hint, both disable Open folder, and both
+      // keep Custom/Change location enabled!
+      const summaryOnlyClient = makeAssistantWorkspacesClient(
+        makeAssistantWorkspacesSummary({
+          syncErrorCode: "FOLDER_ALLOCATION_EXHAUSTED",
+          assistants: [],
+        }),
+      );
+      const storageRuntime = createTestTeamHubRuntime();
+      storageRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/storage/summary",
+        () => ({
+          active_documents_count: 1,
+          active_logical_bytes: 10 * MB,
+          active_unique_bytes: 10 * MB,
+          owned: {
+            documents_count: 1,
+            logical_bytes: 10 * MB,
+            unique_bytes: 10 * MB,
+          },
+          shared: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+          trash_documents_count: 0,
+          trash_reclaimable_bytes: 0,
+          trash_logical_bytes: 0,
+          trash_snapshot_token: "snap-1",
+          top_large_documents: [],
+          by_owner: [],
+          database_size_bytes: 20 * MB,
+        }),
+      );
+      storageRuntime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        tenant_id: TENANT_ID,
+        items: [
+          {
+            actor: {
+              id: "actor-codex-chat",
+              tenant_id: TENANT_ID,
+              actor_type: "agent",
+              display_name: "Codex",
+            },
+            agent_management_id: "mgmt-codex",
+            agent_type: "custom",
+            description: "",
+            configuration_revision: 1,
+            instructions: "",
+            runtime: {
+              kind: "local_computer",
+              computer_id: "comp-1",
+              local_runtime_type: "codex",
+              model: "m1",
+            },
+            skill_bindings: [],
+            created_by: {
+              id: "u1",
+              tenant_id: TENANT_ID,
+              actor_type: "human",
+              display_name: "Alice",
+            },
+            created_at: "2026-12-20T00:00:00Z",
+            updated_at: "2026-12-20T00:00:00Z",
+            visibility_scope: "private",
+          },
+        ],
+      }));
+      const storageQc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedStorage = render(
+        <MemoryRouter>
+          <QueryClientProvider client={storageQc}>
+            <TeamHubRuntimeProvider runtime={storageRuntime}>
+              <StorageManagerTab
+                assistantWorkspacesClient={summaryOnlyClient}
+                desktopClient={makeStorageClient()}
+                initialView="expert"
+                tenantId={TENANT_ID}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const banner = await screen.findByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+      expect(banner).toHaveTextContent(
+        /Could not create a unique folder name/i,
+      );
+      const codexRow = await screen.findByTestId(
+        "assistant-folder-row-mgmt-codex",
+      );
+      expect(codexRow).not.toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      expect(codexRow).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(codexRow).getByText(/Could not create a unique folder name/i),
+      ).toBeVisible();
+      const storageOpenBtn = within(codexRow).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(storageOpenBtn).toBeDisabled();
+      fireEvent.click(storageOpenBtn);
+      expect(summaryOnlyClient.openFolder).not.toHaveBeenCalled();
+      expect(
+        within(codexRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+      fireEvent.click(within(banner).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(summaryOnlyClient.getSummary).toHaveBeenCalledTimes(2),
+      );
+      renderedStorage.unmount();
+
+      // Same summary-level GET error in AssistantFileLocationRow:
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: summaryOnlyClient,
+      };
+      const qc2 = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const rendered2 = render(
+        <QueryClientProvider client={qc2}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const panel2 = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      const hint2 = await within(panel2).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(hint2).toHaveTextContent(/Could not create a unique folder name/i);
+      expect(panel2).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      const openBtn2 = within(panel2).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(openBtn2).toBeDisabled();
+      fireEvent.click(openBtn2);
+      expect(summaryOnlyClient.openFolder).not.toHaveBeenCalled();
+      expect(
+        within(panel2).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      rendered2.unmount();
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
 });

@@ -4429,4 +4429,147 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     expect(afterStartB.assistant_workspaces_config_revision).toBe(0);
     await inst2.daemon.stop("quit");
   });
+
+  it("emits assistant_workspaces_mirror_placeholder on cold start when B has orphaned pendingSync or unbaselined pendingOps after A wrote config.json (Round 7 P1)", async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "cd-placeholder-"));
+    const homeA = path.join(tmpRoot, "home-a");
+    const homeB = path.join(tmpRoot, "home-b");
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+
+    // Case 1: Orphaned pendingSync: true (no pendingOps, no confirmed baseline)
+    // while shared computer/config.json was last written by Instance A.
+    const inst = setup({
+      resolveLingerHome: () => homeB,
+    });
+    const computerDir = path.join(inst.directory, "computer");
+    const stateDir = path.join(computerDir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const instA = computeAssistantWorkspacesInstanceId({
+      activeHome: homeA,
+      daemonStateDir: stateDir,
+    });
+    const instB = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir,
+    });
+    inst.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [instB]: {
+            pendingSync: true,
+          },
+        },
+      },
+    });
+    writeFileSync(
+      path.join(computerDir, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "SharedMachine",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instA,
+        default_assistant_workspace_root: "/Users/me/InstanceARoot",
+      }),
+      "utf8",
+    );
+
+    await inst.daemon.start(inst.ctx);
+    await vi.waitFor(() => expect(inst.children).toHaveLength(1));
+    const afterStart1 = JSON.parse(
+      readFileSync(path.join(computerDir, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspace_overrides?: Record<string, unknown>;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterStart1.assistant_workspaces_instance_id).toBe(instB);
+    expect(afterStart1.assistant_workspaces_mirror_placeholder).toBe(true);
+    expect(afterStart1.default_assistant_workspace_root).toBeUndefined();
+    expect(afterStart1.assistant_workspace_overrides).toBeUndefined();
+    expect(afterStart1.assistant_workspaces_config_revision).toBeUndefined();
+    await inst.daemon.stop("quit");
+
+    // Repeated cold start while still placeholder MUST preserve placeholder=true!
+    const instCold2 = setup({
+      directory: inst.directory,
+      resolveLingerHome: () => homeB,
+    });
+    await instCold2.daemon.start(instCold2.ctx);
+    await vi.waitFor(() => expect(instCold2.children).toHaveLength(1));
+    const afterStart2 = JSON.parse(
+      readFileSync(path.join(computerDir, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterStart2.assistant_workspaces_instance_id).toBe(instB);
+    expect(afterStart2.assistant_workspaces_mirror_placeholder).toBe(true);
+    expect(afterStart2.default_assistant_workspace_root).toBeUndefined();
+    await instCold2.daemon.stop("quit");
+
+    // Case 2: Unbaselined pendingOps queue (no confirmed baseline) after A wrote
+    // shared config.json MUST ALSO emit placeholder=true and never leak pending path!
+    const instUnbaselined = setup({
+      resolveLingerHome: () => homeB,
+    });
+    const computerDir2 = path.join(instUnbaselined.directory, "computer");
+    const stateDir2 = path.join(computerDir2, "state");
+    mkdirSync(stateDir2, { recursive: true });
+    const instB2 = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir2,
+    });
+    instUnbaselined.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [instB2]: {
+            defaultRoot: "/Users/me/UnbaselinedPendingB",
+            pendingSync: true,
+            pendingOps: [
+              {
+                kind: "set_default_root",
+                path: "/Users/me/UnbaselinedPendingB",
+              },
+            ],
+          },
+        },
+      },
+    });
+    writeFileSync(
+      path.join(computerDir2, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "SharedMachine2",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir2,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instA,
+        default_assistant_workspace_root: "/Users/me/InstanceARoot",
+      }),
+      "utf8",
+    );
+    await instUnbaselined.daemon.start(instUnbaselined.ctx);
+    await vi.waitFor(() => expect(instUnbaselined.children).toHaveLength(1));
+    const afterStartUnbaselined = JSON.parse(
+      readFileSync(path.join(computerDir2, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterStartUnbaselined.assistant_workspaces_instance_id).toBe(instB2);
+    expect(afterStartUnbaselined.assistant_workspaces_mirror_placeholder).toBe(
+      true,
+    );
+    expect(
+      afterStartUnbaselined.default_assistant_workspace_root,
+    ).toBeUndefined();
+    await instUnbaselined.daemon.stop("quit");
+  });
 });

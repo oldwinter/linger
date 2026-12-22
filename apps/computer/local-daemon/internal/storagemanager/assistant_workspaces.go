@@ -1053,11 +1053,16 @@ func decodeStrictJSONObject(raw []byte, dst any) error {
 }
 
 type diskAssistantConfigTuple struct {
-	defaultRoot string
-	overrides   map[string]computerconfig.AssistantWorkspaceOverride
-	instanceID  string
-	revision    *int64
-	exists      bool
+	defaultRoot       string
+	overrides         map[string]computerconfig.AssistantWorkspaceOverride
+	instanceID        string
+	revision          *int64
+	mirrorPlaceholder bool
+	exists            bool
+}
+
+func isEmptyPlaceholderMirror(meta diskAssistantConfigTuple) bool {
+	return meta.mirrorPlaceholder && meta.defaultRoot == "" && len(meta.overrides) == 0
 }
 
 // readAssistantConfigTupleMetaFromDisk strictly distinguishes file absence
@@ -1082,10 +1087,11 @@ func (s *Service) readAssistantConfigTupleMetaFromDisk(configPath string) (diskA
 		return diskAssistantConfigTuple{}, fmt.Errorf("read assistant workspaces config: %w", readErr)
 	}
 	var decoded struct {
-		DefaultAssistantWorkspaceRoot     string                                               `json:"default_assistant_workspace_root"`
-		AssistantWorkspaceOverrides       map[string]computerconfig.AssistantWorkspaceOverride `json:"assistant_workspace_overrides"`
-		AssistantWorkspacesInstanceID     string                                               `json:"assistant_workspaces_instance_id"`
-		AssistantWorkspacesConfigRevision *int64                                               `json:"assistant_workspaces_config_revision"`
+		DefaultAssistantWorkspaceRoot        string                                               `json:"default_assistant_workspace_root"`
+		AssistantWorkspaceOverrides          map[string]computerconfig.AssistantWorkspaceOverride `json:"assistant_workspace_overrides"`
+		AssistantWorkspacesInstanceID        string                                               `json:"assistant_workspaces_instance_id"`
+		AssistantWorkspacesConfigRevision    *int64                                               `json:"assistant_workspaces_config_revision"`
+		AssistantWorkspacesMirrorPlaceholder bool                                                 `json:"assistant_workspaces_mirror_placeholder"`
 	}
 	if unmarshalErr := decodeStrictJSONObject(raw, &decoded); unmarshalErr != nil {
 		return diskAssistantConfigTuple{exists: true}, fmt.Errorf("decode assistant workspaces config: %w", unmarshalErr)
@@ -1117,11 +1123,12 @@ func (s *Service) readAssistantConfigTupleMetaFromDisk(configPath string) (diskA
 		revCopy = &v
 	}
 	return diskAssistantConfigTuple{
-		defaultRoot: cleanRoot,
-		overrides:   out,
-		instanceID:  cleanInstanceID,
-		revision:    revCopy,
-		exists:      true,
+		defaultRoot:       cleanRoot,
+		overrides:         out,
+		instanceID:        cleanInstanceID,
+		revision:          revCopy,
+		mirrorPlaceholder: decoded.AssistantWorkspacesMirrorPlaceholder,
+		exists:            true,
 	}, nil
 }
 
@@ -1283,6 +1290,12 @@ func (s *Service) recoverPendingCommitLocked(cleanStateDir string) error {
 		return fmt.Errorf("read config mirror during commit journal recovery: %w", cfgErr)
 	}
 	cfgRoot, cfgOverrides, cfgInstanceID, cfgExists := cfgMeta.defaultRoot, cfgMeta.overrides, cfgMeta.instanceID, cfgMeta.exists
+	if isEmptyPlaceholderMirror(cfgMeta) {
+		// An empty cold-start placeholder carries no usable mirror snapshot.
+		cfgExists = false
+		cfgRoot = ""
+		cfgOverrides = nil
+	}
 	svcInstanceID := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
 	mirrorOwnedByInstance := configPath != "" && mirrorBelongsToInstance(svcInstanceID, cfgInstanceID)
 	cfgDigest := hashAssistantConfigTuple(cfgRoot, cfgOverrides)
@@ -1389,9 +1402,11 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 	}
 	cfgRoot, cfgOverrides, cfgInstanceID, cfgRevision, cfgExists := cfgMeta.defaultRoot, cfgMeta.overrides, cfgMeta.instanceID, cfgMeta.revision, cfgMeta.exists
 	svcInstanceID := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
-	if !mirrorBelongsToInstance(svcInstanceID, cfgInstanceID) {
-		// ConfigPath belongs to a different or unowned instance; never import
-		// it into this instance's isolated state (F5, P1-02).
+	if !mirrorBelongsToInstance(svcInstanceID, cfgInstanceID) || isEmptyPlaceholderMirror(cfgMeta) {
+		// ConfigPath belongs to a different/unowned instance OR is an explicit
+		// empty cold-start placeholder emitted when Desktop has no confirmed
+		// baseline or matching same-instance mirror: preserve existing isolated
+		// Daemon state without importing an empty tuple (F5, P1-02, Round 7 P1).
 		cfgExists = false
 		cfgRoot = ""
 		cfgOverrides = nil
@@ -1481,13 +1496,14 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 			if recErr != nil {
 				return prevBeforeOffline, recErr
 			}
-			if reconciled || cfgRevision != nil {
+			if reconciled || cfgRevision != nil || cfgMeta.mirrorPlaceholder {
 				// Either collision resolution altered folder names relative to
 				// ConfigPath OR the accepted offline edit still carried a
-				// Desktop baseline revision tag that must be cleared via atomic
-				// mirror sync so subsequent manual offline edits are never
-				// ignored as stale (P1-02, P2-02). The journal snapshots the
-				// real pre-write disk mirror so rollback never clobbers the edit.
+				// Desktop baseline revision / placeholder tag that must be
+				// cleared via atomic mirror sync so subsequent manual offline
+				// edits are never ignored (P1-02, P2-02, Round 7 P1). The
+				// journal snapshots the real pre-write disk mirror so rollback
+				// never clobbers the edit.
 				saved, saveErr := s.saveAssistantStateAtomicLocked(prevBeforeOffline, state)
 				if saveErr != nil {
 					return prevBeforeOffline, saveErr
@@ -1564,6 +1580,15 @@ func (s *Service) saveAssistantStateAtomicLocked(prev persistedAssistantWorkspac
 		}
 		if !mirrorBelongsToInstance(svcInstanceID, diskMeta.instanceID) {
 			syncConfigMirror = false
+		} else if isEmptyPlaceholderMirror(diskMeta) {
+			// Placeholder carries no mirror values; if state rename fails after
+			// writing the new mirror, rolling back to prev's real config tuple
+			// preserves existing isolated state instead of writing an unmarked
+			// empty config that could wipe state on next load.
+			preWriteMirrorRoot = prev.DefaultRoot
+			preWriteMirrorOverrides = prevOverrides
+			preWriteMirrorExisted = false
+			preWriteMirrorDigest = prevDigest
 		} else {
 			preWriteMirrorRoot = diskMeta.defaultRoot
 			preWriteMirrorOverrides = diskMeta.overrides
