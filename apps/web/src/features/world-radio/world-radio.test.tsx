@@ -1225,4 +1225,152 @@ describe("World Radio Phases 1-3", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("restores music streamBusGain to 0.72 when a second voice drop fails decodeAudioData while the first drop finishes naturally", async () => {
+    const createdGains: Array<{
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      gain: {
+        cancelScheduledValues: ReturnType<typeof vi.fn>;
+        linearRampToValueAtTime: ReturnType<typeof vi.fn>;
+        setValueAtTime: ReturnType<typeof vi.fn>;
+        value: number;
+      };
+    }> = [];
+    const createdSources: Array<{
+      buffer: unknown;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      onended: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+    let decodeCall = 0;
+
+    const mockAudioCtx = {
+      close: vi.fn(async () => undefined),
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => {
+        const src = {
+          buffer: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          onended: null as (() => void) | null,
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }),
+      createGain: vi.fn(() => {
+        const node = {
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          gain: {
+            cancelScheduledValues: vi.fn(),
+            linearRampToValueAtTime: vi.fn((val: number) => {
+              node.gain.value = val;
+            }),
+            setValueAtTime: vi.fn((val: number) => {
+              node.gain.value = val;
+            }),
+            value: 1,
+          },
+        };
+        createdGains.push(node);
+        return node;
+      }),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => {
+        decodeCall += 1;
+        if (decodeCall === 2) {
+          throw new Error("corrupt voice drop audio");
+        }
+        return { duration: 2 };
+      }),
+      destination: {},
+      resume: vi.fn(async () => {
+        mockAudioCtx.state = "running";
+      }),
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: vi.fn(async () => {
+        mockAudioCtx.state = "suspended";
+      }),
+    };
+
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    try {
+      const engine = createWorldRadioAudioEngine();
+      await expect(
+        engine.playStream("https://example.com/live.mp3", { volume: 0.72 }),
+      ).resolves.toBe(true);
+      // createdGains[0] = masterGain, createdGains[1] = streamBusGain.
+      const streamBusGain = createdGains[1]!;
+      expect(streamBusGain.gain.value).toBeCloseTo(0.72, 4);
+
+      // 1. First voice drop starts and ducks music gain to 0.72 * 0.2 = 0.144.
+      const drop1 = engine.playVoiceDrop(btoa("RIFF0001WAVE"), 0.2);
+      await vi.waitFor(() => expect(createdSources).toHaveLength(1));
+      expect(streamBusGain.gain.value).toBeCloseTo(0.144, 4);
+
+      // 2. Second voice drop increments request gen but fails decodeAudioData.
+      await expect(engine.playVoiceDrop(btoa("CORRUPT"), 0.2)).resolves.toBe(
+        false,
+      );
+      // Drop #1 is still playing, so music stays ducked at 0.144.
+      expect(streamBusGain.gain.value).toBeCloseTo(0.144, 4);
+
+      // 3. First voice drop finishes naturally -> no active voice drops remain,
+      //    so streamBusGain MUST restore to 0.72 (never stuck at 0.144).
+      createdSources[0]!.onended?.();
+      await expect(drop1).resolves.toBe(true);
+      expect(streamBusGain.gain.value).toBeCloseTo(0.72, 4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

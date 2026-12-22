@@ -397,6 +397,7 @@ export async function runReadAloudSession(
   const ownedObjectUrls = new Set<string>();
 
   let activeAudio: HTMLAudioElement | null = null;
+  let activeAudioBaseVolume = 1;
   let activeChunkPlayError: (() => void) | null = null;
   let activeUtterance: SpeechSynthesisUtterance | null = null;
   let activeEngine: "local" | "system" | null = null;
@@ -503,11 +504,52 @@ export async function runReadAloudSession(
     }
   };
 
+  const settingsQueryKey = voiceSettingsQueryKey(request.tenantId);
+  const initialSettingsState =
+    request.queryClient?.getQueryState<TeamHubVoiceSettings>(settingsQueryKey);
+  const initialSettingsUpdateCount = initialSettingsState?.dataUpdateCount ?? 0;
+  const initialSettingsUpdatedAt = initialSettingsState?.dataUpdatedAt ?? 0;
+  const initialSettingsData = initialSettingsState?.data;
+  const initialSettingsInvalidated = Boolean(
+    initialSettingsState?.isInvalidated,
+  );
+  const sessionStartedAt = Date.now();
+
+  // Unified read-only live volume resolver consulted right before EVERY
+  // `audio.play()` (initial, chunk transition, and resume) and EVERY
+  // `speechSynthesis.speak()` (initial, sentence transition, and resume) so
+  // shared cache updates — including 0 mute saved while paused or while a
+  // synthesis POST is in flight — take effect immediately.
+  const resolveLiveAuthoritativeVolume = (candidateVolume: number): number => {
+    const latestState =
+      request.queryClient?.getQueryState<TeamHubVoiceSettings>(
+        settingsQueryKey,
+      );
+    if (
+      latestState &&
+      latestState.status === "success" &&
+      latestState.data !== undefined &&
+      !latestState.isInvalidated
+    ) {
+      const updatedSinceStart =
+        latestState.dataUpdateCount > initialSettingsUpdateCount ||
+        latestState.dataUpdatedAt > initialSettingsUpdatedAt ||
+        initialSettingsInvalidated ||
+        (latestState.data !== initialSettingsData &&
+          latestState.dataUpdatedAt >= sessionStartedAt);
+      if (updatedSinceStart) {
+        return normalizeVolumePercent(latestState.data.tts_volume);
+      }
+    }
+    return clampUnit(candidateVolume);
+  };
+
   const triggerLocalAudioPlay = (
     audio: HTMLAudioElement,
     onPlaybackFailed: () => void,
   ) => {
     const attemptId = ++playAttemptSeq;
+    audio.volume = resolveLiveAuthoritativeVolume(activeAudioBaseVolume);
     audio.playbackRate = currentRate;
     let playPromise: Promise<void> | undefined;
     try {
@@ -582,45 +624,6 @@ export async function runReadAloudSession(
     stop() {
       disposeOwnResources({ allowSystemCancel: true });
     },
-  };
-
-  const settingsQueryKey = voiceSettingsQueryKey(request.tenantId);
-  const initialSettingsState =
-    request.queryClient?.getQueryState<TeamHubVoiceSettings>(settingsQueryKey);
-  const initialSettingsUpdateCount = initialSettingsState?.dataUpdateCount ?? 0;
-  const initialSettingsUpdatedAt = initialSettingsState?.dataUpdatedAt ?? 0;
-  const initialSettingsData = initialSettingsState?.data;
-  const initialSettingsInvalidated = Boolean(
-    initialSettingsState?.isInvalidated,
-  );
-  const sessionStartedAt = Date.now();
-
-  // Unified read-only volume resolver consulted right before ANY system-speech
-  // playback (including offline aborts, rejected GETs, and mid-playback local
-  // chunk failures) so newer authoritative shared cache values — including 0
-  // mute — are always honored without mutating shared React Query state.
-  const resolveEffectiveSystemVolume = (candidateVolume: number): number => {
-    const latestState =
-      request.queryClient?.getQueryState<TeamHubVoiceSettings>(
-        settingsQueryKey,
-      );
-    if (
-      latestState &&
-      latestState.status === "success" &&
-      latestState.data !== undefined &&
-      !latestState.isInvalidated
-    ) {
-      const updatedSinceStart =
-        latestState.dataUpdateCount > initialSettingsUpdateCount ||
-        latestState.dataUpdatedAt > initialSettingsUpdatedAt ||
-        initialSettingsInvalidated ||
-        (latestState.data !== initialSettingsData &&
-          latestState.dataUpdatedAt >= sessionStartedAt);
-      if (updatedSinceStart) {
-        return normalizeVolumePercent(latestState.data.tts_volume);
-      }
-    }
-    return clampUnit(candidateVolume);
   };
 
   let exclusiveAudioFailed = false;
@@ -720,8 +723,9 @@ export async function runReadAloudSession(
       }
 
       cleanupAudioElement();
+      activeAudioBaseVolume = clampUnit(volume);
       audio = new Audio(url);
-      audio.volume = clampUnit(volume);
+      audio.volume = resolveLiveAuthoritativeVolume(activeAudioBaseVolume);
       audio.playbackRate = currentRate;
     } catch {
       if (url) revokeOwnedUrl(url);
@@ -873,7 +877,6 @@ export async function runReadAloudSession(
       status: paused ? "paused" : "playing",
     });
 
-    const normalizedVolume = resolveEffectiveSystemVolume(volume);
     let index = 0;
     while (index < chunks.length) {
       if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
@@ -916,7 +919,7 @@ export async function runReadAloudSession(
         activeUtterance = utterance;
 
         utterance.rate = currentRate;
-        utterance.volume = normalizedVolume;
+        utterance.volume = resolveLiveAuthoritativeVolume(volume);
         if (!bindVerifiedLocalVoice(utterance, matchedVoice)) {
           finish("voice_unavailable");
           return;

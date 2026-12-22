@@ -201,6 +201,10 @@ export function createWorldRadioAudioEngine(
   let isDucked = false;
   let activeStreamGen = 0;
   let activeVoiceDropGen = 0;
+  // Separates async decode/start request generation from duck ownership:
+  // music stays ducked strictly while `activeVoiceDropSources.size > 0` or
+  // during the synchronous handoff replacing an active drop (`replacingVoiceDrop`).
+  let replacingVoiceDrop = false;
   const activeVoiceDropSources = new Set<AudioBufferSourceNode>();
   const activeVoiceDropWaitCancels = new Set<() => void>();
   let activeStreamTimer: ReturnType<typeof setTimeout> | null = null;
@@ -872,19 +876,32 @@ export function createWorldRadioAudioEngine(
           base64ToArrayBuffer(audioBase64),
         );
       } catch {
+        if (activeVoiceDropSources.size === 0 && isDucked) {
+          this.unduck();
+        }
         return false;
       }
-      if (!isStillLive()) return false;
+      if (!isStillLive()) {
+        if (activeVoiceDropSources.size === 0 && isDucked) {
+          this.unduck();
+        }
+        return false;
+      }
 
       // Stop and disconnect any prior in-flight voice drop source(s) before
       // starting the new one so overlapping drops never leak audio nodes across
-      // suspend/resume cycles.
-      stopTrackedVoiceDropSources();
-      this.duck(factorOverride ?? duckFactor);
+      // suspend/resume cycles, holding duck continuously across the synchronous swap.
       const source = audioCtx.createBufferSource();
       source.buffer = decoded;
       source.connect(voiceBusGain);
-      activeVoiceDropSources.add(source);
+      replacingVoiceDrop = true;
+      try {
+        stopTrackedVoiceDropSources();
+        this.duck(factorOverride ?? duckFactor);
+        activeVoiceDropSources.add(source);
+      } finally {
+        replacingVoiceDrop = false;
+      }
 
       return await new Promise<boolean>((resolve) => {
         let settled = false;
@@ -907,9 +924,13 @@ export function createWorldRadioAudioEngine(
           } catch {
             // Already disconnected.
           }
+          // Restore music volume whenever NO voice drop source remains active
+          // (regardless of whether a newer request incremented activeVoiceDropGen
+          // and failed decoding).
           if (
-            myDropGen === activeVoiceDropGen &&
-            activeVoiceDropSources.size === 0
+            !replacingVoiceDrop &&
+            activeVoiceDropSources.size === 0 &&
+            isDucked
           ) {
             this.unduck();
           }

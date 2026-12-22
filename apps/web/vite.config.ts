@@ -336,6 +336,18 @@ export default defineConfig(({ command, mode }) => {
                   if (normalized.endsWith(roomChatEntrySuffix)) return null;
                   if (
                     normalized.includes("/src/features/rooms/chat/") ||
+                    normalized.includes(
+                      "/src/features/rooms/read-aloud-lingerx/speech-text-cleaner.ts",
+                    ) ||
+                    normalized.includes(
+                      "/src/features/rooms/read-aloud-lingerx/read-aloud-controller.ts",
+                    ) ||
+                    normalized.includes(
+                      "/src/features/rooms/read-aloud-lingerx/read-aloud-bar.tsx",
+                    ) ||
+                    normalized.includes(
+                      "/src/features/rooms/read-aloud-lingerx/read-aloud-slot.tsx",
+                    ) ||
                     !roomChatReachability.isInRoomChatClosure(moduleId, ctx)
                   ) {
                     return null;

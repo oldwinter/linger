@@ -6,6 +6,9 @@ import remarkGfm from "remark-gfm";
 
 import { stripPointChatEnvelopeForPreview } from "@/features/teamhub/point-chat-envelope";
 
+import { normalizeAgentReplyMarkdown } from "../chat/normalize-agent-reply-markdown";
+import { remarkAutolinkCjkBoundary } from "../chat/remark-autolink-cjk-boundary";
+
 export type SpeechLanguage = "zh" | "en";
 
 export interface CleanMarkdownForReadAloudOptions {
@@ -91,6 +94,7 @@ type ParsedSegment = CodeBlockSegment | TableSegment | TextSegment;
 interface MdastNode {
   readonly alt?: string | null;
   readonly children?: readonly MdastNode[];
+  readonly identifier?: string | null;
   readonly type: string;
   readonly url?: string | null;
   readonly value?: string | null;
@@ -100,12 +104,13 @@ type RemarkPluginList = NonNullable<
   ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
 >;
 
-// Exact same CommonMark + GFM + CJK + line-break remark plugin pipeline already
-// statically bundled in Room Chat's `markdown-vendor` chunk for MessageMarkdown.
+// Exact same CommonMark + GFM + CJK + line-break + CJK autolink boundary
+// remark plugin pipeline used by `MessageMarkdown` for assistant replies.
 const BASE_REMARK_PLUGINS: RemarkPluginList = [
   remarkBreaks,
   remarkCjkFriendly,
   [remarkGfm, { singleTilde: false }],
+  remarkAutolinkCjkBoundary,
 ];
 
 function parseMarkdownToMdast(markdown: string): MdastNode | null {
@@ -172,11 +177,19 @@ function isRawMailtoAutolink(node: MdastNode): boolean {
   );
 }
 
+function normalizeFootnoteId(identifier: string | null | undefined): string {
+  return typeof identifier === "string" ? identifier.trim().toLowerCase() : "";
+}
+
 /**
  * Extracts readable spoken prose from an inline mdast subtree using an explicit
  * iterative stack (zero JS recursion depth, safe for arbitrary nesting).
+ * Records any `footnoteReference` identifiers in document encounter order.
  */
-function extractInlineText(container: MdastNode): string {
+function extractInlineText(
+  container: MdastNode,
+  onFootnoteReference?: (identifier: string) => void,
+): string {
   const parts: string[] = [];
   const stack: MdastNode[] = [];
   if (container.children) {
@@ -211,8 +224,12 @@ function extractInlineText(container: MdastNode): string {
         }
         break;
       }
-      case "html":
       case "footnoteReference": {
+        const id = normalizeFootnoteId(node.identifier);
+        if (id) onFootnoteReference?.(id);
+        break;
+      }
+      case "html": {
         break;
       }
       case "link": {
@@ -245,77 +262,110 @@ function extractInlineText(container: MdastNode): string {
 /**
  * Walks the parsed `mdast` tree iteratively (zero recursion depth) so every
  * CommonMark + GFM construct — nested blockquotes, nested lists, lazy
- * continuations, indented/fenced code blocks, tables, links, and images —
- * matches `MessageMarkdown`'s rendered output 1:1.
+ * continuations, indented/fenced code blocks, tables, links, images, and
+ * referenced-only footnotes — matches `MessageMarkdown`'s rendered output 1:1.
  */
 function extractSegmentsFromMdast(root: MdastNode | null): ParsedSegment[] {
   if (!root) return [];
   const segments: ParsedSegment[] = [];
-  const stack: MdastNode[] = [root];
+  const footnoteDefinitions = new Map<string, MdastNode>();
+  const referencedFootnoteIds: string[] = [];
+  const seenFootnoteIds = new Set<string>();
 
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    switch (node.type) {
-      case "code": {
-        segments.push({ kind: "code_block" });
-        break;
-      }
-      case "thematicBreak":
-      case "definition":
-      case "html": {
-        break;
-      }
-      case "table": {
-        const rows = node.children ?? [];
-        if (rows.length === 0) break;
-        const parsedRows: string[][] = [];
-        for (const row of rows) {
-          if (row.type !== "tableRow" || !row.children) continue;
-          const cells = row.children
-            .map((cell) => extractInlineText(cell))
-            .filter((cell) => cell.length > 0);
-          parsedRows.push(cells);
+  const recordFootnoteReference = (id: string) => {
+    if (seenFootnoteIds.has(id)) return;
+    seenFootnoteIds.add(id);
+    referencedFootnoteIds.push(id);
+  };
+
+  const walkBlockSubtree = (entry: MdastNode) => {
+    const stack: MdastNode[] = [entry];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      switch (node.type) {
+        case "code": {
+          segments.push({ kind: "code_block" });
+          break;
         }
-        const headerCells = parsedRows[0] ?? [];
-        const bodyRows = parsedRows.slice(1).filter((row) => row.length > 0);
-        if (headerCells.length > 0 || bodyRows.length > 0) {
-          segments.push({
-            bodyRows,
-            headerCells,
-            kind: "table",
-          });
-        }
-        break;
-      }
-      case "heading": {
-        const plain = extractInlineText(node);
-        if (!plain) break;
-        if (!/[.!?\u3002\uff01\uff1f:;\uff1a\uff1b]$/u.test(plain)) {
-          const headingLang = detectPrimarySpeechLanguage(plain, "en");
-          segments.push({
-            kind: "text",
-            text: `${plain}${SPOKEN_TRANSITIONS[headingLang].sentenceEnd}`,
-          });
-        } else {
-          segments.push({ kind: "text", text: plain });
-        }
-        break;
-      }
-      case "paragraph": {
-        const plain = extractInlineText(node);
-        if (plain) {
-          segments.push({ kind: "text", text: plain });
-        }
-        break;
-      }
-      default: {
-        if (node.children) {
-          for (let i = node.children.length - 1; i >= 0; i -= 1) {
-            stack.push(node.children[i]!);
+        case "footnoteDefinition": {
+          // Never read unreferenced footnote definitions inline; index the
+          // first definition per normalized identifier so only actually
+          // referenced footnotes are appended at the end (matching remark-gfm).
+          const id = normalizeFootnoteId(node.identifier);
+          if (id && !footnoteDefinitions.has(id)) {
+            footnoteDefinitions.set(id, node);
           }
+          break;
         }
-        break;
+        case "thematicBreak":
+        case "definition":
+        case "html": {
+          break;
+        }
+        case "table": {
+          const rows = node.children ?? [];
+          if (rows.length === 0) break;
+          const parsedRows: string[][] = [];
+          for (const row of rows) {
+            if (row.type !== "tableRow" || !row.children) continue;
+            const cells = row.children
+              .map((cell) => extractInlineText(cell, recordFootnoteReference))
+              .filter((cell) => cell.length > 0);
+            parsedRows.push(cells);
+          }
+          const headerCells = parsedRows[0] ?? [];
+          const bodyRows = parsedRows.slice(1).filter((row) => row.length > 0);
+          if (headerCells.length > 0 || bodyRows.length > 0) {
+            segments.push({
+              bodyRows,
+              headerCells,
+              kind: "table",
+            });
+          }
+          break;
+        }
+        case "heading": {
+          const plain = extractInlineText(node, recordFootnoteReference);
+          if (!plain) break;
+          if (!/[.!?\u3002\uff01\uff1f:;\uff1a\uff1b]$/u.test(plain)) {
+            const headingLang = detectPrimarySpeechLanguage(plain, "en");
+            segments.push({
+              kind: "text",
+              text: `${plain}${SPOKEN_TRANSITIONS[headingLang].sentenceEnd}`,
+            });
+          } else {
+            segments.push({ kind: "text", text: plain });
+          }
+          break;
+        }
+        case "paragraph": {
+          const plain = extractInlineText(node, recordFootnoteReference);
+          if (plain) {
+            segments.push({ kind: "text", text: plain });
+          }
+          break;
+        }
+        default: {
+          if (node.children) {
+            for (let i = node.children.length - 1; i >= 0; i -= 1) {
+              stack.push(node.children[i]!);
+            }
+          }
+          break;
+        }
       }
+    }
+  };
+
+  walkBlockSubtree(root);
+
+  // Append only footnotes actually referenced in the rendered document (including
+  // transitive footnote-to-footnote references, deduplicated against cycles).
+  for (let i = 0; i < referencedFootnoteIds.length; i += 1) {
+    const def = footnoteDefinitions.get(referencedFootnoteIds[i]!);
+    if (!def?.children) continue;
+    for (const child of def.children) {
+      walkBlockSubtree(child);
     }
   }
 
@@ -365,9 +415,8 @@ export function cleanMarkdownForReadAloud(
     };
   }
 
-  const preprocessed = stripPointChatEnvelopeForPreview(markdown).replace(
-    CITATION_MARKER,
-    "",
+  const preprocessed = normalizeAgentReplyMarkdown(
+    stripPointChatEnvelopeForPreview(markdown).replace(CITATION_MARKER, ""),
   );
 
   const segments = extractSegmentsFromMdast(parseMarkdownToMdast(preprocessed));

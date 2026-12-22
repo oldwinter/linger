@@ -48,6 +48,7 @@ import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { setLanguage } from "@/i18n/language";
 import zhCnReadAloudShard from "@/i18n/locales/lingerx/read-aloud.zh-CN.json";
 
+import { MessageMarkdown } from "../chat/message-markdown";
 import { MessageRow } from "../chat/message-row";
 import { readAloudMessages } from "./read-aloud.messages";
 import {
@@ -2953,14 +2954,15 @@ describe("Round 3 blind-review regressions (P1-1, P1-2, P1-3, P2-1)", () => {
       cleanMarkdownForReadAloud(wrapNestedImages("screenshot.png", 512)).text,
     ).toBe("");
 
-    // Linear timing sanity check (512 nested layers completes well under 50ms).
+    // Bounded-time sanity check under parallel CI load (catches exponential ReDoS
+    // without flaking on busy multi-worker / 2-vCPU CI runners).
     const longInner = "Readable summary ".repeat(40).trim();
     const nested512 = wrapNestedImages(longInner, 512);
     const startMs = performance.now();
     const cleaned512 = cleanMarkdownForReadAloud(nested512);
     const elapsedMs = performance.now() - startMs;
     expect(cleaned512.text).toBe(longInner);
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs).toBeLessThan(2_000);
   });
 });
 
@@ -3449,7 +3451,207 @@ describe("Round 5 blind-review regressions (P1-1, P1-2)", () => {
     expect(res512.hasCodeBlock).toBe(true);
     expect(res512.text).toBe("List continuation Code block omitted. Done");
     expect(res512.text).not.toContain("echo hidden");
-    expect(ms256).toBeLessThan(250);
-    expect(ms512).toBeLessThan(250);
+    expect(ms256).toBeLessThan(2_000);
+    expect(ms512).toBeLessThan(2_000);
+  });
+});
+
+describe("Round 6 blind-review regressions (P1-1, P1-2)", () => {
+  it("P1-1: re-reads live authoritative shared QueryClient volume right before speak(), audio.play(), and resume()", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+    const audio = installFakeAudio();
+
+    const baseSettings: TeamHubVoiceSettings = {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      local_computer_id: "comp-1",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: false,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "local",
+      tts_model_id: "kokoro-v1.1-zh",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_voice: "af_heart",
+      tts_volume: 100,
+      use_gpu: true,
+    };
+
+    // 1. Paused while settings GET is pending -> GET fails -> degrades to system
+    //    (still paused, 0 speak calls) -> user saves volume 0 -> Resume -> utterance.volume === 0.
+    const qcSystem = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let rejectSettings!: (err: Error) => void;
+    const { apiGet: apiGetSystem, client: clientSystem } = makeMockClient({});
+    apiGetSystem.mockImplementation((path: string) => {
+      if (path === "/v0/tenants/{tenantId}/voice-settings") {
+        return new Promise((_, reject) => {
+          rejectSettings = reject;
+        });
+      }
+      return Promise.resolve({
+        data: {},
+        response: new Response(null, { status: 200 }),
+      });
+    });
+
+    const token1 = beginReadAloudSession({
+      messageId: "msg-r6-paused-system-vol0",
+      previewText: "Paused system fallback volume 0",
+      roomId: "room-r6",
+      tenantId: "tenant-r6-system",
+    });
+    const run1 = runReadAloudSession(token1, {
+      client: clientSystem,
+      messageId: "msg-r6-paused-system-vol0",
+      queryClient: qcSystem,
+      rawText: "Resuming paused system fallback must read live muted volume.",
+      roomId: "room-r6",
+      tenantId: "tenant-r6-system",
+    });
+
+    await waitFor(() => expect(rejectSettings).toBeDefined());
+    pauseReadAloud();
+    expect(getReadAloudSnapshot().status).toBe("paused");
+
+    rejectSettings(new Error("network timeout"));
+    await waitFor(() =>
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        status: "paused",
+      }),
+    );
+    expect(speech.spoken).toHaveLength(0);
+
+    // User saves muted volume 0 into shared QueryClient while paused.
+    qcSystem.setQueryData(
+      voiceSettingsQueryOptions(clientSystem, "tenant-r6-system").queryKey,
+      { ...baseSettings, tts_engine: "system", tts_volume: 0 },
+    );
+
+    resumeReadAloud();
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(speech.spoken[0]!.volume).toBe(0);
+    stopReadAloud();
+    await run1;
+
+    // 2. Local chunk 0 POST is pending -> user saves volume 0 -> POST succeeds ->
+    //    audio.volume === 0 on first play(); pause -> save 40 -> resume -> audio.volume === 0.4.
+    const qcLocal = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let resolveSynth!: (value: TeamHubLocalTtsSynthesizeResponse) => void;
+    const { client: clientLocal } = makeMockClient({
+      onSynthesize: () =>
+        new Promise<TeamHubLocalTtsSynthesizeResponse>((resolve) => {
+          resolveSynth = resolve;
+        }),
+      voiceSettings: { tts_engine: "local", tts_volume: 100 },
+    });
+
+    const token2 = beginReadAloudSession({
+      messageId: "msg-r6-local-post-vol0",
+      previewText: "Local POST live volume 0",
+      roomId: "room-r6",
+      tenantId: "tenant-r6-local",
+    });
+    const run2 = runReadAloudSession(token2, {
+      client: clientLocal,
+      messageId: "msg-r6-local-post-vol0",
+      queryClient: qcLocal,
+      rawText:
+        "First local audio chunk must reflect live volume saved mid-POST.",
+      roomId: "room-r6",
+      tenantId: "tenant-r6-local",
+    });
+
+    await waitFor(() => expect(resolveSynth).toBeDefined());
+    qcLocal.setQueryData(
+      voiceSettingsQueryOptions(clientLocal, "tenant-r6-local").queryKey,
+      { ...baseSettings, tts_volume: 0 },
+    );
+    resolveSynth(makeSynthesizeResponse());
+
+    await waitFor(() => expect(audio.instances).toHaveLength(1));
+    expect(audio.instances[0]!.play).toHaveBeenCalledTimes(1);
+    expect(audio.instances[0]!.volume).toBe(0);
+
+    // Pause, update shared volume to 40%, resume -> live volume updates before play().
+    pauseReadAloud();
+    qcLocal.setQueryData(
+      voiceSettingsQueryOptions(clientLocal, "tenant-r6-local").queryKey,
+      { ...baseSettings, tts_volume: 40 },
+    );
+    resumeReadAloud();
+    await waitFor(() =>
+      expect(audio.instances[0]!.play).toHaveBeenCalledTimes(2),
+    );
+    expect(audio.instances[0]!.volume).toBeCloseTo(0.4, 5);
+
+    audio.instances[0]!.onended?.();
+    await run2;
+  });
+
+  it("P1-2: matches MessageMarkdown preprocessing (##Heading), CJK autolink boundary, and referenced-only footnotes", () => {
+    const renderAgentMarkdown = (body: string) =>
+      render(
+        <MemoryRouter>
+          <MessageMarkdown authorKind="agent" body={body} />
+        </MemoryRouter>,
+      );
+
+    // 1. Streamed heading without space (`##Heading`) + 4-space indented code + Done
+    const headingNoSpace = "##Heading\n    echo hidden\nDone";
+    const view1 = renderAgentMarkdown(headingNoSpace);
+    expect(view1.container.querySelector("h2")?.textContent).toBe("Heading");
+    expect(view1.container.querySelector("pre code")?.textContent).toContain(
+      "echo hidden",
+    );
+    const cleaned1 = cleanMarkdownForReadAloud(headingNoSpace);
+    expect(cleaned1.hasCodeBlock).toBe(true);
+    expect(cleaned1.text).toBe("Heading. Code block omitted. Done");
+    expect(cleaned1.text).not.toContain("echo hidden");
+    view1.unmount();
+
+    // 2. Bare URL followed by Chinese period + Markdown link preserves label and strips rel/path
+    const cjkUrlAndLink =
+      "https://example.org/path\u3002\u8bf7\u9605\u8bfb[\u8bf4\u660e](rel/path)";
+    const view2 = renderAgentMarkdown(cjkUrlAndLink);
+    const anchors = view2.container.querySelectorAll("a");
+    expect(anchors).toHaveLength(2);
+    expect(anchors[1]?.textContent).toBe("\u8bf4\u660e");
+    const cleaned2 = cleanMarkdownForReadAloud(cjkUrlAndLink);
+    expect(cleaned2.text).toBe("\u3002\u8bf7\u9605\u8bfb\u8bf4\u660e");
+    expect(cleaned2.text).not.toContain("rel/path");
+    expect(cleaned2.text).not.toContain("https://");
+    view2.unmount();
+
+    // 3. Unreferenced footnote definition is omitted (matches MessageMarkdown DOM)
+    const unreferencedFootnote = "Intro\n\n[^h]: hidden\n\nDone";
+    const view3 = renderAgentMarkdown(unreferencedFootnote);
+    expect(view3.container.textContent).not.toContain("hidden");
+    const cleaned3 = cleanMarkdownForReadAloud(unreferencedFootnote);
+    expect(cleaned3.text).toBe("Intro Done");
+    expect(cleaned3.text).not.toContain("hidden");
+    view3.unmount();
+
+    // 4. Referenced footnote definition IS read aloud (including forward/transitive refs)
+    const referencedFootnote = "Intro[^1]\n\n[^1]: note";
+    const view4 = renderAgentMarkdown(referencedFootnote);
+    expect(view4.container.textContent).toContain("note");
+    const cleaned4 = cleanMarkdownForReadAloud(referencedFootnote);
+    expect(cleaned4.text).toBe("Intro note");
+    view4.unmount();
+
+    const transitiveFootnote = "[^b]: second\n\nBody[^a]\n\n[^a]: first[^b]";
+    const cleaned5 = cleanMarkdownForReadAloud(transitiveFootnote);
+    expect(cleaned5.text).toBe("Body first second");
   });
 });

@@ -63,6 +63,7 @@ import {
 } from "./code-block-download-lingerx";
 import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
+import { normalizeAgentReplyMarkdown } from "./normalize-agent-reply-markdown";
 import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
 
 const LazyLocalVaultCitationsCard = lazy(
@@ -613,25 +614,6 @@ function MarkdownExternalLink({
       ) : null}
     </>
   );
-}
-
-// A single # before text is a tag or issue number such as #1, not a heading.
-const streamedHeadingWithoutSpace = /^([ \t]{0,3})(#{2,6})(?=[^\s#!])/;
-const fencedCodeBlock = /^[ \t]{0,3}(```|~~~)/;
-
-function normalizeAgentReplyMarkdown(content: string) {
-  let inFence = false;
-  return content
-    .split("\n")
-    .map((line) => {
-      if (fencedCodeBlock.test(line)) {
-        inFence = !inFence;
-        return line;
-      }
-      if (inFence) return line;
-      return line.replace(streamedHeadingWithoutSpace, "$1$2 ");
-    })
-    .join("\n");
 }
 
 const LOCAL_FILE_PATH_PATTERN =
