@@ -198,7 +198,7 @@ function InlineQuantPopover({
   return createPortal(
     <div
       aria-label={t(m.quantSelectorListboxAria, { name: modelDisplayName })}
-      className="z-[110] m-0 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none"
+      className="z-[110] m-0 overflow-hidden rounded-xl border border-border bg-popover text-foreground shadow-lg outline-none"
       data-inline-quant-listbox=""
       data-side={position.side}
       id={id}
