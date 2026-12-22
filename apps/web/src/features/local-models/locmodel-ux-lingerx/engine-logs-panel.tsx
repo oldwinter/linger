@@ -36,16 +36,21 @@ const AUTO_SCROLL_UNLOCK_THRESHOLD_PX = 4;
 const AUTO_SCROLL_RELOCK_THRESHOLD_PX = 2;
 const POLL_INTERVAL_MS = 3_000;
 
-async function copyTextWithFallback(text: string): Promise<boolean> {
+async function copyTextWithFallback(
+  text: string,
+  isStale: () => boolean,
+): Promise<boolean> {
+  if (isStale()) return false;
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
-      return true;
+      return !isStale();
     } catch {
-      // Fall through to legacy textarea copy.
+      if (isStale()) return false;
+      // Fall through to legacy textarea copy only when this source copy is still active.
     }
   }
-  if (typeof document === "undefined") return false;
+  if (isStale() || typeof document === "undefined") return false;
   try {
     const textarea = document.createElement("textarea");
     textarea.value = text;
@@ -188,8 +193,9 @@ export function EngineLogsPanel({
   async function handleCopyLogs() {
     if (lines.length === 0) return;
     const seq = ++copyRequestSeqRef.current;
-    const ok = await copyTextWithFallback(lines.join("\n"));
-    if (seq !== copyRequestSeqRef.current) return;
+    const isStale = () => seq !== copyRequestSeqRef.current;
+    const ok = await copyTextWithFallback(lines.join("\n"), isStale);
+    if (isStale()) return;
     if (ok) {
       setCopied(true);
       showToast({ message: t(ux.logsCopySuccessToast), tone: "success" });

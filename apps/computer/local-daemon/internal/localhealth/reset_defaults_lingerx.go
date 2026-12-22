@@ -2,6 +2,7 @@ package localhealth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -13,10 +14,16 @@ type ResetDefaultsOptions struct {
 	// DefaultIdleUnloadTTLSec is the host's true startup default idle-unload
 	// TTL in seconds (e.g. 600 on <=24 GiB Apple Silicon macOS, 0 when unset).
 	DefaultIdleUnloadTTLSec int
-	// RestartOMLX is invoked after hot local-model knobs restore cleanly and
-	// BEFORE any persisted override records are deleted, ensuring failed
-	// restarts never drop override tracking.
-	RestartOMLX func(ctx context.Context) (restarted bool, err error)
+	// RestoreDriftedLiveKnobs optionally restores live daemon runtime knobs
+	// that drifted outside persisted overrides. It runs strictly INSIDE the
+	// canonical lock (evalMu -> executor.mu) and AFTER the in-flight Saga
+	// conflict check, failing closed on error before any overrides are cleared.
+	RestoreDriftedLiveKnobs func(ctx context.Context) (restoredKeys []string, err error)
+	// RestartOMLX is invoked after hot and live local-model knobs restore
+	// cleanly and BEFORE any persisted override records are deleted, ensuring
+	// unavailable backends or failed restarts never drop override tracking.
+	// requireRestart is true when persisted restart-bound oMLX overrides exist.
+	RestartOMLX func(ctx context.Context, requireRestart bool) (restarted bool, err error)
 }
 
 // ResetDefaultsResult summarizes persisted local-model tuning overrides
@@ -77,26 +84,40 @@ func defaultRestoreValueForKnob(knobKey string, defaultIdleUnloadTTLSec int) str
 	}
 }
 
-func snapshotOnlyTouchesRestoredLocalModelKnobs(rec SnapshotRecord, restoredSet map[string]struct{}) bool {
+// snapshotFullyRestoredForVerification returns true ONLY when:
+//   - every diff step in the snapshot is a local-model Daemon knob,
+//   - EVERY step's knob key was actually restored in this reset pass, and
+//   - for any key backed by a persisted override record, its recorded
+//     SnapshotID matches this snapshot (preventing a later snapshot's override
+//     from cancelling an unrelated snapshot's verification).
+func snapshotFullyRestoredForVerification(
+	rec SnapshotRecord,
+	restoredByKeySnapshot map[string]string,
+	allRestoredKeys map[string]struct{},
+) bool {
 	if len(rec.DiffSteps) == 0 {
 		return false
 	}
-	touchesRestored := false
 	for _, st := range rec.DiffSteps {
 		if st.Layer != LayerDaemon || !isLocalModelDaemonKnob(st.KnobKey) {
 			return false
 		}
-		if _, ok := restoredSet[st.KnobKey]; ok {
-			touchesRestored = true
+		if _, restored := allRestoredKeys[st.KnobKey]; !restored {
+			return false
+		}
+		if ownerSnapID, hasSnap := restoredByKeySnapshot[st.KnobKey]; hasSnap && ownerSnapID != "" && ownerSnapID != rec.Snapshot.SnapshotID {
+			return false
 		}
 	}
-	return touchesRestored
+	return true
 }
 
-// ResetToDefaults serializes with the Saga Executor, restores ONLY local-model
-// Daemon tuning overrides to their true factory defaults, waits for both hot
-// restores and RestartOMLX to succeed before deleting override records, and
-// never closes unrelated, TeamHub-coupled, or failed_needs_reconcile snapshots.
+// ResetToDefaults serializes with background verification and the Saga Executor
+// using the canonical lock order (evalMu -> executor.mu) to prevent AB/BA
+// deadlocks, restores ONLY local-model Daemon tuning overrides to their true
+// factory defaults, confirms all restores and required oMLX restarts succeed
+// BEFORE deleting override records, and cancels ONLY collecting verifications
+// whose entire snapshot diff was restored here.
 func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts ResetDefaultsOptions) (ResetDefaultsResult, error) {
 	result := ResetDefaultsResult{
 		RestoredKeys: []string{},
@@ -106,12 +127,14 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		return result, nil
 	}
 
+	// Canonical lock order matching EvaluateBackgroundTick -> RollbackDaemon:
+	// ALWAYS acquire evalMu before executor.mu to prevent AB/BA deadlocks.
+	s.evalMu.Lock()
+	defer s.evalMu.Unlock()
 	if s.executor != nil {
 		s.executor.mu.Lock()
 		defer s.executor.mu.Unlock()
 	}
-	s.evalMu.Lock()
-	defer s.evalMu.Unlock()
 
 	targetComputer := strings.TrimSpace(computerID)
 	if targetComputer == "" {
@@ -142,16 +165,33 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		return result, err
 	}
 	localKeys := make([]string, 0, len(overrides))
+	hasHotOverrides := false
+	hasRestartBoundOverrides := false
 	for key := range overrides {
-		if isLocalModelDaemonKnob(key) {
-			localKeys = append(localKeys, key)
+		if !isLocalModelDaemonKnob(key) {
+			continue
+		}
+		localKeys = append(localKeys, key)
+		if isOMLXRestartBoundKnob(key) {
+			hasRestartBoundOverrides = true
+		} else {
+			hasHotOverrides = true
 		}
 	}
 	slices.Sort(localKeys)
 
-	// Phase 1: Restore hot local-model knobs first and fail closed on any error
-	// without deleting persisted override records.
-	if s.applier != nil {
+	// Fail closed BEFORE mutating live knobs or deleting overrides if required
+	// applier/restart dependencies are unavailable.
+	if hasHotOverrides && s.applier == nil {
+		return result, errors.New("local health knob applier is unavailable")
+	}
+	if hasRestartBoundOverrides && opts.RestartOMLX == nil {
+		return result, errors.New("oMLX restart handler is unavailable for restart-bound overrides")
+	}
+
+	// Phase 1a: Restore hot persisted local-model overrides first, failing
+	// closed on any error without deleting persisted override records.
+	if hasHotOverrides {
 		for _, key := range localKeys {
 			if isOMLXRestartBoundKnob(key) {
 				continue
@@ -163,37 +203,60 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		}
 	}
 
+	// Phase 1b: Restore any live drifted daemon knobs inside the lock and after
+	// conflict checks so concurrent Saga operations can never interleave.
+	var liveRestoredKeys []string
+	if opts.RestoreDriftedLiveKnobs != nil {
+		keys, liveErr := opts.RestoreDriftedLiveKnobs(ctx)
+		if liveErr != nil {
+			return result, liveErr
+		}
+		liveRestoredKeys = keys
+	}
+
 	// Phase 2: Execute batched oMLX restart BEFORE deleting any override
-	// records so a restart failure leaves persisted overrides intact for retry.
+	// records so an unavailable backend or restart failure leaves persisted
+	// overrides intact for retry.
 	if opts.RestartOMLX != nil {
-		restarted, restartErr := opts.RestartOMLX(ctx)
+		restarted, restartErr := opts.RestartOMLX(ctx, hasRestartBoundOverrides)
 		if restartErr != nil {
 			return result, restartErr
 		}
 		result.RestartedOMLX = restarted
 	}
 
-	// Phase 3: Both hot restore and restart succeeded; now delete ONLY the
-	// local-model override records we actually restored.
-	restoredSet := make(map[string]struct{}, len(localKeys))
+	// Phase 3: Hot restores, live restores, and any required oMLX restart all
+	// succeeded; now delete ONLY the local-model override records restored here.
+	restoredByKeySnapshot := make(map[string]string, len(localKeys))
+	allRestoredKeys := make(map[string]struct{}, len(localKeys)+len(liveRestoredKeys))
 	for _, key := range localKeys {
-		if _, delErr := s.store.DeleteOverride(key, true); delErr != nil {
+		restoredByKeySnapshot[key] = overrides[key].SnapshotID
+		if _, delErr := s.store.DeleteOverride(key, false); delErr != nil {
 			return result, fmt.Errorf("clear override %s: %w", key, delErr)
 		}
 		result.ClearedOverrides++
-		result.RestoredKeys = append(result.RestoredKeys, key)
-		restoredSet[key] = struct{}{}
+		allRestoredKeys[key] = struct{}{}
+	}
+	for _, key := range liveRestoredKeys {
+		if key != "" {
+			allRestoredKeys[key] = struct{}{}
+		}
 	}
 	if result.ClearedOverrides > 0 {
 		if _, genErr := s.store.IncrementDaemonConfigGen(); genErr != nil {
 			return result, fmt.Errorf("increment daemon config generation: %w", genErr)
 		}
 	}
+	for key := range allRestoredKeys {
+		result.RestoredKeys = append(result.RestoredKeys, key)
+	}
+	slices.Sort(result.RestoredKeys)
 
-	// Phase 4: Cancel ONLY collecting verifications whose snapshot consists
-	// exclusively of the local-model daemon knobs restored here. Never touch
-	// unrelated snapshots, mixed TeamHub snapshots, or failed_needs_reconcile.
-	if targetComputer != "" && len(restoredSet) > 0 {
+	// Phase 4: Cancel ONLY collecting verifications whose ENTIRE snapshot diff
+	// consists of local-model daemon knobs restored here and matching each
+	// override's owning SnapshotID. Never touch unrelated snapshots, mixed
+	// TeamHub snapshots, partial snapshots, or failed_needs_reconcile.
+	if targetComputer != "" && len(allRestoredKeys) > 0 {
 		if verifs, listErr := s.store.ListCollectingVerifications(targetComputer); listErr == nil {
 			nowMs := s.now().UnixMilli()
 			for _, v := range verifs {
@@ -204,7 +267,7 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 				if snapRec.Snapshot.Status != SnapshotStatusApplied {
 					continue
 				}
-				if !snapshotOnlyTouchesRestoredLocalModelKnobs(snapRec, restoredSet) {
+				if !snapshotFullyRestoredForVerification(snapRec, restoredByKeySnapshot, allRestoredKeys) {
 					continue
 				}
 				v.Verification.Verdict = VerdictRolledBack

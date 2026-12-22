@@ -1241,6 +1241,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowRuntimeHealth := d.runtimeHealth.Load()
 	allowDSHRuntime := d.dshRuntime.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
+	reportByokDisplayName := d.ByokDisplayNameReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
 	// Always replay retained events BEFORE sending the post-welcome diagnostics
 	// sync frame so any DSH operation that completed while disconnected delivers
@@ -1302,11 +1303,12 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		postWelcomeDiag,
 	)
 	dshSyncNeeded := allowDSHRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
-	needPublish := len(postWelcomeDiag) > 0 &&
+	needPublish := (len(postWelcomeDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
 			dshSyncNeeded ||
-			reportWindowsGitBash != nil)
+			reportWindowsGitBash != nil)) ||
+		reportByokDisplayName != nil
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -1315,11 +1317,16 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if !needPublish {
 		return nil
 	}
+	payloadDiag := postWelcomeDiag
+	if len(payloadDiag) == 0 {
+		payloadDiag = json.RawMessage("[]")
+	}
 	ev := protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-		WindowsGitBash: reportWindowsGitBash,
-		Payload:        postWelcomeDiag,
+		WindowsGitBash:  reportWindowsGitBash,
+		ByokDisplayName: reportByokDisplayName,
+		Payload:         payloadDiag,
 	}
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps

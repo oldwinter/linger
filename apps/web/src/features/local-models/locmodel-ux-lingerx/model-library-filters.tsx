@@ -14,6 +14,30 @@ import {
 } from "../local-models-rules";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 
+export interface ModelLibraryFilterCriteria {
+  readonly fitsOnly: boolean;
+  readonly visionOnly: boolean;
+}
+
+function normalizeFilterCriteria(
+  input: boolean | ModelLibraryFilterCriteria,
+): ModelLibraryFilterCriteria {
+  return typeof input === "boolean"
+    ? { fitsOnly: input, visionOnly: false }
+    : input;
+}
+
+/**
+ * Returns whether one model variant supports image/vision input.
+ */
+export function isEntryVisionModel(entry: ModelEntry): boolean {
+  const { model } = entry;
+  if (model.vision) return true;
+  return (
+    Array.isArray(model.capabilities) && model.capabilities.includes("vision")
+  );
+}
+
 /**
  * Returns whether one model variant currently fits this computer's available
  * VRAM/unified memory (`fits_now` takes precedence when reported by the daemon).
@@ -29,6 +53,63 @@ export function isEntryFitsComputer(
 }
 
 /**
+ * Returns whether a SINGLE variant simultaneously satisfies every active filter
+ * (true single-variant intersection: Vision + Fits never combines vision from
+ * variant A with fit from variant B).
+ */
+export function isEntryMatchingFilters(
+  entry: ModelEntry,
+  filters: ModelLibraryFilterCriteria,
+  view: LocalModelsView,
+): boolean {
+  if (filters.visionOnly && !isEntryVisionModel(entry)) return false;
+  if (filters.fitsOnly && !isEntryFitsComputer(entry, view)) return false;
+  return true;
+}
+
+/**
+ * Returns the selectable variants for a model group that simultaneously satisfy
+ * every active filter. When "Fits my computer" is active, unfit variants (e.g.
+ * oversized Q8_0) are strictly excluded so inline pickers and row actions can
+ * never target them.
+ */
+export function filterGroupVariants(
+  group: ModelCardGroup,
+  filters: boolean | ModelLibraryFilterCriteria,
+  view: LocalModelsView,
+): readonly ModelEntry[] {
+  const criteria = normalizeFilterCriteria(filters);
+  if (!criteria.fitsOnly && !criteria.visionOnly) return group.variants;
+  return group.variants.filter((variant) =>
+    isEntryMatchingFilters(variant, criteria, view),
+  );
+}
+
+/**
+ * Convenience wrapper filtering variants for the hardware-fit chip alone.
+ */
+export function filterGroupVariantsForFit(
+  group: ModelCardGroup,
+  fitsOnly: boolean,
+  view: LocalModelsView,
+): readonly ModelEntry[] {
+  return filterGroupVariants(group, { fitsOnly, visionOnly: false }, view);
+}
+
+/**
+ * Returns whether a model group has at least one SINGLE variant matching every
+ * active filter criterion simultaneously.
+ */
+export function isGroupMatchingFilters(
+  group: ModelCardGroup,
+  filters: ModelLibraryFilterCriteria,
+  view: LocalModelsView,
+): boolean {
+  if (!filters.fitsOnly && !filters.visionOnly) return true;
+  return filterGroupVariants(group, filters, view).length > 0;
+}
+
+/**
  * Returns whether a model group has at least one variant that fits this computer
  * right now.
  */
@@ -36,47 +117,37 @@ export function isGroupFitsComputer(
   group: ModelCardGroup,
   view: LocalModelsView,
 ): boolean {
-  if (isEntryFitsComputer(group.defaultEntry, view)) return true;
-  return group.variants.some((variant) => isEntryFitsComputer(variant, view));
-}
-
-/**
- * Returns the selectable variants for a model group under the current fit filter.
- * When "Fits my computer" is active, unfit variants (e.g. oversized Q8_0) are
- * strictly excluded so inline pickers and row actions can never target them.
- */
-export function filterGroupVariantsForFit(
-  group: ModelCardGroup,
-  fitsOnly: boolean,
-  view: LocalModelsView,
-): readonly ModelEntry[] {
-  if (!fitsOnly) return group.variants;
-  return group.variants.filter((variant) => isEntryFitsComputer(variant, view));
+  return isGroupMatchingFilters(
+    group,
+    { fitsOnly: true, visionOnly: false },
+    view,
+  );
 }
 
 /**
  * Picks the displayed variant for a group:
  * - Honors the user's explicit inline dropdown selection ONLY if that variant
- *   is still eligible under the current filter (never returns an unfit variant
+ *   is still eligible under every active filter (never returns an unfit variant
  *   when `fitsOnly` is active).
- * - Otherwise when `fitsOnly` is active and the default variant doesn't fit,
- *   promotes the first fitting variant.
+ * - Otherwise when a filter is active and the default variant doesn't satisfy
+ *   the filter, promotes the first eligible variant.
  */
 export function resolveActiveVariantEntry(
   group: ModelCardGroup,
   selectedVariantId: string | undefined,
-  fitsOnly: boolean,
+  filters: boolean | ModelLibraryFilterCriteria,
   view: LocalModelsView,
 ): ModelEntry {
-  const eligibleVariants = filterGroupVariantsForFit(group, fitsOnly, view);
+  const criteria = normalizeFilterCriteria(filters);
+  const eligibleVariants = filterGroupVariants(group, criteria, view);
   if (selectedVariantId) {
     const matched = eligibleVariants.find(
       (variant) => variant.model.id === selectedVariantId,
     );
     if (matched) return matched;
   }
-  if (fitsOnly) {
-    if (isEntryFitsComputer(group.defaultEntry, view)) {
+  if (criteria.fitsOnly || criteria.visionOnly) {
+    if (isEntryMatchingFilters(group.defaultEntry, criteria, view)) {
       return group.defaultEntry;
     }
     if (eligibleVariants[0]) {
@@ -87,16 +158,16 @@ export function resolveActiveVariantEntry(
 }
 
 /**
- * Drops stale or ineligible selected variant overrides (e.g. when toggling
- * `fitsOnly` ON after selecting an unfit Q8_0 variant, or after a snapshot
- * removes a variant).
+ * Drops stale or disqualified selected variant overrides (e.g. when a snapshot
+ * refresh removes a variant, flips a variant to unfit, or toggles filters).
  */
 export function pruneSelectedVariantsByGroup(
   selected: Readonly<Record<string, string>>,
   groups: readonly ModelCardGroup[],
-  fitsOnly: boolean,
+  filters: boolean | ModelLibraryFilterCriteria,
   view: LocalModelsView,
 ): Record<string, string> {
+  const criteria = normalizeFilterCriteria(filters);
   const byKey = new Map<string, ModelCardGroup>();
   for (const group of groups) {
     byKey.set(group.key, group);
@@ -105,7 +176,7 @@ export function pruneSelectedVariantsByGroup(
   for (const [groupKey, modelId] of Object.entries(selected)) {
     const group = byKey.get(groupKey);
     if (!group) continue;
-    const eligible = filterGroupVariantsForFit(group, fitsOnly, view);
+    const eligible = filterGroupVariants(group, criteria, view);
     if (eligible.some((variant) => variant.model.id === modelId)) {
       next[groupKey] = modelId;
     }

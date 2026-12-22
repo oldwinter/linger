@@ -103,7 +103,6 @@ import {
   ChatVisionEmptyState,
   ChatVisionFilterBar,
   CustomModelsAnglePanel,
-  isVisionModelGroup,
   MultiAngleMultimodalPanel,
   OcrAnglePanel,
   useVoiceModelCounts,
@@ -208,10 +207,11 @@ import { EngineLogsPanel } from "./locmodel-ux-lingerx/engine-logs-panel";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import {
   AllModelsQuickFilterBar,
-  filterGroupVariantsForFit,
+  filterGroupVariants,
   FitsComputerEmptyState,
   FitsComputerFilterChip,
-  isGroupFitsComputer,
+  isEntryMatchingFilters,
+  isGroupMatchingFilters,
   pruneSelectedVariantsByGroup,
   resolveActiveVariantEntry,
 } from "./locmodel-ux-lingerx/model-library-filters";
@@ -2007,12 +2007,38 @@ function Library({
     t,
   );
 
+  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const activeFilterCriteria = {
+    fitsOnly,
+    visionOnly: applyVisionFilter,
+  };
+  const allGroupsForPruning = [
+    ...sections.myModels,
+    ...(sections.spotlight ? [sections.spotlight] : []),
+    ...sections.market,
+    ...sections.blocked,
+  ];
+  // Immediately prune stale or disqualified variant selections when a snapshot
+  // refreshes or filters tighten so expired variants can never resurrect.
+  const prunedSelectedVariants = pruneSelectedVariantsByGroup(
+    selectedVariantByGroup,
+    allGroupsForPruning,
+    activeFilterCriteria,
+    view,
+  );
+  if (
+    Object.keys(prunedSelectedVariants).length !==
+    Object.keys(selectedVariantByGroup).length
+  ) {
+    setSelectedVariantByGroup(prunedSelectedVariants);
+  }
+
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
-    const rowVariants = filterGroupVariantsForFit(group, fitsOnly, view);
+    const rowVariants = filterGroupVariants(group, activeFilterCriteria, view);
     const entry = resolveActiveVariantEntry(
       group,
-      selectedVariantByGroup[group.key],
-      fitsOnly,
+      prunedSelectedVariants[group.key],
+      activeFilterCriteria,
       view,
     );
     const modelId = entry.model.id;
@@ -2116,28 +2142,29 @@ function Library({
     ...(spotlightNode && sections.spotlight ? [sections.spotlight] : []),
     ...marketGroups,
   ];
-  const allSelectableGroups = [...allChatGroups, ...blockedGroups];
-  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
-  const visionScopedChatGroups = applyVisionFilter
-    ? allChatGroups.filter(isVisionModelGroup)
-    : allChatGroups;
-  const fitsScopedChatGroups = allChatGroups.filter((group) =>
-    isGroupFitsComputer(group, view),
-  );
-  const chatFilterTotalCount = fitsOnly
-    ? fitsScopedChatGroups.length
-    : allChatGroups.length;
-  const chatFilterVisionCount = (
-    fitsOnly ? fitsScopedChatGroups : allChatGroups
-  ).filter(isVisionModelGroup).length;
-  const fitsGroupCount = visionScopedChatGroups.filter((group) =>
-    isGroupFitsComputer(group, view),
+  const chatFilterTotalCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(group, { fitsOnly, visionOnly: false }, view),
+  ).length;
+  const chatFilterVisionCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(group, { fitsOnly, visionOnly: true }, view),
+  ).length;
+  const fitsGroupCount = allChatGroups.filter((group) =>
+    isGroupMatchingFilters(
+      group,
+      { fitsOnly: true, visionOnly: applyVisionFilter },
+      view,
+    ),
   ).length;
   function handleChangeFitsOnly(next: boolean) {
     setFitsOnly(next);
     if (next) {
       setSelectedVariantByGroup((prev) =>
-        pruneSelectedVariantsByGroup(prev, allSelectableGroups, true, view),
+        pruneSelectedVariantsByGroup(
+          prev,
+          allGroupsForPruning,
+          { fitsOnly: true, visionOnly: applyVisionFilter },
+          view,
+        ),
       );
     }
   }
@@ -2188,19 +2215,20 @@ function Library({
       ((multimodalStatusQuery.data.engines?.length ?? 0) > 0 ||
         (multimodalStatusQuery.data.models?.length ?? 0) > 0),
     );
-  const matchesChatFilters = (group: ModelCardGroup) => {
-    if (
-      selectedAngle === "chat_vision" &&
-      visionOnly &&
-      !isVisionModelGroup(group)
-    ) {
-      return false;
-    }
-    if (fitsOnly && !isGroupFitsComputer(group, view)) {
-      return false;
-    }
-    return true;
-  };
+  const matchesChatFilters = (group: ModelCardGroup) =>
+    isGroupMatchingFilters(group, activeFilterCriteria, view);
+  const failedEntryEligible = Boolean(
+    failedEntry &&
+    isEntryMatchingFilters(failedEntry, activeFilterCriteria, view),
+  );
+  const logsFailedModelId =
+    failedEntryEligible && failure
+      ? failure.modelId
+      : entries.find(
+          (item) =>
+            item.status === "failed" &&
+            isEntryMatchingFilters(item, activeFilterCriteria, view),
+        )?.model.id;
   const filteredMyModels = sections.myModels.filter(matchesChatFilters);
   const filteredMarketGroups = marketGroups.filter(matchesChatFilters);
   const filteredBlockedGroups = fitsOnly
@@ -2308,10 +2336,7 @@ function Library({
           <EngineLogsPanel
             client={client}
             computerId={computerId}
-            failedModelId={
-              failure?.modelId ??
-              entries.find((item) => item.status === "failed")?.model.id
-            }
+            failedModelId={logsFailedModelId}
             isLocalDesktop={isLocalDesktop}
             offline={offline}
             onClose={() => onCloseLogs?.()}
@@ -2614,7 +2639,8 @@ function Library({
                         (failure.code === "LOCAL_MODEL_MEMORY_INSUFFICIENT" &&
                           (failedEntry?.status === "idle" ||
                             failedEntry?.status === "failed"))) &&
-                      failedEntry ? (
+                      failedEntry &&
+                      failedEntryEligible ? (
                         <>
                           <Button
                             disabled={busy(failure.modelId)}
@@ -2648,13 +2674,17 @@ function Library({
                         computerId={computerId}
                         disabled={busy(failure.modelId)}
                         isLocalDesktop={isLocalDesktop}
-                        modelId={failure.modelId}
+                        modelId={
+                          failedEntryEligible ? failure.modelId : undefined
+                        }
                         onResetComplete={() => {
                           setFailure(null);
                           onRefresh();
                         }}
                         onRetryModel={
-                          failedEntry ? () => load(failedEntry) : undefined
+                          failedEntryEligible && failedEntry
+                            ? () => load(failedEntry)
+                            : undefined
                         }
                         tenantId={tenantId}
                         tone="subtle"

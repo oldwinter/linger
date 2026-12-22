@@ -284,6 +284,13 @@ components:
             built-in Pi without a separate gateway, keeping external
             subscription Runtimes isolated.
           type: boolean
+        byok_display_name_supported:
+          description: >-
+            Whether the connected Computer explicitly advertises support for
+            optional UI-only BYOK display_name aliases. When false, clients
+            must not submit display_name or downgrade alias-only edits to a
+            full upstream probe.
+          type: boolean
         byok:
           $ref: "#/components/schemas/ByokSummary"
     ByokTestResult:

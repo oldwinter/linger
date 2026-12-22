@@ -20,8 +20,12 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { FORBIDDEN_SIMPLE_JARGON_RE } from "../health-checkup/checkup-rules";
+import { ModelRow } from "../local-model-row";
 import { ModelsPage } from "../local-models-page";
-import type { LocalModelsView } from "../local-models-queries";
+import {
+  localModelsQueryKey,
+  type LocalModelsView,
+} from "../local-models-queries";
 import { buildModelGroups, modelEntries } from "../local-models-rules";
 import {
   gb,
@@ -927,9 +931,501 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       });
       expect(onResetComplete).not.toHaveBeenCalled();
     });
+
+    it("distinguishes hot-restored defaults from full engine restart in success toast (P2-1)", async () => {
+      const resetDefaults = vi.fn().mockResolvedValue({
+        data: {
+          noop: false,
+          restartedOmlx: false,
+          restoredKeys: ["daemon.idle_unload_ttl_sec"],
+          summary: "Restored 1 override without restart",
+        },
+        ok: true,
+      });
+      setDesktopLocalModelsUx({ resetDefaults }, "computer-lab");
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ResetDefaultsActionButton
+            client={runtime.client}
+            computerId="computer-lab"
+            isLocalDesktop
+            tenantId={tenantId}
+          />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Reset defaults & restart" }),
+      );
+      await waitFor(() => {
+        expect(getToastsSnapshot()).toContainEqual(
+          expect.objectContaining({
+            message:
+              "Restored 1 default parameters (no engine restart needed).",
+            tone: "success",
+          }),
+        );
+      });
+    });
+
+    it("does not fall back to document.execCommand with old source logs when clipboard rejects after switching sources (P2-2)", async () => {
+      const rejectors: ((err: Error) => void)[] = [];
+      const writeText = vi.fn().mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectors.push(reject);
+          }),
+      );
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const execCommandSpy = vi.fn().mockReturnValue(true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execCommandSpy,
+      });
+
+      const getEngineLogs = vi
+        .fn()
+        .mockImplementation(
+          async (req?: {
+            source?: "omlx" | "llama-server" | "polystrata" | "local-daemon";
+          }) => ({
+            available: true,
+            lines:
+              req?.source === "llama-server"
+                ? ["llama line 1"]
+                : ["omlx secret-free line 1"],
+            redacted: true as const,
+            source: req?.source ?? "omlx",
+            sources: [
+              { available: true, id: "omlx" as const, label: "oMLX" },
+              {
+                available: true,
+                id: "llama-server" as const,
+                label: "llama-server",
+              },
+            ],
+            truncated: false,
+            updatedAt: "2026-12-22T00:00:00Z",
+          }),
+        );
+      setDesktopLocalModelsUx({ getEngineLogs }, "computer-lab");
+
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <EngineLogsPanel
+            client={runtime.client}
+            computerId="computer-lab"
+            isLocalDesktop
+            onClose={() => {}}
+            open
+            tenantId={tenantId}
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText(/omlx secret-free line 1/u)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Copy logs" }));
+      fireEvent.click(screen.getByRole("tab", { name: "llama-server" }));
+      expect(await screen.findByText(/llama line 1/u)).toBeVisible();
+
+      for (const rejectCopy of rejectors) {
+        rejectCopy(new Error("clipboard denied"));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(execCommandSpy).not.toHaveBeenCalled();
+      expect(getToastsSnapshot()).toHaveLength(0);
+    });
+  });
+
+  describe("Round 2 P1-6 & #1992 parity regressions", () => {
+    it("enforces true single-variant Vision x Fits intersection (never pairs variant A vision with variant B fit)", async () => {
+      const view = labView({
+        models: [
+          // Variant A: vision=true, fits_now=false
+          modelView(
+            localModel({
+              capabilities: ["vision"],
+              download_bytes: gb(20),
+              fit: "gpu",
+              fits_now: false,
+              group_id: "hybrid-family",
+              id: "hybrid-family:vl-q8",
+              memory_bytes: gb(22),
+              name: "Hybrid Family",
+              pool: "gpu:1",
+              quant: "Q8_0",
+              state: "absent",
+              vision: true,
+            }),
+          ),
+          // Variant B: vision=false, fits_now=true
+          modelView(
+            localModel({
+              capabilities: ["coding"],
+              download_bytes: gb(6),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "hybrid-family",
+              id: "hybrid-family:text-q4",
+              memory_bytes: gb(7.5),
+              name: "Hybrid Family",
+              pool: "gpu:1",
+              quant: "Q4_K_M",
+              state: "absent",
+              vision: false,
+            }),
+          ),
+        ],
+      });
+
+      await renderModelsPage({
+        source: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view,
+      });
+
+      await screen.findByRole("button", { name: "Hybrid Family" });
+      fireEvent.click(
+        document.querySelector('[data-angle-tab="chat_vision"]')!,
+      );
+      fireEvent.click(document.querySelector("[data-vision-only-filter]")!);
+
+      // Vision-only shows Hybrid Family (Variant A has vision), but Fits count
+      // under Vision-only MUST be 0 because no SINGLE variant is both vision AND fits!
+      const fitsChip = document.querySelector("[data-fits-computer-filter]")!;
+      expect(fitsChip).toHaveTextContent("Fits my computer (0)");
+
+      fireEvent.click(fitsChip);
+      expect(
+        screen.getByText("No vision models currently fit available memory"),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Hybrid Family" }),
+      ).toBeNull();
+    });
+
+    it("prunes expired variant selection on snapshot refresh so a removed Q5 never resurrects", async () => {
+      const q4 = modelView(
+        localModel({
+          download_bytes: gb(8.5),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q4_K_M",
+          memory_bytes: gb(10),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          recommended: true,
+          state: "absent",
+        }),
+      );
+      const q5 = modelView(
+        localModel({
+          download_bytes: gb(10.5),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q5_K_M",
+          memory_bytes: gb(12),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q5_K_M",
+          state: "absent",
+        }),
+      );
+      const q3 = modelView(
+        localModel({
+          download_bytes: gb(6.2),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:IQ3_S",
+          memory_bytes: gb(7.5),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "IQ3_S",
+          state: "absent",
+        }),
+      );
+
+      const viewV1 = labView({
+        models: [q4, q5, q3],
+        observed_at: "2026-12-22T01:00:00Z",
+      });
+      const { queryClient } = await renderModelsPage({
+        source: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view: viewV1,
+      });
+
+      const select = await screen.findByLabelText(
+        "Select quantization variant for Qwen3 14B",
+      );
+      fireEvent.change(select, { target: { value: "qwen3-14b:Q5_K_M" } });
+      expect(select).toHaveValue("qwen3-14b:Q5_K_M");
+
+      // Snapshot v2 drops Q5_K_M -> selection immediately pruned from state.
+      queryClient.setQueryData(
+        localModelsQueryKey(tenantId, viewV1.computer.computer_id),
+        labView({ models: [q4, q3], observed_at: "2026-12-22T01:05:00Z" }),
+      );
+      await waitFor(() => {
+        expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      });
+
+      // Snapshot v3 re-adds Q5_K_M -> expired selection MUST NOT resurrect!
+      queryClient.setQueryData(
+        localModelsQueryKey(tenantId, viewV1.computer.computer_id),
+        labView({ models: [q4, q5, q3], observed_at: "2026-12-22T01:10:00Z" }),
+      );
+      await waitFor(() => {
+        expect(
+          Array.from(select.querySelectorAll("option"), (o) => o.value),
+        ).toContain("qwen3-14b:Q5_K_M");
+      });
+      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+    });
+
+    it("intercepts failed unfit Q8 reload/retry/force actions when Fits my computer is active", async () => {
+      const resetDefaults = vi.fn().mockResolvedValue({
+        data: {
+          noop: false,
+          restartedOmlx: true,
+          restoredKeys: ["daemon.idle_unload_ttl_sec"],
+          summary: "Restored defaults",
+        },
+        ok: true,
+      });
+      const getEngineLogs = vi.fn().mockResolvedValue({
+        available: true,
+        lines: ["omlx ready"],
+        redacted: true as const,
+        source: "omlx" as const,
+        sources: [{ available: true, id: "omlx" as const, label: "oMLX" }],
+        truncated: false,
+        updatedAt: "2026-12-22T00:00:00Z",
+      });
+
+      const view = labView({
+        models: [
+          modelView(
+            localModel({
+              download_bytes: gb(8.5),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:Q4_K_M",
+              memory_bytes: gb(10),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "Q4_K_M",
+              state: "idle",
+            }),
+          ),
+          modelView(
+            localModel({
+              download_bytes: gb(15.5),
+              error: { code: "MEMORY_INSUFFICIENT", detail: "OOM" },
+              fit: "gpu",
+              fits_now: false,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:Q8_0",
+              memory_bytes: gb(18),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "Q8_0",
+              state: "failed",
+            }),
+          ),
+        ],
+      });
+      setDesktopLocalModelsUx(
+        { getEngineLogs, resetDefaults },
+        view.computer.computer_id,
+      );
+
+      await renderModelsPage({
+        source: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view,
+      });
+
+      const fitsChip = await screen.findByRole("button", {
+        name: /Fits my computer/u,
+      });
+      fireEvent.click(fitsChip);
+
+      fireEvent.click(document.querySelector("[data-open-engine-logs]")!);
+      const logsPanel = await screen.findByLabelText("Local engine logs");
+      fireEvent.click(
+        within(logsPanel).getByRole("button", {
+          name: "Reset defaults & restart",
+        }),
+      );
+
+      // Must call resetDefaults WITHOUT unfit modelId qwen3-14b:Q8_0!
+      await waitFor(() => {
+        expect(resetDefaults).toHaveBeenCalledWith(undefined);
+      });
+    });
+
+    it("keeps the ENTIRE ModelRow free of developer jargon in Simple Mode (en & zh-CN)", async () => {
+      const view = labView({
+        models: [
+          modelView(
+            localModel({
+              active_parameters: "3B",
+              architecture: "moe",
+              bits_per_weight: 4.35,
+              capabilities: ["coding", "reasoning", "vision"],
+              download_bytes: gb(13.8),
+              fit: "unified",
+              fits_now: true,
+              group_id: "qwen3.5-30b-a3b",
+              id: "qwen3.5-30b-a3b:ud-q4_k_xl",
+              name: "Qwen3.5 30B-A3B",
+              parameters: "30B",
+              pool: "unified",
+              quality_score: 91,
+              quant: "UD-Q4_K_XL",
+              quant_fidelity: "high_fidelity_compact",
+              recommended: true,
+              state: "loaded",
+              tokens_per_second: 64.8,
+              vision: true,
+            }),
+          ),
+          modelView(
+            localModel({
+              bits_per_weight: 3.3,
+              download_bytes: gb(9.6),
+              estimated_tokens_per_second: 78,
+              fit: "unified",
+              fits_now: true,
+              group_id: "qwen3.5-30b-a3b",
+              id: "qwen3.5-30b-a3b:iq3_s",
+              name: "Qwen3.5 30B-A3B",
+              pool: "unified",
+              quant: "IQ3_S",
+              quant_fidelity: "compact",
+              state: "absent",
+              vision: true,
+            }),
+          ),
+        ],
+      });
+      const entries = modelEntries(view);
+      const primary = entries.find(
+        (e) => e.model.id === "qwen3.5-30b-a3b:ud-q4_k_xl",
+      )!;
+
+      const noop = () => {};
+      const enRender = render(
+        <InterfaceContext value={{ simple: true } as never}>
+          <ModelRow
+            disabled={false}
+            entry={primary}
+            expanded={false}
+            onCancel={noop}
+            onDownload={noop}
+            onLoad={noop}
+            onRemove={noop}
+            onSelectVariant={noop}
+            onToggle={noop}
+            onUnload={noop}
+            variants={entries}
+            view={view}
+          />
+        </InterfaceContext>,
+      );
+      expect(enRender.container.textContent ?? "").not.toMatch(
+        FORBIDDEN_SIMPLE_JARGON_RE,
+      );
+      expect(enRender.container.textContent ?? "").not.toMatch(/\bMoE\b/u);
+
+      await setLanguage("zh-CN");
+      const zhRender = render(
+        <InterfaceContext value={{ simple: true } as never}>
+          <ModelRow
+            disabled={false}
+            entry={primary}
+            expanded={false}
+            onCancel={noop}
+            onDownload={noop}
+            onLoad={noop}
+            onRemove={noop}
+            onSelectVariant={noop}
+            onToggle={noop}
+            onUnload={noop}
+            variants={entries}
+            view={view}
+          />
+        </InterfaceContext>,
+      );
+      expect(zhRender.container.textContent ?? "").not.toMatch(
+        FORBIDDEN_SIMPLE_JARGON_RE,
+      );
+      expect(zhRender.container.textContent ?? "").not.toMatch(/\bMoE\b/u);
+    });
   });
 
   describe("BYOK custom display alias", () => {
+    it("blocks alias editing with an upgrade prompt when the connected Daemon lacks byok_display_name capability (P1-2/3)", async () => {
+      const switchPayloads: unknown[] = [];
+      await renderModelsPage({
+        onSourceSwitch: (body) => switchPayloads.push(body),
+        source: {
+          byok: {
+            base_url: "https://api.acme.test",
+            configured: true,
+            endpoint: "chat/completions",
+            key_saved: true,
+            model_id: "vendor/very-long-model-id-2026",
+            path: "/v1",
+          },
+          byok_display_name_supported: false,
+          mode: "byok",
+          runtime: "pi",
+          runtime_model: "vendor/very-long-model-id-2026",
+        },
+        view: labView(),
+      });
+
+      const aliasInput = await screen.findByLabelText("Display alias");
+      expect(aliasInput).toBeDisabled();
+      expect(
+        screen.getByText(
+          "Upgrade LingerX on this computer to configure a custom display alias.",
+        ),
+      ).toBeVisible();
+      expect(switchPayloads).toHaveLength(0);
+    });
     it("sanitizes aliases up to 64 chars, falls back to model_id when empty, and sends real model_id on save", async () => {
       expect(sanitizeByokDisplayName("  My Fast DeepSeek  ")).toBe(
         "My Fast DeepSeek",

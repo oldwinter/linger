@@ -15424,6 +15424,8 @@ export interface components {
       gateway_url?: string;
       /** @description True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated. */
       direct_pi?: boolean;
+      /** @description Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe. */
+      byok_display_name_supported?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
     /** @description Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish. */

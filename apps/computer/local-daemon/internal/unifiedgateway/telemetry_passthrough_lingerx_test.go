@@ -498,3 +498,134 @@ func TestTelemetrySanitizerDropsAbnormalOptionalValuesWithoutBreakingSerializati
 		}
 	}
 }
+
+func TestUnifiedGatewaySurvivesOverflowingJSON1e400InNonStreamAndSSE(t *testing.T) {
+	t.Parallel()
+
+	_, baseURL, apiKey := startTelemetryTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		isStream, _ := req["stream"].(bool)
+		if isStream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				`data: {"id":"chatcmpl-overflow-s","object":"chat.completion.chunk","created":1730000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{"role":"assistant","content":"still ok"},"finish_reason":null}]}`,
+				`data: {"id":"chatcmpl-overflow-s","object":"chat.completion.chunk","created":1730000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":22,"total_tokens":222,"prompt_tokens_details":{"cached_tokens":1e400,"audio_tokens":1e400}},"timings":{"predicted_n":22,"predicted_ms":1e400,"predicted_per_second":1e400,"cache_n":96}}`,
+				`data: [DONE]`,
+			}
+			for _, line := range chunks {
+				_, _ = w.Write([]byte(line + "\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-1e400",
+			"object":"chat.completion",
+			"created":1730000000,
+			"model":"qwen3-14b",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"still ok"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":200,"completion_tokens":22,"total_tokens":222,"prompt_tokens_details":{"cached_tokens":1e400,"audio_tokens":1e400}},
+			"timings":{"predicted_n":22,"predicted_ms":1e400,"predicted_per_second":1e400,"cache_n":96}
+		}`))
+	})
+
+	// 1. OpenAI Chat Completions non-stream survives 1e400, drops overflowing fields, preserves valid siblings.
+	chatResp, chatRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if chatResp.StatusCode != http.StatusOK {
+		t.Fatalf("chat non-stream status=%d body=%s", chatResp.StatusCode, string(chatRaw))
+	}
+	var chatOut map[string]any
+	if err := json.Unmarshal(chatRaw, &chatOut); err != nil {
+		t.Fatalf("unmarshal chat non-stream: %v", err)
+	}
+	tm, _ := chatOut["timings"].(map[string]any)
+	if tm["predicted_n"] != float64(22) || tm["cache_n"] != float64(96) {
+		t.Fatalf("expected valid timings siblings preserved, got %+v", tm)
+	}
+	if _, bad := tm["predicted_ms"]; bad {
+		t.Fatalf("1e400 predicted_ms leaked: %+v", tm)
+	}
+	if _, bad := tm["predicted_per_second"]; bad {
+		t.Fatalf("1e400 predicted_per_second leaked: %+v", tm)
+	}
+	usageMap, _ := chatOut["usage"].(map[string]any)
+	pd, _ := usageMap["prompt_tokens_details"].(map[string]any)
+	if pd["cached_tokens"] != float64(96) {
+		t.Fatalf("expected valid cache_n=96 backfill after dropping 1e400 cached_tokens, got %+v", pd)
+	}
+	if _, bad := pd["audio_tokens"]; bad {
+		t.Fatalf("1e400 audio_tokens leaked: %+v", pd)
+	}
+
+	// 2. OpenAI Chat Completions SSE stream survives 1e400.
+	streamResp, streamRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if streamResp.StatusCode != http.StatusOK {
+		t.Fatalf("chat stream status=%d body=%s", streamResp.StatusCode, string(streamRaw))
+	}
+	if !strings.Contains(string(streamRaw), "still ok") || !strings.Contains(string(streamRaw), "[DONE]") {
+		t.Fatalf("chat stream missing text or [DONE]: %s", string(streamRaw))
+	}
+	if strings.Contains(string(streamRaw), "1e400") || strings.Contains(string(streamRaw), "predicted_ms") {
+		t.Fatalf("chat stream leaked overflowing field: %s", string(streamRaw))
+	}
+
+	// 3. Anthropic Messages non-stream + stream survive 1e400 and report 200-96 = 104 uncached + 96 cached.
+	anthResp, anthRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 64,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if anthResp.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic non-stream status=%d body=%s", anthResp.StatusCode, string(anthRaw))
+	}
+	var anthOut map[string]any
+	if err := json.Unmarshal(anthRaw, &anthOut); err != nil {
+		t.Fatalf("unmarshal anthropic non-stream: %v", err)
+	}
+	au, _ := anthOut["usage"].(map[string]any)
+	if au["input_tokens"] != float64(104) || au["cache_read_input_tokens"] != float64(96) {
+		t.Fatalf("anthropic non-stream usage = %+v, want input_tokens=104 cache_read_input_tokens=96", au)
+	}
+
+	anthStreamResp, anthStreamRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 64,
+		"stream":     true,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if anthStreamResp.StatusCode != http.StatusOK || !strings.Contains(string(anthStreamRaw), "still ok") {
+		t.Fatalf("anthropic stream status=%d body=%s", anthStreamResp.StatusCode, string(anthStreamRaw))
+	}
+	if !strings.Contains(string(anthStreamRaw), `"input_tokens":104`) || !strings.Contains(string(anthStreamRaw), `"cache_read_input_tokens":96`) {
+		t.Fatalf("anthropic stream usage mismatch: %s", string(anthStreamRaw))
+	}
+
+	// 4. OpenAI Responses non-stream + stream survive 1e400.
+	respResp, respRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/responses", map[string]any{
+		"model": "qwen3-14b",
+		"input": "hi",
+	})
+	if respResp.StatusCode != http.StatusOK || !strings.Contains(string(respRaw), "still ok") {
+		t.Fatalf("responses non-stream status=%d body=%s", respResp.StatusCode, string(respRaw))
+	}
+	respStreamResp, respStreamRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/responses", map[string]any{
+		"model":  "qwen3-14b",
+		"input":  "hi",
+		"stream": true,
+	})
+	if respStreamResp.StatusCode != http.StatusOK || !strings.Contains(string(respStreamRaw), "still ok") {
+		t.Fatalf("responses stream status=%d body=%s", respStreamResp.StatusCode, string(respStreamRaw))
+	}
+}

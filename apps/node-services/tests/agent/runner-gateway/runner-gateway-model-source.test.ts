@@ -250,9 +250,34 @@ describe("Runner Gateway model source", () => {
     }
   });
 
-  it("strips byok.display_name for older Daemons below 0.86.0 and forwards it at 0.86.0+", async () => {
-    const legacy = await connect("0.85.0");
-    const legacyPending = legacy.gateway.modelSource({
+  it("negotiates byok.display_name by explicit capability flag (supports 0.82.0 + capability, rejects legacy without silent downgrade)", async () => {
+    // 1. Legacy 0.82.0 Daemon (no byok_display_name capability reported):
+    //    - Setting a non-empty display_name MUST be rejected with
+    //      LocalComputerCapabilityError before sending (never silently stripped
+    //      into a full upstream probe that wipes manual concurrency).
+    //    - Normal BYOK requests without display_name continue working and
+    //      report byok_display_name_supported: false.
+    const legacy = await connect("0.82.0");
+    await expect(
+      legacy.gateway.modelSource({
+        ...target,
+        action: "apply",
+        mode: "byok",
+        runtime: "pi",
+        byok: {
+          base_url: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+          model_id: "vendor/long-model-id",
+          display_name: "Friendly Alias",
+          reuse_saved_key: true,
+        },
+      }),
+    ).rejects.toBeInstanceOf(LocalComputerCapabilityError);
+    expect(legacy.sent.some(isModelSourceCommand)).toBe(false);
+
+    const legacyNormal = legacy.gateway.modelSource({
       ...target,
       action: "apply",
       mode: "byok",
@@ -263,7 +288,6 @@ describe("Runner Gateway model source", () => {
         endpoint: "/chat/completions",
         protocol: "openai-chat",
         model_id: "vendor/long-model-id",
-        display_name: "Friendly Alias",
         reuse_saved_key: true,
       },
     });
@@ -272,7 +296,6 @@ describe("Runner Gateway model source", () => {
     );
     const legacyReq = legacy.sent.find(isModelSourceCommand);
     if (!legacyReq) throw new Error("Missing legacy model source command");
-    expect(legacyReq.byok?.model_id).toBe("vendor/long-model-id");
     expect(legacyReq.byok).not.toHaveProperty("display_name");
     await legacy.connection.receive({
       type: "executed",
@@ -297,12 +320,25 @@ describe("Runner Gateway model source", () => {
         },
       },
     });
-    await expect(legacyPending).resolves.toMatchObject({
-      status: { mode: "byok" },
+    await expect(legacyNormal).resolves.toMatchObject({
+      status: { byok_display_name_supported: false, mode: "byok" },
     });
 
-    for (const version of ["0.86.0", "dev"]) {
+    // 2. Current 0.82.0 (and dev) Daemon that advertises byok_display_name: true
+    //    post-welcome on runner.runtime_diagnostics forwards display_name intact
+    //    and reports byok_display_name_supported: true!
+    for (const version of ["0.82.0", "dev"]) {
       const current = await connect(version);
+      await current.connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "computer-local",
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics(),
+        byok_display_name: true,
+      });
+
       const pending = current.gateway.modelSource({
         ...target,
         action: "apply",
@@ -350,7 +386,10 @@ describe("Runner Gateway model source", () => {
         },
       });
       await expect(pending).resolves.toMatchObject({
-        status: { byok: { display_name: "Friendly Alias" } },
+        status: {
+          byok: { display_name: "Friendly Alias" },
+          byok_display_name_supported: true,
+        },
       });
     }
   });

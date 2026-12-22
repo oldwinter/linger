@@ -310,13 +310,6 @@ export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
 // for releases below this floor.
 export const FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION = "0.86.0";
 
-// The first release that decodes optional `display_name` on `ByokConfigInput`
-// and reports `display_name` on `ByokSummary` once welcomed with
-// `byok_display_name`. Older Computers enforce additionalProperties: false and
-// close the connection on unknown fields, so `display_name` is stripped before
-// sending to them.
-export const FIRST_BYOK_DISPLAY_NAME_COMPUTER_VERSION = "0.86.0";
-
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -495,7 +488,9 @@ export interface LocalComputerManagement {
   streamLocalTts?(command: LocalTtsStreamCommand): Promise<LocalTtsStreamStart>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
-    readonly status?: ModelSourceStatus;
+    readonly status?: ModelSourceStatus & {
+      readonly byok_display_name_supported?: boolean;
+    };
     readonly testResult?: ByokTestResult;
     readonly modelList?: ByokModelList;
   }>;

@@ -4,6 +4,7 @@
     "byokAliasLabel": "模型别名",
     "byokAliasPlaceholder": "可选易记名称（留空则显示 {model}）",
     "byokAliasPlaceholderEmpty": "可选易记名称（最多 64 字）",
+    "byokAliasUpgradeRequired": "请先升级当前电脑的 LingerX 本地引擎以配置自定义模型别名。",
     "filterAllModels": "全部模型 ({count})",
     "filterFitsComputer": "适合我的电脑 ({count})",
     "filterFitsEmptyBody": "当前可用内存条件下暂无直接适配的模型。可清除筛选查看全部模型，或切换更轻量版本。",
@@ -58,6 +59,7 @@
     "resetDefaultsFailedToast": "恢复默认参数失败：{reason}",
     "resetDefaultsNoopToast": "当前已是默认参数，无需重置。",
     "resetDefaultsRunning": "正在恢复并重启…",
+    "resetDefaultsSuccessHotRestoredToast": "已热恢复 {count} 项默认参数（无需重启本地推理引擎）。",
     "resetDefaultsSuccessRestartedToast": "已恢复 {count} 项默认参数并重启本地推理引擎。",
     "resetDefaultsSuccessToast": "已恢复默认参数并刷新本地模型健康状态。"
   }

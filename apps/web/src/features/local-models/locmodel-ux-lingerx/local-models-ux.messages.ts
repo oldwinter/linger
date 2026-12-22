@@ -6,6 +6,8 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   byokAliasLabel: "Display alias",
   byokAliasPlaceholder: "Optional friendly name (defaults to {model})",
   byokAliasPlaceholderEmpty: "Optional friendly name (max 64 chars)",
+  byokAliasUpgradeRequired:
+    "Upgrade LingerX on this computer to configure a custom display alias.",
   filterAllModels: "All models ({count})",
   filterFitsComputer: "Fits my computer ({count})",
   filterFitsEmptyBody:
@@ -70,6 +72,8 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   resetDefaultsNoopToast:
     "Local model parameters are already at factory defaults. No reset needed.",
   resetDefaultsRunning: "Resetting…",
+  resetDefaultsSuccessHotRestoredToast:
+    "Restored {count} default parameters (no engine restart needed).",
   resetDefaultsSuccessRestartedToast:
     "Restored {count} default parameters and restarted local engine.",
   resetDefaultsSuccessToast:

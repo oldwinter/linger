@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -52,7 +53,7 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 		t.Fatalf("SetOverride unrelated: %v", err)
 	}
 
-	// 1. Pure local-model applied snapshot with collecting verification -> verification cancelled, snapshot itself not blindly rewritten.
+	// 1. Pure local-model applied snapshot whose EVERY diff step is restored with matching SnapshotID -> cancelled.
 	localSnap := SnapshotRecord{
 		Snapshot: TuningSnapshot{
 			SnapshotID:     "snap-local",
@@ -67,6 +68,7 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 		},
 		DiffSteps: []MutationStep{
 			{KnobKey: KnobIdleUnloadTTLSec, Layer: LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+			{KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon, BeforeValue: "0", AfterValue: "32768"},
 		},
 		UpdatedAtMs: now.UnixMilli(),
 	}
@@ -86,7 +88,43 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 		t.Fatalf("UpsertVerification local: %v", err)
 	}
 
-	// 2. Mixed Daemon + TeamHub snapshot -> MUST NOT be touched or cancelled.
+	// 2. Snapshot whose step belongs to a DIFFERENT SnapshotID (snap-local overwrote its override)
+	// AND includes a second knob NOT restored here -> MUST NOT be cancelled!
+	partialSnap := SnapshotRecord{
+		Snapshot: TuningSnapshot{
+			SnapshotID:     "snap-partial",
+			IdempotencyKey: "idem-partial",
+			ReportID:       "rep-partial",
+			FindingIDs:     []string{"f-partial"},
+			ComputerID:     "comp-reset",
+			ExecutionMode:  ExecutionModeUserConfirmed,
+			Status:         SnapshotStatusApplied,
+			CanRollback:    true,
+			CreatedAtMs:    now.UnixMilli(),
+		},
+		DiffSteps: []MutationStep{
+			{KnobKey: KnobIdleUnloadTTLSec, Layer: LayerDaemon, BeforeValue: "600", AfterValue: "1200"},
+			{KnobKey: KnobStandbyPolicy, Layer: LayerDaemon, BeforeValue: StandbyPolicySkipWhenStandby, AfterValue: StandbyPolicyWakeOnDemand},
+		},
+		UpdatedAtMs: now.UnixMilli(),
+	}
+	if err := svc.Store().CreateSnapshot(partialSnap); err != nil {
+		t.Fatalf("CreateSnapshot partial: %v", err)
+	}
+	if err := svc.Store().UpsertVerification(VerificationRecord{
+		Verification: Verification{
+			VerificationID:  "ver-partial",
+			SnapshotID:      "snap-partial",
+			ReportID:        "rep-partial",
+			ComputerID:      "comp-reset",
+			EvalTargetEndMs: now.Add(24 * time.Hour).UnixMilli(),
+			Verdict:         VerdictCollecting,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertVerification partial: %v", err)
+	}
+
+	// 3. Mixed Daemon + TeamHub snapshot -> MUST NOT be touched or cancelled.
 	mixedSnap := SnapshotRecord{
 		Snapshot: TuningSnapshot{
 			SnapshotID:     "snap-mixed",
@@ -121,7 +159,7 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 		t.Fatalf("UpsertVerification mixed: %v", err)
 	}
 
-	// 3. Pending-reconcile snapshot -> MUST NOT be closed!
+	// 4. Pending-reconcile snapshot -> MUST NOT be closed!
 	reconcileSnap := SnapshotRecord{
 		Snapshot: TuningSnapshot{
 			SnapshotID:     "snap-reconcile",
@@ -170,6 +208,11 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 	if len(remaining) != 1 || remaining["daemon.unrelated.knob"].ValueJSON != "custom" {
 		t.Fatalf("unexpected remaining overrides: %+v", remaining)
 	}
+	// Partial/mismatched snapshot verification must remain collecting.
+	partialVer, ok, err := svc.Store().GetVerificationBySnapshot("snap-partial")
+	if err != nil || !ok || partialVer.Verification.Verdict != VerdictCollecting {
+		t.Fatalf("partial snapshot verification should remain collecting, got %+v (err=%v)", partialVer, err)
+	}
 	// Mixed snapshot verification must remain collecting.
 	mixedVer, ok, err := svc.Store().GetVerificationBySnapshot("snap-mixed")
 	if err != nil || !ok || mixedVer.Verification.Verdict != VerdictCollecting {
@@ -198,7 +241,7 @@ func TestResetToDefaultsRestoresRealTTLAndPreservesUnrelatedSnapshots(t *testing
 	}
 }
 
-func TestResetToDefaultsPreservesOverridesOnRestoreOrRestartFailure(t *testing.T) {
+func TestResetToDefaultsPreservesOverridesOnRestoreOrRestartOrUnavailableBackend(t *testing.T) {
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 
 	t.Run("hot knob restore failure keeps all overrides", func(t *testing.T) {
@@ -228,7 +271,7 @@ func TestResetToDefaultsPreservesOverridesOnRestoreOrRestartFailure(t *testing.T
 		restartCalled := false
 		_, err = svc.ResetToDefaults(context.Background(), "comp-1", ResetDefaultsOptions{
 			DefaultIdleUnloadTTLSec: 600,
-			RestartOMLX: func(context.Context) (bool, error) {
+			RestartOMLX: func(context.Context, bool) (bool, error) {
 				restartCalled = true
 				return true, nil
 			},
@@ -265,18 +308,111 @@ func TestResetToDefaultsPreservesOverridesOnRestoreOrRestartFailure(t *testing.T
 		if _, err := svc.Store().SetOverride(KnobOMLXMemoryGuardGB, "12", "snap-2", true); err != nil {
 			t.Fatalf("SetOverride: %v", err)
 		}
+		sawRequireRestart := false
 		_, err = svc.ResetToDefaults(context.Background(), "comp-2", ResetDefaultsOptions{
 			DefaultIdleUnloadTTLSec: 600,
-			RestartOMLX: func(context.Context) (bool, error) {
+			RestartOMLX: func(_ context.Context, requireRestart bool) (bool, error) {
+				sawRequireRestart = requireRestart
 				return false, errors.New("omlx failed to restart")
 			},
 		})
 		if err == nil {
 			t.Fatal("expected restart error, got nil")
 		}
+		if !sawRequireRestart {
+			t.Fatal("expected requireRestart=true for restart-bound override")
+		}
 		overrides, _ := svc.Store().ListOverrides()
 		if _, exists := overrides[KnobOMLXMemoryGuardGB]; !exists {
 			t.Fatal("oMLX override was deleted despite restart failure")
 		}
 	})
+
+	t.Run("nil RestartOMLX fails closed when restart-bound overrides exist", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "lh-nil-restart.sqlite")
+		svc, err := NewService(ServiceOptions{
+			DBPath:        dbPath,
+			ComputerID:    "comp-3",
+			KnobApplier:   newMockKnobApplier(map[string]string{}),
+			Now:           func() time.Time { return now },
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		if _, err := svc.Store().SetOverride(KnobOMLXMaxConcurrentReqs, "4", "snap-3", true); err != nil {
+			t.Fatalf("SetOverride: %v", err)
+		}
+		if _, err := svc.ResetToDefaults(context.Background(), "comp-3", ResetDefaultsOptions{
+			DefaultIdleUnloadTTLSec: 600,
+		}); err == nil {
+			t.Fatal("expected error when RestartOMLX is nil for restart-bound override")
+		}
+		overrides, _ := svc.Store().ListOverrides()
+		if _, exists := overrides[KnobOMLXMaxConcurrentReqs]; !exists {
+			t.Fatal("restart-bound override was deleted without restart handler")
+		}
+	})
+}
+
+func TestResetToDefaultsConcurrentWithBackgroundAutoRollbackNoDeadlock(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	dbPath := filepath.Join(t.TempDir(), "lh-lock-order.sqlite")
+	applier := newMockKnobApplier(map[string]string{
+		KnobIdleUnloadTTLSec: "1800",
+	})
+	svc, err := NewService(ServiceOptions{
+		DBPath:        dbPath,
+		ComputerID:    "comp-lock",
+		KnobApplier:   applier,
+		Now:           func() time.Time { return now },
+		DisableTicker: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	modeAutoSafe := PolicyModeAutoSafe
+	autoRollback := true
+	if _, err := svc.Store().UpdatePolicy(PolicyPatch{
+		Mode:                &modeAutoSafe,
+		AutoRollbackEnabled: &autoRollback,
+	}); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			svc.EvaluateBackgroundTick(ctx, TriggerPeriodic)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_, _ = svc.Store().SetOverride(KnobIdleUnloadTTLSec, "1800", "snap-race", true)
+			_, _ = svc.ResetToDefaults(ctx, "comp-lock", ResetDefaultsOptions{
+				DefaultIdleUnloadTTLSec: 600,
+			})
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("deadlock detected between EvaluateBackgroundTick and ResetToDefaults (AB/BA lock inversion)")
+	}
 }

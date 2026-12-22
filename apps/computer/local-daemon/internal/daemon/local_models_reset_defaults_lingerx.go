@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -15,8 +16,9 @@ import (
 // ResetLocalModelDefaults serializes one-click recovery, restores controllable
 // local-model runtime parameters (real startup idle TTL, foreground quiet
 // window, standby policy, oMLX context ceiling & adaptive memory guard) to
-// factory defaults, restarts managed oMLX BEFORE clearing persisted localhealth
-// overrides, and retries loading the requested model when provided.
+// factory defaults strictly inside the canonical lock & after conflict checks,
+// confirms oMLX restart BEFORE clearing persisted localhealth overrides, and
+// retries loading the requested model when provided.
 func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (localmodels.ResetDefaultsResponse, error) {
 	resp := localmodels.ResetDefaultsResponse{
 		RestoredKeys: []string{},
@@ -43,12 +45,60 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 
 	tunable, _ := d.localModels.(localModelTuningLibrary)
 
-	restartOMLX := func(rctx context.Context) (bool, error) {
+	// Runs strictly inside localhealth's canonical lock & after conflict checks.
+	restoreDriftedLiveKnobs := func(rctx context.Context) ([]string, error) {
 		if tunable == nil {
+			return nil, nil
+		}
+		var restored []string
+		if tunable.IdleUnloadTTL() != defaultTTL {
+			prevTTL := tunable.IdleUnloadTTL()
+			tunable.SetIdleUnloadTTL(defaultTTL)
+			if omlx := tunable.OMLXBackend(); omlx != nil && omlx.IsManaged() {
+				if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+					if snap := sp.Snapshot(); snap != nil {
+						for _, m := range snap.Models {
+							if m.State == "loaded" && omlx.HandlesModel(m) {
+								if err := omlx.ConfigureModelIdleTTL(rctx, m.ID, defaultTTL); err != nil {
+									tunable.SetIdleUnloadTTL(prevTTL)
+									return nil, fmt.Errorf("restore oMLX idle TTL for %s: %w", m.ID, err)
+								}
+							}
+						}
+					}
+				}
+			}
+			restored = append(restored, lh.KnobIdleUnloadTTLSec)
+		}
+		if tunable.ForegroundQuietMs() != nil {
+			tunable.SetForegroundQuietMs(nil)
+			restored = append(restored, lh.KnobForegroundQuietMs)
+		}
+		if p := tunable.StandbyPolicy(); p != "" && p != lh.StandbyPolicySkipWhenStandby {
+			if err := tunable.SetStandbyPolicy(lh.StandbyPolicySkipWhenStandby); err != nil {
+				return nil, fmt.Errorf("restore standby policy: %w", err)
+			}
+			restored = append(restored, lh.KnobStandbyPolicy)
+		}
+		if omlx := tunable.OMLXBackend(); omlx != nil && omlx.MaxContextTokens() != 0 {
+			omlx.SetMaxContextTokens(0)
+			restored = append(restored, lh.KnobOMLXMaxContextTokens)
+		}
+		return restored, nil
+	}
+
+	restartOMLX := func(rctx context.Context, requireRestart bool) (bool, error) {
+		if tunable == nil {
+			if requireRestart {
+				return false, errors.New("local models library is unavailable to confirm default oMLX parameters")
+			}
 			return false, nil
 		}
 		omlx := tunable.OMLXBackend()
 		if omlx == nil || !omlx.IsManaged() {
+			if requireRestart {
+				return false, errors.New("managed oMLX backend is unavailable to restart with default parameters")
+			}
 			return false, nil
 		}
 		cfg := omlx.Config()
@@ -78,45 +128,13 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		return true, nil
 	}
 
-	// 1. Restore live controllable daemon knobs that drifted from true defaults
-	// BEFORE clearing persisted overrides, failing closed on any error.
-	if tunable != nil {
-		if tunable.IdleUnloadTTL() != defaultTTL {
-			tunable.SetIdleUnloadTTL(defaultTTL)
-			if omlx := tunable.OMLXBackend(); omlx != nil && omlx.IsManaged() {
-				if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
-					if snap := sp.Snapshot(); snap != nil {
-						for _, m := range snap.Models {
-							if m.State == "loaded" && omlx.HandlesModel(m) {
-								_ = omlx.ConfigureModelIdleTTL(ctx, m.ID, defaultTTL)
-							}
-						}
-					}
-				}
-			}
-			addRestored(lh.KnobIdleUnloadTTLSec)
-		}
-		if tunable.ForegroundQuietMs() != nil {
-			tunable.SetForegroundQuietMs(nil)
-			addRestored(lh.KnobForegroundQuietMs)
-		}
-		if p := tunable.StandbyPolicy(); p != "" && p != lh.StandbyPolicySkipWhenStandby {
-			if err := tunable.SetStandbyPolicy(lh.StandbyPolicySkipWhenStandby); err != nil {
-				return resp, fmt.Errorf("restore standby policy: %w", err)
-			}
-			addRestored(lh.KnobStandbyPolicy)
-		}
-		if omlx := tunable.OMLXBackend(); omlx != nil && omlx.MaxContextTokens() != 0 {
-			omlx.SetMaxContextTokens(0)
-			addRestored(lh.KnobOMLXMaxContextTokens)
-		}
-	}
-
-	// 2. Run serialized localhealth override reset + batched oMLX restart.
-	// Errors fail closed and leave persisted overrides intact.
+	// 1. Run serialized localhealth override reset + in-lock drifted knob
+	// restoration + batched oMLX restart. Any error fails closed and leaves
+	// persisted overrides intact.
 	if svc := d.LocalHealth(); svc != nil {
 		lhRes, err := svc.ResetToDefaults(ctx, d.computerID, lh.ResetDefaultsOptions{
 			DefaultIdleUnloadTTLSec: defaultTTLSec,
+			RestoreDriftedLiveKnobs: restoreDriftedLiveKnobs,
 			RestartOMLX:             restartOMLX,
 		})
 		if err != nil {
@@ -127,14 +145,23 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			addRestored(k)
 		}
 	} else {
-		restarted, err := restartOMLX(ctx)
+		liveKeys, err := restoreDriftedLiveKnobs(ctx)
+		if err != nil {
+			return resp, err
+		}
+		for _, k := range liveKeys {
+			addRestored(k)
+		}
+		restarted, err := restartOMLX(ctx, false)
 		if err != nil {
 			return resp, err
 		}
 		resp.RestartedOMLX = restarted
 	}
 
-	// 3. Reload the target model (if specified) or refresh library snapshot.
+	// 2. Reload the target model (if specified) or refresh library snapshot.
+	// An unanswered load request must fail explicitly rather than silently
+	// reporting success.
 	trimmedModel := strings.TrimSpace(modelID)
 	if d.localModels != nil {
 		if trimmedModel != "" {
@@ -142,11 +169,13 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 				Name:  localmodels.ActionLoad,
 				Model: trimmedModel,
 			}, time.Now().Add(15*time.Second))
-			if answered && refusal == nil {
-				resp.ReloadedModelID = trimmedModel
-			} else if refusal != nil {
+			if !answered {
+				return resp, fmt.Errorf("reload %s did not receive confirmation from local model engine", trimmedModel)
+			}
+			if refusal != nil {
 				return resp, fmt.Errorf("reload %s refused (%s): %s", trimmedModel, refusal.Code, refusal.Detail)
 			}
+			resp.ReloadedModelID = trimmedModel
 		} else if len(resp.RestoredKeys) > 0 || resp.RestartedOMLX {
 			refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			_ = d.localModels.Refresh(refreshCtx)

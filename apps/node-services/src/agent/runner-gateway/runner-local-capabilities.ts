@@ -29,7 +29,6 @@ import {
 import {
   FIRST_BROWSER_PAIRING_COMPUTER_VERSION,
   FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION,
-  FIRST_BYOK_DISPLAY_NAME_COMPUTER_VERSION,
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
@@ -422,7 +421,9 @@ export class RunnerLocalCapabilities {
    * stored, or echoed back.
    */
   async modelSource(command: LocalModelSourceCommand): Promise<{
-    readonly status?: ModelSourceStatus;
+    readonly status?: ModelSourceStatus & {
+      readonly byok_display_name_supported?: boolean;
+    };
     readonly testResult?: ByokTestResult;
     readonly modelList?: ByokModelList;
   }> {
@@ -481,6 +482,15 @@ export class RunnerLocalCapabilities {
         "Local Computer must be upgraded to use Antigravity as a model source",
       );
     }
+    if (
+      command.byok?.display_name !== undefined &&
+      command.byok.display_name.trim() !== "" &&
+      !connection.byokDisplayNameSupported
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to configure BYOK model display aliases",
+      );
+    }
     const timeoutMs =
       command.action === "apply"
         ? MODEL_SOURCE_APPLY_TIMEOUT_MS
@@ -489,10 +499,7 @@ export class RunnerLocalCapabilities {
     const wireByok =
       command.byok &&
       command.byok.display_name !== undefined &&
-      !isComputerVersionAtLeast(
-        connection.hello.daemon_version,
-        FIRST_BYOK_DISPLAY_NAME_COMPUTER_VERSION,
-      )
+      !connection.byokDisplayNameSupported
         ? (() => {
             const { display_name: _omitted, ...compat } = command.byok;
             return compat;
@@ -559,8 +566,18 @@ export class RunnerLocalCapabilities {
         result.error.retryable,
       );
     }
+    if (result.status?.byok.display_name !== undefined) {
+      connection.byokDisplayNameSupported = true;
+    }
     return {
-      ...(result.status ? { status: result.status } : {}),
+      ...(result.status
+        ? {
+            status: {
+              ...result.status,
+              byok_display_name_supported: connection.byokDisplayNameSupported,
+            },
+          }
+        : {}),
       ...(result.test_result ? { testResult: result.test_result } : {}),
       ...(result.model_list ? { modelList: result.model_list } : {}),
     };

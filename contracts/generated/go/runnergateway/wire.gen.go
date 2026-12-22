@@ -4246,6 +4246,7 @@ type RunnerRuntimeDiagnostics struct {
 	WindowsGitBash     *bool               `json:"windows_git_bash,omitempty"`
 	ActiveOperations   []ActiveOperation   `json:"active_operations,omitempty"`
 	AgentRunners       []json.RawMessage   `json:"agent_runners,omitempty"`
+	ByokDisplayName    *bool               `json:"byok_display_name,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

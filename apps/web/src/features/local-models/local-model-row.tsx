@@ -62,6 +62,7 @@ import {
   type ModelStatus,
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
+import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
 import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
 
@@ -192,6 +193,7 @@ function RowSpecStrip({
   readonly t: Translate;
   readonly view: LocalModelsView;
 }) {
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const { model } = entry;
   const isMoe =
     model.architecture === "moe" && Boolean(model.active_parameters);
@@ -223,8 +225,10 @@ function RowSpecStrip({
     model.vision;
 
   const parts: string[] = [];
-  if (archText) parts.push(archText);
-  if (quantText) parts.push(quantText);
+  if (!isSimpleMode) {
+    if (archText) parts.push(archText);
+    if (quantText) parts.push(quantText);
+  }
   if (fidelity) parts.push(fidelity.label);
   if (qualityText) parts.push(qualityText);
 

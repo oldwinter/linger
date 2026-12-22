@@ -4806,6 +4806,9 @@ type ModelSourceStatus struct {
 	// Byok Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
 	Byok ByokSummary `json:"byok"`
 
+	// ByokDisplayNameSupported Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe.
+	ByokDisplayNameSupported *bool `json:"byok_display_name_supported,omitempty"`
+
 	// DirectPi True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated.
 	DirectPi   *bool   `json:"direct_pi,omitempty"`
 	GatewayUrl *string `json:"gateway_url,omitempty"`

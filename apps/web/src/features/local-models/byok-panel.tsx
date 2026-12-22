@@ -170,11 +170,13 @@ export function isByokDraftDirty(
 ): boolean {
   if (!draft.editing) return false;
   const baseline = initialByokDraft(status);
+  const aliasUnsupported = status.byok_display_name_supported === false;
   return (
     draft.urlValue !== baseline.urlValue ||
     draft.modelId !== baseline.modelId ||
     draft.apiKey !== baseline.apiKey ||
-    (draft.displayName ?? "") !== (baseline.displayName ?? "")
+    (!aliasUnsupported &&
+      (draft.displayName ?? "") !== (baseline.displayName ?? ""))
   );
 }
 
@@ -295,8 +297,11 @@ export function ByokPanel({
             : {}),
       }
     : null;
+  const aliasUnsupported = status.byok_display_name_supported === false;
   const trimmedModelId = modelId.trim();
-  const sanitizedDisplayName = sanitizeByokDisplayName(displayName);
+  const sanitizedDisplayName = aliasUnsupported
+    ? ""
+    : sanitizeByokDisplayName(displayName);
   const input: ByokInput | null = address
     ? {
         ...address,
@@ -312,7 +317,7 @@ export function ByokPanel({
     urlValue !== initialUrl ||
     modelId !== initialModelId ||
     apiKey !== "" ||
-    displayName !== initialDisplayName;
+    (!aliasUnsupported && displayName !== initialDisplayName);
 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
@@ -697,7 +702,11 @@ export function ByokPanel({
           </ByokRow>
 
           <ByokRow
-            description={t(ux.byokAliasDescription)}
+            description={
+              aliasUnsupported
+                ? t(ux.byokAliasUpgradeRequired)
+                : t(ux.byokAliasDescription)
+            }
             htmlFor={`${ids}-display-name`}
             label={t(ux.byokAliasLabel)}
           >
@@ -705,7 +714,7 @@ export function ByokPanel({
               autoComplete="off"
               className="ui-field-control ui-field-quiet w-full text-sm"
               data-byok-display-name-input=""
-              disabled={disabled}
+              disabled={disabled || aliasUnsupported}
               id={`${ids}-display-name`}
               maxLength={MAX_BYOK_DISPLAY_NAME_LENGTH}
               onBlur={() => dispatchDraft({ type: "trimDisplayName" })}

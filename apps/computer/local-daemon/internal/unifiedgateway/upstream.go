@@ -566,6 +566,7 @@ func canonicalEqualFoldKey(s string) string {
 // trailing tokens.
 func validateStrictUpstreamJSONObject(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	firstTok, err := dec.Token()
 	if err != nil {
 		return errUpstreamMalformedJSON
@@ -787,13 +788,28 @@ type streamChunkValidation struct {
 //   - Tracks choices[0] delta progress separately from any-choice progress so
 //     single-choice translators (Responses, Anthropic) never let choices[1:]
 //     mask an empty choices[0].
+//
+// decodeJSONObjectUseNumber decodes a JSON object while preserving arbitrary
+// legal JSON number literals (such as 1e400) as json.Number so per-field
+// telemetry sanitizers can omit overflowing optional metrics instead of
+// failing the entire response decode.
+func decodeJSONObjectUseNumber(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, errUpstreamMalformedJSON
+	}
+	return doc, nil
+}
+
 func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 	var out streamChunkValidation
 	if err := validateStrictUpstreamJSONObject(raw); err != nil {
 		return out, err
 	}
-	var doc map[string]any
-	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
+	doc, jsonErr := decodeJSONObjectUseNumber(raw)
+	if jsonErr != nil {
 		return out, errUpstreamMalformedJSON
 	}
 	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {
@@ -897,8 +913,8 @@ func validateNonStreamChoices(raw []byte) error {
 	if err := validateStrictUpstreamJSONObject(raw); err != nil {
 		return errors.New("upstream returned malformed JSON or duplicate object keys")
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+	doc, err := decodeJSONObjectUseNumber(raw)
+	if err != nil {
 		return errors.New("upstream returned invalid JSON")
 	}
 	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {

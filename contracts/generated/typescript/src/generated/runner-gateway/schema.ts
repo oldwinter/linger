@@ -9019,6 +9019,11 @@ export const runnerGatewayEnvelopeSchema = {
             $ref: "#/$defs/AgentRunnerSnapshot",
           },
         },
+        byok_display_name: {
+          description:
+            "Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.",
+          type: "boolean",
+        },
       },
     },
     RunnerHerdrEvent: {

@@ -995,6 +995,17 @@ func (d *Daemon) WindowsGitBashReport() *bool {
 	return &enabled
 }
 
+// ByokDisplayNameReport returns true once the connected Agent Service declares
+// the byok_display_name welcome feature so the service knows this Daemon
+// accepts optional BYOK display_name fields without relying on release versions.
+func (d *Daemon) ByokDisplayNameReport() *bool {
+	if !d.byokDisplayName.Load() {
+		return nil
+	}
+	enabled := true
+	return &enabled
+}
+
 // Run loads or creates the Daemon Identity and keeps the Gateway stream
 // connected until ctx ends or a terminal configuration error stops redials.
 func (d *Daemon) Run(ctx context.Context) error {

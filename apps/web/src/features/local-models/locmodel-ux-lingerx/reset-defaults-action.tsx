@@ -143,9 +143,12 @@ export function ResetDefaultsActionButton({
         return;
       }
       showToast({
-        message:
-          result.restarted || result.restoredCount > 0
-            ? t(ux.resetDefaultsSuccessRestartedToast, {
+        message: result.restarted
+          ? t(ux.resetDefaultsSuccessRestartedToast, {
+              count: result.restoredCount,
+            })
+          : result.restoredCount > 0
+            ? t(ux.resetDefaultsSuccessHotRestoredToast, {
                 count: result.restoredCount,
               })
             : t(ux.resetDefaultsSuccessToast),
