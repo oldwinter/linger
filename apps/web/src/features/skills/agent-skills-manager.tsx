@@ -46,6 +46,11 @@ import {
 } from "./local-skills-panel";
 import { SkillContentViewer } from "./skill-content-viewer";
 import {
+  isSkillFilterActive,
+  matchesSkillFilter,
+  parseSkillFilterQuery,
+} from "./skill-filter";
+import {
   formatLocalSkillRuntimeLabel,
   isLocalSkillRuntime,
 } from "./skill-frontmatter";
@@ -355,80 +360,87 @@ export function AgentSkillsManager({
     [explicitIds, latestManifestBySkillId],
   );
 
-  const filteredLibrarySkills = useMemo(() => {
-    const normalized = librarySearchQuery.trim().toLocaleLowerCase();
-    if (!normalized) return bindableLibrarySkills;
-    return bindableLibrarySkills.filter((manifest) =>
-      [
-        manifest.package_name,
-        manifest.name,
-        manifest.description,
-        manifest.access_scope,
-      ]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(normalized),
-    );
-  }, [bindableLibrarySkills, librarySearchQuery]);
+  const parsedLibraryFilter = useMemo(
+    () => parseSkillFilterQuery(librarySearchQuery),
+    [librarySearchQuery],
+  );
 
-  const normalizedFilter = filterQuery.trim().toLocaleLowerCase();
-  const isFiltering = normalizedFilter.length > 0;
+  const filteredLibrarySkills = useMemo(() => {
+    if (!isSkillFilterActive(parsedLibraryFilter)) return bindableLibrarySkills;
+    return bindableLibrarySkills.filter((manifest) =>
+      matchesSkillFilter(parsedLibraryFilter, {
+        fields: [manifest.name, manifest.description, manifest.access_scope],
+        slashNames: [manifest.package_name || manifest.name],
+      }),
+    );
+  }, [bindableLibrarySkills, parsedLibraryFilter]);
+
+  const parsedFilter = useMemo(
+    () => parseSkillFilterQuery(filterQuery),
+    [filterQuery],
+  );
+  const isFiltering = isSkillFilterActive(parsedFilter);
 
   const filteredCustomBindings = useMemo(() => {
-    if (!normalizedFilter) return explicitBindings;
+    if (!isFiltering) return explicitBindings;
     return explicitBindings.filter((binding) => {
       const skillId = binding.skill.skill_id;
       const version = binding.skill.manifest_version;
       const manifest = manifestsBySkillVersion.get(
         `${skillId}\u0000${version}`,
       );
-      const haystack = [
-        manifest?.package_name ?? "",
-        manifest?.name ?? "",
-        namesBySkillId.get(skillId) ?? "",
-        manifest?.description ?? "",
-        manifest?.access_scope ?? "",
-        skillId,
-      ]
-        .join(" ")
-        .toLocaleLowerCase();
-      return haystack.includes(normalizedFilter);
+      const displayName =
+        manifest?.package_name ??
+        manifest?.name ??
+        namesBySkillId.get(skillId) ??
+        skillId;
+      return matchesSkillFilter(parsedFilter, {
+        fields: [
+          manifest?.package_name,
+          manifest?.name,
+          namesBySkillId.get(skillId),
+          manifest?.description,
+          manifest?.access_scope,
+          skillId,
+        ],
+        slashNames: [displayName],
+      });
     });
   }, [
     explicitBindings,
+    isFiltering,
     manifestsBySkillVersion,
     namesBySkillId,
-    normalizedFilter,
+    parsedFilter,
   ]);
 
   const filteredDefaultSkills = useMemo(() => {
-    if (!normalizedFilter) return defaultSkills;
+    if (!isFiltering) return defaultSkills;
     return defaultSkills.filter((skill) =>
-      [skill.name, skill.description ?? "", skill.skill_id]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(normalizedFilter),
+      matchesSkillFilter(parsedFilter, {
+        fields: [skill.description, skill.skill_id],
+        slashNames: [skill.name],
+      }),
     );
-  }, [defaultSkills, normalizedFilter]);
+  }, [defaultSkills, isFiltering, parsedFilter]);
 
   const matchingLocalCount = useMemo(() => {
-    if (!normalizedFilter) return localScannedItems.length;
+    if (!isFiltering) return localScannedItems.length;
     const runtimeLabel = localPlacement
       ? formatLocalSkillRuntimeLabel(localPlacement.runtimeType)
       : "";
     return localScannedItems.filter((candidate) =>
-      [
-        candidate.name,
-        candidate.description,
-        candidate.native_source ?? "",
-        localPlacement?.runtimeType ?? "",
-        runtimeLabel,
-      ]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(normalizedFilter),
+      matchesSkillFilter(parsedFilter, {
+        fields: [
+          candidate.description,
+          candidate.native_source,
+          localPlacement?.runtimeType,
+          runtimeLabel,
+        ],
+        slashNames: [candidate.name],
+      }),
     ).length;
-  }, [localPlacement, localScannedItems, normalizedFilter]);
+  }, [isFiltering, localPlacement, localScannedItems, parsedFilter]);
 
   const builtinDomainSummary = useMemo(
     () => summarizeBuiltinDomains(defaultSkills, t),
