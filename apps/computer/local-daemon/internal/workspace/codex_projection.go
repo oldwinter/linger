@@ -64,12 +64,15 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	}
 	config, err := readProjectionSource(filepath.Join(opts.SharedHome, "config.toml"))
 	if err != nil {
+		if isPermissionError(err) {
+			return CodexProjection{}, ErrCodexConfigUnreadable
+		}
 		return CodexProjection{}, err
 	}
 	settings := make(map[string]any)
 	if len(config) != 0 {
 		if err := toml.Unmarshal(config, &settings); err != nil {
-			return CodexProjection{}, fmt.Errorf("parse Codex configuration: %w", err)
+			return CodexProjection{}, ErrCodexConfigUnreadable
 		}
 	}
 	stripCodexUserKeys(settings)
@@ -384,7 +387,7 @@ func sanitizeCodexSkillSyncError(err error) error {
 	case errors.Is(err, ErrCodexConfigUnreadable):
 		return ErrCodexConfigUnreadable
 	default:
-		return err
+		return stripPathError(err)
 	}
 }
 
@@ -535,12 +538,12 @@ func readProjectionSource(path string) ([]byte, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read Codex projection source %s: %w", filepath.Base(path), err)
+		return nil, fmt.Errorf("read Codex projection source %s: %w", filepath.Base(path), stripPathError(err))
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	const limit = 32 << 20
 	if !info.Mode().IsRegular() || info.Size() > limit {
@@ -548,7 +551,7 @@ func readProjectionSource(path string) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	if len(data) > limit {
 		return nil, errors.New("Codex projection source exceeds 32 MiB")
