@@ -3748,3 +3748,143 @@ describe("Round 7 blind-review regressions (nested footnotes & iterative autolin
     ]);
   });
 });
+
+describe("Round 8 blind-review regression (Unicode whitespace footnote identifiers)", () => {
+  it("preserves U+3000 and U+00A0 footnote identifiers across MessageMarkdown, local POST, and system speech", async () => {
+    const renderAgentMarkdown = (body: string) =>
+      render(
+        <MemoryRouter>
+          <MessageMarkdown authorKind="agent" body={body} />
+        </MemoryRouter>,
+      );
+
+    const cases = [
+      {
+        label: "top-level U+3000",
+        markdown: "Intro[^a]\n\n[^a\u3000]: Hidden\n\n[^a]: Visible",
+      },
+      {
+        label: "top-level U+00A0",
+        markdown: "Intro[^a]\n\n[^a\u00a0]: Hidden\n\n[^a]: Visible",
+      },
+      {
+        label: "nested U+3000 before nested [^a]",
+        markdown: [
+          "Intro[^a]",
+          "",
+          "[^x]: unused",
+          "",
+          "    [^a\u3000]: Hidden",
+          "",
+          "    [^a]: Visible",
+        ].join("\n"),
+      },
+      {
+        label: "nested U+00A0 before top-level [^a]",
+        markdown: [
+          "Intro[^a]",
+          "",
+          "[^x]: unused",
+          "",
+          "    [^a\u00a0]: Hidden",
+          "",
+          "[^a]: Visible",
+        ].join("\n"),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const view = renderAgentMarkdown(testCase.markdown);
+      expect(view.container.textContent, testCase.label).toContain("Visible");
+      expect(view.container.textContent, testCase.label).not.toContain(
+        "Hidden",
+      );
+      expect(view.container.textContent, testCase.label).not.toContain(
+        "unused",
+      );
+      const cleaned = cleanMarkdownForReadAloud(testCase.markdown);
+      expect(cleaned.text, testCase.label).toBe("Intro Visible");
+      expect(cleaned.text, testCase.label).not.toContain("Hidden");
+      view.unmount();
+    }
+
+    // Referencing the U+3000 identifier itself still resolves its own definition.
+    const ideographicRef =
+      "Intro[^a\u3000]\n\n[^a]: Other\n\n[^a\u3000]: Ideographic";
+    const viewIdeo = renderAgentMarkdown(ideographicRef);
+    expect(viewIdeo.container.textContent).toContain("Ideographic");
+    expect(viewIdeo.container.textContent).not.toContain("Other");
+    expect(cleanMarkdownForReadAloud(ideographicRef).text).toBe(
+      "Intro Ideographic",
+    );
+    viewIdeo.unmount();
+
+    // Verify BOTH local synthesis POST and system speech playback paths speak
+    // strictly `"Intro Visible"` (never `"Hidden"`) for U+3000, U+00A0, and nested cases.
+    const speech = installFakeSpeechSynthesis([
+      makeFakeVoice({ lang: "en-US", localService: true, name: "Samantha" }),
+    ]);
+    const audio = installFakeAudio();
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const testCase = cases[i]!;
+
+      // 1. Local TTS POST path
+      const synthesizedTexts: string[] = [];
+      const { client: localClient } = makeMockClient({
+        onSynthesize: (body) => {
+          synthesizedTexts.push(body.input);
+          return Promise.resolve(makeSynthesizeResponse());
+        },
+        voiceSettings: { tts_engine: "local", tts_volume: 100 },
+      });
+      const localToken = beginReadAloudSession({
+        messageId: `msg-r8-local-${i}`,
+        previewText: testCase.label,
+        roomId: "room-r8",
+        tenantId: `tenant-r8-local-${i}`,
+      });
+      const localRun = runReadAloudSession(localToken, {
+        client: localClient,
+        messageId: `msg-r8-local-${i}`,
+        rawText: testCase.markdown,
+        roomId: "room-r8",
+        tenantId: `tenant-r8-local-${i}`,
+      });
+      await waitFor(() => expect(audio.instances).toHaveLength(i + 1));
+      expect(synthesizedTexts, `local POST (${testCase.label})`).toEqual([
+        "Intro Visible",
+      ]);
+      audio.instances[i]!.onended?.();
+      await localRun;
+
+      // 2. System speechSynthesis path
+      const spokenBefore = speech.spoken.length;
+      const { client: systemClient } = makeMockClient({
+        voiceSettings: { tts_engine: "system", tts_volume: 100 },
+      });
+      const systemToken = beginReadAloudSession({
+        messageId: `msg-r8-system-${i}`,
+        previewText: testCase.label,
+        roomId: "room-r8",
+        tenantId: `tenant-r8-system-${i}`,
+      });
+      const systemRun = runReadAloudSession(systemToken, {
+        client: systemClient,
+        messageId: `msg-r8-system-${i}`,
+        rawText: testCase.markdown,
+        roomId: "room-r8",
+        tenantId: `tenant-r8-system-${i}`,
+      });
+      await waitFor(() =>
+        expect(speech.spoken.length).toBeGreaterThan(spokenBefore),
+      );
+      const spokenChunk = speech.spoken[spokenBefore]!;
+      expect(spokenChunk.text, `system speak (${testCase.label})`).toBe(
+        "Intro Visible",
+      );
+      spokenChunk.onend?.();
+      await systemRun;
+    }
+  });
+});

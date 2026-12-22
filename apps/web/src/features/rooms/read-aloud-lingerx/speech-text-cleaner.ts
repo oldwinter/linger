@@ -179,8 +179,12 @@ function isRawMailtoAutolink(node: MdastNode): boolean {
 
 function normalizeFootnoteId(identifier: string | null | undefined): string {
   // Match `mdast-util-to-hast`'s `String(node.identifier).toUpperCase()` key
-  // normalization so Unicode case-folding stays 1:1 with MessageMarkdown.
-  return typeof identifier === "string" ? identifier.trim().toUpperCase() : "";
+  // normalization verbatim (without `.trim()`, because JS `.trim()` strips
+  // Unicode whitespace like U+3000 / U+00A0 that CommonMark preserves as
+  // distinct footnote identifier characters).
+  return typeof identifier === "string" && identifier.length > 0
+    ? identifier.toUpperCase()
+    : "";
 }
 
 /**
