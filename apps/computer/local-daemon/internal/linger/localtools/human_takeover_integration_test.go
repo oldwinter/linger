@@ -21,6 +21,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 type noopTestMonitor struct{}
@@ -3415,6 +3417,336 @@ func TestRoundNineTakeoverOverlapAndStaleFrameOwnership(t *testing.T) {
 					t.Fatalf("stale earlier handback frame overwrote session view: before=%s/%s/%s(seq=%d) after=%s/%s/%s(seq=%d)",
 						before.State, before.Domain, before.PageTitle, before.FrameSeq,
 						after.State, after.Domain, after.PageTitle, after.FrameSeq)
+				}
+			})
+		}
+	}
+}
+
+func TestRoundTenPreflightErrorPreservesTakeoverAndHandback(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"direct", "rpc"} {
+		for _, mode := range []string{"packDuring", "packAfter", "airgapDuring", "airgapAfter", "packForHandleDuring"} {
+			t.Run(path+"_"+mode, func(t *testing.T) {
+				if strings.HasPrefix(mode, "airgap") {
+					prev := airgap.Enabled()
+					_, _ = airgap.SetEnabled(true, "test", false)
+					t.Cleanup(func() {
+						_, _ = airgap.SetEnabled(prev, "test", false)
+						networkactivity.Device.Clear("")
+					})
+					networkactivity.Device.Clear("")
+				}
+
+				entry := filepath.Join(t.TempDir(), "mock-cli.js")
+				if writeErr := os.WriteFile(entry, []byte("// mock"), 0o600); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				m := laneManager(t, t.TempDir())
+				m.options = Options{NodePath: executable, PlaywrightEntry: entry, StateDirectory: t.TempDir()}
+				hub := newOpenKitchenHub(m)
+				m.openKitchen = hub
+				defer hub.Close()
+				h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+					Monitor:               noopTestMonitor{},
+					CountdownTickInterval: -1,
+					OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+				})
+				defer h.Close()
+				m.humanTakeover = h
+
+				op := agentBrowserOp(t, m, "demo")
+				op.identity.OperationID = "same"
+				op.spec.ScopeID = "A"
+				op.openKitchenGate = newPauseGate(10 * time.Second)
+				defer op.openKitchenGate.Close()
+				defer op.releaseHumanTakeover()
+				op.nativeBrowser.endpoint = "mock-local"
+				m.operations[op] = true
+				hub.SetAutoPause(true)
+
+				ctx, cancel := context.WithTimeout(op.ctx, 15*time.Second)
+				defer cancel()
+
+				call := op.wrap(op.browserCall)
+				if path == "rpc" {
+					srv, srvErr := openToolServerWithOptions(
+						ctx,
+						op.identity,
+						[]tool{{Name: "browser_navigate"}, {Name: "browser_take_screenshot"}, {Name: "browser_snapshot"}},
+						call,
+						mcpproxy.LocalToolTimeout,
+						op.openKitchenGate,
+						nil,
+					)
+					if srvErr != nil {
+						t.Fatal(srvErr)
+					}
+					defer srv.server.Close()
+					var requests atomic.Uint64
+					call = func(c context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+						client := &uiExecution{sequence: requests.Add(1)}
+						raw, rpcErr := client.rpc(c, mcpproxy.ToolEndpoint{Name: "browser", URL: srv.url}, "tools/call", map[string]any{"name": name, "arguments": args})
+						if rpcErr == nil {
+							var msg struct {
+								IsError bool `json:"isError"`
+							}
+							if json.Unmarshal(raw, &msg) != nil || msg.IsError {
+								return nil, fmt.Errorf("tool error: %s", raw)
+							}
+						}
+						return raw, rpcErr
+					}
+				}
+
+				post := func(action, tag string) int {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequestWithContext(context.WithValue(ctx, roundNineCtxTag{}, tag), http.MethodPost, "/open-kitchen/sessions/same/takeover/"+action, nil)
+					m.OpenKitchenHTTPHandler().ServeHTTP(w, req)
+					return w.Code
+				}
+				view := func() OpenKitchenSessionView { return hub.Snapshot(true, 0).Sessions[0] }
+				gate := op.openKitchenGate
+
+				initialURL := "https://old.invalid/page"
+				if strings.HasPrefix(mode, "airgap") {
+					initialURL = "http://127.0.0.1:4173/local"
+				}
+				entered, release := make(chan struct{}), make(chan struct{})
+				front, leave := make(chan struct{}), make(chan struct{})
+				hub.bringFrontFn = func(c context.Context, _ string, _ string) error {
+					if c.Value(roundNineCtxTag{}) == "slowStart" {
+						close(front)
+						select {
+						case <-leave:
+						case <-c.Done():
+							return c.Err()
+						}
+					}
+					return nil
+				}
+				hub.captureFrameFn = func(c context.Context, _ string) (*openKitchenCapturedFrame, error) {
+					f := &openKitchenCapturedFrame{Width: 200, Height: 100, Title: "current", URL: initialURL}
+					switch c.Value(roundNineCtxTag{}) {
+					case "slowResume":
+						f.Title = "old"
+						close(entered)
+						select {
+						case <-release:
+						case <-c.Done():
+							return nil, c.Err()
+						}
+					case "new":
+						if !strings.HasPrefix(mode, "airgap") {
+							f.URL = "https://fresh.invalid/page"
+						}
+					}
+					return f, nil
+				}
+
+				if _, navErr := call(ctx, "browser_navigate", json.RawMessage(fmt.Sprintf(`{"url":%q}`, initialURL))); navErr != nil {
+					t.Fatal(navErr)
+				}
+				if view().State != OpenKitchenStateBrowsing || gate.IsPaused() {
+					t.Fatalf("unexpected initial state=%s paused=%v", view().State, gate.IsPaused())
+				}
+
+				switch mode {
+				case "packAfter":
+					if post("start", "first") != http.StatusOK || post("resume", "new") != http.StatusOK || gate.IsPaused() {
+						t.Fatal("clean handback failed")
+					}
+					if renErr := os.Rename(entry, entry+".off"); renErr != nil {
+						t.Fatal(renErr)
+					}
+					if _, stepErr := call(ctx, "browser_take_screenshot", json.RawMessage(`{}`)); stepErr == nil || view().State != OpenKitchenStatePackRequired {
+						t.Fatalf("expected pack_required after clean handback, err=%v state=%s", stepErr, view().State)
+					}
+					if renErr := os.Rename(entry+".off", entry); renErr != nil {
+						t.Fatal(renErr)
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing || gate.IsPaused() || gate.waiters.Load() != 0 {
+						t.Fatalf("packAfter recovery failed: err=%v state=%s paused=%v waiters=%d", snapErr, view().State, gate.IsPaused(), gate.waiters.Load())
+					}
+
+				case "airgapAfter":
+					if post("start", "first") != http.StatusOK || post("resume", "new") != http.StatusOK || gate.IsPaused() {
+						t.Fatal("clean handback failed")
+					}
+					if _, blockErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://external.invalid/leak"}`)); blockErr == nil || view().State != OpenKitchenStateAirgapBlocked {
+						t.Fatalf("expected airgap_blocked after clean handback, err=%v state=%s", blockErr, view().State)
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing || gate.IsPaused() || gate.waiters.Load() != 0 {
+						t.Fatalf("airgapAfter recovery failed: err=%v state=%s paused=%v waiters=%d", snapErr, view().State, gate.IsPaused(), gate.waiters.Load())
+					}
+
+				case "packDuring":
+					revBefore := gate.Revision()
+					startDone, resumeDone, stepDone := make(chan int, 1), make(chan int, 1), make(chan error, 1)
+					changes, unsub := hub.Subscribe()
+					defer unsub()
+					op.vaultScreenGuardMu.Lock()
+					locked := true
+					defer func() {
+						if locked {
+							op.vaultScreenGuardMu.Unlock()
+						}
+					}()
+					go func() {
+						_, stepErr := call(ctx, "browser_take_screenshot", json.RawMessage(`{}`))
+						stepDone <- stepErr
+					}()
+					for {
+						b := make([]byte, 512*1024)
+						n := runtime.Stack(b, true)
+						if strings.Contains(string(b[:n]), "(*operation).isVaultScreenshotSuppressed(") {
+							break
+						}
+						select {
+						case <-ctx.Done():
+							t.Fatal("timed out waiting for screenshot preflight")
+						case <-time.After(time.Millisecond):
+						}
+					}
+					go func() { startDone <- post("start", "slowStart") }()
+					select {
+					case <-front:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for slowStart")
+					}
+					go func() { resumeDone <- post("resume", "slowResume") }()
+					for waiting := true; waiting; {
+						select {
+						case s := <-changes:
+							waiting = len(s.Sessions) == 0 || s.Sessions[0].State != OpenKitchenStateResuming
+						case <-ctx.Done():
+							t.Fatal("timed out waiting for resuming state")
+						}
+					}
+					if !gate.IsPaused() {
+						t.Fatal("gate unexpectedly open before handback")
+					}
+					if renErr := os.Rename(entry, entry+".off"); renErr != nil {
+						t.Fatal(renErr)
+					}
+					op.vaultScreenGuardMu.Unlock()
+					locked = false
+
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for slowResume capture")
+					}
+					close(leave)
+					if code := <-startDone; code != http.StatusOK {
+						t.Fatalf("slowStart returned %d", code)
+					}
+
+					done := false
+					for !done && gate.waiters.Load() == 0 {
+						select {
+						case stepErr := <-stepDone:
+							if stepErr == nil {
+								t.Fatal("unexpected screenshot success with pack absent")
+							}
+							done = true
+						case <-ctx.Done():
+							t.Fatal("timed out waiting for pack preflight error or gate park")
+						case <-time.After(time.Millisecond):
+						}
+					}
+					if renErr := os.Rename(entry+".off", entry); renErr != nil {
+						t.Fatal(renErr)
+					}
+					if !m.HasManagedBrowserTools() {
+						t.Fatal("managed browser tools missing after restore")
+					}
+					if got := view().State; got != OpenKitchenStateResuming || !gate.IsPaused() {
+						t.Fatalf("preflight pack failure corrupted in-flight handback: state=%s paused=%v", got, gate.IsPaused())
+					}
+
+					close(release)
+					if code := <-resumeDone; code != http.StatusOK {
+						t.Fatalf("slowResume returned %d", code)
+					}
+					if !done {
+						select {
+						case <-stepDone:
+						case <-time.After(time.Second):
+							t.Fatal("deferred screenshot stuck after handback")
+						}
+					}
+					if gate.IsPaused() || gate.Revision() != revBefore+1 {
+						t.Fatalf("handback failed to release gate cleanly: paused=%v rev=%d wantRev=%d", gate.IsPaused(), gate.Revision(), revBefore+1)
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing || gate.IsPaused() || gate.waiters.Load() != 0 {
+						t.Fatalf("post-handback browser_snapshot failed: err=%v state=%s paused=%v waiters=%d", snapErr, view().State, gate.IsPaused(), gate.waiters.Load())
+					}
+
+				case "airgapDuring":
+					revBefore := gate.Revision()
+					if post("start", "first") != http.StatusOK || !gate.IsPaused() {
+						t.Fatal("takeover start failed")
+					}
+					resumeDone := make(chan int, 1)
+					go func() { resumeDone <- post("resume", "slowResume") }()
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for slowResume capture")
+					}
+					if blockErr := op.checkBrowserAirgap("browser_navigate", json.RawMessage(`{"url":"https://external.invalid/leak"}`)); !errors.Is(blockErr, ErrBrowserAirgapBlocked) {
+						t.Fatalf("expected ErrBrowserAirgapBlocked, got %v", blockErr)
+					}
+					if got := view().State; got != OpenKitchenStateResuming || !gate.IsPaused() {
+						t.Fatalf("airgap preflight error corrupted in-flight handback: state=%s paused=%v", got, gate.IsPaused())
+					}
+					close(release)
+					if code := <-resumeDone; code != http.StatusOK {
+						t.Fatalf("slowResume returned %d", code)
+					}
+					if gate.IsPaused() || gate.Revision() != revBefore+1 {
+						t.Fatalf("handback failed to release gate after airgapDuring: paused=%v rev=%d wantRev=%d", gate.IsPaused(), gate.Revision(), revBefore+1)
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing || gate.IsPaused() || gate.waiters.Load() != 0 {
+						t.Fatalf("post-handback loopback snapshot failed: err=%v state=%s paused=%v waiters=%d", snapErr, view().State, gate.IsPaused(), gate.waiters.Load())
+					}
+
+				case "packForHandleDuring":
+					revBefore := gate.Revision()
+					preTakeoverHandle := hub.RecordStepStart(op, "browser_snapshot", json.RawMessage(`{}`))
+					if post("start", "first") != http.StatusOK || !gate.IsPaused() {
+						t.Fatal("takeover start failed")
+					}
+					resumeDone := make(chan int, 1)
+					go func() { resumeDone <- post("resume", "slowResume") }()
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for slowResume capture")
+					}
+					hub.RecordPackRequiredForHandle(preTakeoverHandle)
+					if got := view().State; got != OpenKitchenStateResuming || !gate.IsPaused() {
+						t.Fatalf("RecordPackRequiredForHandle corrupted in-flight handback: state=%s paused=%v", got, gate.IsPaused())
+					}
+					close(release)
+					if code := <-resumeDone; code != http.StatusOK {
+						t.Fatalf("slowResume returned %d", code)
+					}
+					if gate.IsPaused() || gate.Revision() != revBefore+1 {
+						t.Fatalf("handback failed to release gate after packForHandleDuring: paused=%v rev=%d wantRev=%d", gate.IsPaused(), gate.Revision(), revBefore+1)
+					}
+					// Stale pre-takeover handle must also stay ignored after handback opens the gate.
+					hub.RecordPackRequiredForHandle(preTakeoverHandle)
+					if got := view().State; got != OpenKitchenStateResuming {
+						t.Fatalf("stale pre-takeover handle corrupted post-handback state: got %s, want resuming", got)
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing || gate.IsPaused() || gate.waiters.Load() != 0 {
+						t.Fatalf("post-handback snapshot failed: err=%v state=%s paused=%v waiters=%d", snapErr, view().State, gate.IsPaused(), gate.waiters.Load())
+					}
 				}
 			})
 		}

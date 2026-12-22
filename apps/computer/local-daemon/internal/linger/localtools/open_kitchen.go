@@ -104,39 +104,40 @@ const (
 )
 
 type openKitchenSessionRecord struct {
-	sessionID       string
-	op              *operation
-	leaseToken      uint64
-	ownerRegSeq     uint64
-	stepSeq         uint64
-	takeoverSeq     uint64
-	agentID         string
-	roomID          string
-	runRef          string
-	taskID          string
-	state           OpenKitchenState
-	pageTitle       string
-	displayURL      string
-	domain          string
-	stepKind        string
-	stepSummary     string
-	cursor          *OpenKitchenCursor
-	blocker         *OpenKitchenBlocker
-	frameSeq        uint64
-	frameDataURL    string
-	frameWidth      int
-	frameHeight     int
-	lastFrameAt     time.Time
-	watching        bool
-	watchUntil      time.Time
-	isolated        bool
-	errorMessage    string
-	takeoverCount   int
-	updatedAt       time.Time
-	endedAt         time.Time
-	browserEndpoint string
-	browserProfile  string
-	stoppedByUser   bool
+	sessionID        string
+	op               *operation
+	leaseToken       uint64
+	ownerRegSeq      uint64
+	stepSeq          uint64
+	takeoverSeq      uint64
+	agentID          string
+	roomID           string
+	runRef           string
+	taskID           string
+	state            OpenKitchenState
+	pageTitle        string
+	displayURL       string
+	domain           string
+	stepKind         string
+	stepSummary      string
+	cursor           *OpenKitchenCursor
+	blocker          *OpenKitchenBlocker
+	frameSeq         uint64
+	frameDataURL     string
+	frameWidth       int
+	frameHeight      int
+	lastFrameAt      time.Time
+	watching         bool
+	watchUntil       time.Time
+	isolated         bool
+	errorMessage     string
+	takeoverCount    int
+	updatedAt        time.Time
+	endedAt          time.Time
+	browserEndpoint  string
+	browserProfile   string
+	stoppedByUser    bool
+	handbackInFlight bool
 }
 
 type openKitchenHub struct {
@@ -280,6 +281,7 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 			}
 			if !isLoopbackOrLocalBrowserURL(rec.displayURL) {
 				rec.state = OpenKitchenStateAirgapBlocked
+				rec.handbackInFlight = false
 				rec.blocker = nil
 				rec.watching = false
 				rec.watchUntil = time.Time{}
@@ -790,7 +792,7 @@ func (h *openKitchenHub) recordStepStartLocked(op *operation, toolName string, a
 	gatePaused := op.openKitchenGate != nil && op.openKitchenGate.IsPaused()
 	if rec.state != OpenKitchenStateNeedsTakeover &&
 		rec.state != OpenKitchenStateUserTakingOver &&
-		!(rec.state == OpenKitchenStateResuming && gatePaused) &&
+		!(rec.state == OpenKitchenStateResuming && (gatePaused || rec.handbackInFlight)) &&
 		!rec.stoppedByUser {
 		rec.state = OpenKitchenStateBrowsing
 	}
@@ -858,18 +860,55 @@ func (h *openKitchenHub) TryRecordStepStart(op *operation, toolName string, args
 	return handle, false
 }
 
+// preservesActiveTakeoverOrPausedGateLocked reports whether rec or op is
+// currently in an active takeover/blocker state or an in-flight handback with a
+// paused gate, so preflight/error state writers (pack_required, airgap_blocked)
+// must not overwrite rec.state and strand ResumeTakeover's completion guard.
+func preservesActiveTakeoverOrPausedGateLocked(rec *openKitchenSessionRecord, op *operation) bool {
+	if op != nil && op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+		return true
+	}
+	if rec == nil {
+		return false
+	}
+	if rec.op != nil && rec.op.openKitchenGate != nil && rec.op.openKitchenGate.IsPaused() {
+		return true
+	}
+	if rec.state == OpenKitchenStateNeedsTakeover || rec.state == OpenKitchenStateUserTakingOver {
+		return true
+	}
+	return rec.state == OpenKitchenStateResuming && rec.handbackInFlight
+}
+
+func (h *openKitchenHub) sameOwnerMatchesLeaseLocked(rec *openKitchenSessionRecord, op *operation) bool {
+	if rec == nil || op == nil || rec.op != op {
+		return false
+	}
+	opToken := op.humanTakeoverLeaseToken()
+	return rec.leaseToken == 0 || opToken == 0 || rec.leaseToken == opToken
+}
+
 func (h *openKitchenHub) RecordAirgapBlocked(op *operation, rawURL string) {
 	if h == nil || op == nil {
 		return
 	}
 	displayURL, domain := SanitizeOpenKitchenDisplayURL(rawURL)
+	id := sessionIDForOp(op)
 	h.mu.Lock()
-	if h.closed || h.hasDistinctLiveOwnerLocked(sessionIDForOp(op), op) {
+	if h.closed || h.hasDistinctLiveOwnerLocked(id, op) {
+		h.mu.Unlock()
+		return
+	}
+	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+		h.mu.Unlock()
+		return
+	}
+	if existing := h.sessions[id]; h.sameOwnerMatchesLeaseLocked(existing, op) && preservesActiveTakeoverOrPausedGateLocked(existing, op) {
 		h.mu.Unlock()
 		return
 	}
 	rec := h.ensureSessionLocked(op)
-	if rec == nil {
+	if rec == nil || preservesActiveTakeoverOrPausedGateLocked(rec, op) {
 		h.mu.Unlock()
 		return
 	}
@@ -894,13 +933,22 @@ func (h *openKitchenHub) RecordPackRequired(op *operation) {
 	if h == nil || op == nil {
 		return
 	}
+	id := sessionIDForOp(op)
 	h.mu.Lock()
-	if h.closed || h.hasDistinctLiveOwnerLocked(sessionIDForOp(op), op) {
+	if h.closed || h.hasDistinctLiveOwnerLocked(id, op) {
+		h.mu.Unlock()
+		return
+	}
+	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+		h.mu.Unlock()
+		return
+	}
+	if existing := h.sessions[id]; h.sameOwnerMatchesLeaseLocked(existing, op) && preservesActiveTakeoverOrPausedGateLocked(existing, op) {
 		h.mu.Unlock()
 		return
 	}
 	rec := h.ensureSessionLocked(op)
-	if rec == nil {
+	if rec == nil || preservesActiveTakeoverOrPausedGateLocked(rec, op) {
 		h.mu.Unlock()
 		return
 	}
@@ -916,7 +964,7 @@ func (h *openKitchenHub) RecordPackRequired(op *operation) {
 
 // RecordPackRequiredForHandle transitions ONLY the exact active record created
 // at RecordStepStart to pack_required; late failures from a superseded or
-// evicted step are silently dropped.
+// evicted step, or failures overlapping an active takeover/handback, are dropped.
 func (h *openKitchenHub) RecordPackRequiredForHandle(handle openKitchenStepHandle) {
 	if h == nil || handle.rec == nil || handle.op == nil {
 		return
@@ -927,6 +975,10 @@ func (h *openKitchenHub) RecordPackRequiredForHandle(handle openKitchenStepHandl
 		return
 	}
 	rec := handle.rec
+	if rec.takeoverSeq != handle.initialTakeoverSeq || preservesActiveTakeoverOrPausedGateLocked(rec, handle.op) {
+		h.mu.Unlock()
+		return
+	}
 	rec.state = OpenKitchenStatePackRequired
 	rec.stepKind = "stopped"
 	rec.stepSummary = "Install the optional browser pack to watch live"
@@ -1183,6 +1235,12 @@ func (h *openKitchenHub) EnterNeedsTakeover(ctx context.Context, op *operation, 
 	)
 	h.mu.Lock()
 	if h.closed || h.hasDistinctLiveOwnerLocked(sessionID, op) {
+		h.mu.Unlock()
+		return
+	}
+	if existing := h.sessions[sessionID]; h.sameOwnerMatchesLeaseLocked(existing, op) &&
+		(existing.state == OpenKitchenStateUserTakingOver ||
+			(existing.state == OpenKitchenStateResuming && (existing.handbackInFlight || (op.openKitchenGate != nil && op.openKitchenGate.IsPaused())))) {
 		h.mu.Unlock()
 		return
 	}
@@ -1467,6 +1525,7 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 	endpoint = rec.browserEndpoint
 	profileDir = rec.browserProfile
 	rec.state = OpenKitchenStateUserTakingOver
+	rec.handbackInFlight = false
 	rec.takeoverSeq++
 	origStepSeq = rec.stepSeq
 	origTakeoverSeq = rec.takeoverSeq
@@ -1546,6 +1605,7 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 	op = rec.op
 	endpoint = rec.browserEndpoint
 	rec.state = OpenKitchenStateResuming
+	rec.handbackInFlight = true
 	rec.blocker = nil
 	rec.stepKind = "inspect"
 	rec.stepSummary = "Handing back to assistant and checking page state"
@@ -1568,17 +1628,18 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 			takeoverSeq: resumeTakeoverSeq,
 		})
 	}
-	if op != nil && op.openKitchenGate != nil {
-		h.mu.Lock()
-		if !h.closed &&
-			h.sessions[resolvedID] == origRec &&
-			origRec.op == op &&
-			origRec.takeoverSeq == resumeTakeoverSeq &&
-			origRec.state == OpenKitchenStateResuming {
+	h.mu.Lock()
+	if !h.closed &&
+		h.sessions[resolvedID] == origRec &&
+		origRec.op == op &&
+		origRec.takeoverSeq == resumeTakeoverSeq &&
+		origRec.state == OpenKitchenStateResuming {
+		origRec.handbackInFlight = false
+		if op != nil && op.openKitchenGate != nil {
 			op.openKitchenGate.SetPaused(false)
 		}
-		h.mu.Unlock()
 	}
+	h.mu.Unlock()
 	return h.Snapshot(true, 0), nil
 }
 
@@ -1680,6 +1741,7 @@ func (h *openKitchenHub) markSessionStoppedLocked(rec *openKitchenSessionRecord,
 		}
 	}
 	rec.state = OpenKitchenStateStopped
+	rec.handbackInFlight = false
 	rec.blocker = nil
 	rec.watching = false
 	rec.watchUntil = time.Time{}
@@ -1947,6 +2009,7 @@ func (h *openKitchenHub) FinishOperation(op *operation) {
 		}
 	}
 	rec.blocker = nil
+	rec.handbackInFlight = false
 	rec.watching = false
 	rec.watchUntil = time.Time{}
 	rec.frameDataURL = ""
@@ -2350,7 +2413,10 @@ func (h *openKitchenHub) markBrowsingAfterResume(op *operation) {
 		return
 	}
 	h.mu.Lock()
-	if rec := h.lookupOwnedActiveSessionLocked(op); rec != nil {
+	if rec := h.lookupOwnedActiveSessionLocked(op); rec != nil &&
+		rec.state == OpenKitchenStateResuming &&
+		!rec.handbackInFlight &&
+		(op.openKitchenGate == nil || !op.openKitchenGate.IsPaused()) {
 		rec.state = OpenKitchenStateBrowsing
 		rec.blocker = nil
 		rec.stepKind = "inspect"
@@ -2368,6 +2434,7 @@ func (h *openKitchenHub) markBrowsingAfterResumeForHandle(handle openKitchenStep
 	h.mu.Lock()
 	if h.verifyStepHandleLocked(handle) &&
 		handle.rec.state == OpenKitchenStateResuming &&
+		!handle.rec.handbackInFlight &&
 		(handle.op.openKitchenGate == nil || !handle.op.openKitchenGate.IsPaused()) {
 		rec := handle.rec
 		rec.state = OpenKitchenStateBrowsing
