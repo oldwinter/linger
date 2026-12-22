@@ -22,9 +22,22 @@ const MAX_RUNTIME_UNAVAILABLE_READY_WAKES = 16;
 const ZERO_DELAY_RUNTIME_UNAVAILABLE_MAX_RETRIES = 8;
 
 export type RestartRestoreAdmission =
-  | { readonly status: "eligible"; readonly computerId?: string }
+  | {
+      readonly status: "eligible";
+      readonly computerId?: string;
+      readonly runtimeType?: string;
+    }
   | { readonly status: "ineligible" }
-  | { readonly status: "offline"; readonly computerId: string };
+  | {
+      readonly status: "offline";
+      readonly computerId: string;
+      readonly runtimeType?: string;
+    }
+  | {
+      readonly status: "runtime_unavailable";
+      readonly computerId: string;
+      readonly runtimeType?: string;
+    };
 
 export interface RestartRestoreDeps {
   /** Read-only TeamHub list of recently used Context keys, most recent first. */
@@ -47,7 +60,10 @@ export interface RestartRestoreDeps {
    */
   isIneligibleFailure?: (error: unknown) => boolean;
   subscribeLocalComputerReady(
-    listener: (computerId: string) => void,
+    listener: (
+      computerId: string,
+      readyRuntimeTypes?: readonly string[],
+    ) => void,
   ): () => void;
   logger: AgentLogger;
   signal: AbortSignal;
@@ -61,14 +77,24 @@ export interface RestartRestoreDeps {
 
 type AttemptOutcome =
   | { readonly status: "restored" | "skipped" | "failed" | "ineligible" }
-  | { readonly status: "offline"; readonly computerId: string };
+  | {
+      readonly status: "offline" | "runtime_unavailable";
+      readonly computerId: string;
+      readonly runtimeType?: string;
+    };
 
 type WaitResult = "timeout" | "woken" | "stopped";
 
 interface ActiveWait {
   readonly computerId?: string;
+  readonly runtimeType?: string;
   readonly wakeOnReady: boolean;
   finish(result: WaitResult): void;
+}
+
+interface ParkedRestoreCandidate {
+  readonly ref: Readonly<ExecutionContextRef>;
+  readonly runtimeType?: string;
 }
 
 /**
@@ -103,6 +129,7 @@ export const restoreRecentlyUsedContexts = async (
     skippedCount: 0,
     ineligibleCount: 0,
     offlineCount: 0,
+    runtimeUnavailableCount: 0,
     failedCount: 0,
   };
   const count = (status: AttemptOutcome["status"]) => {
@@ -110,6 +137,8 @@ export const restoreRecentlyUsedContexts = async (
     else if (status === "failed") counts.failedCount += 1;
     else if (status === "ineligible") counts.ineligibleCount += 1;
     else if (status === "offline") counts.offlineCount += 1;
+    else if (status === "runtime_unavailable")
+      counts.runtimeUnavailableCount += 1;
     else counts.skippedCount += 1;
   };
   const refs: Readonly<ExecutionContextRef>[] = [];
@@ -134,7 +163,7 @@ export const restoreRecentlyUsedContexts = async (
   const runtimeUnavailableMaxDelayMs =
     deps.runtimeUnavailableMaxDelayMs ??
     RESTART_RESTORE_RUNTIME_UNAVAILABLE_MAX_DELAY_MS;
-  const parked = new Map<string, Map<string, Readonly<ExecutionContextRef>>>();
+  const parked = new Map<string, Map<string, ParkedRestoreCandidate>>();
   const activeWaits = new Set<ActiveWait>();
   const readyEpochs = new Map<string, number>();
   let anyReadyEpoch = 0;
@@ -146,10 +175,14 @@ export const restoreRecentlyUsedContexts = async (
   let abortListening = false;
   let stopped = false;
 
-  const readyEpoch = (computerId?: string): number =>
-    computerId === undefined
-      ? anyReadyEpoch
-      : (readyEpochs.get(computerId) ?? 0);
+  const readyEpoch = (computerId?: string, runtimeType?: string): number => {
+    if (computerId === undefined) return anyReadyEpoch;
+    const computerEpoch = readyEpochs.get(computerId) ?? 0;
+    if (runtimeType === undefined) return computerEpoch;
+    return (
+      computerEpoch + (readyEpochs.get(`${computerId}\0${runtimeType}`) ?? 0)
+    );
+  };
 
   const releaseSubscription = () => {
     unsubscribe?.();
@@ -203,6 +236,7 @@ export const restoreRecentlyUsedContexts = async (
     waitMs: number,
     wakeOnReady: boolean,
     computerId?: string,
+    runtimeType?: string,
   ): Promise<WaitResult> => {
     if (stopped || signal.aborted) return Promise.resolve("stopped");
     if (wakeOnReady) ensureSubscription();
@@ -211,6 +245,7 @@ export const restoreRecentlyUsedContexts = async (
       let timer: ReturnType<typeof setTimeout> | undefined;
       const entry: ActiveWait = {
         ...(computerId === undefined ? {} : { computerId }),
+        ...(runtimeType === undefined ? {} : { runtimeType }),
         wakeOnReady,
         finish(result) {
           if (settled) return;
@@ -241,6 +276,7 @@ export const restoreRecentlyUsedContexts = async (
       for (;;) {
         if (stopped || signal.aborted) return { status: "skipped" };
         let computerId: string | undefined;
+        let runtimeType: string | undefined;
         let readyEpochBefore = anyReadyEpoch;
         // Hold a concurrency slot only during the admission + restore attempt,
         // never while sleeping for a retry, so slow-probing runtimes do not
@@ -263,12 +299,42 @@ export const restoreRecentlyUsedContexts = async (
               if (admission.status === "ineligible") {
                 return { done: true, outcome: { status: "ineligible" } };
               }
-              if (admission.status === "offline") {
+              if (
+                admission.status === "offline" ||
+                admission.status === "runtime_unavailable"
+              ) {
                 return { done: true, outcome: admission };
               }
               computerId = admission.computerId;
-              readyEpochBefore = readyEpoch(computerId);
+              runtimeType = admission.runtimeType;
+              readyEpochBefore = readyEpoch(computerId, runtimeType);
               const outcome = await deps.restore(ref);
+              if (outcome.status === "runtime_unavailable") {
+                // The target runtime degraded during claim; re-admit so the
+                // Context re-parks under its current placement instead of
+                // being permanently skipped.
+                const recheck = await deps.admit(ref);
+                if (
+                  recheck.status === "offline" ||
+                  recheck.status === "runtime_unavailable"
+                ) {
+                  return { done: true, outcome: recheck };
+                }
+                if (recheck.status === "ineligible") {
+                  return { done: true, outcome: { status: "ineligible" } };
+                }
+                if (computerId !== undefined) {
+                  return {
+                    done: true,
+                    outcome: {
+                      status: "runtime_unavailable",
+                      computerId,
+                      ...(runtimeType === undefined ? {} : { runtimeType }),
+                    },
+                  };
+                }
+                return { done: true, outcome: { status: "skipped" } };
+              }
               if (outcome.status !== "failed") {
                 return { done: true, outcome: { status: outcome.status } };
               }
@@ -300,7 +366,7 @@ export const restoreRecentlyUsedContexts = async (
           // was running; retry immediately without sleeping through a backoff.
           if (
             remainingGraceMs > 0 &&
-            readyEpoch(computerId) !== readyEpochBefore &&
+            readyEpoch(computerId, runtimeType) !== readyEpochBefore &&
             runtimeUnavailableWakeRetries < MAX_RUNTIME_UNAVAILABLE_READY_WAKES
           ) {
             runtimeUnavailableWakeRetries += 1;
@@ -324,6 +390,7 @@ export const restoreRecentlyUsedContexts = async (
               Math.min(backoffMs, remainingGraceMs),
               wakeOnReady,
               computerId,
+              runtimeType,
             );
             if (waitResult === "stopped") return { status: "skipped" };
             if (waitResult === "woken") {
@@ -361,6 +428,7 @@ export const restoreRecentlyUsedContexts = async (
   const park = (
     ref: Readonly<ExecutionContextRef>,
     computerId: string,
+    runtimeType?: string,
   ): void => {
     if (stopped || signal.aborted || performance.now() - startedAt >= windowMs)
       return;
@@ -369,41 +437,78 @@ export const restoreRecentlyUsedContexts = async (
       waiting = new Map();
       parked.set(computerId, waiting);
     }
-    waiting.set(encodeExecutionContextRef(ref), ref);
+    waiting.set(encodeExecutionContextRef(ref), {
+      ref,
+      ...(runtimeType === undefined ? {} : { runtimeType }),
+    });
     ensureSubscription();
   };
 
-  // Shared by the first pass and deferred restores: an offline outcome is parked again.
+  // Shared by the first pass and deferred restores: offline and runtime-unavailable
+  // outcomes park again until the matching Computer/Runtime becomes ready.
   const settle = (
     ref: Readonly<ExecutionContextRef>,
     outcome: AttemptOutcome,
   ): AttemptOutcome => {
-    if (outcome.status === "offline") park(ref, outcome.computerId);
+    if (
+      outcome.status === "offline" ||
+      outcome.status === "runtime_unavailable"
+    ) {
+      park(ref, outcome.computerId, outcome.runtimeType);
+    }
     releaseIfIdle();
     return outcome;
   };
 
-  function onComputerReady(computerId: string): void {
+  const runtimeMatchesReady = (
+    candidateRuntimeType: string | undefined,
+    readyRuntimeTypes: readonly string[] | undefined,
+  ): boolean =>
+    readyRuntimeTypes === undefined ||
+    candidateRuntimeType === undefined ||
+    readyRuntimeTypes.includes(candidateRuntimeType);
+
+  function onComputerReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly string[],
+  ): void {
     if (stopped || signal.aborted) return;
-    readyEpochs.set(computerId, (readyEpochs.get(computerId) ?? 0) + 1);
+    if (readyRuntimeTypes === undefined) {
+      readyEpochs.set(computerId, (readyEpochs.get(computerId) ?? 0) + 1);
+    } else {
+      for (const runtimeType of readyRuntimeTypes) {
+        const key = `${computerId}\0${runtimeType}`;
+        readyEpochs.set(key, (readyEpochs.get(key) ?? 0) + 1);
+      }
+    }
     anyReadyEpoch += 1;
     for (const wait of [...activeWaits]) {
       if (
         wait.wakeOnReady &&
-        (wait.computerId === undefined || wait.computerId === computerId)
+        (wait.computerId === undefined || wait.computerId === computerId) &&
+        runtimeMatchesReady(wait.runtimeType, readyRuntimeTypes)
       ) {
         wait.finish("woken");
       }
     }
     const waiting = parked.get(computerId);
     if (!waiting) return;
-    // Removed before dispatch: a later reconnect never repeats this restore.
-    parked.delete(computerId);
+    const deferred: Readonly<ExecutionContextRef>[] = [];
+    for (const [contextKey, candidate] of waiting) {
+      if (!runtimeMatchesReady(candidate.runtimeType, readyRuntimeTypes)) {
+        continue;
+      }
+      waiting.delete(contextKey);
+      deferred.push(candidate.ref);
+    }
+    if (waiting.size === 0) {
+      parked.delete(computerId);
+    }
+    if (deferred.length === 0) return;
     const deferredStartedAt = performance.now();
-    const deferred = [...waiting.values()];
     pendingDeferred += 1;
-    // One dispatch per ready event: a Context still offline here is parked
-    // again under its current Computer and waits for the next ready event.
+    // One dispatch per ready event: a Context still offline or unavailable here
+    // is parked again under its current Computer and waits for the next ready event.
     // attempt never throws: it logs and reports each Context's failure.
     void Promise.all(
       deferred.map(async (ref) => settle(ref, await attempt(ref))),
@@ -419,6 +524,9 @@ export const restoreRecentlyUsedContexts = async (
             ineligibleCount: outcomes.filter((o) => o.status === "ineligible")
               .length,
             offlineCount: outcomes.filter((o) => o.status === "offline").length,
+            runtimeUnavailableCount: outcomes.filter(
+              (o) => o.status === "runtime_unavailable",
+            ).length,
             failedCount: outcomes.filter((o) => o.status === "failed").length,
             durationMs: performance.now() - deferredStartedAt,
           });
@@ -452,7 +560,7 @@ export const restoreRecentlyUsedContexts = async (
 };
 
 export type ContextPreparationOutcome =
-  | { readonly status: "restored" | "skipped" }
+  | { readonly status: "restored" | "skipped" | "runtime_unavailable" }
   | { readonly status: "failed"; readonly error: unknown };
 
 /** Runs at most `limit` operations at once; waiters go by lowest priority. */

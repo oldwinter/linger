@@ -55,6 +55,24 @@ export function isTeamHubNotFound(error: unknown): boolean {
   return isRecord(error) && error.status === 404;
 }
 
+/** True when a guarded suspend was atomically rejected due to waiting Runs or steers. */
+export function isTeamHubWaitingWorkConflict(error: unknown): boolean {
+  return (
+    error instanceof TeamHubRuntimeStateError &&
+    error.status === 409 &&
+    error.code === "CONTEXT_HAS_WAITING_WORK"
+  );
+}
+
+/** True when an older TeamHub build does not serve a newer internal endpoint yet. */
+export function isTeamHubEndpointUnsupported(error: unknown): boolean {
+  return (
+    error instanceof TeamHubRuntimeStateError &&
+    (error.status === 405 ||
+      (error.status === 404 && error.code !== "NOT_FOUND"))
+  );
+}
+
 export interface TeamHubRuntimeStateClient {
   /** The Agent Service epoch every Runtime write of this process names. */
   readonly epoch: string;
@@ -94,6 +112,12 @@ export interface TeamHubRuntimeStateClient {
     body: RuntimeStateSchemas["SetAgentExecutionContextResidencyRequest"],
     signal?: AbortSignal,
   ): Promise<RuntimeContext>;
+  failUnavailableWaiting?(
+    body: RuntimeStateSchemas["FailUnavailableWaitingAgentContextWorkRequest"],
+    signal?: AbortSignal,
+  ): Promise<
+    RuntimeStateSchemas["FailUnavailableWaitingAgentContextWorkResult"]
+  >;
   setContextCompactionState(
     body: RuntimeStateSchemas["SetAgentExecutionContextCompactionStateRequest"],
     signal?: AbortSignal,
@@ -379,6 +403,10 @@ export const createTeamHubRuntimeStateClient = (
       ),
     setContextResidency: (body, signal) =>
       request<RuntimeContext>(raw.setContextResidency(body, signal), signal),
+    failUnavailableWaiting: (body, signal) =>
+      request<
+        RuntimeStateSchemas["FailUnavailableWaitingAgentContextWorkResult"]
+      >(raw.failUnavailableWaiting(body, signal), signal),
     setContextCompactionState: (body, signal) =>
       request<RuntimeStateSchemas["AgentRuntimeSuccessResult"]>(
         raw.setContextCompactionState(body, signal),
@@ -570,6 +598,7 @@ const REPEATABLE_POST_PATHS = [
   "/v0/agent-runtime/contexts",
   "/v0/agent-runtime/contexts/reconcile",
   "/v0/agent-runtime/contexts/residency",
+  "/v0/agent-runtime/contexts/fail-unavailable-waiting",
   "/v0/agent-runtime/contexts/compaction",
   "/v0/agent-runtime/contexts/delete",
   "/v0/agent-runtime/computer-daemon-identity/bind",

@@ -872,13 +872,24 @@ export class ContextExecutor<TRuntimeSettings> {
     return promise;
   }
 
-  requestSuspend(persistTarget = true): Promise<void> {
+  requestSuspend(
+    persistTarget = true,
+    options?: { readonly onlyIfNoWaitingWork?: boolean },
+  ): Promise<void> {
     this.#preparation = null;
     this.clearIdleTimer();
     this.#targetResidency = "suspended";
     return this.#appendTransition(async () => {
       if (persistTarget) {
-        await this.#host.persistTargetResidency(this.ref, "suspended");
+        const result = await this.#host.persistTargetResidency(
+          this.ref,
+          "suspended",
+          options,
+        );
+        if (result === "has_waiting_work") {
+          this.#targetResidency = "active";
+          return;
+        }
       }
       if (this.#status === "suspended") {
         this.#automaticActivationFailure = null;
@@ -1893,6 +1904,7 @@ export class ContextExecutor<TRuntimeSettings> {
     const previousSession =
       mode === "resume" ? await requirePersistedSession(state) : undefined;
     const startedAt = Date.now();
+    const startedPerfMs = performance.now();
     const activationId = randomUUID();
     this.#log("info", "runtime.activation.started", {
       activationId,
@@ -2279,7 +2291,12 @@ export class ContextExecutor<TRuntimeSettings> {
         ? preOpenedStatus.opening?.runId
         : undefined;
       if (failure) {
-        await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
+        await this.#failQueuedRuns(
+          failure,
+          activationId,
+          preOpenedRunId,
+          startedPerfMs,
+        );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
           preOpenedSession.publish([
@@ -2304,6 +2321,7 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
+    startedPerfMs?: number,
   ): Promise<void> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2313,6 +2331,35 @@ export class ContextExecutor<TRuntimeSettings> {
       failure,
     } as const;
     try {
+      // Settle authentication_required atomically in TeamHub so orphaned steers
+      // are cleared alongside queued Runs while preserving any fresher input
+      // that arrived after this failed activation started (e.g., post-reauth).
+      if (
+        failure.code === "authentication_required" &&
+        state.failUnavailableWaiting
+      ) {
+        const minWaitMs =
+          startedPerfMs === undefined
+            ? 0
+            : Math.max(0, Math.floor(performance.now() - startedPerfMs));
+        const settled = await state.failUnavailableWaiting({
+          minWaitMs,
+          error: terminal.error,
+          failure,
+          suspendIfEmpty: false,
+        });
+        if (settled !== "unsupported") {
+          for (const runId of settled.failedRunIds) {
+            this.#log("info", "runtime.activation.queued_run_failed", {
+              activationId,
+              runId,
+              failureCode: failure.code,
+            });
+            this.#emitTurnTerminal(runId, terminal);
+          }
+          return;
+        }
+      }
       for (;;) {
         const claimed = await state.claimLocalRun();
         if (!claimed) return;

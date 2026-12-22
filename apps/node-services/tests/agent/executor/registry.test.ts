@@ -6703,7 +6703,7 @@ describe("Execution Context restart restore", () => {
 
     expect(
       await harness.manager.restoreContextAfterRestart(ref, claim, () => false),
-    ).toEqual({ status: "skipped" });
+    ).toEqual({ status: "runtime_unavailable" });
     expect(harness.fakes.has(encodeExecutionContextRef(ref))).toBe(false);
     expect(releaseIfIdle).toHaveBeenCalledWith(ref);
   });

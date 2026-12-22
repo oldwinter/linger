@@ -16,6 +16,8 @@ var (
 	ErrInboxNotAuthorized      = errors.New("agent runtime context cannot receive this inbox")
 	ErrRunnerReceiptRunSettled = fmt.Errorf("runner receipt Local Run is settled: %w", ErrFenced)
 	ErrDependency              = errors.New("agent runtime state dependency failed")
+	// ErrContextHasWaitingWork means a guarded suspend found queued/running Runs or unsettled steers.
+	ErrContextHasWaitingWork = fmt.Errorf("agent runtime context has waiting work: %w", ErrConflict)
 )
 
 // ErrDaemonIdentityInUse means another Computer that was not removed already
@@ -119,10 +121,33 @@ type ReconcileMetaContextsResult struct {
 	NextCursor         string   `json:"next_cursor,omitempty"`
 }
 
+// SetContextResidencyInput updates an Execution Context's target residency with CAS revision fencing.
 type SetContextResidencyInput struct {
-	ContextKey       string `json:"context_key"`
-	ExpectedRevision int64  `json:"expected_revision"`
-	TargetResidency  string `json:"target_residency"`
+	ContextKey          string `json:"context_key"`
+	ExpectedRevision    int64  `json:"expected_revision"`
+	TargetResidency     string `json:"target_residency"`
+	OnlyIfNoWaitingWork bool   `json:"only_if_no_waiting_work,omitempty"`
+}
+
+// FailUnavailableWaitingInput configures atomic settlement of aged waiting work on an unavailable runtime.
+type FailUnavailableWaitingInput struct {
+	ContextKey     string          `json:"context_key"`
+	Epoch          string          `json:"epoch"`
+	MinWaitMs      int64           `json:"min_wait_ms"`
+	Error          string          `json:"error"`
+	Failure        json.RawMessage `json:"failure"`
+	SuspendIfEmpty bool            `json:"suspend_if_empty"`
+}
+
+// FailUnavailableWaitingResult reports the committed outcome of FailUnavailableWaiting.
+type FailUnavailableWaitingResult struct {
+	SkippedRunning        bool       `json:"skipped_running"`
+	FailedRunIDs          []string   `json:"failed_run_ids"`
+	SettledSteerCount     int        `json:"settled_steer_count"`
+	RemainingWaitingCount int        `json:"remaining_waiting_count"`
+	NextEligibleAt        *time.Time `json:"next_eligible_at,omitempty"`
+	Suspended             bool       `json:"suspended"`
+	Context               *Context   `json:"context,omitempty"`
 }
 
 // SetContextCompactionStateInput replaces or clears periodic compaction state for an Execution Context.

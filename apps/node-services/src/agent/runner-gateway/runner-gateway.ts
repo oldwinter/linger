@@ -475,7 +475,10 @@ export class RunnerGateway
     }
   }
   subscribeLocalComputerReady(
-    listener: (computerId: string) => void,
+    listener: (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void,
   ): () => void {
     return this.#connections.subscribeLocalComputerReady(listener);
   }
@@ -489,6 +492,16 @@ export class RunnerGateway
 
   isLocalComputerExecutionReady(computerId: string): boolean {
     return this.#connections.isLocalComputerExecutionReady(computerId);
+  }
+
+  isLocalRuntimeExecutionReady(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): boolean {
+    return this.#connections.isLocalRuntimeExecutionReady(
+      computerId,
+      runtimeType,
+    );
   }
 
   /** Admits Computers once this process has opened its epoch. */

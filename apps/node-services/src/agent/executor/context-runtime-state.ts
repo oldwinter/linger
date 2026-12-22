@@ -27,6 +27,7 @@ import {
   type RuntimeSession as TeamHubRuntimeSession,
   type RuntimeSessionCheckpoint,
   type TeamHubRuntimeStateClient,
+  isTeamHubEndpointUnsupported,
   isTeamHubNotFound,
 } from "./teamhub-runtime-state-client.js";
 import {
@@ -166,6 +167,28 @@ export interface ContextRuntimeStatePort {
   takeMessageSteers?(): readonly MessageSteer[];
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
+  /**
+   * Atomically fails aged queued Runs and settles aged orphaned steers on
+   * TeamHub without transitioning them through running. Returns "unsupported"
+   * when talking to an older TeamHub build that does not serve the endpoint.
+   */
+  failUnavailableWaiting?(input: {
+    readonly minWaitMs: number;
+    readonly error: string;
+    readonly failure: RuntimeExecutionFailure;
+    readonly suspendIfEmpty: boolean;
+    readonly signal?: AbortSignal;
+  }): RuntimeStateAwaitable<
+    | {
+        readonly skippedRunning: boolean;
+        readonly failedRunIds: readonly string[];
+        readonly settledSteerCount: number;
+        readonly remainingWaitingCount: number;
+        readonly nextEligibleAt?: string;
+        readonly suspended: boolean;
+      }
+    | "unsupported"
+  >;
   cancelLocalRun(runId: string): RuntimeStateAwaitable<RunCancellationStatus>;
   getLocalRun(runId: string): RuntimeStateAwaitable<LocalRun | null>;
   /**
@@ -1142,6 +1165,61 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       this.#onSessionCleared?.();
     }
     return result.cleared;
+  }
+
+  async failUnavailableWaiting(input: {
+    readonly minWaitMs: number;
+    readonly error: string;
+    readonly failure: RuntimeExecutionFailure;
+    readonly suspendIfEmpty: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<
+    | {
+        readonly skippedRunning: boolean;
+        readonly failedRunIds: readonly string[];
+        readonly settledSteerCount: number;
+        readonly remainingWaitingCount: number;
+        readonly nextEligibleAt?: string;
+        readonly suspended: boolean;
+      }
+    | "unsupported"
+  > {
+    this.#assertOpen();
+    if (!this.#client.failUnavailableWaiting) return "unsupported";
+    try {
+      const result = await this.#client.failUnavailableWaiting(
+        {
+          context_key: this.#contextKey,
+          epoch: this.#epoch,
+          min_wait_ms: Math.max(0, Math.floor(input.minWaitMs)),
+          error: input.error,
+          failure: input.failure,
+          suspend_if_empty: input.suspendIfEmpty,
+        },
+        input.signal,
+      );
+      if (result.remaining_waiting_count === 0) {
+        this.#hasQueuedRuns = false;
+        this.#hasPendingWork = false;
+        this.#nextQueuedRun = null;
+        this.#messageSteers = [];
+        this.#locallyQueuedRuns.clear();
+        this.#acceptedAt.clear();
+      }
+      return {
+        skippedRunning: result.skipped_running,
+        failedRunIds: result.failed_run_ids,
+        settledSteerCount: result.settled_steer_count,
+        remainingWaitingCount: result.remaining_waiting_count,
+        ...(result.next_eligible_at
+          ? { nextEligibleAt: result.next_eligible_at }
+          : {}),
+        suspended: result.suspended,
+      };
+    } catch (error) {
+      if (isTeamHubEndpointUnsupported(error)) return "unsupported";
+      throw error;
+    }
   }
 
   async close(): Promise<void> {

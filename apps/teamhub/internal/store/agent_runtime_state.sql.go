@@ -2793,6 +2793,59 @@ func (q *Queries) ListAgentExecutionContextsByManagementID(ctx context.Context, 
 	return items, nil
 }
 
+const listAgentLocalRunFreshnessByRunIDs = `-- name: ListAgentLocalRunFreshnessByRunIDs :many
+SELECT run.run_id,
+       greatest(
+           run.created_at,
+           coalesce(max(input.created_at), run.created_at)
+       )::timestamptz AS latest_input_at
+FROM agent_local_runs run
+LEFT JOIN agent_local_run_inputs relation
+  ON relation.run_id=run.run_id
+ AND relation.context_key=run.context_key
+LEFT JOIN agent_runtime_inputs input
+  ON input.context_key=relation.context_key
+ AND input.input_id=relation.input_id
+WHERE run.context_key=$1::text
+  AND run.status='queued'
+  AND run.run_id=ANY($2::text[])
+GROUP BY run.run_id, run.created_at
+ORDER BY run.run_id
+`
+
+type ListAgentLocalRunFreshnessByRunIDsParams struct {
+	ContextKey string   `json:"context_key"`
+	RunIds     []string `json:"run_ids"`
+}
+
+type ListAgentLocalRunFreshnessByRunIDsRow struct {
+	RunID         string             `json:"run_id"`
+	LatestInputAt pgtype.Timestamptz `json:"latest_input_at"`
+}
+
+// Computes the newest input timestamp for each locked queued Run (including
+// inputs coalesced by place_agent_inbox_input) so fresh messages are never
+// failed alongside an older batch.
+func (q *Queries) ListAgentLocalRunFreshnessByRunIDs(ctx context.Context, arg ListAgentLocalRunFreshnessByRunIDsParams) ([]ListAgentLocalRunFreshnessByRunIDsRow, error) {
+	rows, err := q.db.Query(ctx, listAgentLocalRunFreshnessByRunIDs, arg.ContextKey, arg.RunIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentLocalRunFreshnessByRunIDsRow{}
+	for rows.Next() {
+		var i ListAgentLocalRunFreshnessByRunIDsRow
+		if err := rows.Scan(&i.RunID, &i.LatestInputAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentLocalRunInputs = `-- name: ListAgentLocalRunInputs :many
 SELECT input.context_key, input.input_id, input.input_sequence, input.payload, input.payload_hash, input.source_kind, input.source_message_id, input.source_inbox_id, input.status, input.selection_result, input.steer_group_id, input.local_run_id, input.steer_outcome, input.created_at, input.updated_at,
        relation.relation AS run_relation,relation.ordinal AS run_ordinal
@@ -5383,6 +5436,63 @@ func (q *Queries) LockAgentExecutionContext(ctx context.Context, contextKey stri
 	return i, err
 }
 
+const lockAgentExecutionContextForUpdate = `-- name: LockAgentExecutionContextForUpdate :one
+SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
+    task_id, target_residency, next_input_sequence,
+    state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
+    document_id, room_kind, task_archive_suspended, compaction_state
+FROM agent_execution_contexts
+WHERE context_key=$1::text
+FOR UPDATE
+`
+
+type LockAgentExecutionContextForUpdateRow struct {
+	ContextKey           string             `json:"context_key"`
+	TenantID             string             `json:"tenant_id"`
+	AgentActorID         string             `json:"agent_actor_id"`
+	AgentManagementID    string             `json:"agent_management_id"`
+	ContextKind          string             `json:"context_kind"`
+	TaskID               pgtype.Text        `json:"task_id"`
+	TargetResidency      string             `json:"target_residency"`
+	NextInputSequence    int64              `json:"next_input_sequence"`
+	StateRevision        int64              `json:"state_revision"`
+	RoomID               pgtype.Text        `json:"room_id"`
+	MembershipEpochID    pgtype.Text        `json:"membership_epoch_id"`
+	TerminalReason       pgtype.Text        `json:"terminal_reason"`
+	TerminatedAt         pgtype.Timestamptz `json:"terminated_at"`
+	DocumentID           pgtype.Text        `json:"document_id"`
+	RoomKind             pgtype.Text        `json:"room_kind"`
+	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
+}
+
+// Full FOR UPDATE row lock serializes conditional suspension against concurrent
+// Inbox placements whose FK checks take FOR KEY SHARE on the Context row.
+func (q *Queries) LockAgentExecutionContextForUpdate(ctx context.Context, contextKey string) (LockAgentExecutionContextForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, lockAgentExecutionContextForUpdate, contextKey)
+	var i LockAgentExecutionContextForUpdateRow
+	err := row.Scan(
+		&i.ContextKey,
+		&i.TenantID,
+		&i.AgentActorID,
+		&i.AgentManagementID,
+		&i.ContextKind,
+		&i.TaskID,
+		&i.TargetResidency,
+		&i.NextInputSequence,
+		&i.StateRevision,
+		&i.RoomID,
+		&i.MembershipEpochID,
+		&i.TerminalReason,
+		&i.TerminatedAt,
+		&i.DocumentID,
+		&i.RoomKind,
+		&i.TaskArchiveSuspended,
+		&i.CompactionState,
+	)
+	return i, err
+}
+
 const lockAgentLocalRunConfiguration = `-- name: LockAgentLocalRunConfiguration :one
 SELECT registration.status,
        registration.tenant_id,
@@ -5708,6 +5818,45 @@ func (q *Queries) LockOpenAgentExecutionContextsForAgentRevocation(ctx context.C
 			return nil, err
 		}
 		items = append(items, context_key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockQueuedAgentLocalRunsForContext = `-- name: LockQueuedAgentLocalRunsForContext :many
+SELECT run.run_id,
+       coalesce(run.status_room_id, '')::text AS status_room_id
+FROM agent_local_runs run
+WHERE run.context_key=$1::text
+  AND run.status='queued'
+  AND agent_document_run_claimable(run.run_id,run.context_key)
+ORDER BY run.run_id
+FOR NO KEY UPDATE
+`
+
+type LockQueuedAgentLocalRunsForContextRow struct {
+	RunID        string `json:"run_id"`
+	StatusRoomID string `json:"status_room_id"`
+}
+
+// Locks claimable queued Runs in run_id order so concurrent Inbox coalescing
+// (which uses FOR NO KEY UPDATE SKIP LOCKED) either commits before this lock
+// or starts a separate queued Run for newer messages.
+func (q *Queries) LockQueuedAgentLocalRunsForContext(ctx context.Context, contextKey string) ([]LockQueuedAgentLocalRunsForContextRow, error) {
+	rows, err := q.db.Query(ctx, lockQueuedAgentLocalRunsForContext, contextKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LockQueuedAgentLocalRunsForContextRow{}
+	for rows.Next() {
+		var i LockQueuedAgentLocalRunsForContextRow
+		if err := rows.Scan(&i.RunID, &i.StatusRoomID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -6471,6 +6620,31 @@ func (q *Queries) SettleAgentContextInputsForTaskTerminal(ctx context.Context, c
 	return result.RowsAffected(), nil
 }
 
+const settleUnavailableAgentRuntimeSteerInput = `-- name: SettleUnavailableAgentRuntimeSteerInput :execrows
+UPDATE agent_runtime_inputs
+SET status='handled',
+    selection_result=$1::jsonb,
+    steer_outcome='uncertain',
+    updated_at=clock_timestamp()
+WHERE context_key=$2::text
+  AND input_id=$3::text
+  AND status='steering'
+`
+
+type SettleUnavailableAgentRuntimeSteerInputParams struct {
+	SelectionResult []byte `json:"selection_result"`
+	ContextKey      string `json:"context_key"`
+	InputID         string `json:"input_id"`
+}
+
+func (q *Queries) SettleUnavailableAgentRuntimeSteerInput(ctx context.Context, arg SettleUnavailableAgentRuntimeSteerInputParams) (int64, error) {
+	result, err := q.db.Exec(ctx, settleUnavailableAgentRuntimeSteerInput, arg.SelectionResult, arg.ContextKey, arg.InputID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const settleUncertainAgentRuntimeSteerInput = `-- name: SettleUncertainAgentRuntimeSteerInput :execrows
 UPDATE agent_runtime_inputs
 SET status='handled',selection_result=$1::jsonb,
@@ -6495,6 +6669,82 @@ func (q *Queries) SettleUncertainAgentRuntimeSteerInput(ctx context.Context, arg
 		arg.InputID,
 		arg.SteerGroupID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const summarizeAgentContextWaitingWork = `-- name: SummarizeAgentContextWaitingWork :one
+WITH remaining_queued AS (
+    SELECT greatest(
+        run.created_at,
+        coalesce(max(input.created_at), run.created_at)
+    )::timestamptz AS latest_at
+    FROM agent_local_runs run
+    LEFT JOIN agent_local_run_inputs relation
+      ON relation.run_id=run.run_id
+     AND relation.context_key=run.context_key
+    LEFT JOIN agent_runtime_inputs input
+      ON input.context_key=relation.context_key
+     AND input.input_id=relation.input_id
+    WHERE run.context_key=$1::text
+      AND run.status='queued'
+      AND agent_document_run_claimable(run.run_id,run.context_key)
+    GROUP BY run.run_id, run.created_at
+),
+remaining_steers AS (
+    SELECT max(input.created_at)::timestamptz AS latest_at
+    FROM agent_runtime_inputs input
+    WHERE input.context_key=$1::text
+      AND input.status='steering'
+    GROUP BY coalesce(input.steer_group_id, input.input_id)
+),
+remaining_running AS (
+    SELECT count(*)::bigint AS cnt
+    FROM agent_local_runs run
+    WHERE run.context_key=$1::text
+      AND run.status='running'
+),
+all_waiting AS (
+    SELECT latest_at FROM remaining_queued
+    UNION ALL
+    SELECT latest_at FROM remaining_steers
+)
+SELECT (
+    (SELECT count(*) FROM all_waiting) + (SELECT cnt FROM remaining_running)
+)::bigint AS waiting_count,
+(SELECT min(latest_at) FROM all_waiting)::timestamptz AS earliest_latest_at
+`
+
+type SummarizeAgentContextWaitingWorkRow struct {
+	WaitingCount     int64              `json:"waiting_count"`
+	EarliestLatestAt pgtype.Timestamptz `json:"earliest_latest_at"`
+}
+
+// Counts remaining claimable queued Runs, running Runs, and unsettled steering
+// groups for a Context and reports the earliest freshness timestamp among
+// non-running waiting work.
+func (q *Queries) SummarizeAgentContextWaitingWork(ctx context.Context, contextKey string) (SummarizeAgentContextWaitingWorkRow, error) {
+	row := q.db.QueryRow(ctx, summarizeAgentContextWaitingWork, contextKey)
+	var i SummarizeAgentContextWaitingWorkRow
+	err := row.Scan(&i.WaitingCount, &i.EarliestLatestAt)
+	return i, err
+}
+
+const suspendAgentExecutionContextIfActive = `-- name: SuspendAgentExecutionContextIfActive :execrows
+UPDATE agent_execution_contexts
+SET target_residency='suspended',
+    task_archive_suspended=false,
+    state_revision=state_revision+1,
+    updated_at=clock_timestamp()
+WHERE context_key=$1::text
+  AND target_residency<>'suspended'
+  AND terminal_reason IS NULL
+`
+
+func (q *Queries) SuspendAgentExecutionContextIfActive(ctx context.Context, contextKey string) (int64, error) {
+	result, err := q.db.Exec(ctx, suspendAgentExecutionContextIfActive, contextKey)
 	if err != nil {
 		return 0, err
 	}

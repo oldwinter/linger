@@ -251,6 +251,116 @@ FROM agent_execution_contexts
 WHERE context_key=sqlc.arg(context_key)::text
 FOR NO KEY UPDATE;
 
+-- name: LockAgentExecutionContextForUpdate :one
+-- Full FOR UPDATE row lock serializes conditional suspension against concurrent
+-- Inbox placements whose FK checks take FOR KEY SHARE on the Context row.
+SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
+    task_id, target_residency, next_input_sequence,
+    state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
+    document_id, room_kind, task_archive_suspended, compaction_state
+FROM agent_execution_contexts
+WHERE context_key=sqlc.arg(context_key)::text
+FOR UPDATE;
+
+-- name: LockQueuedAgentLocalRunsForContext :many
+-- Locks claimable queued Runs in run_id order so concurrent Inbox coalescing
+-- (which uses FOR NO KEY UPDATE SKIP LOCKED) either commits before this lock
+-- or starts a separate queued Run for newer messages.
+SELECT run.run_id,
+       coalesce(run.status_room_id, '')::text AS status_room_id
+FROM agent_local_runs run
+WHERE run.context_key=sqlc.arg(context_key)::text
+  AND run.status='queued'
+  AND agent_document_run_claimable(run.run_id,run.context_key)
+ORDER BY run.run_id
+FOR NO KEY UPDATE;
+
+-- name: ListAgentLocalRunFreshnessByRunIDs :many
+-- Computes the newest input timestamp for each locked queued Run (including
+-- inputs coalesced by place_agent_inbox_input) so fresh messages are never
+-- failed alongside an older batch.
+SELECT run.run_id,
+       greatest(
+           run.created_at,
+           coalesce(max(input.created_at), run.created_at)
+       )::timestamptz AS latest_input_at
+FROM agent_local_runs run
+LEFT JOIN agent_local_run_inputs relation
+  ON relation.run_id=run.run_id
+ AND relation.context_key=run.context_key
+LEFT JOIN agent_runtime_inputs input
+  ON input.context_key=relation.context_key
+ AND input.input_id=relation.input_id
+WHERE run.context_key=sqlc.arg(context_key)::text
+  AND run.status='queued'
+  AND run.run_id=ANY(sqlc.arg(run_ids)::text[])
+GROUP BY run.run_id, run.created_at
+ORDER BY run.run_id;
+
+-- name: SettleUnavailableAgentRuntimeSteerInput :execrows
+UPDATE agent_runtime_inputs
+SET status='handled',
+    selection_result=sqlc.arg(selection_result)::jsonb,
+    steer_outcome='uncertain',
+    updated_at=clock_timestamp()
+WHERE context_key=sqlc.arg(context_key)::text
+  AND input_id=sqlc.arg(input_id)::text
+  AND status='steering';
+
+-- name: SummarizeAgentContextWaitingWork :one
+-- Counts remaining claimable queued Runs, running Runs, and unsettled steering
+-- groups for a Context and reports the earliest freshness timestamp among
+-- non-running waiting work.
+WITH remaining_queued AS (
+    SELECT greatest(
+        run.created_at,
+        coalesce(max(input.created_at), run.created_at)
+    )::timestamptz AS latest_at
+    FROM agent_local_runs run
+    LEFT JOIN agent_local_run_inputs relation
+      ON relation.run_id=run.run_id
+     AND relation.context_key=run.context_key
+    LEFT JOIN agent_runtime_inputs input
+      ON input.context_key=relation.context_key
+     AND input.input_id=relation.input_id
+    WHERE run.context_key=sqlc.arg(context_key)::text
+      AND run.status='queued'
+      AND agent_document_run_claimable(run.run_id,run.context_key)
+    GROUP BY run.run_id, run.created_at
+),
+remaining_steers AS (
+    SELECT max(input.created_at)::timestamptz AS latest_at
+    FROM agent_runtime_inputs input
+    WHERE input.context_key=sqlc.arg(context_key)::text
+      AND input.status='steering'
+    GROUP BY coalesce(input.steer_group_id, input.input_id)
+),
+remaining_running AS (
+    SELECT count(*)::bigint AS cnt
+    FROM agent_local_runs run
+    WHERE run.context_key=sqlc.arg(context_key)::text
+      AND run.status='running'
+),
+all_waiting AS (
+    SELECT latest_at FROM remaining_queued
+    UNION ALL
+    SELECT latest_at FROM remaining_steers
+)
+SELECT (
+    (SELECT count(*) FROM all_waiting) + (SELECT cnt FROM remaining_running)
+)::bigint AS waiting_count,
+(SELECT min(latest_at) FROM all_waiting)::timestamptz AS earliest_latest_at;
+
+-- name: SuspendAgentExecutionContextIfActive :execrows
+UPDATE agent_execution_contexts
+SET target_residency='suspended',
+    task_archive_suspended=false,
+    state_revision=state_revision+1,
+    updated_at=clock_timestamp()
+WHERE context_key=sqlc.arg(context_key)::text
+  AND target_residency<>'suspended'
+  AND terminal_reason IS NULL;
+
 -- name: ListAgentExecutionContextsByManagementID :many
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,

@@ -51,7 +51,8 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   persistTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-  ): Promise<void>;
+    options?: { readonly onlyIfNoWaitingWork?: boolean },
+  ): Promise<"updated" | "has_waiting_work" | void>;
   releaseIdleContext(
     executor: TExecutor,
     detachedTimers?: readonly DetachedMaintenanceTimer[],

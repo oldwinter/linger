@@ -587,6 +587,85 @@ components:
         target_residency:
           type: string
           enum: [active, suspended]
+        only_if_no_waiting_work:
+          type: boolean
+          description: >-
+            When true with target_residency=suspended, atomically checks under a
+            FOR UPDATE Context lock that no queued/running Local Run or
+            unsettled steering input exists before suspending; returns 409
+            CONTEXT_HAS_WAITING_WORK otherwise.
+    FailUnavailableWaitingAgentContextWorkRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - context_key
+        - epoch
+        - min_wait_ms
+        - error
+        - failure
+        - suspend_if_empty
+      properties:
+        context_key:
+          $ref: "#/components/schemas/AgentRuntimeContextKey"
+        epoch:
+          $ref: "#/components/schemas/AgentServiceEpoch"
+        min_wait_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 86400000
+          description: >-
+            Minimum age in milliseconds on PostgreSQL's own clock
+            (clock_timestamp) that every input of a queued Run or an unsettled
+            steering group must have waited before being failed.
+        error:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: >-
+            Internal error summary stored on failed Local Run terminals
+            alongside the structured public failure payload.
+        failure:
+          $ref: "#/components/schemas/AgentRuntimeExecutionFailure"
+        suspend_if_empty:
+          type: boolean
+          description: >-
+            When true, atomically sets target_residency=suspended in the same
+            transaction only if zero waiting Runs and zero unsettled steers
+            remain.
+    FailUnavailableWaitingAgentContextWorkResult:
+      type: object
+      additionalProperties: false
+      required:
+        - skipped_running
+        - failed_run_ids
+        - settled_steer_count
+        - remaining_waiting_count
+        - suspended
+      properties:
+        skipped_running:
+          type: boolean
+        failed_run_ids:
+          type: array
+          items:
+            type: string
+        settled_steer_count:
+          type: integer
+          minimum: 0
+        remaining_waiting_count:
+          type: integer
+          minimum: 0
+        next_eligible_at:
+          type: string
+          format: date-time
+          description: >-
+            Earliest server timestamp when a still-waiting queued Run or
+            unsettled steering group will satisfy min_wait_ms, when remaining
+            work exists and no Run is running.
+        suspended:
+          type: boolean
+        context:
+          $ref: "#/components/schemas/AgentExecutionContext"
     SetAgentExecutionContextCompactionStateRequest:
       type: object
       additionalProperties: false

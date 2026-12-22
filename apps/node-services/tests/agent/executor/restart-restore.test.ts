@@ -22,6 +22,7 @@ import {
   LocalComputerOfflineError,
   LocalComputerPlacementError,
   LocalRuntimeAdmissionUnavailableError,
+  type LocalRuntimeType,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
 
 const ref = (room: string): ExecutionContextRef => ({
@@ -52,7 +53,12 @@ const harness = (
     },
   };
   const controller = new AbortController();
-  const listeners = new Set<(computerId: string) => void>();
+  const listeners = new Set<
+    (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void
+  >();
   const deps: RestartRestoreDeps = {
     listRecentlyUsed: vi.fn(async () => overrides.keys ?? []),
     restore: vi.fn(async () => ({ status: "restored" as const })),
@@ -75,8 +81,13 @@ const harness = (
     deps,
     logs,
     controller,
-    fireReady: (computerId: string) => {
-      for (const listener of [...listeners]) listener(computerId);
+    fireReady: (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => {
+      for (const listener of [...listeners]) {
+        listener(computerId, readyRuntimeTypes);
+      }
     },
     subscribers: () => listeners.size,
   };
@@ -776,5 +787,106 @@ describe("restart Context restore orchestration", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("parks unready runtime per (computerId, runtimeType) beyond 94s without retry churn and restores once on exact runtime ready", async () => {
+    vi.useFakeTimers();
+    try {
+      const codexKey = keyOf("room-codex");
+      const agKey = keyOf("room-antigravity");
+      let agReady = false;
+      const restoredRooms: string[] = [];
+      const { deps, fireReady, subscribers, logs } = harness({
+        keys: [codexKey, agKey],
+        admit: vi.fn(async (target): Promise<RestartRestoreAdmission> => {
+          if (target.kind === "meta" && target.roomId === "room-codex") {
+            return {
+              status: "eligible",
+              computerId: "computer-1",
+              runtimeType: "codex",
+            };
+          }
+          return agReady
+            ? {
+                status: "eligible",
+                computerId: "computer-1",
+                runtimeType: "antigravity",
+              }
+            : {
+                status: "runtime_unavailable",
+                computerId: "computer-1",
+                runtimeType: "antigravity",
+              };
+        }),
+        restore: vi.fn(async (target) => {
+          restoredRooms.push(target.kind === "meta" ? target.roomId : "");
+          return { status: "restored" as const };
+        }),
+      });
+
+      await restoreRecentlyUsedContexts(deps);
+      expect(restoredRooms).toEqual(["room-codex"]);
+      expect(subscribers()).toBe(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      // Advance well past the legacy 94s cliff: zero retries, zero failures.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(deps.restore).toHaveBeenCalledTimes(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      // Unrelated runtime ready on the same Computer does not wake parked antigravity.
+      fireReady("computer-1", ["codex"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deps.restore).toHaveBeenCalledTimes(1);
+
+      // Exact antigravity recovery at T=120s restores exactly once and unsubscribes.
+      agReady = true;
+      fireReady("computer-1", ["antigravity"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(restoredRooms).toEqual(["room-codex", "room-antigravity"]);
+      expect(subscribers()).toBe(0);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-parks instead of skipping when runtime degrades between admit and claim", async () => {
+    let agReady = false;
+    let firstAttempt = true;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-degraded-mid-claim")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        if (firstAttempt || agReady) {
+          return {
+            status: "eligible",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "runtime_unavailable",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        if (firstAttempt) {
+          firstAttempt = false;
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(deps.restore).toHaveBeenCalledTimes(1);
+    expect(subscribers()).toBe(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+    agReady = true;
+    fireReady("computer-1", ["antigravity"]);
+    await vi.waitFor(() => expect(deps.restore).toHaveBeenCalledTimes(2));
+    expect(subscribers()).toBe(0);
   });
 });

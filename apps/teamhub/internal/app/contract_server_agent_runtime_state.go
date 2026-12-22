@@ -102,9 +102,10 @@ func (a *App) setAgentExecutionContextResidency(c *gin.Context) {
 		return
 	}
 	value, err := a.agentRuntimeState.SetContextResidency(c.Request.Context(), agentruntimestate.SetContextResidencyInput{
-		ContextKey:       request.ContextKey,
-		ExpectedRevision: expected,
-		TargetResidency:  string(request.TargetResidency),
+		ContextKey:          request.ContextKey,
+		ExpectedRevision:    expected,
+		TargetResidency:     string(request.TargetResidency),
+		OnlyIfNoWaitingWork: request.OnlyIfNoWaitingWork != nil && *request.OnlyIfNoWaitingWork,
 	})
 	if a.writeAgentRuntimeStateError(c, "set Execution Context residency", err) {
 		return
@@ -112,6 +113,45 @@ func (a *App) setAgentExecutionContextResidency(c *gin.Context) {
 	response, err := agentExecutionContextToContract(value)
 	if a.writeAgentRuntimeStateProjectionError(c, "project Execution Context residency", err) {
 		return
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
+	var request teamhubinternal.FailUnavailableWaitingAgentContextWorkRequest
+	if !a.decodeAgentRuntimeStateBody(c, &request) {
+		return
+	}
+	failureJSON, err := json.Marshal(request.Failure)
+	if err != nil {
+		a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+		return
+	}
+	result, err := a.agentRuntimeState.FailUnavailableWaiting(c.Request.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:     request.ContextKey,
+		Epoch:          request.Epoch,
+		MinWaitMs:      request.MinWaitMs,
+		Error:          request.Error,
+		Failure:        failureJSON,
+		SuspendIfEmpty: request.SuspendIfEmpty,
+	})
+	if a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", err) {
+		return
+	}
+	response := teamhubinternal.FailUnavailableWaitingAgentContextWorkResult{
+		SkippedRunning:        result.SkippedRunning,
+		FailedRunIds:          result.FailedRunIDs,
+		SettledSteerCount:     result.SettledSteerCount,
+		RemainingWaitingCount: result.RemainingWaitingCount,
+		NextEligibleAt:        result.NextEligibleAt,
+		Suspended:             result.Suspended,
+	}
+	if result.Context != nil {
+		contextValue, err := agentExecutionContextToContract(*result.Context)
+		if a.writeAgentRuntimeStateProjectionError(c, "project fail unavailable waiting Context", err) {
+			return
+		}
+		response.Context = &contextValue
 	}
 	c.JSON(http.StatusOK, response)
 }
@@ -734,6 +774,8 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 		status, code, message = http.StatusForbidden, "INBOX_NOT_AUTHORIZED", "Agent Runtime Context cannot receive this Inbox"
 	case errors.Is(err, agentruntimestate.ErrDaemonIdentityInUse):
 		status, code, message = http.StatusConflict, "DAEMON_IDENTITY_IN_USE", "Daemon Identity is already bound to another Local Computer"
+	case errors.Is(err, agentruntimestate.ErrContextHasWaitingWork):
+		status, code, message = http.StatusConflict, "CONTEXT_HAS_WAITING_WORK", "Agent Runtime Context has waiting Runs or steering inputs"
 	case errors.Is(err, agentruntimestate.ErrConflict):
 		status, code, message = http.StatusConflict, "AGENT_RUNTIME_CONFLICT", "Agent Runtime State conflicts with the request"
 		switch {
