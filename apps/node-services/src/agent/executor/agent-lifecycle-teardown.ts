@@ -42,6 +42,8 @@ export interface AgentTeardownRuntime<TRuntimeSettings> {
   readonly clearDetachedMaintenanceTimers: (agentId: AgentId) => void;
   readonly clearRestoreRetry: (ref: ExecutionContextRef) => void;
   readonly clearRestoreRetriesForAgent?: (agentId: AgentId) => number;
+  readonly clearPendingClaimReconcile?: (key: string) => void;
+  readonly clearContextRevisionTracking?: (key: string) => void;
 }
 
 function tryDecodeAgentContextRef(
@@ -137,6 +139,8 @@ async function stopAndClearAgentContexts<TRuntimeSettings>(
     runtime.preparationContextKeys.delete(key);
     runtime.terminalContextKeys.delete(key);
     runtime.terminalContextStops.delete(key);
+    runtime.clearPendingClaimReconcile?.(key);
+    runtime.clearContextRevisionTracking?.(key);
   }
 
   const pendingIdentity = runtime.identityPromises.get(agentId);

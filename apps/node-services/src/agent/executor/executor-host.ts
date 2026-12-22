@@ -2,9 +2,14 @@ import type { RuntimeConfigTimingContext } from "./teamhub-runtime-state-client.
 import type {
   ContextTargetResidency,
   ExecutionContextRef,
+  SetTargetResidencyOptions,
 } from "./context-ref.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
-import type { AgentId } from "./types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
+import type { RuntimeExecutionFailure } from "./provider.js";
+import type { AgentId, Message } from "./types.js";
 
 /** A one-shot maintenance timer handed off to the registry on idle release. */
 export interface DetachedMaintenanceTimer {
@@ -13,12 +18,63 @@ export interface DetachedMaintenanceTimer {
 }
 
 /**
+ * Unconfirmed or in-flight failure-sweep claim whose ownership survives
+ * Context suspension, unbinding, or executor recreation inside ExecutorRegistry.
+ */
+export interface UnsettledFailureClaim {
+  readonly claimId: string;
+  possiblyCommitted: boolean;
+  runId?: string;
+  aborted?: boolean;
+}
+
+/** Frozen steer group captured once at the start of a failure sweep. */
+export interface FrozenSteerGroup {
+  readonly groupId: string;
+  readonly isRuntimeResponse: boolean;
+  readonly targetRunId?: string;
+  readonly messages: readonly Message[];
+}
+
+/**
+ * Immutable boundary for one failure sweep (both inline activation failures and
+ * retry-exhaustion sweeps). Reused across reconciliation retries so newly
+ * arrived Runs and steers are never pulled into an old failure batch.
+ */
+export interface FrozenFailureBatch {
+  readonly failure: RuntimeExecutionFailure;
+  readonly cutoffTimestampMs: number;
+  readonly freshInputRevisionAtStart: number;
+  readonly readyWakeGenerationAtStart: number;
+  readonly wasRuntimeReadyAtStart: boolean;
+  steerSnapshotTaken: boolean;
+  readonly remainingSteerGroups: Map<string, FrozenSteerGroup>;
+  readonly enqueuedSteerRunIds: Set<string>;
+}
+
+/**
+ * Registry-backed handle for an inline activation failure sweep (such as
+ * `authentication_required`, `model_not_offered`, or `cleanup_unconfirmed`),
+ * unifying batch freezing and cross-instance claim reconciliation with the
+ * retry-exhaustion path.
+ */
+export interface InlineFailureSweepSession {
+  readonly batch: FrozenFailureBatch;
+  readonly shouldAbort: () => boolean;
+  getClaim(): UnsettledFailureClaim | null;
+  setClaim(claim: UnsettledFailureClaim | null): void;
+  scheduleReconcile(error: unknown): void;
+  complete(outcome: "completed" | "aborted"): void;
+}
+
+/**
  * The registry state a Context executor consults. Everything kept per
  * Context key across executor instances (ownership, unbind and terminal
- * marks, lazy restores, restore retries, the lifecycle queue) stays in the
- * registry; an executor only reaches it through this port, so the registry
- * imports the executor and never the reverse. `TExecutor` is the executor
- * class, kept generic so this port imports nothing from it.
+ * marks, lazy restores, restore retries, pending claim reconciles, the
+ * lifecycle queue) stays in the registry; an executor only reaches it through
+ * this port, so the registry imports the executor and never the reverse.
+ * `TExecutor` is the executor class, kept generic so this port imports nothing
+ * from it.
  */
 export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   /** The executor is the published instance of its Context key. */
@@ -51,7 +107,8 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   persistTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-  ): Promise<void>;
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "aborted">;
   releaseIdleContext(
     executor: TExecutor,
     detachedTimers?: readonly DetachedMaintenanceTimer[],
@@ -89,11 +146,32 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
    */
   noteInputArrived(
     ref: ExecutionContextRef,
-    source?: "queued" | "steered" | "foreground",
+    source?: "queued" | "steered" | "foreground" | "scan",
   ): void;
   /**
    * Queued input that the executor cannot take up directly: activation and
    * any Runtime replacement go through the Context's lifecycle queue.
    */
-  takeUpQueuedInputSlow(executor: TExecutor, kind: RunWakeKind): Promise<void>;
+  takeUpQueuedInputSlow(
+    executor: TExecutor,
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+  ): Promise<void>;
+  /**
+   * Starts a frozen, registry-tracked inline failure sweep so activation
+   * failures (`authentication_required`, `model_not_offered`,
+   * `cleanup_unconfirmed`) share batch boundaries and unconfirmed-claim
+   * reconciliation with retry-exhaustion sweeps.
+   */
+  beginInlineFailureSweep?(
+    executor: TExecutor,
+    failure: RuntimeExecutionFailure,
+  ): InlineFailureSweepSession;
+  /**
+   * Requeues any pending unconfirmed failure-sweep claim under its original
+   * `claim_id` before a newly activated RunLoop starts claiming Runs.
+   */
+  reconcilePendingFailureClaimBeforeActivation?(
+    executor: TExecutor,
+  ): Promise<void>;
 }

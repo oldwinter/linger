@@ -947,6 +947,50 @@ describe("TeamHub Execution Context store", () => {
       }
     },
   );
+
+  it("aborts conditional setTargetResidency when shouldAbort trips during getContext or expectedRevision conflicts (P2-8)", async () => {
+    let releaseGet!: (value: RuntimeContext) => void;
+    let shouldAbort = false;
+    const setContextResidency = vi.fn(async () => runtimeContext("suspended"));
+    const store = await startedStore({
+      getContext: vi.fn(
+        () =>
+          new Promise<RuntimeContext>((resolve) => {
+            releaseGet = resolve;
+          }),
+      ),
+      setContextResidency,
+    });
+    try {
+      const pending = store.setTargetResidency(roomRef, "suspended", {
+        shouldAbort: () => shouldAbort,
+      });
+      await vi.waitFor(() => expect(releaseGet).toBeDefined());
+      // Foreground input arrives while getContext is in flight.
+      shouldAbort = true;
+      releaseGet({ ...runtimeContext("active"), state_revision: "2" });
+      await expect(pending).resolves.toBe("aborted");
+      expect(setContextResidency).not.toHaveBeenCalled();
+
+      // Pinned expectedRevision returns "aborted" on CAS 409 without overwriting.
+      setContextResidency.mockRejectedValueOnce(
+        new TeamHubRuntimeStateError(
+          409,
+          "revision conflict",
+          "AGENT_RUNTIME_CONFLICT",
+          false,
+        ),
+      );
+      await expect(
+        store.setTargetResidency(roomRef, "suspended", {
+          expectedRevision: "1",
+        }),
+      ).resolves.toBe("aborted");
+      expect(setContextResidency).toHaveBeenCalledTimes(1);
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 const startedStore = async (

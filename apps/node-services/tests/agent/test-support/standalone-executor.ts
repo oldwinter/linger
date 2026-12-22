@@ -152,7 +152,7 @@ const standaloneHost = <TRuntimeSettings>(): ExecutorHost<
     void operation.catch(() => undefined);
   },
   withConfigTiming: (_ref, _phase, operation) => operation(),
-  persistTargetResidency: async () => undefined,
+  persistTargetResidency: async () => "updated" as const,
   releaseIdleContext: async () => undefined,
   assertAgentAvailable: () => undefined,
   assertActivationReady: async () => undefined,

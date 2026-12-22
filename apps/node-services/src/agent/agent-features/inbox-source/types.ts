@@ -49,10 +49,16 @@ export type NotificationContextContributor = (
  */
 export type RunWakeKind = "queued" | "steered";
 
+/**
+ * Distinguishes real-time TeamHub wake hints (`"event"`) from the periodic
+ * fallback scan (`"scan"`), so scans do not impersonate freshly arrived input.
+ */
+export type RunWakeSource = "event" | "scan";
+
 /** One bound Context instance that takes up its queued TeamHub work. */
 export interface RunWakeTarget {
   readonly ref: Readonly<ExecutionContextRef>;
-  wake(kind: RunWakeKind): void;
+  wake(kind: RunWakeKind, source?: RunWakeSource): void;
 }
 
 export interface RunWakeTargetHandle {

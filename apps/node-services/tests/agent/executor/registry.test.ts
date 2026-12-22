@@ -33,6 +33,7 @@ import {
   LOCAL_COMPUTER_IDLE_TIMEOUT_MS,
   LocalComputerOfflineError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { LocalRuntimeAdmissionUnavailableError } from "../../../src/agent/runner-gateway/runner-gateway-errors.js";
 import type { RuntimeHistoryPage } from "../../../src/agent/executor/history.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -7720,6 +7721,145 @@ describe("Trusted turn activation", () => {
       expect(getStatus!()).toBe("stopped");
     } finally {
       requestActiveSpy.mockRestore();
+    }
+  });
+
+  it("reclaims input revision tracking maps on unbind, terminalContext, stopContext, and deleteAgent (P2-9)", async () => {
+    const ghostStore = createInMemoryGhostStore<TestRuntime>();
+    const contextStore = new PushContextStore();
+    await seedGhost(ghostStore, "agent-1");
+    await seedGhost(ghostStore, "agent-2");
+    const refUnbound = roomMetaRef("rev-reclaim-unbind", "agent-1");
+    const refTerminal = roomMetaRef("rev-reclaim-terminal", "agent-1");
+    const refDeleted = roomMetaRef("rev-reclaim-delete", "agent-2");
+    await contextStore.ensure(refUnbound, "active");
+    await contextStore.ensure(refTerminal, "active");
+    await contextStore.ensure(refDeleted, "active");
+
+    const harness = createHarness({ ghostStore, contextStore });
+    await harness.manager.restore();
+
+    harness.manager.noteInputArrived(refUnbound, "queued");
+    harness.manager.noteInputArrived(refTerminal, "steered");
+    harness.manager.noteInputArrived(refDeleted, "foreground");
+    expect(harness.manager.retainedInputRevisionTrackingSize()).toEqual({
+      wakeRevisions: 3,
+      freshInputRevisions: 3,
+    });
+
+    // Unbinding drops the unbound context's revision entries.
+    await contextStore.remove(refUnbound);
+    contextStore.publishLeaseLoss(refUnbound);
+    await vi.waitFor(() =>
+      expect(harness.manager.retainedInputRevisionTrackingSize()).toEqual({
+        wakeRevisions: 2,
+        freshInputRevisions: 2,
+      }),
+    );
+
+    // Terminal notification drops the terminal context's revision entries.
+    contextStore.publishTerminated(refTerminal, "room_deleted");
+    await vi.waitFor(() =>
+      expect(harness.manager.retainedInputRevisionTrackingSize()).toEqual({
+        wakeRevisions: 1,
+        freshInputRevisions: 1,
+      }),
+    );
+
+    // Deleting the agent drops its remaining context revision entries.
+    await harness.manager.deleteAgent("agent-2");
+    expect(harness.manager.retainedInputRevisionTrackingSize()).toEqual({
+      wakeRevisions: 0,
+      freshInputRevisions: 0,
+    });
+
+    // Cold/unknown keys with no active observers never allocate unbounded map entries.
+    harness.manager.noteInputArrived(
+      roomMetaRef("never-tracked-cold-key", "agent-1"),
+      "queued",
+    );
+    expect(harness.manager.retainedInputRevisionTrackingSize()).toEqual({
+      wakeRevisions: 0,
+      freshInputRevisions: 0,
+    });
+    await harness.manager.close();
+  });
+
+  it("caps persistent transient claim reconciliation retries at the total budget and resumes on explicit wake (P2-6)", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      await seedGhost(ghostStore, "agent-1");
+      const ref = roomMetaRef("reconcile-budget-cap");
+      await contextStore.ensure(ref, "active");
+
+      let claimAttempts = 0;
+      let runtimeReady = false;
+      let transientError = true;
+      const admissionError = new LocalRuntimeAdmissionUnavailableError(
+        'Local Computer runtime "antigravity" is unavailable (status: error; code: RUNTIME_DIAGNOSTIC_FAILED)',
+        {
+          diagnosticStatus: "error",
+          diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+        },
+      );
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.onActivate = async () => {
+            if (!runtimeReady) throw admissionError;
+          };
+          return fake;
+        },
+        restoreRecovery: {
+          isRecoverable: ({ error }) => error === admissionError,
+          maxRetryAttempts: () => 1,
+          retryDelayMs: () => 1_000,
+          isRuntimeReady: () => runtimeReady,
+        },
+      });
+
+      await harness.manager.restore();
+      const fake = harness.fakes.get(encodeExecutionContextRef(ref))!;
+      const origClaim = fake.state.claimLocalRun.bind(fake.state);
+      fake.state.claimLocalRun = () => {
+        claimAttempts += 1;
+        if (transientError) {
+          throw new TeamHubRuntimeStateError(
+            503,
+            "Service unavailable",
+            "UNAVAILABLE",
+            true,
+            true,
+          );
+        }
+        return origClaim();
+      };
+      // 1 retry after 1s -> exhausts and enters failPendingRuns -> 1st claim throws 503.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(claimAttempts).toBe(1);
+
+      // Advance 1 full hour -> capped at initial + 12 bounded reconcile retries = 13 total!
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(claimAttempts).toBe(13);
+
+      // Advance another hour -> stays paused at 13 (zero infinite looping).
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(claimAttempts).toBe(13);
+
+      // Explicit recovery wakes the paused reconcile and clears it cleanly!
+      transientError = false;
+      runtimeReady = true;
+      harness.manager.wakeDeferredContextRestores(() => true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(claimAttempts).toBe(14);
+      expect(await harness.manager.getContextStatus(ref)).toBe("active");
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -2190,9 +2190,16 @@ describe("RunnerGateway local Computer reconnect wait", () => {
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
     const registry = testRegistryOf(gateway);
     const events: string[] = [];
-    const unsubscribe = gateway.subscribeLocalComputerReady((computerId) => {
-      events.push(`ready:${computerId}`);
-    });
+    const readyPayloads: Array<{
+      readonly computerId: string;
+      readonly readyRuntimeTypes: readonly string[] | undefined;
+    }> = [];
+    const unsubscribe = gateway.subscribeLocalComputerReady(
+      (computerId, readyRuntimeTypes) => {
+        events.push(`ready:${computerId}`);
+        readyPayloads.push({ computerId, readyRuntimeTypes });
+      },
+    );
     const peer = new RecordingPeer();
     const originalSend = peer.send.bind(peer);
     peer.send = async (envelope) => {
@@ -2311,6 +2318,10 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         "send:ensure:agent-ag-observer",
         "ready:runner-local",
       ]);
+      expect(readyPayloads.at(-1)).toEqual({
+        computerId: "runner-local",
+        readyRuntimeTypes: ["antigravity"],
+      });
 
       // 2. Degradation ready -> error must NOT spuriously trigger ready notification.
       holdTouch = false;
@@ -2355,6 +2366,10 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         "send:registration_snapshot",
         "ready:runner-local",
       ]);
+      expect(readyPayloads.at(-1)).toEqual({
+        computerId: "runner-local",
+        readyRuntimeTypes: ["claude"],
+      });
 
       // 4. Transition error -> ready with explicit empty models: [] must NOT
       //    prematurely mark the runtime ready or fire ready notifications.
@@ -2417,6 +2432,10 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         "send:registration_snapshot",
         "ready:runner-local",
       ]);
+      expect(readyPayloads.at(-1)).toEqual({
+        computerId: "runner-local",
+        readyRuntimeTypes: ["pi"],
+      });
 
       // 6. Legacy Daemon omitting `models` (undefined) remains execution-ready
       //    and passes diagnostic admission while empty `models: []` or

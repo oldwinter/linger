@@ -475,7 +475,10 @@ export class RunnerGateway
     }
   }
   subscribeLocalComputerReady(
-    listener: (computerId: string) => void,
+    listener: (
+      computerId: string,
+      readyRuntimeTypes?: readonly LocalRuntimeType[],
+    ) => void,
   ): () => void {
     return this.#connections.subscribeLocalComputerReady(listener);
   }

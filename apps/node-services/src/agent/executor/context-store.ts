@@ -9,6 +9,7 @@ import {
   type EnsureExecutionContextResult,
   type ExecutionContextRecord,
   type ExecutionContextStore,
+  type SetTargetResidencyOptions,
   type SharedTaskScope,
 } from "./context-ref.js";
 import {
@@ -545,16 +546,57 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     }
   }
 
+  cachedRevision(ref: ExecutionContextRef): string | undefined {
+    return this.#contexts.get(encodeExecutionContextRef(ref))?.state_revision;
+  }
+
+  setTargetResidency(
+    ref: ExecutionContextRef,
+    targetResidency: ContextTargetResidency,
+  ): Promise<"updated" | "not_found">;
+  setTargetResidency(
+    ref: ExecutionContextRef,
+    targetResidency: ContextTargetResidency,
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "not_found" | "aborted">;
   async setTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-  ): Promise<"updated" | "not_found"> {
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "not_found" | "aborted"> {
     this.#assertOpen();
     assertResidency(targetResidency);
+    if (options?.shouldAbort?.()) return "aborted";
     const contextKey = encodeExecutionContextRef(ref);
+    if (options?.expectedRevision !== undefined) {
+      const observation = this.#beginObservation();
+      try {
+        if (options.shouldAbort?.()) return "aborted";
+        const updated = await this.#client.setContextResidency({
+          context_key: contextKey,
+          expected_revision: options.expectedRevision,
+          target_residency: targetResidency,
+        });
+        if (this.#closed) return "updated";
+        this.#remember(
+          updated,
+          this.#held.has(contextKey) || targetResidency === "active",
+          observation,
+        );
+        return "updated";
+      } catch (error) {
+        if (isTeamHubNotFound(error)) return "not_found";
+        if (isConflict(error)) return "aborted";
+        throw error;
+      } finally {
+        this.#endObservation(observation);
+      }
+    }
     const maxAttempts = targetResidency === "active" ? 4 : 1;
     let current = await this.get(ref);
+    if (options?.shouldAbort?.()) return "aborted";
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (options?.shouldAbort?.()) return "aborted";
       if (!current) return "not_found";
       const revision = this.#contexts.get(contextKey)?.state_revision;
       if (!revision)
@@ -562,6 +604,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       let conflictError: unknown;
       const observation = this.#beginObservation();
       try {
+        if (options?.shouldAbort?.()) return "aborted";
         const updated = await this.#client.setContextResidency({
           context_key: contextKey,
           expected_revision: revision,
@@ -591,6 +634,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       // state_revision without activating residency; retry active writes only
       // when a fresh read confirms the record is live and its revision moved.
       const refreshed = await this.get(ref);
+      if (options?.shouldAbort?.()) return "aborted";
       if (!refreshed) return "not_found";
       if (refreshed.terminalReason !== undefined) throw conflictError;
       const nextContext = this.#contexts.get(contextKey);

@@ -142,6 +142,7 @@ export interface ContextRuntimeStatePort {
   peekQueuedRun?(): RuntimeStateAwaitable<QueuedLocalRunPreview | null>;
   claimLocalRun(options?: {
     readonly claimId?: string;
+    readonly possiblyCommitted?: boolean;
   }): RuntimeStateAwaitable<ClaimedLocalRun | null>;
   requeueLocalRun(runId: string): RuntimeStateAwaitable<void>;
   /**
@@ -433,9 +434,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
   #externalQueuedPending = false;
   // Claim ID of an in-flight claimRun whose server commit outcome is unknown
-  // after a transport or 5xx error; reused on retry so TeamHub returns the
-  // already-claimed Run instead of stranding it in running.
-  #unconfirmedClaimId: string | null = null;
+  // after a transport or 5xx error. Once `possiblyCommitted` is true, it is
+  // preserved across independent retries (including transient HTTP 409
+  // conflicts) until TeamHub returns an authoritative answer or 404 Not Found.
+  #unconfirmedClaim: {
+    readonly claimId: string;
+    possiblyCommitted: boolean;
+  } | null = null;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -597,31 +602,47 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   async claimLocalRun(options?: {
     readonly claimId?: string;
+    readonly possiblyCommitted?: boolean;
   }): Promise<ClaimedLocalRun | null> {
     this.#assertOpen();
     this.#nextQueuedRun = null;
-    const claimId =
-      options?.claimId ?? this.#unconfirmedClaimId ?? runtimeClaimId();
-    this.#unconfirmedClaimId = claimId;
+    const activeClaim =
+      options?.claimId !== undefined
+        ? {
+            claimId: options.claimId,
+            possiblyCommitted:
+              (this.#unconfirmedClaim?.claimId === options.claimId &&
+                this.#unconfirmedClaim.possiblyCommitted) ||
+              options.possiblyCommitted === true,
+          }
+        : (this.#unconfirmedClaim ?? {
+            claimId: runtimeClaimId(),
+            possiblyCommitted: false,
+          });
+    this.#unconfirmedClaim = activeClaim;
     const revisionAdvanced = this.#trackOwnRevisionAdvance?.();
     let result: Awaited<ReturnType<TeamHubRuntimeStateClient["claimRun"]>>;
     try {
       result = await this.#client.claimRun({
         context_key: this.#contextKey,
         epoch: this.#epoch,
-        claim_id: claimId,
+        claim_id: activeClaim.claimId,
       });
     } catch (error) {
-      if (
-        isDefiniteClaimNotCommittedError(error) &&
-        this.#unconfirmedClaimId === claimId
+      if (isClaimOutcomeUnknownError(error)) {
+        activeClaim.possiblyCommitted = true;
+      } else if (
+        this.#unconfirmedClaim === activeClaim &&
+        (isTeamHubNotFound(error) ||
+          (!activeClaim.possiblyCommitted &&
+            isDefiniteClaimNotCommittedError(error)))
       ) {
-        this.#unconfirmedClaimId = null;
+        this.#unconfirmedClaim = null;
       }
       throw error;
     }
-    if (this.#unconfirmedClaimId === claimId) {
-      this.#unconfirmedClaimId = null;
+    if (this.#unconfirmedClaim === activeClaim) {
+      this.#unconfirmedClaim = null;
     }
     if (!result.claimed || !result.run) {
       await this.#refreshWorkState();
@@ -1178,7 +1199,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#locallyQueuedRuns.clear();
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = false;
-    this.#unconfirmedClaimId = null;
+    this.#unconfirmedClaim = null;
     this.#terminalRecoveryStop.abort();
     this.#onClose?.();
   }
@@ -1430,6 +1451,23 @@ const isTransientTerminalFailure = (error: unknown): boolean =>
   error instanceof TeamHubRuntimeStateError &&
   error.retryable &&
   (error.status === null || error.status >= 500);
+
+export const isClaimOutcomeUnknownError = (error: unknown): boolean =>
+  !(error instanceof TeamHubRuntimeStateError) ||
+  error.status === null ||
+  error.status >= 500 ||
+  error.priorAttemptOutcomeUnknown;
+
+export const isNonRetryableClaimReconcileError = (error: unknown): boolean =>
+  error instanceof TeamHubRuntimeStateError &&
+  !error.retryable &&
+  error.status !== null &&
+  error.status >= 400 &&
+  error.status < 500 &&
+  error.status !== 404 &&
+  error.status !== 409 &&
+  error.status !== 429 &&
+  !error.priorAttemptOutcomeUnknown;
 
 const isDefiniteClaimNotCommittedError = (error: unknown): boolean =>
   error instanceof TeamHubRuntimeStateError &&

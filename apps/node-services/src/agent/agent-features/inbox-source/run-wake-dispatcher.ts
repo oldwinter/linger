@@ -5,6 +5,7 @@ import {
 } from "../../observability/agent-log.js";
 import type {
   RunWakeKind,
+  RunWakeSource,
   RunWakeTarget,
   RunWakeTargetHandle,
   RunWakeTargetRegistrar,
@@ -15,7 +16,10 @@ export interface RunWakeDispatcherOptions {
    * Claims a Context this process does not hold yet. Binding the claimed
    * Context registers its target, which then receives the pending wake.
    */
-  readonly claimContext: (contextKey: string) => Promise<unknown>;
+  readonly claimContext: (
+    contextKey: string,
+    source?: RunWakeSource,
+  ) => Promise<unknown>;
   /** Contexts whose queued Run or Message steer outlived its hint. */
   readonly listWaitingContexts: (
     signal: AbortSignal,
@@ -55,7 +59,10 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
   readonly #targets = new Map<string, RunWakeTarget>();
   readonly #earlyWakes = new Map<
     string,
-    { readonly kinds: Set<RunWakeKind>; readonly receivedAt: number }
+    {
+      readonly kinds: Map<RunWakeKind, RunWakeSource>;
+      readonly receivedAt: number;
+    }
   >();
   readonly #stop = new AbortController();
   #timer: ReturnType<typeof setTimeout> | null = null;
@@ -86,7 +93,8 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       throw new Error(`Run wake target already exists for ${key}`);
     this.#targets.set(key, target);
     const early = this.#takeEarlyWake(key);
-    for (const kind of early ?? []) this.#deliver(key, target, kind);
+    for (const [kind, source] of early ?? [])
+      this.#deliver(key, target, kind, source);
     return {
       stop: () => {
         if (this.#targets.get(key) === target) this.#targets.delete(key);
@@ -95,18 +103,24 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
   }
 
   /** One hint for one Context; never waits for the work it starts. */
-  wake(contextKey: string, kind: RunWakeKind): void {
+  wake(
+    contextKey: string,
+    kind: RunWakeKind,
+    source: RunWakeSource = "event",
+  ): void {
     if (this.#stop.signal.aborted) return;
     const target = this.#targets.get(contextKey);
     if (target) {
-      this.#deliver(contextKey, target, kind);
+      this.#deliver(contextKey, target, kind, source);
       return;
     }
-    this.#recordEarlyWake(contextKey, kind);
+    this.#recordEarlyWake(contextKey, kind, source);
     void Promise.resolve()
       .then(() => {
         if (this.#stop.signal.aborted) return;
-        return this.#claimContext(contextKey);
+        return source === "scan"
+          ? this.#claimContext(contextKey, "scan")
+          : this.#claimContext(contextKey);
       })
       .catch((error: unknown) =>
         this.#logger.log("warn", RUN_WAKE_LOG_EVENTS.claimFailed, {
@@ -153,8 +167,9 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       return;
     }
     // A waiting Context may hold a queued Run or a steer, so its target
-    // reads the work state instead of claiming on trust.
-    for (const key of keys) this.wake(key, "steered");
+    // reads the work state instead of claiming on trust. Tag fallback scans
+    // distinctly so they never impersonate newly arrived real-time steers.
+    for (const key of keys) this.wake(key, "steered", "scan");
     this.#logger.log(
       keys.length > 0 ? "info" : "debug",
       RUN_WAKE_LOG_EVENTS.scanFinished,
@@ -175,9 +190,15 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     this.#timer.unref?.();
   }
 
-  #deliver(contextKey: string, target: RunWakeTarget, kind: RunWakeKind) {
+  #deliver(
+    contextKey: string,
+    target: RunWakeTarget,
+    kind: RunWakeKind,
+    source: RunWakeSource,
+  ) {
     try {
-      target.wake(kind);
+      if (source === "scan") target.wake(kind, "scan");
+      else target.wake(kind);
     } catch (error) {
       this.#logger.log("warn", RUN_WAKE_LOG_EVENTS.targetFailed, {
         contextKey,
@@ -187,7 +208,11 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     }
   }
 
-  #recordEarlyWake(contextKey: string, kind: RunWakeKind): void {
+  #recordEarlyWake(
+    contextKey: string,
+    kind: RunWakeKind,
+    source: RunWakeSource,
+  ): void {
     const now = this.#now();
     this.#purgeEarlyWakes(now);
     const existing = this.#earlyWakes.get(contextKey);
@@ -197,13 +222,20 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       const oldest = this.#earlyWakes.keys().next().value;
       if (oldest !== undefined) this.#earlyWakes.delete(oldest);
     }
+    const kinds = existing?.kinds ?? new Map<RunWakeKind, RunWakeSource>();
+    // Never downgrade a real-time "event" wake to a fallback "scan" wake.
+    if (kinds.get(kind) !== "event") {
+      kinds.set(kind, source);
+    }
     this.#earlyWakes.set(contextKey, {
-      kinds: (existing?.kinds ?? new Set<RunWakeKind>()).add(kind),
+      kinds,
       receivedAt: now,
     });
   }
 
-  #takeEarlyWake(contextKey: string): ReadonlySet<RunWakeKind> | undefined {
+  #takeEarlyWake(
+    contextKey: string,
+  ): ReadonlyMap<RunWakeKind, RunWakeSource> | undefined {
     this.#purgeEarlyWakes(this.#now());
     const wake = this.#earlyWakes.get(contextKey);
     this.#earlyWakes.delete(contextKey);

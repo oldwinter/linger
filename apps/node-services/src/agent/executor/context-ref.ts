@@ -272,6 +272,20 @@ export interface EnsureExecutionContextResult {
   readonly record: ExecutionContextRecord;
 }
 
+export interface SetTargetResidencyOptions {
+  /**
+   * Aborts the residency write before sending the remote CAS mutation when
+   * foreground input arrives during the async read/write window.
+   */
+  readonly shouldAbort?: () => boolean;
+  /**
+   * Pins the CAS `expected_revision` to a previously observed state_revision
+   * (e.g. from background preparation), returning `"aborted"` on 409 conflict
+   * instead of re-reading and overwriting concurrent foreground input.
+   */
+  readonly expectedRevision?: string;
+}
+
 export interface ExecutionContextStore {
   ensure(
     ref: ExecutionContextRef,
@@ -284,6 +298,13 @@ export interface ExecutionContextStore {
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
   ): Promise<"updated" | "not_found">;
+  setTargetResidency(
+    ref: ExecutionContextRef,
+    targetResidency: ContextTargetResidency,
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "not_found" | "aborted">;
+  /** Last observed CAS state_revision for `ref`, if tracked by this store. */
+  cachedRevision?(ref: ExecutionContextRef): string | undefined;
   remove(ref: ExecutionContextRef): Promise<"removed" | "not_found">;
   removeByAgent(agentId: string): Promise<number>;
   evictByAgent?(agentId: string): Promise<number>;

@@ -322,7 +322,10 @@ export interface AgentManagerApplicationOptions {
         | "dsh",
     ) => boolean;
     readonly subscribeLocalComputerReady?: (
-      listener: (computerId: string) => void,
+      listener: (
+        computerId: string,
+        readyRuntimeTypes?: readonly LocalRuntimeType[],
+      ) => void,
     ) => () => void;
   };
   readonly contextViewSessions: ContextViewSessions;
@@ -626,12 +629,13 @@ export const createAgentManagerApplication = (
     contextKey: string,
     mode: "work" | "changed",
     stateRevision?: string,
+    wakeSource: "event" | "scan" = "event",
   ): Promise<boolean> => {
     if (mode === "work") {
       try {
         agentManager.noteInputArrived(
           decodeExecutionContextKey(contextKey),
-          "steered",
+          wakeSource === "scan" ? "scan" : "steered",
         );
       } catch {
         // Invalid context keys are rejected by the store call below.
@@ -656,7 +660,8 @@ export const createAgentManagerApplication = (
   const runWakes =
     stateBackend.kind === "teamhub"
       ? new RunWakeDispatcher({
-          claimContext: (contextKey) => bindRuntimeContext(contextKey, "work"),
+          claimContext: (contextKey, source) =>
+            bindRuntimeContext(contextKey, "work", undefined, source),
           listWaitingContexts: (signal) =>
             stateBackend.client.listWaitingContexts(signal),
           logger: createAgentLogger({ component: "run-wake" }),
@@ -848,8 +853,11 @@ export const createAgentManagerApplication = (
     features,
     ...(runWakes
       ? {
-          redeliverWake: (contextKey: string, kind: RunWakeKind) =>
-            runWakes.wake(contextKey, kind),
+          redeliverWake: (
+            contextKey: string,
+            kind: RunWakeKind,
+            source?: "event" | "scan",
+          ) => runWakes.wake(contextKey, kind, source),
         }
       : {}),
     identityResolver: options.identityResolver,
@@ -898,10 +906,14 @@ export const createAgentManagerApplication = (
       shouldSuspend: shouldSuspendContextRestoreFailure,
       maxRetryAttempts: resolveContextRestoreMaxRetryAttempts,
       retryCategory: resolveContextRestoreRetryCategory,
+      canWakeOnRuntimeReady: ({ error }) => isLocalComputerOfflineError(error),
       retryDelayMs: resolveContextRestoreRetryDelayMs,
       exhaustedRunFailure: resolveContextRestoreExhaustedRunFailure,
       isRuntimeReady: (runtime) =>
         isLocalRuntimeExecutionReady(runtime, options.runnerGateway),
+      readyScopeKey: (runtime) =>
+        `${runtime.placement.computerId}\0${runtime.placement.runtimeType}`,
+      computerScopeKey: (runtime) => runtime.placement.computerId,
     },
     shouldActivateOnRestore: async ({ ref }) =>
       stateBackend.kind === "teamhub"
@@ -954,13 +966,25 @@ export const createAgentManagerApplication = (
   // quietly, so a Context terminal during shutdown never observes a TDZ.
   agentMemoryServices?.start(agentManager);
   let unsubscribeLocalComputerReady =
-    options.runnerGateway?.subscribeLocalComputerReady?.((computerId) => {
-      agentManager.wakeDeferredContextRestores(
-        ({ runtime }) =>
-          runtime.placement.computerId === computerId &&
-          isLocalRuntimeExecutionReady(runtime, options.runnerGateway),
-      );
-    });
+    options.runnerGateway?.subscribeLocalComputerReady?.(
+      (computerId, readyRuntimeTypes) => {
+        const readySet = readyRuntimeTypes
+          ? new Set(readyRuntimeTypes)
+          : undefined;
+        agentManager.wakeDeferredContextRestores(
+          ({ runtime }) =>
+            runtime.placement.computerId === computerId &&
+            (readySet !== undefined
+              ? readySet.has(runtime.placement.runtimeType)
+              : isLocalRuntimeExecutionReady(runtime, options.runnerGateway)),
+          readyRuntimeTypes !== undefined
+            ? readyRuntimeTypes.map(
+                (runtimeType) => `${computerId}\0${runtimeType}`,
+              )
+            : [computerId],
+        );
+      },
+    );
   runWakes?.start();
   return {
     agentManager,

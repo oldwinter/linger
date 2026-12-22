@@ -7,6 +7,7 @@ import type {
   EnsureExecutionContextResult,
   ExecutionContextRecord,
   ExecutionContextStore,
+  SetTargetResidencyOptions,
 } from "../../../src/agent/executor/context-ref.js";
 
 export const createInMemoryExecutionContextStore = (): ExecutionContextStore =>
@@ -14,6 +15,7 @@ export const createInMemoryExecutionContextStore = (): ExecutionContextStore =>
 
 class InMemoryExecutionContextStore implements ExecutionContextStore {
   readonly #records = new Map<ExecutionContextKey, ExecutionContextRecord>();
+  readonly #revisions = new Map<ExecutionContextKey, number>();
   #closed = false;
 
   async ensure(
@@ -31,6 +33,7 @@ class InMemoryExecutionContextStore implements ExecutionContextStore {
       targetResidency: initialTargetResidency,
     });
     this.#records.set(key, record);
+    this.#revisions.set(key, 1);
     return { created: true, record: cloneRecord(record) };
   }
 
@@ -56,15 +59,38 @@ class InMemoryExecutionContextStore implements ExecutionContextStore {
     return (await this.list()).filter(({ ref }) => ref.agentId === agentId);
   }
 
+  cachedRevision(ref: ExecutionContextRecord["ref"]): string | undefined {
+    const rev = this.#revisions.get(encodeExecutionContextRef(ref));
+    return rev === undefined ? undefined : String(rev);
+  }
+
+  setTargetResidency(
+    ref: ExecutionContextRecord["ref"],
+    targetResidency: ContextTargetResidency,
+  ): Promise<"updated" | "not_found">;
+  setTargetResidency(
+    ref: ExecutionContextRecord["ref"],
+    targetResidency: ContextTargetResidency,
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "not_found" | "aborted">;
   async setTargetResidency(
     ref: ExecutionContextRecord["ref"],
     targetResidency: ContextTargetResidency,
-  ): Promise<"updated" | "not_found"> {
+    options?: SetTargetResidencyOptions,
+  ): Promise<"updated" | "not_found" | "aborted"> {
     this.#assertOpen();
     assertResidency(targetResidency);
+    if (options?.shouldAbort?.()) return "aborted";
     const key = encodeExecutionContextRef(ref);
     const existing = this.#records.get(key);
     if (!existing) return "not_found";
+    const currentRevision = String(this.#revisions.get(key) ?? 1);
+    if (
+      options?.expectedRevision !== undefined &&
+      options.expectedRevision !== currentRevision
+    ) {
+      return "aborted";
+    }
     this.#records.set(
       key,
       cloneRecord({
@@ -84,6 +110,7 @@ class InMemoryExecutionContextStore implements ExecutionContextStore {
           : { compactionState: existing.compactionState }),
       }),
     );
+    this.#revisions.set(key, (this.#revisions.get(key) ?? 1) + 1);
     return "updated";
   }
 

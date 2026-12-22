@@ -3,7 +3,11 @@ import {
   type BoundFeatureContext,
   type FeatureDeclaration,
 } from "../contracts.js";
-import type { RunWakeKind, RunWakeTargetRegistrar } from "./types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+  RunWakeTargetRegistrar,
+} from "./types.js";
 
 export const INBOX_SOURCE_FEATURE_ID = "inbox-source";
 
@@ -17,7 +21,11 @@ export interface InboxSourceHost {
    * TeamHub queued Inbox work for the bound Context: activate it when needed
    * and let its Shell claim the Run or read the steer.
    */
-  takeUpQueuedInput(context: BoundFeatureContext, kind: RunWakeKind): void;
+  takeUpQueuedInput(
+    context: BoundFeatureContext,
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+  ): void;
 }
 
 /**
@@ -49,7 +57,8 @@ export function createInboxSourceFeature(
         onContextBound: () => {
           const handle = deps.wakes.registerTarget({
             ref: Object.freeze({ ...context.ref }),
-            wake: (kind) => deps.host.takeUpQueuedInput(context, kind),
+            wake: (kind, source) =>
+              deps.host.takeUpQueuedInput(context, kind, source),
           });
           return {
             stop: async () => handle.stop(),
