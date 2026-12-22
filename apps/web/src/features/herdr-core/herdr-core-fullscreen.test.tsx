@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { StrictMode, type ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { hasOpenModalDialog } from "@/lib/modal-presence";
@@ -187,6 +187,8 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     expect(dialog.contains(workbench)).toBe(true);
     expect(backdrop.className).toContain("z-[60]");
     expect(dialog.className).toContain("z-[61]");
+    expect(dialog.className).toContain("data-desktop-chrome='overlay'");
+    expect(dialog.className).toContain("env(titlebar-area-height,44px)");
     expect(dialog).toHaveAttribute("role", "dialog");
     expect(dialog).toHaveAttribute("aria-modal", "true");
     expect(hasOpenModalDialog()).toBe(true);
@@ -199,24 +201,94 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
       screen.getByTestId("herdr-toggle-fullscreen"),
     );
 
-    // Escape exits fullscreen and moves the workbench cleanly back into the
-    // inline sidebar container while preserving focus on the toggle control.
+    // Background sibling root is marked inert while fullscreen modal is open.
+    const appRoot = surface.parentElement!;
+    expect(appRoot.hasAttribute("inert")).toBe(true);
+
+    // Shift+Tab from the first focusable wraps to the last inside the dialog
+    // instead of escaping behind the modal, and Tab from last wraps to first.
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+    const copyBtn = screen.getByRole("button", { name: /Copy command/i });
+    refreshBtn.focus();
+    fireEvent.keyDown(refreshBtn, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(copyBtn);
+    fireEvent.keyDown(copyBtn, { key: "Tab" });
+    expect(document.activeElement).toBe(refreshBtn);
+
+    // Escape exits fullscreen, removes background inert, and moves the
+    // workbench cleanly back into the inline sidebar container while restoring
+    // focus to the fullscreen toggle button.
     fireEvent.keyDown(window, { key: "Escape" });
 
     expect(screen.queryByTestId("herdr-fullscreen-portal")).toBeNull();
     expect(screen.queryByTestId("herdr-fullscreen-backdrop")).toBeNull();
+    expect(appRoot.hasAttribute("inert")).toBe(false);
     expect(surface.contains(workbench)).toBe(true);
     expect(hasOpenModalDialog()).toBe(false);
     expect(document.activeElement).toBe(
       screen.getByTestId("herdr-toggle-fullscreen"),
     );
 
-    // Re-expand and unmount while fullscreen: portal host must be cleaned up.
+    // Re-expand and unmount while fullscreen: portal host AND background inert
+    // must both be cleaned up.
     fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
     expect(screen.getByTestId("herdr-fullscreen-portal").parentElement).toBe(
       document.body,
     );
+    expect(appRoot.hasAttribute("inert")).toBe(true);
     unmount();
+    expect(
+      document.querySelector('[data-testid="herdr-fullscreen-portal"]'),
+    ).toBeNull();
+    expect(appRoot.hasAttribute("inert")).toBe(false);
+  });
+
+  it("cleans up background inert and portal host cleanly under React StrictMode", async () => {
+    const unavailableClient = createMockClient({
+      getStatus: vi.fn().mockRejectedValue(
+        new HerdrCoreApiError({
+          status: 503,
+          kind: "unavailable",
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "herdr-core server is stopped",
+        }),
+      ),
+    });
+
+    const { container, unmount } = renderWithQuery(
+      <StrictMode>
+        <div data-testid="strict-sidebar-host">
+          <button type="button">Hide sidebar</button>
+          <HerdrCoreWorkbench
+            client={unavailableClient}
+            computerId="comp-strict"
+            directOpen
+          />
+        </div>
+      </StrictMode>,
+    );
+
+    await screen.findByTestId("herdr-core-workbench");
+    expect(container.hasAttribute("inert")).toBe(false);
+
+    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+    expect(screen.getByTestId("herdr-fullscreen-portal").parentElement).toBe(
+      document.body,
+    );
+    expect(container.hasAttribute("inert")).toBe(true);
+
+    // Exit restores inert=false and returns focus to the fullscreen toggle.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(container.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(
+      screen.getByTestId("herdr-toggle-fullscreen"),
+    );
+
+    // Re-enter and unmount under StrictMode: zero leaked inert or portal nodes.
+    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+    expect(container.hasAttribute("inert")).toBe(true);
+    unmount();
+    expect(container.hasAttribute("inert")).toBe(false);
     expect(
       document.querySelector('[data-testid="herdr-fullscreen-portal"]'),
     ).toBeNull();
@@ -266,6 +338,9 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     act(() => ws.emitOpen());
 
     expect(surface.contains(workspace)).toBe(true);
+    const actions = screen.getByTestId("terminal-workspace-actions");
+    expect(actions.className).toContain("flex-wrap");
+    expect(actions.className).not.toContain("shrink-0");
 
     // Toggle fullscreen repeatedly on running TerminalWorkspace.
     for (let round = 0; round < 3; round += 1) {
@@ -298,6 +373,9 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
       fireEvent.keyDown(window, { key: "Escape" });
       expect(screen.queryByTestId("herdr-fullscreen-dialog")).toBeNull();
       expect(surface.contains(workspace)).toBe(true);
+      const actions = screen.getByTestId("terminal-workspace-actions");
+      expect(actions.className).toContain("flex-wrap");
+      expect(actions.className).not.toContain("shrink-0");
     }
 
     expect(ws.readyState).toBe(FakeWebSocket.OPEN);

@@ -772,7 +772,10 @@ export function TerminalWorkspace({
             );
           })}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        <div
+          className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5"
+          data-testid="terminal-workspace-actions"
+        >
           {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
           {tool(
             Layout2ColumnIcon,

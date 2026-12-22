@@ -39,9 +39,7 @@ async function checkVisibleAndHittable(
       cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight
         ? document.elementFromPoint(cx, cy)
         : null;
-    const hitOk = Boolean(
-      hit && (el === hit || el.contains(hit) || hit.contains(el)),
-    );
+    const hitOk = Boolean(hit && (el === hit || el.contains(hit)));
     return {
       found: true,
       hitOk,
@@ -95,13 +93,19 @@ async function seedDesktopTerminalSidebar(
         activeTabId: "terminals:current",
         closedStack: [],
         lastEvicted: null,
-        openTabIds: ["terminals:current"],
+        openTabIds: ["terminals:current", "collaboration:current"],
         tabs: {
           "terminals:current": {
             id: "terminals:current",
             kind: "terminals",
             lastActivatedAt: Date.now(),
             title: "Terminals",
+          },
+          "collaboration:current": {
+            id: "collaboration:current",
+            kind: "collaboration",
+            lastActivatedAt: Date.now() - 1_000,
+            title: "Collaboration",
           },
         },
       }),
@@ -185,9 +189,17 @@ async function seedDesktopTerminalSidebar(
           });
         }
         send(data) {
-          window.__herdrMockWsSent.push(
-            typeof data === "string" ? data : "binary",
-          );
+          if (typeof data === "string") {
+            window.__herdrMockWsSent.push(data);
+          } else {
+            const bytes =
+              data instanceof ArrayBuffer
+                ? Array.from(new Uint8Array(data))
+                : Array.from(
+                    new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+                  );
+            window.__herdrMockWsSent.push(bytes);
+          }
         }
         close() {
           this.readyState = 3;
@@ -277,7 +289,30 @@ describe(
         ).toBe(true);
       }
 
-      // Exit via Escape and verify normal 518px sidebar + Terminal tab are restored.
+      // Shift+Tab twice from Exit Fullscreen must stay trapped inside the
+      // fullscreen modal (never reaching Hide sidebar behind the backdrop).
+      await browser.keyboard.press("Shift+Tab");
+      await browser.keyboard.press("Shift+Tab");
+      const trapped = await browser.evaluate(() => {
+        const dialog = document.querySelector<HTMLElement>(
+          '[data-testid="herdr-fullscreen-dialog"]',
+        );
+        const active = document.activeElement as HTMLElement | null;
+        const root = document.getElementById("root");
+        return {
+          activeInsideDialog: Boolean(
+            dialog && active && dialog.contains(active),
+          ),
+          activeLabel:
+            active?.getAttribute("aria-label") ?? active?.textContent?.trim(),
+          rootInert: Boolean(root?.hasAttribute("inert")),
+        };
+      });
+      expect(trapped.activeInsideDialog).toBe(true);
+      expect(trapped.rootInert).toBe(true);
+
+      // Exit via Escape and verify normal 518px sidebar, Terminal tab, inert
+      // cleanup, and focus restore to the fullscreen toggle button.
       await browser.keyboard.press("Escape");
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
@@ -287,20 +322,31 @@ describe(
         const tab = document.querySelector<HTMLElement>(
           '[role="tab"][aria-selected="true"]',
         );
+        const root = document.getElementById("root");
+        const active = document.activeElement as HTMLElement | null;
         return {
           activeTab: tab?.textContent?.trim(),
+          focusOnToggle:
+            active?.getAttribute("data-testid") === "herdr-toggle-fullscreen",
           maximized: sb?.getAttribute("data-maximized"),
+          rootInert: Boolean(root?.hasAttribute("inert")),
           width: sb ? Math.round(sb.getBoundingClientRect().width) : null,
         };
       });
       expect(restored).toEqual({
         activeTab: "Terminals",
+        focusOnToggle: true,
         maximized: null,
+        rootInert: false,
         width: 518,
       });
 
-      // 2. Verify narrower desktop viewport (1280x800).
+      // 2. Verify narrower desktop viewport (1280x800) AND Windows native
+      // caption overlay clearance (data-desktop-chrome="overlay", height 44px).
       await browser.setViewport({ height: 800, width: 1280 });
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-chrome", "overlay");
+      });
       await toggleFullscreen.tap();
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
@@ -311,10 +357,20 @@ describe(
       );
       expect(narrowHit.inViewport).toBe(true);
       expect(narrowHit.hitOk).toBe(true);
+      const overlayExitHit = await checkVisibleAndHittable(
+        browser,
+        '[data-testid="herdr-toggle-fullscreen"]',
+      );
+      expect(overlayExitHit.inViewport).toBe(true);
+      expect(overlayExitHit.hitOk).toBe(true);
+      expect(overlayExitHit.rect!.y).toBeGreaterThanOrEqual(44);
       await toggleFullscreen.tap();
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
       ).toBeHidden();
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-chrome", "inset");
+      });
 
       // 3. Control case: maximize right sidebar first, then expand fullscreen,
       // verify identical clean visibility and exit restores maximized sidebar.
@@ -452,17 +508,145 @@ describe(
       expect(exitHit.inViewport).toBe(true);
       expect(exitHit.hitOk).toBe(true);
 
-      // Exit fullscreen and verify 518px sidebar, active Terminal tab, and live session survive.
-      await toggleFullscreen.tap();
+      // Escape inside running xterm must pass byte 27 (\x1b) to the PTY without
+      // closing fullscreen.
+      await browser.evaluate(() => {
+        document
+          .querySelector<HTMLTextAreaElement>(
+            '[data-testid="herdr-xterm-view"] .xterm-helper-textarea',
+          )
+          ?.focus();
+      });
+      await browser.keyboard.press("Escape");
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeVisible();
+      const sentEscapeByte = await browser.evaluate(() => {
+        const sent =
+          (window as unknown as { __herdrMockWsSent?: unknown[] })
+            .__herdrMockWsSent ?? [];
+        return sent.some(
+          (entry) =>
+            (Array.isArray(entry) && entry.includes(27)) ||
+            (typeof entry === "string" && entry.includes("\x1b")),
+        );
+      });
+      expect(sentEscapeByte).toBe(true);
+
+      // Windows caption overlay (data-desktop-chrome="overlay") at 1280x800:
+      // running terminal Exit Fullscreen button must clear the 44px overlay.
+      await browser.setViewport({ height: 800, width: 1280 });
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-chrome", "overlay");
+      });
+      const winExitHit = await checkVisibleAndHittable(
+        browser,
+        '[data-testid="herdr-toggle-fullscreen"]',
+      );
+      expect(winExitHit.inViewport).toBe(true);
+      expect(winExitHit.hitOk).toBe(true);
+      expect(winExitHit.rect!.y).toBeGreaterThanOrEqual(44);
+
+      // Narrow 320px Web viewport: toolbar wraps cleanly so Exit Fullscreen and
+      // Refresh stay strictly inside the dialog and viewport (no clipping).
+      await browser.evaluate(() => {
+        document.documentElement.removeAttribute("data-desktop-chrome");
+        document.documentElement.removeAttribute("data-desktop-shell");
+      });
+      await browser.setViewport({ height: 640, width: 320 });
+      const narrowWeb = await browser.evaluate(() => {
+        const dialog = document.querySelector<HTMLElement>(
+          '[data-testid="herdr-fullscreen-dialog"]',
+        );
+        const exitBtn = document.querySelector<HTMLElement>(
+          '[data-testid="herdr-toggle-fullscreen"]',
+        );
+        const refreshBtn = document.querySelector<HTMLElement>(
+          '[data-testid="terminal-workspace-actions"] button[aria-label="Refresh"]',
+        );
+        if (!dialog || !exitBtn || !refreshBtn) return null;
+        const dr = dialog.getBoundingClientRect();
+        const er = exitBtn.getBoundingClientRect();
+        const rr = refreshBtn.getBoundingClientRect();
+        return {
+          dialogRight: Math.round(dr.right),
+          exitLeft: Math.round(er.left),
+          exitRight: Math.round(er.right),
+          refreshRight: Math.round(rr.right),
+        };
+      });
+      expect(narrowWeb).not.toBeNull();
+      expect(narrowWeb!.exitLeft).toBeGreaterThanOrEqual(0);
+      expect(narrowWeb!.exitRight).toBeLessThanOrEqual(narrowWeb!.dialogRight);
+      expect(narrowWeb!.refreshRight).toBeLessThanOrEqual(
+        narrowWeb!.dialogRight,
+      );
+      const narrowExitHit = await checkVisibleAndHittable(
+        browser,
+        '[data-testid="herdr-toggle-fullscreen"]',
+      );
+      expect(narrowExitHit.inViewport).toBe(true);
+      expect(narrowExitHit.hitOk).toBe(true);
+
+      // Restore 1573x820 desktop inset shell and verify Ctrl+Alt+ArrowRight
+      // switches away from Terminals, exits fullscreen portal, clears inert,
+      // and switching back preserves the live PTY session (wsCount === 1).
+      await browser.setViewport({ height: 820, width: 1573 });
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-shell", "true");
+        document.documentElement.setAttribute("data-desktop-chrome", "inset");
+        document
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="herdr-toggle-fullscreen"]',
+          )
+          ?.focus();
+      });
+      await browser.keyboard.press("Control+Alt+ArrowRight");
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
       ).toBeHidden();
+      const afterTabSwitch = await browser.evaluate(() => {
+        const tab = document.querySelector<HTMLElement>(
+          '[role="tab"][aria-selected="true"]',
+        );
+        const root = document.getElementById("root");
+        return {
+          activeTab: tab?.textContent?.trim(),
+          portalPresent: Boolean(
+            document.querySelector('[data-testid="herdr-fullscreen-portal"]'),
+          ),
+          rootInert: Boolean(root?.hasAttribute("inert")),
+          wsCount: (window as unknown as { __herdrMockWsCount?: number })
+            .__herdrMockWsCount,
+        };
+      });
+      expect(afterTabSwitch).toEqual({
+        activeTab: "Collaboration",
+        portalPresent: false,
+        rootInert: false,
+        wsCount: 1,
+      });
 
-      // Re-enter fullscreen and exit once more to prove consistent round-trip stability.
+      // Switch back to Terminals tab: parked inline, same live session.
+      await screen.getByRole("tab", "Terminals").tap();
+      await expect(xtermView).toBeVisible();
+
+      // Re-enter fullscreen, verify Shift+Tab stays inside dialog, and exit
+      // cleanly with focus restored to the fullscreen toggle button.
       await toggleFullscreen.tap();
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
       ).toBeVisible();
+      await browser.keyboard.press("Shift+Tab");
+      await browser.keyboard.press("Shift+Tab");
+      const runningTrapped = await browser.evaluate(() => {
+        const dialog = document.querySelector<HTMLElement>(
+          '[data-testid="herdr-fullscreen-dialog"]',
+        );
+        const active = document.activeElement as HTMLElement | null;
+        return Boolean(dialog && active && dialog.contains(active));
+      });
+      expect(runningTrapped).toBe(true);
       await toggleFullscreen.tap();
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
@@ -473,8 +657,11 @@ describe(
         const tab = document.querySelector<HTMLElement>(
           '[role="tab"][aria-selected="true"]',
         );
+        const active = document.activeElement as HTMLElement | null;
         return {
           activeTab: tab?.textContent?.trim(),
+          focusOnToggle:
+            active?.getAttribute("data-testid") === "herdr-toggle-fullscreen",
           hasXterm: Boolean(
             document.querySelector('[data-testid="herdr-xterm-view"] .xterm'),
           ),
@@ -486,6 +673,7 @@ describe(
       });
       expect(state).toEqual({
         activeTab: "Terminals",
+        focusOnToggle: true,
         hasXterm: true,
         maximized: null,
         width: 518,
