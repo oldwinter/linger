@@ -43,9 +43,11 @@ export interface FrozenWorkStateBoundary {
   readonly nextQueuedRun?: {
     readonly runId: string;
     readonly sourceInboxIds: ReadonlySet<string>;
+    readonly initialInputIds?: ReadonlySet<string>;
   };
   readonly steerInputIds: ReadonlySet<string>;
   readonly steerGroupIds: ReadonlySet<string>;
+  readonly steerCreatedAtMs?: ReadonlyMap<string, number>;
 }
 
 /**
@@ -107,6 +109,11 @@ export interface FrozenFailureBatch {
    * the post-sweep conditional suspend CAS.
    */
   maxSettledInputSequence?: string;
+  /**
+   * TeamHub server `maxInputCreatedAtMs` of the first Run settled by this
+   * exhausted batch (same-server clock reference for P2-1 multi-Run drain).
+   */
+  firstSettledRunCreatedAtMs?: number;
   /** True when the backing Context store supports authoritative TeamHub input sequences. */
   readonly sequenceAuthorityAvailable: boolean;
   /**

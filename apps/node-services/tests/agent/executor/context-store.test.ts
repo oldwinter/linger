@@ -1121,6 +1121,59 @@ describe("TeamHub Execution Context store", () => {
       await store.close();
     }
   });
+
+  it("aborts setTargetResidency when cache state_revision or next_input_sequence drifts during beforeWrite (Round 7 P2-3)", async () => {
+    const context = runtimeContext("active");
+    let serverRevision = "8";
+    let serverSeq = "1";
+    const getContext = vi.fn(async () => ({
+      ...context,
+      state_revision: serverRevision,
+      next_input_sequence: serverSeq,
+    }));
+    const setContextResidency = vi.fn(async () => ({
+      ...context,
+      target_residency: "suspended" as const,
+      state_revision: "10",
+      next_input_sequence: serverSeq,
+    }));
+    const store = await startedStore({
+      getContext,
+      setContextResidency,
+    });
+    try {
+      let releaseBeforeWrite!: () => void;
+      const beforeWriteEntered = new Promise<void>((resolve) => {
+        // resolved inside beforeWrite
+        void resolve;
+      });
+      void beforeWriteEntered;
+      let beforeWriteStarted = false;
+      const pending = store.setTargetResidency(roomRef, "suspended", {
+        beforeWrite: async () => {
+          beforeWriteStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseBeforeWrite = resolve;
+          });
+          return true;
+        },
+      });
+      await vi.waitFor(() => expect(beforeWriteStarted).toBe(true));
+
+      // Trusted B advances TeamHub to rev 9 / seq 2 and refreshes store cache
+      // while beforeWrite is still awaiting.
+      serverRevision = "9";
+      serverSeq = "2";
+      await store.claimByKey(context.context_key, true, "changed");
+
+      // Releasing beforeWrite MUST abort without issuing POST suspended@9!
+      releaseBeforeWrite();
+      await expect(pending).resolves.toBe("aborted");
+      expect(setContextResidency).not.toHaveBeenCalled();
+    } finally {
+      await store.close();
+    }
+  });
 });
 
 const startedStore = async (

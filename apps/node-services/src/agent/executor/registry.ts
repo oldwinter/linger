@@ -112,6 +112,30 @@ interface PendingContext<TRuntimeSettings> {
   readonly promise: Promise<ContextExecutor<TRuntimeSettings>>;
 }
 
+interface AdmissionCycleAnchor {
+  readonly startedMonotonicMs: number;
+  readonly startFreshInputRevision: number;
+  /**
+   * Original head queued Run and its exact pre-exhaustion `initial_input_ids`
+   * captured when the admission cycle began (or when advancing to the next
+   * pre-existing Run). Never widened for the same `runId` across retries or
+   * `exhausted_resnapshot`, so same-Inbox messages coalesced into a queued Run
+   * are always detected and requeued.
+   */
+  frozenHeadRun?: {
+    readonly runId: string;
+    readonly initialInputIds: ReadonlySet<string>;
+  };
+  /** Pre-exhaustion pending steer input IDs that belong to this cycle. */
+  readonly exhaustedSteerInputIds?: ReadonlySet<string>;
+  /**
+   * TeamHub server `maxInputCreatedAtMs` of the first Run settled in this
+   * exhausted cycle, providing a skew-immune same-server batch reference for
+   * draining multiple pre-existing Runs (P2-1).
+   */
+  firstSettledRunCreatedAtMs?: number;
+}
+
 interface PendingClaimReconcile<TRuntimeSettings> {
   readonly key: string;
   readonly ref: Readonly<ExecutionContextRef>;
@@ -144,6 +168,8 @@ interface PendingClaimReconcile<TRuntimeSettings> {
   executingPromise: Promise<void> | null;
   /** Incremented on every explicit recovery trigger (runtime-ready or fresh input). */
   wakeGeneration: number;
+  /** Admission-cycle metadata carried into `exhausted_resnapshot` & multi-Run drain. */
+  cycleAnchor?: AdmissionCycleAnchor;
 }
 
 interface InlineSnapshotRetryOrigin {
@@ -175,6 +201,8 @@ interface DeferredContextRestore<TRuntimeSettings> {
   readonly triggeredByReadyGeneration?: number;
   /** Consecutive immediate ready-triggered retries without sleeping on backoff. */
   readonly consecutiveImmediateReadyRetries?: number;
+  /** Admission-cycle metadata preserved across bounded admission retries. */
+  readonly cycleAnchor?: AdmissionCycleAnchor;
 }
 
 interface InFlightRestoreAttempt<TRuntimeSettings> {
@@ -186,6 +214,7 @@ interface InFlightRestoreAttempt<TRuntimeSettings> {
   readonly consecutiveImmediateReadyRetries: number;
   readonly wasWakeOnRuntimeReady: boolean;
   readonly observedBefore: RestoreAttemptObservation;
+  readonly cycleAnchor?: AdmissionCycleAnchor;
 }
 
 export interface ContextRestoreFailure<TRuntimeSettings> {
@@ -2202,19 +2231,56 @@ export class ExecutorRegistry<
             return { status: "skipped" };
           }
         } else {
-          // Bind the rollback CAS write strictly to the immutable write receipt
-          // returned by our own active write (never re-reading mutable store
-          // cache) and recheck wake revisions before sending `suspended`, so
-          // concurrent input or context.changed refreshes never allow
-          // `active -> suspended -> active` jitter.
-          const suspendOptions: SetTargetResidencyOptions = {
-            shouldAbort: () => hasForegroundWake() || context.hasPendingWork(),
-            ...(preparedRevision !== undefined
-              ? { expectedRevision: preparedRevision }
-              : {}),
-          };
-          await context.requestSuspend(activeWritePersisted, suspendOptions);
+          // Unify preparation rollback onto the same bidirectional Dekker
+          // work-state barrier used by exhaustion suspends, while keeping the
+          // immutable active-write receipt `expectedRevision` so neither
+          // concurrent context.changed cache refreshes nor ordinary Inbox
+          // arrivals during `POST suspended` can strand input under suspended.
+          const suspendOutcome = await this.#suspendContextWithWorkStateBarrier(
+            context,
+            context.record,
+            {
+              persistTarget: activeWritePersisted,
+              ...(preparedRevision !== undefined
+                ? { expectedRevision: preparedRevision }
+                : {}),
+              shouldAbort: () =>
+                hasForegroundWake() || context.hasPendingWork(),
+              signal: this.#closeAbort.signal,
+              runtime: context.runtime,
+              bootstrap: "restored",
+              reason: "rejected",
+              error,
+              requireEmptyWorkState: true,
+              ...(observedBefore.workStateBoundary !== undefined
+                ? { baselineWorkState: observedBefore.workStateBoundary }
+                : {}),
+              emitSuspendLog: false,
+              isExternalWake: () => hasForegroundWake(),
+              onAbortRecover: (activeRec) => {
+                // When a real foreground wake is already queued behind our
+                // per-Context lifecycle lock, let it take over cleanly once
+                // `#runPrepareContext` returns; when ordinary Inbox B arrived
+                // with a lost wake (detected by Dekker pre/post work-state
+                // check), schedule immediate activation so B never stalls.
+                if (
+                  !hasForegroundWake() &&
+                  !this.#closePromise &&
+                  !this.#deletingAgents.has(ref.agentId) &&
+                  !this.#terminalContextKeys.has(key)
+                ) {
+                  this.#launchRestoreRetry({
+                    record: activeRec,
+                    bootstrap: "restored",
+                    runtime: context.runtime,
+                    retryAttempt: 1,
+                  });
+                }
+              },
+            },
+          );
           const suspendAborted =
+            suspendOutcome === "aborted" ||
             context.targetResidency !== "suspended" ||
             hasForegroundWake() ||
             context.hasPendingWork();
@@ -2462,6 +2528,7 @@ export class ExecutorRegistry<
   #captureRestoreAttemptObservation(
     ref: Readonly<ExecutionContextRef>,
     runtime: Readonly<TRuntimeSettings>,
+    cycleAnchor?: AdmissionCycleAnchor,
   ): RestoreAttemptObservation {
     const key = encodeExecutionContextRef(ref);
     const sequenceAuthorityAvailable =
@@ -2489,6 +2556,25 @@ export class ExecutorRegistry<
       workSnap !== undefined &&
       (arrivalWorkSeq === undefined ||
         workSnap.observationSeq > arrivalWorkSeq);
+    let effectiveWorkStateBoundary: FrozenWorkStateBoundary | undefined =
+      hasFreshWorkStateBoundary ? workSnap : undefined;
+    if (
+      effectiveWorkStateBoundary?.nextQueuedRun !== undefined &&
+      cycleAnchor?.frozenHeadRun !== undefined &&
+      effectiveWorkStateBoundary.nextQueuedRun.runId ===
+        cycleAnchor.frozenHeadRun.runId
+    ) {
+      // Never widen the frozen initialInputIds set for the same queued head Run
+      // within an admission cycle so late same-Inbox coalesced inputs are always
+      // detected and requeued.
+      effectiveWorkStateBoundary = {
+        ...effectiveWorkStateBoundary,
+        nextQueuedRun: {
+          ...effectiveWorkStateBoundary.nextQueuedRun,
+          initialInputIds: cycleAnchor.frozenHeadRun.initialInputIds,
+        },
+      };
+    }
     return {
       freshInputRevisionAtStart: this.#contextFreshInputRevisions.get(key) ?? 0,
       readyWakeGenerationAtStart: this.#readyGenerationForRuntime(runtime),
@@ -2496,7 +2582,9 @@ export class ExecutorRegistry<
         ? { maxInputSequence: seqObs.nextInputSequence }
         : {}),
       sequenceAuthorityAvailable,
-      ...(hasFreshWorkStateBoundary ? { workStateBoundary: workSnap } : {}),
+      ...(effectiveWorkStateBoundary !== undefined
+        ? { workStateBoundary: effectiveWorkStateBoundary }
+        : {}),
       workStateAuthorityAvailable,
     };
   }
@@ -2606,8 +2694,43 @@ export class ExecutorRegistry<
     origin: InlineSnapshotRetryOrigin,
     error: unknown,
     observedBefore?: RestoreAttemptObservation,
+    inFlightAttempt?: InFlightRestoreAttempt<TRuntimeSettings>,
+    wasRuntimeReadyAtStart = false,
   ): void {
     const key = encodeExecutionContextRef(record.ref);
+    if (
+      this.#closePromise ||
+      this.#deletingAgents.has(record.ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
+      this.#clearPendingClaimReconcile(key);
+      return;
+    }
+    // Check whether a matching runtime-ready event or fresh input arrived while
+    // `getContext` or `active` POST was in flight: if so, NEVER discard that
+    // sole recovery signal by creating a new `await_recovery` pause entry.
+    const currentReadyGen = this.#readyGenerationForRuntime(runtime);
+    const wokenInFlight =
+      (inFlightAttempt !== undefined &&
+        inFlightAttempt.wokenByReadyGeneration >
+          inFlightAttempt.readyGenerationAtStart) ||
+      (observedBefore !== undefined &&
+        (currentReadyGen !== observedBefore.readyWakeGenerationAtStart ||
+          (!wasRuntimeReadyAtStart &&
+            this.#restoreRecovery?.isRuntimeReady?.(runtime) === true) ||
+          (this.#contextFreshInputRevisions.get(key) ?? 0) !==
+            observedBefore.freshInputRevisionAtStart));
+    if (wokenInFlight) {
+      this.#inlineSnapshotRetryAttempts.delete(key);
+      this.#clearPendingClaimReconcile(key);
+      this.#launchRestoreRetry({
+        record,
+        bootstrap,
+        runtime,
+        retryAttempt: 1,
+      });
+      return;
+    }
     const existing = this.#pendingClaimReconciles.get(key);
     const reconcile: PendingClaimReconcile<TRuntimeSettings> = existing ?? {
       key,
@@ -3317,7 +3440,7 @@ export class ExecutorRegistry<
           }
           try {
             await this.#runReconcileLeafHttp(reconcile, () =>
-              context.refreshWorkState(signal),
+              context.refreshWorkState(signal, { includeHeadRunInputs: true }),
             );
           } catch (refreshError) {
             if (!isStillActive()) return;
@@ -3392,6 +3515,78 @@ export class ExecutorRegistry<
             );
             return;
           }
+          const cycleAnchor = reconcile.cycleAnchor;
+          // Construct the resnapshotted work-state boundary strictly without
+          // widening:
+          // 1. If the head queued Run matches our frozen pre-exhaustion head
+          //    Run, keep its original `initialInputIds` (never absorbing newly
+          //    coalesced same-Inbox inputs).
+          // 2. If the original frozen head Run is already gone and the current
+          //    head is a newer Run (not pre-existing), stop exhausted_resnapshot
+          //    and let a fresh admission cycle handle the newer Run.
+          // 3. Filter steers to ONLY pre-exhaustion / mature steers so newly
+          //    arrived steers (e.g. during final getContext) are never killed.
+          let scopedSnap: FrozenWorkStateBoundary | undefined = freshSnap;
+          if (freshSnap !== undefined) {
+            let scopedHead = freshSnap.nextQueuedRun;
+            if (scopedHead !== undefined && cycleAnchor?.frozenHeadRun) {
+              if (scopedHead.runId === cycleAnchor.frozenHeadRun.runId) {
+                scopedHead = {
+                  ...scopedHead,
+                  initialInputIds: cycleAnchor.frozenHeadRun.initialInputIds,
+                };
+              } else {
+                // Original exhausted head Run already finished/disappeared.
+                scopedHead = undefined;
+              }
+            }
+            const allowedSteerIds = new Set<string>();
+            for (const steerId of freshSnap.steerInputIds) {
+              const steerCreatedAtMs = freshSnap.steerCreatedAtMs?.get(steerId);
+              if (
+                cycleAnchor === undefined ||
+                cycleAnchor.exhaustedSteerInputIds?.has(steerId) ||
+                isPreExistingMatureTimestamp(
+                  steerCreatedAtMs,
+                  cycleAnchor,
+                  (this.#contextFreshInputRevisions.get(key) ?? 0) ===
+                    cycleAnchor.startFreshInputRevision,
+                )
+              ) {
+                allowedSteerIds.add(steerId);
+              }
+            }
+            scopedSnap = {
+              ...freshSnap,
+              ...(scopedHead !== undefined
+                ? { nextQueuedRun: scopedHead }
+                : { nextQueuedRun: undefined }),
+              steerInputIds: allowedSteerIds,
+            };
+          }
+          if (
+            scopedSnap !== undefined &&
+            scopedSnap.nextQueuedRun === undefined &&
+            scopedSnap.steerInputIds.size === 0 &&
+            reconcile.claim === null
+          ) {
+            // All pre-exhaustion items are already gone; remaining pending work
+            // is strictly newer and gets a fresh admission cycle.
+            this.#clearPendingClaimReconcile(key);
+            context.clearAutomaticActivationFailure();
+            if (
+              !this.#closePromise &&
+              !this.#deletingAgents.has(ref.agentId) &&
+              !this.#terminalContextKeys.has(key)
+            ) {
+              this.#scheduleAbortedSweepBackoff(
+                { ...context.record, targetResidency: "active" },
+                bootstrap,
+                runtime,
+              );
+            }
+            return;
+          }
           const freshReadyGen = this.#readyGenerationForRuntime(runtime);
           const freshBatch: FrozenFailureBatch = {
             failure: batch.failure,
@@ -3399,8 +3594,8 @@ export class ExecutorRegistry<
               ? { maxInputSequence: batch.maxInputSequence }
               : {}),
             sequenceAuthorityAvailable: batch.sequenceAuthorityAvailable,
-            ...(freshSnap !== undefined
-              ? { workStateBoundary: freshSnap }
+            ...(scopedSnap !== undefined
+              ? { workStateBoundary: scopedSnap }
               : {}),
             workStateAuthorityAvailable: context.hasWorkStateAuthority(),
             freshInputRevisionAtStart:
@@ -3414,8 +3609,9 @@ export class ExecutorRegistry<
           reconcile.batch = freshBatch;
           // Only runtime recovery or lifecycle termination aborts an already
           // exhausted batch's resnapshotted settlement of the earliest head
-          // Run; newer inputs arriving concurrently stay protected by
-          // freshBatch.workStateBoundary and are never killed.
+          // Run; newer separate Runs and coalesced same-Inbox inputs stay
+          // protected by `scopedSnap` (`initialInputIds` + `steerInputIds`)
+          // and are never killed.
           const shouldAbortExhaustedSweep = (): boolean =>
             this.#closePromise !== null ||
             this.#deletingAgents.has(ref.agentId) ||
@@ -3451,6 +3647,14 @@ export class ExecutorRegistry<
             return;
           }
           if (!isStillActive()) return;
+          if (
+            cycleAnchor !== undefined &&
+            cycleAnchor.firstSettledRunCreatedAtMs === undefined &&
+            freshBatch.firstSettledRunCreatedAtMs !== undefined
+          ) {
+            cycleAnchor.firstSettledRunCreatedAtMs =
+              freshBatch.firstSettledRunCreatedAtMs;
+          }
           if (resnapResult.status === "snapshot_unavailable") {
             this.#scheduleExhaustedResnapshot(
               reconcile,
@@ -3468,6 +3672,53 @@ export class ExecutorRegistry<
               );
               if (!isStillActive()) return;
             }
+            const runtimeRecoveredNow =
+              this.#restoreRecovery?.isRuntimeReady?.(runtime) === true ||
+              this.#readyGenerationForRuntime(runtime) !== freshReadyGen ||
+              reconcile.wakeGeneration > startWakeGeneration;
+            // P2-1: When resnapshot settled an already-exhausted head Run
+            // (failedCount > 0) and hit the next pre-existing queued Run from
+            // before startup while runtime is still down, advance immediately
+            // via short-backoff `exhausted_resnapshot` instead of restarting a
+            // full 750s cycle for every pre-existing Run.
+            if (
+              !runtimeRecoveredNow &&
+              !this.#closePromise &&
+              !this.#deletingAgents.has(ref.agentId) &&
+              !this.#terminalContextKeys.has(key) &&
+              resnapResult.status === "aborted" &&
+              (resnapResult.failedCount ?? 0) > 0 &&
+              resnapResult.abortedReason === "post_boundary_run" &&
+              resnapResult.requeuedRun !== undefined &&
+              cycleAnchor !== undefined &&
+              isPreExistingMatureTimestamp(
+                resnapResult.requeuedRun.maxInputCreatedAtMs,
+                cycleAnchor,
+                (this.#contextFreshInputRevisions.get(key) ?? 0) ===
+                  cycleAnchor.startFreshInputRevision,
+              )
+            ) {
+              cycleAnchor.frozenHeadRun =
+                resnapResult.requeuedRun.initialInputIds !== undefined
+                  ? {
+                      runId: resnapResult.requeuedRun.runId,
+                      initialInputIds: new Set(
+                        resnapResult.requeuedRun.initialInputIds,
+                      ),
+                    }
+                  : undefined;
+              reconcile.attempts = 0;
+              this.#scheduleExhaustedResnapshot(
+                reconcile,
+                undefined,
+                RESTORE_RETRY_DELAY_MS,
+              );
+              return;
+            }
+            // P1-1: If a newly arrived same-Inbox input coalesced into the
+            // head Run (`coalesced_unobserved_input`), abandon exhausted_resnapshot
+            // and give the coalesced Run a fresh admission cycle so the new
+            // input is never killed 1s later.
             this.#clearPendingClaimReconcile(key);
             context.clearAutomaticActivationFailure();
             if (
@@ -3894,6 +4145,7 @@ export class ExecutorRegistry<
       readonly readyGenerationAtStart?: number;
       readonly consecutiveImmediateReadyRetries?: number;
       readonly wasWakeOnRuntimeReady?: boolean;
+      readonly cycleAnchor?: AdmissionCycleAnchor;
     },
   ): {
     readonly attempt: InFlightRestoreAttempt<TRuntimeSettings>;
@@ -3914,7 +4166,12 @@ export class ExecutorRegistry<
       consecutiveImmediateReadyRetries:
         options?.consecutiveImmediateReadyRetries ?? 0,
       wasWakeOnRuntimeReady: options?.wasWakeOnRuntimeReady === true,
-      observedBefore: this.#captureRestoreAttemptObservation(ref, runtime),
+      observedBefore: this.#captureRestoreAttemptObservation(
+        ref,
+        runtime,
+        options?.cycleAnchor,
+      ),
+      ...(options?.cycleAnchor ? { cycleAnchor: options.cycleAnchor } : {}),
     };
     let attempts = this.#inFlightRestoreAttempts.get(key);
     if (!attempts) {
@@ -4031,6 +4288,9 @@ export class ExecutorRegistry<
           triggeredByReadyGeneration: nextTriggeredGen,
           consecutiveImmediateReadyRetries:
             currentAttempt.consecutiveImmediateReadyRetries + 1,
+          ...(currentAttempt.cycleAnchor
+            ? { cycleAnchor: currentAttempt.cycleAnchor }
+            : {}),
         });
       }
       return;
@@ -4062,6 +4322,60 @@ export class ExecutorRegistry<
       retryAttempt,
       this.#unboundStopAttempts.get(key) ?? 0,
     );
+    const effectiveObservedBefore =
+      observedBefore ?? currentAttempt?.observedBefore;
+    let cycleAnchor = currentAttempt?.cycleAnchor;
+    if (
+      maxRetryAttempts !== undefined &&
+      retryCategory !== undefined &&
+      !this.#unboundStopAttempts.has(key)
+    ) {
+      const liveContext = this.#contexts.get(key);
+      if (
+        liveContext &&
+        liveContext.status !== "stopped" &&
+        liveContext.hasWorkStateAuthority() &&
+        cycleAnchor?.frozenHeadRun === undefined
+      ) {
+        // Capture exact `initial_input_ids` for the queued head Run strictly on
+        // the failure-retry path (ZERO happy-path RPCs) so subsequent same-Inbox
+        // coalesced inputs are always detected and requeued even on missed wakes.
+        await liveContext
+          .captureHeadRunInputIds(this.#closeAbort.signal)
+          .catch(() => undefined);
+        if (this.#closePromise || this.#closeAbort.signal.aborted) return;
+      }
+      const headSnap = liveContext?.peekWorkStateSnapshot();
+      const headRun = headSnap?.nextQueuedRun;
+      if (!cycleAnchor) {
+        cycleAnchor = {
+          startedMonotonicMs: performance.now(),
+          startFreshInputRevision:
+            effectiveObservedBefore?.freshInputRevisionAtStart ??
+            this.#contextFreshInputRevisions.get(key) ??
+            0,
+          ...(headRun?.initialInputIds !== undefined
+            ? {
+                frozenHeadRun: {
+                  runId: headRun.runId,
+                  initialInputIds: headRun.initialInputIds,
+                },
+              }
+            : {}),
+          ...(headSnap && headSnap.steerInputIds.size > 0
+            ? { exhaustedSteerInputIds: new Set(headSnap.steerInputIds) }
+            : {}),
+        };
+      } else if (
+        cycleAnchor.frozenHeadRun === undefined &&
+        headRun?.initialInputIds !== undefined
+      ) {
+        cycleAnchor.frozenHeadRun = {
+          runId: headRun.runId,
+          initialInputIds: headRun.initialInputIds,
+        };
+      }
+    }
     if (
       maxRetryAttempts !== undefined &&
       categoryRetryAttempt > maxRetryAttempts
@@ -4074,7 +4388,8 @@ export class ExecutorRegistry<
         "retry_exhausted",
         runtime,
         bootstrap,
-        observedBefore ?? currentAttempt?.observedBefore,
+        effectiveObservedBefore,
+        cycleAnchor,
       );
       return;
     }
@@ -4116,6 +4431,7 @@ export class ExecutorRegistry<
       ...(nextRetryCountsByCategory
         ? { retryCountsByCategory: nextRetryCountsByCategory }
         : {}),
+      ...(cycleAnchor ? { cycleAnchor } : {}),
     });
   }
 
@@ -4139,6 +4455,7 @@ export class ExecutorRegistry<
             }
           : {}),
         wasWakeOnRuntimeReady: deferred.wakeOnRuntimeReady === true,
+        ...(deferred.cycleAnchor ? { cycleAnchor: deferred.cycleAnchor } : {}),
       },
     );
     const operation = this.#agentLifecycle
@@ -4241,9 +4558,12 @@ export class ExecutorRegistry<
       return;
     }
     const releaseObserver = this.#beginInputRevisionObserver(key);
+    const wasRuntimeReadyAtStart =
+      this.#restoreRecovery?.isRuntimeReady?.(runtime) === true;
     const observedBefore = this.#captureRestoreAttemptObservation(
       record.ref,
       runtime,
+      inFlightAttempt?.cycleAnchor,
     );
     try {
       let current: ExecutionContextRecord | null;
@@ -4256,7 +4576,9 @@ export class ExecutorRegistry<
         if (this.#closePromise || this.#closeAbort.signal.aborted) return;
         // Preserve inline-snapshot retry provenance across getContext errors
         // so persistent 503s charge the shared 5-attempt budget and pause in
-        // await_recovery instead of falling into unbounded ordinary restore.
+        // await_recovery instead of falling into unbounded ordinary restore,
+        // while honoring any in-flight `ready` signal that arrived before the
+        // error response returned.
         if (inlineSnapshotOrigin !== undefined) {
           this.#chargeInlineSnapshotRetryError(
             record,
@@ -4265,6 +4587,8 @@ export class ExecutorRegistry<
             inlineSnapshotOrigin,
             error,
             observedBefore,
+            inFlightAttempt,
+            wasRuntimeReadyAtStart,
           );
           return;
         }
@@ -4343,6 +4667,8 @@ export class ExecutorRegistry<
             inlineSnapshotOrigin,
             error,
             observedBefore,
+            inFlightAttempt,
+            wasRuntimeReadyAtStart,
           );
           return;
         }
@@ -4354,6 +4680,7 @@ export class ExecutorRegistry<
             runtime,
             bootstrap,
             observedBefore,
+            inFlightAttempt?.cycleAnchor,
           );
           return;
         }
@@ -4377,19 +4704,25 @@ export class ExecutorRegistry<
   }
 
   /**
-   * Bidirectional Dekker work-state barrier for every exhaustion / rejection
-   * suspend path. Because ordinary Inbox enqueues and steers advance neither
-   * `context.next_input_sequence` nor `context.state_revision`, this helper:
-   *  1. checks `getWorkState` AFTER the pre-suspend GET and strictly BEFORE
-   *     sending `POST suspended` (aborting the write when new work arrived),
-   *  2. checks `getWorkState` AGAIN immediately AFTER `POST suspended` succeeds
-   *     (restoring `active` and scheduling recovery if ordinary Inbox work
-   *     committed concurrently in flight during `POST suspended`).
+   * Unified bidirectional Dekker work-state barrier shared by EVERY suspend
+   * path (exhaustion suspend, transient MCP exhaustion suspend, and background
+   * preparation rollback). Because ordinary Inbox enqueues and steers advance
+   * neither `context.next_input_sequence` nor `context.state_revision`, this:
+   *  1. checks `getWorkState` AFTER the pre-suspend GET (with pinned revision)
+   *     and strictly BEFORE sending `POST suspended`,
+   *  2. tracks `suspendPostCommitted` explicitly via `onPersisted`,
+   *  3. whenever `POST suspended` committed on TeamHub and either a concurrent
+   *     wake (`ready`/input) fired in flight OR the post-write `getWorkState`
+   *     check observes new work OR fails (fail-closed on transient 503),
+   *     immediately compensates back to `"active"` and schedules recovery so
+   *     no ordinary Inbox input can ever strand under `"suspended"`.
    */
   async #suspendContextWithWorkStateBarrier(
     context: ContextExecutor<TRuntimeSettings>,
     record: ExecutionContextRecord,
     options: {
+      readonly persistTarget?: boolean;
+      readonly expectedRevision?: string;
       readonly shouldAbort: () => boolean;
       readonly maxInputSequence?: string;
       readonly signal: AbortSignal;
@@ -4400,6 +4733,7 @@ export class ExecutorRegistry<
       readonly requireEmptyWorkState: boolean;
       readonly baselineWorkState?: FrozenWorkStateBoundary;
       readonly markExhaustedSuspend?: boolean;
+      readonly emitSuspendLog?: boolean;
       readonly isExternalWake?: () => boolean;
       readonly onAbortRecover: (
         activeRecord: ExecutionContextRecord,
@@ -4408,6 +4742,7 @@ export class ExecutorRegistry<
     },
   ): Promise<"suspended" | "aborted"> {
     const key = encodeExecutionContextRef(record.ref);
+    const persistTarget = options.persistTarget ?? true;
     const { signal, shouldAbort, requireEmptyWorkState } = options;
     const baseline =
       options.baselineWorkState ?? context.peekWorkStateSnapshot();
@@ -4443,7 +4778,7 @@ export class ExecutorRegistry<
         return "new_work";
       }
     };
-    if (!storeSupportsBeforeWrite && hasWorkStateAuthority) {
+    if (!storeSupportsBeforeWrite && hasWorkStateAuthority && persistTarget) {
       const preCheck = await checkWorkStateForNewWork(signal);
       if (preCheck === "aborted") return "aborted";
       if (preCheck === "new_work") {
@@ -4457,13 +4792,20 @@ export class ExecutorRegistry<
         return "aborted";
       }
     }
-    await context.requestSuspend(true, {
+    let suspendPostCommitted = false;
+    await context.requestSuspend(persistTarget, {
       shouldAbort,
+      ...(options.expectedRevision !== undefined
+        ? { expectedRevision: options.expectedRevision }
+        : {}),
       ...(options.maxInputSequence !== undefined
         ? { maxInputSequence: options.maxInputSequence }
         : {}),
       signal,
-      ...(storeSupportsBeforeWrite && hasWorkStateAuthority
+      onPersisted: () => {
+        suspendPostCommitted = true;
+      },
+      ...(storeSupportsBeforeWrite && hasWorkStateAuthority && persistTarget
         ? {
             beforeWrite: async (opSignal?: AbortSignal) =>
               (await checkWorkStateForNewWork(opSignal)) === "clear",
@@ -4471,67 +4813,92 @@ export class ExecutorRegistry<
         : {}),
     });
     if (signal.aborted || this.#closePromise) return "aborted";
-    if (context.targetResidency !== "suspended" || shouldAbort()) {
-      if (options.markExhaustedSuspend) {
-        this.#lastExhaustedSuspendAt.delete(key);
+    const abortedLocally =
+      context.targetResidency !== "suspended" || shouldAbort();
+    if (!suspendPostCommitted) {
+      if (abortedLocally) {
+        if (options.markExhaustedSuspend) {
+          this.#lastExhaustedSuspendAt.delete(key);
+        }
+        options.onAbortRecover(
+          { ...record, targetResidency: "active" },
+          options.isExternalWake?.() === true,
+        );
+        return "aborted";
       }
-      options.onAbortRecover(
-        { ...record, targetResidency: "active" },
-        options.isExternalWake?.() === true,
-      );
-      return "aborted";
+      if (options.emitSuspendLog !== false) {
+        this.#contextLogger(record.ref).log(
+          "warn",
+          "activation.restore_suspended",
+          {
+            error: options.error,
+            reason: options.reason,
+          },
+        );
+      }
+      return "suspended";
     }
-    // Dekker post-write barrier: if ordinary Inbox input B committed while
-    // `POST suspended` was in flight, immediately restore `active` residency
-    // and schedule recovery so B is never stranded under `suspended`.
-    if (hasWorkStateAuthority) {
-      let postNewWork = false;
+    // `POST suspended` committed 200 OK on TeamHub! NEVER skip compensation if
+    // a concurrent `ready` or input wake flipped `shouldAbort()` in flight, AND
+    // fail closed if the post-write `getWorkState` check throws (e.g. 503).
+    let needsActiveCompensation = abortedLocally;
+    if (!needsActiveCompensation && hasWorkStateAuthority) {
       try {
         const refreshed = await context.refreshWorkState(signal);
         if (signal.aborted || this.#closePromise) return "aborted";
         if (shouldAbort()) {
-          postNewWork = true;
+          needsActiveCompensation = true;
         } else if (refreshed) {
           const postSnap = context.peekWorkStateSnapshot();
           if (
             postSnap !== undefined &&
             hasNewWorkForSuspend(baseline, postSnap, requireEmptyWorkState)
           ) {
-            postNewWork = true;
+            needsActiveCompensation = true;
           }
         }
       } catch {
         if (signal.aborted || this.#closePromise) return "aborted";
-      }
-      if (postNewWork) {
-        if (options.markExhaustedSuspend) {
-          this.#lastExhaustedSuspendAt.delete(key);
-        }
-        const restored = await this.#persistTargetResidency(
-          record.ref,
-          "active",
-          { signal },
-        ).catch(() => "aborted" as const);
-        if (signal.aborted || this.#closePromise) return "aborted";
-        if (restored === "updated") {
-          options.onAbortRecover(
-            { ...record, targetResidency: "active" },
-            options.isExternalWake?.() === true,
-          );
-        } else {
-          this.#redeliverWake?.(key, "queued");
-        }
-        return "aborted";
+        // Fail closed: post-write work-state verification failed (e.g. single
+        // 503), so we cannot prove no ordinary Inbox input committed during
+        // `POST suspended`. Compensate back to `active` immediately.
+        needsActiveCompensation = true;
       }
     }
-    this.#contextLogger(record.ref).log(
-      "warn",
-      "activation.restore_suspended",
-      {
-        error: options.error,
-        reason: options.reason,
-      },
-    );
+    if (needsActiveCompensation) {
+      if (options.markExhaustedSuspend) {
+        this.#lastExhaustedSuspendAt.delete(key);
+      }
+      const restored = await this.#persistTargetResidency(
+        record.ref,
+        "active",
+        { signal },
+      ).catch(() => "aborted" as const);
+      if (signal.aborted || this.#closePromise) return "aborted";
+      const externalOrReady =
+        options.isExternalWake?.() === true ||
+        (options.runtime !== undefined &&
+          this.#restoreRecovery?.isRuntimeReady?.(options.runtime) === true);
+      if (restored === "updated") {
+        options.onAbortRecover(
+          { ...record, targetResidency: "active" },
+          externalOrReady,
+        );
+      } else {
+        this.#redeliverWake?.(key, "queued");
+      }
+      return "aborted";
+    }
+    if (options.emitSuspendLog !== false) {
+      this.#contextLogger(record.ref).log(
+        "warn",
+        "activation.restore_suspended",
+        {
+          error: options.error,
+          reason: options.reason,
+        },
+      );
+    }
     return "suspended";
   }
 
@@ -4542,6 +4909,7 @@ export class ExecutorRegistry<
     runtime?: TRuntimeSettings,
     bootstrap: ContextBootstrap = "restored",
     observedBefore?: RestoreAttemptObservation,
+    cycleAnchor?: AdmissionCycleAnchor,
   ): Promise<void> {
     this.#clearRestoreRetry(record.ref);
     const key = encodeExecutionContextRef(record.ref);
@@ -4625,6 +4993,30 @@ export class ExecutorRegistry<
             );
             const shouldAbortBatch = (): boolean =>
               this.#shouldAbortFailureBatch(record.ref, resolvedRuntime, batch);
+            const effectiveCycleAnchor: AdmissionCycleAnchor = cycleAnchor ?? {
+              startedMonotonicMs: performance.now(),
+              startFreshInputRevision: freshInputRevisionAtStart,
+              ...(observedBefore?.workStateBoundary?.nextQueuedRun
+                ?.initialInputIds !== undefined
+                ? {
+                    frozenHeadRun: {
+                      runId:
+                        observedBefore.workStateBoundary.nextQueuedRun.runId,
+                      initialInputIds:
+                        observedBefore.workStateBoundary.nextQueuedRun
+                          .initialInputIds,
+                    },
+                  }
+                : {}),
+              ...(observedBefore?.workStateBoundary &&
+              observedBefore.workStateBoundary.steerInputIds.size > 0
+                ? {
+                    exhaustedSteerInputIds: new Set(
+                      observedBefore.workStateBoundary.steerInputIds,
+                    ),
+                  }
+                : {}),
+            };
             const reconcile: PendingClaimReconcile<TRuntimeSettings> = {
               key,
               ref: record.ref,
@@ -4643,6 +5035,7 @@ export class ExecutorRegistry<
               scheduledToken: null,
               executingPromise: null,
               wakeGeneration: 0,
+              cycleAnchor: effectiveCycleAnchor,
             };
             const claimAccessor = {
               get: () => reconcile.claim,
@@ -4680,14 +5073,19 @@ export class ExecutorRegistry<
                   return;
                 }
               }
-              this.#clearPendingClaimReconcile(key);
               if (
                 this.#closePromise !== null ||
                 this.#deletingAgents.has(record.ref.agentId) ||
                 this.#terminalContextKeys.has(key)
               ) {
+                this.#clearPendingClaimReconcile(key);
                 return;
               }
+              const runtimeReadyOrEdge =
+                this.#restoreRecovery?.isRuntimeReady?.(resolvedRuntime) ===
+                  true ||
+                this.#readyGenerationForRuntime(resolvedRuntime) !==
+                  reconcile.batch.readyWakeGenerationAtStart;
               this.#contextLogger(record.ref).log(
                 "info",
                 "activation.restore_exhaustion_aborted",
@@ -4700,12 +5098,29 @@ export class ExecutorRegistry<
                     reconcile.batch.freshInputRevisionAtStart,
                 },
               );
-              this.#launchRestoreRetry({
-                record,
-                bootstrap,
-                runtime: resolvedRuntime,
-                retryAttempt: 1,
-              });
+              if (runtimeReadyOrEdge) {
+                this.#clearPendingClaimReconcile(key);
+                this.#launchRestoreRetry({
+                  record,
+                  bootstrap,
+                  runtime: resolvedRuntime,
+                  retryAttempt: 1,
+                });
+              } else {
+                // P1-2: Aborted before sweep ONLY because a new input arrived
+                // during the final GET while the runtime is STILL unavailable.
+                // NEVER reset the 750s admission budget back to 1 (which would
+                // starve earliest A indefinitely under continuous traffic):
+                // transition into bounded short `exhausted_resnapshot` (1s) so
+                // A settles promptly if runtime stays down, while runtime
+                // recovery still cancels immediately before the 1s timer fires.
+                reconcile.attempts = 0;
+                this.#scheduleExhaustedResnapshot(
+                  reconcile,
+                  undefined,
+                  RESTORE_RETRY_DELAY_MS,
+                );
+              }
               return;
             }
             this.#pendingClaimReconciles.set(key, reconcile);
@@ -4737,6 +5152,13 @@ export class ExecutorRegistry<
                 this.#schedulePendingClaimReconcile(reconcile, failError);
               }
               return;
+            }
+            if (
+              effectiveCycleAnchor.firstSettledRunCreatedAtMs === undefined &&
+              reconcile.batch.firstSettledRunCreatedAtMs !== undefined
+            ) {
+              effectiveCycleAnchor.firstSettledRunCreatedAtMs =
+                reconcile.batch.firstSettledRunCreatedAtMs;
             }
             if (result.status === "snapshot_unavailable") {
               // Pre-attempt work-state boundary was stale or unreadable (e.g.
@@ -4818,16 +5240,88 @@ export class ExecutorRegistry<
                   return;
                 }
               }
-              this.#clearPendingClaimReconcile(key);
               if (
                 this.#closePromise !== null ||
                 this.#deletingAgents.has(record.ref.agentId) ||
                 this.#terminalContextKeys.has(key)
               ) {
+                this.#clearPendingClaimReconcile(key);
                 return;
               }
+              const runtimeReadyOrEdge =
+                this.#restoreRecovery?.isRuntimeReady?.(resolvedRuntime) ===
+                  true ||
+                this.#readyGenerationForRuntime(resolvedRuntime) !==
+                  reconcile.batch.readyWakeGenerationAtStart;
+              const newInputArrived =
+                (this.#contextFreshInputRevisions.get(key) ?? 0) !==
+                reconcile.batch.freshInputRevisionAtStart;
+              const abortedReason =
+                result.status === "aborted" ? result.abortedReason : undefined;
+              const requeuedRun =
+                result.status === "aborted" ? result.requeuedRun : undefined;
+              const failedCount = result.failedCount ?? 0;
+              // P2-1: Sweep made real progress settling an already-exhausted
+              // head Run and hit the next pre-existing queued Run from before
+              // startup while runtime is still down -> continue immediately via
+              // bounded `exhausted_resnapshot` instead of restarting 750s.
+              if (
+                !runtimeReadyOrEdge &&
+                failedCount > 0 &&
+                abortedReason === "post_boundary_run" &&
+                requeuedRun !== undefined &&
+                isPreExistingMatureTimestamp(
+                  requeuedRun.maxInputCreatedAtMs,
+                  effectiveCycleAnchor,
+                  (this.#contextFreshInputRevisions.get(key) ?? 0) ===
+                    effectiveCycleAnchor.startFreshInputRevision,
+                )
+              ) {
+                effectiveCycleAnchor.frozenHeadRun =
+                  requeuedRun.initialInputIds !== undefined
+                    ? {
+                        runId: requeuedRun.runId,
+                        initialInputIds: new Set(requeuedRun.initialInputIds),
+                      }
+                    : undefined;
+                reconcile.attempts = 0;
+                this.#scheduleExhaustedResnapshot(
+                  reconcile,
+                  undefined,
+                  RESTORE_RETRY_DELAY_MS,
+                );
+                return;
+              }
+              // P1-2: Sweep aborted BEFORE settling A ONLY because a separate
+              // new input woke during `claimRun` while runtime is STILL down
+              // (NOT a coalesced input inside A itself!). Preserve A's
+              // exhausted budget in `exhausted_resnapshot` (1s) instead of
+              // restarting 750s from attempt 1.
+              if (
+                !runtimeReadyOrEdge &&
+                failedCount === 0 &&
+                abortedReason !== "coalesced_unobserved_input" &&
+                newInputArrived
+              ) {
+                this.#contextLogger(record.ref).log(
+                  "info",
+                  "activation.restore_exhaustion_aborted",
+                  {
+                    runtimeReady: false,
+                    newInputArrived: true,
+                  },
+                );
+                reconcile.attempts = 0;
+                this.#scheduleExhaustedResnapshot(
+                  reconcile,
+                  undefined,
+                  RESTORE_RETRY_DELAY_MS,
+                );
+                return;
+              }
+              this.#clearPendingClaimReconcile(key);
               const hasExternalWake =
-                reconcile.wakeGeneration > sweepStartWakeGen ||
+                runtimeReadyOrEdge ||
                 this.#hasNewerExternalWake(
                   key,
                   resolvedRuntime,
@@ -4840,12 +5334,13 @@ export class ExecutorRegistry<
                   runtimeReady:
                     this.#restoreRecovery?.isRuntimeReady?.(resolvedRuntime) ===
                     true,
-                  newInputArrived:
-                    (this.#contextFreshInputRevisions.get(key) ?? 0) !==
-                    reconcile.batch.freshInputRevisionAtStart,
+                  newInputArrived,
                 },
               );
-              if (hasExternalWake) {
+              if (
+                hasExternalWake &&
+                abortedReason !== "coalesced_unobserved_input"
+              ) {
                 this.#launchRestoreRetry({
                   record,
                   bootstrap,
@@ -5778,7 +6273,7 @@ export class ExecutorRegistry<
   async #persistTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-    options?: SetTargetResidencyOptions & { readonly onPersisted?: () => void },
+    options?: SetTargetResidencyOptions,
   ): Promise<"updated" | "aborted"> {
     if (
       this.#closePromise ||
@@ -6333,6 +6828,41 @@ const maxSequenceOf = (
   if (a === undefined) return b;
   if (b === undefined) return a;
   return BigInt(a) >= BigInt(b) ? a : b;
+};
+
+/**
+ * Determines whether a queued Run or steer predated the start of an exhausted
+ * admission cycle (used to drain multiple pre-existing startup Runs promptly
+ * without restarting 750s per Run, while strictly protecting newer inputs).
+ * Compares against both TeamHub's own same-server `firstSettledRunCreatedAtMs`
+ * (immune to arbitrary client/server clock skew) and the cycle's monotonic
+ * elapsed duration with a 10s skew margin.
+ */
+const EXHAUSTION_MATURITY_SKEW_MARGIN_MS = 10_000;
+
+const isPreExistingMatureTimestamp = (
+  createdAtMs: number | undefined,
+  cycleAnchor: AdmissionCycleAnchor,
+  noNewWakesSinceCycleStart: boolean,
+): boolean => {
+  if (createdAtMs === undefined) {
+    return noNewWakesSinceCycleStart;
+  }
+  if (
+    cycleAnchor.firstSettledRunCreatedAtMs !== undefined &&
+    createdAtMs <=
+      cycleAnchor.firstSettledRunCreatedAtMs +
+        EXHAUSTION_MATURITY_SKEW_MARGIN_MS
+  ) {
+    return true;
+  }
+  const cycleElapsedMs = performance.now() - cycleAnchor.startedMonotonicMs;
+  if (cycleElapsedMs <= 0) return false;
+  const requiredAgeMs =
+    cycleElapsedMs >= EXHAUSTION_MATURITY_SKEW_MARGIN_MS * 2
+      ? cycleElapsedMs - EXHAUSTION_MATURITY_SKEW_MARGIN_MS
+      : cycleElapsedMs * 0.5;
+  return Date.now() - createdAtMs >= requiredAgeMs;
 };
 
 const hasNewWorkForSuspend = (

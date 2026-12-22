@@ -48,8 +48,16 @@ export interface ClaimedLocalRun {
   readonly acceptedAtMonotonicMs?: number;
   /** Earliest TeamHub input `created_at` as epoch ms; absent on old TeamHub. */
   readonly inputReceivedAtMs?: number;
+  /** Latest TeamHub input `created_at` as epoch ms across all inputs of this Run. */
+  readonly maxInputCreatedAtMs?: number;
   /** Highest TeamHub `input.sequence` (positive decimal string) among this Run's inputs. */
   readonly maxInputSequence?: string;
+  /**
+   * Exact TeamHub `agent_runtime_inputs.input_id` list for this Run's initial
+   * inputs (matches `AgentLocalRun.initial_input_ids` 1-to-1, enabling exact
+   * detection of same-Inbox messages coalesced into a queued Run).
+   */
+  readonly initialInputIds?: readonly string[];
   readonly cancellationRequested?: boolean;
   /**
    * The Agent's current profile when this Context's Session started under an
@@ -152,9 +160,15 @@ export interface WorkStateSnapshot {
   readonly nextQueuedRun?: {
     readonly runId: string;
     readonly sourceInboxIds: ReadonlySet<string>;
+    /**
+     * Exact TeamHub `initial_input_ids` of this queued head Run when verified
+     * via `getRun` on failure/resnapshot paths (never fetched on happy path).
+     */
+    readonly initialInputIds?: ReadonlySet<string>;
   };
   readonly steerInputIds: ReadonlySet<string>;
   readonly steerGroupIds: ReadonlySet<string>;
+  readonly steerCreatedAtMs?: ReadonlyMap<string, number>;
 }
 
 let nextWorkStateObservationSeq = 0;
@@ -208,7 +222,15 @@ export interface ContextRuntimeStatePort {
     { type: "canceled" }
   > | null>;
   /** Re-read queued Local Runs after MCP resolve can make a Document Run claimable. */
-  refreshWorkState?(signal?: AbortSignal): RuntimeStateAwaitable<void>;
+  refreshWorkState?(
+    signal?: AbortSignal,
+    options?: { readonly includeHeadRunInputs?: boolean },
+  ): RuntimeStateAwaitable<void>;
+  /**
+   * Fetch exact `initial_input_ids` for the currently observed head queued Run
+   * via `getLocalRun` (failure/retry paths only; zero happy-path RPCs).
+   */
+  captureHeadRunInputIds?(signal?: AbortSignal): RuntimeStateAwaitable<void>;
   /** Last server-authoritative work-state snapshot observed by this state port. */
   peekWorkStateSnapshot?(): WorkStateSnapshot | undefined;
   /** Message steers the last work-state read listed, each handed out once. */
@@ -743,6 +765,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : {}),
       acceptedAtMonotonicMs: this.#acceptedAt.get(result.run.run_id),
       inputReceivedAtMs: earliestInputReceivedAtMs(result.run.inputs),
+      ...(latestInputReceivedAtMs(result.run.inputs) !== undefined
+        ? { maxInputCreatedAtMs: latestInputReceivedAtMs(result.run.inputs) }
+        : {}),
       ...(maxInputSequence(result.run.inputs) !== undefined
         ? { maxInputSequence: maxInputSequence(result.run.inputs) }
         : {}),
@@ -785,6 +810,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         const baseInputs =
           initialInputs.length > 0 ? initialInputs : result.run.inputs;
         return {
+          initialInputIds: baseInputs.map((input) => input.input_id),
           messages: asNonEmpty(
             baseInputs.map((input) => toMessage(input.payload)),
           ),
@@ -1387,12 +1413,65 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     return this.#lastWorkStateSnapshot;
   }
 
-  async refreshWorkState(signal?: AbortSignal): Promise<void> {
+  async refreshWorkState(
+    signal?: AbortSignal,
+    options?: { readonly includeHeadRunInputs?: boolean },
+  ): Promise<void> {
     this.#assertOpen();
-    await this.#refreshWorkState(signal);
+    await this.#refreshWorkState(signal, options);
   }
 
-  async #refreshWorkState(signal?: AbortSignal): Promise<void> {
+  async captureHeadRunInputIds(signal?: AbortSignal): Promise<void> {
+    this.#assertOpen();
+    const snapshot = this.#lastWorkStateSnapshot;
+    const headRun = snapshot?.nextQueuedRun;
+    if (
+      !snapshot ||
+      !headRun ||
+      headRun.initialInputIds !== undefined ||
+      typeof this.#client.getRun !== "function"
+    ) {
+      return;
+    }
+    const run = await this.#fetchHeadRunInitialInputIds(headRun.runId, signal);
+    if (
+      this.#closed ||
+      !run ||
+      this.#lastWorkStateSnapshot !== snapshot ||
+      this.#lastWorkStateSnapshot.nextQueuedRun?.runId !== headRun.runId
+    ) {
+      return;
+    }
+    this.#lastWorkStateSnapshot = Object.freeze({
+      ...snapshot,
+      nextQueuedRun: Object.freeze({
+        ...headRun,
+        initialInputIds: run,
+      }),
+    });
+  }
+
+  async #fetchHeadRunInitialInputIds(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (typeof this.#client.getRun !== "function") return undefined;
+    try {
+      const run =
+        signal !== undefined
+          ? await this.#client.getRun(this.#contextKey, runId, signal)
+          : await this.#client.getRun(this.#contextKey, runId);
+      return new Set(run.initial_input_ids);
+    } catch (error) {
+      if (isTeamHubNotFound(error)) return undefined;
+      throw error;
+    }
+  }
+
+  async #refreshWorkState(
+    signal?: AbortSignal,
+    options?: { readonly includeHeadRunInputs?: boolean },
+  ): Promise<void> {
     const seq = ++this.#workStateSeq;
     // Capture the process-global observation counter BEFORE starting the RPC
     // so any noteInputArrived firing while getWorkState is in flight records
@@ -1404,6 +1483,14 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         ? await this.#client.getWorkState(this.#contextKey, signal)
         : await this.#client.getWorkState(this.#contextKey);
     if (this.#closed || seq < this.#appliedWorkStateSeq) return;
+    let headRunInitialInputIds: ReadonlySet<string> | undefined;
+    if (options?.includeHeadRunInputs && state.next_queued_run) {
+      headRunInitialInputIds = await this.#fetchHeadRunInitialInputIds(
+        state.next_queued_run.run_id,
+        signal,
+      );
+      if (this.#closed || seq < this.#appliedWorkStateSeq) return;
+    }
     this.#appliedWorkStateSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
     // stale positive only costs one empty claim, which refreshes again.
@@ -1452,6 +1539,12 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     for (const groupId of this.#takenSteerGroups)
       if (!listed.has(groupId)) this.#takenSteerGroups.delete(groupId);
     this.#messageSteers = steers;
+    const steerCreatedAtMs = new Map<string, number>();
+    for (const steer of steers) {
+      if (steer.createdAtMs !== undefined) {
+        steerCreatedAtMs.set(steer.inputId, steer.createdAtMs);
+      }
+    }
     this.#lastWorkStateSnapshot = Object.freeze({
       observationSeq: startedAtObservationSeq,
       hasQueuedRuns: state.has_queued_runs,
@@ -1461,11 +1554,15 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
             nextQueuedRun: Object.freeze({
               runId: state.next_queued_run.run_id,
               sourceInboxIds: new Set(state.next_queued_run.initial_source_ids),
+              ...(headRunInitialInputIds !== undefined
+                ? { initialInputIds: headRunInitialInputIds }
+                : {}),
             }),
           }
         : {}),
       steerInputIds: new Set(steers.map((steer) => steer.inputId)),
       steerGroupIds: new Set(steers.map((steer) => steer.groupId)),
+      ...(steerCreatedAtMs.size > 0 ? { steerCreatedAtMs } : {}),
     });
   }
 
@@ -1667,6 +1764,22 @@ export function earliestInputReceivedAtMs(
       earliest = at;
   }
   return earliest;
+}
+
+/** Latest TeamHub `created_at` (epoch ms) among a claimed Run's inputs. */
+export function latestInputReceivedAtMs(
+  inputs: readonly { readonly created_at?: string }[],
+): number | undefined {
+  let latest: number | undefined;
+  for (const input of inputs) {
+    const at =
+      input.created_at === undefined
+        ? Number.NaN
+        : Date.parse(input.created_at);
+    if (Number.isFinite(at) && (latest === undefined || at > latest))
+      latest = at;
+  }
+  return latest;
 }
 
 /** Highest TeamHub `input.sequence` (positive decimal string) among a Run's inputs. */

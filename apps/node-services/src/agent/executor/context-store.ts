@@ -613,8 +613,25 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       const observation = this.#beginObservation();
       try {
         if (options.beforeWrite !== undefined) {
-          const proceed = await options.beforeWrite(effectiveSignal);
+          let proceed: boolean;
+          try {
+            proceed = await options.beforeWrite(effectiveSignal);
+          } catch {
+            return "aborted";
+          }
           if (!proceed || options.shouldAbort?.() || effectiveSignal?.aborted) {
+            return "aborted";
+          }
+          const afterCached = this.#contexts.get(contextKey);
+          if (
+            (afterCached?.state_revision !== undefined &&
+              BigInt(afterCached.state_revision) >
+                BigInt(options.expectedRevision)) ||
+            (beforeNextInputSequence !== undefined &&
+              afterCached?.next_input_sequence !== undefined &&
+              BigInt(afterCached.next_input_sequence) >
+                BigInt(beforeNextInputSequence))
+          ) {
             return "aborted";
           }
         }
@@ -681,6 +698,15 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       if (options?.shouldAbort?.() || effectiveSignal?.aborted)
         return "aborted";
       if (!current) return "not_found";
+      // Pin revision and next_input_sequence strictly BEFORE awaiting
+      // `beforeWrite` so a concurrent cache refresh (e.g. trusted turn
+      // advancing rev 8 -> 9 while `beforeWrite` runs) never lets a stale
+      // suspend reuse the drifted revision and overwrite the newer active row.
+      const pinnedCached = this.#contexts.get(contextKey);
+      const pinnedRevision = pinnedCached?.state_revision;
+      const pinnedNextInputSequence = pinnedCached?.next_input_sequence;
+      if (!pinnedRevision)
+        throw new Error("Execution Context CAS revision was not retained");
       if (options?.beforeWrite !== undefined) {
         let proceed: boolean;
         try {
@@ -691,10 +717,14 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         if (!proceed || options.shouldAbort?.() || effectiveSignal?.aborted) {
           return "aborted";
         }
+        const latestCached = this.#contexts.get(contextKey);
+        if (
+          latestCached?.state_revision !== pinnedRevision ||
+          latestCached?.next_input_sequence !== pinnedNextInputSequence
+        ) {
+          return "aborted";
+        }
       }
-      const revision = this.#contexts.get(contextKey)?.state_revision;
-      if (!revision)
-        throw new Error("Execution Context CAS revision was not retained");
       let conflictError: unknown;
       const observation = this.#beginObservation();
       try {
@@ -702,7 +732,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           return "aborted";
         const request = {
           context_key: contextKey,
-          expected_revision: revision,
+          expected_revision: pinnedRevision,
           target_residency: targetResidency,
         };
         const updated =
@@ -774,7 +804,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       }
       if (
         nextRevision === undefined ||
-        BigInt(nextRevision) <= BigInt(revision)
+        BigInt(nextRevision) <= BigInt(pinnedRevision)
       ) {
         throw conflictError;
       }

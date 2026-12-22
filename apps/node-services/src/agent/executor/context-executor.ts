@@ -151,7 +151,6 @@ export interface FailureClaimAccessor {
 }
 
 export interface RequestActiveOptions extends SetTargetResidencyOptions {
-  readonly onPersisted?: () => void;
   /**
    * Attempt-start observation captured before async authority reads (such as
    * `getContext`), preserved into `#activate` and inline failure sweeps so
@@ -184,7 +183,19 @@ export interface FailPendingRunsOptions {
 
 export type FailPendingRunsResult =
   | { readonly status: "completed"; readonly failedCount?: number }
-  | { readonly status: "aborted"; readonly failedCount?: number }
+  | {
+      readonly status: "aborted";
+      readonly failedCount?: number;
+      readonly abortedReason?:
+        | "should_abort"
+        | "coalesced_unobserved_input"
+        | "post_boundary_run";
+      readonly requeuedRun?: {
+        readonly runId: string;
+        readonly initialInputIds?: readonly string[];
+        readonly maxInputCreatedAtMs?: number;
+      };
+    }
   | {
       readonly status: "snapshot_unavailable";
       readonly reason?: "boundary_unknown" | "snapshot_error";
@@ -405,10 +416,18 @@ export class ContextExecutor<TRuntimeSettings> {
     return this.#state?.peekWorkStateSnapshot?.();
   }
 
-  async refreshWorkState(signal?: AbortSignal): Promise<boolean> {
+  async refreshWorkState(
+    signal?: AbortSignal,
+    options?: { readonly includeHeadRunInputs?: boolean },
+  ): Promise<boolean> {
     if (this.#stopped || !this.#state?.refreshWorkState) return false;
-    await this.#state.refreshWorkState(signal);
+    await this.#state.refreshWorkState(signal, options);
     return true;
+  }
+
+  async captureHeadRunInputIds(signal?: AbortSignal): Promise<void> {
+    if (this.#stopped || !this.#state?.captureHeadRunInputIds) return;
+    await this.#state.captureHeadRunInputIds(signal);
   }
 
   hasUnsettledFailureClaim(): boolean {
@@ -2611,7 +2630,16 @@ export class ContextExecutor<TRuntimeSettings> {
       },
     );
     if (sweepOutcome.status === "aborted") {
-      return { status: "aborted", failedCount: sweepOutcome.failedCount };
+      return {
+        status: "aborted",
+        failedCount: sweepOutcome.failedCount,
+        ...(sweepOutcome.abortedReason
+          ? { abortedReason: sweepOutcome.abortedReason }
+          : {}),
+        ...(sweepOutcome.requeuedRun
+          ? { requeuedRun: sweepOutcome.requeuedRun }
+          : {}),
+      };
     }
     if (shouldAbort?.()) {
       return { status: "aborted", failedCount: sweepOutcome.failedCount };
@@ -2907,6 +2935,15 @@ export class ContextExecutor<TRuntimeSettings> {
   ): Promise<{
     readonly status: "completed" | "aborted";
     readonly failedCount: number;
+    readonly abortedReason?:
+      | "should_abort"
+      | "coalesced_unobserved_input"
+      | "post_boundary_run";
+    readonly requeuedRun?: {
+      readonly runId: string;
+      readonly initialInputIds?: readonly string[];
+      readonly maxInputCreatedAtMs?: number;
+    };
   }> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2965,10 +3002,11 @@ export class ContextExecutor<TRuntimeSettings> {
               failedCount,
             };
           }
+          const boundaryMatch = classifyClaimedRunBoundary(claimed, batch);
           if (
+            boundaryMatch !== "in_batch" ||
             abortedBeforeClaim ||
-            options?.shouldAbort?.() === true ||
-            isPostBoundaryClaimedRun(claimed, batch)
+            options?.shouldAbort?.() === true
           ) {
             const current = claimAccessor.get();
             if (current) {
@@ -2977,7 +3015,25 @@ export class ContextExecutor<TRuntimeSettings> {
             }
             await requeueOrVerifySettled(state, claimed.runId, signal);
             claimAccessor.set(null);
-            return { status: "aborted", failedCount };
+            return {
+              status: "aborted",
+              failedCount,
+              abortedReason:
+                boundaryMatch !== "in_batch" ? boundaryMatch : "should_abort",
+              ...(boundaryMatch !== "in_batch"
+                ? {
+                    requeuedRun: {
+                      runId: claimed.runId,
+                      ...(claimed.initialInputIds
+                        ? { initialInputIds: claimed.initialInputIds }
+                        : {}),
+                      ...(claimed.maxInputCreatedAtMs !== undefined
+                        ? { maxInputCreatedAtMs: claimed.maxInputCreatedAtMs }
+                        : {}),
+                    },
+                  }
+                : {}),
+            };
           }
           const outcome = await this.#openStatusAndFinishFailedRun(
             state,
@@ -2991,14 +3047,28 @@ export class ContextExecutor<TRuntimeSettings> {
             signal,
           );
           if (outcome === "aborted") {
-            return { status: "aborted", failedCount };
+            return {
+              status: "aborted",
+              failedCount,
+              abortedReason: "should_abort",
+            };
           }
           recordSettledInputSequence(batch, claimed.maxInputSequence);
+          if (
+            batch.firstSettledRunCreatedAtMs === undefined &&
+            claimed.maxInputCreatedAtMs !== undefined
+          ) {
+            batch.firstSettledRunCreatedAtMs = claimed.maxInputCreatedAtMs;
+          }
           failedCount += 1;
           continue;
         }
         if (options?.shouldAbort?.()) {
-          return { status: "aborted", failedCount };
+          return {
+            status: "aborted",
+            failedCount,
+            abortedReason: "should_abort",
+          };
         }
         const claimed = await claimForFailureSweep(
           state,
@@ -3008,10 +3078,8 @@ export class ContextExecutor<TRuntimeSettings> {
         if (!claimed) {
           return { status: "completed", failedCount };
         }
-        if (
-          options?.shouldAbort?.() === true ||
-          isPostBoundaryClaimedRun(claimed, batch)
-        ) {
+        const boundaryMatch = classifyClaimedRunBoundary(claimed, batch);
+        if (boundaryMatch !== "in_batch" || options?.shouldAbort?.() === true) {
           const current = claimAccessor.get();
           if (current) {
             current.aborted = true;
@@ -3019,7 +3087,25 @@ export class ContextExecutor<TRuntimeSettings> {
           }
           await requeueOrVerifySettled(state, claimed.runId, signal);
           claimAccessor.set(null);
-          return { status: "aborted", failedCount };
+          return {
+            status: "aborted",
+            failedCount,
+            abortedReason:
+              boundaryMatch !== "in_batch" ? boundaryMatch : "should_abort",
+            ...(boundaryMatch !== "in_batch"
+              ? {
+                  requeuedRun: {
+                    runId: claimed.runId,
+                    ...(claimed.initialInputIds
+                      ? { initialInputIds: claimed.initialInputIds }
+                      : {}),
+                    ...(claimed.maxInputCreatedAtMs !== undefined
+                      ? { maxInputCreatedAtMs: claimed.maxInputCreatedAtMs }
+                      : {}),
+                  },
+                }
+              : {}),
+          };
         }
         const outcome = await this.#openStatusAndFinishFailedRun(
           state,
@@ -3033,9 +3119,19 @@ export class ContextExecutor<TRuntimeSettings> {
           signal,
         );
         if (outcome === "aborted") {
-          return { status: "aborted", failedCount };
+          return {
+            status: "aborted",
+            failedCount,
+            abortedReason: "should_abort",
+          };
         }
         recordSettledInputSequence(batch, claimed.maxInputSequence);
+        if (
+          batch.firstSettledRunCreatedAtMs === undefined &&
+          claimed.maxInputCreatedAtMs !== undefined
+        ) {
+          batch.firstSettledRunCreatedAtMs = claimed.maxInputCreatedAtMs;
+        }
         failedCount += 1;
       }
     } catch (error) {
@@ -3634,43 +3730,66 @@ const isPostBoundarySteer = (
   return true;
 };
 
-const isPostBoundaryClaimedRun = (
+const classifyClaimedRunBoundary = (
   claimed: ClaimedLocalRun,
   batch: FrozenFailureBatch,
-): boolean => {
+): "in_batch" | "coalesced_unobserved_input" | "post_boundary_run" => {
   if (!batch.workStateAuthorityAvailable && !batch.sequenceAuthorityAvailable) {
-    return false;
+    return "in_batch";
   }
   // 1. Runs created by enqueuing frozen pre-attempt steers in this sweep belong
   //    to this frozen batch even when ordinary Inbox never advanced
   //    context.next_input_sequence beforehand.
   if (batch.enqueuedSteerRunIds.has(claimed.runId)) {
-    return false;
+    return "in_batch";
   }
   // 2. The head queued Run observed in the pre-attempt work-state snapshot
-  //    belongs to this batch unless new unobserved source inbox IDs coalesced
-  //    into it after the snapshot was taken.
+  //    belongs to this batch ONLY if every claimed initial input ID and source
+  //    inbox ID was already present in the frozen pre-attempt snapshot. Because
+  //    TeamHub coalesces subsequent same-Inbox messages into the same queued
+  //    Run while keeping `run_id` and deduplicated `initial_source_ids`
+  //    unchanged, verifying exact `initialInputIds` prevents killing late
+  //    coalesced inputs even when their wake was missed.
   const nextQueued = batch.workStateBoundary?.nextQueuedRun;
   if (nextQueued !== undefined && nextQueued.runId === claimed.runId) {
-    if (nextQueued.sourceInboxIds.size === 0) {
-      return false;
+    if (nextQueued.initialInputIds !== undefined) {
+      if (
+        claimed.initialInputIds === undefined ||
+        claimed.initialInputIds.some(
+          (inputId) => !nextQueued.initialInputIds!.has(inputId),
+        )
+      ) {
+        return "coalesced_unobserved_input";
+      }
     }
-    const claimedSources = claimed.messages.flatMap(
-      (message) => message.sourceInboxIds ?? [],
-    );
-    return claimedSources.some(
-      (sourceId) => !nextQueued.sourceInboxIds.has(sourceId),
-    );
+    if (nextQueued.sourceInboxIds.size > 0) {
+      const claimedSources = claimed.messages.flatMap(
+        (message) => message.sourceInboxIds ?? [],
+      );
+      if (
+        claimedSources.some(
+          (sourceId) => !nextQueued.sourceInboxIds.has(sourceId),
+        )
+      ) {
+        return "coalesced_unobserved_input";
+      }
+    }
+    return "in_batch";
   }
   // 3. Auxiliary sequence bound: covers multi-Run trusted-turn/document batches
   //    that advanced context.next_input_sequence on enqueue before this attempt.
   const bound = parseNonNegativeSequence(batch.maxInputSequence);
   const seq = parseNonNegativeSequence(claimed.maxInputSequence);
   if (bound !== undefined && seq !== undefined && seq <= bound) {
-    return false;
+    return "in_batch";
   }
-  return true;
+  return "post_boundary_run";
 };
+
+const isPostBoundaryClaimedRun = (
+  claimed: ClaimedLocalRun,
+  batch: FrozenFailureBatch,
+): boolean => classifyClaimedRunBoundary(claimed, batch) !== "in_batch";
 
 function checkFrozenSweepBoundary(
   batch: FrozenFailureBatch,

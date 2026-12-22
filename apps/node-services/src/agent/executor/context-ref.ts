@@ -314,6 +314,13 @@ export interface SetTargetResidencyOptions {
    * arrived ordinary Inbox work that does not advance `next_input_sequence`).
    */
   readonly beforeWrite?: (signal?: AbortSignal) => Promise<boolean>;
+  /**
+   * Invoked synchronously as soon as the remote residency CAS mutation returns
+   * `"updated"`, even if a concurrent wake makes `shouldAbort()` true while
+   * the HTTP write was in flight (so callers know TeamHub committed the write
+   * and must compensate instead of assuming a pre-write abort).
+   */
+  readonly onPersisted?: () => void;
   /** Cancels in-flight residency reads/writes (e.g. on registry close). */
   readonly signal?: AbortSignal;
 }
