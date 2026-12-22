@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -147,6 +148,11 @@ type pendingCrashRestart struct {
 	// reservation is the per-model load reservation held from Phase 4 until
 	// the load settles. Guarded by Library.mu.
 	reservation *loadReservation
+	// workerDone closes when the backend worker goroutine has fully
+	// reconciled (including any corrective drain). The attempt owns the
+	// reservation until workerDone closes, so no manual load can enter
+	// while the worker is still running.
+	workerDone chan struct{}
 }
 
 // crashAutoRestartJobHandle tracks one supervised legacy load child started
@@ -218,6 +224,17 @@ type loadReservation struct {
 // corrective-unload fence path reconciles the stale side effect.
 const crashTeardownSettleTimeout = 3 * time.Second
 
+// crashBackendDrainTimeout bounds the post-cancellation drain that waits
+// for a backend's asynchronous (HTTP 202) load to reach a terminal state
+// before corrective unload. crashBackendTeardownTimeout bounds how long a
+// backend unload waits for that drain before refusing as busy (the model
+// stays suppressed; the worker's drain still reconciles it).
+const (
+	crashBackendDrainTimeout      = 90 * time.Second
+	crashBackendTeardownTimeout   = 30 * time.Second
+	crashLegacyHandleDrainTimeout = 3 * time.Second
+)
+
 type crashAutoRestartModelState struct {
 	epoch                    uint64
 	everLoaded               bool
@@ -273,10 +290,14 @@ type crashAutoRestartManager struct {
 	policy   CrashAutoRestartPolicy
 	newTimer func(time.Duration) crashTimer
 	models   map[string]*crashAutoRestartModelState
-	// generation bumps on every disarm/manual-start/manual-success so a
-	// Refresh whose read started before a suppression can be fenced from
-	// rearming recovery off its stale snapshot.
+	// generation bumps on every disarm/manual-start/manual-success and
+	// unconditionally at every bulk suppression entry, so a Refresh whose
+	// read started before a suppression can be fenced from rearming
+	// recovery off its stale snapshot.
 	generation uint64
+	// fenceCount is the nested crash auto-restart fence refcount: while
+	// > 0, observation, scheduling and launching are all blocked.
+	fenceCount int
 }
 
 func newCrashAutoRestartManager() *crashAutoRestartManager {
@@ -381,13 +402,17 @@ var nonRetryableCrashCodes = []string{
 	CodeModelNotDownloaded,
 }
 
+// oomTokenPattern matches a standalone OOM token (not the "oom" inside
+// unrelated words such as "room" or "bloom").
+var oomTokenPattern = regexp.MustCompile(`(?i)(^|[^a-z])oom([^a-z]|$)`)
+
 // isFatalNonRetryableDetail applies a fail-closed defensive filter to machine
 // error details (OOM, GPU allocation failures, corrupt/missing model files,
 // unsupported architectures) so an OOM or broken-artifact crash wrapped in
 // HEALTH_CHECK_FAILED or ENGINE_START_FAILED never enters a restart loop.
-// This is a denylist of permanent causes only; eligibility additionally
-// requires a positive transient marker (see classifyCrashTriggerError), so
-// ambiguous prose that matches no transient marker is declined as well.
+// This is a denylist of permanent causes only; the structured
+// HEALTH_CHECK_FAILED code itself is the producer's transient signal (see
+// classifyCrashTriggerError), never detail substring matching.
 func isFatalNonRetryableDetail(detail string) (bool, string) {
 	lower := strings.ToLower(strings.TrimSpace(detail))
 	if lower == "" {
@@ -413,6 +438,9 @@ func isFatalNonRetryableDetail(detail string) (bool, string) {
 		"oom-killed",
 		"oom killer",
 		"killed by oom",
+		"oomkilled",
+		"oom-kill",
+		"outofmemory",
 		"enomem",
 		"insufficient vram",
 		"insufficient gpu memory",
@@ -449,7 +477,12 @@ func isFatalNonRetryableDetail(detail string) (bool, string) {
 			}
 		}
 	}
+	if oomTokenPattern.MatchString(lower) {
+		return true, "oom_or_memory_allocation_failure"
+	}
 	artifactOrConfigPatterns := []string{
+		"configuration",
+		"config",
 		"model_files_missing",
 		"model files missing",
 		"model file missing",
@@ -488,46 +521,14 @@ func isFatalNonRetryableDetail(detail string) (bool, string) {
 	return false, ""
 }
 
-// transientCrashDetailMarkers are positive signals that a HEALTH_CHECK_FAILED
-// row describes an unexpected transient engine death (process exit, crash,
-// hang, lost responsiveness) rather than a permanent cause. A trigger with
-// no marker is ambiguous and fails closed.
-var transientCrashDetailMarkers = []string{
-	"crash", "crashed", "died", "dead", "exit", "exited", "terminated",
-	"segfault", "segv", "signal", "abort", "panic", "hang", "hung",
-	"health", "unresponsive", "not responding", "no response", "did not answer",
-	"does not answer", "not answer", "unreachable", "connection refused",
-	"timeout", "timed out", "socket", "eof", "broken pipe", "vanished",
-	"disappeared", "lost connection", "disconnect", "stopped responding",
-	"transient", "temporar", "never became ready", "did not become ready",
-	"not ready", "ready check", "probe failed", "failed /health", "failed health",
-	"no longer running", "process exited", "engine exit", "unexpected exit",
-	"killed", "502", "503", "504",
-}
-
-// positiveTransientCrashDetail reports whether detail positively identifies a
-// transient crash. Fatal permanent causes are checked by the caller first.
-func positiveTransientCrashDetail(detail string) bool {
-	lower := strings.ToLower(strings.TrimSpace(detail))
-	if lower == "" {
-		return false
-	}
-	for _, marker := range transientCrashDetailMarkers {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // classifyCrashTriggerError decides whether a failed model row qualifies as an
 // unexpected crash of a previously loaded model eligible for auto-restart.
-// Positive structured classification at the producer boundary, fail-closed:
-// only the structured HEALTH_CHECK_FAILED code with a positively transient
-// detail marker and no structured permanent cause (memory shortfall, need
-// exceeding free, structured cause, rollback veto is checked by callers)
-// triggers automatic recovery. Ambiguous prose, OOM/VRAM exhaustion,
-// missing-file, invalid-config and other permanent causes never schedule.
+// The producer's structured HEALTH_CHECK_FAILED code is the transient-crash
+// signal; detail prose is never substring-matched for positive classification.
+// Structured permanent vetoes (memory shortfall, need exceeding free,
+// structured cause) and fatal permanent details (OOM/VRAM, missing/corrupt
+// artifacts, invalid config) fail closed. Rollback vetoes are checked by
+// callers.
 func classifyCrashTriggerError(modelErr *wire.LocalModelError) (retryable bool, reason string) {
 	if modelErr == nil {
 		return false, "missing_error_metadata"
@@ -554,17 +555,12 @@ func classifyCrashTriggerError(modelErr *wire.LocalModelError) (retryable bool, 
 	if fatal, fatalReason := isFatalNonRetryableDetail(modelErr.Detail); fatal {
 		return false, fatalReason
 	}
-	if !positiveTransientCrashDetail(modelErr.Detail) {
-		return false, "ambiguous_trigger_detail"
-	}
 	return true, code
 }
 
 // crashFailureVetoesRestart reports whether a failed row's structured error
-// vetoes any further automatic restart: structured shortfall/cause, a
-// non-retryable code, a fatal permanent detail, or (for HEALTH_CHECK_FAILED
-// triggers) a missing positive transient marker. Engine-start failures use
-// the outcome allowlist instead of the trigger marker rule.
+// vetoes any further automatic restart: structured shortfall/cause, need
+// exceeding free, a non-retryable code, or a fatal permanent detail.
 func crashFailureVetoesRestart(modelErr *wire.LocalModelError) bool {
 	if modelErr == nil {
 		return false
@@ -582,13 +578,31 @@ func crashFailureVetoesRestart(modelErr *wire.LocalModelError) bool {
 	if fatal, _ := isFatalNonRetryableDetail(modelErr.Detail); fatal {
 		return true
 	}
-	if code == "HEALTH_CHECK_FAILED" {
-		return !positiveTransientCrashDetail(modelErr.Detail)
-	}
 	if code != "" && slices.Contains(nonRetryableCrashCodes, code) {
 		return true
 	}
 	return false
+}
+
+// crashErrorVetoesLaunch is the fail-closed launch gate: a failed row may
+// launch only with present error metadata that is either a retryable
+// HEALTH_CHECK_FAILED trigger or a retryable attempt outcome, and with no
+// structured/fatal veto. Missing or unknown metadata always vetoes.
+func crashErrorVetoesLaunch(modelErr *wire.LocalModelError) bool {
+	if modelErr == nil {
+		return true
+	}
+	if strings.TrimSpace(modelErr.Code) == "" {
+		return true
+	}
+	if crashFailureVetoesRestart(modelErr) {
+		return true
+	}
+	if retryable, _ := classifyCrashTriggerError(modelErr); retryable {
+		return false
+	}
+	retryable, _ := classifyCrashOutcome(modelErr.Code, modelErr.Detail, modelErr.ShortfallBytes, modelErr.Cause)
+	return !retryable
 }
 
 // classifyCrashRetryOutcomeError decides whether a failed auto-restart attempt
@@ -741,6 +755,9 @@ func (l *Library) crashAutoRestartCancelAllLocked(reason string) []crashLogEntry
 	if l == nil || l.crashRestart == nil {
 		return nil
 	}
+	// Unconditional: bulk suppression must fence stale in-flight reads even
+	// when no model has a tracked entry yet.
+	l.crashRestart.generation++
 	var logs []crashLogEntry
 	for id := range l.crashRestart.models {
 		logs = append(logs, l.crashAutoRestartDisarmModelLocked(id, reason)...)
@@ -905,8 +922,14 @@ func (l *Library) crashAutoRestartDisarmAndCaptureLocked(modelID, reason string)
 }
 
 func waitCrashSettleChans(chans []chan struct{}, timeout time.Duration) {
+	waitCrashSettleChansTimeout(chans, timeout)
+}
+
+// waitCrashSettleChansTimeout reports whether every channel closed within
+// the bounded real timeout.
+func waitCrashSettleChansTimeout(chans []chan struct{}, timeout time.Duration) bool {
 	if len(chans) == 0 {
-		return
+		return true
 	}
 	if timeout <= 0 {
 		timeout = crashTeardownSettleTimeout
@@ -920,18 +943,21 @@ func waitCrashSettleChans(chans []chan struct{}, timeout time.Duration) {
 		select {
 		case <-ch:
 		case <-timer.C:
-			return
+			return false
 		}
 	}
+	return true
 }
 
-// FenceCrashAutoRestartsForTuning cancels every pending/in-flight automatic
-// restart (killing legacy children, cancelling backend loads) and waits a
-// bounded real interval for them to settle. Runtime tuning, auto-rollback
-// and ResetToDefaults call it before restarting the oMLX process or its
-// final reload so no automatic load can race the restart. The returned
-// release function is a no-op: fencing is a permanent disarm until a later
-// settled loaded observation re-arms tracking.
+// FenceCrashAutoRestartsForTuning acquires the nested crash auto-restart
+// fence: it bumps the global read generation unconditionally, cancels every
+// pending/in-flight automatic restart (killing legacy children, cancelling
+// backend loads), and waits a bounded real interval for workers to settle.
+// While the fence is held (refcount > 0), crash observation, scheduling and
+// launching are blocked across all models. The returned release function
+// drops one reference; the outermost release bumps the generation again and
+// reconciles from a fresh snapshot. Runtime tuning, auto-rollback and
+// ResetToDefaults hold it for their whole operation.
 func (l *Library) FenceCrashAutoRestartsForTuning(reason string) func() {
 	if l == nil {
 		return func() {}
@@ -942,15 +968,74 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) func() {
 	)
 	l.mu.Lock()
 	if l.crashRestart != nil {
-		for id := range l.crashRestart.models {
+		l.crashRestart.fenceCount++
+		l.crashRestart.generation++
+		for id, st := range l.crashRestart.models {
 			chans = append(chans, l.crashSettleChansLocked(id)...)
-			logs = append(logs, l.crashAutoRestartDisarmModelLocked(id, reason)...)
+			// Fence-cancel pending/in-flight work but PRESERVE desiredLoaded:
+			// the outermost release reconciles from a fresh snapshot, which
+			// re-derives scheduling (crash -> schedule, idle -> disarm).
+			hadPending := st.pending != nil
+			pendingAttempt := 0
+			if st.pending != nil {
+				pendingAttempt = st.pending.attempt
+			}
+			st.epoch++
+			l.crashRestart.generation++
+			st.resetToIdleByAutoRestart = false
+			st.cancelPendingLocked()
+			if hadPending {
+				logs = append(logs, crashLogEntry{
+					level: slog.LevelInfo,
+					msg:   "local_models.crash_autorestart_cancelled",
+					attrs: []any{"model", id, "attempt", pendingAttempt, "reason", reason},
+				})
+			}
 		}
 	}
 	l.mu.Unlock()
 	emitCrashLogEntries(logs)
 	waitCrashSettleChans(chans, crashTeardownSettleTimeout)
-	return func() {}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			outermost := false
+			if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
+				l.crashRestart.fenceCount--
+				if l.crashRestart.fenceCount == 0 {
+					l.crashRestart.generation++
+					outermost = true
+				}
+			}
+			l.mu.Unlock()
+			if outermost && l.ctx != nil && l.ctx.Err() == nil && !l.isStoppingOrClosed() {
+				// Reconcile from a fresh snapshot after the held operation.
+				l.Refresh(l.ctx)
+			}
+		})
+	}
+}
+
+func (l *Library) crashAutoRestartFencedLocked() bool {
+	return l.crashRestart != nil && l.crashRestart.fenceCount > 0
+}
+
+// crashAutoRestartPromoteLoadedLocked records a confirmed settled loaded
+// state (everLoaded/desiredLoaded/stability start) without resetting the
+// breaker. Caller holds l.mu and has confirmed the settled row is loaded.
+func (l *Library) crashAutoRestartPromoteLoadedLocked(modelID string) {
+	if l == nil || l.crashRestart == nil || modelID == "" {
+		return
+	}
+	st := l.crashRestart.ensureModelLocked(modelID)
+	st.everLoaded = true
+	st.desiredLoaded = true
+	st.resetToIdleByAutoRestart = false
+	if st.healthySince.IsZero() {
+		st.healthySince = l.now()
+	}
 }
 
 // observeCrashAutoRestartSnapshot reconciles committed snapshot state against
@@ -999,6 +1084,11 @@ func (l *Library) observeCrashAutoRestartSnapshotGen(snapshot wire.LocalModelsSn
 		l.mu.Unlock()
 		return
 	}
+	if m.fenceCount > 0 {
+		// A tuning/rollback/reset fence is held: block all observation.
+		l.mu.Unlock()
+		return
+	}
 	now := l.now()
 	seen := make(map[string]struct{}, len(snapshot.Models))
 
@@ -1007,6 +1097,13 @@ func (l *Library) observeCrashAutoRestartSnapshotGen(snapshot wire.LocalModelsSn
 		switch row.State {
 		case "loaded":
 			if l.isUnloadingLocked(row.ID) || l.hasPendingOrActiveEngineUpgradeLocked(row.ID) {
+				continue
+			}
+			if l.loadReservationHeldLocked(row.ID) {
+				// Provisional loaded during an in-flight load: never promote
+				// everLoaded/desiredLoaded or stability from it. Promotion
+				// happens only from the matching post-completion settled
+				// refresh (recorded per explicit load origin).
 				continue
 			}
 			st := m.ensureModelLocked(row.ID)
@@ -1080,7 +1177,7 @@ func (l *Library) observeCrashAutoRestartSnapshotGen(snapshot wire.LocalModelsSn
 			// pending backoff: a veto that arrives during backoff (structured
 			// shortfall/cause, fatal detail, rollback flag, manual load
 			// reservation, unload/upgrade) cancels the timer immediately.
-			permanentVeto := crashFailureVetoesRestart(row.Error)
+			permanentVeto := crashErrorVetoesLaunch(row.Error)
 			rollbackVeto := false
 			if notice := l.engineUpgradeNotices[row.ID]; notice != nil &&
 				(notice.state == engineUpgradeStateRolledBack || notice.state == engineUpgradeStateFailed) {
@@ -1227,7 +1324,7 @@ func (l *Library) scheduleCrashAutoRestartLocked(
 	st *crashAutoRestartModelState,
 	triggerReason string,
 ) (*crashScheduleDescriptor, *crashLogEntry) {
-	if l.closed || l.stoppingCount > 0 || l.ctx.Err() != nil {
+	if l.closed || l.stoppingCount > 0 || l.ctx.Err() != nil || l.crashRestart.fenceCount > 0 {
 		return nil, nil
 	}
 	m := l.crashRestart
@@ -1297,6 +1394,9 @@ func (l *Library) isCrashRestartPendingCurrentLocked(modelID string, epoch, stop
 	if l.closed || l.stoppingCount > 0 || l.stopGen != stopGen || l.ctx.Err() != nil {
 		return false
 	}
+	if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
+		return false
+	}
 	if l.crashRestart == nil {
 		return false
 	}
@@ -1333,16 +1433,11 @@ func (l *Library) isCrashRestartEligibleToStartLocked(modelID string, epoch, sto
 		st := l.crashRestart.models[modelID]
 		switch row.State {
 		case "failed":
-			// Full current-failure revalidation right before I/O: structured
-			// shortfall/cause, need>free, fatal detail, or a HEALTH trigger
-			// that lost its positive transient marker all veto the launch.
-			if row.Error != nil && crashFailureVetoesRestart(row.Error) {
+			// Full current-failure revalidation right before I/O: present
+			// metadata that is a retryable trigger or a retryable outcome
+			// with no structured/fatal veto is required on every launch.
+			if crashErrorVetoesLaunch(row.Error) {
 				return false
-			}
-			if row.Error != nil && strings.TrimSpace(row.Error.Code) == "HEALTH_CHECK_FAILED" {
-				if retryable, _ := classifyCrashTriggerError(row.Error); !retryable {
-					return false
-				}
 			}
 		case "idle":
 			if st == nil || !st.resetToIdleByAutoRestart {
@@ -1387,17 +1482,24 @@ type backendLoadOptions struct {
 	ensureOrigin bool
 	attemptCtx   context.Context
 	fenceLocked  func() bool
+	// workerDone, when non-nil (automatic attempts), is closed by the
+	// worker goroutine only after full reconciliation. workerReservation
+	// is the owning reservation corrective cleanup is bound to.
+	workerDone        chan struct{}
+	workerReservation *loadReservation
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome
 // (code, detail, shortfall, cause) so a later veto cannot be lost between
 // the job's terminal event and the retry decision.
 type crashAttemptOutcome struct {
-	code      string
-	detail    string
-	shortfall *uint64
-	cause     string
-	err       error
+	code       string
+	detail     string
+	shortfall  *uint64
+	cause      string
+	err        error
+	veto       bool
+	vetoReason string
 }
 
 var crashRestartFencedRefusal = wire.LocalModelActionRefusal{
@@ -1534,6 +1636,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 		return
 	}
 	pending.reservation = reservation
+	pending.workerDone = make(chan struct{})
 	st.attemptTimestamps = append(st.attemptTimestamps, now)
 	attemptNum := len(st.attemptTimestamps)
 	pending.attempt = attemptNum
@@ -1588,11 +1691,20 @@ func (l *Library) executeCrashAutoRestartLoad(
 			engine,
 			time.Now().Add(l.actionTimeout),
 			backendLoadOptions{
-				autoRestart: true,
-				attemptCtx:  attemptCtx,
-				fenceLocked: fenceLocked,
+				autoRestart:       true,
+				attemptCtx:        attemptCtx,
+				fenceLocked:       fenceLocked,
+				workerDone:        pending.workerDone,
+				workerReservation: pending.reservation,
 			},
 		)
+		// The worker goroutine owns the reservation through reconciliation:
+		// never interpret the outcome (or release the reservation) until it
+		// has fully settled, even when the answer channel timed out or the
+		// attempt context was cancelled underneath it.
+		if pending.workerDone != nil {
+			<-pending.workerDone
+		}
 		if attemptCtx.Err() != nil {
 			return cancelled(attemptCtx.Err())
 		}
@@ -1600,20 +1712,26 @@ func (l *Library) executeCrashAutoRestartLoad(
 			return crashAttemptOutcome{code: CodeLoadTimeout, detail: "timed out waiting for backend load", err: &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: modelID}}
 		}
 		if refusal != nil {
+			// Preserve the backend refusal outcome and classify it AND the
+			// refreshed row independently: either veto aborts retries. The
+			// row never overwrites the refusal (a stale transient crash row
+			// must not resurrect a loads outcome such as insufficient VRAM).
 			outcome := crashAttemptOutcome{code: refusal.Code, detail: refusal.Detail, shortfall: refusal.ShortfallBytes, err: &LocalModelLoadError{Code: refusal.Code, ModelID: modelID}}
-			// Refresh so a structured row veto (shortfall/cause/fatal code)
-			// published by the failed attempt is carried into the outcome
-			// instead of being lost behind the generic load refusal.
-			l.Refresh(attemptCtx)
+			if retryable, reason := classifyCrashOutcome(refusal.Code, refusal.Detail, refusal.ShortfallBytes, ""); !retryable {
+				outcome.veto = true
+				outcome.vetoReason = reason
+			}
+			if attemptCtx.Err() == nil {
+				l.Refresh(attemptCtx)
+			}
 			l.mu.Lock()
 			row := l.rowByIDLocked(modelID)
 			l.mu.Unlock()
-			if row != nil && row.State == "failed" && row.Error != nil {
-				outcome.code = row.Error.Code
-				outcome.detail = row.Error.Detail
-				outcome.shortfall = row.Error.ShortfallBytes
-				outcome.cause = row.Error.Cause
-				outcome.err = &LocalModelLoadError{Code: row.Error.Code, ModelID: modelID}
+			if row != nil && row.State == "failed" && crashErrorVetoesLaunch(row.Error) {
+				outcome.veto = true
+				if outcome.vetoReason == "" {
+					outcome.vetoReason = "structured_row_veto"
+				}
 			}
 			return outcome
 		}
@@ -1647,6 +1765,15 @@ func (l *Library) executeCrashAutoRestartLoad(
 	pending.handle = handle
 	since := l.commits
 	l.mu.Unlock()
+	drainHandle := func() {
+		// The supervised child may outlive waitLoaded when the attempt was
+		// cancelled; never release ownership while it is still running
+		// (bounded: invalidation kills the child, so this is fast).
+		select {
+		case <-handle.done:
+		case <-time.After(crashLegacyHandleDrainTimeout):
+		}
+	}
 
 	refusal, answered := l.startLoadWithOptions(
 		budget,
@@ -1661,16 +1788,20 @@ func (l *Library) executeCrashAutoRestartLoad(
 		},
 	)
 	if attemptCtx.Err() != nil {
+		drainHandle()
 		return cancelled(attemptCtx.Err())
 	}
 	if !answered {
+		drainHandle()
 		return crashAttemptOutcome{code: CodeLoadTimeout, detail: "timed out waiting for load acceptance", err: &LocalModelLoadError{Code: CodeLoadTimeout, ModelID: modelID}}
 	}
 	if refusal != nil {
+		drainHandle()
 		return crashAttemptOutcome{code: refusal.Code, detail: refusal.Detail, shortfall: refusal.ShortfallBytes, err: &LocalModelLoadError{Code: refusal.Code, ModelID: modelID}}
 	}
 
 	waitErr := l.waitLoaded(attemptCtx, budget, modelID, since, true)
+	drainHandle()
 	if waitErr == nil {
 		return crashAttemptOutcome{}
 	}
@@ -1775,8 +1906,9 @@ func (l *Library) handleCrashAutoRestartOutcome(
 	}
 
 	// Revalidate the full current failure and upgrade state before any
-	// next attempt: the structured outcome, the settled row's structured
-	// veto, and rollback flags all abort immediately.
+	// next attempt: the preserved backend refusal outcome, the structured
+	// outcome, the settled row's structured veto, and rollback flags all
+	// abort immediately.
 	var retryable bool
 	var reason string
 	if outcome.shortfall != nil || outcome.cause != "" {
@@ -1785,7 +1917,13 @@ func (l *Library) handleCrashAutoRestartOutcome(
 		retryable, reason = classifyCrashRetryOutcomeError(errCode, errDetail)
 	}
 	veto := !retryable
-	if row := l.rowByIDLocked(modelID); row != nil && row.State == "failed" && crashFailureVetoesRestart(row.Error) {
+	if outcome.veto {
+		veto = true
+		if outcome.vetoReason != "" {
+			reason = outcome.vetoReason
+		}
+	}
+	if row := l.rowByIDLocked(modelID); row != nil && row.State == "failed" && crashErrorVetoesLaunch(row.Error) {
 		veto = true
 		reason = "structured_veto_or_fatal_row"
 	}
@@ -1877,7 +2015,7 @@ func (l *Library) checkLoadedModelsHealthForAutoRestart() {
 		return
 	}
 	l.mu.Lock()
-	if l.closed || l.stoppingCount > 0 || l.ctx.Err() != nil || l.current == nil || !l.current.Available {
+	if l.closed || l.stoppingCount > 0 || l.ctx.Err() != nil || l.current == nil || !l.current.Available || l.crashAutoRestartFencedLocked() {
 		l.mu.Unlock()
 		return
 	}

@@ -1872,6 +1872,10 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		var settleChans []chan struct{}
 		l.mu.Lock()
 		if l.crashRestart != nil {
+			// Unconditional generation bump at bulk-suppression entry so a
+			// read that started before this call is always fenced, even
+			// when no model has a tracked crash entry yet.
+			l.crashRestart.generation++
 			for id, st := range l.crashRestart.models {
 				if st.pending != nil || st.desiredLoaded {
 					settleChans = append(settleChans, l.crashSettleChansLocked(id)...)
@@ -2270,16 +2274,46 @@ func (l *Library) mergeConfiguredBackends(
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
+	var failedBackends []LocalModelBackend
 	for _, backend := range l.backends {
 		snap, specs, err := backend.Snapshot(ctx, now)
 		if err != nil {
 			slog.Warn("local_models.backend_snapshot_failed", "backend", backend.Name(), "error", err)
+			failedBackends = append(failedBackends, backend)
 			continue
 		}
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
 	}
-	return mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
+	merged, specs := mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
+	// Preserve desired rows of backends whose read failed in this pass when
+	// a peer (or the base) still produced an available snapshot: dropping
+	// them would make the observer disarm their crash recovery merely
+	// because one backend read blipped.
+	if merged.Available && len(failedBackends) > 0 {
+		if prev := l.Snapshot(); prev != nil {
+			present := make(map[string]struct{}, len(merged.Models))
+			for _, row := range merged.Models {
+				present[row.ID] = struct{}{}
+			}
+			for _, backend := range failedBackends {
+				handler, ok := backend.(interface{ HandlesModel(wire.LocalModel) bool })
+				if !ok {
+					continue
+				}
+				for _, row := range prev.Models {
+					if _, exists := present[row.ID]; exists {
+						continue
+					}
+					if handler.HandlesModel(row) {
+						merged.Models = append(merged.Models, row)
+						present[row.ID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return merged, specs
 }
 
 // populateHostModelsDir derives <base_dir>/models for older localmodels kits
@@ -2714,6 +2748,83 @@ func (l *Library) runBackendLoadAction(
 	return l.runBackendLoadActionWithOptions(ctx, modelID, backend, engine, deadline, backendLoadOptions{})
 }
 
+// drainFencedBackendLoad reconciles a fenced automatic backend load whose
+// worker returned after invalidation. A backend async load (HTTP 202) may
+// still be running server-side: poll snapshot state under an independent
+// bounded context until the load reaches a terminal state, corrective-
+// unload if it landed loaded, and confirm idle. Corrective cleanup is
+// bound strictly to the owning reservation: if a newer owner holds the
+// model, this stale worker must never unload it.
+func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation) {
+	unloadable, ok := backend.(IdleUnloadableBackend)
+	if !ok {
+		return
+	}
+	owns := func() bool {
+		if ownReservation == nil {
+			return true
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
+	}
+	refreshRow := func() *wire.LocalModel {
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		l.Refresh(refreshCtx)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.rowByIDLocked(modelID)
+	}
+	deadline := time.NewTimer(crashBackendDrainTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if !owns() {
+			return
+		}
+		if l.ctx.Err() != nil {
+			// Library closing: best-effort single corrective unload if the
+			// last known row is loaded, then stop draining.
+			l.mu.Lock()
+			row := l.rowByIDLocked(modelID)
+			l.mu.Unlock()
+			if row != nil && row.State == "loaded" && owns() {
+				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = unloadable.UnloadModel(correctCtx, modelID)
+				correctCancel()
+			}
+			return
+		}
+		row := refreshRow()
+		if row == nil {
+			return
+		}
+		switch row.State {
+		case "loading":
+			// Server-side async load still in flight: wait for terminal.
+		case "loaded":
+			if !owns() {
+				return
+			}
+			correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = unloadable.UnloadModel(correctCtx, modelID)
+			correctCancel()
+			// Loop to confirm idle (or unload again if it re-lands).
+		default:
+			// idle/failed/absent: load settled without landing (or failed
+			// server-side). Nothing remains to reconcile.
+			return
+		}
+		select {
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (l *Library) runBackendLoadActionWithOptions(
 	ctx context.Context,
 	modelID string,
@@ -2741,12 +2852,18 @@ func (l *Library) runBackendLoadActionWithOptions(
 	}
 	if !l.track(1) {
 		l.releaseLoadReservation(reservation)
+		if opts.workerDone != nil {
+			close(opts.workerDone)
+		}
 		refusal := closedRefusal
 		return &refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		if opts.workerDone != nil {
+			defer close(opts.workerDone)
+		}
 		defer l.releaseLoadReservation(reservation)
 		if reservationWait {
 			if !l.waitForLoadReservation(ctx, modelID, "manual", &reservation) {
@@ -2785,20 +2902,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 			allowed := opts.fenceLocked()
 			l.mu.Unlock()
 			if !allowed {
-				if unloadable, ok := backend.(IdleUnloadableBackend); ok {
-					correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					_ = unloadable.UnloadModel(correctCtx, modelID)
-					correctCancel()
-				}
-				if l.ctx.Err() == nil {
-					refreshTimeout := l.actionTimeout
-					if refreshTimeout <= 0 {
-						refreshTimeout = 15 * time.Second
-					}
-					refreshCtx, refreshCancel := context.WithTimeout(context.Background(), refreshTimeout)
-					l.Refresh(refreshCtx)
-					refreshCancel()
-				}
+				l.drainFencedBackendLoad(backend, modelID, opts.workerReservation)
 				fenced := crashRestartFencedRefusal
 				answer.give(&fenced)
 				return
@@ -2824,6 +2928,12 @@ func (l *Library) runBackendLoadActionWithOptions(
 				resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(modelID)
 				l.mu.Unlock()
 				emitCrashLogEntries(resetLogs)
+			} else if opts.ensureOrigin && !opts.autoRestart {
+				l.mu.Lock()
+				if row := l.rowByIDLocked(modelID); row != nil && row.State == "loaded" {
+					l.crashAutoRestartPromoteLoadedLocked(modelID)
+				}
+				l.mu.Unlock()
 			}
 			answer.give(nil)
 			l.runtimeChanged()
@@ -2878,11 +2988,18 @@ func (l *Library) runBackendUnloadAction(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		// Wait (bounded) for the invalidated automatic load to settle and
-		// reconcile via its fence path before unloading, so the unload is
-		// never acknowledged and then undone by a completing backend load.
-		if len(settleChans) > 0 {
-			waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+		// Wait (bounded) for the invalidated automatic load worker to fully
+		// reconcile (including any async-load drain) before unloading, so
+		// the unload is never acknowledged and then undone by a completing
+		// backend load. If settlement cannot be established in time, refuse
+		// as busy instead of acking: suppression stays in force and the
+		// worker's drain still reconciles when the server settles.
+		if len(settleChans) > 0 && !waitCrashSettleChansTimeout(settleChans, crashBackendTeardownTimeout) {
+			answer.give(&wire.LocalModelActionRefusal{
+				Code:   CodeModelBusy,
+				Detail: "model load is still settling after cancellation",
+			})
+			return
 		}
 		l.mu.Lock()
 		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
@@ -3295,9 +3412,13 @@ func (l *Library) launchJobWithOptions(
 	fenceLocked := opts.fenceLocked
 	releaseUnloadFirst := opts.releaseUnloadFirst
 	unloadFirstTransferred := false
+	superviseSpawned := false
 	defer func() {
 		if !unloadFirstTransferred && releaseUnloadFirst != nil {
 			releaseUnloadFirst()
+		}
+		if !superviseSpawned && opts.autoHandle != nil {
+			opts.autoHandle.closeDone()
 		}
 	}()
 	checkFenced := func() *wire.LocalModelActionRefusal {
@@ -3418,6 +3539,7 @@ func (l *Library) launchJobWithOptions(
 		ended <- l.tail(action, output.Name(), exited, events)
 	}()
 	unloadFirstTransferred = true
+	superviseSpawned = true
 	go func() {
 		defer l.wg.Done()
 		if releaseUnloadFirst != nil {
@@ -3695,6 +3817,12 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		manualResetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
 		l.mu.Unlock()
 		emitCrashLogEntries(manualResetLogs)
+	} else if action.Name == ActionLoad && final != nil && final.Event == "result" && opts.ensureOrigin && !autoRestart {
+		l.mu.Lock()
+		if row := l.rowByIDLocked(action.Model); row != nil && row.State == "loaded" {
+			l.crashAutoRestartPromoteLoadedLocked(action.Model)
+		}
+		l.mu.Unlock()
 	}
 	if action.Name == ActionLoad {
 		l.runtimeChanged()
@@ -5156,6 +5284,13 @@ func (l *Library) sweepIdleModels() {
 	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.IdleUnloadTTL() <= 0 {
 		return
 	}
+	// Idle reclamation is a bulk suppression entry: fence stale reads
+	// unconditionally before candidate selection.
+	l.mu.Lock()
+	if l.crashRestart != nil {
+		l.crashRestart.generation++
+	}
+	l.mu.Unlock()
 	type candidate struct {
 		id     string
 		ensure *ensureLoad

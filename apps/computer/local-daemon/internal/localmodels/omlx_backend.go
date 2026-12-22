@@ -532,11 +532,17 @@ type OMLXBackend struct {
 	// snapshot's loaded models so an unexpected exit can report them failed.
 	deliberateStop bool
 	unexpectedExit bool
-	startEnv       map[string]string
-	lastLoaded     []wire.LocalModel
-	lastHost       *wire.LocalModelHost
-	lastPools      []wire.LocalModelPool
-	restartFence   func(reason string) func()
+	// consecutiveUnhealthy counts consecutive failed health reads while
+	// managed+running; >= 3 distinguishes persistent 503 failure from an
+	// isolated probe blip. restartMu serializes managed process restart
+	// and readiness across all models (single shared barrier).
+	consecutiveUnhealthy int
+	restartMu            sync.Mutex
+	startEnv             map[string]string
+	lastLoaded           []wire.LocalModel
+	lastHost             *wire.LocalModelHost
+	lastPools            []wire.LocalModelPool
+	restartFence         func(reason string) func()
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -676,6 +682,7 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 	b.running = true
 	b.deliberateStop = false
 	b.unexpectedExit = false
+	b.consecutiveUnhealthy = 0
 	if baseEnv != nil {
 		envClone := make(map[string]string, len(baseEnv))
 		for k, v := range baseEnv {
@@ -977,51 +984,114 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
 // when the admin endpoint returns HTTP 401 or 404. On darwin/arm64, Qwen3.5
 // models receive a best-effort a8_prefill_enabled=true setting beforehand.
-// ensureManagedProcessForLoad restarts a managed oMLX process that exited
-// unexpectedly (never an attached external server, never a deliberate
-// stop) and waits boundedly for readiness. Bounded process recovery is
-// charged against the caller's crash auto-restart attempts: each
-// LoadModel call restarts at most once.
+// ensureManagedProcessForLoad is the single shared managed-process
+// restart + readiness barrier for all models of this backend: callers
+// serialize on restartMu, so a cold start's readiness wait is paid once
+// and concurrent model loads queue behind it instead of burning their
+// per-model attempts against a not-yet-ready server. It restarts the
+// process only for confirmed unexpected exits or persistent (3+)
+// consecutive unhealthy reads; attached external servers and deliberate
+// stops are excluded and proceed to the HTTP load as before.
 func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
+	b.restartMu.Lock()
+	defer b.restartMu.Unlock()
+
 	b.mu.Lock()
 	managed := strings.TrimSpace(b.cfg.BinaryPath) != ""
 	unexpected := b.unexpectedExit
 	deliberate := b.deliberateStop
 	running := b.running
+	persistent := b.consecutiveUnhealthy >= 3
 	env := b.startEnv
 	b.mu.Unlock()
-	if !managed || running || deliberate || !unexpected {
+	if !managed || deliberate {
 		return nil
 	}
-	if err := b.Start(ctx, env); err != nil {
-		return fmt.Errorf("restart omlx after unexpected exit: %w", err)
+	if !running {
+		if !unexpected && !persistent {
+			return nil
+		}
+		if err := b.Start(ctx, env); err != nil {
+			b.mu.Lock()
+			b.unexpectedExit = true
+			b.mu.Unlock()
+			return fmt.Errorf("restart omlx after unexpected exit: %w", err)
+		}
+		return b.pollManagedReady(ctx)
 	}
-	deadline := time.NewTimer(30 * time.Second)
+	// Process running: wait boundedly for readiness before issuing any
+	// model load (shared barrier), instead of failing the attempt fast
+	// against a cold-booting server.
+	if b.Healthy(ctx) {
+		b.clearManagedFailureLocked()
+		return nil
+	}
+	if b.pollManagedReady(ctx) == nil {
+		b.clearManagedFailureLocked()
+		return nil
+	}
+	// Still unhealthy after the readiness window: restart a hung process
+	// only when failure is persistent/confirmed; otherwise surface the
+	// not-ready error (the attempt is charged once, after the barrier).
+	b.mu.Lock()
+	needsRestart := b.unexpectedExit || b.consecutiveUnhealthy >= 3
+	b.mu.Unlock()
+	if !needsRestart {
+		return errors.New("omlx managed process not ready")
+	}
+	if err := b.Stop(ctx); err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := b.Start(ctx, env); err != nil {
+		b.mu.Lock()
+		b.unexpectedExit = true
+		b.consecutiveUnhealthy = 3
+		b.mu.Unlock()
+		return fmt.Errorf("restart omlx after persistent unhealthy: %w", err)
+	}
+	return b.pollManagedReady(ctx)
+}
+
+func (b *OMLXBackend) clearManagedFailureLocked() {
+	b.mu.Lock()
+	b.unexpectedExit = false
+	b.consecutiveUnhealthy = 0
+	b.mu.Unlock()
+}
+
+// pollManagedReady waits boundedly (30s real time or ctx) for the managed
+// process to report healthy. Caller holds restartMu (not b.mu).
+func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
+	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if b.Healthy(ctx) {
+			b.clearManagedFailureLocked()
 			return nil
 		}
 		if !b.Running() {
 			b.mu.Lock()
 			b.unexpectedExit = true
+			b.consecutiveUnhealthy = 3
 			b.mu.Unlock()
-			return errors.New("omlx process exited again during restart")
+			return errors.New("omlx process exited during restart")
 		}
 		select {
 		case <-ctx.Done():
 			b.mu.Lock()
 			b.unexpectedExit = true
+			b.consecutiveUnhealthy = 3
 			b.mu.Unlock()
 			return ctx.Err()
 		case <-deadline.C:
 			b.mu.Lock()
 			b.unexpectedExit = true
+			b.consecutiveUnhealthy = 3
 			b.mu.Unlock()
 			return errors.New("omlx did not become healthy after restart")
 		case <-ticker.C:
@@ -1853,6 +1923,7 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
 		b.lastPools = append(b.lastPools, poolCopy)
 	}
 	b.unexpectedExit = false
+	b.consecutiveUnhealthy = 0
 	b.mu.Unlock()
 }
 
@@ -1869,6 +1940,32 @@ func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time) (wire.LocalModelsSna
 	if strings.TrimSpace(b.cfg.BinaryPath) == "" || b.deliberateStop || !b.unexpectedExit || b.running || len(b.lastLoaded) == 0 {
 		return wire.LocalModelsSnapshot{}, false
 	}
+	return b.buildCrashSnapshotLocked(now), true
+}
+
+// notePersistentUnhealthySnapshot counts a failed health read of a managed,
+// non-deliberately-stopped backend. At 3 consecutive failures it reports
+// the cached loaded models as a structured transient crash (persistent 503
+// recovery), distinct from an isolated single probe blip.
+func (b *OMLXBackend) notePersistentUnhealthySnapshot(now time.Time) (wire.LocalModelsSnapshot, bool) {
+	if b == nil {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if strings.TrimSpace(b.cfg.BinaryPath) == "" || b.deliberateStop {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	b.consecutiveUnhealthy++
+	if b.consecutiveUnhealthy < 3 || len(b.lastLoaded) == 0 {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	return b.buildCrashSnapshotLocked(now), true
+}
+
+// buildCrashSnapshotLocked converts cached loaded rows to failed crash rows.
+// Caller holds b.mu and has verified len(lastLoaded) > 0.
+func (b *OMLXBackend) buildCrashSnapshotLocked(now time.Time) wire.LocalModelsSnapshot {
 	models := make([]wire.LocalModel, 0, len(b.lastLoaded))
 	for _, cached := range b.lastLoaded {
 		row := cached
@@ -1901,7 +1998,7 @@ func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time) (wire.LocalModelsSna
 		Host:        host,
 		Pools:       pools,
 		Models:      models,
-	}, true
+	}
 }
 
 // Snapshot queries oMLX's loopback /v1/models/status (falling back to
@@ -1930,6 +2027,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		// auto-restart can restore them once LoadModel restarts the
 		// process and readiness returns.
 		if crashSnap, crashed := b.unexpectedExitSnapshot(now); crashed {
+			return crashSnap, nil, nil
+		}
+		if crashSnap, crashed := b.notePersistentUnhealthySnapshot(now); crashed {
 			return crashSnap, nil, nil
 		}
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", health.Reason)

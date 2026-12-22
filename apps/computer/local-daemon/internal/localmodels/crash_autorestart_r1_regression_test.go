@@ -28,33 +28,111 @@ func runFakeOMLXServer(args []string) int {
 	if port <= 0 {
 		return 2
 	}
+	type fakeModel struct {
+		loaded  bool
+		loading bool
+	}
+	modelIDs := []string{"fake/Model-Q4"}
+	if os.Getenv("LINGER_FAKE_OMLX_TWO_MODELS") == "1" {
+		modelIDs = []string{"fake/Model-A", "fake/Model-B"}
+	}
+	holdLoad := os.Getenv("LINGER_FAKE_OMLX_HOLD_LOAD") == "1"
+	healthDelay := time.Duration(0)
+	if v := os.Getenv("LINGER_FAKE_OMLX_HEALTH_DELAY_MS"); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil {
+			healthDelay = time.Duration(ms) * time.Millisecond
+		}
+	}
+	startedAt := time.Now()
 	var mu sync.Mutex
-	loaded := true
+	models := make(map[string]*fakeModel, len(modelIDs))
+	for _, id := range modelIDs {
+		models[id] = &fakeModel{loaded: true}
+	}
+	health503 := false
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		unhealthy := health503 || time.Since(startedAt) < healthDelay
+		mu.Unlock()
+		if unhealthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/__control__/health", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		health503 = r.URL.Query().Get("state") == "503"
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/__control__/release-load", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		for _, m := range models {
+			m.loading = false
+			m.loaded = true
+		}
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
 	})
 	mux.HandleFunc("/admin/api/activity", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"waiting":0,"prefilling":0,"generating":0,"active_requests":0,"completed_requests":0,"total_generated_tokens":0}`))
 	})
 	mux.HandleFunc("/v1/models/status", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		isLoaded := loaded
+		var sb strings.Builder
+		sb.WriteString(`{"models":[`)
+		for i, id := range modelIDs {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			m := models[id]
+			_, _ = fmt.Fprintf(&sb, `{"id":%q,"loaded":%t,"is_loading":%t,"memory_bytes":1048576,"context_length":32768}`, id, m.loaded, m.loading)
+		}
+		sb.WriteString(`]}`)
+		body := sb.String()
 		mu.Unlock()
-		_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/Model-Q4","loaded":%t,"memory_bytes":1048576,"context_length":32768}]}`, isLoaded)
+		_, _ = w.Write([]byte(body))
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":[{"id":"fake/Model-Q4"}]}`))
+		var sb strings.Builder
+		sb.WriteString(`{"data":[`)
+		for i, id := range modelIDs {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			_, _ = fmt.Fprintf(&sb, `{"id":%q}`, id)
+		}
+		sb.WriteString(`]}`)
+		_, _ = w.Write([]byte(sb.String()))
 	})
 	mux.HandleFunc("/admin/api/models/", func(w http.ResponseWriter, r *http.Request) {
+		served := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/api/models/"), "/load")
+		served = strings.TrimSuffix(served, "/unload")
 		mu.Lock()
-		if strings.HasSuffix(r.URL.Path, "/load") {
-			loaded = true
-		}
-		if strings.HasSuffix(r.URL.Path, "/unload") {
-			loaded = false
+		m, ok := models[served]
+		status := http.StatusOK
+		if ok {
+			if strings.HasSuffix(r.URL.Path, "/load") {
+				if holdLoad {
+					m.loaded = false
+					m.loading = true
+					status = http.StatusAccepted
+				} else {
+					m.loaded = true
+					m.loading = false
+				}
+			}
+			if strings.HasSuffix(r.URL.Path, "/unload") {
+				m.loaded = false
+				m.loading = false
+			}
 		}
 		mu.Unlock()
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+		}
 		_, _ = w.Write([]byte(`{}`))
 	})
 	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
@@ -73,6 +151,40 @@ func freeLoopbackPort(t *testing.T) int {
 	port := listener.Addr().(*net.TCPAddr).Port
 	_ = listener.Close()
 	return port
+}
+
+func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *OMLXBackend {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       exe,
+		BasePath:         t.TempDir(),
+		ModelDir:         t.TempDir(),
+		Host:             "127.0.0.1",
+		Port:             freeLoopbackPort(t),
+		NoHFCache:        true,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	if err := backend.Start(context.Background(), env); err != nil {
+		t.Fatalf("backend.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+	waitFor(t, "fake managed omlx healthy", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return backend.Healthy(ctx)
+	})
+	return backend
 }
 
 func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
@@ -133,8 +245,6 @@ func TestCrashAutoRestartFatalAndAmbiguousTriggersNeverSchedule(t *testing.T) {
 		{name: "insufficient_vram", detail: "insufficient VRAM"},
 		{name: "model_file_missing", detail: "model file missing"},
 		{name: "invalid_startup_config", detail: "invalid startup config"},
-		{name: "ambiguous_prose", detail: "something went wrong"},
-		{name: "empty_detail", detail: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

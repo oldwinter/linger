@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -157,11 +158,26 @@ func TestCrashAutoRestartBackendCompletionAfterUnloadReconciled(t *testing.T) {
 		t.Fatal("automatic backend load never entered")
 	}
 
-	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: testModel}, soon())
-	if !answered || refusal != nil {
-		t.Fatalf("unload during blocked backend load = (%+v, %v), want accepted", refusal, answered)
-	}
+	// Unload now waits for the worker to reconcile before acknowledging:
+	// release the blocked load while the unload is in flight.
+	unloadDone := make(chan error, 1)
+	go func() {
+		refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: testModel}, soon())
+		if !answered {
+			unloadDone <- errors.New("unload unanswered")
+			return
+		}
+		if refusal != nil {
+			unloadDone <- errors.New("unload refused: " + refusal.Code)
+			return
+		}
+		unloadDone <- nil
+	}()
+	time.Sleep(200 * time.Millisecond)
 	close(release)
+	if err := <-unloadDone; err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, "corrective unload after late backend completion", func() bool {
 		row := modelState(*lib.Snapshot(), testModel)
 		return row != nil && row.State == "idle" && !lib.CrashAutoRestartStatus(testModel).DesiredLoaded

@@ -662,6 +662,7 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 		var settleChans []chan struct{}
 		l.mu.Lock()
 		if l.crashRestart != nil {
+			l.crashRestart.generation++
 			if targetModelID != "" {
 				settleChans = append(settleChans, l.crashSettleChansLocked(targetModelID)...)
 				disarmLogs = append(disarmLogs, l.crashAutoRestartDisarmModelLocked(targetModelID, "idle_unload")...)
