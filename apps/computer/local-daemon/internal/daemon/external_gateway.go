@@ -727,6 +727,7 @@ func (s *ExternalGatewayService) BindOperation(spec *provider.OperationSpec) (fa
 		AnthropicBaseURL: target.AnthropicBaseURL,
 		AttributionKey:   target.AttributionKey,
 		AirlockActive:    target.AirlockActive,
+		VaultSessionID:   target.Lease.VaultSessionID(),
 		SkipNativeOAuth:  spec.Provider == "gemini" || spec.Provider == "opencode",
 		Release:          target.Lease.Revoke,
 	}

@@ -23,6 +23,7 @@ import {
   type IMessageStatus,
   type LingerDesktopApi,
   type OpenKitchenSnapshot,
+  type PowerAwakeStateSnapshot,
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
@@ -697,6 +698,24 @@ const api: LingerDesktopApi = {
       };
     },
     openDevTools: () => ipcRenderer.invoke(IPC.developerModeOpenDevTools),
+  },
+  powerAwake: {
+    getState: () => ipcRenderer.invoke(IPC.powerAwakeGetState),
+    update: (patch) => ipcRenderer.invoke(IPC.powerAwakeUpdate, patch),
+    setTemporaryPause: (paused) =>
+      ipcRenderer.invoke(IPC.powerAwakeSetTemporaryPause, paused),
+    syncActiveRuns: (runIds) =>
+      ipcRenderer.invoke(IPC.powerAwakeSyncActiveRuns, runIds),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: PowerAwakeStateSnapshot,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.powerAwakeStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.powerAwakeStateEvent, listener);
+      };
+    },
   },
 };
 

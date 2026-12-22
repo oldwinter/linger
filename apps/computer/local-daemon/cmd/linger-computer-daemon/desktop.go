@@ -57,7 +57,10 @@ type desktopStatus struct {
 	GatewayState          string                      `json:"gateway_state"`
 	DaemonMode            string                      `json:"daemon_mode,omitempty"`
 	ActiveOperations      int                         `json:"active_operations"`
+	ExecutingOperations   *int                        `json:"executing_operations,omitempty"`
 	ActiveModelInvokes    int                         `json:"active_model_invokes"`
+	ActiveGatewayRequests *int                        `json:"active_gateway_requests,omitempty"`
+	LocalModelBusyIDs     []string                    `json:"local_model_busy_ids,omitempty"`
 	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
 	PID                   int                         `json:"pid,omitempty"`
 	ExecutablePath        string                      `json:"executable_path,omitempty"`
@@ -77,6 +80,19 @@ type desktopStatusSource interface {
 
 type daemonModeStatusSource interface {
 	DaemonMode() string
+}
+
+type executingOperationsStatusSource interface {
+	ActiveExecutingOperationCount() int
+}
+
+type gatewayActivityStatusSource interface {
+	ActiveGatewayRequestCount() int
+	LocalModelBusyIDs() []string
+}
+
+type statusChangeNotifier interface {
+	StatusNotify() <-chan struct{}
 }
 
 // desktopDrainAck acknowledges a `drain_enter` command with the atomic live
@@ -416,12 +432,32 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 	if ms, ok := source.(daemonModeStatusSource); ok {
 		mode = ms.DaemonMode()
 	}
+	var executingOps *int
+	if es, ok := source.(executingOperationsStatusSource); ok {
+		n := max(0, es.ActiveExecutingOperationCount())
+		executingOps = &n
+	}
+	var activeGatewayReqs *int
+	var localModelBusyIDs []string
+	if gs, ok := source.(gatewayActivityStatusSource); ok {
+		n := max(0, gs.ActiveGatewayRequestCount())
+		activeGatewayReqs = &n
+		raw := gs.LocalModelBusyIDs()
+		if len(raw) > 0 {
+			copied := slices.Clone(raw)
+			slices.Sort(copied)
+			localModelBusyIDs = slices.Compact(copied)
+		}
+	}
 	return desktopStatus{
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
 		DaemonMode:            mode,
 		ActiveOperations:      source.ActiveOperationCount(),
+		ExecutingOperations:   executingOps,
 		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
+		ActiveGatewayRequests: activeGatewayReqs,
+		LocalModelBusyIDs:     localModelBusyIDs,
 		ComputerUseApps:       source.ActiveComputerUseApps(),
 		PID:                   identity.PID,
 		ExecutablePath:        identity.ExecutablePath,
@@ -433,6 +469,30 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 	}
 }
 
+func cloneOptionalInt(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func cloneDesktopStatus(current desktopStatus) desktopStatus {
+	snapshot := current
+	snapshot.ExecutingOperations = cloneOptionalInt(current.ExecutingOperations)
+	snapshot.ActiveGatewayRequests = cloneOptionalInt(current.ActiveGatewayRequests)
+	snapshot.LocalModelBusyIDs = slices.Clone(current.LocalModelBusyIDs)
+	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+	return snapshot
+}
+
+func optionalIntEqual(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // reportDesktopStatus writes the Daemon state when it changes until ctx ends.
 // Logs go to stderr, so stdout carries only Desktop channel lines.
 func reportDesktopStatus(ctx context.Context, encode func(any) error, source desktopStatusSource, interval time.Duration) {
@@ -441,6 +501,10 @@ func reportDesktopStatus(ctx context.Context, encode func(any) error, source des
 
 func reportDesktopStatusWithIdentity(ctx context.Context, encode func(any) error, source desktopStatusSource, identity desktopIdentity, interval time.Duration) {
 	var last *desktopStatus
+	var notifyCh <-chan struct{}
+	if n, ok := source.(statusChangeNotifier); ok {
+		notifyCh = n.StatusNotify()
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -449,13 +513,13 @@ func reportDesktopStatusWithIdentity(ctx context.Context, encode func(any) error
 			if encode(current) != nil {
 				return
 			}
-			snapshot := current
-			snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+			snapshot := cloneDesktopStatus(current)
 			last = &snapshot
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-notifyCh:
 		case <-ticker.C:
 		}
 	}
@@ -482,7 +546,10 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		a.GatewayState != b.GatewayState ||
 		a.DaemonMode != b.DaemonMode ||
 		a.ActiveOperations != b.ActiveOperations ||
+		!optionalIntEqual(a.ExecutingOperations, b.ExecutingOperations) ||
 		a.ActiveModelInvokes != b.ActiveModelInvokes ||
+		!optionalIntEqual(a.ActiveGatewayRequests, b.ActiveGatewayRequests) ||
+		!slices.Equal(a.LocalModelBusyIDs, b.LocalModelBusyIDs) ||
 		a.PID != b.PID ||
 		a.ExecutablePath != b.ExecutablePath ||
 		a.BinarySHA256 != b.BinarySHA256 ||

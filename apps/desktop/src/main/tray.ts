@@ -51,6 +51,7 @@ import type {
   PocketHandoffModule,
 } from "./pocket-handoff.js";
 import type { PowerGuardModule } from "./power-guard.js";
+import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import type { PointChatController } from "./point-chat/controller.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -74,6 +75,7 @@ import {
   NETWORK_ACTIVITY_NAVIGATE_PATH,
   RESOURCES_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
+  POWER_AWAKE_SETTINGS_NAVIGATE_PATH,
   SETTINGS_NAVIGATE_PATH,
   TERMINAL_WORKSPACE_NAVIGATE_PATH,
   TRAY_MENU_SF_SYMBOLS,
@@ -294,6 +296,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("status.changed", () => this.#refresh()),
       ctx.bus.on("computer_use.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
+      ctx.bus.on("power-awake.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", onUpdateChanged),
       ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("deferred-upgrade.changed", () => this.#refresh()),
@@ -641,6 +644,8 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   #menuItems(precomputedUpdate?: TrayUpdateState): TrayMenuItem[] {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
+    const powerAwake =
+      this.#optional<PowerAwakeLingerxModule>("PowerAwakeGuard")?.snapshot();
     const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const shortcutsModule =
       this.#optional<GlobalShortcutModule>("GlobalShortcut");
@@ -670,6 +675,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         status,
         preventSleep: power.alwaysOn(),
         closedLid: power.closedLid,
+        ...(powerAwake ? { powerAwake } : {}),
         enrolled: !!config.computerId,
         platform: process.platform,
         now: this.#options.now?.() ?? Date.now(),
@@ -1075,6 +1081,27 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "toggle-prevent-sleep": {
         const power = ctx.get<PowerGuardModule>("PowerGuard");
         power.setAlwaysOn(!power.alwaysOn());
+        break;
+      }
+      case "toggle-power-awake-pause": {
+        const powerAwake =
+          this.#optional<PowerAwakeLingerxModule>("PowerAwakeGuard");
+        if (powerAwake) {
+          const snap = powerAwake.snapshot();
+          powerAwake.setTemporaryPause(!snap.temporarilyPaused);
+        }
+        break;
+      }
+      case "open-power-awake-settings": {
+        if (this.#appMode() === "gateway") {
+          this.#optional<WindowManagerModule>(
+            "WindowManager",
+          )?.showGatewayConsole({
+            navigate: { tab: "settings", focusSection: "power-awake" },
+          });
+        } else {
+          this.#navigateMain(POWER_AWAKE_SETTINGS_NAVIGATE_PATH);
+        }
         break;
       }
       case "set-interface-mode":

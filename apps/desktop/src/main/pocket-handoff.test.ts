@@ -999,6 +999,19 @@ describe("PocketHandoffModule", () => {
               ? input.toString()
               : input.url;
         if (url.includes("/inbox/needs-you")) return jsonResponse(inbox);
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
+        }
         return jsonResponse({});
       },
     });
@@ -1243,6 +1256,19 @@ describe("PocketHandoffModule", () => {
             ],
           });
         }
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
+        }
         return jsonResponse({});
       },
     });
@@ -1297,6 +1323,140 @@ describe("PocketHandoffModule", () => {
     now += 2_000;
     await f.module.refreshIfStale(3_000);
     expect(f.module.snapshot().lastInboxSyncAt).toBe(now);
+
+    await f.host.stop("quit");
+  });
+
+  it("P2-B: clears remote activity cache on offline transition, invalidates in-flight pre-offline responses, and does not resurrect stale tasks on quick reconnect", async () => {
+    let now = 1_700_000_000_000;
+    let roomActivityCall = 0;
+    let resolveInFlight!: (res: Response) => void;
+    let resolveFresh!: (res: Response) => void;
+
+    const f = await createFixture({
+      now: () => now,
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/inbox/needs-you")) {
+          return jsonResponse(emptyInbox());
+        }
+        if (url.includes("/room-activity")) {
+          roomActivityCall += 1;
+          if (roomActivityCall === 1) {
+            return jsonResponse({
+              running_room_ids: ["room-1"],
+              running_tasks: [
+                {
+                  task_id: "task-old",
+                  title: "Old running task",
+                  origin_room_id: "room-1",
+                  status: "running",
+                },
+              ],
+              failed_rooms: [],
+            });
+          }
+          if (roomActivityCall === 2) {
+            return await new Promise<Response>((resolve) => {
+              resolveInFlight = resolve;
+            });
+          }
+          return await new Promise<Response>((resolve) => {
+            resolveFresh = resolve;
+          });
+        }
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
+        }
+        return jsonResponse({});
+      },
+    });
+
+    // 1. Initial online poll caches task-old.
+    await vi.waitFor(() => {
+      expect(f.module.powerAwakeActivity().remoteActiveRunIds).toEqual([
+        "task:task-old",
+      ]);
+    });
+    expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBe(now);
+
+    // 2. Start a second poll that stays in-flight while status drops offline.
+    now += 1_000;
+    const inFlightPromise = f.module.refreshNow();
+    await vi.waitFor(() => {
+      expect(roomActivityCall).toBe(2);
+    });
+
+    // 3. Offline status callback immediately clears cached remote runs & invalidates in-flight epoch.
+    f.setStatus({ tone: "offline", label: "Offline", running: 0 });
+    expect(f.module.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBeUndefined();
+
+    // 4. Reconnect 20ms later (before any new fetch resolves): old cache MUST NOT resurrect!
+    now += 20;
+    f.setStatus({ tone: "online", label: "Online", running: 0 });
+    await vi.waitFor(() => {
+      expect(roomActivityCall).toBe(3);
+    });
+    expect(f.module.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBeUndefined();
+
+    // 5. Stale pre-offline in-flight response arrives now -> MUST be discarded!
+    resolveInFlight(
+      jsonResponse({
+        running_room_ids: ["room-stale"],
+        running_tasks: [
+          {
+            task_id: "task-stale-inflight",
+            title: "Stale pre-offline task",
+            origin_room_id: "room-stale",
+            status: "running",
+          },
+        ],
+        failed_rooms: [],
+      }),
+    );
+    await inFlightPromise;
+    expect(f.module.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBeUndefined();
+
+    // 6. Fresh post-reconnect snapshot resolves -> now updates activity cleanly.
+    now += 50;
+    resolveFresh(
+      jsonResponse({
+        running_room_ids: ["room-fresh"],
+        running_tasks: [
+          {
+            task_id: "task-fresh",
+            title: "Fresh post-reconnect task",
+            origin_room_id: "room-fresh",
+            status: "running",
+          },
+        ],
+        failed_rooms: [],
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(f.module.powerAwakeActivity().remoteActiveRunIds).toEqual([
+        "task:task-fresh",
+      ]);
+    });
+    expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBe(now);
 
     await f.host.stop("quit");
   });

@@ -302,7 +302,10 @@ export interface ParsedDaemonStatus {
   readonly type: "status";
   readonly gateway_state?: string;
   readonly active_operations?: number;
+  readonly executing_operations?: number;
   readonly active_model_invokes?: number;
+  readonly active_gateway_requests?: number;
+  readonly local_model_busy_ids?: readonly string[];
   readonly computer_use_apps?: unknown;
   readonly pid?: number;
   readonly executable_path?: string;
@@ -326,8 +329,22 @@ export function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
       ...(typeof parsed.active_operations === "number"
         ? { active_operations: parsed.active_operations }
         : {}),
+      ...(typeof parsed.executing_operations === "number"
+        ? { executing_operations: parsed.executing_operations }
+        : {}),
       ...(typeof parsed.active_model_invokes === "number"
         ? { active_model_invokes: parsed.active_model_invokes }
+        : {}),
+      ...(typeof parsed.active_gateway_requests === "number"
+        ? { active_gateway_requests: parsed.active_gateway_requests }
+        : {}),
+      ...(Array.isArray(parsed.local_model_busy_ids)
+        ? {
+            local_model_busy_ids: parsed.local_model_busy_ids.filter(
+              (id): id is string =>
+                typeof id === "string" && id.trim().length > 0,
+            ),
+          }
         : {}),
       ...(parsed.computer_use_apps !== undefined
         ? { computer_use_apps: parsed.computer_use_apps }
