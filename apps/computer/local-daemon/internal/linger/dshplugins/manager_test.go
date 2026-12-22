@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -617,6 +618,120 @@ exit 1
 	}
 	if resSilent.PollutedStdoutSample != "" {
 		t.Fatalf("expected empty polluted sample on silent exit, got %q", resSilent.PollutedStdoutSample)
+	}
+
+	// 4. Continuous valid JSON-RPC frames emitted after session/new EPIPE must
+	// respect the bounded 1s drain window (never starving to the 5s outer
+	// timeout) and kill/reap the child process cleanly.
+	pacedPidFile := filepath.Join(tmp, "paced.pid")
+	pacedStream := writeBin("post-init-paced-stream.sh", fmt.Sprintf(`#!/bin/sh
+echo "$$" > %q
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+i=0
+while [ "$i" -lt 200 ]; do
+  printf '{"jsonrpc":"2.0","method":"keepalive","params":{"seq":%%d}}\n' "$i"
+  sleep 0.05
+  i=$((i+1))
+done
+`, pacedPidFile))
+	startPaced := time.Now()
+	resPaced := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         pacedStream,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-paced"),
+		Timeout:           5 * time.Second,
+	})
+	elapsedPaced := time.Since(startPaced)
+	if resPaced.Passed || resPaced.ReasonCode != RollbackReasonSessionFailed {
+		t.Fatalf("expected session_failed on continuous post-init EPIPE stream, got %+v", resPaced)
+	}
+	if elapsedPaced >= 3*time.Second {
+		t.Fatalf("post-init EPIPE drain starved past bounded 1s window: elapsed=%v", elapsedPaced)
+	}
+	pidBytes, err := os.ReadFile(pacedPidFile)
+	if err != nil {
+		t.Fatalf("expected paced child to record pid: %v", err)
+	}
+	if pidStr := strings.TrimSpace(string(pidBytes)); pidStr == "" || exec.Command("kill", "-0", pidStr).Run() == nil {
+		t.Fatalf("child process pid=%q was not killed and reaped after bounded EPIPE drain", pidStr)
+	}
+
+	// 5. Unthrottled tight valid JSON-RPC flood after session/new EPIPE must
+	// also terminate well within the bounded drain window and reap the child.
+	floodPidFile := filepath.Join(tmp, "flood.pid")
+	floodStream := writeBin("post-init-flood-stream.sh", fmt.Sprintf(`#!/bin/sh
+echo "$$" > %q
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+while printf '{"jsonrpc":"2.0","method":"flood"}\n'; do :; done
+`, floodPidFile))
+	startFlood := time.Now()
+	resFlood := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         floodStream,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-flood"),
+		Timeout:           5 * time.Second,
+	})
+	elapsedFlood := time.Since(startFlood)
+	if resFlood.Passed || resFlood.ReasonCode != RollbackReasonSessionFailed {
+		t.Fatalf("expected session_failed on tight post-init EPIPE flood, got %+v", resFlood)
+	}
+	if elapsedFlood >= 3*time.Second {
+		t.Fatalf("post-init EPIPE tight flood starved past bounded drain window: elapsed=%v", elapsedFlood)
+	}
+	floodPidBytes, err := os.ReadFile(floodPidFile)
+	if err != nil {
+		t.Fatalf("expected flood child to record pid: %v", err)
+	}
+	if pidStr := strings.TrimSpace(string(floodPidBytes)); pidStr == "" || exec.Command("kill", "-0", pidStr).Run() == nil {
+		t.Fatalf("flood child process pid=%q was not killed and reaped after bounded EPIPE drain", pidStr)
+	}
+
+	// 6. Malformed JSON-RPC frame with numeric method emitted around EPIPE must
+	// be caught identically to the main startup loop with a redacted sample.
+	numericMethodPostInit := writeBin("numeric-method-post-init.sh", `#!/bin/sh
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+printf '{"jsonrpc":"2.0","method":123,"token":"sk-nummethod1234567890"}\n'
+exit 0
+`)
+	resNumericPostInit := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         numericMethodPostInit,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-numeric-post-init"),
+		Timeout:           5 * time.Second,
+	})
+	if resNumericPostInit.Passed || resNumericPostInit.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted for numeric method after post-init EPIPE, got %+v", resNumericPostInit)
+	}
+	if resNumericPostInit.PollutedStdoutSample == "" ||
+		!strings.Contains(resNumericPostInit.PollutedStdoutSample, `"method":123`) ||
+		strings.Contains(resNumericPostInit.PollutedStdoutSample, "sk-nummethod1234567890") {
+		t.Fatalf("expected redacted non-empty numeric-method sample on post-init EPIPE, got %q", resNumericPostInit.PollutedStdoutSample)
+	}
+
+	numericMethodEarly := writeBin("numeric-method-early.sh", `#!/bin/sh
+exec <&-
+printf '{"jsonrpc":"2.0","method":456,"token":"sk-earlynum1234567890"}\n'
+exit 1
+`)
+	resNumericEarly := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         numericMethodEarly,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-numeric-early"),
+		Timeout:           5 * time.Second,
+	})
+	if resNumericEarly.Passed || resNumericEarly.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted for numeric method on early stdin close, got %+v", resNumericEarly)
+	}
+	if resNumericEarly.PollutedStdoutSample == "" ||
+		!strings.Contains(resNumericEarly.PollutedStdoutSample, `"method":456`) ||
+		strings.Contains(resNumericEarly.PollutedStdoutSample, "sk-earlynum1234567890") {
+		t.Fatalf("expected redacted non-empty numeric-method sample on early stdin close, got %q", resNumericEarly.PollutedStdoutSample)
 	}
 }
 
