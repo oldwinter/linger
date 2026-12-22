@@ -502,8 +502,8 @@ export class WindowManagerModule implements Module {
   #recoveryReloadAttempted = false;
   #pendingWorkspaceNavigationUrl: string | undefined;
   #workspaceNavigationSeq = 0;
-  #rendererCrashWindowStartAt = 0;
-  #rendererCrashCount = 0;
+  #rendererCrashLoadTimes: number[] = [];
+  #rendererCrashLimitWarned = false;
   #rendererCrashTargetKey: string | undefined;
   #persistedShellThemeVariant: RecoveryShellTheme | undefined;
   #persistedShellThemeLoaded = false;
@@ -2152,9 +2152,22 @@ export class WindowManagerModule implements Module {
       .catch(() => undefined);
   }
 
+  #pruneRendererCrashWindow(now: number): void {
+    const cutoff = now - RENDERER_CRASH_WINDOW_MS;
+    while (
+      this.#rendererCrashLoadTimes.length > 0 &&
+      this.#rendererCrashLoadTimes[0]! <= cutoff
+    ) {
+      this.#rendererCrashLoadTimes.shift();
+    }
+    if (this.#rendererCrashLoadTimes.length < RENDERER_CRASH_MAX_RELOADS) {
+      this.#rendererCrashLimitWarned = false;
+    }
+  }
+
   #resetRendererCrashWindow(targetKey?: string): void {
-    this.#rendererCrashWindowStartAt = 0;
-    this.#rendererCrashCount = 0;
+    this.#rendererCrashLoadTimes = [];
+    this.#rendererCrashLimitWarned = false;
     this.#rendererCrashTargetKey = targetKey;
   }
 
@@ -2180,36 +2193,47 @@ export class WindowManagerModule implements Module {
     targetKey: string,
   ): "reload" | "fallback" | "suppressed" {
     const now = Date.now();
-    if (
-      this.#rendererCrashTargetKey !== targetKey ||
-      now - this.#rendererCrashWindowStartAt > RENDERER_CRASH_WINDOW_MS
-    ) {
-      this.#rendererCrashWindowStartAt = now;
-      this.#rendererCrashCount = 0;
-      this.#rendererCrashTargetKey = targetKey;
+    if (this.#rendererCrashTargetKey !== targetKey) {
+      this.#resetRendererCrashWindow(targetKey);
+    } else {
+      this.#pruneRendererCrashWindow(now);
     }
-    this.#rendererCrashCount += 1;
-    if (this.#rendererCrashCount < RENDERER_CRASH_MAX_RELOADS) {
+    const activeCount = this.#rendererCrashLoadTimes.length;
+    if (activeCount >= RENDERER_CRASH_MAX_RELOADS) {
+      if (!this.#rendererCrashLimitWarned) {
+        this.#rendererCrashLimitWarned = true;
+        this.#ctx?.log.warn("window.render_process_gone", {
+          reason,
+          crash_count: activeCount,
+          limit_reached: true,
+        });
+      }
+      return "suppressed";
+    }
+    this.#rendererCrashLoadTimes.push(now);
+    const nextCount = this.#rendererCrashLoadTimes.length;
+    if (nextCount < RENDERER_CRASH_MAX_RELOADS) {
       this.#ctx?.log.warn("window.render_process_gone", {
         reason,
-        crash_count: this.#rendererCrashCount,
+        crash_count: nextCount,
       });
       return "reload";
     }
-    if (this.#rendererCrashCount === RENDERER_CRASH_MAX_RELOADS) {
-      this.#ctx?.log.warn("window.render_process_gone", {
-        reason,
-        crash_count: this.#rendererCrashCount,
-        limit_reached: true,
-      });
-      return "fallback";
-    }
-    return "suppressed";
+    this.#rendererCrashLimitWarned = true;
+    this.#ctx?.log.warn("window.render_process_gone", {
+      reason,
+      crash_count: nextCount,
+      limit_reached: true,
+    });
+    return "fallback";
   }
 
   #reloadPendingWorkspaceIfAllowed(contents: WebContents): void {
     if (!this.#pendingWorkspaceNavigationUrl || contents.isDestroyed()) return;
-    if (this.#rendererCrashCount >= RENDERER_CRASH_MAX_RELOADS) return;
+    this.#pruneRendererCrashWindow(Date.now());
+    if (this.#rendererCrashLoadTimes.length >= RENDERER_CRASH_MAX_RELOADS) {
+      return;
+    }
     void contents
       .loadURL(this.#pendingWorkspaceNavigationUrl)
       .catch(() => undefined);
@@ -3090,10 +3114,18 @@ export class WindowManagerModule implements Module {
             contents &&
             !contents.isDestroyed()
           ) {
-            this.#pushColdStartRecoveryState(
-              contents,
-              this.#coldStartRecoveryState,
-            );
+            const rawSyncSeq = formParams.get("syncSeq");
+            const parsedSyncSeq =
+              rawSyncSeq && /^\d{1,12}$/u.test(rawSyncSeq)
+                ? Number(rawSyncSeq)
+                : undefined;
+            this.#pushColdStartRecoveryState(contents, {
+              ...this.#coldStartRecoveryState,
+              syncAck: true,
+              ...(parsedSyncSeq !== undefined
+                ? { syncSeq: parsedSyncSeq }
+                : {}),
+            });
           }
           return new Response(null, { status: 204 });
         }

@@ -1,7 +1,9 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -129,6 +131,12 @@ const mocks = vi.hoisted(() => {
   }
 
   const forceSpawnEnoent = { enabled: false };
+  const fsFaults = {
+    holdReadFile: "",
+    holdReadEntered: false,
+    holdReadPromise: null as Promise<void> | null,
+    failRmTarget: "",
+  };
   const registeredSchemes: unknown[] = [];
 
   const reset = (): void => {
@@ -140,6 +148,10 @@ const mocks = vi.hoisted(() => {
     theme.removeAllListeners();
     screen.removeAllListeners();
     forceSpawnEnoent.enabled = false;
+    fsFaults.holdReadFile = "";
+    fsFaults.holdReadEntered = false;
+    fsFaults.holdReadPromise = null;
+    fsFaults.failRmTarget = "";
   };
 
   return {
@@ -151,9 +163,49 @@ const mocks = vi.hoisted(() => {
     theme,
     screen,
     forceSpawnEnoent,
+    fsFaults,
     MockBaseWindow,
     MockWebContentsView,
     reset,
+  };
+});
+
+vi.mock("node:fs/promises", async (original) => {
+  const fsPromises = await original<typeof import("node:fs/promises")>();
+  return {
+    ...fsPromises,
+    async readFile(
+      file: Parameters<typeof fsPromises.readFile>[0],
+      ...args: unknown[]
+    ) {
+      if (
+        typeof file === "string" &&
+        mocks.fsFaults.holdReadFile !== "" &&
+        file === mocks.fsFaults.holdReadFile
+      ) {
+        mocks.fsFaults.holdReadEntered = true;
+        if (mocks.fsFaults.holdReadPromise) {
+          await mocks.fsFaults.holdReadPromise;
+        }
+      }
+      return (
+        fsPromises.readFile as (
+          ...a: unknown[]
+        ) => ReturnType<typeof fsPromises.readFile>
+      )(file, ...args);
+    },
+    async rm(target: Parameters<typeof fsPromises.rm>[0], ...args: unknown[]) {
+      if (
+        typeof target === "string" &&
+        mocks.fsFaults.failRmTarget !== "" &&
+        target === mocks.fsFaults.failRmTarget
+      ) {
+        throw Object.assign(new Error("test I/O busy"), { code: "EBUSY" });
+      }
+      return (
+        fsPromises.rm as (...a: unknown[]) => ReturnType<typeof fsPromises.rm>
+      )(target, ...args);
+    },
   };
 });
 
@@ -1617,7 +1669,7 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
             "sec-fetch-mode": "navigate",
             "content-type": "application/x-www-form-urlencoded",
           },
-          body: `token=${token}`,
+          body: `token=${token}&syncSeq=7`,
         }),
       );
       expect(validSync.status).toBe(204);
@@ -1626,6 +1678,12 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
       );
       expect(w.executeJavaScript).toHaveBeenCalledWith(
         expect.stringContaining('"revision":'),
+      );
+      expect(w.executeJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining('"syncAck":true'),
+      );
+      expect(w.executeJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining('"syncSeq":7'),
       );
     } finally {
       await f.host.stop("quit");
@@ -1652,12 +1710,23 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
         expect(readFileSync(sharedVariantFile, "utf8")).toContain('"dark"'),
       );
 
-      // Switch dark -> black inside same dark native appearance (no nativeTheme "updated").
-      w.executeJavaScript.mockResolvedValueOnce("black" as never);
-      applyShellTheme("dark");
-      await vi.waitFor(() =>
-        expect(readFileSync(sharedVariantFile, "utf8")).toContain('"black"'),
-      );
+      // Switch dark -> black -> dark inside same dark native appearance (no nativeTheme "updated"),
+      // verifying effective 0600 file mode and zero leftover temp files.
+      for (const target of ["black", "dark", "black"] as const) {
+        w.executeJavaScript.mockResolvedValueOnce(target as never);
+        applyShellTheme("dark");
+        await vi.waitFor(() =>
+          expect(JSON.parse(readFileSync(sharedVariantFile, "utf8"))).toEqual({
+            theme: target,
+          }),
+        );
+        if (process.platform !== "win32") {
+          expect(statSync(sharedVariantFile).mode & 0o777).toBe(0o600);
+        }
+        expect(readdirSync(path.dirname(sharedVariantFile))).toEqual([
+          path.basename(sharedVariantFile),
+        ]);
+      }
 
       // Cross-navigation fence: if navigation starts before executeJavaScript resolves,
       // stale result ("light") must NOT overwrite persisted "black".
@@ -1797,6 +1866,368 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
       expect(suspendDurationMs).toBeGreaterThanOrEqual(0);
       expect(suspendDurationMs).toBeLessThan(1_000);
     } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("interrupts hung manual-retry readRecord synchronously on suspendRecovery, restores interrupted state on release, and blocks late reads from launching a second installer (R3 P1 Appendix H)", async () => {
+    const script = `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const file = path.join(__dirname, "runs");
+      fs.appendFileSync(file, "x");
+      const count = fs.readFileSync(file, "utf8").length;
+      setTimeout(
+        () => console.log(JSON.stringify(
+          count === 1
+            ? { code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }
+            : { code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }
+        )),
+        count === 1 ? 10 : 120,
+      );
+    `;
+    const runsOf = (dir: string) =>
+      readFileSync(path.join(dir, "runs"), "utf8").length;
+
+    // Branch 1 (Appendix H verbatim): hung readFile + nested suspend -> outer release
+    // restores failed/interrupted fast (<2s, never 30s) -> Cmd+R + requestRecoveryReset()
+    // succeeds cleanly and late readFile never launches installer #2.
+    const f1 = setupColdStartStack(script, { autoRetryDelaysMs: [] });
+    let releaseRead1!: () => void;
+    mocks.fsFaults.holdReadPromise = new Promise<void>((resolve) => {
+      releaseRead1 = resolve;
+    });
+    const startedAt = performance.now();
+    await f1.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f1.localServer.status().phase).toBe("failed"),
+      );
+      mocks.fsFaults.holdReadFile = path.join(
+        f1.home,
+        "desktop",
+        "local-server.json",
+      );
+      f1.bus.emit("local-server.retry");
+      await vi.waitFor(() => expect(mocks.fsFaults.holdReadEntered).toBe(true));
+
+      const [outer, inner] = await Promise.all([
+        f1.localServer.suspendRecovery("outer"),
+        f1.localServer.suspendRecovery("inner"),
+      ]);
+      inner();
+      inner();
+      expect(f1.windowManager.coldStartRecoveryState()?.phase).toBe("retrying");
+      outer();
+      outer();
+      const elapsedMs = Math.floor(performance.now() - startedAt);
+      const stateAtRelease = f1.windowManager.coldStartRecoveryState();
+      expect(elapsedMs).toBeLessThan(3_000);
+      expect(stateAtRelease?.phase).toBe("failed");
+      expect(stateAtRelease?.reason).toBe("interrupted");
+
+      const w = mocks.views.at(-1)!.webContents;
+      const reloadEvent = { preventDefault: vi.fn() };
+      w.emit("before-input-event", reloadEvent, {
+        key: "r",
+        type: "keyDown",
+        meta: process.platform === "darwin",
+        control: process.platform !== "darwin",
+        alt: false,
+      });
+      expect(reloadEvent.preventDefault).toHaveBeenCalledOnce();
+
+      const accepted = await f1.localServer.requestRecoveryReset();
+      mocks.fsFaults.holdReadFile = "";
+      releaseRead1();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect([
+        stateAtRelease?.phase,
+        stateAtRelease?.reason,
+        accepted,
+        runsOf(f1.installerDirectory),
+        f1.localServer.status().phase,
+      ]).toEqual(["failed", "interrupted", true, 1, "idle"]);
+    } finally {
+      mocks.fsFaults.holdReadFile = "";
+      releaseRead1();
+      await f1.host.stop("quit");
+    }
+
+    // Branch 2: hung readFile #1 cancelled by suspend -> release -> Cmd+R starts
+    // retry #2 (unblocked) -> late readFile #1 returns without clobbering retry #2
+    // or launching a 3rd installer; retry #2 recovers to ready.
+    const f2 = setupColdStartStack(script, { autoRetryDelaysMs: [] });
+    let releaseRead2!: () => void;
+    mocks.fsFaults.holdReadEntered = false;
+    mocks.fsFaults.holdReadPromise = new Promise<void>((resolve) => {
+      releaseRead2 = resolve;
+    });
+    await f2.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f2.localServer.status().phase).toBe("failed"),
+      );
+      mocks.fsFaults.holdReadFile = path.join(
+        f2.home,
+        "desktop",
+        "local-server.json",
+      );
+      f2.bus.emit("local-server.retry");
+      await vi.waitFor(() => expect(mocks.fsFaults.holdReadEntered).toBe(true));
+
+      const release = await f2.localServer.suspendRecovery("pause_read");
+      release();
+      expect(f2.windowManager.coldStartRecoveryState()?.phase).toBe("failed");
+      expect(f2.windowManager.coldStartRecoveryState()?.reason).toBe(
+        "interrupted",
+      );
+
+      // Unblock new reads for retry #2 while retry #1's stale read resolves mid-flight.
+      mocks.fsFaults.holdReadFile = "";
+      const w = mocks.views.at(-1)!.webContents;
+      w.emit(
+        "before-input-event",
+        { preventDefault: vi.fn() },
+        {
+          key: "r",
+          type: "keyDown",
+          meta: process.platform === "darwin",
+          control: process.platform !== "darwin",
+          alt: false,
+        },
+      );
+      releaseRead2();
+      await waitForInstaller(() =>
+        expect(f2.localServer.status().phase).toBe("ready"),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(runsOf(f2.installerDirectory)).toBe(2);
+    } finally {
+      mocks.fsFaults.holdReadFile = "";
+      releaseRead2();
+      await f2.host.stop("quit");
+    }
+
+    // Branch 3: hung readFile cancelled by suspend -> takeover reaches ready ->
+    // release keeps ready and late readFile is ignored.
+    const f3 = setupColdStartStack(script, { autoRetryDelaysMs: [] });
+    let releaseRead3!: () => void;
+    mocks.fsFaults.holdReadEntered = false;
+    mocks.fsFaults.holdReadPromise = new Promise<void>((resolve) => {
+      releaseRead3 = resolve;
+    });
+    await f3.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f3.localServer.status().phase).toBe("failed"),
+      );
+      mocks.fsFaults.holdReadFile = path.join(
+        f3.home,
+        "desktop",
+        "local-server.json",
+      );
+      f3.bus.emit("local-server.retry");
+      await vi.waitFor(() => expect(mocks.fsFaults.holdReadEntered).toBe(true));
+
+      const release = await f3.localServer.suspendRecovery("gateway_takeover");
+      mocks.fsFaults.holdReadFile = "";
+      await f3.localServer.resumeLocalServicesFromGatewayMode();
+      release();
+      releaseRead3();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(f3.localServer.status().phase).toBe("ready");
+      expect(f3.windowManager.coldStartRecoveryState()).toBeUndefined();
+      expect(runsOf(f3.installerDirectory)).toBe(2);
+    } finally {
+      mocks.fsFaults.holdReadFile = "";
+      releaseRead3();
+      await f3.host.stop("quit");
+    }
+
+    // Branch 4 (Appendix G): external suspendRecovery still drains an active beforeResume
+    // preflight (does not short-circuit beforeResume), while internal re-entrant suspend passes.
+    let preflightCount = 0;
+    let externalDone = false;
+    let preflightWaiting = false;
+    let releasePreflight!: () => void;
+    const preflightHold = new Promise<void>((resolve) => {
+      releasePreflight = resolve;
+    });
+    const ref4: { localServer?: LocalServerModule } = {};
+    const f4 = setupColdStartStack(script, {
+      autoRetryDelaysMs: [],
+      beforeResume: async () => {
+        preflightCount += 1;
+        if (preflightCount === 1) throw new Error("preflight");
+        const own = await ref4.localServer!.suspendRecovery("internal");
+        own();
+        preflightWaiting = true;
+        await preflightHold;
+      },
+    });
+    ref4.localServer = f4.localServer;
+    await f4.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f4.localServer.status().phase).toBe("failed"),
+      );
+      f4.bus.emit("local-server.retry");
+      await vi.waitFor(() => expect(preflightWaiting).toBe(true));
+
+      const external = f4.localServer
+        .suspendRecovery("resource_manager_restart")
+        .then((release) => {
+          externalDone = true;
+          return release;
+        });
+      for (let i = 0; i < 6; i += 1) f4.bus.emit("local-server.retry");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(externalDone).toBe(false);
+
+      releasePreflight();
+      const end = await external;
+      end();
+      end();
+      expect(preflightCount).toBe(2);
+      expect(f4.windowManager.coldStartRecoveryState()?.reason).toBe(
+        "interrupted",
+      );
+      expect(await f4.localServer.requestRecoveryReset()).toBe(true);
+    } finally {
+      releasePreflight();
+      await f4.host.stop("quit");
+    }
+  });
+
+  it("refuses to declare reset success or open setup when removing local-server.json fails with EBUSY, while staying idle on normal reset bursts (R3 P2-A Appendix I)", async () => {
+    const script = `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const file = path.join(__dirname, "runs");
+      fs.appendFileSync(file, "x");
+      console.log(JSON.stringify({ code: 1, state: "failed" }));
+    `;
+    const runsOf = (dir: string) =>
+      readFileSync(path.join(dir, "runs"), "utf8").length;
+
+    // 1. EBUSY failure during rm(local-server.json): must return false for all
+    //    coalesced callers, emit 0 setup.open, retain actionable failed recovery
+    //    state and record file, and succeed cleanly once the fault clears.
+    const fErr = setupColdStartStack(script, { autoRetryDelaysMs: [] });
+    let openedErr = 0;
+    fErr.bus.on("setup.open", () => {
+      openedErr += 1;
+    });
+    await fErr.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(fErr.localServer.status().phase).toBe("failed"),
+      );
+      const recordPath = path.join(fErr.home, "desktop", "local-server.json");
+      mocks.fsFaults.failRmTarget = recordPath;
+      const [accepted1, accepted2] = await Promise.all([
+        fErr.localServer.requestRecoveryReset(),
+        fErr.localServer.requestRecoveryReset(),
+      ]);
+      expect([
+        accepted1,
+        accepted2,
+        openedErr,
+        fErr.localServer.status().phase,
+        fErr.windowManager.coldStartRecoveryState()?.phase,
+        existsSync(recordPath),
+      ]).toEqual([false, false, 0, "failed", "failed", true]);
+
+      // Clearing fault lets a subsequent reset complete normally.
+      mocks.fsFaults.failRmTarget = "";
+      expect(await fErr.localServer.requestRecoveryReset()).toBe(true);
+      expect(openedErr).toBe(1);
+      expect(fErr.localServer.status().phase).toBe("idle");
+      expect(existsSync(recordPath)).toBe(false);
+    } finally {
+      mocks.fsFaults.failRmTarget = "";
+      await fErr.host.stop("quit");
+    }
+
+    // 2. Normal reset control: retry + Cmd+R burst before, during, and after
+    //    setup.open keeps exactly 1 setup.open, 1 installer run, and idle state.
+    const fOk = setupColdStartStack(script, { autoRetryDelaysMs: [] });
+    let openedOk = 0;
+    const burst = () => {
+      for (let i = 0; i < 6; i += 1) {
+        fOk.bus.emit("local-server.retry");
+        mocks.views.at(-1)!.webContents.emit(
+          "before-input-event",
+          { preventDefault: vi.fn() },
+          {
+            key: "r",
+            type: "keyDown",
+            meta: process.platform === "darwin",
+            control: process.platform !== "darwin",
+            alt: false,
+          },
+        );
+      }
+    };
+    fOk.bus.on("setup.open", () => {
+      openedOk += 1;
+      burst();
+    });
+    await fOk.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(fOk.localServer.status().phase).toBe("failed"),
+      );
+      const resetting = fOk.localServer.requestRecoveryReset();
+      fOk.bus.emit("local-server.reset");
+      burst();
+      expect(await resetting).toBe(true);
+      burst();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect([
+        openedOk,
+        runsOf(fOk.installerDirectory),
+        fOk.localServer.status().phase,
+        fOk.windowManager.coldStartRecoveryState()?.phase,
+      ]).toEqual([1, 1, "idle", undefined]);
+    } finally {
+      await fOk.host.stop("quit");
+    }
+  });
+
+  it("enforces a true sliding 10-second cap of at most 3 crash-triggered loads across first-crash boundary (R3 P2-C Appendix G)", async () => {
+    const f = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));`,
+      { autoRetryDelaysMs: [] },
+    );
+    await f.host.start();
+    let now = 0;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe(COLD_START_RECOVERY_URL));
+
+      const loadTimestamps: number[] = [];
+      for (const t of [100_000, 109_700, 109_800, 110_100, 110_200, 110_300]) {
+        now = t;
+        const before = w.loadURL.mock.calls.length;
+        w.emit("did-finish-load");
+        w.emit("render-process-gone", {}, { reason: "crashed" });
+        if (w.loadURL.mock.calls.length > before) {
+          loadTimestamps.push(t);
+        }
+        const trailingTenSeconds = loadTimestamps.filter(
+          (ts) => ts > t - 10_000,
+        );
+        expect(trailingTenSeconds.length).toBeLessThanOrEqual(3);
+      }
+      expect(loadTimestamps).toEqual([100_000, 109_700, 109_800, 110_100]);
+    } finally {
+      dateSpy.mockRestore();
       await f.host.stop("quit");
     }
   });

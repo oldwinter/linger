@@ -77,6 +77,8 @@ export interface ColdStartRecoveryState {
   readonly maxAutoAttempts: number;
   readonly nextRetryDelayMs?: number;
   readonly revision?: number;
+  readonly syncAck?: boolean;
+  readonly syncSeq?: number;
   readonly canSendDiagnostics: boolean;
   readonly diagnostics: ColdStartRecoveryDiagnostics;
   readonly diagnosticsText: string;

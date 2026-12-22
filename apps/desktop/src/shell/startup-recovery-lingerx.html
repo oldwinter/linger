@@ -1273,6 +1273,9 @@
 
       let retryLocked = false;
       let awaitingRetryAck = false;
+      let retryPendingBaseRevision = null;
+      let nextSyncSeq = 0;
+      let activeSyncSeq = null;
       let lastAuthoritativeRevision =
         typeof currentState?.revision === "number" ? currentState.revision : 0;
       let retryUnlockTimer;
@@ -1344,6 +1347,22 @@
           ) {
             return;
           }
+          if (awaitingRetryAck && retryPendingBaseRevision !== null) {
+            const matchesActiveSync =
+              state.syncAck === true &&
+              activeSyncSeq !== null &&
+              (state.syncSeq === undefined || state.syncSeq === activeSyncSeq);
+            const isNewerRevision =
+              incomingRevision !== undefined &&
+              incomingRevision > retryPendingBaseRevision;
+            if (
+              !matchesActiveSync &&
+              !isNewerRevision &&
+              incomingRevision !== undefined
+            ) {
+              return;
+            }
+          }
           if (incomingRevision !== undefined) {
             lastAuthoritativeRevision = incomingRevision;
           }
@@ -1357,11 +1376,15 @@
 
         if (options.authoritative === true) {
           awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
           clearRetryUnlock();
           clearSyncFallback();
           if (!busy) retryLocked = false;
         } else if (!busy) {
           awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
           retryLocked = false;
           clearRetryUnlock();
           clearSyncFallback();
@@ -1538,12 +1561,17 @@
         // Request main-process authoritative state push via the same CSRF-protected
         // POST form transport used by recovery actions (works on Electron app://
         // schemes without requiring supportFetchAPI).
-        postAction("app://shell/startup-recovery/sync");
+        activeSyncSeq = ++nextSyncSeq;
+        postAction("app://shell/startup-recovery/sync", {
+          syncSeq: String(activeSyncSeq),
+        });
         clearSyncFallback();
         syncFallbackTimer = setTimeout(() => {
           syncFallbackTimer = undefined;
           if (!awaitingRetryAck) return;
           awaitingRetryAck = false;
+          retryPendingBaseRevision = null;
+          activeSyncSeq = null;
           retryLocked = false;
           if (currentState?.phase === "retrying") {
             renderState({ ...currentState, phase: "failed" });
@@ -1557,6 +1585,8 @@
         }
         retryLocked = true;
         awaitingRetryAck = true;
+        retryPendingBaseRevision = lastAuthoritativeRevision;
+        activeSyncSeq = null;
         renderState({
           ...currentState,
           phase: "retrying",

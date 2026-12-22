@@ -370,13 +370,13 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
       ]);
 
       // After 60s with no main-process ack, page requests authoritative sync via
-      // form POST (no fetch("app://...") dependency!).
+      // form POST (no fetch("app://...") dependency!) with monotonic syncSeq.
       await vi.advanceTimersByTimeAsync(60_001);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(page.submitted).toHaveLength(2);
       expect(page.submitted[1]).toEqual({
         action: "app://shell/startup-recovery/sync",
-        fields: { token: page.token },
+        fields: { syncSeq: "1", token: page.token },
       });
 
       // Main process responds to /sync with an authoritative retrying state
@@ -407,13 +407,84 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
       await vi.advanceTimersByTimeAsync(60_001);
       expect(page.submitted.at(-1)).toEqual({
         action: "app://shell/startup-recovery/sync",
-        fields: { token: page.token },
+        fields: { syncSeq: "2", token: page.token },
       });
       await vi.advanceTimersByTimeAsync(5_001);
       expect(document.getElementById("card")?.dataset.phase).toBe("failed");
       expect(retryBtn.disabled).toBe(false);
     } finally {
       vi.unstubAllGlobals();
+      page.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores delayed equal-revision ordinary pushes while awaiting retry ack, allows matching syncAck reconciliation, and confirms strictly newer revisions (R3 P2-D Appendix G)", async () => {
+    vi.useFakeTimers();
+    const initial: ColdStartRecoveryState = {
+      ...buildColdStartRecoveryState({
+        phase: "failed",
+        attempt: 1,
+        maxAutoAttempts: 3,
+      }),
+      revision: 9,
+    };
+    const page = mountRecoveryPage({
+      language: "zh-CN",
+      state: initial,
+      theme: "dark",
+    });
+    try {
+      const retryBtn = document.getElementById(
+        "retry-btn",
+      ) as HTMLButtonElement;
+      const push = (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (s: ColdStartRecoveryState) => void;
+        }
+      ).__lingerUpdateColdStartRecovery;
+
+      // 1. Click Retry -> awaitingRetryAck with baseRevision = 9.
+      retryBtn.click();
+      expect(retryBtn.disabled).toBe(true);
+
+      // Delayed did-finish-load push with the SAME revision=9 (no syncAck)
+      // must NOT unlock the button or cancel the 60s sync timer.
+      push(initial);
+      expect(retryBtn.disabled).toBe(true);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+
+      // A stray syncAck before /sync was even requested must also be ignored.
+      push({ ...initial, syncAck: true, syncSeq: 99 });
+      expect(retryBtn.disabled).toBe(true);
+
+      // At 60s, /sync fires with syncSeq="1".
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+      expect(page.submitted.map((entry) => entry.action)).toEqual([
+        "app://shell/startup-recovery/retry",
+        "app://shell/startup-recovery/sync",
+      ]);
+
+      // Wrong syncSeq is ignored; matching syncAck + syncSeq=1 reconciles same revision=9.
+      push({ ...initial, syncAck: true, syncSeq: 2 });
+      expect(retryBtn.disabled).toBe(true);
+      push({ ...initial, syncAck: true, syncSeq: 1 });
+      expect(retryBtn.disabled).toBe(false);
+      expect(document.getElementById("card")?.dataset.phase).toBe("failed");
+
+      // 2. Click Retry again -> strictly newer revision=10 confirms retrying
+      //    and cancels the 60s timer cleanly (no /sync submitted after 90s).
+      retryBtn.click();
+      expect(retryBtn.disabled).toBe(true);
+      push({ ...initial, phase: "retrying", revision: 10 });
+      const countAfterConfirm = page.submitted.length;
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(page.submitted.length).toBe(countAfterConfirm);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+    } finally {
       page.cleanup();
       vi.useRealTimers();
     }

@@ -791,41 +791,165 @@ describe("stopLease on macOS", () => {
     expect(signalled).toEqual([]);
 
     // 4. Positive remaining budget clamps Darwin /bin/ps timeout and forwards signal.
-    calls.length = 0;
-    const controller = new AbortController();
-    await expect(
-      inspectNativeProcess(root, "postgres", {
+    const mono = 10_000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => mono);
+    try {
+      calls.length = 0;
+      const controller = new AbortController();
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 1_250,
+          signal: controller.signal,
+        }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
         timeoutMs: 1_250,
-        signal: controller.signal,
-      }),
-    ).rejects.toMatchObject({
-      code: "COMMAND_TIMEOUT",
-      timeoutMs: 1_250,
-    });
-    expect(calls).toHaveLength(2);
-    for (const call of calls) {
-      expect(call.timeout).toBe(1_250);
-      expect(call.signal).toBe(controller.signal);
+      });
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(call.timeout).toBe(1_250);
+        expect(call.signal).toBe(controller.signal);
+      }
+
+      // 5. Never passes <= 0 timeout (which Node execFile treats as unbounded) and aborts immediately when signal is already aborted.
+      calls.length = 0;
+      await expect(
+        inspectNativeProcess(root, "postgres", { timeoutMs: 0 }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        timeoutMs: 1,
+      });
+      expect(calls.every((call) => call.timeout === 1)).toBe(true);
+
+      calls.length = 0;
+      controller.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 1_250,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("Cancelled");
+      expect(calls).toHaveLength(0);
+    } finally {
+      perfSpy.mockRestore();
     }
+  });
 
-    // 5. Never passes <= 0 timeout (which Node execFile treats as unbounded) and aborts immediately when signal is already aborted.
-    calls.length = 0;
-    await expect(
-      inspectNativeProcess(root, "postgres", { timeoutMs: 0 }),
-    ).rejects.toMatchObject({
-      code: "COMMAND_TIMEOUT",
-      timeoutMs: 1,
-    });
-    expect(calls.every((call) => call.timeout === 1)).toBe(true);
-
-    calls.length = 0;
-    controller.abort(new DOMException("Cancelled", "AbortError"));
-    await expect(
-      inspectNativeProcess(root, "postgres", {
-        timeoutMs: 1_250,
-        signal: controller.signal,
+  it("shares monotonic deadline and AbortSignal across legacy Darwin birth adoption (R3 P2-B Appendix J)", async () => {
+    const dir = path.join(root, "native", "processes");
+    await mkdir(dir, { recursive: true });
+    const legacyBirth = `darwin:${zhStart.split(" ").join(":")}:501:73285`;
+    await writeFile(
+      path.join(dir, "postgres.json"),
+      JSON.stringify({
+        name: "postgres",
+        schemaVersion: 1,
+        pid: 73285,
+        birth: legacyBirth,
+        lease,
+        configuration: "b".repeat(64),
       }),
-    ).rejects.toThrow("Cancelled");
-    expect(calls).toHaveLength(0);
+    );
+    output.psHandler = () => ({ code: 0, stdout: "", timedOut: true });
+    const files = await import("./private-files.js");
+    const originalReadPrivate = files.readPrivate;
+    let mono = 1_000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => mono);
+    const readSpy = vi
+      .spyOn(files, "readPrivate")
+      .mockImplementation(async (file) => {
+        const data = await originalReadPrivate(file);
+        mono += 100;
+        return data;
+      });
+    const ctrl = new AbortController();
+    try {
+      calls.length = 0;
+      // 750ms budget minus 100ms spent reading legacy record leaves strictly 650ms for ps.
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 750,
+          signal: ctrl.signal,
+        }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        timeoutMs: 650,
+      });
+      expect(calls.map((c) => [c.timeout, c.signal === ctrl.signal])).toEqual([
+        [650, true],
+        [650, true],
+      ]);
+
+      calls.length = 0;
+      ctrl.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 750,
+          signal: ctrl.signal,
+        }),
+      ).rejects.toThrow("Cancelled");
+      expect(calls).toHaveLength(0);
+    } finally {
+      readSpy.mockRestore();
+      perfSpy.mockRestore();
+    }
+  });
+
+  it("fails immediately with 0 ps calls when reading a C-locale lease consumes the remaining monotonic budget (R3 P2-B Appendix J)", async () => {
+    const dir = path.join(root, "native", "processes");
+    await mkdir(dir, { recursive: true });
+    const cBirth = "darwin:Wed:Nov:18:06:04:14:2026:501:73285";
+    await writeFile(
+      path.join(dir, "postgres.json"),
+      JSON.stringify({
+        name: "postgres",
+        schemaVersion: 1,
+        pid: 73285,
+        birth: cBirth,
+        lease,
+        configuration: "b".repeat(64),
+      }),
+    );
+    output.psHandler = () => ({ code: 0, stdout: "", timedOut: true });
+    const files = await import("./private-files.js");
+    const originalReadPrivate = files.readPrivate;
+    let mono = 0;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => mono);
+    const readSpy = vi
+      .spyOn(files, "readPrivate")
+      .mockImplementation(async (file) => {
+        const data = await originalReadPrivate(file);
+        mono += 850;
+        return data;
+      });
+    const ctrl = new AbortController();
+    try {
+      calls.length = 0;
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 750,
+          signal: ctrl.signal,
+        }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        substep: "native_process_identity_record",
+        timeoutMs: 750,
+        elapsedMs: 850,
+      });
+      expect(calls).toHaveLength(0);
+
+      calls.length = 0;
+      ctrl.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(
+        inspectNativeProcess(root, "postgres", {
+          timeoutMs: 750,
+          signal: ctrl.signal,
+        }),
+      ).rejects.toThrow("Cancelled");
+      expect(calls).toHaveLength(0);
+    } finally {
+      readSpy.mockRestore();
+      perfSpy.mockRestore();
+    }
   });
 });

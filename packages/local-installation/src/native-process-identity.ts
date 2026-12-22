@@ -448,9 +448,10 @@ export function darwinProcessIdentity(
 export function legacyDarwinIdentity(
   pid: number,
   lease: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<string | undefined> {
   if (process.platform !== "darwin") return Promise.resolve(undefined);
-  return nativeProcessIdentity(pid, lease, true, "inherited");
+  return nativeProcessIdentity(pid, lease, true, "inherited", options);
 }
 /** Whether a recorded macOS birth reads lstart in the C locale. */
 export function darwinBirthInCLocale(birth: string): boolean {
