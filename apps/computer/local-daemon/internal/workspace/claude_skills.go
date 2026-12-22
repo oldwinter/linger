@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -162,13 +163,52 @@ type skillFrontmatter struct {
 	Name, Description string
 }
 
+// extractSkillFrontmatterBlock extracts YAML frontmatter delimited by
+// standalone "---" lines (supporting LF and CRLF line endings while ignoring
+// surrounding whitespace on delimiter lines). Inline "---" inside field values
+// (e.g. `description: "Split text at --- markers"`) and non-delimiter lines
+// like "---end" are never treated as closing fences.
+func extractSkillFrontmatterBlock(raw []byte, allowLeadingBlankLines bool) (string, bool) {
+	lines := strings.Split(string(raw), "\n")
+	start := 0
+	if allowLeadingBlankLines {
+		for start < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) == "" {
+			start++
+		}
+	}
+	if len(lines)-start < 3 {
+		return "", false
+	}
+	if strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) != "---" {
+		return "", false
+	}
+	var fmLines []string
+	foundClose := false
+	for _, rawLine := range lines[start+1:] {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.TrimSpace(line) == "---" {
+			foundClose = true
+			break
+		}
+		fmLines = append(fmLines, line)
+	}
+	if !foundClose || len(fmLines) == 0 {
+		return "", false
+	}
+	return strings.Join(fmLines, "\n"), true
+}
+
+func collapseSkillWhitespace(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
 func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
-	parts := strings.SplitN(strings.ReplaceAll(string(raw), "\r\n", "\n"), "---", 3)
-	if len(parts) != 3 || strings.TrimSpace(parts[0]) != "" {
+	block, ok := extractSkillFrontmatterBlock(raw, true)
+	if !ok {
 		return skillFrontmatter{}, false
 	}
 	var meta skillFrontmatter
-	if yaml.Unmarshal([]byte(parts[1]), &meta) != nil {
+	if yaml.Unmarshal([]byte(block), &meta) != nil {
 		return skillFrontmatter{}, false
 	}
 	meta.Name = strings.TrimSpace(meta.Name)
@@ -185,17 +225,17 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 // parseSkillFrontmatterName extracts a trimmed frontmatter name from a bounded
 // prefix even when the manifest is oversized or missing a valid description.
 func parseSkillFrontmatterName(raw []byte) string {
-	parts := strings.SplitN(strings.ReplaceAll(string(raw), "\r\n", "\n"), "---", 3)
-	if len(parts) < 3 || strings.TrimSpace(parts[0]) != "" {
+	block, ok := extractSkillFrontmatterBlock(raw, false)
+	if !ok || !utf8.ValidString(block) {
 		return ""
 	}
 	var meta struct {
 		Name string
 	}
-	if yaml.Unmarshal([]byte(parts[1]), &meta) != nil {
+	if yaml.Unmarshal([]byte(block), &meta) != nil {
 		return ""
 	}
-	return strings.TrimSpace(meta.Name)
+	return collapseSkillWhitespace(meta.Name)
 }
 
 // SyncClaudeSkills links inherited Skills into the isolated Claude

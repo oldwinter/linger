@@ -13,8 +13,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -98,6 +100,7 @@ type codexDiscoveredSkill struct {
 	explicitlyEnabled  bool
 	nativeDiscoverable bool
 	directOnDisk       bool
+	nameFromDir        bool
 	nativeEntryPaths   []string
 	manifestInfo       os.FileInfo
 	dirInfo            os.FileInfo
@@ -197,6 +200,189 @@ type confinedManifestInspection struct {
 	size       int64
 	headSHA    string
 	parsedName string
+}
+
+// parseCodexSkillFrontmatter validates a Codex SKILL.md manifest using the
+// structural rules enforced by Codex CLI:
+//   - The entire file (frontmatter and body) must be valid UTF-8.
+//   - Frontmatter must be delimited by standalone "---" lines (no leading blank
+//     line or BOM; inline "---" values and non-delimiter lines like "---end"
+//     never close frontmatter).
+//   - Frontmatter must decode as a single YAML mapping without duplicate known
+//     fields ("name", "description", "metadata", "metadata.short-description").
+//   - "description" must be a non-empty scalar (not null, sequence, or map).
+//   - "name" must be a scalar or omitted/null/empty (falling back to the parent
+//     directory name), normalized to a single line of 1..64 runes.
+//   - Optional "metadata" must be a YAML mapping (or empty plain "metadata:\n");
+//     scalars ("metadata: old-format", explicit null/"~"), sequences, and
+//     non-scalar "metadata.short-description" values are rejected so invalid
+//     manifests cannot displace valid Skills from the 256-entry catalog cap.
+func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillFrontmatter, nameFromDir bool, ok bool) {
+	if !utf8.Valid(raw) {
+		return skillFrontmatter{}, false, false
+	}
+	block, ok := extractSkillFrontmatterBlock(raw, false)
+	if !ok {
+		return skillFrontmatter{}, false, false
+	}
+	mapping, ok := decodeSingleYAMLMapping(block)
+	if !ok {
+		return skillFrontmatter{}, false, false
+	}
+
+	var (
+		nameNode        *yaml.Node
+		descriptionNode *yaml.Node
+		metadataNode    *yaml.Node
+		seenName        bool
+		seenDescription bool
+		seenMetadata    bool
+	)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		keyNode := derefYAMLAlias(mapping.Content[i])
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+			continue
+		}
+		valNode := derefYAMLAlias(mapping.Content[i+1])
+		switch keyNode.Value {
+		case "name":
+			if seenName {
+				return skillFrontmatter{}, false, false
+			}
+			seenName = true
+			nameNode = valNode
+		case "description":
+			if seenDescription {
+				return skillFrontmatter{}, false, false
+			}
+			seenDescription = true
+			descriptionNode = valNode
+		case "metadata":
+			if seenMetadata {
+				return skillFrontmatter{}, false, false
+			}
+			seenMetadata = true
+			metadataNode = valNode
+		}
+	}
+
+	if seenMetadata && !validCodexSkillMetadataNode(metadataNode) {
+		return skillFrontmatter{}, false, false
+	}
+
+	description, descOK := codexScalarFieldValue(descriptionNode)
+	if !descOK {
+		return skillFrontmatter{}, false, false
+	}
+	description = collapseSkillWhitespace(description)
+	if description == "" {
+		return skillFrontmatter{}, false, false
+	}
+	if runes := []rune(description); len(runes) > 1024 {
+		description = string(runes[:1024])
+	}
+
+	var name string
+	if seenName {
+		parsedName, nameOK := codexOptionalScalarFieldValue(nameNode)
+		if !nameOK {
+			return skillFrontmatter{}, false, false
+		}
+		name = collapseSkillWhitespace(parsedName)
+	}
+	if name == "" {
+		name = collapseSkillWhitespace(fallbackDirName)
+		nameFromDir = true
+	}
+	if name == "" || len([]rune(name)) > 64 {
+		return skillFrontmatter{}, false, false
+	}
+
+	return skillFrontmatter{
+		Name:        name,
+		Description: description,
+	}, nameFromDir, true
+}
+
+func decodeSingleYAMLMapping(block string) (*yaml.Node, bool) {
+	dec := yaml.NewDecoder(strings.NewReader(block))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		return nil, false
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, false
+	}
+	root := derefYAMLAlias(doc.Content[0])
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	return root, true
+}
+
+func derefYAMLAlias(node *yaml.Node) *yaml.Node {
+	for range 16 {
+		if node == nil || node.Kind != yaml.AliasNode {
+			return node
+		}
+		node = node.Alias
+	}
+	return nil
+}
+
+func codexScalarFieldValue(node *yaml.Node) (string, bool) {
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag == "!!null" {
+		return "", false
+	}
+	return node.Value, true
+}
+
+func codexOptionalScalarFieldValue(node *yaml.Node) (string, bool) {
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	if node.Tag == "!!null" {
+		return "", true
+	}
+	return node.Value, true
+}
+
+func validCodexSkillMetadataNode(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	// Codex CLI accepts an omitted/blank plain value ("metadata:\n") as default
+	// empty metadata, while rejecting explicit null/"~", quoted empty strings,
+	// other scalars ("metadata: old-format"), and sequences.
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" && node.Style == 0 && node.Value == "" {
+		return true
+	}
+	if node.Kind != yaml.MappingNode {
+		return false
+	}
+	seenShortDesc := false
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keyNode := derefYAMLAlias(node.Content[i])
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+			continue
+		}
+		if keyNode.Value != "short-description" {
+			continue
+		}
+		if seenShortDesc {
+			return false
+		}
+		seenShortDesc = true
+		valNode := derefYAMLAlias(node.Content[i+1])
+		if _, ok := codexOptionalScalarFieldValue(valNode); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func hasExactDirEntry(entries []os.DirEntry, want string) bool {
@@ -690,6 +876,11 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 			if isDirect && !existing.directOnDisk {
 				existing.skill.Path = canonicalManifest
+				if existing.nameFromDir && directDir != "" {
+					if upgraded := collapseSkillWhitespace(filepath.Base(directDir)); upgraded != "" && len([]rune(upgraded)) <= 64 {
+						existing.skill.Name = upgraded
+					}
+				}
 				existing.directOnDisk = true
 			}
 			if root.isNativeRoot && nativeEntryManifest != "" {
@@ -715,6 +906,11 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 			if isDirect && !existingSameFile.directOnDisk {
 				existingSameFile.skill.Path = canonicalManifest
+				if existingSameFile.nameFromDir && directDir != "" {
+					if upgraded := collapseSkillWhitespace(filepath.Base(directDir)); upgraded != "" && len([]rune(upgraded)) <= 64 {
+						existingSameFile.skill.Name = upgraded
+					}
+				}
 				existingSameFile.directOnDisk = true
 			}
 			if root.isNativeRoot && nativeEntryManifest != "" {
@@ -733,7 +929,11 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			return
 		}
 
-		meta, ok := parseSkillFrontmatter(insp.raw)
+		fallbackDirName := filepath.Base(graphDir)
+		if isDirect && directDir != "" {
+			fallbackDirName = filepath.Base(directDir)
+		}
+		meta, nameFromDir, ok := parseCodexSkillFrontmatter(insp.raw, fallbackDirName)
 		if !ok {
 			if unprojectedByGraph[graphDir] == nil {
 				skippedInvalidCount++
@@ -764,6 +964,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			explicitlyEnabled:  explicitlyEnabled,
 			nativeDiscoverable: nativeDiscoverable,
 			directOnDisk:       isDirect,
+			nameFromDir:        nameFromDir,
 			nativeEntryPaths:   nativeEntryPaths,
 			manifestInfo:       insp.info,
 			dirInfo:            dirInfo,

@@ -131,7 +131,7 @@ func inspectProjectedCodexSkills(t *testing.T, targetHome string) projectedCodex
 			summary.Links = append(summary.Links, link)
 			continue
 		}
-		meta, ok := parseSkillFrontmatter(raw)
+		meta, _, ok := parseCodexSkillFrontmatter(raw, filepath.Base(dest))
 		if !ok {
 			link.Invalid = true
 			summary.Links = append(summary.Links, link)
@@ -4361,4 +4361,520 @@ func TestCodexSkillLinkCreationPermissionErrorStripsHostPathsAndPreservesErrPerm
 		assertNoLeak("warning message", w.Message)
 		assertNoLeak("warning error attr", fmt.Sprint(w.Attrs["error"]))
 	}
+}
+
+func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name        string
+		raw         []byte
+		fallbackDir string
+		wantName    string
+		wantDesc    string
+	}{
+		{
+			name:        "basic_lf",
+			raw:         []byte("---\nname: basic\ndescription: Basic skill\n---\nBody\n"),
+			fallbackDir: "basic",
+			wantName:    "basic",
+			wantDesc:    "Basic skill",
+		},
+		{
+			name:        "inline_triple_dashes_in_description",
+			raw:         []byte("---\nname: inline-dash\ndescription: \"Split text at --- markers\"\n---\nBody\n"),
+			fallbackDir: "inline-dash",
+			wantName:    "inline-dash",
+			wantDesc:    "Split text at --- markers",
+		},
+		{
+			name:        "crlf_and_eof_close",
+			raw:         []byte("---\r\nname: crlf-eof\r\ndescription: CRLF skill\r\n---"),
+			fallbackDir: "crlf-eof",
+			wantName:    "crlf-eof",
+			wantDesc:    "CRLF skill",
+		},
+		{
+			name:        "whitespace_around_standalone_fences",
+			raw:         []byte("  ---  \nname: spaced\ndescription: Spaced fence\n\t---\t\nBody\n"),
+			fallbackDir: "spaced",
+			wantName:    "spaced",
+			wantDesc:    "Spaced fence",
+		},
+		{
+			name:        "metadata_valid_mapping_with_short_desc_and_extra",
+			raw:         []byte("---\nname: meta-ok\ndescription: Meta mapping\nmetadata:\n  short-description: Short\n  version: 2\n  nested:\n    k: v\n---\n"),
+			fallbackDir: "meta-ok",
+			wantName:    "meta-ok",
+			wantDesc:    "Meta mapping",
+		},
+		{
+			name:        "metadata_blank_plain_value",
+			raw:         []byte("---\nname: meta-blank\ndescription: Blank metadata\nmetadata:\n---\n"),
+			fallbackDir: "meta-blank",
+			wantName:    "meta-blank",
+			wantDesc:    "Blank metadata",
+		},
+		{
+			name:        "metadata_empty_mapping",
+			raw:         []byte("---\nname: meta-empty\ndescription: Empty metadata\nmetadata: {}\n---\n"),
+			fallbackDir: "meta-empty",
+			wantName:    "meta-empty",
+			wantDesc:    "Empty metadata",
+		},
+		{
+			name:        "missing_name_falls_back_to_dir",
+			raw:         []byte("---\ndescription: Fallback name\n---\n"),
+			fallbackDir: "fallback-dir",
+			wantName:    "fallback-dir",
+			wantDesc:    "Fallback name",
+		},
+		{
+			name:        "whitespace_collapsed_to_64_runes",
+			raw:         []byte("---\nname: \"a          b" + strings.Repeat("c", 61) + "\"\ndescription: ok\n---\n"),
+			fallbackDir: "collapsed",
+			wantName:    "a b" + strings.Repeat("c", 61),
+			wantDesc:    "ok",
+		},
+		{
+			name:        "yaml_anchor_and_alias",
+			raw:         []byte("---\nname: &n anchored\ndescription: *n\n---\n"),
+			fallbackDir: "anchored",
+			wantName:    "anchored",
+			wantDesc:    "anchored",
+		},
+		{
+			name:        "description_over_1024_runes_accepted_and_capped",
+			raw:         []byte("---\nname: long-desc\ndescription: " + strings.Repeat("d", 2048) + "\n---\n"),
+			fallbackDir: "long-desc",
+			wantName:    "long-desc",
+			wantDesc:    strings.Repeat("d", 1024),
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			meta, _, ok := parseCodexSkillFrontmatter(tc.raw, tc.fallbackDir)
+			if !ok {
+				t.Fatalf("parseCodexSkillFrontmatter(%s) rejected valid manifest", tc.name)
+			}
+			if meta.Name != tc.wantName || meta.Description != tc.wantDesc {
+				t.Fatalf("parseCodexSkillFrontmatter(%s) = (%q, %q), want (%q, %q)", tc.name, meta.Name, meta.Description, tc.wantName, tc.wantDesc)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name        string
+		raw         []byte
+		fallbackDir string
+	}{
+		{
+			name:        "invalid_utf8_in_body",
+			raw:         []byte("---\nname: bad-utf8\ndescription: Valid fm\n---\nBody \xff\xfe\n"),
+			fallbackDir: "bad-utf8",
+		},
+		{
+			name:        "invalid_utf8_in_frontmatter",
+			raw:         []byte("---\nname: bad-utf8-fm\ndescription: Bad \xff\xfe\n---\nBody\n"),
+			fallbackDir: "bad-utf8-fm",
+		},
+		{
+			name:        "utf8_bom_before_fence",
+			raw:         []byte("\xef\xbb\xbf---\nname: bom\ndescription: BOM\n---\nBody\n"),
+			fallbackDir: "bom",
+		},
+		{
+			name:        "leading_blank_line",
+			raw:         []byte("\n---\nname: leading-blank\ndescription: Leading blank\n---\nBody\n"),
+			fallbackDir: "leading-blank",
+		},
+		{
+			name:        "closing_fence_dash_end",
+			raw:         []byte("---\nname: bad-close\ndescription: Bad close\n---end\nBody\n"),
+			fallbackDir: "bad-close",
+		},
+		{
+			name:        "closing_fence_four_dashes",
+			raw:         []byte("---\nname: four-dashes\ndescription: Four dashes\n----\nBody\n"),
+			fallbackDir: "four-dashes",
+		},
+		{
+			name:        "empty_frontmatter",
+			raw:         []byte("---\n---\nBody\n"),
+			fallbackDir: "empty-fm",
+		},
+		{
+			name:        "metadata_scalar_old_format",
+			raw:         []byte("---\nname: meta-scalar\ndescription: Scalar metadata\nmetadata: old-format\n---\nBody\n"),
+			fallbackDir: "meta-scalar",
+		},
+		{
+			name:        "metadata_list",
+			raw:         []byte("---\nname: meta-list\ndescription: List metadata\nmetadata:\n  - a\n  - b\n---\nBody\n"),
+			fallbackDir: "meta-list",
+		},
+		{
+			name:        "metadata_explicit_null",
+			raw:         []byte("---\nname: meta-null\ndescription: Null metadata\nmetadata: null\n---\nBody\n"),
+			fallbackDir: "meta-null",
+		},
+		{
+			name:        "metadata_explicit_tilde",
+			raw:         []byte("---\nname: meta-tilde\ndescription: Tilde metadata\nmetadata: ~\n---\nBody\n"),
+			fallbackDir: "meta-tilde",
+		},
+		{
+			name:        "metadata_quoted_empty_string",
+			raw:         []byte("---\nname: meta-empty-str\ndescription: Empty string metadata\nmetadata: \"\"\n---\nBody\n"),
+			fallbackDir: "meta-empty-str",
+		},
+		{
+			name:        "metadata_short_description_sequence",
+			raw:         []byte("---\nname: meta-short-seq\ndescription: Bad short-desc\nmetadata:\n  short-description: [a, b]\n---\nBody\n"),
+			fallbackDir: "meta-short-seq",
+		},
+		{
+			name:        "metadata_duplicate_short_description",
+			raw:         []byte("---\nname: meta-dup-short\ndescription: Dup short-desc\nmetadata:\n  short-description: a\n  short-description: b\n---\nBody\n"),
+			fallbackDir: "meta-dup-short",
+		},
+		{
+			name:        "duplicate_name_key",
+			raw:         []byte("---\nname: a\nname: b\ndescription: Dup name\n---\n"),
+			fallbackDir: "dup-name",
+		},
+		{
+			name:        "duplicate_description_key",
+			raw:         []byte("---\nname: dup-desc\ndescription: a\ndescription: b\n---\n"),
+			fallbackDir: "dup-desc",
+		},
+		{
+			name:        "duplicate_metadata_key",
+			raw:         []byte("---\nname: dup-meta\ndescription: ok\nmetadata: {}\nmetadata: {}\n---\n"),
+			fallbackDir: "dup-meta",
+		},
+		{
+			name:        "multi_document_yaml",
+			raw:         []byte("---\nname: multi\ndescription: ok\n...\nextra: 1\n---\n"),
+			fallbackDir: "multi",
+		},
+		{
+			name:        "name_sequence",
+			raw:         []byte("---\nname: [a, b]\ndescription: ok\n---\n"),
+			fallbackDir: "name-seq",
+		},
+		{
+			name:        "description_mapping",
+			raw:         []byte("---\nname: desc-map\ndescription:\n  a: b\n---\n"),
+			fallbackDir: "desc-map",
+		},
+		{
+			name:        "missing_description",
+			raw:         []byte("---\nname: no-desc\n---\n"),
+			fallbackDir: "no-desc",
+		},
+		{
+			name:        "name_exceeds_64_runes",
+			raw:         []byte("---\nname: " + strings.Repeat("a", 65) + "\ndescription: ok\n---\n"),
+			fallbackDir: "long-name",
+		},
+		{
+			name:        "fallback_dir_exceeds_64_runes",
+			raw:         []byte("---\ndescription: ok\n---\n"),
+			fallbackDir: strings.Repeat("z", 65),
+		},
+		{
+			name:        "control_char_in_frontmatter",
+			raw:         []byte("---\nname: ctrl\ndescription: ok\x07bell\n---\n"),
+			fallbackDir: "ctrl",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if meta, _, ok := parseCodexSkillFrontmatter(tc.raw, tc.fallbackDir); ok {
+				t.Fatalf("parseCodexSkillFrontmatter(%s) accepted invalid manifest as %+v", tc.name, meta)
+			}
+		})
+	}
+
+	// Verify shared line-based delimiter extraction also fixes Claude/Harness
+	// inline "---" parsing and rejects "---end" closing lines.
+	t.Run("claude_parseSkillFrontmatter_inline_dashes_and_bad_close", func(t *testing.T) {
+		t.Parallel()
+		meta, ok := parseSkillFrontmatter([]byte("---\nname: claude-dash\ndescription: \"Split text at --- markers\"\n---\nBody\n"))
+		if !ok || meta.Name != "claude-dash" || meta.Description != "Split text at --- markers" {
+			t.Fatalf("parseSkillFrontmatter(inline ---) = (%+v, %v), want valid claude-dash", meta, ok)
+		}
+		if _, badOK := parseSkillFrontmatter([]byte("---\nname: claude-bad\ndescription: Bad close\n---end\nBody\n")); badOK {
+			t.Fatal("parseSkillFrontmatter accepted ---end closing fence")
+		}
+	})
+}
+
+// Round 9 P1 + P2: Strict Codex SKILL.md validation (UTF-8, standalone "---"
+// fences, and metadata mapping structure) prevents invalid manifests from
+// displacing 256 valid-* skills in either custom CODEX_HOME or .agents, and
+// preserves valid skills containing inline "---" markers in frontmatter values.
+func TestCodexSkillStrictFrontmatterPreventsInvalidDisplacementAndAllowsInlineDashes(t *testing.T) {
+	t.Parallel()
+
+	invalidKinds := []struct {
+		name    string
+		content func(skillName string, idx int) []byte
+	}{
+		{
+			name: "metadata_non_mapping",
+			content: func(skillName string, idx int) []byte {
+				switch idx % 3 {
+				case 1:
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: Bad list metadata\nmetadata:\n  - old\n---\nBody\n", skillName))
+				case 2:
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: Bad null metadata\nmetadata: null\n---\nBody\n", skillName))
+				default:
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: Bad scalar metadata\nmetadata: old-format\n---\nBody\n", skillName))
+				}
+			},
+		},
+		{
+			name: "closing_fence_dash_end",
+			content: func(skillName string, _ int) []byte {
+				return []byte(fmt.Sprintf("---\nname: %s\ndescription: Bad closing fence\n---end\nBody\n", skillName))
+			},
+		},
+		{
+			name: "invalid_utf8_body",
+			content: func(skillName string, _ int) []byte {
+				return append([]byte(fmt.Sprintf("---\nname: %s\ndescription: Invalid UTF-8 body\n---\nBody ", skillName)), 0xff, 0xfe, '\n')
+			},
+		},
+	}
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	for _, kind := range invalidKinds {
+		for _, src := range sources {
+			t.Run("P1/"+kind.name+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(skillsRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				for i := 1; i <= 256; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid skill")
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				writeInvalid := func(idx int) {
+					t.Helper()
+					name := fmt.Sprintf("aaa-%03d", idx)
+					dir := filepath.Join(skillsRoot, name)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), kind.content(name, idx), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				verifyAll256Valid := func(stage string) CodexProjection {
+					t.Helper()
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+					}
+					if len(discovered) != 256 {
+						t.Fatalf("stage %s DiscoverCodexSkills len = %d, want 256", stage, len(discovered))
+					}
+					for _, sk := range discovered {
+						if !strings.HasPrefix(sk.Name, "valid-") {
+							t.Fatalf("stage %s invalid manifest entered catalog: %+v", stage, sk)
+						}
+					}
+					proj, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+					if err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+					}
+					sum := inspectProjectedCodexSkills(t, target)
+					if sum.LinkCount != 256 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 256", stage, sum.LinkCount)
+					}
+					for _, link := range sum.Links {
+						if !strings.HasPrefix(link.SkillName, "valid-") {
+							t.Fatalf("stage %s projected invalid link: %+v", stage, link)
+						}
+					}
+					// No valid-* skill may ever be written as disabled in config.toml.
+					rules := decodeProjectedSkillConfigs(t, target)
+					for _, r := range rules {
+						if strings.Contains(r.Path, "valid-") || strings.Contains(r.Name, "valid-") {
+							t.Fatalf("stage %s valid skill was displaced into disable rules: %+v", stage, r)
+						}
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						enabledNames := make(map[string]bool, 256)
+						for _, s := range cliSkills {
+							if s.Enabled {
+								if !strings.HasPrefix(s.Name, "valid-") {
+									t.Fatalf("stage %s real Codex CLI enabled unexpected skill: %+v", stage, s)
+								}
+								enabledNames[s.Name] = true
+							}
+						}
+						if len(enabledNames) != 256 {
+							t.Fatalf("stage %s real Codex CLI enabled = %d, want 256", stage, len(enabledNames))
+						}
+					}
+					return proj
+				}
+
+				// Stage 0: 256 valid-* baseline.
+				projBaseline := verifyAll256Valid("0_invalid")
+
+				// Stage 1: add 1 leading invalid aaa-001/SKILL.md.
+				writeInvalid(1)
+				verifyAll256Valid("1_invalid")
+
+				// Stage 256: add 256 leading invalid aaa-*/SKILL.md.
+				for i := 2; i <= 256; i++ {
+					writeInvalid(i)
+				}
+				verifyAll256Valid("256_invalid")
+
+				// Stage 0 recovered: remove all invalid aaa-* directories.
+				for i := 1; i <= 256; i++ {
+					if err := os.RemoveAll(filepath.Join(skillsRoot, fmt.Sprintf("aaa-%03d", i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				projRecovered := verifyAll256Valid("0_recovered")
+				if projRecovered.SkillDigest != projBaseline.SkillDigest {
+					t.Fatalf("recovered SkillDigest = %q, want baseline %q", projRecovered.SkillDigest, projBaseline.SkillDigest)
+				}
+			})
+		}
+	}
+
+	// P2: Inline "---" inside a frontmatter value (`description: "Split text at --- markers"`)
+	// must stay valid and enabled in both single-skill and full-256 catalogs across
+	// custom CODEX_HOME and .agents sources (and in Claude skill discovery).
+	const inlineDashDesc = "Split text at --- markers"
+	inlineDashManifest := []byte("---\nname: inline-dash\ndescription: \"Split text at --- markers\"\n---\nBody text.\n")
+
+	for _, src := range sources {
+		for _, totalCount := range []int{1, 256} {
+			t.Run(fmt.Sprintf("P2/inline_dashes/%s/total_%d", src.name, totalCount), func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				inlineDir := filepath.Join(skillsRoot, "inline-dash")
+				if err := os.MkdirAll(inlineDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(inlineDir, "SKILL.md"), inlineDashManifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				for i := 1; i < totalCount; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion skill")
+				}
+
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("DiscoverCodexSkills failed: %v", err)
+				}
+				if len(discovered) != totalCount {
+					t.Fatalf("DiscoverCodexSkills len = %d, want %d", len(discovered), totalCount)
+				}
+				foundInline := false
+				for _, sk := range discovered {
+					if sk.Name == "inline-dash" {
+						foundInline = true
+						if sk.Description != inlineDashDesc || !sk.Enabled {
+							t.Fatalf("inline-dash discovered metadata = %+v, want description %q enabled=true", sk, inlineDashDesc)
+						}
+					}
+				}
+				if !foundInline {
+					t.Fatalf("DiscoverCodexSkills missed inline-dash skill")
+				}
+
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("PrepareCodexHome failed: %v", err)
+				}
+				sum := inspectProjectedCodexSkills(t, target)
+				if sum.LinkCount != totalCount {
+					t.Fatalf("projected LinkCount = %d, want %d", sum.LinkCount, totalCount)
+				}
+				if rules := decodeProjectedSkillConfigs(t, target); len(rules) != 0 {
+					t.Fatalf("inline-dash skill unexpectedly generated disable rules: %+v", rules)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					inlineEnabled := false
+					for _, s := range cliSkills {
+						if s.Enabled {
+							enabled++
+							if s.Name == "inline-dash" {
+								inlineEnabled = true
+							}
+						}
+					}
+					if !inlineEnabled || enabled != totalCount {
+						t.Fatalf("real Codex CLI inlineEnabled=%v enabled=%d, want true/%d", inlineEnabled, enabled, totalCount)
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("P2/claude_discover_allows_inline_dashes", func(t *testing.T) {
+		t.Parallel()
+		claudeHome := t.TempDir()
+		skillDir := filepath.Join(claudeHome, "skills", "inline-dash")
+		if err := os.MkdirAll(skillDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), inlineDashManifest, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skills, err := DiscoverClaudeSkills(claudeHome)
+		if err != nil {
+			t.Fatalf("DiscoverClaudeSkills failed: %v", err)
+		}
+		if len(skills) != 1 || skills[0].Name != "inline-dash" || skills[0].Description != inlineDashDesc {
+			t.Fatalf("DiscoverClaudeSkills(inline ---) = %+v, want single inline-dash skill", skills)
+		}
+	})
 }
