@@ -344,7 +344,7 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 			}, nil
 		},
 	})
-	_, weights, _, _, retBytes, retSource, retUnavail := collector.sampleInferenceWithRetrieval(
+	_, weights, _, _, omlxObs := collector.sampleInferenceWithRetrieval(
 		context.Background(),
 		&wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}},
 		TrackerSummary{},
@@ -355,8 +355,8 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 	if weights != 0 {
 		t.Fatalf("expected 0 chat weights, got %d", weights)
 	}
-	if retBytes != 750_000_000 || retSource != "measured" || retUnavail {
-		t.Fatalf("expected independent oMLX retrieval (750MB, measured, unavail=false), got (%d, %q, %v)", retBytes, retSource, retUnavail)
+	if !omlxObs.Known || omlxObs.Bytes != 750_000_000 || !omlxObs.Measured {
+		t.Fatalf("expected independent oMLX retrieval (750MB, measured, known=true), got %+v", omlxObs)
 	}
 
 	// 3. Reconciled measured vs estimated vs unavailable provenance propagates to SystemTelemetryMemory.
@@ -408,7 +408,7 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 			}, nil
 		},
 	})
-	_, _, _, _, tBytes, _, tUnavail := timeoutCollector.sampleInferenceWithRetrieval(
+	_, _, _, _, tObs := timeoutCollector.sampleInferenceWithRetrieval(
 		context.Background(),
 		&wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}},
 		TrackerSummary{},
@@ -416,8 +416,8 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 		true,
 		time.Now(),
 	)
-	if tBytes != 0 || !tUnavail {
-		t.Fatalf("expected timeout to set unavailable=true with 0 bytes, got (%d, %v)", tBytes, tUnavail)
+	if tObs.Known || tObs.Bytes != 0 {
+		t.Fatalf("expected timeout to set known=false with 0 bytes, got %+v", tObs)
 	}
 	hwUnavailable := buildHardwareTelemetryWithCompanion(
 		rawHostSample{
@@ -445,5 +445,86 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 	}
 	if derefUint64(hwUnavailable.Memory.OsWiredBytes) != 5*GiB {
 		t.Fatalf("expected OS Wired 5 GiB untouched when unavailable, got %d", derefUint64(hwUnavailable.Memory.OsWiredBytes))
+	}
+
+	// 5. Mixed ONNX embedding (750MB) + OCR (512MiB) with oMLX retrieval unavailable
+	// (both mixedNoSize and mixedTimeout) must move ONNX retrieval back into
+	// MultimodalBytes once and mark PinnedRetrievalSource=unavailable (never
+	// presenting the partial 750MB ONNX subtotal as complete retrieval).
+	const onnxEmbedBytes uint64 = 750_000_000
+	const onnxOCRBytes uint64 = 512 << 20 // 536,870,912 B
+	const wantFullONNXBytes uint64 = onnxEmbedBytes + onnxOCRBytes
+	mixedCases := []struct {
+		name string
+		snap localmodels.EngineTelemetrySnapshot
+		err  error
+	}{
+		{
+			name: "mixedNoSize",
+			snap: localmodels.EngineTelemetrySnapshot{
+				Available: true,
+				OMLX: &localmodels.EngineOMLXRuntimeStatus{
+					Configured:              true,
+					Running:                 true,
+					Healthy:                 true,
+					RetrievalTelemetryKnown: false,
+					LoadedRetrievalModels:   []string{"qwen3-reranker-0.6b"},
+				},
+			},
+		},
+		{
+			name: "mixedTimeout",
+			snap: localmodels.EngineTelemetrySnapshot{
+				OMLX: &localmodels.EngineOMLXRuntimeStatus{
+					Configured: true,
+					Running:    true,
+					Healthy:    false,
+					Reason:     "timeout",
+				},
+			},
+		},
+		{
+			name: "mixedReadEOF",
+			snap: localmodels.EngineTelemetrySnapshot{
+				OMLX: &localmodels.EngineOMLXRuntimeStatus{
+					Configured: true,
+					Running:    true,
+					Healthy:    false,
+					Reason:     "read_error",
+				},
+			},
+		},
+	}
+	for _, tc := range mixedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewCollector(Options{
+				SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+					return &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}}
+				},
+				SnapshotCompanionMemoryContext: func(context.Context) CompanionMemorySample {
+					return CompanionMemorySample{
+						ONNXRetrievalBytes: onnxEmbedBytes,
+						MultimodalBytes:    onnxOCRBytes,
+						OMLXConfigured:     true,
+					}
+				},
+				ScrapeEngineTelemetry: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+					return tc.snap, tc.err
+				},
+			})
+			snap, err := c.Sample(context.Background())
+			if err != nil {
+				t.Fatalf("Sample: %v", err)
+			}
+			if snap.Hardware.Memory.PinnedRetrievalBytes != nil {
+				t.Fatalf("expected nil pinned_retrieval_bytes when oMLX unavailable, got %d", *snap.Hardware.Memory.PinnedRetrievalBytes)
+			}
+			if snap.Hardware.Memory.PinnedRetrievalSource != "unavailable" {
+				t.Fatalf("expected pinned_retrieval_source=unavailable, got %q", snap.Hardware.Memory.PinnedRetrievalSource)
+			}
+			if snap.Hardware.Memory.MultimodalBytes == nil || *snap.Hardware.Memory.MultimodalBytes != wantFullONNXBytes {
+				t.Fatalf("expected full ONNX (%d B) moved back into multimodal_bytes once, got %v", wantFullONNXBytes, snap.Hardware.Memory.MultimodalBytes)
+			}
+		})
 	}
 }

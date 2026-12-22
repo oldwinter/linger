@@ -22,6 +22,7 @@ import {
 import {
   computeUnifiedMultimodalBudget,
   DEFAULT_24GB_SAFE_CEILING_BYTES,
+  PINNED_RETRIEVAL_BYTES,
 } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 
@@ -901,5 +902,216 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(zhText).not.toContain("8-bit MLX");
     expect(zhText).not.toContain("4-bit MLX");
     expect(containsSimpleModeJargon(zhText)).toBe(false);
+  });
+
+  it("plans preset coexistence against validated arbiter pinned_bytes (matching Go arbiter even when live retrieval exceeds reserve or reserve is 0)", () => {
+    const view = mac24GbView({
+      id: "qwen3.5-4b",
+      memoryGb: 3.5,
+      name: "Qwen3.5-4B",
+    });
+    // aboveReserve: 15.5 GiB ceiling, 1.3 GiB static reserve, 3.5 GiB LLM, 10.5 GiB FLUX,
+    // 2 GiB live retrieval -> 1.3 + 3.5 + 10.5 = 15.3 GiB <= 15.5 GiB -> coexist!
+    const aboveReserveStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: gb(3.5),
+        pinned_active_models: ["qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
+        pinned_bytes: PINNED_RETRIEVAL_BYTES,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: gb(2),
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      management_available: true,
+      online: true,
+      platform_supported: true,
+    };
+    const aboveReserveBudget = computeUnifiedMultimodalBudget(
+      view,
+      aboveReserveStatus,
+    );
+    expect(aboveReserveBudget).not.toBeNull();
+    // Live usage display reflects actual 2 GiB resident + 3.5 GiB LLM = 5.5 GiB.
+    expect(aboveReserveBudget?.pinnedBytes).toBe(gb(2));
+    expect(aboveReserveBudget?.activeModelBytes).toBe(gb(5.5));
+    // Capacity planning uses static arbiter pinned_bytes (1.3 GiB), matching Go Acquire -> coexist.
+    expect(aboveReserveBudget?.imagePresets[0].strategy).toBe("coexist");
+
+    // Explicit pinned_bytes = 0 from arbiter: 0 + 5.0 GiB LLM + 10.5 GiB FLUX = 15.5 GiB -> coexist.
+    const zeroReserveView = mac24GbView({
+      id: "qwen3.5-7b",
+      memoryGb: 5,
+      name: "Qwen3.5-7B",
+    });
+    const zeroReserveStatus: LocalMultimodalStatusView = {
+      ...aboveReserveStatus,
+      arbiter: {
+        ...aboveReserveStatus.arbiter!,
+        loaded_llm_bytes: gb(5),
+        pinned_bytes: 0,
+        pinned_resident_bytes: gb(1),
+      },
+    };
+    const zeroReserveBudget = computeUnifiedMultimodalBudget(
+      zeroReserveView,
+      zeroReserveStatus,
+    );
+    expect(zeroReserveBudget?.imagePresets[0].strategy).toBe("coexist");
+  });
+
+  it("hides raw engine install progress and error strings (e.g. Installing oMLX via uv) in Simple Mode in both en and zh-CN while keeping them in Expert Mode", async () => {
+    const view = mac24GbView();
+    const installingAndFailedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: PINNED_RETRIEVAL_BYTES,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: false,
+          id: "omlx",
+          installed: false,
+          job: {
+            action: "install",
+            id: "job-omlx-1",
+            message: "Installing oMLX via uv",
+            phase: "install",
+            started_at: "2026-12-22T00:00:00Z",
+            status: "running",
+          },
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "none",
+          running: false,
+          state: "installing",
+          supports_service_control: true,
+        },
+        {
+          can_install: true,
+          can_uninstall: false,
+          error: {
+            code: "INSTALL_FAILED",
+            message: "uv pip install mflux failed in Python venv",
+          },
+          id: "mflux",
+          installed: false,
+          modality: "image",
+          name: "mflux",
+          origin: "none",
+          running: false,
+          state: "failed",
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "omlx",
+          error: {
+            code: "DOWNLOAD_FAILED",
+            message: "hf_hub download failed for oMLX 8-bit MLX weights",
+          },
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "none",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "failed",
+          supports_edit: false,
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    const { container, rerender } = render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const simpleEn = container.textContent ?? "";
+    expect(simpleEn).not.toContain("Installing oMLX via uv");
+    expect(simpleEn).not.toContain("uv pip install");
+    expect(simpleEn).not.toContain("hf_hub");
+    expect(simpleEn).not.toContain("oMLX");
+    expect(simpleEn).not.toContain("8-bit MLX");
+    expect(simpleEn).toContain("Installing service components");
+    expect(simpleEn).toContain("Installation didn't finish. Try again.");
+    expect(simpleEn).toContain("Download didn't finish. Try again.");
+    expect(containsSimpleModeJargon(simpleEn)).toBe(false);
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const simpleZh = container.textContent ?? "";
+    expect(simpleZh).not.toContain("Installing oMLX via uv");
+    expect(simpleZh).not.toContain("uv pip install");
+    expect(simpleZh).not.toContain("hf_hub");
+    expect(simpleZh).not.toContain("oMLX");
+    expect(simpleZh).not.toContain("8-bit MLX");
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleEnginePhaseInstalling,
+    );
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleEngineFailedNote,
+    );
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleModelFailedNote,
+    );
+    expect(containsSimpleModeJargon(simpleZh)).toBe(false);
+
+    // Expert Mode retains raw diagnostic progress and error strings.
+    await setLanguage("en");
+    rerender(
+      <InterfaceContext value={{ simple: false } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const expertEn = container.textContent ?? "";
+    expect(expertEn).toContain("Installing oMLX via uv");
+    expect(expertEn).toContain("uv pip install mflux failed in Python venv");
+    expect(expertEn).toContain(
+      "hf_hub download failed for oMLX 8-bit MLX weights",
+    );
   });
 });

@@ -25,8 +25,8 @@ type ttsSnapshotProvider interface {
 	Snapshot() *wire.LocalTtsSnapshot
 }
 
-type extraOMLXEngineTelemetryScraper interface {
-	ScrapeEngineTelemetryWithExtraOMLX(ctx context.Context, extra ...*localmodels.OMLXBackend) (localmodels.EngineTelemetrySnapshot, error)
+type selectedOMLXEngineTelemetryScraper interface {
+	ScrapeEngineTelemetryWithSelectedOMLX(ctx context.Context, selected *localmodels.OMLXBackend) (localmodels.EngineTelemetrySnapshot, error)
 }
 
 type omlxRuntimeController struct {
@@ -68,6 +68,10 @@ func (c *omlxRuntimeController) CurrentBackend() *localmodels.OMLXBackend {
 }
 
 func (c *omlxRuntimeController) Running() bool {
+	return c.RunningContext(context.Background())
+}
+
+func (c *omlxRuntimeController) RunningContext(ctx context.Context) bool {
 	b := c.CurrentBackend()
 	if b == nil {
 		return false
@@ -75,7 +79,13 @@ func (c *omlxRuntimeController) Running() bool {
 	if b.Running() {
 		return true
 	}
-	probeCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 	defer cancel()
 	return b.Healthy(probeCtx)
 }
@@ -155,16 +165,16 @@ func (c *omlxRuntimeController) Control(ctrlCtx context.Context, action string) 
 	}
 }
 
-func (c *omlxRuntimeController) DynamicEngineTelemetryScraper(lib extraOMLXEngineTelemetryScraper) systel.EngineTelemetryScraper {
+func (c *omlxRuntimeController) DynamicEngineTelemetryScraper(lib selectedOMLXEngineTelemetryScraper) systel.EngineTelemetryScraper {
 	return func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error) {
-		var extra []*localmodels.OMLXBackend
-		if live := c.CurrentBackend(); live != nil {
-			extra = append(extra, live)
-		}
+		live := c.CurrentBackend()
 		if lib != nil {
-			return lib.ScrapeEngineTelemetryWithExtraOMLX(ctx, extra...)
+			return lib.ScrapeEngineTelemetryWithSelectedOMLX(ctx, live)
 		}
-		return localmodels.ScrapeOMLXBackendsTelemetry(ctx, extra...)
+		if live != nil {
+			return localmodels.ScrapeOMLXBackendsTelemetry(ctx, live)
+		}
+		return localmodels.ScrapeOMLXBackendsTelemetry(ctx)
 	}
 }
 
@@ -179,6 +189,51 @@ func newDaemonTelemetryCollector(
 	localModelsStateDir string,
 	localModelsBaseDir string,
 ) (*systel.Collector, func()) {
+	var localMediaProvider func() *daemon.LocalMediaService
+	if daemonProvider != nil {
+		localMediaProvider = func() *daemon.LocalMediaService {
+			if localDaemon := daemonProvider(); localDaemon != nil {
+				return localDaemon.LocalMedia()
+			}
+			return nil
+		}
+	}
+	collector, stopCollector := newDaemonTelemetryCollectorWithLocalMedia(
+		snapshotLocalModels,
+		scrapeEngineTelemetry,
+		omlxConfigured,
+		localMediaProvider,
+		localSpeech,
+		localTts,
+		stateDir,
+		localModelsStateDir,
+		localModelsBaseDir,
+	)
+	stopFn := func() {
+		if daemonProvider != nil {
+			if localDaemon := daemonProvider(); localDaemon != nil {
+				if ctrl := localDaemon.LocalAiControl(); ctrl != nil {
+					ctrl.CloseBenchmark()
+				}
+				localDaemon.CloseLocalHealth()
+			}
+		}
+		stopCollector()
+	}
+	return collector, stopFn
+}
+
+func newDaemonTelemetryCollectorWithLocalMedia(
+	snapshotLocalModels func() *wire.LocalModelsSnapshot,
+	scrapeEngineTelemetry systel.EngineTelemetryScraper,
+	omlxConfigured func() bool,
+	localMediaProvider func() *daemon.LocalMediaService,
+	localSpeech speechSnapshotProvider,
+	localTts ttsSnapshotProvider,
+	stateDir string,
+	localModelsStateDir string,
+	localModelsBaseDir string,
+) (*systel.Collector, func()) {
 	perfRollupPath := ""
 	if trimmed := strings.TrimSpace(stateDir); trimmed != "" {
 		perfRollupPath = filepath.Join(trimmed, "telemetry", "perf-rollup.sqlite")
@@ -187,26 +242,26 @@ func newDaemonTelemetryCollector(
 		SnapshotLocalModels:   snapshotLocalModels,
 		ScrapeEngineTelemetry: scrapeEngineTelemetry,
 		PerfRollupPath:        perfRollupPath,
-		SnapshotCompanionMemory: func() systel.CompanionMemorySample {
+		SnapshotCompanionMemoryContext: func(ctx context.Context) systel.CompanionMemorySample {
 			var sample systel.CompanionMemorySample
 			if omlxConfigured != nil {
 				sample.OMLXConfigured = omlxConfigured()
 			}
-			if daemonProvider != nil {
-				if localDaemon := daemonProvider(); localDaemon != nil {
-					if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
-						sample.OMLXRunning = localMediaSvc.OMLXRunning()
-						if arb, ok := localMediaSvc.ArbiterStatus(); ok {
-							sample.MultimodalBytes = arb.ActiveMultimodalBytes
-						}
-						onnxBreakdown := localMediaSvc.ONNXResidentMemoryBreakdown()
-						if onnxBreakdown.RetrievalBytes > 0 {
-							sample.PinnedRetrievalBytes += onnxBreakdown.RetrievalBytes
-							sample.PinnedRetrievalSource = "estimated"
-						}
-						if onnxBreakdown.NonRetrievalBytes > 0 {
-							sample.MultimodalBytes += onnxBreakdown.NonRetrievalBytes
-						}
+			if localMediaProvider != nil {
+				if localMediaSvc := localMediaProvider(); localMediaSvc != nil {
+					// When OMLXConfigured is true and a scraper is wired,
+					// Collector already performs a single caller-context-bound
+					// scrape; skip the redundant preliminary health probe.
+					if !sample.OMLXConfigured || scrapeEngineTelemetry == nil {
+						sample.OMLXRunning = localMediaSvc.OMLXRunningContext(ctx)
+					}
+					if arb, ok := localMediaSvc.ArbiterStatus(); ok {
+						sample.MultimodalBytes = arb.ActiveMultimodalBytes
+					}
+					onnxBreakdown := localMediaSvc.ONNXResidentMemoryBreakdown()
+					sample.ONNXRetrievalBytes = onnxBreakdown.RetrievalBytes
+					if onnxBreakdown.NonRetrievalBytes > 0 {
+						sample.MultimodalBytes += onnxBreakdown.NonRetrievalBytes
 					}
 				}
 			}
@@ -254,14 +309,6 @@ func newDaemonTelemetryCollector(
 		LocalModelsBaseDir:  localModelsBaseDir,
 	})
 	stopFn := func() {
-		if daemonProvider != nil {
-			if localDaemon := daemonProvider(); localDaemon != nil {
-				if ctrl := localDaemon.LocalAiControl(); ctrl != nil {
-					ctrl.CloseBenchmark()
-				}
-				localDaemon.CloseLocalHealth()
-			}
-		}
 		_ = collector.Close()
 	}
 	return collector, stopFn

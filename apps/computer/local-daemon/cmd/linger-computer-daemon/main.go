@@ -1081,6 +1081,7 @@ func run(args []string) (resultErr error) {
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
 		localMediaSvc.SetEngineTelemetryScraper(dynamicEngineScraper)
+		localMediaSvc.SetOMLXRunningProbeContext(omlxController.RunningContext)
 		localMediaSvc.SetOMLXController(omlxController.Running, omlxController.Control)
 	}
 	handleLocalModelUnloaded := func(modelID string) {

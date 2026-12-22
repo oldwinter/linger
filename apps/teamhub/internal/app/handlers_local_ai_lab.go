@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -910,15 +911,36 @@ func projectLocalMultimodalStatusView(
 			ExclusiveActive:       localAiBool(rawArbiter, "exclusive_active"),
 			QueuedWaiters:         localAiNonNegInt(rawArbiter, "queued_waiters"),
 		}
-		if _, exists := rawArbiter["pinned_resident_bytes"]; exists && rawArbiter["pinned_resident_bytes"] != nil {
-			v := localAiNonNegInt64(rawArbiter, "pinned_resident_bytes")
-			arb.PinnedResidentBytes = &v
-		}
-		if basisRaw := localAiOptString(rawArbiter, "pinned_resident_basis", 32); basisRaw != nil {
-			basis := httpapi.LocalMultimodalArbiterStatusPinnedResidentBasis(*basisRaw)
-			if basis.Valid() {
-				arb.PinnedResidentBasis = &basis
+		rawBasis, hasBasis := rawArbiter["pinned_resident_basis"]
+		rawBytes, hasBytes := rawArbiter["pinned_resident_bytes"]
+		unavailableBasis := httpapi.LocalMultimodalArbiterPinnedResidentBasisUnavailable
+		basisInvalid := false
+		if hasBasis {
+			if s, ok := rawBasis.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				basis := httpapi.LocalMultimodalArbiterStatusPinnedResidentBasis(trimmed)
+				if trimmed != "" && basis.Valid() {
+					arb.PinnedResidentBasis = &basis
+				} else {
+					basisInvalid = true
+				}
+			} else {
+				basisInvalid = true
 			}
+		}
+		bytesInvalid := false
+		if hasBytes {
+			if v, ok := localAiStrictNonNegInt64(rawBytes); ok {
+				arb.PinnedResidentBytes = &v
+			} else {
+				bytesInvalid = true
+			}
+		}
+		if basisInvalid || bytesInvalid {
+			arb.PinnedResidentBasis = &unavailableBasis
+			arb.PinnedResidentBytes = nil
+		} else if arb.PinnedResidentBasis != nil && *arb.PinnedResidentBasis == unavailableBasis {
+			arb.PinnedResidentBytes = nil
 		}
 		if models := localAiOptStringSlice(rawArbiter, "pinned_active_models", 16, 128); models != nil {
 			arb.PinnedActiveModels = models
@@ -1204,6 +1226,44 @@ func localAiTrimmedString(m map[string]any, key string, maxLen int) string {
 func localAiBool(m map[string]any, key string) bool {
 	v, _ := m[key].(bool)
 	return v
+}
+
+func localAiStrictNonNegInt64(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(math.MaxInt64) || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int64(v), true
+	case int64:
+		if v < 0 {
+			return 0, false
+		}
+		return v, true
+	case int:
+		if v < 0 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			if n < 0 {
+				return 0, false
+			}
+			return n, true
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= float64(math.MaxInt64) && math.Trunc(f) == f {
+			return int64(f), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
 }
 
 func localAiNonNegInt64(m map[string]any, key string) int64 {

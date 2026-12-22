@@ -238,10 +238,21 @@ export function computeUnifiedMultimodalBudget(
     retrievalFootprint.kind === "estimated_resident";
   const pinnedBytes = retrievalActive ? retrievalFootprint.residentBytes : 0;
   const plannedPinnedBytes = retrievalFootprint.reservedBytes;
-  // MemoryArbiter.admitWithSlot always reserves static pinned_bytes during
-  // coexistence/soft-yield admission even when live retrieval residency is 0;
-  // use static reserve for capacity planning while keeping live bytes for usage.
-  const planningPinnedBytes = Math.max(plannedPinnedBytes, pinnedBytes);
+  const rawArbiterPinnedBytes = liveArbiter?.pinned_bytes;
+  const validatedArbiterPinnedBytes =
+    typeof rawArbiterPinnedBytes === "number" &&
+    Number.isFinite(rawArbiterPinnedBytes) &&
+    rawArbiterPinnedBytes >= 0
+      ? rawArbiterPinnedBytes
+      : null;
+  // MemoryArbiter admission evaluates coexistence/soft-yield/exclusive lease
+  // strictly against its static pinned_bytes reserve (including explicit 0),
+  // falling back to configured reserve only when pinned_bytes is absent.
+  // Live resident retrieval bytes remain strictly for current usage display.
+  const planningPinnedBytes =
+    validatedArbiterPinnedBytes !== null
+      ? validatedArbiterPinnedBytes
+      : plannedPinnedBytes;
 
   const loadedModels = models.filter(
     (entry) => entry?.model?.state === "loaded",

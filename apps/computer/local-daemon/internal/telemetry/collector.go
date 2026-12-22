@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	mm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -35,6 +36,7 @@ const (
 type CompanionMemorySample struct {
 	PinnedRetrievalBytes  uint64
 	PinnedRetrievalSource string
+	ONNXRetrievalBytes    uint64
 	MultimodalBytes       uint64
 	VoiceVRAMBytes        uint64
 	VoiceRAMBytes         uint64
@@ -62,6 +64,10 @@ type Options struct {
 	// SnapshotCompanionMemory returns reconciled companion memory footprints
 	// (arbiter pinned retrieval, active multimodal leases, local STT/TTS).
 	SnapshotCompanionMemory func() CompanionMemorySample
+	// SnapshotCompanionMemoryContext is the caller-context-aware counterpart of
+	// SnapshotCompanionMemory; when set it takes precedence so companion probes
+	// honor caller deadlines.
+	SnapshotCompanionMemoryContext func(ctx context.Context) CompanionMemorySample
 	// SnapshotVoiceFallbacks returns current local STT/TTS runtime fallback states
 	// so device_fallback transitions are captured in the structured incident ring.
 	SnapshotVoiceFallbacks func() []VoiceFallbackState
@@ -126,25 +132,26 @@ type metricsObservation struct {
 
 // Collector samples rootless host hardware and live local LLM inference metrics.
 type Collector struct {
-	snapshotLocalModels     func() *wire.LocalModelsSnapshot
-	scrapeEngineTelemetry   EngineTelemetryScraper
-	snapshotCompanionMemory func() CompanionMemorySample
-	snapshotVoiceFallbacks  func() []VoiceFallbackState
-	localModelsStateDir     string
-	localModelsBaseDir      string
-	diskPath                string
-	tracker                 *Tracker
-	history                 *HistoryRing
-	historyMinInterval      time.Duration
-	events                  *EventRing
-	perfRollup              *PerfRollupStore
-	ownsPerfRollup          bool
-	now                     func() time.Time
-	httpClient              *http.Client
-	ownsHTTPClient          bool
-	apiKeys                 *loopbackAPIKeyCache
-	host                    *hostSampler
-	sampleCacheTTL          time.Duration
+	snapshotLocalModels            func() *wire.LocalModelsSnapshot
+	scrapeEngineTelemetry          EngineTelemetryScraper
+	snapshotCompanionMemory        func() CompanionMemorySample
+	snapshotCompanionMemoryContext func(ctx context.Context) CompanionMemorySample
+	snapshotVoiceFallbacks         func() []VoiceFallbackState
+	localModelsStateDir            string
+	localModelsBaseDir             string
+	diskPath                       string
+	tracker                        *Tracker
+	history                        *HistoryRing
+	historyMinInterval             time.Duration
+	events                         *EventRing
+	perfRollup                     *PerfRollupStore
+	ownsPerfRollup                 bool
+	now                            func() time.Time
+	httpClient                     *http.Client
+	ownsHTTPClient                 bool
+	apiKeys                        *loopbackAPIKeyCache
+	host                           *hostSampler
+	sampleCacheTTL                 time.Duration
 
 	mu                    sync.Mutex
 	cachedSnapshot        *wire.SystemTelemetrySnapshot
@@ -213,32 +220,33 @@ func NewCollector(options Options) *Collector {
 		}
 	}
 	c := &Collector{
-		snapshotLocalModels:     options.SnapshotLocalModels,
-		scrapeEngineTelemetry:   options.ScrapeEngineTelemetry,
-		snapshotCompanionMemory: options.SnapshotCompanionMemory,
-		snapshotVoiceFallbacks:  options.SnapshotVoiceFallbacks,
-		localModelsStateDir:     strings.TrimSpace(options.LocalModelsStateDir),
-		localModelsBaseDir:      strings.TrimSpace(options.LocalModelsBaseDir),
-		diskPath:                strings.TrimSpace(options.DiskPath),
-		tracker:                 tracker,
-		history:                 NewHistoryRing(options.HistoryCapacity),
-		historyMinInterval:      histMin,
-		events:                  NewEventRing(options.EventCapacity, now),
-		perfRollup:              rollupStore,
-		ownsPerfRollup:          ownsRollup,
-		now:                     now,
-		httpClient:              client,
-		ownsHTTPClient:          ownsHTTPClient,
-		apiKeys:                 newLoopbackAPIKeyCache(),
-		host:                    newHostSampler(),
-		sampleCacheTTL:          ttl,
-		prevMetrics:             make(map[string]metricsObservation),
-		llamaAuthBackoff:        make(map[string]llamaAuthBackoffEntry),
-		omlxClients:             make(map[string]*omlxClient),
-		prevOMLXStalled:         make(map[string]bool),
-		prevModelOOMRetries:     make(map[string]uint64),
-		prevModelForced:         make(map[string]bool),
-		prevVoiceFallbacks:      make(map[string]string),
+		snapshotLocalModels:            options.SnapshotLocalModels,
+		scrapeEngineTelemetry:          options.ScrapeEngineTelemetry,
+		snapshotCompanionMemory:        options.SnapshotCompanionMemory,
+		snapshotCompanionMemoryContext: options.SnapshotCompanionMemoryContext,
+		snapshotVoiceFallbacks:         options.SnapshotVoiceFallbacks,
+		localModelsStateDir:            strings.TrimSpace(options.LocalModelsStateDir),
+		localModelsBaseDir:             strings.TrimSpace(options.LocalModelsBaseDir),
+		diskPath:                       strings.TrimSpace(options.DiskPath),
+		tracker:                        tracker,
+		history:                        NewHistoryRing(options.HistoryCapacity),
+		historyMinInterval:             histMin,
+		events:                         NewEventRing(options.EventCapacity, now),
+		perfRollup:                     rollupStore,
+		ownsPerfRollup:                 ownsRollup,
+		now:                            now,
+		httpClient:                     client,
+		ownsHTTPClient:                 ownsHTTPClient,
+		apiKeys:                        newLoopbackAPIKeyCache(),
+		host:                           newHostSampler(),
+		sampleCacheTTL:                 ttl,
+		prevMetrics:                    make(map[string]metricsObservation),
+		llamaAuthBackoff:               make(map[string]llamaAuthBackoffEntry),
+		omlxClients:                    make(map[string]*omlxClient),
+		prevOMLXStalled:                make(map[string]bool),
+		prevModelOOMRetries:            make(map[string]uint64),
+		prevModelForced:                make(map[string]bool),
+		prevVoiceFallbacks:             make(map[string]string),
 	}
 	if rollupStore != nil {
 		tracker.SetOnRequestCompleted(func(metric CompletedRequestMetric) {
@@ -393,27 +401,37 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 		rawHost = c.host.sample(ctx, c.effectiveDiskPath(), now)
 	}()
 	modelCacheBytes = c.modelCacheBytes(now)
-	if c.snapshotCompanionMemory != nil {
+	switch {
+	case c.snapshotCompanionMemoryContext != nil:
+		companion = c.snapshotCompanionMemoryContext(ctx)
+	case c.snapshotCompanionMemory != nil:
 		companion = c.snapshotCompanionMemory()
 	}
-	var (
-		omlxRetrievalBytes       uint64
-		omlxRetrievalSource      string
-		omlxRetrievalUnavailable bool
-	)
-	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable = c.sampleInferenceWithRetrieval(ctx, library, trackerSummary, companion.OMLXRunning, companion.OMLXConfigured, now)
-	if omlxRetrievalUnavailable {
-		if companion.PinnedRetrievalBytes == 0 {
-			companion.PinnedRetrievalSource = "unavailable"
+	var omlxObs mm.OMLXRetrievalObservation
+	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, omlxObs = c.sampleInferenceWithRetrieval(ctx, library, trackerSummary, companion.OMLXRunning, companion.OMLXConfigured, now)
+	reconciled := mm.ReconcilePinnedRetrieval(omlxObs, mm.ONNXResidentMemoryBreakdown{
+		RetrievalBytes: companion.ONNXRetrievalBytes,
+	})
+	if reconciled.Basis == mm.PinnedResidentBasisUnavailable {
+		// Move pending ONNX retrieval bytes (and any pre-populated partial
+		// retrieval subtotal) back into MultimodalBytes once so Hardware Monitor
+		// never double-counts or presents a partial ONNX subtotal as complete retrieval.
+		companion.MultimodalBytes += reconciled.ONNXUnclaimedBytes + companion.PinnedRetrievalBytes
+		companion.PinnedRetrievalBytes = 0
+		companion.PinnedRetrievalSource = mm.PinnedResidentBasisUnavailable
+	} else {
+		var reconciledBytes uint64
+		if reconciled.ResidentBytes != nil {
+			reconciledBytes = *reconciled.ResidentBytes
 		}
-	} else if omlxRetrievalBytes > 0 {
-		if companion.PinnedRetrievalBytes == 0 {
-			companion.PinnedRetrievalBytes = omlxRetrievalBytes
-			companion.PinnedRetrievalSource = omlxRetrievalSource
-		} else {
-			companion.PinnedRetrievalBytes += omlxRetrievalBytes
-			if companion.PinnedRetrievalSource != "measured" || omlxRetrievalSource != "measured" {
-				companion.PinnedRetrievalSource = "estimated"
+		switch {
+		case reconciledBytes > 0 && companion.PinnedRetrievalBytes == 0:
+			companion.PinnedRetrievalBytes = reconciledBytes
+			companion.PinnedRetrievalSource = reconciled.Basis
+		case reconciledBytes > 0 && companion.PinnedRetrievalBytes > 0:
+			companion.PinnedRetrievalBytes += reconciledBytes
+			if companion.PinnedRetrievalSource != mm.PinnedResidentBasisMeasured || reconciled.Basis != mm.PinnedResidentBasisMeasured {
+				companion.PinnedRetrievalSource = mm.PinnedResidentBasisEstimated
 			}
 		}
 	}
@@ -1008,7 +1026,7 @@ func (c *Collector) sampleInference(
 	tracker TrackerSummary,
 	now time.Time,
 ) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes uint64) {
-	inf, weightsBytes, kvBytes, computeBytes, _, _, _ = c.sampleInferenceWithRetrieval(ctx, library, tracker, false, false, now)
+	inf, weightsBytes, kvBytes, computeBytes, _ = c.sampleInferenceWithRetrieval(ctx, library, tracker, false, false, now)
 	return inf, weightsBytes, kvBytes, computeBytes
 }
 
@@ -1019,7 +1037,7 @@ func (c *Collector) sampleInferenceWithRetrieval(
 	omlxRunning bool,
 	omlxConfigured bool,
 	now time.Time,
-) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes uint64, omlxRetrievalSource string, omlxRetrievalUnavailable bool) {
+) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes uint64, omlxObs mm.OMLXRetrievalObservation) {
 	inf = wire.SystemTelemetryInference{
 		TtftLiveMs:          tracker.TTFTLiveMs,
 		TtftP50Ms:           tracker.TTFTP50Ms,
@@ -1054,29 +1072,18 @@ func (c *Collector) sampleInferenceWithRetrieval(
 		}
 		cancel()
 	}
-	if scrapeFailed {
-		omlxRetrievalUnavailable = true
-	} else if engineSnap != nil && engineSnap.OMLX != nil {
-		switch {
-		case engineSnap.OMLX.Running && engineSnap.OMLX.Healthy && engineSnap.OMLX.RetrievalTelemetryKnown:
-			if engineSnap.OMLX.LoadedRetrievalBytes > 0 {
-				omlxRetrievalBytes = engineSnap.OMLX.LoadedRetrievalBytes
-				if engineSnap.OMLX.LoadedRetrievalMeasured {
-					omlxRetrievalSource = "measured"
-				} else {
-					omlxRetrievalSource = "estimated"
-				}
-			}
-		case engineSnap.OMLX.Configured && !engineSnap.OMLX.Running && engineSnap.OMLX.Reason == "unreachable":
-			// Confirmed stopped (connection refused) -> 0 bytes, not unavailable.
-		default:
-			omlxRetrievalUnavailable = true
-		}
-	} else if omlxRunning {
-		omlxRetrievalUnavailable = true
+	switch {
+	case scrapeFailed:
+		omlxObs = mm.OMLXRetrievalObservation{Known: false}
+	case engineSnap != nil && engineSnap.OMLX != nil:
+		omlxObs = mm.ObserveOMLXRetrievalFromStatus(engineSnap.OMLX)
+	case omlxRunning:
+		omlxObs = mm.OMLXRetrievalObservation{Known: false}
+	default:
+		omlxObs = mm.OMLXRetrievalObservation{Known: true, Bytes: 0, Measured: true}
 	}
 	if library == nil || !library.Available {
-		return inf, 0, 0, 0, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable
+		return inf, 0, 0, 0, omlxObs
 	}
 
 	var aggPrefillTokS, aggDecodeTokS float64
@@ -1475,7 +1482,7 @@ func (c *Collector) sampleInferenceWithRetrieval(
 			inf.PrefixCacheHitRatePct = &hit
 		}
 	}
-	return inf, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable
+	return inf, weightsBytes, kvBytes, computeBytes, omlxObs
 }
 
 func llamaAuthTargetKey(modelID, baseURL string) string {

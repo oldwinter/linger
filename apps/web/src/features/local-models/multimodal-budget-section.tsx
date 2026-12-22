@@ -187,6 +187,22 @@ function simpleEngineLabel(
   }
 }
 
+function simpleEngineInstallPhaseText(
+  phase: string | null | undefined,
+  t: Translate,
+): string {
+  switch ((phase ?? "").trim().toLowerCase()) {
+    case "venv":
+      return t(m.multimodalSimpleEnginePhasePreparing);
+    case "install":
+      return t(m.multimodalSimpleEnginePhaseInstalling);
+    case "verify":
+      return t(m.multimodalSimpleEnginePhaseVerifying);
+    default:
+      return t(m.multimodalSimpleEnginePhaseGeneric);
+  }
+}
+
 function EngineControlBar({
   canMutate,
   engine,
@@ -330,14 +346,20 @@ function EngineControlBar({
         ) : null}
       </div>
 
-      {engine.state === "installing" && engine.job?.message ? (
+      {engine.state === "installing" &&
+      (isSimpleMode ? Boolean(engine.job) : Boolean(engine.job?.message)) ? (
         <p className="mt-1 text-[11px] text-muted-foreground">
-          {engine.job.message}
+          {isSimpleMode
+            ? simpleEngineInstallPhaseText(engine.job?.phase, t)
+            : engine.job?.message}
         </p>
       ) : null}
-      {engine.state === "failed" && engine.error?.message ? (
+      {engine.state === "failed" &&
+      (isSimpleMode || Boolean(engine.error?.message)) ? (
         <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
-          {engine.error.message}
+          {isSimpleMode
+            ? t(m.multimodalSimpleEngineFailedNote)
+            : engine.error?.message}
         </p>
       ) : null}
     </div>
@@ -565,9 +587,12 @@ function ModelControlRow({
         </div>
       ) : null}
 
-      {model.state === "failed" && model.error?.message ? (
+      {model.state === "failed" &&
+      (isSimpleMode || Boolean(model.error?.message)) ? (
         <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
-          {model.error.message}
+          {isSimpleMode
+            ? t(m.multimodalSimpleModelFailedNote)
+            : model.error?.message}
         </p>
       ) : null}
     </li>

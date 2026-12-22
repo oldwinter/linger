@@ -265,4 +265,107 @@ describe("resolvePinnedRetrievalFootprint", () => {
       source: "component_pool",
     });
   });
+
+  it("rejects explicit null/invalid basis or negative bytes without triggering legacy catalog fallback, while preserving explicit zero and true absent fields", () => {
+    const withCatalogRunning = (
+      arbiterOverrides: Record<string, unknown>,
+    ): LocalMultimodalStatusView =>
+      baseLiveStatus({
+        arbiter: {
+          ...baseLiveStatus().arbiter!,
+          ...(arbiterOverrides as Partial<
+            NonNullable<LocalMultimodalStatusView["arbiter"]>
+          >),
+        },
+        engines: [
+          {
+            can_install: false,
+            can_uninstall: true,
+            id: "omlx",
+            installed: true,
+            modality: "retrieval",
+            name: "oMLX",
+            origin: "managed",
+            running: true,
+            state: "installed",
+            supports_service_control: true,
+          },
+        ],
+        management_available: true,
+        models: [
+          {
+            can_download: false,
+            can_remove: true,
+            disk_bytes: 680_000_000,
+            engine: "omlx",
+            estimated_disk_bytes: 680_000_000,
+            estimated_peak_bytes: 750_000_000,
+            id: "qwen3-embedding-0.6b",
+            installed: true,
+            license: "Apache-2.0",
+            modality: "retrieval",
+            name: "Qwen3-Embedding-0.6B",
+            origin: "managed",
+            quantization: "8-bit MLX",
+            repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+            requires_exclusive_lease: false,
+            resident: true,
+            role: "embedding",
+            state: "installed",
+            supports_edit: false,
+          },
+        ],
+      });
+
+    // Explicit null basis -> telemetry_unavailable (must NOT fall back to 750 MB catalog estimate).
+    expect(
+      resolvePinnedRetrievalFootprint({
+        liveStatus: withCatalogRunning({ pinned_resident_basis: null }),
+      }).kind,
+    ).toBe("telemetry_unavailable");
+
+    // Invalid string basis -> telemetry_unavailable.
+    expect(
+      resolvePinnedRetrievalFootprint({
+        liveStatus: withCatalogRunning({
+          pinned_resident_basis: "bogus",
+          pinned_resident_bytes: 750_000_000,
+        }),
+      }).kind,
+    ).toBe("telemetry_unavailable");
+
+    // Negative measured bytes (with or without basis) -> telemetry_unavailable (NEVER inactive 0).
+    expect(
+      resolvePinnedRetrievalFootprint({
+        liveStatus: withCatalogRunning({
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: -10,
+        }),
+      }).kind,
+    ).toBe("telemetry_unavailable");
+    expect(
+      resolvePinnedRetrievalFootprint({
+        liveStatus: withCatalogRunning({ pinned_resident_bytes: -10 }),
+      }).kind,
+    ).toBe("telemetry_unavailable");
+
+    // Explicit 0 bytes with measured basis -> inactive 0 GB.
+    expect(
+      resolvePinnedRetrievalFootprint({
+        liveStatus: withCatalogRunning({
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 0,
+        }),
+      }).kind,
+    ).toBe("inactive");
+
+    // True absent fields on legacy daemon -> catalog fallback estimate (750 MB).
+    const legacyCatalog = resolvePinnedRetrievalFootprint({
+      liveStatus: withCatalogRunning({}),
+    });
+    expect(legacyCatalog.kind).toBe("estimated_resident");
+    if (legacyCatalog.kind === "estimated_resident") {
+      expect(legacyCatalog.residentBytes).toBe(750_000_000);
+    }
+  });
 });

@@ -1497,12 +1497,15 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     });
     expect(await screen.findByText("Pinned Retrieval (Reserve)")).toBeVisible();
 
-    // Unavailable telemetry omits fake segment and shows explicit unavailable notice.
+    // Unavailable telemetry (including mixed ONNX embedding + OCR when oMLX is unavailable)
+    // keeps full ONNX in multimodal, omits fake retrieval segment, sets data-pinned-retrieval-source="unavailable",
+    // and shows explicit unavailable notice.
     const unavailableSnap = umaSnapshot();
     unavailableSnap.hardware = {
       ...unavailableSnap.hardware,
       memory: {
         ...unavailableSnap.hardware.memory,
+        multimodal_bytes: 1_286_870_912,
         pinned_retrieval_bytes: null,
         pinned_retrieval_source: "unavailable",
       },
@@ -1516,10 +1519,14 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       );
     });
     expect(
+      container.querySelector('[data-pinned-retrieval-source="unavailable"]'),
+    ).not.toBeNull();
+    expect(
       container.querySelector('[data-pinned-retrieval-unavailable=""]'),
     ).toBeVisible();
     expect(
       screen.getByText(/Retrieval memory telemetry is currently unavailable/i),
     ).toBeVisible();
+    expect(screen.queryByText(/Pinned Retrieval \(/)).toBeNull();
   });
 });

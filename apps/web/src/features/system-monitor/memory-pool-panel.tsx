@@ -131,7 +131,7 @@ function buildMemorySegments(
   }
 
   const segments: MemorySegment[] = [];
-  if (pinnedBytes > 0) {
+  if (pinnedBytes > 0 && pinnedSource !== "unavailable") {
     const pinnedMeta =
       pinnedSource === "measured"
         ? {
@@ -327,9 +327,11 @@ export function MemoryPoolPanel({
       : null;
 
   const pinnedRetrievalState =
-    (memory.pinned_retrieval_bytes ?? 0) > 0
-      ? (memory.pinned_retrieval_source ?? "reserved")
-      : "none";
+    memory.pinned_retrieval_source === "unavailable"
+      ? "unavailable"
+      : (memory.pinned_retrieval_bytes ?? 0) > 0
+        ? (memory.pinned_retrieval_source ?? "reserved")
+        : "none";
 
   return (
     <section
@@ -402,7 +404,6 @@ export function MemoryPoolPanel({
       />
 
       {mode !== "discrete" &&
-      (memory.pinned_retrieval_bytes ?? 0) === 0 &&
       memory.pinned_retrieval_source === "unavailable" ? (
         <p
           className="mt-2 text-xs text-muted-foreground"

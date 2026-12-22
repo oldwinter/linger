@@ -777,4 +777,69 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 			t.Fatalf("expected timeout status (not confirmed stopped), got %+v", st)
 		}
 	})
+
+	t.Run("truncated_health_eof_never_becomes_confirmed_stopped", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					buf := make([]byte, 1024)
+					_, _ = c.Read(buf)
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{"))
+				}(conn)
+			}
+		}()
+
+		st, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: "http://" + ln.Addr().String()})
+		if st.Healthy || st.RetrievalTelemetryKnown || st.Reason == OMLXHealthReasonUnreachable || !st.Running {
+			t.Fatalf("expected truncated /health EOF to stay unavailable (not confirmed stopped), got %+v", st)
+		}
+		if st.Reason != "read_error" {
+			t.Fatalf("expected reason=read_error for truncated /health body, got %q", st.Reason)
+		}
+	})
+
+	t.Run("unnamed_loaded_retrieval_row_forces_unavailable_and_retains_valid_ids", func(t *testing.T) {
+		var statusBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models/status":
+				_, _ = w.Write([]byte(statusBody))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		// Single unnamed loaded embedding row -> must NOT collapse to measured 0.
+		statusBody = `{"models":[{"model_type":"embedding","loaded":true,"memory_bytes":750000000}]}`
+		st, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unnamed loaded embedding row to force unavailable (not measured 0), got %+v", st)
+		}
+
+		// Unnamed active row alongside valid loaded reranker -> unavailable, while retaining valid model ID.
+		statusBody = `{"models":[
+			{"model_type":"embedding","loaded":true,"memory_bytes":750000000},
+			{"id":"qwen3-reranker-0.6b","model_type":"reranker","loaded":true,"memory_bytes":645864371}
+		]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 {
+			t.Fatalf("expected mixed unnamed + valid rows to force unavailable, got %+v", st)
+		}
+		if len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "qwen3-reranker-0.6b" {
+			t.Fatalf("expected valid loaded retrieval model ID to be retained, got %+v", st.LoadedRetrievalModels)
+		}
+	})
 }

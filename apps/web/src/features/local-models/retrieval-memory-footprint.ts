@@ -319,6 +319,32 @@ export function resolvePinnedRetrievalFootprint({
   const normalizedBasis = liveArbiter
     ? normalizePinnedResidentBasis(liveArbiter.pinned_resident_basis)
     : undefined;
+  const hasExplicitResidentBytes =
+    liveArbiter !== undefined &&
+    Object.prototype.hasOwnProperty.call(
+      liveArbiter,
+      "pinned_resident_bytes",
+    ) &&
+    liveArbiter.pinned_resident_bytes !== undefined;
+  if (
+    liveArbiter &&
+    normalizedBasis === undefined &&
+    hasExplicitResidentBytes
+  ) {
+    const parsedBytes = normalizeNonNegativeFiniteBytes(
+      liveArbiter.pinned_resident_bytes,
+    );
+    if (parsedBytes === null) {
+      const activeModels = normalizeModelIds(liveArbiter.pinned_active_models);
+      return {
+        ...(activeModels.length > 0 ? { activeModels } : {}),
+        kind: "telemetry_unavailable",
+        onnxOverlapBytes: 0,
+        reservedBytes,
+        residentBytes: null,
+      };
+    }
+  }
   if (liveArbiter && normalizedBasis !== undefined) {
     const activeModels = normalizeModelIds(liveArbiter.pinned_active_models);
     if (normalizedBasis === "invalid") {

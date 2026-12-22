@@ -1075,12 +1075,12 @@ func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
 			Reason:     localmodels.OMLXHealthReasonUnreachable,
 		},
 	}
-	resBytes, resBasis, resModels, overlap := svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
-	if resBytes == nil || *resBytes != onnxEmbedBytes || resBasis != multimodal.PinnedResidentBasisEstimated || overlap != onnxEmbedBytes {
-		t.Fatalf("ONNX-only reconciliation mismatch: bytes=%v basis=%q overlap=%d", resBytes, resBasis, overlap)
+	rec, _, _ := svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes == nil || *rec.ResidentBytes != onnxEmbedBytes || rec.Basis != multimodal.PinnedResidentBasisEstimated || rec.ONNXOverlapBytes != onnxEmbedBytes || rec.ONNXUnclaimedBytes != 0 {
+		t.Fatalf("ONNX-only reconciliation mismatch: %+v", rec)
 	}
-	if len(resModels) != 1 || resModels[0] != multimodal.ONNXModelEmbeddingID {
-		t.Fatalf("unexpected ONNX-only models: %+v", resModels)
+	if len(rec.ActiveModels) != 1 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID {
+		t.Fatalf("unexpected ONNX-only models: %+v", rec.ActiveModels)
 	}
 
 	// 7b. Mixed oMLX reranker (measured) + ONNX embedding (estimated) -> combined estimated + explicit overlap.
@@ -1097,12 +1097,46 @@ func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
 			LoadedRetrievalModels:   []string{"qwen3-reranker-0.6b"},
 		},
 	}
-	resBytes, resBasis, resModels, overlap = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
 	wantCombined := omlxRerankBytes + onnxEmbedBytes
-	if resBytes == nil || *resBytes != wantCombined || resBasis != multimodal.PinnedResidentBasisEstimated || overlap != onnxEmbedBytes {
-		t.Fatalf("mixed reconciliation mismatch: bytes=%v want=%d basis=%q overlap=%d", resBytes, wantCombined, resBasis, overlap)
+	if rec.ResidentBytes == nil || *rec.ResidentBytes != wantCombined || rec.Basis != multimodal.PinnedResidentBasisEstimated || rec.ONNXOverlapBytes != onnxEmbedBytes || rec.ONNXUnclaimedBytes != 0 {
+		t.Fatalf("mixed reconciliation mismatch: %+v want=%d", rec, wantCombined)
 	}
-	if len(resModels) != 2 || resModels[0] != multimodal.ONNXModelEmbeddingID || resModels[1] != "qwen3-reranker-0.6b" {
-		t.Fatalf("unexpected mixed active models: %+v", resModels)
+	if len(rec.ActiveModels) != 2 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID || rec.ActiveModels[1] != "qwen3-reranker-0.6b" {
+		t.Fatalf("unexpected mixed active models: %+v", rec.ActiveModels)
+	}
+
+	// 7c. Mixed ONNX embedding + OCR with unsized loaded oMLX reranker -> unavailable,
+	// zero overlap deducted (full ONNX kept in ONNX bucket) and valid model IDs retained.
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: true,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured:              true,
+			Running:                 true,
+			Healthy:                 true,
+			RetrievalTelemetryKnown: false,
+			LoadedRetrievalModels:   []string{"qwen3-reranker-0.6b"},
+		},
+	}
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes != nil || rec.Basis != multimodal.PinnedResidentBasisUnavailable || rec.ONNXOverlapBytes != 0 || rec.ONNXUnclaimedBytes != onnxEmbedBytes {
+		t.Fatalf("mixedNoSize reconciliation mismatch: %+v", rec)
+	}
+	if len(rec.ActiveModels) != 2 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID || rec.ActiveModels[1] != "qwen3-reranker-0.6b" {
+		t.Fatalf("unexpected mixedNoSize active models: %+v", rec.ActiveModels)
+	}
+
+	// 7d. Truncated /health EOF (read_error) -> unavailable, NEVER measured 0.
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured: true,
+			Running:    true,
+			Healthy:    false,
+			Reason:     "read_error",
+		},
+	}
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes != nil || rec.Basis != multimodal.PinnedResidentBasisUnavailable || rec.ONNXOverlapBytes != 0 || rec.ONNXUnclaimedBytes != onnxEmbedBytes {
+		t.Fatalf("read_error reconciliation mismatch: %+v", rec)
 	}
 }

@@ -94,27 +94,28 @@ type cachedLocalMediaArtifact struct {
 
 // LocalMediaOptions configures LocalMediaService and its loopback HTTP gateway.
 type LocalMediaOptions struct {
-	Arbiter                *multimodal.MemoryArbiter
-	MFlux                  *multimodal.MFluxAdapter
-	WanVideo               *multimodal.WanVideoAdapter
-	ONNX                   *multimodal.ONNXAdapter
-	Manager                *multimodal.Manager
-	ExtraPathDirs          []string
-	StateDirectory         string
-	ComputerID             string
-	BaseDirectory          string
-	ToolsDirectory         string
-	PythonPath             string
-	PythonResolver         func() string
-	OMLXRunningProbe       func() bool
-	OnOMLXControl          func(ctx context.Context, action string) error
-	EngineTelemetryScraper func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
-	ListenAddress          string
-	BearerToken            string
-	MaxCachedBytes         int
-	MaxPendingVideoJobs    int
-	ArtifactTTL            time.Duration
-	Now                    func() time.Time
+	Arbiter                 *multimodal.MemoryArbiter
+	MFlux                   *multimodal.MFluxAdapter
+	WanVideo                *multimodal.WanVideoAdapter
+	ONNX                    *multimodal.ONNXAdapter
+	Manager                 *multimodal.Manager
+	ExtraPathDirs           []string
+	StateDirectory          string
+	ComputerID              string
+	BaseDirectory           string
+	ToolsDirectory          string
+	PythonPath              string
+	PythonResolver          func() string
+	OMLXRunningProbe        func() bool
+	OMLXRunningProbeContext func(ctx context.Context) bool
+	OnOMLXControl           func(ctx context.Context, action string) error
+	EngineTelemetryScraper  func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
+	ListenAddress           string
+	BearerToken             string
+	MaxCachedBytes          int
+	MaxPendingVideoJobs     int
+	ArtifactTTL             time.Duration
+	Now                     func() time.Time
 }
 
 // LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
@@ -128,6 +129,7 @@ type LocalMediaService struct {
 	onnx                   *multimodal.ONNXAdapter
 	manager                *multimodal.Manager
 	omlxRunningProbe       func() bool
+	omlxRunningProbeCtx    func(ctx context.Context) bool
 	onOMLXControl          func(ctx context.Context, action string) error
 	engineTelemetryScraper func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
 	audioMemoryProbe       func() (uint64, []string)
@@ -193,7 +195,6 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			PythonPath:           opts.PythonPath,
 			PythonResolver:       opts.PythonResolver,
 			ExtraPathDirs:        extraPathDirs,
-			OMLXRunningProbe:     opts.OMLXRunningProbe,
 			OnOMLXServiceControl: opts.OnOMLXControl,
 		})
 		if mgrErr != nil {
@@ -295,6 +296,7 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		onnx:                   onnxAdapter,
 		manager:                manager,
 		omlxRunningProbe:       opts.OMLXRunningProbe,
+		omlxRunningProbeCtx:    opts.OMLXRunningProbeContext,
 		onOMLXControl:          opts.OnOMLXControl,
 		engineTelemetryScraper: opts.EngineTelemetryScraper,
 		stateDirectory:         strings.TrimSpace(opts.StateDirectory),
@@ -472,12 +474,11 @@ func (s *LocalMediaService) SyncONNXRetrievalFallback() {
 
 	s.mu.Lock()
 	closed := s.closed
-	omlxProbe := s.omlxRunningProbe
 	s.mu.Unlock()
 	if closed {
 		return
 	}
-	omlxActive := omlxProbe != nil && omlxProbe()
+	omlxActive := s.OMLXRunningContext(s.serviceCtx)
 	localModelsStateDir := filepath.Join(filepath.Clean(s.stateDirectory), "local-models")
 
 	st := s.onnx.Status()
@@ -498,7 +499,7 @@ func (s *LocalMediaService) SyncONNXRetrievalFallback() {
 		EmbeddingModel:  st.EmbeddingModel,
 		RerankModel:     st.RerankModel,
 		OMLXActive:      omlxActive,
-		OMLXActiveProbe: omlxProbe,
+		OMLXActiveProbe: func() bool { return s.OMLXRunningContext(s.serviceCtx) },
 		OwnerID:         s.onnxInstanceID,
 		Now:             s.now,
 	}); err != nil {
@@ -538,6 +539,18 @@ func (s *LocalMediaService) SetOMLXController(
 	s.onOMLXControl = controlFn
 	s.mu.Unlock()
 	s.SyncONNXRetrievalFallback()
+}
+
+// SetOMLXRunningProbeContext wires a caller-context-aware oMLX running probe
+// so status and telemetry paths never outlive short caller deadlines on a
+// stalled loopback /health endpoint.
+func (s *LocalMediaService) SetOMLXRunningProbeContext(fn func(ctx context.Context) bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.omlxRunningProbeCtx = fn
+	s.mu.Unlock()
 }
 
 // SetEngineTelemetryScraper replaces the engine telemetry scraper used for live
@@ -582,12 +595,28 @@ func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
 // OMLXRunning reports whether the configured oMLX probe currently observes a
 // running oMLX engine instance.
 func (s *LocalMediaService) OMLXRunning() bool {
+	return s.OMLXRunningContext(context.Background())
+}
+
+// OMLXRunningContext reports whether the configured oMLX probe observes a
+// running oMLX engine instance while respecting ctx cancellation and deadlines.
+func (s *LocalMediaService) OMLXRunningContext(ctx context.Context) bool {
 	if s == nil {
 		return false
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	s.mu.Lock()
+	probeCtx := s.omlxRunningProbeCtx
 	probe := s.omlxRunningProbe
 	s.mu.Unlock()
+	if probeCtx != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return probeCtx(ctx)
+	}
 	if probe == nil {
 		return false
 	}
@@ -624,46 +653,16 @@ func (s *LocalMediaService) ONNXNonRetrievalResidentMemory() uint64 {
 
 const pinnedRetrievalProbeTimeout = 600 * time.Millisecond
 
-func mergeSortedUniqueStrings(lists ...[]string) []string {
-	total := 0
-	for _, list := range lists {
-		total += len(list)
-	}
-	if total == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, total)
-	out := make([]string, 0, total)
-	for _, list := range lists {
-		for _, item := range list {
-			trimmed := strings.TrimSpace(item)
-			if trimmed == "" {
-				continue
-			}
-			if _, ok := seen[trimmed]; ok {
-				continue
-			}
-			seen[trimmed] = struct{}{}
-			out = append(out, trimmed)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	slices.Sort(out)
-	return out
-}
-
 func (s *LocalMediaService) reconcilePinnedRetrievalResidency(
 	ctx context.Context,
 	mgrStatus *multimodal.ManagerStatus,
 	onnxBreakdown multimodal.ONNXResidentMemoryBreakdown,
-) (*uint64, string, []string, uint64) {
+) (multimodal.ReconciledPinnedRetrieval, *localmodels.EngineOMLXRuntimeStatus, bool) {
 	if s == nil {
-		return nil, multimodal.PinnedResidentBasisUnavailable, nil, 0
+		return multimodal.ReconcilePinnedRetrieval(multimodal.OMLXRetrievalObservation{Known: false}, onnxBreakdown), nil, false
 	}
 	s.mu.Lock()
-	omlxProbe := s.omlxRunningProbe
+	hasProbe := s.omlxRunningProbeCtx != nil || s.omlxRunningProbe != nil
 	scraper := s.engineTelemetryScraper
 	s.mu.Unlock()
 
@@ -686,12 +685,12 @@ func (s *LocalMediaService) reconcilePinnedRetrievalResidency(
 	}
 
 	var (
-		omlxKnown    bool
-		omlxBytes    uint64
-		omlxMeasured bool
-		omlxModels   []string
+		omlxObs       multimodal.OMLXRetrievalObservation
+		scrapedOMLX   *localmodels.EngineOMLXRuntimeStatus
+		scrapeInvoked bool
 	)
 	if scraper != nil {
+		scrapeInvoked = true
 		probeCtx := ctx
 		if probeCtx == nil {
 			probeCtx = context.Background()
@@ -699,76 +698,38 @@ func (s *LocalMediaService) reconcilePinnedRetrievalResidency(
 		boundedCtx, cancel := context.WithTimeout(probeCtx, pinnedRetrievalProbeTimeout)
 		snap, err := scraper(boundedCtx)
 		cancel()
+		if snap.OMLX != nil {
+			copied := *snap.OMLX
+			scrapedOMLX = &copied
+		}
 		switch {
 		case err != nil:
-			omlxKnown = false
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: false}
 		case snap.OMLX != nil:
-			omlxModels = slices.Clone(snap.OMLX.LoadedRetrievalModels)
-			switch {
-			case snap.OMLX.Running && snap.OMLX.Healthy && snap.OMLX.RetrievalTelemetryKnown:
-				omlxKnown = true
-				omlxBytes = snap.OMLX.LoadedRetrievalBytes
-				omlxMeasured = snap.OMLX.LoadedRetrievalMeasured
-			case snap.OMLX.Configured && !snap.OMLX.Running && snap.OMLX.Reason == localmodels.OMLXHealthReasonUnreachable:
-				omlxKnown = true
-				omlxBytes = 0
-				omlxMeasured = true
-			default:
-				omlxKnown = false
-			}
-		case omlxProbe != nil:
-			if !omlxProbe() {
-				omlxKnown = true
-				omlxBytes = 0
-				omlxMeasured = true
+			omlxObs = multimodal.ObserveOMLXRetrievalFromStatus(snap.OMLX)
+		case hasProbe:
+			if !s.OMLXRunningContext(probeCtx) {
+				omlxObs = multimodal.OMLXRetrievalObservation{Known: true, Bytes: 0, Measured: true}
 			} else {
-				omlxKnown = false
+				omlxObs = multimodal.OMLXRetrievalObservation{Known: false}
 			}
 		case hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0):
-			omlxKnown = true
-			omlxBytes = 0
-			omlxMeasured = true
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: true, Bytes: 0, Measured: true}
 		default:
-			omlxKnown = false
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: false}
 		}
 	} else {
 		switch {
-		case omlxProbe != nil && !omlxProbe():
-			omlxKnown = true
-			omlxBytes = 0
-			omlxMeasured = true
-		case omlxProbe == nil && hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0):
-			omlxKnown = true
-			omlxBytes = 0
-			omlxMeasured = true
+		case hasProbe && !s.OMLXRunningContext(ctx):
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: true, Bytes: 0, Measured: true}
+		case !hasProbe && hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0):
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: true, Bytes: 0, Measured: true}
 		default:
-			omlxKnown = false
+			omlxObs = multimodal.OMLXRetrievalObservation{Known: false}
 		}
 	}
 
-	combinedModels := mergeSortedUniqueStrings(omlxModels, onnxBreakdown.RetrievalModels)
-	if !omlxKnown {
-		// Leave ONNX retrieval overlap at 0 so Budget Card retains ONNX bytes in
-		// the ONNX segment instead of dropping them while combined retrieval is unavailable.
-		return nil, multimodal.PinnedResidentBasisUnavailable, combinedModels, 0
-	}
-
-	combinedBytes := omlxBytes + onnxBreakdown.RetrievalBytes
-	onnxOverlap := onnxBreakdown.RetrievalBytes
-	var basis string
-	switch {
-	case combinedBytes == 0:
-		basis = multimodal.PinnedResidentBasisMeasured
-	case onnxBreakdown.RetrievalBytes > 0:
-		// Any contributing ONNX retrieval runtime uses estimated bytes, so the
-		// combined provenance must stay estimated rather than measured.
-		basis = multimodal.PinnedResidentBasisEstimated
-	case omlxMeasured:
-		basis = multimodal.PinnedResidentBasisMeasured
-	default:
-		basis = multimodal.PinnedResidentBasisEstimated
-	}
-	return &combinedBytes, basis, combinedModels, onnxOverlap
+	return multimodal.ReconcilePinnedRetrieval(omlxObs, onnxBreakdown), scrapedOMLX, scrapeInvoked
 }
 
 // SetArbiterEventSink wires a structured event observer for MemoryArbiter
@@ -866,21 +827,22 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	var resolvedMgrStatus *multimodal.ManagerStatus
 	if precomputed != nil {
 		copied := *precomputed
-		s.overlayLiveEngineStates(&copied, mf.Running, wv.Running, ox.Running)
 		resolvedMgrStatus = &copied
 	} else if s.manager != nil {
 		if mgrStatus, err := s.manager.Status(ctx); err == nil {
-			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
 			resolvedMgrStatus = &mgrStatus
 		} else {
 			slog.Debug("local_media.manager_status_failed", "error", err)
 		}
 	}
-	resBytes, resBasis, resModels, onnxOverlap := s.reconcilePinnedRetrievalResidency(ctx, resolvedMgrStatus, onnxBreakdown)
-	arb.PinnedResidentBytes = resBytes
-	arb.PinnedResidentBasis = resBasis
-	arb.PinnedActiveModels = resModels
-	arb.ONNXRetrievalResidentBytes = onnxOverlap
+	reconciled, scrapedOMLX, scrapeInvoked := s.reconcilePinnedRetrievalResidency(ctx, resolvedMgrStatus, onnxBreakdown)
+	if resolvedMgrStatus != nil {
+		s.overlayLiveEngineStates(ctx, resolvedMgrStatus, mf.Running, wv.Running, ox.Running, scrapedOMLX, scrapeInvoked)
+	}
+	arb.PinnedResidentBytes = reconciled.ResidentBytes
+	arb.PinnedResidentBasis = reconciled.Basis
+	arb.PinnedActiveModels = reconciled.ActiveModels
+	arb.ONNXRetrievalResidentBytes = reconciled.ONNXOverlapBytes
 
 	payload := map[string]any{
 		"available":            true,
@@ -929,20 +891,27 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 }
 
 func (s *LocalMediaService) overlayLiveEngineStates(
+	ctx context.Context,
 	status *multimodal.ManagerStatus,
 	mfluxRunning bool,
 	wanRunning bool,
 	onnxRunning bool,
+	scrapedOMLX *localmodels.EngineOMLXRuntimeStatus,
+	scrapeInvoked bool,
 ) {
 	if status == nil {
 		return
 	}
-	s.mu.Lock()
-	omlxProbe := s.omlxRunningProbe
-	s.mu.Unlock()
-	omlxRunning := false
-	if omlxProbe != nil {
-		omlxRunning = omlxProbe()
+	var omlxRunning bool
+	switch {
+	case scrapedOMLX != nil:
+		omlxRunning = scrapedOMLX.Healthy || scrapedOMLX.ProcessRunning
+	case !scrapeInvoked:
+		omlxRunning = s.OMLXRunningContext(ctx)
+	default:
+		// Scrape already ran with caller ctx (e.g., returned no oMLX backend or
+		// timed out); only probe when ctx is still live and no backend was scraped.
+		omlxRunning = s.OMLXRunningContext(ctx)
 	}
 	for i := range status.Engines {
 		switch status.Engines[i].ID {

@@ -3150,3 +3150,80 @@ func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T)
 		t.Fatalf("expected artifacts_count=2 projected: %+v", models[0])
 	}
 }
+
+func TestProjectLocalMultimodalArbiterPinnedResidencyValidation(t *testing.T) {
+	t.Parallel()
+
+	unavailable := httpapi.LocalMultimodalArbiterPinnedResidentBasisUnavailable
+	measured := httpapi.LocalMultimodalArbiterPinnedResidentBasisMeasured
+
+	cases := []struct {
+		name      string
+		arbiter   map[string]any
+		wantBasis *httpapi.LocalMultimodalArbiterStatusPinnedResidentBasis
+		wantBytes *int64
+	}{
+		{
+			name:      "explicit_null_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_basis": nil},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "invalid_string_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_basis": "bogus", "pinned_resident_bytes": float64(750000000)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "negative_bytes_with_measured_basis_emits_unavailable_and_omits_bytes",
+			arbiter:   map[string]any{"pinned_resident_basis": "measured", "pinned_resident_bytes": float64(-10)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "negative_bytes_without_basis_emits_unavailable",
+			arbiter:   map[string]any{"pinned_resident_bytes": float64(-10)},
+			wantBasis: &unavailable,
+			wantBytes: nil,
+		},
+		{
+			name:      "explicit_zero_bytes_preserved_with_measured_basis",
+			arbiter:   map[string]any{"pinned_resident_basis": "measured", "pinned_resident_bytes": float64(0)},
+			wantBasis: &measured,
+			wantBytes: func() *int64 { v := int64(0); return &v }(),
+		},
+		{
+			name:      "absent_fields_omitted_for_legacy_fallback",
+			arbiter:   map[string]any{"pinned_bytes": float64(1395864371)},
+			wantBasis: nil,
+			wantBytes: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := projectLocalMultimodalStatusView("comp_1", true, map[string]any{
+				"available": true,
+				"arbiter":   tc.arbiter,
+			})
+			if view.Arbiter == nil {
+				t.Fatal("expected projected arbiter")
+			}
+			if tc.wantBasis == nil {
+				if view.Arbiter.PinnedResidentBasis != nil {
+					t.Fatalf("expected nil pinned_resident_basis, got %q", *view.Arbiter.PinnedResidentBasis)
+				}
+			} else if view.Arbiter.PinnedResidentBasis == nil || *view.Arbiter.PinnedResidentBasis != *tc.wantBasis {
+				t.Fatalf("expected pinned_resident_basis=%q, got %v", *tc.wantBasis, view.Arbiter.PinnedResidentBasis)
+			}
+			if tc.wantBytes == nil {
+				if view.Arbiter.PinnedResidentBytes != nil {
+					t.Fatalf("expected nil pinned_resident_bytes, got %d", *view.Arbiter.PinnedResidentBytes)
+				}
+			} else if view.Arbiter.PinnedResidentBytes == nil || *view.Arbiter.PinnedResidentBytes != *tc.wantBytes {
+				t.Fatalf("expected pinned_resident_bytes=%d, got %v", *tc.wantBytes, view.Arbiter.PinnedResidentBytes)
+			}
+		})
+	}
+}
