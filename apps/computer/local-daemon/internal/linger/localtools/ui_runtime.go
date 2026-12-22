@@ -176,9 +176,6 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
-	if m.humanTakeover != nil {
-		u.lastHumanTakeoverRev = m.humanTakeover.Revision()
-	}
 	if op := m.operationForIdentity(identity); op != nil {
 		u.humanTakeoverOp = op
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
@@ -188,6 +185,15 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		}
 		u.pauseGate = op.pauseGate
 		u.onPauseResumed = op.invalidateCuaSnapshotsAfterPause
+	}
+	if m.humanTakeover != nil {
+		var leaseToken uint64
+		var opID string
+		if u.humanTakeoverOp != nil {
+			leaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
+			opID = u.humanTakeoverOp.humanTakeoverOpID()
+		}
+		u.lastHumanTakeoverRev = m.humanTakeover.LeaseRevision(leaseToken, opID)
 	}
 	for _, endpoint := range endpoints {
 		if endpoint.Name != "computer" && endpoint.Name != "browser" {
@@ -433,11 +439,15 @@ func (u *uiExecution) waitHumanTakeover(ctx context.Context, failBoundBrowser bo
 		return nil
 	}
 	opID := u.takeoverOpID()
-	resumed, waitErr := u.humanTakeover.WaitIfPausedFor(ctx, opID)
+	var leaseToken uint64
+	if u.humanTakeoverOp != nil {
+		leaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
+	}
+	resumed, waitErr := u.humanTakeover.WaitIfPausedForLease(ctx, leaseToken, opID)
 	if waitErr != nil {
 		return waitErr
 	}
-	rev := u.humanTakeover.Revision()
+	rev := u.humanTakeover.LeaseRevision(leaseToken, opID)
 	if resumed || rev != u.lastHumanTakeoverRev {
 		u.lastHumanTakeoverRev = rev
 		u.viewportObservation, u.viewportImageIDs, u.viewportDelivered, u.viewportDeliveredFull, u.viewportDeliveredRects = "", nil, false, false, nil

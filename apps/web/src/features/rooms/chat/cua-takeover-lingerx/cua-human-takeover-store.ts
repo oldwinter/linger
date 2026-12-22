@@ -22,6 +22,7 @@ export interface CuaHumanTakeoverControlOptions {
   readonly sessionId?: string;
   readonly scope?: "room" | "device";
   readonly reason?: "listener_unavailable";
+  readonly faultStopToken?: string;
   readonly monitorGeneration?: number;
 }
 
@@ -132,6 +133,9 @@ function sendControlAction(
     ...(options?.roomId ? { roomId: options.roomId } : {}),
     scope,
     ...(options?.reason ? { reason: options.reason } : {}),
+    ...(options?.faultStopToken
+      ? { faultStopToken: options.faultStopToken }
+      : {}),
     ...(options?.monitorGeneration !== undefined
       ? { monitorGeneration: options.monitorGeneration }
       : {}),

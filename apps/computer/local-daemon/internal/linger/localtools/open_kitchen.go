@@ -1139,6 +1139,37 @@ func (h *openKitchenHub) SendTakeoverInput(ctx context.Context, sessionID string
 	return h.Snapshot(true, 0), nil
 }
 
+type openKitchenExactStopTarget struct {
+	op      *operation
+	agentID string
+	opNB    *nativeBrowser
+}
+
+func (h *openKitchenHub) markSessionStoppedLocked(rec *openKitchenSessionRecord, now time.Time) openKitchenExactStopTarget {
+	target := openKitchenExactStopTarget{
+		op:      rec.op,
+		agentID: rec.agentID,
+	}
+	if rec.op != nil {
+		rec.op.openKitchenStopped.Store(true)
+		target.opNB = rec.op.getNativeBrowser()
+		if target.agentID == "" {
+			target.agentID = rec.op.spec.AgentID
+		}
+	}
+	rec.state = OpenKitchenStateStopped
+	rec.blocker = nil
+	rec.watching = false
+	rec.watchUntil = time.Time{}
+	rec.frameDataURL = ""
+	rec.stepKind = "stopped"
+	rec.stepSummary = "Stopped by you"
+	rec.stoppedByUser = true
+	rec.updatedAt = now
+	rec.endedAt = now
+	return target
+}
+
 // StopSession performs an immediate emergency stop: interrupts any active or
 // paused browser action, releases Playwright handles, and cleanly terminates
 // the managed Chromium process (flushing saved cookies first via Browser.close)
@@ -1147,8 +1178,6 @@ func (h *openKitchenHub) StopSession(ctx context.Context, sessionID string) (Ope
 	if h == nil {
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
-	var op *operation
-	var agentID string
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -1159,24 +1188,12 @@ func (h *openKitchenHub) StopSession(ctx context.Context, sessionID string) (Ope
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), nil
 	}
-	op = rec.op
-	agentID = rec.agentID
-	rec.state = OpenKitchenStateStopped
-	rec.blocker = nil
-	rec.watching = false
-	rec.watchUntil = time.Time{}
-	rec.frameDataURL = ""
-	rec.stepKind = "stopped"
-	rec.stepSummary = "Stopped by you"
-	rec.stoppedByUser = true
-	now := h.now()
-	rec.updatedAt = now
-	rec.endedAt = now
+	target := h.markSessionStoppedLocked(rec, h.now())
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 
-	h.teardownOperationAndBrowser(op, agentID, true)
+	h.teardownOperationAndBrowser(target.op, target.agentID, true)
 	return h.Snapshot(true, 0), nil
 }
 
@@ -1185,20 +1202,31 @@ func (h *openKitchenHub) StopAllSessions(ctx context.Context) {
 		return
 	}
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.sessions))
-	for id, rec := range h.sessions {
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	var targets []openKitchenExactStopTarget
+	for _, rec := range h.sessions {
 		if isActiveOpenKitchenState(rec.state) {
-			ids = append(ids, id)
+			targets = append(targets, h.markSessionStoppedLocked(rec, now))
 		}
 	}
+	if len(targets) > 0 {
+		h.broadcastLocked(h.snapshotLocked(true, 0))
+	}
 	h.mu.Unlock()
-	for _, id := range ids {
-		_, _ = h.StopSession(ctx, id)
+	for _, target := range targets {
+		h.teardownOperationAndBrowser(target.op, target.agentID, true)
 	}
 }
 
 // StopSessionsForLeases stops ONLY active Open Kitchen browser sessions whose
-// exact non-reusable human-takeover LeaseToken appears in leases.
+// exact non-reusable human-takeover LeaseToken appears in leases. Matching,
+// state transition, and target capture happen atomically inside ONE h.mu
+// critical section so a delayed teardown can never re-lookup a reused sessionID
+// and cancel a newer replacement lease.
 func (h *openKitchenHub) StopSessionsForLeases(ctx context.Context, leases []uiruntime.HumanTakeoverLeaseRef) {
 	if h == nil || len(leases) == 0 {
 		return
@@ -1213,18 +1241,26 @@ func (h *openKitchenHub) StopSessionsForLeases(ctx context.Context, leases []uir
 		return
 	}
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.sessions))
-	for id, rec := range h.sessions {
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	var targets []openKitchenExactStopTarget
+	for _, rec := range h.sessions {
 		if !isActiveOpenKitchenState(rec.state) || rec.op == nil {
 			continue
 		}
 		if tok := rec.op.humanTakeoverLeaseToken(); tok != 0 && tokenSet[tok] {
-			ids = append(ids, id)
+			targets = append(targets, h.markSessionStoppedLocked(rec, now))
 		}
 	}
+	if len(targets) > 0 {
+		h.broadcastLocked(h.snapshotLocked(true, 0))
+	}
 	h.mu.Unlock()
-	for _, id := range ids {
-		_, _ = h.StopSession(ctx, id)
+	for _, target := range targets {
+		h.teardownExactOperationAndBrowser(target.op, target.agentID, target.opNB, true)
 	}
 }
 
@@ -1243,8 +1279,13 @@ func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID strin
 		return
 	}
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.sessions))
-	for id, rec := range h.sessions {
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	var targets []openKitchenExactStopTarget
+	for _, rec := range h.sessions {
 		if !isActiveOpenKitchenState(rec.state) {
 			continue
 		}
@@ -1260,12 +1301,58 @@ func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID strin
 			matched = true
 		}
 		if matched {
-			ids = append(ids, id)
+			targets = append(targets, h.markSessionStoppedLocked(rec, now))
 		}
 	}
+	if len(targets) > 0 {
+		h.broadcastLocked(h.snapshotLocked(true, 0))
+	}
 	h.mu.Unlock()
-	for _, id := range ids {
-		_, _ = h.StopSession(ctx, id)
+	for _, target := range targets {
+		h.teardownExactOperationAndBrowser(target.op, target.agentID, target.opNB, true)
+	}
+}
+
+func (h *openKitchenHub) teardownExactOperationAndBrowser(op *operation, agentID string, expectedNB *nativeBrowser, stoppedByUser bool) {
+	opNB := expectedNB
+	if op != nil {
+		if stoppedByUser {
+			op.openKitchenStopped.Store(true)
+		}
+		if op.openKitchenGate != nil {
+			op.openKitchenGate.Close()
+		}
+		if op.cancel != nil {
+			op.cancel()
+		}
+		// Atomically detach any pooled session under op.mu so concurrent
+		// dropBrowserSession / op.close cannot race or double-release it.
+		if session := op.takeAgentBrowserSession(); session != nil && h.manager != nil {
+			if err := h.manager.releaseAgentBrowser(session, false); err != nil {
+				op.restoreAgentBrowserSessionIfNil(session)
+			}
+		}
+		if opNB == nil {
+			opNB = op.getNativeBrowser()
+		}
+		if agentID == "" {
+			agentID = op.spec.AgentID
+		}
+	}
+	// Only stop manager.browsers[agentID] if it is still the EXACT nativeBrowser
+	// instance belonging to the stopped operation so a newer replacement
+	// operation reusing the same agentID/sessionID is never disrupted.
+	if h.manager != nil && agentID != "" && opNB != nil {
+		h.manager.mu.Lock()
+		nb := h.manager.browsers[agentID]
+		h.manager.mu.Unlock()
+		if nb != nil && nb == opNB {
+			_ = h.manager.stopNativeBrowser(agentID, nb)
+			opNB = nil
+		}
+	}
+	if opNB != nil {
+		_ = opNB.close()
 	}
 }
 
@@ -1322,7 +1409,7 @@ func (h *openKitchenHub) FinishOperation(op *operation) {
 		return
 	}
 	rec := h.sessions[id]
-	if rec == nil {
+	if rec == nil || (rec.op != nil && rec.op != op) {
 		h.mu.Unlock()
 		return
 	}
@@ -1568,7 +1655,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
 			}
 		}
-		preCallHTRev = ht.Revision()
+		preCallHTRev = ht.LeaseRevision(htLeaseToken, htOpID)
 		ctx = withBrowserHumanTakeoverRev(ctx, preCallHTRev)
 	}
 	if err := op.checkBrowserAirgap(name, args); err != nil {

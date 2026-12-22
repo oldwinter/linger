@@ -271,11 +271,13 @@ function normalizeHumanTakeoverRoomStates(
         ? rawKind
         : undefined;
     const pauseId = asString(entry.pause_id);
+    const faultStopToken = asString(entry.fault_stop_token);
     out[roomId] = {
       status,
       paused: Boolean(entry.paused),
       manualHold: Boolean(entry.manual_hold),
       ...(pauseId ? { pauseId } : {}),
+      ...(faultStopToken ? { faultStopToken } : {}),
       remainingMs: Math.max(0, Math.round(asNumber(entry.remaining_ms) ?? 0)),
       ...(lastInputKind ? { lastInputKind } : {}),
       activeOperations: Math.max(
@@ -315,6 +317,7 @@ function normalizeHumanTakeoverState(
   const daemonInstanceId = asString(obj.daemon_instance_id);
   const stateSeq = asNumber(obj.state_seq);
   const pauseId = asString(obj.pause_id);
+  const faultStopToken = asString(obj.fault_stop_token);
   const activeRoomIds = asStringArray(obj.active_room_ids);
   const pausedRoomIds = asStringArray(obj.paused_room_ids);
   const roomPauseIds = asStringRecord(obj.room_pause_ids);
@@ -329,6 +332,7 @@ function normalizeHumanTakeoverState(
       ? { stateSeq: Math.max(0, Math.floor(stateSeq)) }
       : {}),
     ...(pauseId ? { pauseId } : {}),
+    ...(faultStopToken ? { faultStopToken } : {}),
     status,
     paused: Boolean(obj.paused),
     manualHold: Boolean(obj.manual_hold),
@@ -785,6 +789,7 @@ export class OpenKitchenBridge {
       if (input.roomId) wire.room_id = input.roomId;
       if (input.scope) wire.scope = input.scope;
       if (input.reason) wire.reason = input.reason;
+      if (input.faultStopToken) wire.fault_stop_token = input.faultStopToken;
       if (input.monitorGeneration !== undefined) {
         wire.monitor_generation = input.monitorGeneration;
       }

@@ -179,6 +179,7 @@ func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *ht
 		SessionID         string `json:"session_id,omitempty"`
 		Scope             string `json:"scope,omitempty"`
 		Reason            string `json:"reason,omitempty"`
+		FaultStopToken    string `json:"fault_stop_token,omitempty"`
 		MonitorGeneration uint64 `json:"monitor_generation,omitempty"`
 	}
 	if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
@@ -199,6 +200,7 @@ func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *ht
 		SessionID:         strings.TrimSpace(req.SessionID),
 		Scope:             scope,
 		FaultStopReason:   strings.TrimSpace(req.Reason),
+		FaultStopToken:    strings.TrimSpace(req.FaultStopToken),
 		MonitorGeneration: req.MonitorGeneration,
 	}
 	var ctrlErr error

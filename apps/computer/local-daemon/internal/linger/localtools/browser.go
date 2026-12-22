@@ -890,7 +890,7 @@ func (op *operation) checkHumanTakeoverBeforeBrowserSend(ctx context.Context, na
 	}
 	readOnly := isOpenKitchenReadOnlyBrowserTool(name, args)
 	expectedRev, hasExpectedRev := browserHumanTakeoverRevFromContext(ctx)
-	if ht.IsPausedForLease(htLeaseToken, htOpID) || (hasExpectedRev && !readOnly && ht.Revision() != expectedRev) {
+	if ht.IsPausedForLease(htLeaseToken, htOpID) || (hasExpectedRev && !readOnly && ht.LeaseRevision(htLeaseToken, htOpID) != expectedRev) {
 		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before browser dispatch; capture a fresh page snapshot before acting: %w", errNotSent)
 	}
 	if !readOnly {

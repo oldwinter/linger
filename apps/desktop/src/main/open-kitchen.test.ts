@@ -1022,11 +1022,11 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     }
   });
 
-  it("rejects stop_control without pauseId at IPC unless reason is listener_unavailable (P1-09)", async () => {
-    let daemonCalls = 0;
+  it("rejects stop_control without pauseId at IPC unless reason is listener_unavailable with faultStopToken (P1-09)", async () => {
+    const sentPayloads: unknown[] = [];
     const bridge = new OpenKitchenBridge({
       requestDaemon: async (_method, _path, payload) => {
-        daemonCalls += 1;
+        sentPayloads.push(payload);
         return {
           status: 200,
           body: {
@@ -1034,10 +1034,31 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
             data: {
               available: true,
               daemon_instance_id: "B",
-              state_seq: daemonCalls,
+              state_seq: sentPayloads.length,
               sessions: [],
+              human_takeover: {
+                daemon_instance_id: "B",
+                state_seq: sentPayloads.length,
+                status: "monitoring",
+                paused: false,
+                manual_hold: false,
+                remaining_ms: 0,
+                resume_delay_ms: 3000,
+                active_operations: 1,
+                fault_stop_token: "ft-device-1",
+                room_states: {
+                  A: {
+                    status: "monitoring",
+                    paused: false,
+                    manual_hold: false,
+                    fault_stop_token: "ft-room-a-1",
+                    remaining_ms: 0,
+                    active_operations: 1,
+                  },
+                },
+                updated_at: "2026-12-22T09:00:00Z",
+              },
               updated_at: "2026-12-22T09:00:00Z",
-              _echo: payload,
             },
           },
         };
@@ -1071,9 +1092,9 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
           }),
         ).toThrow();
       }
-      expect(daemonCalls).toBe(0);
+      expect(sentPayloads).toHaveLength(0);
 
-      // Mixing pauseId and listener_unavailable is also rejected.
+      // Mixing pauseId and listener_unavailable is rejected.
       expect(() =>
         send({
           type: "human_takeover_control",
@@ -1082,21 +1103,70 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
           roomId: "A",
           pauseId: "p-1",
           reason: "listener_unavailable",
+          faultStopToken: "ft-room-a-1",
         }),
       ).toThrow();
-      expect(daemonCalls).toBe(0);
 
-      // Explicit unpaused listener_unavailable fault stop IS accepted at IPC.
+      // listener_unavailable WITHOUT faultStopToken is rejected at IPC.
+      expect(() =>
+        send({
+          type: "human_takeover_control",
+          action: "stop_control",
+          scope: "room",
+          roomId: "A",
+          reason: "listener_unavailable",
+          monitorGeneration: 4,
+        }),
+      ).toThrow();
+
+      // faultStopToken on non-fault actions is rejected at IPC.
+      expect(() =>
+        send({
+          type: "human_takeover_control",
+          action: "resume_now",
+          scope: "room",
+          roomId: "A",
+          pauseId: "p-1",
+          faultStopToken: "ft-room-a-1",
+        }),
+      ).toThrow();
+      expect(sentPayloads).toHaveLength(0);
+
+      // Explicit unpaused listener_unavailable fault stop WITH faultStopToken IS accepted
+      // and forwards fault_stop_token on the wire while normalizing readback tokens.
       const faultRes = (await send({
         type: "human_takeover_control",
         action: "stop_control",
         scope: "room",
         roomId: "A",
         reason: "listener_unavailable",
+        faultStopToken: "ft-room-a-1",
         monitorGeneration: 4,
-      })) as { ok: boolean };
+      })) as {
+        ok: boolean;
+        snapshot?: {
+          humanTakeover?: {
+            faultStopToken?: string;
+            roomStates?: Record<string, { faultStopToken?: string }>;
+          };
+        };
+      };
       expect(faultRes.ok).toBe(true);
-      expect(daemonCalls).toBe(1);
+      expect(sentPayloads).toHaveLength(1);
+      expect(sentPayloads[0]).toEqual({
+        action: "stop_control",
+        scope: "room",
+        room_id: "A",
+        reason: "listener_unavailable",
+        fault_stop_token: "ft-room-a-1",
+        monitor_generation: 4,
+      });
+      expect(faultRes.snapshot?.humanTakeover?.faultStopToken).toBe(
+        "ft-device-1",
+      );
+      expect(
+        faultRes.snapshot?.humanTakeover?.roomStates?.A?.faultStopToken,
+      ).toBe("ft-room-a-1");
     } finally {
       cleanup();
     }

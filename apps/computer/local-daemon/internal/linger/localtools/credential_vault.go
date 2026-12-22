@@ -867,9 +867,15 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	defer m.vaultInjectionInFlight.Add(-1)
 
 	// Step 1: Query LIVE page URL directly from the browser right now.
+	htOpID := strings.TrimSpace(req.OperationID)
+	var htLeaseToken uint64
+	if m.humanTakeover != nil && client.op != nil {
+		htOpID = client.op.ensureHumanTakeoverActive()
+		htLeaseToken = client.op.humanTakeoverLeaseToken()
+	}
 	preSnapHTRev := uint64(0)
 	if m.humanTakeover != nil {
-		preSnapHTRev = m.humanTakeover.Revision()
+		preSnapHTRev = m.humanTakeover.LeaseRevision(htLeaseToken, htOpID)
 	}
 	snapRaw, snapErr := client.request(ctx, "tools/call", map[string]any{
 		"name":      "browser_snapshot",
@@ -1043,29 +1049,22 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	}
 
 	// Leaf guard immediately BEFORE arming vault fill state or writing into DOM:
-	// if human input paused, stopped, or advanced takeover revision during
-	// browser_snapshot / browser_evaluate / vault resolution, abort cleanly
-	// without dispatching browser_type or browser_fill_form.
+	// if human input paused, stopped, or advanced this lease's takeover revision
+	// (including initial 0 -> 1) during browser_snapshot / browser_evaluate /
+	// vault resolution, abort cleanly without dispatching browser_type or
+	// browser_fill_form.
 	checkSecureFormTakeover := func() error {
 		if m.humanTakeover == nil {
 			return nil
 		}
 		ht := m.humanTakeover
-		htOpID := strings.TrimSpace(req.OperationID)
-		var htLeaseToken uint64
-		if client.op != nil {
-			if opID := client.op.humanTakeoverOpID(); opID != "" {
-				htOpID = opID
-			}
-			htLeaseToken = client.op.humanTakeoverLeaseToken()
-			if client.op.openKitchenStopped.Load() {
-				return ErrOpenKitchenStopped
-			}
+		if client.op != nil && client.op.openKitchenStopped.Load() {
+			return ErrOpenKitchenStopped
 		}
 		if ht.IsStoppedForLease(htLeaseToken, htOpID) {
 			return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
 		}
-		if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || (preSnapHTRev > 0 && ht.Revision() != preSnapHTRev) {
+		if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || ht.LeaseRevision(htLeaseToken, htOpID) != preSnapHTRev {
 			return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before secure form fill: %w", errNotSent)
 		}
 		return nil

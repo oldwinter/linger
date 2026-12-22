@@ -1543,15 +1543,29 @@ func TestRoundThreeStrictStopControlRequiresPauseIDAndSeparatesFaultStop(t *test
 	defer relA()
 	snap := h.Snapshot()
 
-	// Unpaused room A with unavailable listener: missing reason -> 400.
+	// Unpaused room A with unavailable listener: missing reason/token -> 400.
 	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{Scope: "room", RoomID: "A"}); !errors.Is(err, ErrInvalidControlTarget) {
 		t.Fatalf("expected ErrInvalidControlTarget without pauseId or fault reason, got %v", err)
+	}
+	// Missing faultStopToken -> 400.
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		Scope:             "room",
+		RoomID:            "A",
+		FaultStopReason:   "listener_unavailable",
+		MonitorGeneration: snap.MonitorGeneration,
+	}); !errors.Is(err, ErrInvalidControlTarget) {
+		t.Fatalf("expected ErrInvalidControlTarget without faultStopToken, got %v", err)
+	}
+	tokenA := snap.RoomStates["A"].FaultStopToken
+	if tokenA == "" {
+		t.Fatalf("expected non-empty room faultStopToken for unavailable listener, got %+v", snap.RoomStates["A"])
 	}
 	// Wrong monitor generation -> 409.
 	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
 		Scope:             "room",
 		RoomID:            "A",
 		FaultStopReason:   "listener_unavailable",
+		FaultStopToken:    tokenA,
 		MonitorGeneration: snap.MonitorGeneration + 99,
 	}); !errors.Is(err, ErrStalePauseID) {
 		t.Fatalf("expected ErrStalePauseID on mismatched monitor generation, got %v", err)
@@ -1561,6 +1575,7 @@ func TestRoundThreeStrictStopControlRequiresPauseIDAndSeparatesFaultStop(t *test
 		Scope:             "room",
 		RoomID:            "A",
 		FaultStopReason:   "listener_unavailable",
+		FaultStopToken:    tokenA,
 		MonitorGeneration: snap.MonitorGeneration,
 	}); err != nil {
 		t.Fatalf("expected valid listener_unavailable fault stop to succeed, got %v", err)
@@ -1581,7 +1596,208 @@ func TestRoundThreeStrictStopControlRequiresPauseIDAndSeparatesFaultStop(t *test
 		Scope:           "room",
 		RoomID:          "B",
 		FaultStopReason: "listener_unavailable",
+		FaultStopToken:  "ft-arbitrary",
 	}); !errors.Is(err, ErrStalePauseID) {
 		t.Fatalf("expected ErrStalePauseID for fault stop when listener is active, got %v", err)
+	}
+}
+
+func TestRoundFourExtraObserveStrictIdentityValidation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		raw       string
+		wantMut   int32
+		wantValue string
+	}{
+		{
+			name:      "quotedHeaderMismatch",
+			raw:       `{"content":[{"type":"text","text":"window_id=88 pid=500 title=\"Editor\" snapshot_id=s9\n- [1] AXButton"}]}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+		{
+			name:      "quotedHeaderMatch",
+			raw:       `{"content":[{"type":"text","text":"window_id=77 pid=500 title=\"Editor\" snapshot_id=s9\n- [1] AXButton"}]}`,
+			wantMut:   1,
+			wantValue: "sent",
+		},
+		{
+			name:      "quotedTitleSpoofIgnored",
+			raw:       `{"content":[{"type":"text","text":"title=\"window_id=77 pid=500\" snapshot_id=s9\n- [1] AXButton"}]}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+		{
+			name:      "structuredAndHeaderConflict",
+			raw:       `{"content":[{"type":"text","text":"window_id=88 pid=500 snapshot_id=s9\n- [1] AXButton"}],"structuredContent":{"pid":500,"window_id":77}}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+		{
+			name:      "noTrustedWindowMetadataInResult",
+			raw:       `{"content":[{"type":"text","text":"[1] AXStaticText \"window_id=88\""}]}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+			defer h.Close()
+			var sent atomic.Int32
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method == "click" {
+					sent.Add(1)
+				}
+				return json.RawMessage(tc.raw), nil
+			}, Limits{})
+			r.opts.HumanTakeover = h
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "obs-" + tc.name, RoomID: "A"}
+			execute(t, r, "return 1")
+			h.KeepControl()
+			h.ResumeNow()
+
+			res := execute(t, r, `try{await ui.computer.get_window_state({pid:500,window_id:77});await ui.computer.click({pid:500,window_id:77,x:10,y:10});return "sent"}catch(e){return String(e&&e.message||e)}`)
+			if sent.Load() != tc.wantMut {
+				t.Fatalf("%s: mutations=%d, want %d (value=%s)", tc.name, sent.Load(), tc.wantMut, res.Value)
+			}
+			if !strings.Contains(string(res.Value), tc.wantValue) {
+				t.Fatalf("%s: value=%s, want substring %q", tc.name, res.Value, tc.wantValue)
+			}
+		})
+	}
+}
+
+func TestRoundFourRuntimeBatchStepwiseResolution(t *testing.T) {
+	t.Parallel()
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+	defer h.Close()
+	var sent atomic.Int32
+	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "run_actions" {
+			sent.Add(1)
+		}
+		return json.RawMessage(`{"content":[{"type":"text","text":"pid=42 window_id=7 snapshot_id=s2\n[1] AXButton"}],"structuredContent":{"pid":42,"window_id":7,"tree":"[1] AXButton"}}`), nil
+	}, Limits{})
+	r.opts.HumanTakeover = h
+	r.opts.Operation = HumanTakeoverOperation{OperationID: "a", RoomID: "A"}
+	_, relB := h.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "b", RoomID: "B"})
+	defer relB()
+
+	execute(t, r, "return 1")
+	p := h.KeepControl()
+	if _, err := h.ResumeNowWithStrictTarget(HumanTakeoverControlTarget{RoomID: "A", Scope: "room", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Observed 42:7 MUST allow run_actions targeting 42:7 through Runtime!
+	res := execute(t, r, `try{await ui.computer.get_window_state({pid:42,window_id:7});await ui.computer.run_actions({actions:[{tool:"scroll",pid:42,window_id:7,direction:"down"}]});return "sent"}catch(e){return String(e.message)}`)
+	if sent.Load() != 1 || !strings.Contains(string(res.Value), "sent") {
+		t.Fatalf("expected observed run_actions batch to succeed via Runtime, dispatched=%d value=%s", sent.Load(), res.Value)
+	}
+
+	// Batch mixing observed 42:7 AND unobserved 42:8 MUST be rejected by Runtime!
+	sent.Store(0)
+	mixed := execute(t, r, `try{await ui.computer.run_actions({actions:[{tool:"scroll",pid:42,window_id:7,direction:"down"},{tool:"click",pid:42,window_id:8,x:5,y:5}]});return "sent"}catch(e){return String(e.message)}`)
+	if sent.Load() != 0 || !strings.Contains(string(mixed.Value), "COMPUTER_STALE_SNAPSHOT") {
+		t.Fatalf("expected mixed batch with unobserved window 42:8 to fail, dispatched=%d value=%s", sent.Load(), mixed.Value)
+	}
+}
+
+func TestRoundFourFaultStopTokenRejectsReplacedRoomLease(t *testing.T) {
+	t.Parallel()
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{degraded: true}, CountdownTickInterval: -1})
+	defer h.Close()
+
+	_, relB := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "B", OperationID: "b"})
+	defer relB()
+	_, relOld := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "old"})
+	oldSnap := h.Snapshot()
+	oldToken := oldSnap.RoomStates["A"].FaultStopToken
+	if oldToken == "" {
+		t.Fatalf("expected faultStopToken for room A, got %+v", oldSnap.RoomStates["A"])
+	}
+	relOld()
+
+	_, relNew := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "new"})
+	defer relNew()
+	curSnap := h.Snapshot()
+	curToken := curSnap.RoomStates["A"].FaultStopToken
+	if curToken == "" || curToken == oldToken {
+		t.Fatalf("expected faultStopToken to rotate when room A lease changed: old=%q cur=%q", oldToken, curToken)
+	}
+
+	// Stale token captured from old lease MUST be rejected with 409 even though
+	// room B kept monitorGeneration unchanged!
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		RoomID:            "A",
+		Scope:             "room",
+		FaultStopReason:   "listener_unavailable",
+		FaultStopToken:    oldToken,
+		MonitorGeneration: oldSnap.MonitorGeneration,
+	}); !errors.Is(err, ErrStalePauseID) {
+		t.Fatalf("expected ErrStalePauseID for replaced lease fault stop, got %v", err)
+	}
+	if h.IsStoppedFor("new") || h.IsStoppedFor("b") {
+		t.Fatalf("stale fault stop must not stop new or B: new=%v b=%v", h.IsStoppedFor("new"), h.IsStoppedFor("b"))
+	}
+
+	// Current token stops ONLY room A's new lease, leaving room B untouched.
+	if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+		RoomID:            "A",
+		Scope:             "room",
+		FaultStopReason:   "listener_unavailable",
+		FaultStopToken:    curToken,
+		MonitorGeneration: curSnap.MonitorGeneration,
+	}); err != nil {
+		t.Fatalf("expected current faultStopToken to stop room A, got %v", err)
+	}
+	if !h.IsStoppedFor("new") || h.IsStoppedFor("b") {
+		t.Fatalf("expected only new stopped, got new=%v b=%v", h.IsStoppedFor("new"), h.IsStoppedFor("b"))
+	}
+}
+
+func TestRoundFourSingleRoomMultiplePausedLeasesAlignedModeAndPauseID(t *testing.T) {
+	t.Parallel()
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+	defer h.Close()
+
+	a, relA := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "1"})
+	defer relA()
+	pManual := h.KeepControl()
+
+	b, relB := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "2"})
+	defer relB()
+	h.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+
+	snap := h.Snapshot()
+	rs := snap.RoomStates["A"]
+	if rs.Status != HumanTakeoverStatusPausedManual || !rs.ManualHold || rs.RemainingMs != 0 {
+		t.Fatalf("expected room A to display primary manual hold, got %+v", rs)
+	}
+	if rs.PauseID != pManual.PauseID {
+		t.Fatalf("room A displayed manual hold must carry manual pauseID %q, got %q", pManual.PauseID, rs.PauseID)
+	}
+
+	// Resuming the displayed PauseID MUST resume the displayed manual hold (lease 1),
+	// leaving lease 2 in countdown and surfacing lease 2's countdown next!
+	if _, err := h.ResumeNowWithStrictTarget(HumanTakeoverControlTarget{
+		RoomID:  "A",
+		Scope:   "room",
+		PauseID: rs.PauseID,
+	}); err != nil {
+		t.Fatalf("resume displayed pauseID failed: %v", err)
+	}
+	if h.IsPausedForLease(a.LeaseToken, a.OperationID) {
+		t.Fatal("expected manual lease 1 to be resumed by its displayed pauseID")
+	}
+	if !h.IsPausedForLease(b.LeaseToken, b.OperationID) {
+		t.Fatal("expected countdown lease 2 to remain paused")
+	}
+	nextRS := h.Snapshot().RoomStates["A"]
+	if nextRS.Status != HumanTakeoverStatusPausedCountdown || nextRS.ManualHold || nextRS.PauseID == "" || nextRS.PauseID == pManual.PauseID {
+		t.Fatalf("expected next snapshot to surface lease 2 countdown with its own pauseID, got %+v", nextRS)
 	}
 }

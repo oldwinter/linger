@@ -1314,3 +1314,353 @@ func TestRoundThreeSecureFormFillAbortsWhenPausedDuringEvaluate(t *testing.T) {
 		})
 	}
 }
+
+func TestRoundFourLaunchAppDualExitsAndFastResumeFocusRestore(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin launch_app / focus-restore test")
+	}
+	origOpen, origLook, origFront, origPath, origActivate := runMacOpen, lookupRunningAppPID, frontmostPID, appPathByName, activateAppPID
+	t.Cleanup(func() {
+		runMacOpen, lookupRunningAppPID, frontmostPID, appPathByName, activateAppPID = origOpen, origLook, origFront, origPath, origActivate
+	})
+
+	s := cuaFixtureSession(t, "window-view", t.TempDir()+"/calls.jsonl")
+	defer func() { _ = s.drain() }()
+	h := newTestHumanTakeoverManager(t).humanTakeover
+	s.op.manager.humanTakeover = h
+	s.op.spec.ScopeID = "A"
+	defer s.op.releaseHumanTakeover()
+
+	// 1) Primary runMacOpen exit MUST NOT run if KeepControl arrives inside lookupRunningAppPID.
+	frontmostPID = func(context.Context) (int, error) { return 42, nil }
+	lookupRunningAppPID = func(_ context.Context, name string) (int, error) {
+		if name == "GhostApp" {
+			h.KeepControl()
+		}
+		return 0, fmt.Errorf("not running")
+	}
+	openCalls := 0
+	runMacOpen = func(context.Context, ...string) ([]byte, error) {
+		openCalls++
+		return nil, fmt.Errorf("should not be called while paused")
+	}
+	_, err := s.call(t.Context(), "launch_app", json.RawMessage(`{"bundle_id":"GhostApp"}`))
+	if err == nil || !errors.Is(err, errNotSent) || openCalls != 0 {
+		t.Fatalf("primary launch_app bypassed pause: openCalls=%d err=%v", openCalls, err)
+	}
+
+	// 2) Fallback path-based runMacOpen exit MUST NOT run if KeepControl arrives during appPathByName.
+	// Release and re-acquire a fresh lease so launch_app enters runMacOpen #1 cleanly
+	// and specifically exercises the fallback path after appPathByName.
+	s.op.releaseHumanTakeover()
+	h2 := newTestHumanTakeoverManager(t).humanTakeover
+	s.op.manager.humanTakeover = h2
+	s.op.ensureHumanTakeoverActive()
+	lookupRunningAppPID = func(context.Context, string) (int, error) { return 0, fmt.Errorf("not running") }
+	appPathByName = func(context.Context, string) string {
+		h2.KeepControl()
+		return "/Applications/GhostApp.app"
+	}
+	openCalls = 0
+	runMacOpen = func(_ context.Context, args ...string) ([]byte, error) {
+		openCalls++
+		if openCalls == 1 {
+			return []byte("not found by name"), fmt.Errorf("exit 1")
+		}
+		return nil, fmt.Errorf("fallback runMacOpen should not execute while paused")
+	}
+	_, err = s.call(t.Context(), "launch_app", json.RawMessage(`{"name":"GhostApp"}`))
+	if err == nil || !errors.Is(err, errNotSent) || openCalls != 1 {
+		t.Fatalf("fallback launch_app bypassed pause: openCalls=%d err=%v", openCalls, err)
+	}
+
+	// 3) Fast KeepControl + ResumeNow during frontmostPID MUST abort focus restoration.
+	h2.ResumeNow()
+	focusCalls := 0
+	activateAppPID = func(context.Context, int) { focusCalls++ }
+	frontmostPID = func(context.Context) (int, error) {
+		h2.KeepControl()
+		h2.ResumeNow()
+		return 42, nil
+	}
+	s.restoreFocusIfStolenForOS(t.Context(), "darwin", 999, 42)
+	if focusCalls != 0 {
+		t.Fatalf("fast KeepControl+ResumeNow during frontmostPID must skip activateAppPID, got focusCalls=%d", focusCalls)
+	}
+}
+
+type r4FastResumeFormClient struct {
+	fakeSecureFormBrowser
+	h         *uiruntime.HumanTakeoverController
+	triggered bool
+	sentTool  string
+}
+
+func (f *r4FastResumeFormClient) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	name, _ := params.(map[string]any)["name"].(string)
+	if name == "browser_evaluate" && !f.triggered {
+		f.triggered = true
+		f.h.KeepControl()
+		f.h.ResumeNow()
+	}
+	if name == "browser_type" || name == "browser_fill_form" {
+		if check := mcpPreWriteCheckFromContext(ctx); check != nil {
+			if err := check(method, params); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, fmt.Errorf("missing pre-write leaf check")
+		}
+		f.sentTool = name
+	}
+	return f.fakeSecureFormBrowser.request(ctx, method, params)
+}
+
+func TestRoundFourSecureFormFillRejectsInitialZeroToOneResume(t *testing.T) {
+	for _, fieldCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("fields=%d", fieldCount), func(t *testing.T) {
+			m := newTestHumanTakeoverManager(t)
+			h := m.humanTakeover
+			_, rel := h.AcquireOperationWithMeta(uiruntime.HumanTakeoverOperation{OperationID: "mock", AgentID: "mock-agent", RoomID: "A"})
+			defer rel()
+
+			if got := h.Revision(); got != 0 {
+				t.Fatalf("expected initial revision 0, got %d", got)
+			}
+			f := &r4FastResumeFormClient{
+				fakeSecureFormBrowser: fakeSecureFormBrowser{
+					liveURL:         "https://example.invalid/form",
+					targetInputType: "text",
+				},
+				h: h,
+			}
+			m.secureFormClientFn = func(context.Context, string, string) (secureFormBrowserClient, func(), error) {
+				return f, func() {}, nil
+			}
+			fields := []credentialvault.SecureFormFieldInput{
+				{ID: "color", Label: "Color", FieldType: "text", BrowserRef: "e1", Value: "blue"},
+				{ID: "shape", Label: "Shape", FieldType: "text", BrowserRef: "e2", Value: "square"},
+			}
+			res, err := m.ExecuteSecureFormFill(credentialvault.SecureFormFillRequest{
+				AgentID:      "mock-agent",
+				OperationID:  "mock",
+				Fields:       fields[:fieldCount],
+				TargetDomain: "example.invalid",
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if f.sentTool != "" {
+				t.Fatalf("stale secure form dispatched %s after initial 0->1 pause+resume", f.sentTool)
+			}
+			if res.Status != "page_changed_retry" || res.Reason != "paused_for_human_input" {
+				t.Fatalf("expected page_changed_retry / paused_for_human_input, got %+v", res)
+			}
+		})
+	}
+}
+
+func TestRoundFourOpenKitchenDelayedStopPreservesReplacementLease(t *testing.T) {
+	m := &Manager{}
+	m.openKitchen = newOpenKitchenHub(m)
+	defer m.openKitchen.Close()
+
+	var frozen uiruntime.HumanTakeoverStopEvent
+	h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor:             noopTestMonitor{},
+		OnStopControlTarget: func(ev uiruntime.HumanTakeoverStopEvent) { frozen = ev },
+	})
+	defer h.Close()
+	m.humanTakeover = h
+	m.operations = map[*operation]bool{}
+	hub := m.openKitchen
+
+	firstPaused := make(chan string, 1)
+	releaseTeardown := make(chan struct{})
+	var pauseOnce sync.Once
+	makeOp := func(id string) *operation {
+		op := &operation{manager: m, label: id}
+		op.identity.OperationID = id
+		op.spec.ScopeID = "A"
+		op.ensureHumanTakeoverActive()
+		t.Cleanup(op.releaseHumanTakeover)
+		m.mu.Lock()
+		m.operations[op] = true
+		m.mu.Unlock()
+		hub.RecordStepStart(op, "browser_snapshot", json.RawMessage(`{}`))
+		return op
+	}
+	for _, id := range []string{"x", "y"} {
+		op := makeOp(id)
+		opID := id
+		op.cancel = func() {
+			if op.openKitchenStopped.Load() {
+				pauseOnce.Do(func() {
+					firstPaused <- opID
+					<-releaseTeardown
+				})
+			}
+		}
+	}
+
+	p := h.KeepControl()
+	if _, err := h.StopControlWithStrictTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		m.handleHumanTakeoverStopTarget(frozen)
+		close(done)
+	}()
+
+	var replaceID string
+	select {
+	case stoppedFirst := <-firstPaused:
+		if stoppedFirst == "x" {
+			replaceID = "y"
+		} else {
+			replaceID = "x"
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseTeardown)
+		t.Fatal("first teardown cancel was not reached")
+	}
+
+	// Register a replacement operation reusing the SECOND frozen session ID
+	// while the delayed stop callback is paused inside the first teardown!
+	replacementOp := makeOp(replaceID)
+	replacementCtx, replacementCancel := context.WithCancel(t.Context())
+	defer replacementCancel()
+	replacementOp.cancel = replacementCancel
+
+	close(releaseTeardown)
+	<-done
+
+	if replacementOp.openKitchenStopped.Load() {
+		t.Fatalf("delayed stop callback marked replacement lease (%s/%d) openKitchenStopped=true", replaceID, replacementOp.humanTakeoverLeaseToken())
+	}
+	if replacementCtx.Err() != nil {
+		t.Fatalf("delayed stop callback cancelled replacement lease (%s/%d): %v", replaceID, replacementOp.humanTakeoverLeaseToken(), replacementCtx.Err())
+	}
+	if h.IsStoppedForLease(replacementOp.humanTakeoverLeaseToken(), replaceID) {
+		t.Fatalf("controller wrongly marked replacement lease (%s/%d) stopped", replaceID, replacementOp.humanTakeoverLeaseToken())
+	}
+}
+
+func TestRoundFourCrossRoomQueuedClickUnaffectedByOtherRoomResume(t *testing.T) {
+	m := laneManager(t, t.TempDir())
+	m.options = Options{NodePath: "/bin/sh", PlaywrightEntry: "/bin/sh", StateDirectory: t.TempDir()}
+	h := newTestHumanTakeoverManager(t).humanTakeover
+	m.humanTakeover = h
+	op := agentBrowserOp(t, m, "room-a")
+	op.spec.ScopeID = "A"
+	op.openKitchenGate = newPauseGate(5 * time.Second)
+	defer op.releaseHumanTakeover()
+
+	a := op.ensureHumanTakeoverActive()
+	aTok := op.humanTakeoverLeaseToken()
+	_, relB := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "B", OperationID: "room-b"})
+	defer relB()
+
+	p := h.KeepControl()
+	if _, err := h.ResumeNowWithStrictTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+	h.RecordFreshObservationForLease(aTok, a, op.browserObservationTargetKey(), h.LeaseRevision(aTok, a))
+
+	// Hold writeSlot so Room A's browser_click queues pending right before stdin.Write.
+	cl := op.browser
+	cl.writeSlot <- struct{}{}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := op.runOpenKitchenBrowserCall(ctx, "browser_click", json.RawMessage(`{"ref":"e1"}`))
+		errCh <- err
+	}()
+	for {
+		cl.mu.Lock()
+		n := len(cl.pending)
+		cl.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			<-cl.writeSlot
+			t.Fatalf("timed out waiting for room A click pending: %v", <-errCh)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Resuming ONLY Room B advances global revision (1->2) but MUST NOT
+	// advance Room A's lease revision or abort Room A's queued click!
+	if _, err := h.ResumeNowWithStrictTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "B", PauseID: p.PauseID}); err != nil {
+		<-cl.writeSlot
+		t.Fatal(err)
+	}
+	<-cl.writeSlot
+	if err := <-errCh; err != nil {
+		t.Fatalf("resuming unrelated Room B wrongly aborted Room A queued click: %v", err)
+	}
+}
+
+type r4UnavailableMonitor struct{}
+
+func (r4UnavailableMonitor) Start(func(uiruntime.InputSignal)) (bool, error) { return true, nil }
+func (r4UnavailableMonitor) Stop()                                           {}
+
+func TestRoundFourDelayedFaultStopHTTPBothRoutesRejectOldOrMissingToken(t *testing.T) {
+	for _, path := range []string{"/open-kitchen/human-takeover/control", "/open-kitchen/sessions/cua:human-takeover/stop"} {
+		t.Run(path, func(t *testing.T) {
+			m := &Manager{}
+			m.openKitchen = newOpenKitchenHub(m)
+			defer m.openKitchen.Close()
+			h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+				Monitor:               r4UnavailableMonitor{},
+				CountdownTickInterval: -1,
+				OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+			})
+			m.humanTakeover = h
+			defer h.Close()
+
+			_, relB := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "B", OperationID: "b"})
+			defer relB()
+			_, relOld := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "A", OperationID: "old"})
+			oldSnap := h.Snapshot()
+			oldToken := oldSnap.RoomStates["A"].FaultStopToken
+			if oldToken == "" {
+				t.Fatalf("expected non-empty room A fault_stop_token, got %+v", oldSnap.RoomStates["A"])
+			}
+			relOld()
+
+			_, relNew := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "A", OperationID: "new"})
+			defer relNew()
+			curSnap := h.Snapshot()
+			curToken := curSnap.RoomStates["A"].FaultStopToken
+
+			// 1) Missing fault_stop_token -> 400.
+			w := httptest.NewRecorder()
+			missingBody := fmt.Sprintf(`{"scope":"room","room_id":"A","action":"stop_control","reason":"listener_unavailable","monitor_generation":%d}`, oldSnap.MonitorGeneration)
+			m.OpenKitchenHTTPHandler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(missingBody)))
+			if w.Code != http.StatusBadRequest || h.IsStoppedFor("new") || h.IsStoppedFor("b") {
+				t.Fatalf("%s missing token: code=%d newStopped=%v bStopped=%v", path, w.Code, h.IsStoppedFor("new"), h.IsStoppedFor("b"))
+			}
+
+			// 2) Old lease's fault_stop_token after replacement -> 409.
+			w = httptest.NewRecorder()
+			staleBody := fmt.Sprintf(`{"scope":"room","room_id":"A","action":"stop_control","reason":"listener_unavailable","fault_stop_token":%q,"monitor_generation":%d}`, oldToken, oldSnap.MonitorGeneration)
+			m.OpenKitchenHTTPHandler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(staleBody)))
+			if w.Code != http.StatusConflict || h.IsStoppedFor("new") || h.IsStoppedFor("b") {
+				t.Fatalf("%s stale token: code=%d newStopped=%v bStopped=%v", path, w.Code, h.IsStoppedFor("new"), h.IsStoppedFor("b"))
+			}
+
+			// 3) Current lease's fault_stop_token -> 200 and stops ONLY new (never B).
+			w = httptest.NewRecorder()
+			curBody := fmt.Sprintf(`{"scope":"room","room_id":"A","action":"stop_control","reason":"listener_unavailable","fault_stop_token":%q,"monitor_generation":%d}`, curToken, curSnap.MonitorGeneration)
+			m.OpenKitchenHTTPHandler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(curBody)))
+			if w.Code != http.StatusOK || !h.IsStoppedFor("new") || h.IsStoppedFor("b") {
+				t.Fatalf("%s current token: code=%d newStopped=%v bStopped=%v", path, w.Code, h.IsStoppedFor("new"), h.IsStoppedFor("b"))
+			}
+		})
+	}
+}

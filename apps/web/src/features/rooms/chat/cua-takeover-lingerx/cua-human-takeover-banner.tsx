@@ -126,6 +126,9 @@ export function CuaHumanTakeoverBanner({
     ...(isRunningListenerFault
       ? {
           reason: "listener_unavailable" as const,
+          ...(view.faultStopToken
+            ? { faultStopToken: view.faultStopToken }
+            : {}),
           ...(view.monitorGeneration !== undefined
             ? { monitorGeneration: view.monitorGeneration }
             : {}),

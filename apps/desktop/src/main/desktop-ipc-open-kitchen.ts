@@ -103,6 +103,7 @@ const takeoverInputSchema = z
           roomId: z.string().trim().min(1).max(160).optional(),
           scope: z.enum(["room", "device"]),
           reason: z.literal("listener_unavailable").optional(),
+          faultStopToken: z.string().trim().min(1).max(160).optional(),
           monitorGeneration: z
             .number()
             .int()
@@ -138,6 +139,13 @@ const takeoverInputSchema = z
                 path: ["reason"],
               });
             }
+            if (v.faultStopToken !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "faultStopToken is only supported for stop_control",
+                path: ["faultStopToken"],
+              });
+            }
             if (v.monitorGeneration !== undefined) {
               ctx.addIssue({
                 code: z.ZodIssueCode.custom,
@@ -155,13 +163,31 @@ const takeoverInputSchema = z
                 path: ["pauseId"],
               });
             }
-          } else if (!v.pauseId) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              message:
-                "pauseId is required unless stopping an unpaused listener_unavailable fault",
-              path: ["pauseId"],
-            });
+            if (!v.faultStopToken) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "faultStopToken is required when reason='listener_unavailable'",
+                path: ["faultStopToken"],
+              });
+            }
+          } else {
+            if (v.faultStopToken !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "faultStopToken requires action='stop_control' and reason='listener_unavailable'",
+                path: ["faultStopToken"],
+              });
+            }
+            if (!v.pauseId) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "pauseId is required unless stopping an unpaused listener_unavailable fault",
+                path: ["pauseId"],
+              });
+            }
           }
         }),
     ]),

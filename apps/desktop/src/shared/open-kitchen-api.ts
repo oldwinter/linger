@@ -89,6 +89,7 @@ export interface CuaHumanTakeoverRoomState {
   readonly paused: boolean;
   readonly manualHold: boolean;
   readonly pauseId?: string;
+  readonly faultStopToken?: string;
   readonly remainingMs: number;
   readonly lastInputKind?: CuaHumanTakeoverInputKind;
   readonly activeOperations: number;
@@ -98,6 +99,7 @@ export interface CuaHumanTakeoverState {
   readonly daemonInstanceId?: string;
   readonly stateSeq?: number;
   readonly pauseId?: string;
+  readonly faultStopToken?: string;
   readonly status: CuaHumanTakeoverStatus;
   readonly paused: boolean;
   readonly manualHold: boolean;
@@ -161,6 +163,7 @@ export type OpenKitchenTakeoverInput =
       readonly roomId?: string;
       readonly scope?: "room" | "device";
       readonly reason?: "listener_unavailable";
+      readonly faultStopToken?: string;
       readonly monitorGeneration?: number;
     };
 

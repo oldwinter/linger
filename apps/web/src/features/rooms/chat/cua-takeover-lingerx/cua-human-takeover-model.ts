@@ -77,6 +77,7 @@ export interface ResolvedRoomHumanTakeoverView {
   readonly isRunningListenerFault: boolean;
   readonly isVisible: boolean;
   readonly pauseId?: string;
+  readonly faultStopToken?: string;
   readonly remainingMs: number;
   readonly lastInputKind?: CuaHumanTakeoverState["lastInputKind"];
   readonly activeOperations: number;
@@ -119,6 +120,9 @@ export function resolveRoomHumanTakeoverView(
         isRunningListenerFault,
         isVisible: isCountdown || isManual || isRunningListenerFault,
         ...(roomState.pauseId ? { pauseId: roomState.pauseId } : {}),
+        ...(isRunningListenerFault && roomState.faultStopToken
+          ? { faultStopToken: roomState.faultStopToken }
+          : {}),
         remainingMs: roomState.remainingMs,
         ...(roomState.lastInputKind
           ? { lastInputKind: roomState.lastInputKind }
@@ -187,6 +191,9 @@ export function resolveRoomHumanTakeoverView(
     isRunningListenerFault,
     isVisible: isCountdown || isManual || isRunningListenerFault,
     ...(ht.paused && ht.pauseId ? { pauseId: ht.pauseId } : {}),
+    ...(isRunningListenerFault && ht.faultStopToken
+      ? { faultStopToken: ht.faultStopToken }
+      : {}),
     remainingMs: isCountdown ? ht.remainingMs : 0,
     ...(ht.paused && ht.lastInputKind
       ? { lastInputKind: ht.lastInputKind }

@@ -366,7 +366,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			}
 			return result, waitErr
 		}
-		curRev := ht.Revision()
+		curRev := ht.LeaseRevision(takeoverLeaseToken, takeoverOpID)
 		if resumed || curRev != prevRev {
 			r.mu.Lock()
 			r.lastHumanTakeoverRev = curRev
@@ -441,8 +441,8 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				}
 				return result, waitErr
 			}
-			if resumed || r.opts.HumanTakeover.Revision() != execTakeoverRev {
-				rev := r.opts.HumanTakeover.Revision()
+			if resumed || r.opts.HumanTakeover.LeaseRevision(takeoverLeaseToken, takeoverOpID) != execTakeoverRev {
+				rev := r.opts.HumanTakeover.LeaseRevision(takeoverLeaseToken, takeoverOpID)
 				execTakeoverRev = rev
 				r.mu.Lock()
 				r.lastHumanTakeoverRev = rev
@@ -488,7 +488,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			}
 			lastID = msg.ID
 			var preCallTakeoverRev uint64
-			targetKey := r.uiCallTargetKey(takeoverOpID, msg.Namespace, msg.Method, msg.Arguments)
+			targetKeys := r.uiCallTargetKeys(takeoverOpID, msg.Namespace, msg.Method, msg.Arguments)
 			readOnly := isReadOnlyUICall(msg.Namespace, msg.Method, msg.Arguments)
 			freshGranting := isFreshObservationUICall(msg.Namespace, msg.Method)
 			if ht := r.opts.HumanTakeover; ht != nil {
@@ -499,7 +499,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 					}
 					return result, waitErr
 				}
-				curRev := ht.Revision()
+				curRev := ht.LeaseRevision(takeoverLeaseToken, takeoverOpID)
 				if resumed || curRev != execTakeoverRev {
 					execTakeoverRev = curRev
 					r.mu.Lock()
@@ -511,7 +511,14 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				}
 				preCallTakeoverRev = curRev
 				if !readOnly {
-					if needsFresh, _ := ht.RequiresFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey); needsFresh {
+					needsAnyFresh := false
+					for _, targetKey := range targetKeys {
+						if needsFresh, _ := ht.RequiresFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey); needsFresh {
+							needsAnyFresh = true
+							break
+						}
+					}
+					if needsAnyFresh {
 						reply := map[string]any{
 							"type":            "reply",
 							"execution":       execution,
@@ -575,7 +582,9 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 									r.lastBrowserURL = url
 									r.mu.Unlock()
 								}
-								r.opts.HumanTakeover.RecordFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey, preCallTakeoverRev)
+								for _, targetKey := range targetKeys {
+									r.opts.HumanTakeover.RecordFreshObservationForLease(takeoverLeaseToken, takeoverOpID, targetKey, preCallTakeoverRev)
+								}
 							}
 						}
 					} else if !isToolResultJSONError(value) {
@@ -710,17 +719,17 @@ func isBrowserPageChangingUICall(namespace, method string, args json.RawMessage)
 	}
 }
 
-func (r *Runtime) uiCallTargetKey(opID, namespace, method string, args json.RawMessage) string {
+func (r *Runtime) uiCallTargetKeys(opID, namespace, method string, args json.RawMessage) []string {
 	switch namespace {
 	case "computer":
-		return ResolveDesktopActionTargetKey(method, args)
+		return ResolveDesktopActionTargetKeys(method, args)
 	case "browser":
 		r.mu.Lock()
 		gen := r.browserPageGen
 		r.mu.Unlock()
-		return BrowserTargetKey(opID, gen)
+		return []string{BrowserTargetKey(opID, gen)}
 	default:
-		return namespace + ":*"
+		return []string{namespace + ":*"}
 	}
 }
 

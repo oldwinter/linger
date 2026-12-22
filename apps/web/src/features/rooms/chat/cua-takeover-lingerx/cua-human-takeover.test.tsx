@@ -793,6 +793,16 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
           status: "monitoring",
           activeRoomIds: ["A"],
           activeOperations: 1,
+          roomStates: {
+            A: {
+              status: "monitoring",
+              paused: false,
+              manualHold: false,
+              faultStopToken: "ft-room-a-single",
+              remainingMs: 0,
+              activeOperations: 1,
+            },
+          },
           manualHold: false,
           remainingMs: 0,
           resumeDelayMs: 3000,
@@ -818,6 +828,7 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
       type: "human_takeover_control",
       action: "stop_control",
       reason: "listener_unavailable",
+      faultStopToken: "ft-room-a-single",
       roomId: "A",
       scope: "room",
     });
@@ -883,7 +894,8 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
     expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
 
     // 2) Room B paused while Room A is running unpaused with listener unavailable:
-    //    Room A MUST show unavailable warning + Stop WITHOUT Room B's pauseId!
+    //    Room A MUST show unavailable warning + Stop WITH Room A's faultStopToken
+    //    and WITHOUT Room B's pauseId!
     act(() =>
       b1.emitRaw({
         ...makeSnap("one", 9, true),
@@ -893,6 +905,24 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
           activeOperations: 2,
           pausedRoomIds: ["B"],
           roomPauseIds: { B: "p-room-b" },
+          roomStates: {
+            A: {
+              status: "monitoring",
+              paused: false,
+              manualHold: false,
+              faultStopToken: "ft-room-a-gen7",
+              remainingMs: 0,
+              activeOperations: 1,
+            },
+            B: {
+              status: "paused_manual",
+              paused: true,
+              manualHold: true,
+              pauseId: "p-room-b",
+              remainingMs: 0,
+              activeOperations: 1,
+            },
+          },
           monitorGeneration: 7,
           listenerHealth: "unavailable",
           listenerDegraded: true,
@@ -913,6 +943,7 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
       type: "human_takeover_control",
       action: "stop_control",
       reason: "listener_unavailable",
+      faultStopToken: "ft-room-a-gen7",
       monitorGeneration: 7,
       roomId: "A",
       scope: "room",

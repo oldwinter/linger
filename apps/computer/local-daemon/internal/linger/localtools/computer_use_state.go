@@ -282,27 +282,29 @@ func (m *Manager) stopComputerUseMatching(matchesOp func(*operation) bool) {
 	}
 	m.mu.Unlock()
 
-	type stoppedApp struct {
-		bundleID string
-		pid      int
-	}
-	var appsToStop []stoppedApp
 	m.computerUseMu.Lock()
-	for op, windows := range m.computerUseWindows {
+	for op := range m.computerUseWindows {
 		if !matchedSet[op] && !matchesOp(op) {
 			continue
 		}
 		matchedSet[op] = true
-		for _, entry := range windows {
-			appsToStop = append(appsToStop, stoppedApp{bundleID: entry.bundleID, pid: entry.pid})
-		}
 		delete(m.computerUseWindows, op)
 	}
 	m.computerUseMu.Unlock()
 
 	if shared := m.sharedWindowShareIfStarted(); shared != nil {
-		for _, app := range appsToStop {
-			shared.stopApp(app.bundleID, app.pid)
+		// Stop ONLY the matched operations' exact task IDs on the shared
+		// windowShareWatcher (never stopApp by PID/bundle) so another running
+		// operation controlling a different or shared window of the same app
+		// retains its ScreenCaptureKit indicator and user stop control.
+		stoppedTasks := map[string]bool{}
+		for op := range matchedSet {
+			taskID := strings.TrimSpace(op.label)
+			if taskID == "" || stoppedTasks[taskID] {
+				continue
+			}
+			stoppedTasks[taskID] = true
+			shared.stopTask(taskID)
 		}
 	}
 	for op := range matchedSet {
