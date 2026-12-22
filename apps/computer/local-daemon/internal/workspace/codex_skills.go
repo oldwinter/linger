@@ -257,6 +257,7 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 	if !ok {
 		return skillFrontmatter{}, false, false
 	}
+	lines := strings.Split(block, "\n")
 
 	var (
 		nameNode        *yaml.Node
@@ -298,11 +299,11 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 		}
 	}
 
-	if seenMetadata && !validCodexSkillMetadataNode(metadataNode) {
+	if seenMetadata && !validCodexSkillMetadataNode(metadataNode, lines) {
 		return skillFrontmatter{}, false, false
 	}
 
-	description, descOK := codexScalarFieldValue(descriptionNode)
+	description, descOK := codexScalarFieldValue(descriptionNode, lines)
 	if !descOK {
 		return skillFrontmatter{}, false, false
 	}
@@ -316,7 +317,7 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 
 	var name string
 	if seenName {
-		parsedName, nameOK := codexOptionalScalarFieldValue(nameNode)
+		parsedName, nameOK := codexOptionalScalarFieldValue(nameNode, lines)
 		if !nameOK {
 			return skillFrontmatter{}, false, false
 		}
@@ -340,45 +341,43 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 // retry when strict YAML decoding or scalar validation fails due to unquoted
 // single-line scalar or inline-colon flow syntax accepted by Codex CLI (such as
 // unquoted ": " / ":\t", `{a: b}` / `[a: b]`, or leading "@", "`", "[", "{"
-// values that do not already parse as valid YAML). Callers re-run the complete
-// structural validation pipeline afterward so invalid metadata, compound keys,
-// duplicate known fields, non-colon flow sequences, and control characters
-// remain rejected.
+// values that do not already parse as valid YAML). Indented block scalar bodies
+// (`|` / `>`) are preserved verbatim, and quoted/tagged scalar key prefixes are
+// kept intact while rewriting only the value portion. Callers re-run the
+// complete structural validation pipeline afterward so invalid metadata,
+// compound keys, duplicate known fields, non-colon flow sequences, and control
+// characters remain rejected.
 func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
 	lines := strings.Split(block, "\n")
 	changed := false
+	inBlockScalar := false
+	blockParentIndent := -1
 	for i, line := range lines {
+		if inBlockScalar {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if countLeadingSpaces(line) > blockParentIndent {
+				continue
+			}
+			inBlockScalar = false
+		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		indentLen := 0
-		for indentLen < len(line) && line[indentLen] == ' ' {
-			indentLen++
-		}
+		indentLen := countLeadingSpaces(line)
 		rest := line[indentLen:]
-		if rest == "" || strings.ContainsAny(rest[:1], "-?[{}\"'") {
+		keyPrefix, rawVal, ok := splitSingleLineYAMLMapping(rest)
+		if !ok || rawVal == "" || hasDisallowedYAMLControlChar(rawVal) {
 			continue
 		}
-		colonIdx := -1
-		for j := 0; j < len(rest); j++ {
-			if rest[j] == ':' && (j+1 == len(rest) || rest[j+1] == ' ' || rest[j+1] == '\t') {
-				colonIdx = j
-				break
-			}
-		}
-		if colonIdx <= 0 {
+		if isYAMLBlockScalarHeader(rawVal) {
+			inBlockScalar = true
+			blockParentIndent = indentLen
 			continue
 		}
-		key := rest[:colonIdx]
-		if strings.ContainsAny(key, "[]{}\"',") {
-			continue
-		}
-		rawVal := strings.TrimLeft(rest[colonIdx+1:], " \t")
-		if rawVal == "" || hasDisallowedYAMLControlChar(rawVal) {
-			continue
-		}
-		// Never rewrite already-quoted scalars or block scalar headers.
+		// Never rewrite already-quoted scalars or malformed block scalar headers.
 		switch rawVal[0] {
 		case '"', '\'', '|', '>':
 			continue
@@ -389,16 +388,153 @@ func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
 		}
 		hasInlineColon := strings.Contains(val, ": ") || strings.Contains(val, ":\t")
 		startsWithUnsafeScalar := val[0] == '@' || val[0] == '`' || val[0] == '[' || val[0] == '{'
-		if !hasInlineColon && (!startsWithUnsafeScalar || isValidSingleLineYAMLMapping(key, rawVal)) {
+		if !hasInlineColon && (!startsWithUnsafeScalar || isValidSingleLineYAMLMapping(keyPrefix, rawVal)) {
 			continue
 		}
-		lines[i] = line[:indentLen] + key + ": " + quoteYAMLDoubleString(val)
+		lines[i] = line[:indentLen] + keyPrefix + ": " + quoteYAMLDoubleString(val)
 		changed = true
 	}
 	if !changed {
 		return "", false
 	}
 	return strings.Join(lines, "\n"), true
+}
+
+func countLeadingSpaces(line string) int {
+	n := 0
+	for n < len(line) && line[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func isYAMLBlockScalarHeader(rawVal string) bool {
+	header := stripUnquotedYAMLComment(rawVal)
+	if len(header) == 0 || (header[0] != '|' && header[0] != '>') {
+		return false
+	}
+	seenChomp := false
+	seenIndent := false
+	for i := 1; i < len(header); i++ {
+		switch ch := header[i]; {
+		case (ch == '-' || ch == '+') && !seenChomp:
+			seenChomp = true
+		case ch >= '1' && ch <= '9' && !seenIndent:
+			seenIndent = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// splitSingleLineYAMLMapping splits a single mapping line into its key prefix
+// (preserving optional leading YAML tags/anchors and single/double quotes) and
+// trimmed value suffix, rejecting sequence items, explicit keys, and compound
+// keys (`[...]:`, `{...}:`).
+func splitSingleLineYAMLMapping(rest string) (keyPrefix, rawVal string, ok bool) {
+	if rest == "" {
+		return "", "", false
+	}
+	switch rest[0] {
+	case '-', '?', '[', '{':
+		return "", "", false
+	}
+	pos := 0
+	for pos < len(rest) && (rest[pos] == '!' || rest[pos] == '&') {
+		end := pos + 1
+		for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
+			end++
+		}
+		if end >= len(rest) || (rest[end] != ' ' && rest[end] != '\t') {
+			return "", "", false
+		}
+		pos = end
+		for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t') {
+			pos++
+		}
+	}
+	if pos >= len(rest) {
+		return "", "", false
+	}
+	var colonIdx int
+	switch rest[pos] {
+	case '"':
+		i := pos + 1
+		escaped := false
+		closed := false
+		for i < len(rest) {
+			ch := rest[i]
+			if escaped {
+				escaped = false
+				i++
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				i++
+				continue
+			}
+			if ch == '"' {
+				closed = true
+				i++
+				break
+			}
+			i++
+		}
+		if !closed {
+			return "", "", false
+		}
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
+		}
+		if i >= len(rest) || rest[i] != ':' || (i+1 < len(rest) && rest[i+1] != ' ' && rest[i+1] != '\t') {
+			return "", "", false
+		}
+		colonIdx = i
+	case '\'':
+		i := pos + 1
+		closed := false
+		for i < len(rest) {
+			if rest[i] == '\'' {
+				if i+1 < len(rest) && rest[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				closed = true
+				i++
+				break
+			}
+			i++
+		}
+		if !closed {
+			return "", "", false
+		}
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
+		}
+		if i >= len(rest) || rest[i] != ':' || (i+1 < len(rest) && rest[i+1] != ' ' && rest[i+1] != '\t') {
+			return "", "", false
+		}
+		colonIdx = i
+	case '-', '?', '[', '{', ']', '}', ',':
+		return "", "", false
+	default:
+		colonIdx = -1
+		for j := pos; j < len(rest); j++ {
+			if rest[j] == ':' && (j+1 == len(rest) || rest[j+1] == ' ' || rest[j+1] == '\t') {
+				colonIdx = j
+				break
+			}
+		}
+		if colonIdx <= pos {
+			return "", "", false
+		}
+		if strings.ContainsAny(rest[pos:colonIdx], "[]{}\"',") {
+			return "", "", false
+		}
+	}
+	return rest[:colonIdx], strings.TrimLeft(rest[colonIdx+1:], " \t"), true
 }
 
 func isValidSingleLineYAMLMapping(key, rawVal string) bool {
@@ -486,13 +622,57 @@ func isYAMLPlainNullLiteral(value string) bool {
 	return value == "~" || value == "null" || value == "Null" || value == "NULL"
 }
 
+// hasYAMLNonSpecificBangTag reports whether node starts with a standalone YAML
+// non-specific tag "!" (forcing literal string resolution for plain scalars
+// like `! null` or `! ~`, including across anchors/aliases such as `&a ! null`
+// or `! &a null` and multiline `!\n  null`), which gopkg.in/yaml.v3 drops into
+// Tag == "!!null" with Style == 0.
+func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
+	if node == nil || node.Line <= 0 || node.Column <= 0 || node.Line > len(lines) {
+		return false
+	}
+	lineIdx := node.Line - 1
+	runes := []rune(lines[lineIdx])
+	colIdx := node.Column - 1
+	if colIdx < 0 || colIdx >= len(runes) {
+		return false
+	}
+	rest := stripUnquotedYAMLComment(string(runes[colIdx:]))
+	for range 4 {
+		rest = strings.TrimLeft(rest, " \t")
+		if rest == "" {
+			lineIdx++
+			if lineIdx >= len(lines) {
+				return false
+			}
+			rest = stripUnquotedYAMLComment(lines[lineIdx])
+			continue
+		}
+		if rest[0] == '!' {
+			return len(rest) == 1 || rest[1] == ' ' || rest[1] == '\t'
+		}
+		if rest[0] == '&' {
+			end := 1
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
+				end++
+			}
+			rest = rest[end:]
+			continue
+		}
+		return false
+	}
+	return false
+}
+
 // classifyCodexScalarNode evaluates a YAML scalar value using Codex CLI
 // (serde_yaml) semantics: quoted and block scalars always resolve as strings
-// even when tagged `!!null` (e.g. `!!null "blocked"` -> "blocked"), whereas
-// plain `!!null` scalars resolve as null only for an untagged blank value or
-// standard YAML plain null literal ("~", "null", "Null", "NULL"), rejecting
-// `!!null invalid` or explicit blank `!!null`.
-func classifyCodexScalarNode(node *yaml.Node) (value string, isNull bool, ok bool) {
+// even when tagged `!!null` (e.g. `!!null "blocked"` -> "blocked"); standalone
+// non-specific `!` forces literal string resolution (e.g. `! null` -> "null",
+// `! ~` -> "~", including via YAML aliases); plain `!!null` scalars without `!`
+// resolve as null only for an untagged blank value or standard YAML plain null
+// literal ("~", "null", "Null", "NULL"), rejecting `!!null invalid` or explicit
+// blank `!!null`.
+func classifyCodexScalarNode(node *yaml.Node, lines []string) (value string, isNull bool, ok bool) {
 	if node == nil || node.Kind != yaml.ScalarNode {
 		return "", false, false
 	}
@@ -500,6 +680,9 @@ func classifyCodexScalarNode(node *yaml.Node) (value string, isNull bool, ok boo
 		return node.Value, false, true
 	}
 	if node.ShortTag() == "!!null" {
+		if node.Style&yaml.TaggedStyle == 0 && hasYAMLNonSpecificBangTag(node, lines) {
+			return node.Value, false, true
+		}
 		if node.Style&yaml.TaggedStyle == 0 && node.Value == "" {
 			return "", true, true
 		}
@@ -511,16 +694,16 @@ func classifyCodexScalarNode(node *yaml.Node) (value string, isNull bool, ok boo
 	return node.Value, false, true
 }
 
-func codexScalarFieldValue(node *yaml.Node) (string, bool) {
-	value, isNull, ok := classifyCodexScalarNode(node)
+func codexScalarFieldValue(node *yaml.Node, lines []string) (string, bool) {
+	value, isNull, ok := classifyCodexScalarNode(node, lines)
 	if !ok || isNull {
 		return "", false
 	}
 	return value, true
 }
 
-func codexOptionalScalarFieldValue(node *yaml.Node) (string, bool) {
-	value, isNull, ok := classifyCodexScalarNode(node)
+func codexOptionalScalarFieldValue(node *yaml.Node, lines []string) (string, bool) {
+	value, isNull, ok := classifyCodexScalarNode(node, lines)
 	if !ok {
 		return "", false
 	}
@@ -531,19 +714,18 @@ func codexOptionalScalarFieldValue(node *yaml.Node) (string, bool) {
 }
 
 // validCodexSkillMetadataNode validates the optional frontmatter "metadata"
-// mapping using Codex CLI 0.179.0's struct rules: empty/nil and compound keys
-// (sequences/mappings) are rejected, duplicate known "short-description" keys
-// (matched by scalar Value regardless of custom YAML tags) are rejected, while
-// unknown extension metadata keys (including duplicates) are ignored.
-func validCodexSkillMetadataNode(node *yaml.Node) bool {
+// mapping using Codex CLI 0.179.0's struct rules: empty plain scalars (with any
+// tag, e.g. `metadata:`, `metadata: !custom`, `metadata: !!str`, `metadata: !!null`,
+// `metadata: !`) default to empty metadata, while quoted/block empty strings,
+// explicit null/`~`, non-empty scalars, and sequences are rejected. Mapping
+// keys reject empty/nil and compound keys, reject duplicate `short-description`
+// keys (matched by scalar Value regardless of custom tags), and ignore unknown
+// extension metadata keys (including duplicates).
+func validCodexSkillMetadataNode(node *yaml.Node, lines []string) bool {
 	if node == nil {
 		return false
 	}
-	// Codex CLI accepts an empty plain null value ("metadata:\n" or
-	// "metadata: !!null\n") as default empty metadata, while rejecting explicit
-	// null/"~", quoted empty strings, other scalars ("metadata: old-format"),
-	// and sequences.
-	if node.Kind == yaml.ScalarNode && !isQuotedOrBlockScalarStyle(node.Style) && node.ShortTag() == "!!null" && node.Value == "" {
+	if node.Kind == yaml.ScalarNode && !isQuotedOrBlockScalarStyle(node.Style) && node.Value == "" {
 		return true
 	}
 	if node.Kind != yaml.MappingNode {
@@ -563,7 +745,7 @@ func validCodexSkillMetadataNode(node *yaml.Node) bool {
 		}
 		seenShortDesc = true
 		valNode := derefYAMLAlias(node.Content[i+1])
-		if _, ok := codexOptionalScalarFieldValue(valNode); !ok {
+		if _, ok := codexOptionalScalarFieldValue(valNode, lines); !ok {
 			return false
 		}
 	}
