@@ -150,24 +150,30 @@ export const localModelsCustomHubMessages = defineMessages(
     vadRegion: "Voice activity detection status",
     vadTitle: "Voice Activity Detection (VAD)",
     vadEngineSilero: "Silero VAD",
-    vadEngineRms: "RMS energy fallback",
+    vadEngineRms: "RMS energy detection",
+    vadEnginePackMissing: "Voice Pack required",
     vadEngineStandby: "Voice Pack installed",
-    vadEngineUnverified: "Not detected",
+    vadEngineUnverified: "Not reported",
     vadStatusReady: "Ready",
     vadStatusStandby: "Standby",
+    vadStatusPackMissing: "Not installed",
     vadStatusUnverified: "Not verified",
     vadStatusInstalling: "Installing Voice Pack…",
-    vadStatusFallback: "Fallback active",
+    vadStatusFallback: "RMS fallback",
     vadDescSilero:
       "Confirmed active in the local voice runtime for neural speech boundary detection before local transcription.",
     vadDescStandby:
-      "The local Voice Pack is installed. Silero VAD activates automatically once local voice capture starts.",
+      "The local Voice Pack is installed, but the voice runtime has not reported an active detector yet. Start a voice session to verify Silero VAD.",
+    vadDescPackMissing:
+      "The local Voice Pack is not installed yet. Install it to enable local speech capture and Silero VAD.",
     vadDescUnverified:
       "The voice runtime has not reported an active detector yet. Start local voice capture or check Voice settings to verify Silero VAD.",
     vadDescInstalling:
       "Downloading the local Voice Pack. Speech boundary detection will activate once installation finishes.",
+    vadDescRmsWithPack:
+      "The local Voice Pack is installed, but the voice runtime fell back to RMS energy detection instead of Silero VAD.",
     vadDescRmsNoPack:
-      "The local Voice Pack is not installed yet, so voice capture falls back to lightweight RMS volume detection instead of Silero VAD.",
+      "The Voice Pack is not installed, and the voice runtime is currently using RMS energy detection.",
     vadDescRmsDisabled:
       "Local speech processing is turned off in this workspace. Enable local speech in Voice settings to activate on-device VAD.",
     vadInstallPackButton: "Install Voice Pack",
@@ -176,6 +182,7 @@ export const localModelsCustomHubMessages = defineMessages(
 
     // Multimodal Memory Pool Breakdown (ONNX + Audio)
     poolBreakdownTitle: "Runtime memory breakdown",
+    poolEstimatedBadge: "Estimated",
     poolOnnxLabel: "ONNX runtime",
     poolAudioLabel: "Audio runtime",
     poolLegendOnnx: "ONNX {size}",

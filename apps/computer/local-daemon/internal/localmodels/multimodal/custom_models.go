@@ -26,7 +26,7 @@ import (
 const (
 	defaultCustomProbeTimeout  = 20 * time.Second
 	defaultCustomImportTimeout = 20 * time.Second
-	maxCustomProbeStdBytes     = 1 << 20
+	maxCustomProbeLineBytes    = 1 << 20
 )
 
 var (
@@ -88,23 +88,25 @@ type CustomModelProbeResult struct {
 // CustomModelInstallRequest installs a remote HF/ModelScope repo or imports an
 // existing local weights directory in read-only reference mode.
 type CustomModelInstallRequest struct {
-	Mode      string `json:"mode"`
-	RepoID    string `json:"repo_id,omitempty"`
-	Source    string `json:"source,omitempty"`
-	LocalPath string `json:"local_path,omitempty"`
-	Category  string `json:"category,omitempty"`
-	Name      string `json:"name,omitempty"`
-	ModelID   string `json:"model_id,omitempty"`
+	Mode        string `json:"mode"`
+	RepoID      string `json:"repo_id,omitempty"`
+	Source      string `json:"source,omitempty"`
+	LocalPath   string `json:"local_path,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Name        string `json:"name,omitempty"`
+	ModelID     string `json:"model_id,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 // CustomModelRemoveRequest unregisters (or cancels) a custom model entry.
 // Callers should send explicit mode ("cancel" | "remove") and/or cancel_only.
 // Unknown or conflicting mode fields fail closed and never default to deletion.
 type CustomModelRemoveRequest struct {
-	ModelID    string `json:"model_id"`
-	Mode       string `json:"mode,omitempty"`
-	CancelOnly bool   `json:"cancel_only,omitempty"`
-	Cancel     bool   `json:"cancel,omitempty"`
+	ModelID     string `json:"model_id"`
+	Mode        string `json:"mode,omitempty"`
+	CancelOnly  bool   `json:"cancel_only,omitempty"`
+	Cancel      bool   `json:"cancel,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 // CustomModelRemoveResult reports the outcome of removing or cancelling a custom model.
@@ -474,63 +476,66 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		}
 	}
 
-	scanner := bufio.NewScanner(io.LimitReader(stdoutPipe, maxCustomProbeStdBytes))
-	scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var ev struct {
-			Event     string                 `json:"event"`
-			OK        bool                   `json:"ok"`
-			Code      string                 `json:"code"`
-			Message   string                 `json:"message"`
-			Probe     CustomModelProbeResult `json:"probe"`
-			Transfers []probeTransfer        `json:"transfers"`
-		}
-		if jsonErr := json.Unmarshal(line, &ev); jsonErr != nil {
-			continue
-		}
-		switch ev.Event {
-		case "progress":
-			for _, tr := range ev.Transfers {
-				host := strings.TrimSpace(tr.Host)
-				if host == "" {
-					host = fallbackHost
-				}
-				if _, exists := latestByHost[host]; !exists {
-					latestHostOrder = append(latestHostOrder, host)
-				}
-				if tr.BytesReceived > latestByHost[host] {
-					latestByHost[host] = tr.BytesReceived
+	// Consume stdout to EOF with a per-line size cap (never a whole-stream cap),
+	// so arbitrarily many chunked progress lines never drop terminal transfer_summary
+	// or result events.
+	reader := bufio.NewReaderSize(stdoutPipe, 8192)
+	for {
+		line, oversized, readErr := readBoundedJSONLLine(reader, maxCustomProbeLineBytes)
+		if !oversized && len(line) > 0 {
+			var ev struct {
+				Event     string                 `json:"event"`
+				OK        bool                   `json:"ok"`
+				Code      string                 `json:"code"`
+				Message   string                 `json:"message"`
+				Probe     CustomModelProbeResult `json:"probe"`
+				Transfers []probeTransfer        `json:"transfers"`
+			}
+			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
+				switch ev.Event {
+				case "progress":
+					for _, tr := range ev.Transfers {
+						host := strings.TrimSpace(tr.Host)
+						if host == "" {
+							host = fallbackHost
+						}
+						if _, exists := latestByHost[host]; !exists {
+							latestHostOrder = append(latestHostOrder, host)
+						}
+						if tr.BytesReceived > latestByHost[host] {
+							latestByHost[host] = tr.BytesReceived
+						}
+					}
+				case "transfer_summary":
+					defaultState := "failed"
+					if job.airgapKilled.Load() {
+						defaultState = "cancelled"
+					}
+					recordTransferBatch(ev.Transfers, defaultState)
+				case "error":
+					hasError = true
+					errCode = strings.TrimSpace(ev.Code)
+					errMessage = strings.TrimSpace(ev.Message)
+					recordTransferBatch(ev.Transfers, "failed")
+				case "result", "":
+					if ev.OK {
+						hasResult = true
+						resultDoc = ev.Probe
+						recordTransferBatch(ev.Transfers, "complete")
+					} else if strings.TrimSpace(ev.Code) != "" {
+						hasError = true
+						errCode = strings.TrimSpace(ev.Code)
+						errMessage = strings.TrimSpace(ev.Message)
+						recordTransferBatch(ev.Transfers, "failed")
+					}
 				}
 			}
-		case "transfer_summary":
-			defaultState := "failed"
-			if job.airgapKilled.Load() {
-				defaultState = "cancelled"
-			}
-			recordTransferBatch(ev.Transfers, defaultState)
-		case "error":
-			hasError = true
-			errCode = strings.TrimSpace(ev.Code)
-			errMessage = strings.TrimSpace(ev.Message)
-			recordTransferBatch(ev.Transfers, "failed")
-		case "result", "":
-			if ev.OK {
-				hasResult = true
-				resultDoc = ev.Probe
-				recordTransferBatch(ev.Transfers, "complete")
-			} else if strings.TrimSpace(ev.Code) != "" {
-				hasError = true
-				errCode = strings.TrimSpace(ev.Code)
-				errMessage = strings.TrimSpace(ev.Message)
-				recordTransferBatch(ev.Transfers, "failed")
-			}
+		}
+		if readErr != nil {
+			break
 		}
 	}
-	_, _ = io.Copy(io.Discard, stdoutPipe)
+	_, _ = io.Copy(io.Discard, reader)
 
 	waitErr := process.Wait(cmd)
 	close(stopCtxWatch)
@@ -590,6 +595,40 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	return CustomModelProbeResult{}, &ManagerActionError{
 		Code:    "PROBE_FAILED",
 		Message: "Unexpected custom repository probe response.",
+	}
+}
+
+func readBoundedJSONLLine(r *bufio.Reader, maxLineBytes int) ([]byte, bool, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = 1 << 20
+	}
+	var buf bytes.Buffer
+	oversized := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if !oversized {
+				if buf.Len()+len(chunk) > maxLineBytes {
+					oversized = true
+					buf.Reset()
+				} else {
+					buf.Write(chunk)
+				}
+			}
+			continue
+		}
+		if len(chunk) > 0 && !oversized {
+			if buf.Len()+len(chunk) > maxLineBytes {
+				oversized = true
+				buf.Reset()
+			} else {
+				buf.Write(chunk)
+			}
+		}
+		if oversized {
+			return nil, true, err
+		}
+		return bytes.TrimSpace(buf.Bytes()), false, err
 	}
 }
 

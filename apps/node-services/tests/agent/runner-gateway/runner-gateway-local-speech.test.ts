@@ -413,4 +413,90 @@ describe("Runner Gateway local speech", () => {
   it("exports LocalAsrTranscribeTimeoutError", () => {
     expect(new LocalAsrTranscribeTimeoutError()).toBeInstanceOf(Error);
   });
+
+  it("propagates voice-runtime vad_detector (silero/rms_fallback) into local_speech snapshots and preserves explicit daemon detectors", async () => {
+    const recorded: LocalSpeechSnapshot[] = [];
+    const registry = createTestLocalComputerRegistry();
+    registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+      recorded.push(snap);
+    });
+    const { gateway, connection, nextTranscribeCommand } =
+      await connect(registry);
+
+    // 1. Daemon sends initial local_speech snapshot with unknown vad_detector.
+    const baseSnap = speechSnapshot("v1");
+    baseSnap.runtime!.vad_detector = "unknown";
+    await connection.receive({
+      type: "runner.local_speech",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_speech: baseSnap,
+    });
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(1);
+    });
+    expect(recorded[0]!.runtime?.vad_detector).toBe("unknown");
+
+    // 2. Voice Runtime relays transcribeLocalAsr with vadDetector="silero" -> immediately updates & relays snapshot!
+    const p1 = gateway.transcribeLocalAsr({
+      ...target,
+      audioWavBase64: "UklGRg==",
+      vadDetector: "silero",
+    });
+    const req1 = await nextTranscribeCommand();
+    await connection.receive({
+      type: "executed",
+      kind: "local_asr_transcribe",
+      outcome: "succeeded",
+      ...identityOf(req1),
+      text: "ok",
+      model: "sensevoice-small",
+      requested_device: "cpu",
+    });
+    await p1;
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(2);
+    });
+    expect(recorded[1]!.runtime?.vad_detector).toBe("silero");
+
+    // 3. Subsequent daemon snapshot reporting "unknown" keeps the live voice-runtime "silero" detector.
+    const nextSnap = speechSnapshot("v2");
+    nextSnap.runtime!.vad_detector = "unknown";
+    await connection.receive({
+      type: "runner.local_speech",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 2,
+      local_speech: nextSnap,
+    });
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(3);
+    });
+    expect(recorded[2]!.runtime?.vad_detector).toBe("silero");
+
+    // 4. Voice Runtime transition to "rms_fallback" updates the snapshot immediately.
+    const p2 = gateway.transcribeLocalAsr({
+      ...target,
+      audioWavBase64: "UklGRg==",
+      vadDetector: "rms_fallback",
+    });
+    const req2 = await nextTranscribeCommand();
+    await connection.receive({
+      type: "executed",
+      kind: "local_asr_transcribe",
+      outcome: "succeeded",
+      ...identityOf(req2),
+      text: "fallback",
+      model: "sensevoice-small",
+      requested_device: "cpu",
+    });
+    await p2;
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(4);
+    });
+    expect(recorded[3]!.runtime?.vad_detector).toBe("rms_fallback");
+  });
 });

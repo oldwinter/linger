@@ -500,6 +500,9 @@ export const createLocalComputerRouteHandlers = (options: {
         ...(body.keep_loaded_seconds === undefined
           ? {}
           : { keepLoadedSeconds: body.keep_loaded_seconds }),
+        ...(body.vad_detector === undefined
+          ? {}
+          : { vadDetector: body.vad_detector }),
         audioWavBase64: body.audio_wav_base64,
         signal: context.req.raw.signal,
       });
@@ -2543,6 +2546,12 @@ const parseLocalSpeechActionCommand = (value: unknown) => {
   };
 };
 
+const LOCAL_SPEECH_VAD_DETECTORS: ReadonlySet<unknown> = new Set([
+  "silero",
+  "rms_fallback",
+  "unknown",
+]);
+
 const parseLocalAsrTranscribeRequest = (value: unknown) => {
   if (
     !isRecord(value) ||
@@ -2556,6 +2565,7 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
           "language",
           "use_gpu",
           "keep_loaded_seconds",
+          "vad_detector",
           "audio_wav_base64",
         ].includes(key),
     ) ||
@@ -2569,7 +2579,9 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     (value.language !== undefined && !isLocalSpeechLanguage(value.language)) ||
     (value.use_gpu !== undefined && typeof value.use_gpu !== "boolean") ||
     (value.keep_loaded_seconds !== undefined &&
-      !isKeepLoadedSeconds(value.keep_loaded_seconds))
+      !isKeepLoadedSeconds(value.keep_loaded_seconds)) ||
+    (value.vad_detector !== undefined &&
+      !LOCAL_SPEECH_VAD_DETECTORS.has(value.vad_detector))
   ) {
     throw new LocalComputerHttpError(
       400,
@@ -2585,6 +2597,7 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     readonly language?: string;
     readonly use_gpu?: boolean;
     readonly keep_loaded_seconds?: number;
+    readonly vad_detector?: "silero" | "rms_fallback" | "unknown";
     readonly audio_wav_base64: string;
   };
 };

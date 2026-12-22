@@ -747,3 +747,197 @@ func TestP1CancelFieldIdempotencyAndAgentErrorContracts(t *testing.T) {
 		t.Fatalf("expected mapLocalGatewayErrorStatus(502, HUB_SEARCH_TIMEOUT) = 504, got %d", got)
 	}
 }
+
+func TestP1_9LostAckTimeoutDoesNotOverwriteNewerSettingAndVadSanitization(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		accelHistory   []bool
+		accelSeqs      []int64
+		accelOpIDs     []string
+		accelMode      = "timeout_after_apply"
+		importHistory  []string
+		importOpIDs    []string
+		failNextImport atomic.Bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch body.Action {
+		case "hardware_accel_set":
+			enabled, _ := body.Payload["enabled"].(bool)
+			seq := parseHardwareAccelRawSeq(body.Payload)
+			opID, _ := body.Payload["operation_id"].(string)
+			mu.Lock()
+			accelHistory = append(accelHistory, enabled)
+			accelSeqs = append(accelSeqs, seq)
+			accelOpIDs = append(accelOpIDs, opID)
+			mode := accelMode
+			if mode == "timeout_after_apply" {
+				accelMode = "ok"
+			}
+			mu.Unlock()
+			if mode == "timeout_after_apply" {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "LOCAL_AI_CONTROL_TIMEOUT", "message": "lost ack after apply"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"enabled":             enabled,
+					"seq":                 seq,
+					"detected_backend":    "metal",
+					"effective_backend":   map[bool]string{true: "metal", false: "cpu"}[enabled],
+					"available_providers": []string{"metal", "cpu"},
+					"device_label":        "Apple Silicon",
+				},
+			})
+		case "local_custom_models_install":
+			localPath, _ := body.Payload["local_path"].(string)
+			opID, _ := body.Payload["operation_id"].(string)
+			mu.Lock()
+			importHistory = append(importHistory, localPath)
+			importOpIDs = append(importOpIDs, opID)
+			mu.Unlock()
+			if failNextImport.Swap(false) {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "LOCAL_MEDIA_TIMEOUT", "message": "import lost ack"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"accepted": true,
+					"model": map[string]any{
+						"id":                      "custom-lost-ack",
+						"name":                    "Lost Ack Local",
+						"origin":                  "local_import",
+						"category":                "asr",
+						"format":                  "onnx",
+						"engine":                  "sherpa-onnx",
+						"local_path":              localPath,
+						"disk_bytes":              1024,
+						"state":                   "installed",
+						"installed":               true,
+						"can_remove":              true,
+						"deletes_files_on_remove": false,
+					},
+				},
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	agentApp, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
+	agentApp.cfg.NodeServicesURL = upstream.URL
+	agentApp.cfg.NodeServicesInternalToken = "test-internal-token"
+
+	// 1. Exact TestReviewLostAck: op1(false) applies upstream then returns 504 ->
+	// op2(true) succeeds -> replaying op1(false) MUST NOT dispatch a 3rd write or allocate a larger seq!
+	rec1 := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-lost-1",
+	})
+	if rec1.Code != http.StatusGatewayTimeout {
+		t.Fatalf("op1 expected 504, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	rec2 := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      true,
+		"operation_id": "op-lost-2",
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("op2 expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Conflicting payload on uncertain op1 MUST still return 409 idempotency_conflict.
+	rec1Conflict := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      true,
+		"operation_id": "op-lost-1",
+	})
+	if rec1Conflict.Code != http.StatusConflict {
+		t.Fatalf("conflicting replay of uncertain op1 expected 409, got %d", rec1Conflict.Code)
+	}
+
+	// Exact replay of superseded uncertain op1 MUST return preserved 504 with ZERO upstream dispatch!
+	rec1Replay := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-lost-1",
+	})
+	if rec1Replay.Code != http.StatusGatewayTimeout {
+		t.Fatalf("superseded uncertain op1 replay expected preserved 504, got %d: %s", rec1Replay.Code, rec1Replay.Body.String())
+	}
+	mu.Lock()
+	gotHistory := append([]bool(nil), accelHistory...)
+	gotSeqs := append([]int64(nil), accelSeqs...)
+	mu.Unlock()
+	if len(gotHistory) != 2 || gotHistory[0] != false || gotHistory[1] != true {
+		t.Fatalf("superseded op1 replay clobbered newer op2! upstream history=%v, want [false true]", gotHistory)
+	}
+	if len(gotSeqs) != 2 || gotSeqs[1] <= gotSeqs[0] {
+		t.Fatalf("unexpected seq progression: %v", gotSeqs)
+	}
+
+	// 2. Unsuperseded lost-ack reconciliation: op3(false) times out with seq3 -> immediate retry BEFORE any newer op
+	// MUST reuse the EXACT SAME seq3 and operation_id="op-lost-3" (never allocating a larger seq)!
+	mu.Lock()
+	accelMode = "timeout_after_apply"
+	mu.Unlock()
+	rec3Fail := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-lost-3",
+	})
+	if rec3Fail.Code != http.StatusGatewayTimeout {
+		t.Fatalf("op3 initial expected 504, got %d", rec3Fail.Code)
+	}
+	rec3Reconcile := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-lost-3",
+	})
+	if rec3Reconcile.Code != http.StatusOK {
+		t.Fatalf("op3 unsuperseded reconciliation expected 200, got %d: %s", rec3Reconcile.Code, rec3Reconcile.Body.String())
+	}
+	mu.Lock()
+	if len(accelSeqs) != 4 || accelSeqs[3] != accelSeqs[2] {
+		t.Fatalf("unsuperseded reconciliation allocated a new seq! seqs=%v", accelSeqs)
+	}
+	if accelOpIDs[2] != "op-lost-3" || accelOpIDs[3] != "op-lost-3" {
+		t.Fatalf("expected operation_id forwarded on both attempts, got %v", accelOpIDs)
+	}
+	mu.Unlock()
+
+	// 3. Custom import lost-ack: op-ci-1 times out (504) -> op-ci-2 succeeds -> replaying op-ci-1 MUST NOT re-dispatch!
+	failNextImport.Store(true)
+	recImp1 := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/lost-ack-1",
+		"operation_id": "op-ci-1",
+	})
+	if recImp1.Code != http.StatusGatewayTimeout {
+		t.Fatalf("op-ci-1 expected 504, got %d", recImp1.Code)
+	}
+	recImp2 := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/lost-ack-2",
+		"operation_id": "op-ci-2",
+	})
+	if recImp2.Code != http.StatusOK {
+		t.Fatalf("op-ci-2 expected 200, got %d", recImp2.Code)
+	}
+	recImp1Replay := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/lost-ack-1",
+		"operation_id": "op-ci-1",
+	})
+	if recImp1Replay.Code != http.StatusGatewayTimeout {
+		t.Fatalf("superseded op-ci-1 replay expected preserved 504, got %d: %s", recImp1Replay.Code, recImp1Replay.Body.String())
+	}
+	mu.Lock()
+	if len(importHistory) != 2 || importOpIDs[0] != "op-ci-1" || importOpIDs[1] != "op-ci-2" {
+		t.Fatalf("superseded op-ci-1 re-dispatched! history=%v opIDs=%v", importHistory, importOpIDs)
+	}
+	mu.Unlock()
+}

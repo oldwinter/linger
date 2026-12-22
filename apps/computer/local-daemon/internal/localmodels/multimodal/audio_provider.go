@@ -1162,6 +1162,13 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 		if activeWorkerLoaded {
 			rtState = "loaded"
 		}
+		vadDetector := "unknown"
+		if base.Runtime != nil {
+			switch strings.ToLower(strings.TrimSpace(base.Runtime.VadDetector)) {
+			case "silero", "rms_fallback":
+				vadDetector = strings.ToLower(strings.TrimSpace(base.Runtime.VadDetector))
+			}
+		}
 		out.Runtime = &wire.LocalSpeechRuntime{
 			Running:           activeWorkerLoaded,
 			State:             rtState,
@@ -1171,6 +1178,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			EffectiveDevice:   effDev,
 			FallbackReason:    fallbackReason,
 			KeepLoadedSeconds: keepSecs,
+			VadDetector:       vadDetector,
 		}
 	}
 	return out

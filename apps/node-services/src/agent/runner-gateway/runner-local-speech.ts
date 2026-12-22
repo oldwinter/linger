@@ -62,6 +62,8 @@ export type LocalSpeechActionAck =
   | { readonly outcome: "accepted" }
   | { readonly outcome: "refused"; readonly refusal: LocalSpeechActionRefusal };
 
+export type LocalSpeechVadDetector = "silero" | "rms_fallback" | "unknown";
+
 /** One local ASR transcription request relayed to an owned Computer. */
 export interface LocalAsrTranscribeCommand {
   readonly tenantId: string;
@@ -71,6 +73,7 @@ export interface LocalAsrTranscribeCommand {
   readonly language?: string;
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
+  readonly vadDetector?: LocalSpeechVadDetector;
   readonly audioWavBase64: string;
   readonly signal?: AbortSignal;
 }
@@ -150,6 +153,10 @@ export class RunnerLocalSpeech {
 
   readonly #transcribeWaiters = new Map<string, TranscribeWaiter>();
 
+  readonly #reportedVadDetector = new Map<string, LocalSpeechVadDetector>();
+
+  readonly #daemonVadDetector = new Map<string, LocalSpeechVadDetector>();
+
   readonly #snapshotRelay: RunnerSnapshotRelay<LocalSpeechSnapshot>;
 
   constructor(
@@ -179,9 +186,19 @@ export class RunnerLocalSpeech {
       });
       return;
     }
+    const rawVad = frame.local_speech.runtime?.vad_detector;
+    if (rawVad === "silero" || rawVad === "rms_fallback") {
+      this.#daemonVadDetector.set(connection.runnerId, rawVad);
+    } else {
+      this.#daemonVadDetector.delete(connection.runnerId);
+    }
+    const enriched = this.#applyReportedVadDetector(
+      connection.runnerId,
+      frame.local_speech,
+    );
     connection.localSpeechRevision = frame.revision;
-    connection.localSpeechSnapshot = frame.local_speech;
-    this.#snapshotRelay.enqueue(connection.runnerId, frame.local_speech);
+    connection.localSpeechSnapshot = enriched;
+    this.#snapshotRelay.enqueue(connection.runnerId, enriched);
   }
 
   async act(command: LocalSpeechActionCommand): Promise<LocalSpeechActionAck> {
@@ -261,6 +278,22 @@ export class RunnerLocalSpeech {
       command.tenantId,
       command.ownerActorId,
     );
+    if (command.vadDetector !== undefined) {
+      this.#reportedVadDetector.set(command.computerId, command.vadDetector);
+      const currentSnap = connection.localSpeechSnapshot;
+      if (currentSnap?.runtime) {
+        const enriched = this.#applyReportedVadDetector(
+          connection.runnerId,
+          currentSnap,
+        );
+        if (
+          enriched.runtime?.vad_detector !== currentSnap.runtime.vad_detector
+        ) {
+          connection.localSpeechSnapshot = enriched;
+          this.#snapshotRelay.enqueue(connection.runnerId, enriched);
+        }
+      }
+    }
     const commandId = this.context.createId();
     const expiresAt = new Date(
       Date.now() + LOCAL_ASR_TRANSCRIBE_TIMEOUT_MS,
@@ -403,6 +436,8 @@ export class RunnerLocalSpeech {
   }
 
   disconnected(connection: ConnectedRunner): void {
+    this.#reportedVadDetector.delete(connection.runnerId);
+    this.#daemonVadDetector.delete(connection.runnerId);
     for (const [commandId, waiter] of this.#actionWaiters) {
       if (waiter.connection !== connection) continue;
       this.#actionWaiters.delete(commandId);
@@ -413,6 +448,33 @@ export class RunnerLocalSpeech {
       this.#transcribeWaiters.delete(commandId);
       waiter.reject(new LocalComputerOfflineError());
     }
+  }
+
+  #applyReportedVadDetector(
+    computerId: string,
+    snapshot: LocalSpeechSnapshot,
+  ): LocalSpeechSnapshot {
+    const rt = snapshot.runtime;
+    if (!rt) return snapshot;
+    const daemonVad = this.#daemonVadDetector.get(computerId);
+    if (daemonVad === "silero" || daemonVad === "rms_fallback") {
+      return snapshot;
+    }
+    const reported = this.#reportedVadDetector.get(computerId);
+    if (!reported) return snapshot;
+    if (reported === "unknown" && rt.vad_detector !== undefined) {
+      return snapshot;
+    }
+    if (rt.vad_detector === reported) {
+      return snapshot;
+    }
+    return {
+      ...snapshot,
+      runtime: {
+        ...rt,
+        vad_detector: reported,
+      },
+    };
   }
 
   #requireCapableConnection(

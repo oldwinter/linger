@@ -215,6 +215,13 @@ export function CustomModelsSection({
 
   const [drawerOpen, setDrawerOpen] = useState(false);
 
+  const buildRemoteSelectionKey = (
+    tId: string,
+    cId: string,
+    src: LocalCustomModelSource,
+    repo: string,
+  ) => `${tId}\u0000${cId}\u0000${src}\u0000${repo.trim()}`;
+
   // Remote repository form state
   const [repoId, setRepoId] = useState("");
   const [source, setSource] = useState<LocalCustomModelSource>("auto");
@@ -226,28 +233,42 @@ export function CustomModelsSection({
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] =
     useState<LocalCustomModelProbeResponse | null>(null);
+  const [probeSelectionKey, setProbeSelectionKey] = useState<string | null>(
+    null,
+  );
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   const probeSeqRef = useRef(0);
-  const repoIdRef = useRef(repoId);
-  const sourceRef = useRef(source);
+  const currentSelectionKey = buildRemoteSelectionKey(
+    tenantId,
+    computerId,
+    source,
+    repoId,
+  );
+  const currentSelectionKeyRef = useRef(currentSelectionKey);
   const remoteCategoryDirtyRef = useRef(remoteCategoryDirty);
   const remoteNameDirtyRef = useRef(remoteNameDirty);
-  const remoteNameRef = useRef(remoteName);
 
-  repoIdRef.current = repoId;
-  sourceRef.current = source;
+  currentSelectionKeyRef.current = currentSelectionKey;
   remoteCategoryDirtyRef.current = remoteCategoryDirty;
   remoteNameDirtyRef.current = remoteNameDirty;
-  remoteNameRef.current = remoteName;
 
-  function cancelPendingProbe() {
+  function cancelPendingProbe(clearAutoFilled = true) {
     probeSeqRef.current += 1;
     probeAbortRef.current?.abort();
     probeAbortRef.current = null;
     setProbing(false);
     setProbeResult(null);
+    setProbeSelectionKey(null);
+    if (clearAutoFilled) {
+      if (!remoteNameDirtyRef.current) {
+        setRemoteName("");
+      }
+      if (!remoteCategoryDirtyRef.current) {
+        setRemoteCategory("other");
+      }
+    }
   }
 
   // Local directory import form state
@@ -300,6 +321,12 @@ export function CustomModelsSection({
     const trimmed = repoId.trim();
     const reqSource = source;
     if (!trimmed || remoteDisabled) return;
+    const reqSelectionKey = buildRemoteSelectionKey(
+      tenantId,
+      computerId,
+      reqSource,
+      trimmed,
+    );
     probeAbortRef.current?.abort();
     const controller = new AbortController();
     probeAbortRef.current = controller;
@@ -319,25 +346,22 @@ export function CustomModelsSection({
       if (
         controller.signal.aborted ||
         seq !== probeSeqRef.current ||
-        repoIdRef.current.trim() !== trimmed ||
-        sourceRef.current !== reqSource
+        currentSelectionKeyRef.current !== reqSelectionKey
       ) {
         return;
       }
       setProbeResult(result);
+      setProbeSelectionKey(reqSelectionKey);
       if (!remoteCategoryDirtyRef.current && result.suggested_category) {
         setRemoteCategory(result.suggested_category);
       }
-      if (
-        !remoteNameDirtyRef.current &&
-        !remoteNameRef.current.trim() &&
-        result.suggested_name
-      ) {
+      if (!remoteNameDirtyRef.current && result.suggested_name) {
         setRemoteName(result.suggested_name);
       }
     } catch (error) {
       if (controller.signal.aborted || seq !== probeSeqRef.current) return;
       setProbeResult(null);
+      setProbeSelectionKey(null);
       setRemoteError(customErrorCopy(error, t));
     } finally {
       if (seq === probeSeqRef.current) {
@@ -349,12 +373,29 @@ export function CustomModelsSection({
   const remoteInstallMutation = useMutation({
     mutationFn: async () => {
       const trimmed = repoId.trim();
+      const submitSelectionKey = buildRemoteSelectionKey(
+        tenantId,
+        computerId,
+        source,
+        trimmed,
+      );
+      const matchesProbedSelection = probeSelectionKey === submitSelectionKey;
+      const effectiveCategory: LocalCustomModelCategory = remoteCategoryDirty
+        ? remoteCategory
+        : matchesProbedSelection
+          ? remoteCategory
+          : "other";
+      const effectiveName = remoteNameDirty
+        ? remoteName.trim()
+        : matchesProbedSelection
+          ? remoteName.trim()
+          : "";
       return await installLocalCustomModel(client, tenantId, computerId, {
         mode: "remote",
         repo_id: trimmed,
         source,
-        category: remoteCategory,
-        ...(remoteName.trim() ? { name: remoteName.trim() } : {}),
+        category: effectiveCategory,
+        ...(effectiveName ? { name: effectiveName } : {}),
       });
     },
     onMutate: () => {
@@ -363,7 +404,7 @@ export function CustomModelsSection({
     },
     onSuccess: async (resp) => {
       const label = resp.model?.name || repoId.trim();
-      cancelPendingProbe();
+      cancelPendingProbe(false);
       setRemoteNotice(t(m.remoteInstallSuccess, { name: label }));
       setRepoId("");
       setRemoteName("");

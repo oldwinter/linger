@@ -67,8 +67,8 @@ export function VadStatusCard({
     | "silero"
     | "rms_fallback"
     | "installing"
+    | "pack_missing"
     | "standby"
-    | "rms_no_pack"
     | "unverified";
 
   const mode: VadCardMode =
@@ -81,13 +81,16 @@ export function VadStatusCard({
           : packInstalled
             ? "standby"
             : packAvailability.installableOnSlim
-              ? "rms_no_pack"
+              ? "pack_missing"
               : "unverified";
 
   const statusTone =
     mode === "silero"
       ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
-      : mode === "installing" || mode === "standby"
+      : mode === "installing" ||
+          mode === "standby" ||
+          mode === "rms_fallback" ||
+          mode === "pack_missing"
         ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
         : "bg-muted text-muted-foreground";
 
@@ -98,18 +101,22 @@ export function VadStatusCard({
         ? t(m.vadStatusInstalling)
         : mode === "standby"
           ? t(m.vadStatusStandby)
-          : mode === "rms_fallback" || mode === "rms_no_pack"
-            ? t(m.vadStatusFallback)
-            : t(m.vadStatusUnverified);
+          : mode === "pack_missing"
+            ? t(m.vadStatusPackMissing)
+            : mode === "rms_fallback"
+              ? t(m.vadStatusFallback)
+              : t(m.vadStatusUnverified);
 
   const engineLabel =
     mode === "silero"
       ? t(m.vadEngineSilero)
       : mode === "standby"
         ? t(m.vadEngineStandby)
-        : mode === "rms_fallback" || mode === "rms_no_pack"
-          ? t(m.vadEngineRms)
-          : t(m.vadEngineUnverified);
+        : mode === "pack_missing"
+          ? t(m.vadEnginePackMissing)
+          : mode === "rms_fallback"
+            ? t(m.vadEngineRms)
+            : t(m.vadEngineUnverified);
 
   const description =
     mode === "silero"
@@ -118,15 +125,19 @@ export function VadStatusCard({
         ? t(m.vadDescInstalling)
         : mode === "standby"
           ? t(m.vadDescStandby)
-          : mode === "rms_no_pack" || mode === "rms_fallback"
-            ? t(m.vadDescRmsNoPack)
-            : localSpeechEnabled
-              ? t(m.vadDescUnverified)
-              : t(m.vadDescRmsDisabled);
+          : mode === "pack_missing"
+            ? t(m.vadDescPackMissing)
+            : mode === "rms_fallback"
+              ? packInstalled
+                ? t(m.vadDescRmsWithPack)
+                : t(m.vadDescRmsNoPack)
+              : localSpeechEnabled
+                ? t(m.vadDescUnverified)
+                : t(m.vadDescRmsDisabled);
 
   const bridge = getDesktopOptionalPacksBridge();
   const canInstallPack = Boolean(
-    mode === "rms_no_pack" &&
+    (mode === "pack_missing" || (mode === "rms_fallback" && !packInstalled)) &&
     packAvailability.installableOnSlim &&
     bridge?.install,
   );
@@ -154,7 +165,7 @@ export function VadStatusCard({
       data-vad-engine={
         mode === "silero"
           ? "silero"
-          : mode === "rms_fallback" || mode === "rms_no_pack"
+          : mode === "rms_fallback"
             ? "rms"
             : "unknown"
       }

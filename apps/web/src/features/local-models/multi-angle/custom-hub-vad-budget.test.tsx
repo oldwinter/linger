@@ -462,13 +462,14 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
 
     cleanup();
 
-    // Case 2: Desktop Slim without Voice Pack -> honest RMS fallback + install CTA
+    // Case 2: Desktop Slim without Voice Pack + no reported vad_detector -> honest pack_missing (NEVER "Fallback active"!)
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       optionalPacks: {
         getSnapshot: async () => ({
           profile: "slim",
           packs: [{ id: "voice", state: "not-installed", supported: true }],
         }),
+        install: async () => ({ state: "installed" }),
       },
     };
     const qc1 = new QueryClient({
@@ -487,10 +488,17 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     await waitFor(() => {
       expect(
         container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("pack_missing");
+      expect(
+        container
           .querySelector("[data-vad-status-card]")
           ?.getAttribute("data-vad-engine"),
-      ).toBe("rms");
+      ).toBe("unknown");
     });
+    expect(container.textContent).not.toMatch(/Fallback active/i);
+    expect(container.textContent).toMatch(/Install Voice Pack/i);
 
     cleanup();
 
@@ -522,11 +530,90 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
           .querySelector("[data-vad-status-pill]")
           ?.getAttribute("data-vad-status-pill"),
       ).toBe("standby");
+      expect(
+        res2.container
+          .querySelector("[data-vad-status-card]")
+          ?.getAttribute("data-vad-engine"),
+      ).toBe("unknown");
     });
 
     cleanup();
 
-    // Case 4: Live voice runtime explicitly confirms vad_detector="silero" -> lights up Silero Ready!
+    // Case 4: Desktop Voice Pack IS installed, and runtime explicitly reports vad_detector="rms_fallback" ->
+    // MUST NOT falsely claim "The local Voice Pack is not installed yet"!
+    vadState.detector = "rms_fallback";
+    const qcRmsWithPack = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resRmsWithPack = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcRmsWithPack}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resRmsWithPack.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("rms_fallback");
+      expect(
+        resRmsWithPack.container
+          .querySelector("[data-vad-status-card]")
+          ?.getAttribute("data-vad-engine"),
+      ).toBe("rms");
+    });
+    expect(resRmsWithPack.container.textContent).not.toMatch(
+      /Voice Pack is not installed yet/i,
+    );
+    expect(resRmsWithPack.container.textContent).toMatch(
+      /Voice Pack is installed, but the voice runtime fell back to RMS/i,
+    );
+
+    cleanup();
+
+    // Case 5: Slim without Voice Pack + runtime explicitly reports vad_detector="rms_fallback" -> RMS fallback + install CTA
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: async () => ({
+          profile: "slim",
+          packs: [{ id: "voice", state: "not-installed", supported: true }],
+        }),
+        install: async () => ({ state: "installed" }),
+      },
+    };
+    const qcRmsNoPack = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resRmsNoPack = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcRmsNoPack}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resRmsNoPack.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("rms_fallback");
+      expect(
+        resRmsNoPack.container
+          .querySelector("[data-vad-status-card]")
+          ?.getAttribute("data-vad-engine"),
+      ).toBe("rms");
+    });
+    expect(resRmsNoPack.container.textContent).toMatch(/Install Voice Pack/i);
+
+    cleanup();
+
+    // Case 6: Live voice runtime explicitly confirms vad_detector="silero" -> lights up Silero Ready!
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     vadState.detector = "silero";
     const qc3 = new QueryClient({
@@ -711,6 +798,134 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     });
   });
 
+  it("clears completed probe auto-fill suggestions on repo change and auto-fills next probed repo cleanly (P1-7)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const submittedBodies: Record<string, unknown>[] = [];
+
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: [],
+    }));
+    runtime.server.on("POST", localCustomModelProbePath, ({ body }) => {
+      const payload = (body ?? {}) as { repo_id?: string };
+      if (payload.repo_id === "org/A") {
+        return {
+          computer_id: computerId,
+          repo_id: "org/A",
+          source: "huggingface",
+          suggested_id: "custom-org-a",
+          suggested_name: "stale-A",
+          detected_format: "onnx",
+          suggested_category: "tts",
+          suggested_engine: "sherpa-onnx",
+          estimated_disk_bytes: 120 * MiB,
+          estimated_peak_bytes: 180 * MiB,
+          file_count: 3,
+          weight_file_count: 1,
+          has_weights: true,
+          fit: "fits_comfortably",
+        };
+      }
+      return {
+        computer_id: computerId,
+        repo_id: "org/B",
+        source: "huggingface",
+        suggested_id: "custom-org-b",
+        suggested_name: "fresh-B",
+        detected_format: "onnx",
+        suggested_category: "embedding",
+        suggested_engine: "onnx-runtime",
+        estimated_disk_bytes: 200 * MiB,
+        estimated_peak_bytes: 300 * MiB,
+        file_count: 4,
+        weight_file_count: 1,
+        has_weights: true,
+        fit: "fits_comfortably",
+      };
+    });
+    runtime.server.on("POST", localCustomModelsPath, ({ body }) => {
+      submittedBodies.push((body ?? {}) as Record<string, unknown>);
+      return {
+        accepted: true,
+        computer_id: computerId,
+        models: [],
+      };
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qc}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <CustomModelsSection
+              computerId={computerId}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const repoInput = container.querySelector(
+      "[data-custom-repo-input]",
+    ) as HTMLInputElement;
+    const nameInput = container.querySelector(
+      'form[data-custom-remote-card] input[maxlength="128"]',
+    ) as HTMLInputElement;
+
+    // 1. Probe org/A and wait for auto-filled "stale-A" + "tts".
+    fireEvent.change(repoInput, { target: { value: "org/A" } });
+    fireEvent.click(container.querySelector("[data-custom-probe-btn]")!);
+    await waitFor(() => {
+      expect(nameInput.value).toBe("stale-A");
+    });
+
+    // 2. Switch repo to org/B directly -> stale-A & tts MUST immediately clear, and install POST MUST NOT leak them!
+    fireEvent.change(repoInput, { target: { value: "org/B" } });
+    await waitFor(() => {
+      expect(nameInput.value).toBe("");
+    });
+    fireEvent.click(
+      container.querySelector(
+        'form[data-custom-remote-card] button[type="submit"]',
+      )!,
+    );
+    await waitFor(() => {
+      expect(submittedBodies.length).toBe(1);
+    });
+    expect(submittedBodies[0]).toEqual({
+      mode: "remote",
+      repo_id: "org/B",
+      source: "auto",
+      category: "other",
+    });
+
+    // 3. Subsequent probe of org/B cleanly auto-fills "fresh-B" + "embedding".
+    fireEvent.change(repoInput, { target: { value: "org/B" } });
+    fireEvent.click(container.querySelector("[data-custom-probe-btn]")!);
+    await waitFor(() => {
+      expect(nameInput.value).toBe("fresh-B");
+    });
+    fireEvent.click(
+      container.querySelector(
+        'form[data-custom-remote-card] button[type="submit"]',
+      )!,
+    );
+    await waitFor(() => {
+      expect(submittedBodies.length).toBe(2);
+    });
+    expect(submittedBodies[1]).toMatchObject({
+      mode: "remote",
+      repo_id: "org/B",
+      name: "fresh-B",
+      category: "embedding",
+    });
+  });
+
   it("breaks down ONNX and Audio resident memory honestly (zero when unloaded, distinct segments when active)", () => {
     const view = makeBaseLocalModelsView();
 
@@ -743,11 +958,13 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
         audio_resident_bytes: 768 * MiB,
         onnx_active_models: ["pp-ocrv6-medium"],
         audio_active_models: ["lx-kokoro-v1.1-multi"],
+        resident_memory_estimated: true,
       },
     };
     const activeBudget = computeUnifiedMultimodalBudget(view, activeStatus)!;
     expect(activeBudget.onnxResidentBytes).toBe(512 * MiB);
     expect(activeBudget.audioResidentBytes).toBe(768 * MiB);
+    expect(activeBudget.residentMemoryEstimated).toBe(true);
     expect(activeBudget.onnxPercent).toBeGreaterThan(0);
     expect(activeBudget.audioPercent).toBeGreaterThan(0);
 
@@ -775,6 +992,10 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     expect(
       container.querySelector('[data-multimodal-bar-segment="audio"]'),
     ).toBeTruthy();
+    // P2-B: Estimated resident footprint MUST display explicit Estimated badge.
+    expect(
+      container.querySelector("[data-pool-estimated-badge]")?.textContent,
+    ).toMatch(/Estimated/i);
     expect(screen.getByText(/pp-ocrv6-medium/)).toBeTruthy();
     expect(screen.getByText(/lx-kokoro-v1\.1-multi/)).toBeTruthy();
 

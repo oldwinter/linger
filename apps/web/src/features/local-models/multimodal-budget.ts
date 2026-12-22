@@ -53,6 +53,7 @@ export interface UnifiedMultimodalBudget {
   readonly audioResidentBytes: number;
   readonly onnxActiveModels: readonly string[];
   readonly audioActiveModels: readonly string[];
+  readonly residentMemoryEstimated: boolean;
   readonly activeMultimodalBytes: number;
   readonly activeModelBytes: number;
   readonly headroomBytes: number;
@@ -413,6 +414,7 @@ export function computeUnifiedMultimodalBudget(
     audioResidentBytes,
     onnxActiveModels,
     audioActiveModels,
+    residentMemoryEstimated: Boolean(liveArbiter?.resident_memory_estimated),
     activeMultimodalBytes,
     activeModelBytes,
     headroomBytes,

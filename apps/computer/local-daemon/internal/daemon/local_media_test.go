@@ -684,3 +684,61 @@ func TestLocalMediaServiceAudioLeaseDedupStrictCancelAndHubAirgapCode(t *testing
 		t.Fatal("expected unknown field in RemoveCustomModel payload to fail closed")
 	}
 }
+
+func TestLocalAiControllerOperationIDDeduplicationAndSeqSafety(t *testing.T) {
+	stateDir := t.TempDir()
+	ctrl := NewLocalAiController("comp-idem")
+	ctrl.SetStateDir(stateDir)
+
+	var accelChangeCount int
+	var accelValues []bool
+	ctrl.SetOnHardwareAccelChange(func(enabled bool) {
+		accelChangeCount++
+		accelValues = append(accelValues, enabled)
+	})
+
+	// 1. op1 sets enabled=false with seq=100; exact replay with same operation_id returns cached result with 0 extra hook invocations.
+	rawOp1 := json.RawMessage(`{"enabled":false,"seq":100,"operation_id":"op-daemon-1"}`)
+	res1, err := ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 first execute: %v", err)
+	}
+	if enabled, _ := res1["enabled"].(bool); enabled {
+		t.Fatalf("expected enabled=false, got %+v", res1)
+	}
+	res1Replay, err := ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 replay execute: %v", err)
+	}
+	if enabled, _ := res1Replay["enabled"].(bool); enabled {
+		t.Fatalf("expected cached enabled=false, got %+v", res1Replay)
+	}
+	if accelChangeCount != 1 {
+		t.Fatalf("expected exactly 1 hardware accel change callback for deduplicated op1, got %d", accelChangeCount)
+	}
+
+	// 2. Same operation_id with different params MUST fail closed with conflict.
+	if _, err := ctrl.Execute("hardware_accel_set", json.RawMessage(`{"enabled":true,"seq":100,"operation_id":"op-daemon-1"}`)); err == nil {
+		t.Fatal("expected idempotency conflict for same operation_id with different enabled value")
+	}
+
+	// 3. op2 sets enabled=true with seq=200 -> replaying stale op1 (seq=100) MUST NOT overwrite disk or fire false callback!
+	res2, err := ctrl.Execute("hardware_accel_set", json.RawMessage(`{"enabled":true,"seq":200,"operation_id":"op-daemon-2"}`))
+	if err != nil {
+		t.Fatalf("op2 execute: %v", err)
+	}
+	if enabled, _ := res2["enabled"].(bool); !enabled {
+		t.Fatalf("expected enabled=true, got %+v", res2)
+	}
+	_, err = ctrl.Execute("hardware_accel_set", rawOp1)
+	if err != nil {
+		t.Fatalf("op1 stale replay execute: %v", err)
+	}
+	persisted := multimodal.GetHardwareAccel(stateDir)
+	if !persisted.Enabled || persisted.Seq != 200 {
+		t.Fatalf("stale op1 replay clobbered newer state! got %+v", persisted)
+	}
+	if len(accelValues) != 2 || accelValues[0] != false || accelValues[1] != true {
+		t.Fatalf("unexpected callback sequence: %v", accelValues)
+	}
+}

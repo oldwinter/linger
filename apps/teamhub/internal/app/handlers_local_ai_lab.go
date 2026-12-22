@@ -383,6 +383,20 @@ func (s *hardwareAccelPendingStore) NextSeq(tenantID, computerID string) int64 {
 	return s.entryLocked(key).nextSeqLocked()
 }
 
+func (s *hardwareAccelPendingStore) CurrentSeq(tenantID, computerID string) int64 {
+	if s == nil {
+		return 0
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return 0
+	}
+	return entry.lastSeq
+}
+
 func (s *hardwareAccelPendingStore) ObserveSeq(tenantID, computerID string, seq int64) {
 	if s == nil || seq <= 0 {
 		return

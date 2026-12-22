@@ -392,6 +392,9 @@ func sanitizeLocalSpeechSnapshot(snapshot *teamhubinternal.LocalSpeechSnapshot) 
 		if rt.FallbackReason != nil && !rt.FallbackReason.Valid() {
 			rt.FallbackReason = nil
 		}
+		if rt.VadDetector != nil && !rt.VadDetector.Valid() {
+			rt.VadDetector = nil
+		}
 		if rt.KeepLoadedSeconds < -1 || rt.KeepLoadedSeconds > 86400 {
 			rt.KeepLoadedSeconds = 900
 		}

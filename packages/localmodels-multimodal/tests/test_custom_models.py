@@ -755,6 +755,125 @@ class CustomModelsTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_p1_4_chunked_metadata_probe_invariance_and_throttling(self) -> None:
+        # Build a realistic ~335 KiB metadata manifest (1 ONNX weight + 5500 JSON entries),
+        # well below MAX_TREE_RESPONSE_BYTES (8 MiB), and serve it in 3 chunk sizes:
+        # single write, 62-byte flushes, and 512-byte flushes.
+        tree_entries = [{"type": "file", "path": "model.onnx", "size": 4096}]
+        for idx in range(5500):
+            tree_entries.append(
+                {"type": "file", "path": f"shards/meta_{idx:05d}.json", "size": 128}
+            )
+        raw_manifest = json.dumps(tree_entries).encode("utf-8")
+        self.assertGreater(len(raw_manifest), 300_000)
+
+        results: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        for chunk_size in (0, 62, 512):
+            cs = chunk_size
+
+            class _ChunkedHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw_manifest)))
+                    self.end_headers()
+                    if cs <= 0:
+                        self.wfile.write(raw_manifest)
+                        self.wfile.flush()
+                        return
+                    for off in range(0, len(raw_manifest), cs):
+                        self.wfile.write(raw_manifest[off : off + cs])
+                        self.wfile.flush()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedHandler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            events: List[Dict[str, Any]] = []
+            try:
+                res = custom_models.probe_custom_repo(
+                    "org/chunked-onnx",
+                    self.paths,
+                    source="huggingface",
+                    hf_endpoint=f"http://127.0.0.1:{httpd.server_port}",
+                    emit=events.append,
+                )
+                results.append((res, events))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        base_res, _ = results[0]
+        self.assertEqual(base_res["detected_format"], "onnx")
+        self.assertEqual(base_res["file_count"], 5501)
+        self.assertEqual(base_res["weight_file_count"], 1)
+        self.assertTrue(base_res["has_weights"])
+        base_bytes = sum(t["bytes_received"] for t in base_res["transfers"])
+        self.assertEqual(base_bytes, len(raw_manifest))
+
+        for res, events in results[1:]:
+            self.assertEqual(res["detected_format"], base_res["detected_format"])
+            self.assertEqual(res["file_count"], base_res["file_count"])
+            self.assertEqual(res["weight_file_count"], base_res["weight_file_count"])
+            self.assertEqual(
+                sum(t["bytes_received"] for t in res["transfers"]),
+                base_bytes,
+            )
+            progress_events = [e for e in events if e.get("event") == "progress"]
+            # Throttled by 16 KiB boundary crossings: never emits thousands of 62-byte JSONL lines.
+            self.assertLess(len(progress_events), 100)
+            self.assertGreater(len(progress_events), 0)
+
+    def test_p2_a_install_gen_only_mismatch_aborts_activation_without_target_dir(self) -> None:
+        from unittest import mock
+
+        server = _RepoFixtureServer(
+            {
+                "org/gen-check-model": {
+                    "model.onnx": b"GEN_CHECK_WEIGHTS" * 32,
+                }
+            }
+        )
+        real_download = custom_models.download_model
+
+        def _bump_gen_before_swap(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            orig_before_swap = kwargs.get("before_swap")
+
+            def _wrapped_before_swap() -> None:
+                # Mutate ONLY install_gen (keep install_token identical) right before swap.
+                entries = custom_models.read_custom_registry(self.paths, strict=True)
+                self.assertEqual(len(entries), 1)
+                entries[0]["install_gen"] = int(entries[0].get("install_gen") or 0) + 1
+                custom_models._write_custom_registry_locked(self.paths, entries)
+                if orig_before_swap is not None:
+                    orig_before_swap()
+
+            kwargs["before_swap"] = _wrapped_before_swap
+            return real_download(*args, **kwargs)
+
+        try:
+            with mock.patch.object(custom_models, "download_model", side_effect=_bump_gen_before_swap):
+                with self.assertRaises(MultimodalError) as ctx:
+                    custom_models.install_custom_remote(
+                        "org/gen-check-model",
+                        self.paths,
+                        self.platform_info,
+                        lambda _: None,
+                        source="huggingface",
+                        model_id="custom-gen-only-mismatch",
+                        hf_endpoint=server.url,
+                    )
+            self.assertEqual(ctx.exception.code, "CUSTOM_MODEL_CONFLICT")
+            target_dir = self.paths.model_dir(
+                custom_models.CUSTOM_ENGINE_STORAGE_BUCKET,
+                "custom-gen-only-mismatch",
+            )
+            self.assertFalse(target_dir.exists(), "target model dir must not exist after install_gen conflict")
+        finally:
+            server.close()
+
 
 if __name__ == "__main__":
     unittest.main()

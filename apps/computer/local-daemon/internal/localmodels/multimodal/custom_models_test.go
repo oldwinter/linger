@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -489,5 +490,168 @@ func TestResidentMemoryZeroWhenWorkersEmptyAndArbiterActiveModality(t *testing.T
 	st := arb.Status()
 	if st.ActiveModality != string(ModalityAudio) || st.ActiveMultimodalBytes != audioBytes {
 		t.Fatalf("expected ActiveModality=audio and ActiveMultimodalBytes=%d, got %+v", audioBytes, st)
+	}
+}
+
+func TestProbeCustomModelValidChunkedMetadataInvariance(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	buildManifest := func(jsonFileCount int, padLen int) []byte {
+		type entry struct {
+			Type string `json:"type"`
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+		}
+		items := make([]entry, 0, jsonFileCount+1)
+		items = append(items, entry{Type: "file", Path: "weights.onnx", Size: 4096})
+		pad := strings.Repeat("a", padLen)
+		for i := 0; i < jsonFileCount; i++ {
+			items = append(items, entry{
+				Type: "file",
+				Path: fmt.Sprintf("shards/%s_%05d.json", pad, i),
+				Size: 128,
+			})
+		}
+		raw, err := json.Marshal(items)
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		return raw
+	}
+
+	manifests := []struct {
+		name       string
+		raw        []byte
+		chunkSizes []int
+	}{
+		{
+			name:       "335KiB_62B_flushes",
+			raw:        buildManifest(5500, 4),
+			chunkSizes: []int{0, 62, 512},
+		},
+		{
+			name:       "2.7MiB_512B_flushes",
+			raw:        buildManifest(12000, 180),
+			chunkSizes: []int{0, 512},
+		},
+	}
+
+	for _, tc := range manifests {
+		t.Run(tc.name, func(t *testing.T) {
+			var expectedProbe CustomModelProbeResult
+			var expectedBytes int64
+			for idx, chunkSize := range tc.chunkSizes {
+				cs := chunkSize
+				raw := tc.raw
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+					w.WriteHeader(http.StatusOK)
+					flusher, canFlush := w.(http.Flusher)
+					if cs <= 0 {
+						_, _ = w.Write(raw)
+						if canFlush {
+							flusher.Flush()
+						}
+						return
+					}
+					for off := 0; off < len(raw); off += cs {
+						end := off + cs
+						if end > len(raw) {
+							end = len(raw)
+						}
+						_, _ = w.Write(raw[off:end])
+						if canFlush {
+							flusher.Flush()
+						}
+					}
+				}))
+				stateDir := t.TempDir()
+				ledger := &networkactivity.Ledger{}
+				mgr, err := NewManager(ManagerConfig{
+					StateDirectory:           stateDir,
+					BaseDirectory:            filepath.Join(stateDir, "models"),
+					ToolsDirectory:           filepath.Join(stateDir, "tools"),
+					HFEndpoint:               srv.URL,
+					AllowUnsupportedPlatform: true,
+					ActivityLedger:           ledger,
+				})
+				if err != nil {
+					srv.Close()
+					t.Fatalf("NewManager: %v", err)
+				}
+				res, err := mgr.ProbeCustomModel(context.Background(), CustomModelProbeRequest{
+					RepoID: "org/chunked-onnx",
+					Source: "huggingface",
+				})
+				_ = mgr.Close(context.Background())
+				srv.Close()
+				if err != nil {
+					t.Fatalf("chunkSize=%d ProbeCustomModel failed: %v", cs, err)
+				}
+				var gotBytes int64
+				for _, e := range ledger.Snapshot("") {
+					if e.Kind == "custom_model_probe" && e.State == "complete" && !e.Estimated {
+						gotBytes += e.Received
+					}
+				}
+				if gotBytes != int64(len(raw)) {
+					t.Fatalf("chunkSize=%d recorded bytes=%d, want exact manifest len=%d", cs, gotBytes, len(raw))
+				}
+				if idx == 0 {
+					expectedProbe = res
+					expectedBytes = gotBytes
+					if res.DetectedFormat != "onnx" || !res.HasWeights || res.WeightFileCount != 1 {
+						t.Fatalf("unexpected probe profile: %+v", res)
+					}
+				} else {
+					if res.DetectedFormat != expectedProbe.DetectedFormat ||
+						res.FileCount != expectedProbe.FileCount ||
+						res.WeightFileCount != expectedProbe.WeightFileCount ||
+						res.HasWeights != expectedProbe.HasWeights ||
+						gotBytes != expectedBytes {
+						t.Fatalf("chunkSize=%d diverged from single-write: got=(%+v, bytes=%d) want=(%+v, bytes=%d)",
+							cs, res, gotBytes, expectedProbe, expectedBytes)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAudioProviderMergeSpeechSnapshotSetsHonestVadDetector(t *testing.T) {
+	ap := &AudioProvider{
+		now: time.Now,
+		cfg: AudioVoiceConfig{
+			SpeechModelID:        ModelIDFunASRNano,
+			SpeechLanguage:       "auto",
+			SpeechKeepLoadedSecs: 900,
+		},
+		workers: map[string]*managedAudioWorker{},
+	}
+
+	// 1. Without a base live detector, lx-* snapshot MUST explicitly set "unknown" (never fabricate "silero").
+	mergedUnknown := ap.MergeSpeechSnapshot(context.Background(), wire.LocalSpeechSnapshot{
+		Available: true,
+	})
+	if mergedUnknown.Runtime == nil || mergedUnknown.Runtime.VadDetector != "unknown" {
+		t.Fatalf("expected honest VadDetector=unknown when base has no detector, got %+v", mergedUnknown.Runtime)
+	}
+
+	// 2. When base runtime reports a real detector ("silero" or "rms_fallback"), preserve it losslessly.
+	for _, want := range []string{"silero", "rms_fallback"} {
+		merged := ap.MergeSpeechSnapshot(context.Background(), wire.LocalSpeechSnapshot{
+			Available: true,
+			Runtime: &wire.LocalSpeechRuntime{
+				Running:     true,
+				State:       "loaded",
+				VadDetector: want,
+			},
+		})
+		if merged.Runtime == nil || merged.Runtime.VadDetector != want {
+			t.Fatalf("expected preserved VadDetector=%q, got %+v", want, merged.Runtime)
+		}
 	}
 }

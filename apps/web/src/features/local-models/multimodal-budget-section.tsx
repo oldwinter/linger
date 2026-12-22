@@ -1124,9 +1124,20 @@ export function MultimodalBudgetSection({
         }
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-foreground">
-            {t(ch.poolBreakdownTitle)}
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-foreground">
+              {t(ch.poolBreakdownTitle)}
+            </span>
+            {budget.residentMemoryEstimated &&
+            (budget.onnxResidentBytes > 0 || budget.audioResidentBytes > 0) ? (
+              <span
+                className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                data-pool-estimated-badge=""
+              >
+                {t(ch.poolEstimatedBadge)}
+              </span>
+            ) : null}
+          </div>
           {budget.onnxResidentBytes === 0 && budget.audioResidentBytes === 0 ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
               <span

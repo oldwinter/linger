@@ -9,6 +9,7 @@ import signal
 import stat
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import uuid
@@ -19,6 +20,7 @@ from . import SCHEMA_EVENT
 from .catalog import CROSS_PLATFORM_TARGETS, ENGINES_BY_ID, MODELS_BY_ID, ArtifactSpec, ModelSpec
 from .engines import MultimodalError
 from .models import (
+    NETWORK_READ_CHUNK_BYTES,
     WEIGHT_FILE_SUFFIXES,
     EmitFn,
     _TransferTracker,
@@ -686,9 +688,22 @@ def probe_custom_repo(
         source_override=clean_source,
     )
 
+    last_emit_bytes = 0
+    last_emit_at = 0.0
+
     def _on_transfer_delta(host: str, _delta: int) -> None:
+        nonlocal last_emit_bytes, last_emit_at
         if emit is None:
             return
+        total = tracker.total_bytes()
+        now = time.monotonic()
+        crossed_chunk = (total // NETWORK_READ_CHUNK_BYTES) > (
+            last_emit_bytes // NETWORK_READ_CHUNK_BYTES
+        )
+        if last_emit_bytes > 0 and not crossed_chunk and (now - last_emit_at) < 0.25:
+            return
+        last_emit_bytes = total
+        last_emit_at = now
         emit(
             {
                 "schema": SCHEMA_EVENT,
@@ -696,7 +711,7 @@ def probe_custom_repo(
                 "target_type": "custom_model",
                 "target_id": clean_repo,
                 "source_host": host,
-                "done_bytes": tracker.total_bytes(),
+                "done_bytes": total,
                 "transfers": tracker.snapshot("partial", estimated=False),
             }
         )
@@ -899,6 +914,7 @@ def install_custom_remote(
                 }
                 entries.append(entry)
             _write_custom_registry_locked(paths, entries)
+            expected_gen = int(entry.get("install_gen") or 0)
         finally:
             reg_lock.release()
 
@@ -923,11 +939,13 @@ def install_custom_remote(
             try:
                 cur_entries = read_custom_registry(paths, strict=True)
                 matched = next((item for item in cur_entries if item["id"] == resolved_id), None)
+                matched_gen = int(matched.get("install_gen") or 0) if matched is not None else -1
                 if (
                     matched is None
                     or matched.get("origin") != "remote"
                     or matched.get("repo_id") != clean_repo
                     or matched.get("install_token") != install_token
+                    or matched_gen != expected_gen
                 ):
                     raise MultimodalError(
                         "CUSTOM_MODEL_CONFLICT",
@@ -976,7 +994,11 @@ def install_custom_remote(
             try:
                 entries = read_custom_registry(paths, strict=True)
                 for idx, item in enumerate(entries):
-                    if item["id"] == resolved_id and item.get("install_token") == install_token:
+                    if (
+                        item["id"] == resolved_id
+                        and item.get("install_token") == install_token
+                        and int(item.get("install_gen") or 0) == expected_gen
+                    ):
                         updated_entry = dict(item)
                         updated_entry["format"] = profile["detected_format"]
                         updated_entry["engine"] = profile["suggested_engine"]
