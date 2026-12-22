@@ -17,6 +17,7 @@ import {
   assistantWorkspacesQueryKey,
   formatFriendlyHomePath,
   getDesktopAssistantWorkspacesApi,
+  isBlockingSyncErrorCode,
   resolveAssistantFolderAvailability,
   resolveAssistantWorkspaceErrorMessage,
   type DesktopAssistantWorkspacesSummary,
@@ -145,6 +146,13 @@ export function AssistantFileLocationRow({
         return;
       }
       if (!res.ok) {
+        if (isBlockingSyncErrorCode(res.code)) {
+          const blockingCode = res.code;
+          queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
+            assistantWorkspacesQueryKey(reqTenant),
+            (prev) => (prev ? { ...prev, syncErrorCode: blockingCode } : prev),
+          );
+        }
         showToast({
           message: t(m.localEntryOpenFailed, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),

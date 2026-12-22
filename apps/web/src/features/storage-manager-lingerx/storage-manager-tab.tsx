@@ -39,6 +39,7 @@ import {
   formatSafeStorageError,
   getDesktopAssistantWorkspacesApi,
   getDesktopStorageManagerApi,
+  isBlockingSyncErrorCode,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
   resolveAssistantWorkspaceErrorMessage,
@@ -46,6 +47,7 @@ import {
   unwrapTrashPurgeCall,
   type AllowedAssistantWorkspaceOpenTarget,
   type AllowedStorageFolderTarget,
+  type DesktopAssistantWorkspacesSummary,
   type DesktopCleanupGenerationFloor,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
@@ -1146,6 +1148,14 @@ export function StorageManagerTab({
         });
         if (activeTenantIdRef.current !== reqTenantId) return;
         if (!res.ok) {
+          if (isBlockingSyncErrorCode(res.code)) {
+            const blockingCode = res.code;
+            queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
+              assistantWorkspacesQueryKey(reqTenantId),
+              (prev) =>
+                prev ? { ...prev, syncErrorCode: blockingCode } : prev,
+            );
+          }
           showToast({
             message: t(m.localEntryOpenFailed, {
               reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -1166,7 +1176,7 @@ export function StorageManagerTab({
         setAssistantBusyAction(null);
       }
     },
-    [resolvedAssistantWorkspacesApi, t, tenantId],
+    [queryClient, resolvedAssistantWorkspacesApi, t, tenantId],
   );
 
   const handleMigrateAssistantLegacy = useCallback(

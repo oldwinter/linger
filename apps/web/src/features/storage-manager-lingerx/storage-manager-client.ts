@@ -331,6 +331,20 @@ const BLOCKING_SYNC_ERROR_CODES = new Set<AssistantWorkspaceSyncErrorCode>([
 ]);
 
 /**
+ * Type guard reporting whether a Desktop/Daemon error code is one of the
+ * explicit blocking sync error codes that must immediately disable opening
+ * cached/unconfirmed assistant paths across both UI views (Round 9 R9-3).
+ */
+export function isBlockingSyncErrorCode(
+  code: string | undefined,
+): code is AssistantWorkspaceSyncErrorCode {
+  return Boolean(
+    code &&
+    BLOCKING_SYNC_ERROR_CODES.has(code as AssistantWorkspaceSyncErrorCode),
+  );
+}
+
+/**
  * Shared availability rule for both Storage Settings and Edit Assistant dialog
  * (Round 7 P2-06, Round 8 R8-3):
  * - Explicit row `allocationUnavailable` or explicit blocking summary errors

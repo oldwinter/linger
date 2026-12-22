@@ -1957,4 +1957,159 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
   });
+
+  it("updates shared query cache immediately when openFolder returns CONFIG_CONFLICT from plain offline state and recovers after clicking Retry in both views (Round 9 R9-3)", async () => {
+    await setLanguage("en");
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    try {
+      const initialOfflineSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "offline",
+        syncErrorCode: "DAEMON_OFFLINE",
+      });
+      const recoveredOnlineSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+      });
+
+      // 1. StorageManagerTab: starts plain offline (path shown, Open enabled) ->
+      // clicking Open returns CONFIG_CONFLICT -> WITHOUT manual refresh,
+      // immediately hides cached path, disables Open, renders conflict banner +
+      // Retry, keeps Custom location enabled -> clicking Retry refetches & recovers!
+      const storageClient = makeAssistantWorkspacesClient(
+        initialOfflineSummary,
+      );
+      (storageClient.getSummary as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(initialOfflineSummary)
+        .mockResolvedValue(recoveredOnlineSummary);
+      (
+        storageClient.openFolder as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: false,
+        code: "CONFIG_CONFLICT",
+        message: "Folder settings changed elsewhere",
+      });
+
+      const renderedStorage = renderStorageTab({
+        assistantClient: storageClient,
+        desktopClient: makeStorageClient(),
+        initialView: "expert",
+      });
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const storageRow = await screen.findByTestId(
+        "assistant-folder-row-actor-codex",
+      );
+      expect(storageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      const storageOpenBtn = within(storageRow).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(storageOpenBtn).not.toBeDisabled();
+
+      fireEvent.click(storageOpenBtn);
+
+      // Immediately transitions without manual refresh!
+      const conflictBanner = await screen.findByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+      expect(conflictBanner).toHaveTextContent(/changed elsewhere/i);
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).toBeDisabled(),
+      );
+      expect(storageRow).not.toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      expect(
+        within(storageRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+
+      // Clicking Retry refetches authoritative online summary and recovers UI!
+      fireEvent.click(
+        within(conflictBanner).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(storageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      renderedStorage.unmount();
+
+      // 2. AssistantFileLocationRow: same flow — starts plain offline (path shown,
+      // Open enabled) -> click Open -> returns CONFIG_CONFLICT -> immediately
+      // hides path, disables Open, shows conflict warning + Retry, keeps Change
+      // location enabled -> click Retry -> recovers!
+      const dialogClient = makeAssistantWorkspacesClient(initialOfflineSummary);
+      (dialogClient.getSummary as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(initialOfflineSummary)
+        .mockResolvedValue(recoveredOnlineSummary);
+      (
+        dialogClient.openFolder as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: false,
+        code: "CONFIG_CONFLICT",
+        message: "Folder settings changed elsewhere",
+      });
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: dialogClient,
+      };
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedDialog = render(
+        <QueryClientProvider client={qc}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const panel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      await waitFor(() =>
+        expect(panel).toHaveTextContent("~/LingerX/Assistants/Codex"),
+      );
+      const dialogOpenBtn = within(panel).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(dialogOpenBtn).not.toBeDisabled();
+
+      fireEvent.click(dialogOpenBtn);
+
+      const hint = await within(panel).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(hint).toHaveTextContent(/changed elsewhere/i);
+      await waitFor(() =>
+        expect(
+          within(panel).getByRole("button", { name: "Open folder" }),
+        ).toBeDisabled(),
+      );
+      expect(panel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(panel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+
+      fireEvent.click(within(hint).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          within(panel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(panel).toHaveTextContent("~/LingerX/Assistants/Codex");
+      renderedDialog.unmount();
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
 });

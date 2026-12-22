@@ -3360,3 +3360,113 @@ func TestColdStartEmptyPlaceholderMirrorPreservesExistingDaemonState(t *testing.
 			sumPlaceholderReload1.ConfigRevision, sumPlaceholderReload2.ConfigRevision)
 	}
 }
+
+func TestDesktopManualClearOutputClearsConfirmedRootOnce(t *testing.T) {
+	// Round 9 R9-1: Verify the exact Desktop-emitted config.json contract
+	// (same-instance manual clear with NO default_assistant_workspace_root,
+	// NO assistant_workspace_overrides, NO config_revision, NO placeholder)
+	// resets confirmed root R@4 back to built-in default, clears overrides,
+	// bumps revision 4 -> 5 on first load, and stays steady at 5 on second load.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := filepath.Join(base, "config.json")
+	rootR := filepath.Join(homeDir, "ConfirmedRootR")
+	customB := filepath.Join(homeDir, "ConfirmedCustomB")
+	for _, d := range []string{homeDir, stateDir, rootR, customB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeDesktopJSON := func(extra map[string]any) {
+		doc := map[string]any{
+			"runner_id":                        "comp-1",
+			"display_name":                     "ConfirmedClearB",
+			"gateway":                          map[string]any{"url": "wss://gw.example/v1", "token_env": "LINGER_TEST_TOKEN"},
+			"state_directory":                  stateDir,
+			"workspace_grants":                 []any{},
+			"assistant_workspaces_instance_id": "inst-r9-b",
+			"desktop":                          map[string]any{},
+		}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		raw, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(cfgPath, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeDesktopJSON(nil)
+	svc := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		AssistantWorkspacesInstanceID: "inst-r9-b",
+	})
+	if _, err := svc.AssistantWorkspacesSummary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to Revision 4 with rootR and customB.
+	rev := int64(0)
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot:   &rootR,
+		ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev = 1
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:          "agent-b",
+		DisplayName:      "Bravo",
+		SetCustomPath:    &customB,
+		ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev = 2
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:          "agent-c",
+		DisplayName:      "Charlie",
+		EnsureAgent:      true,
+		ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev = 3
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:          "agent-d",
+		DisplayName:      "Delta",
+		EnsureAgent:      true,
+		ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Desktop restarts after user manually cleared computer/config.json and
+	// preserves the exact unmarked empty same-instance JSON contract.
+	writeDesktopJSON(nil)
+	sum1, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("first load after Desktop manual-clear output: %v", err)
+	}
+	if sum1.ConfigRevision != 5 || sum1.IsCustomDefaultRoot || sum1.EffectiveDefaultRoot != DefaultAssistantWorkspacesRoot(homeDir) {
+		t.Fatalf("expected built-in default root at rev=5, got rev=%d isCustom=%v root=%q",
+			sum1.ConfigRevision, sum1.IsCustomDefaultRoot, sum1.EffectiveDefaultRoot)
+	}
+	for _, it := range sum1.Assistants {
+		if it.AgentID == "agent-b" && (it.IsCustomOverride || it.CustomPath != "") {
+			t.Fatalf("expected agent-b customPath cleared, got %+v", it)
+		}
+	}
+
+	// Second load with the exact same file MUST remain at Revision 5!
+	sum2, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("second load after Desktop manual-clear output: %v", err)
+	}
+	if sum2.ConfigRevision != 5 {
+		t.Fatalf("expected revision to stay 5 on second load, got %d", sum2.ConfigRevision)
+	}
+}

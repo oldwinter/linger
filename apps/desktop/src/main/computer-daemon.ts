@@ -624,32 +624,44 @@ export const daemonConfig = (
       mirrorPlaceholder = true;
     }
   } else {
-    sourceDefaultRoot = scopedAssistantWorkspaces.defaultRoot;
-    sourceOverrides = scopedAssistantWorkspaces.overrides;
-    mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
-    if (
-      Boolean(resolvedInstanceId) &&
-      !scopedAssistantWorkspaces.hasConfirmedBaseline &&
-      !sourceDefaultRoot &&
-      (!sourceOverrides || Object.keys(sourceOverrides).length === 0)
-    ) {
+    const existingMirror = options.existingAssistantWorkspacesMirror;
+    const isUnmarkedSameInstanceManualClear =
+      existingMirrorMatchesInstance &&
+      Boolean(existingMirror) &&
+      !existingMirror?.mirrorPlaceholder &&
+      !existingMirror?.defaultRoot &&
+      !existingMirror?.overrides;
+    if (isUnmarkedSameInstanceManualClear) {
+      // User manually cleared root & overrides on the same-instance daemon
+      // mirror without mirrorPlaceholder: preserve the empty tuple and its
+      // original configRevision (or absence) instead of writing cached R@rev
+      // back over the manual clear (Round 8 R8-1, Round 9 R9-1).
+      sourceDefaultRoot = undefined;
+      sourceOverrides = undefined;
+      mirrorConfigRevision = existingMirror?.configRevision;
+      mirrorPlaceholder = false;
+    } else {
+      sourceDefaultRoot = scopedAssistantWorkspaces.defaultRoot;
+      sourceOverrides = scopedAssistantWorkspaces.overrides;
+      mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
       if (
-        existingMirrorMatchesInstance &&
-        !options.existingAssistantWorkspacesMirror?.mirrorPlaceholder
+        Boolean(resolvedInstanceId) &&
+        !scopedAssistantWorkspaces.hasConfirmedBaseline &&
+        !sourceDefaultRoot &&
+        (!sourceOverrides || Object.keys(sourceOverrides).length === 0)
       ) {
-        // Genuine same-instance mirror on disk (even when both defaultRoot and
-        // overrides were manually cleared by the user): preserve its exact
-        // values and optional configRevision, and NEVER re-stamp placeholder
-        // (Round 8 R8-1).
-        sourceDefaultRoot =
-          options.existingAssistantWorkspacesMirror?.defaultRoot;
-        sourceOverrides = mapExistingMirrorOverrides(
-          options.existingAssistantWorkspacesMirror?.overrides,
-        );
-        mirrorConfigRevision =
-          options.existingAssistantWorkspacesMirror?.configRevision;
-      } else {
-        mirrorPlaceholder = true;
+        if (
+          existingMirrorMatchesInstance &&
+          !existingMirror?.mirrorPlaceholder
+        ) {
+          sourceDefaultRoot = existingMirror?.defaultRoot;
+          sourceOverrides = mapExistingMirrorOverrides(
+            existingMirror?.overrides,
+          );
+          mirrorConfigRevision = existingMirror?.configRevision;
+        } else {
+          mirrorPlaceholder = true;
+        }
       }
     }
   }

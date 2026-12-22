@@ -7412,4 +7412,284 @@ describe("AssistantWorkspacesBridge", () => {
       await env.cleanup();
     }
   });
+
+  it("persists hasConfirmedConflict across bridge restart after second 409 retry or ECONNRESET refresh and blocks subsequent offline open (Round 9 R9-2)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Case A: 409 -> GET 200 (unregistered at rev 2) -> retry PUT 409 ->
+      // rebuild bridge instance -> Daemon offline -> openFolder MUST see
+      // persisted hasConfirmedConflict === true, return CONFIG_CONFLICT,
+      // create 0 directories, call openPath 0 times -> recover once online!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: { "mgmt-r9-a": { folderName: "StaleA" } },
+              hasConfirmedBaseline: true,
+              baseRevision: 1,
+            },
+          },
+        },
+      });
+      let putAttemptsA = 0;
+      const openCallsA: string[] = [];
+      const bridgeA1 = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            putAttemptsA += 1;
+            return {
+              status: 409,
+              body: {
+                error: {
+                  code: "CONFIG_CONFLICT",
+                  message: `revision conflict #${putAttemptsA}`,
+                },
+              },
+            };
+          }
+          // GET 200 at rev 2 where mgmt-r9-a is not yet registered.
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000000,
+              instance_id: instId,
+              config_revision: 2,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsA.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const resA1 = await bridgeA1.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r9-a",
+        displayName: "StaleA",
+      });
+      expect(putAttemptsA).toBe(2);
+      expect(resA1.ok).toBe(false);
+      expect(resA1.code).toBe("CONFIG_CONFLICT");
+      expect(openCallsA).toEqual([]);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBe(true);
+
+      // Rebuild brand-new bridge for the same instance while Daemon is offline!
+      const bridgeA2Offline = new AssistantWorkspacesBridge({
+        requestDaemon: async () => {
+          throw new DaemonControlRequestError(
+            "daemon_offline",
+            "connect ECONNREFUSED",
+          );
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsA.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+      const resA2 = await bridgeA2Offline.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r9-a",
+        displayName: "StaleA",
+      });
+      expect(resA2.ok).toBe(false);
+      expect(resA2.code).toBe("CONFIG_CONFLICT");
+      expect(openCallsA).toEqual([]);
+      expect(
+        await fs
+          .stat(path.join(builtIn, "StaleA"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+
+      // Authoritative online sync clears hasConfirmedConflict and opens real folder!
+      const serverADir = path.join(builtIn, "AuthoritativeA");
+      const bridgeA3Online = new AssistantWorkspacesBridge({
+        requestDaemon: async () => ({
+          status: 200,
+          body: {
+            scanned_at_ms: 1700000000001,
+            instance_id: instId,
+            config_revision: 3,
+            default_root: builtIn,
+            effective_default_root: builtIn,
+            is_custom_default_root: false,
+            incomplete: false,
+            assistants: [
+              {
+                agent_id: "mgmt-r9-a",
+                folder_name: "AuthoritativeA",
+                registered: true,
+                effective_path: serverADir,
+                is_custom_override: false,
+                exists: false,
+                bytes: 0,
+                entry_count: 0,
+                incomplete: false,
+                active_task: false,
+                legacy: {
+                  has_legacy_outputs: false,
+                  bytes: 0,
+                  file_count: 0,
+                  incomplete: false,
+                },
+              },
+            ],
+          },
+        }),
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsA.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+      const resA3 = await bridgeA3Online.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r9-a",
+        displayName: "StaleA",
+      });
+      expect(resA3.ok).toBe(true);
+      expect(path.basename(resA3.path!)).toBe("AuthoritativeA");
+      expect(openCallsA).toEqual([resA3.path!]);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBeUndefined();
+
+      // Case B: 409 -> refresh GET hits ECONNRESET (connection_reset ->
+      // OUTCOME_UNKNOWN with daemonStatus "online"): MUST NOT blindly retry
+      // with stale local revision, MUST persist hasConfirmedConflict === true,
+      // and rebuilt bridge while disconnected MUST return CONFIG_CONFLICT!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: { "mgmt-r9-b": { folderName: "StaleB" } },
+              hasConfirmedBaseline: true,
+              baseRevision: 1,
+            },
+          },
+        },
+      });
+      let putAttemptsB = 0;
+      const openCallsB: string[] = [];
+      const bridgeB1 = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            putAttemptsB += 1;
+            return {
+              status: 409,
+              body: {
+                error: {
+                  code: "CONFIG_CONFLICT",
+                  message: "revision conflict",
+                },
+              },
+            };
+          }
+          throw new DaemonControlRequestError(
+            "connection_reset",
+            "read ECONNRESET",
+          );
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsB.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const resB1 = await bridgeB1.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r9-b",
+        displayName: "StaleB",
+      });
+      // Must NOT retry PUT using local fallback summary after ECONNRESET!
+      expect(putAttemptsB).toBe(1);
+      expect(resB1.ok).toBe(false);
+      expect(resB1.code).toBe("CONFIG_CONFLICT");
+      expect(openCallsB).toEqual([]);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBe(true);
+
+      const bridgeB2Offline = new AssistantWorkspacesBridge({
+        requestDaemon: async () => {
+          throw new DaemonControlRequestError(
+            "daemon_offline",
+            "connect ECONNREFUSED",
+          );
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsB.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+      const resB2 = await bridgeB2Offline.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r9-b",
+        displayName: "StaleB",
+      });
+      expect(resB2.ok).toBe(false);
+      expect(resB2.code).toBe("CONFIG_CONFLICT");
+      expect(openCallsB).toEqual([]);
+      expect(
+        await fs
+          .stat(path.join(builtIn, "StaleB"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

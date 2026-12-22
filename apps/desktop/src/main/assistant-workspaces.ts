@@ -4819,7 +4819,11 @@ export class AssistantWorkspacesBridge {
                     "Folder settings changed elsewhere; refresh to resolve conflict",
                 };
               }
-              if (preflight.daemonStatus === "online") {
+              if (
+                preflight.daemonStatus === "online" &&
+                !preflight.syncErrorCode &&
+                preflight.instanceId === capturedInstanceId
+              ) {
                 const alreadyRegistered = preflight.assistants.find(
                   (item) =>
                     item.agentId === agentId && item.registered === true,
@@ -4875,15 +4879,15 @@ export class AssistantWorkspacesBridge {
                       "Local helper service instance mismatch; restart required",
                   };
                 }
-                if (refreshed.syncErrorCode === "CONFIG_CONFLICT") {
-                  return {
-                    kind: "config_conflict",
-                    message:
-                      refreshed.daemonError ??
-                      "Folder settings changed elsewhere; refresh to resolve conflict",
-                  };
-                }
-                if (refreshed.daemonStatus === "online") {
+                // Only retry with refreshed revision when #fetchLiveSummary
+                // actually obtained an authoritative HTTP 200 summary for this
+                // instance (never on ECONNRESET / OUTCOME_UNKNOWN fallback
+                // summaries whose daemonStatus remained "online", Round 9 R9-2).
+                if (
+                  refreshed.daemonStatus === "online" &&
+                  !refreshed.syncErrorCode &&
+                  refreshed.instanceId === capturedInstanceId
+                ) {
                   const found = refreshed.assistants.find(
                     (item) =>
                       item.agentId === agentId && item.registered === true,
@@ -4907,21 +4911,16 @@ export class AssistantWorkspacesBridge {
                       message: retry.message,
                     };
                   }
-                  if (retry.status === "conflict") {
-                    return {
-                      kind: "config_conflict",
-                      message:
-                        "Folder settings changed elsewhere; refresh to resolve conflict",
-                    };
-                  }
                   if (retry.status === "ok") {
                     return { kind: "ok", path: retry.path };
                   }
                 }
-                // Once `firstAttempt` explicitly received 409 CONFIG_CONFLICT,
-                // persist the unresolved conflict and NEVER fall through to
-                // offline allocation / mkdir / openPath if refresh disconnected
-                // or retry failed/fell back (Round 8 R8-2)!
+                // Single unresolved-conflict persistence exit (Round 8 R8-2,
+                // Round 9 R9-2): covers refresh disconnect / ECONNRESET /
+                // CONFIG_CONFLICT as well as second-409 retry conflict or
+                // fallback. Always persist `hasConfirmedConflict: true` BEFORE
+                // returning so subsequent offline opens never create or open a
+                // stale directory!
                 const conflictSaved =
                   this.#readScopedConfig(capturedInstanceId);
                 this.#writeScopedConfig(capturedInstanceId, {

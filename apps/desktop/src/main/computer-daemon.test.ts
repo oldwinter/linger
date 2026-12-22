@@ -4713,4 +4713,83 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     );
     await inst3.daemon.stop("quit");
   });
+
+  it("preserves unmarked same-instance manual clear on disk even when Desktop has a confirmed non-empty baseline R@4 with no pending ops (Round 9 R9-1)", async () => {
+    const tmpRoot = mkdtempSync(
+      path.join(os.tmpdir(), "cd-r9-confirmed-clear-"),
+    );
+    const homeB = path.join(tmpRoot, "home-b");
+    mkdirSync(homeB, { recursive: true });
+
+    const inst = setup({
+      resolveLingerHome: () => homeB,
+    });
+    const computerDir = path.join(inst.directory, "computer");
+    const stateDir = path.join(computerDir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const instB = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir,
+    });
+
+    // Desktop previously synced confirmed non-empty root R + custom override at rev 4 (empty queue).
+    inst.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [instB]: {
+            defaultRoot: "/Users/me/ConfirmedRootR",
+            overrides: {
+              "agent-b": {
+                customPath: "/Users/me/ConfirmedCustomB",
+                folderName: "Bravo",
+              },
+            },
+            hasConfirmedBaseline: true,
+            confirmedDefaultRoot: "/Users/me/ConfirmedRootR",
+            confirmedOverrides: {
+              "agent-b": {
+                customPath: "/Users/me/ConfirmedCustomB",
+                folderName: "Bravo",
+              },
+            },
+            baseRevision: 4,
+          },
+        },
+      },
+    });
+
+    // User manually cleared default_assistant_workspace_root and
+    // assistant_workspace_overrides in same-instance computer/config.json
+    // (keeping instB, with NO mirrorPlaceholder and NO configRevision).
+    writeFileSync(
+      path.join(computerDir, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "ConfirmedClearB",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instB,
+      }),
+      "utf8",
+    );
+
+    await inst.daemon.start(inst.ctx);
+    await vi.waitFor(() => expect(inst.children).toHaveLength(1));
+    const rewritten = JSON.parse(
+      readFileSync(path.join(computerDir, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspace_overrides?: Record<string, unknown>;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(rewritten.assistant_workspaces_instance_id).toBe(instB);
+    expect(rewritten.default_assistant_workspace_root).toBeUndefined();
+    expect(rewritten.assistant_workspace_overrides).toBeUndefined();
+    expect(rewritten.assistant_workspaces_config_revision).toBeUndefined();
+    expect(rewritten.assistant_workspaces_mirror_placeholder).toBeUndefined();
+    await inst.daemon.stop("quit");
+  });
 });
