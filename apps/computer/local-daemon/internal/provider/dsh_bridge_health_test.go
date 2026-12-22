@@ -1,13 +1,16 @@
 package provider
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -328,5 +331,191 @@ func TestDSHNormalRunActivatesManagedProfileAndBridge(t *testing.T) {
 	}
 	if !foundBridge {
 		t.Fatalf("expected lingerx-dsh-bridge inserted in overlay patch: %s", string(capturedPatchBytes))
+	}
+}
+
+func TestDSHProbeOverlayNeverLeaksNonceToChildEnv(t *testing.T) {
+	t.Parallel()
+
+	overlay, err := native.PrepareDSHProbeOverlay(t.TempDir(), map[string]string{
+		"HOME":                              t.TempDir(),
+		localworkspace.DSHBridgeNonceEnvKey: "must-be-stripped",
+	})
+	if err != nil {
+		t.Fatalf("PrepareDSHProbeOverlay: %v", err)
+	}
+	defer overlay.Release()
+	if overlay.BridgeNonce == "" {
+		t.Fatal("expected non-empty parent-side BridgeNonce")
+	}
+	if got := localworkspace.EnvLookup(overlay.ChildEnv, localworkspace.DSHBridgeNonceEnvKey); got != "" {
+		t.Fatalf("PrepareDSHProbeOverlay leaked bridge nonce into ChildEnv: %q", got)
+	}
+
+	_, probeEnv, release, err := native.PrepareDSHProbePatch(t.TempDir(), map[string]string{
+		"HOME":                              t.TempDir(),
+		localworkspace.DSHBridgeNonceEnvKey: "must-be-stripped-2",
+	})
+	if err != nil {
+		t.Fatalf("PrepareDSHProbePatch: %v", err)
+	}
+	defer release()
+	if got := localworkspace.EnvLookup(probeEnv, localworkspace.DSHBridgeNonceEnvKey); got != "" {
+		t.Fatalf("PrepareDSHProbePatch leaked bridge nonce into probeEnv: %q", got)
+	}
+}
+
+func TestByorLiveReplyDSHHelperProcess(t *testing.T) {
+	mode := os.Getenv("LINGER_DSH_LIVE_PROBE_MODE")
+	if mode == "" {
+		return
+	}
+	recordPath := os.Getenv("LINGER_DSH_LIVE_PROBE_RECORD")
+	var methods []string
+	save := func() {
+		if recordPath != "" {
+			b, _ := json.Marshal(methods)
+			_ = os.WriteFile(recordPath, b, 0o600)
+		}
+	}
+	defer save()
+
+	// Ensure child env NEVER contains LINGER_DSH_BRIDGE_NONCE.
+	if os.Getenv(localworkspace.DSHBridgeNonceEnvKey) != "" {
+		os.Exit(9)
+	}
+
+	// Read bridgeNonce from --patch file (same as real Cordis plugin config).
+	patchNonce := ""
+	for i := 0; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "--patch" {
+			if raw, err := os.ReadFile(os.Args[i+1]); err == nil {
+				var ops []struct {
+					Insert []struct {
+						Config map[string]any `json:"config"`
+					} `json:"insert"`
+				}
+				if json.Unmarshal(raw, &ops) == nil {
+					for _, op := range ops {
+						for _, ins := range op.Insert {
+							if n, ok := ins.Config["bridgeNonce"].(string); ok && n != "" {
+								patchNonce = n
+							}
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	enc := json.NewEncoder(os.Stdout)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &req) != nil || req.Method == "" {
+			continue
+		}
+		methods = append(methods, req.Method)
+		switch req.Method {
+		case "initialize":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": 1},
+			})
+			if mode == "with_handshake" {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  localworkspace.DSHBridgeReadyMethod,
+					"params": map[string]any{
+						"package":              localworkspace.DSHBridgePackageName,
+						"bridgeVersion":        localworkspace.DSHBridgeVersion,
+						"protocolVersion":      localworkspace.DSHBridgeProtocolVersion,
+						"readOnlySweep":        true,
+						"preExecuteRegistered": true,
+						"toolsGuardRegistered": true,
+						"nonce":                patchNonce,
+					},
+				})
+			}
+		case "session/new":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"sessionId": "live-probe-sess"},
+			})
+		case "session/prompt":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "live-probe-sess",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "OK"},
+					},
+				},
+			})
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+		}
+	}
+	save()
+	os.Exit(0)
+}
+
+func TestByorLiveReplyDSHRequiresLiveBridgeHandshakeFailClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper script")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "fake-dsh-live")
+	script := "#!/bin/sh\nexec \"" + exe + "\" -test.run=^TestByorLiveReplyDSHHelperProcess$ -- \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	// 1. Without bridge_ready handshake, byorLiveReply MUST fail closed and NEVER send session/prompt!
+	recNoHandshake := filepath.Join(t.TempDir(), "rec-no-handshake.json")
+	_, err = byorLiveReply(context.Background(), "dsh", wrapper, map[string]string{
+		"HOME":                         t.TempDir(),
+		"LINGER_DSH_LIVE_PROBE_MODE":   "missing_handshake",
+		"LINGER_DSH_LIVE_PROBE_RECORD": recNoHandshake,
+	}, t.TempDir(), 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
+		t.Fatalf("expected byorLiveReply to fail closed with LOOK_AROUND_RUNTIME_UNSUPPORTED, got %v", err)
+	}
+	rawMethods, rErr := os.ReadFile(recNoHandshake)
+	if rErr != nil {
+		t.Fatalf("read recorded methods: %v", rErr)
+	}
+	if strings.Contains(string(rawMethods), "session/prompt") {
+		t.Fatalf("byorLiveReply MUST NOT send session/prompt without bridge handshake! methods=%s", string(rawMethods))
+	}
+
+	// 2. With valid bridge_ready matching --patch nonce (and nonce absent from child env), byorLiveReply succeeds!
+	recOK := filepath.Join(t.TempDir(), "rec-ok.json")
+	reply, err := byorLiveReply(context.Background(), "dsh", wrapper, map[string]string{
+		"HOME":                         t.TempDir(),
+		"LINGER_DSH_LIVE_PROBE_MODE":   "with_handshake",
+		"LINGER_DSH_LIVE_PROBE_RECORD": recOK,
+	}, t.TempDir(), 10*time.Second)
+	if err != nil {
+		t.Fatalf("expected byorLiveReply with valid handshake to succeed, got %v", err)
+	}
+	if strings.TrimSpace(reply) != "OK" {
+		t.Fatalf("expected live reply OK, got %q", reply)
 	}
 }

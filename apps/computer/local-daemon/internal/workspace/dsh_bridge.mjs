@@ -480,6 +480,7 @@ export function createStreamDedupController(emitNotification) {
         }
         const attempt = {
           attemptId: frame.attemptId,
+          messageId: typeof frame.messageId === "string" ? frame.messageId : "",
           turn: typeof frame.turn === "number" ? frame.turn : NaN,
           step: typeof frame.step === "number" ? frame.step : NaN,
           streamedText: "",
@@ -511,6 +512,8 @@ export function createStreamDedupController(emitNotification) {
           }
           attempt = {
             attemptId: frame.attemptId,
+            messageId:
+              typeof frame.messageId === "string" ? frame.messageId : "",
             turn: typeof frame.turn === "number" ? frame.turn : NaN,
             step: typeof frame.step === "number" ? frame.step : NaN,
             streamedText: "",
@@ -658,33 +661,52 @@ export function createStreamDedupController(emitNotification) {
       const explicitAttemptId =
         typeof data?.attemptId === "string" && data.attemptId !== ""
           ? data.attemptId
-          : "";
+          : typeof message?.attemptId === "string" && message.attemptId !== ""
+            ? message.attemptId
+            : "";
       const sKey = stepKey(sessionId, turn, step);
-      let attempt =
-        explicitAttemptId !== ""
-          ? attemptsByKey.get(attemptRecordKey(sessionId, explicitAttemptId))
-          : undefined;
-      if (!attempt && sKey !== "") {
-        attempt = attemptsByStep.get(sKey);
-      }
-      if (!attempt) {
-        const active = activeBySession.get(sessionId);
-        if (active && !active.boundToCommit) {
-          const turnMatches =
-            !Number.isFinite(turn) ||
-            !Number.isFinite(active.turn) ||
-            active.turn === turn;
-          const stepMatches =
-            !Number.isFinite(step) ||
-            !Number.isFinite(active.step) ||
-            active.step === step;
-          if (turnMatches && stepMatches) {
-            attempt = active;
+      let attempt;
+      if (explicitAttemptId !== "") {
+        // Strict explicit attempt matching: if a late commit arrives for a
+        // cancelled or unknown attemptId, NEVER fall back to another retry
+        // active on the same (turn, step), or we would steal the retry's
+        // dedup record and duplicate its final committed output.
+        attempt = attemptsByKey.get(
+          attemptRecordKey(sessionId, explicitAttemptId),
+        );
+        if (!attempt) {
+          return;
+        }
+      } else {
+        if (sKey !== "") {
+          attempt = attemptsByStep.get(sKey);
+        }
+        if (!attempt) {
+          const active = activeBySession.get(sessionId);
+          if (active && !active.boundToCommit) {
+            const turnMatches =
+              !Number.isFinite(turn) ||
+              !Number.isFinite(active.turn) ||
+              active.turn === turn;
+            const stepMatches =
+              !Number.isFinite(step) ||
+              !Number.isFinite(active.step) ||
+              active.step === step;
+            if (turnMatches && stepMatches) {
+              attempt = active;
+            }
           }
         }
       }
 
       if (!attempt || attempt.boundToCommit) {
+        return;
+      }
+      if (
+        typeof attempt.messageId === "string" &&
+        attempt.messageId !== "" &&
+        attempt.messageId !== messageId
+      ) {
         return;
       }
       attempt.boundToCommit = true;

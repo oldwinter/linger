@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -383,7 +384,7 @@ func collectSkillsFromRoot(
 	}
 	defer dirFile.Close()
 	entries, err := dirFile.ReadDir(128)
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	for _, entry := range entries {

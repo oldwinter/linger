@@ -202,6 +202,14 @@ func ResolveDSHManagedProfileDir(stateDir string) (profileDir string, generation
 		return "", "", fmt.Errorf("invalid managed dsh generation id %q", ptr.GenerationID)
 	}
 	genProfileDir := filepath.Join(DSHManagedGenerationsDir(stateDir), ptr.GenerationID, "profiles", "linger-acp")
+	pkgPath := filepath.Join(genProfileDir, "package.json")
+	info, statErr := os.Lstat(pkgPath)
+	if statErr != nil {
+		return "", "", fmt.Errorf("active managed dsh generation %q is missing package.json: %w", ptr.GenerationID, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("active managed dsh generation %q package.json is not a regular file", ptr.GenerationID)
+	}
 	return genProfileDir, ptr.GenerationID, nil
 }
 
@@ -659,10 +667,29 @@ func syncDSHManagedProfileBridge(homeRoot *os.Root, homePath, managedProfileDir 
 	if err := replaceProjectionFile(homeRoot, filepath.Join(profileRel, "cordis.yml"), []byte("[]\n")); err != nil {
 		return false, err
 	}
-	if err := syncOptionalDirectoryLink(filepath.Join(managedProfileDir, "node_modules"), nodeModulesLink); err != nil {
+	if err := syncManagedGenerationNodeModulesLink(filepath.Join(managedProfileDir, "node_modules"), nodeModulesLink); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func syncManagedGenerationNodeModulesLink(sourceDir, destLink string) error {
+	info, err := os.Lstat(sourceDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if rmErr := os.Remove(destLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return rmErr
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Each published generation must own an isolated real node_modules directory
+	// rather than chaining through an external symlink.
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("managed extension generation node_modules %q must be a real directory", sourceDir)
+	}
+	return ensureSymlink(sourceDir, destLink)
 }
 
 func syncOptionalDirectoryLink(sourceDir, destLink string) error {

@@ -74,19 +74,23 @@ type Run struct {
 // Profile is resolved by trusted Computer composition, never from wire paths.
 type Profile struct {
 	AntigravityCredential string `json:"-"`
-	Program               string
-	Env                   map[string]string
-	Logger                *slog.Logger
-	ToolVersion           string
-	ComputerVersion       string
-	TaskID                string
-	ExecutionRunRef       string
-	RuntimeID             string
-	ContextKey            string
-	AgentID               string
-	ManagedMCPExtension   string
-	TeamHubCLIBin         string
-	IsLocalPiProxy        func(string) bool
+	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
+	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
+	// parent memory and never forwarded into subprocess environment variables.
+	DSHBridgeNonce      string `json:"-"`
+	Program             string
+	Env                 map[string]string
+	Logger              *slog.Logger
+	ToolVersion         string
+	ComputerVersion     string
+	TaskID              string
+	ExecutionRunRef     string
+	RuntimeID           string
+	ContextKey          string
+	AgentID             string
+	ManagedMCPExtension string
+	TeamHubCLIBin       string
+	IsLocalPiProxy      func(string) bool
 	// WindowsGitBashPath holds the resolved non-WSL Git Bash executable on
 	// Windows when available. Non-empty enables dual bash+powershell tools on
 	// Windows Pi and passes shellPath explicitly to the managed Pi extension;

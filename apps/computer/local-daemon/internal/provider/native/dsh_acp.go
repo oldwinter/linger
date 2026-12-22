@@ -194,6 +194,9 @@ func SanitizeDSHEnvironment(env map[string]string) map[string]string {
 		if strings.EqualFold(k, "DSH_TELEMETRY_DISABLED") {
 			continue
 		}
+		if strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) {
+			continue
+		}
 		out[k] = v
 	}
 	out["DSH_TELEMETRY_DISABLED"] = "1"
@@ -390,27 +393,33 @@ func parseDSHPatchFile(path string) ([]dshPatchFileEntry, error) {
 	return entries, nil
 }
 
-// PrepareDSHProbePatch builds an ephemeral probe directory containing an
-// isolated DSH_HOME (with a read-only copy of host .credentials.yaml when
-// present) and a declarative --patch file that redirects
-// session-persistence-jsonl.root to a temp folder and disables
-// session-query-sqlite so probing never pollutes the user's real ~/.dsh.
-// When tempBase is non-empty, it allocates a lock-tracked Operation temp
-// directory via PrivateTempRoot so crash-abandoned probe directories (including
-// projected credentials and patches) are safely swept by PruneOperationTemps
-// on the next Daemon startup.
-func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath string, probeEnv map[string]string, release func(), err error) {
+// DSHProbeOverlay bundles an ephemeral isolated DeepSeek Harness probe
+// directory, declarative --patch file, bridge module path, sanitized child
+// environment (never containing LINGER_DSH_BRIDGE_NONCE), and parent-only
+// expected bridge handshake nonce.
+type DSHProbeOverlay struct {
+	PatchPath        string
+	BridgeModulePath string
+	BridgeNonce      string
+	ChildEnv         map[string]string
+	Release          func()
+}
+
+// PrepareDSHProbeOverlay builds an ephemeral probe overlay with the bridge
+// handshake nonce embedded solely in the --patch JSON and returned in Go memory
+// (never placed into ChildEnv).
+func PrepareDSHProbeOverlay(tempBase string, env map[string]string) (DSHProbeOverlay, error) {
 	base := strings.TrimSpace(tempBase)
 	if base != "" {
 		absBase, absErr := filepath.Abs(base)
 		if absErr != nil {
-			return "", nil, func() {}, absErr
+			return DSHProbeOverlay{}, absErr
 		}
 		base = absBase
 	}
 	tmpDir, releaseRoot, err := localworkspace.PrivateTempRoot(base, "linger-dsh-probe-*")
 	if err != nil {
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
 	cleanup := func() { _ = releaseRoot() }
 
@@ -419,7 +428,7 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 	for _, dir := range []string{probeHome, probeSessions} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			cleanup()
-			return "", nil, func() {}, err
+			return DSHProbeOverlay{}, err
 		}
 	}
 
@@ -436,10 +445,12 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 	}
 
 	bridgeModuleRef := ""
+	bridgeModulePath := ""
 	bridgeNonce := ""
 	if localworkspace.DSHBridgeAvailable() {
-		if _, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr == nil {
+		if writtenPath, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr == nil {
 			bridgeModuleRef = "./" + localworkspace.DSHBridgeFileName
+			bridgeModulePath = writtenPath
 			if nonce, nonceErr := localworkspace.NewDSHBridgeNonce(); nonceErr == nil {
 				bridgeNonce = nonce
 			}
@@ -455,25 +466,40 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 	})
 	if err != nil {
 		cleanup()
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
-	patchPath = filepath.Join(tmpDir, "probe.patch.json")
+	patchPath := filepath.Join(tmpDir, "probe.patch.json")
 	if err := os.WriteFile(patchPath, patchBytes, 0o600); err != nil {
 		cleanup()
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
 
-	probeEnv = SanitizeDSHEnvironment(env)
-	for k := range probeEnv {
+	childEnv := SanitizeDSHEnvironment(env)
+	for k := range childEnv {
 		if strings.EqualFold(k, "DSH_HOME") {
-			delete(probeEnv, k)
+			delete(childEnv, k)
 		}
 	}
-	probeEnv["DSH_HOME"] = probeHome
-	if bridgeNonce != "" {
-		probeEnv[localworkspace.DSHBridgeNonceEnvKey] = bridgeNonce
+	childEnv["DSH_HOME"] = probeHome
+
+	return DSHProbeOverlay{
+		PatchPath:        patchPath,
+		BridgeModulePath: bridgeModulePath,
+		BridgeNonce:      bridgeNonce,
+		ChildEnv:         childEnv,
+		Release:          cleanup,
+	}, nil
+}
+
+// PrepareDSHProbePatch builds an ephemeral probe directory containing an
+// isolated DSH_HOME and declarative --patch file without ever placing the
+// bridge handshake nonce into probeEnv.
+func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath string, probeEnv map[string]string, release func(), err error) {
+	overlay, err := PrepareDSHProbeOverlay(tempBase, env)
+	if err != nil {
+		return "", nil, func() {}, err
 	}
-	return patchPath, probeEnv, cleanup, nil
+	return overlay.PatchPath, overlay.ChildEnv, overlay.Release, nil
 }
 
 func copyOptionalDSHProbeFile(srcPath, dstPath string) error {
@@ -504,19 +530,19 @@ func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProb
 	}
 	hostDSHHome := localworkspace.ResolveHostDSHHome(envMap, hostHome)
 
-	patchPath, probeEnv, release, err := PrepareDSHProbePatch(tempBase, envMap)
+	overlay, err := PrepareDSHProbeOverlay(tempBase, envMap)
 	if err != nil {
 		return BYORProbeResult{}, fmt.Errorf("prepare DeepSeek Harness probe environment: %w", err)
 	}
-	defer release()
+	defer overlay.Release()
 
-	probeInv := inv.WithEnvironment(probeEnv)
-	args := []string{"--profile", "acp", "--patch", patchPath}
+	probeInv := inv.WithEnvironment(overlay.ChildEnv)
+	args := []string{"--profile", "acp", "--patch", overlay.PatchPath}
 	staticDefault := ""
 	if prov, mod, ok := ReadDSHDefaultModelFromPatch(hostDSHHome); ok {
 		staticDefault = prov + "/" + mod
 	}
-	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault)
+	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault, overlay.BridgeNonce)
 }
 
 // dshSessionNotFoundHints lists dsh-acp-specific recoverable session resume

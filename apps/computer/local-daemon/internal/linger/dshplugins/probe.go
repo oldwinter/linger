@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -71,7 +72,21 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	started := nowFn()
 	checkedAt := started.UTC().Format(time.RFC3339)
 
+	binPath := strings.TrimSpace(opts.DSHBinary)
+	revokeBridgeReadiness := func(reason string) {
+		if binPath == "" {
+			return
+		}
+		localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+			BinaryPath:    binPath,
+			DSHVersion:    strings.TrimSpace(opts.DSHVersion),
+			Verified:      false,
+			FailureReason: reason,
+			VerifiedAt:    checkedAt,
+		})
+	}
 	failResult := func(reasonCode, diag, sample string) ProbeResult {
+		revokeBridgeReadiness(reasonCode)
 		return ProbeResult{
 			Passed:               false,
 			DurationMS:           time.Since(started).Milliseconds(),
@@ -82,7 +97,6 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}
 
-	binPath := strings.TrimSpace(opts.DSHBinary)
 	if binPath == "" {
 		return failResult(RollbackReasonStageFailed, "DeepSeek Harness is not installed on this computer.", "")
 	}
@@ -175,7 +189,10 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	}
 
 	cmd := exec.CommandContext(probeCtx, binPath, "--profile", ManagedProfileName, "--patch", patchPath)
-	process.Prepare(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Cancel = func() error {
+		return process.Signal(cmd, syscall.SIGKILL)
+	}
 	cmd.Dir = probeWorkspace
 	cmd.Env = envSlice
 
@@ -190,16 +207,19 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderrBuf, limit: 16 * 1024}
 
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		return failResult(RollbackReasonProcessExitFailed, "Could not launch DeepSeek Harness for extension verification.", "")
 	}
+	defer process.Release(cmd)
 
 	type lineRead struct {
 		line string
 		err  error
 	}
 	lineCh := make(chan lineRead, 64)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		defer close(lineCh)
 		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
 		for {
@@ -221,11 +241,6 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}()
 
-	waitErrCh := make(chan error, 1)
-	go func() {
-		waitErrCh <- cmd.Wait()
-	}()
-
 	writeFrame := func(payload map[string]any) error {
 		encoded, mErr := json.Marshal(payload)
 		if mErr != nil {
@@ -236,16 +251,28 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		return wErr
 	}
 
+	// killAndReap terminates the entire child process tree/job and strictly
+	// finishes reading stdoutPipe BEFORE calling process.Wait(cmd) so there is
+	// never a StdoutPipe/Wait data race, an orphan descendant holding pipes, or
+	// a nil-channel deadlock.
 	killAndReap := func() {
 		_ = stdinPipe.Close()
-		select {
-		case <-waitErrCh:
-			return
-		case <-time.After(500 * time.Millisecond):
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		reapTimer := time.NewTimer(1 * time.Second)
+		defer reapTimer.Stop()
+		for {
+			select {
+			case _, open := <-lineCh:
+				if !open {
+					_ = process.Wait(cmd)
+					return
+				}
+			case <-reapTimer.C:
+				_ = stdoutPipe.Close()
+				<-readerDone
+				_ = process.Wait(cmd)
+				return
 			}
-			<-waitErrCh
 		}
 	}
 
@@ -405,25 +432,26 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}
 
-	// Close stdin to signal graceful shutdown, then drain ALL remaining stdout
-	// lines until EOF AND verify clean zero exit status.
+	// Close stdin to signal graceful shutdown, drain ALL remaining stdout lines
+	// strictly until EOF (bounded by drainTimer and probeCtx, never ranging a
+	// nil channel), and ONLY AFTER stdoutPipe hits EOF call cmd.Wait() to verify
+	// a clean zero exit status.
 	_ = stdinPipe.Close()
 
 	drainTimer := time.NewTimer(probeShutdownDrainTimeout)
 	defer drainTimer.Stop()
 
 	var (
-		waitDone    bool
-		waitErr     error
 		forceKilled bool
 		drainErr    *ProbeResult
+		eofReached  bool
 	)
 
-	for lineCh != nil || !waitDone {
+	for !eofReached {
 		select {
 		case item, open := <-lineCh:
 			if !open {
-				lineCh = nil
+				eofReached = true
 				continue
 			}
 			if drainErr != nil {
@@ -463,33 +491,37 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 				continue
 			}
 			inspectBridgeFrame(check.Method, check.Params)
-		case err := <-waitErrCh:
-			waitErr = err
-			waitDone = true
 		case <-drainTimer.C:
 			forceKilled = true
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			if !waitDone {
-				waitErr = <-waitErrCh
-				waitDone = true
-			}
-			for range lineCh {
-			}
-			lineCh = nil
+			killAndReap()
+			eofReached = true
 		case <-probeCtx.Done():
 			forceKilled = true
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			if !waitDone {
-				waitErr = <-waitErrCh
-				waitDone = true
-			}
-			for range lineCh {
-			}
-			lineCh = nil
+			killAndReap()
+			eofReached = true
+		}
+	}
+
+	var waitErr error
+	if !forceKilled {
+		// stdoutPipe has reached EOF and readerDone is closed; safe to call
+		// process.Wait(cmd) bounded by remaining drain budget so a child that
+		// closes stdout early without exiting cannot hang forever.
+		<-readerDone
+		waitDoneCh := make(chan error, 1)
+		go func() {
+			waitDoneCh <- process.Wait(cmd)
+		}()
+		select {
+		case waitErr = <-waitDoneCh:
+		case <-drainTimer.C:
+			forceKilled = true
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			waitErr = <-waitDoneCh
+		case <-probeCtx.Done():
+			forceKilled = true
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			waitErr = <-waitDoneCh
 		}
 	}
 

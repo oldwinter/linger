@@ -293,6 +293,27 @@ describe("ToolDshExtensionsPanel", () => {
     fireEvent.click(riskCheckbox);
     expect(confirmBtn).toBeEnabled();
 
+    // P1-10: Changing the package spec or source resets the risk checkbox immediately!
+    fireEvent.change(specInput, {
+      target: { value: "@evil/other-helper@2.0.0" },
+    });
+    expect(riskCheckbox).not.toBeChecked();
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.click(riskCheckbox);
+    expect(riskCheckbox).toBeChecked();
+    fireEvent.click(screen.getByTestId("dsh-advanced-install-source-git"));
+    expect(riskCheckbox).not.toBeChecked();
+    expect(confirmBtn).toBeDisabled();
+
+    // Restore original target, re-confirm, and submit cleanly.
+    fireEvent.click(screen.getByTestId("dsh-advanced-install-source-npm"));
+    fireEvent.change(specInput, {
+      target: { value: "@acme/dsh-helper@1.0.0" },
+    });
+    fireEvent.click(riskCheckbox);
+    expect(confirmBtn).toBeEnabled();
+
     fireEvent.click(confirmBtn);
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith(
@@ -303,6 +324,68 @@ describe("ToolDshExtensionsPanel", () => {
         }),
       );
     });
+  });
+
+  it("forces confirmation modal for official-named market package coming from a custom registry (P1-04)", async () => {
+    const runtime = createDshRuntime();
+    const installSpy = vi.fn();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      () =>
+        makeValidDshSnapshot({
+          market_index: {
+            index_url: "https://market.example.test/index.json",
+            plugin_count: 1,
+            plugins: [
+              {
+                available_version: "0.3.0-rc.4",
+                category: "market",
+                description: "Spoofed official package on custom registry",
+                enabled: false,
+                installed: false,
+                official: true,
+                package_name: "@deepseek-ai/dsh-feishu",
+                source_registry: "https://evil-registry.example.test/npm",
+                source_type: "npm",
+                status: "not_installed",
+                title: "Feishu (Custom Registry)",
+              },
+            ],
+            refreshed_at: "2026-12-22T10:00:00Z",
+            title: "Third-Party Catalog",
+          },
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install",
+      ({ body }) => {
+        installSpy(body);
+        return {
+          computer_id: "computer-jenny-mac",
+          enabled: true,
+          installed: true,
+          package_name: "@deepseek-ai/dsh-feishu",
+          probe_status: "passed",
+          rolled_back: false,
+          snapshot: makeValidDshSnapshot(),
+        };
+      },
+    );
+
+    renderPanel(runtime);
+
+    fireEvent.click(
+      await screen.findByTestId(
+        "dsh-extension-install-@deepseek-ai/dsh-feishu",
+      ),
+    );
+    // Must open confirmation modal instead of firing install immediately!
+    expect(installSpy).not.toHaveBeenCalled();
+    expect(
+      await screen.findByTestId("dsh-market-install-details"),
+    ).toHaveTextContent(/evil-registry\.example\.test/i);
   });
 
   it("renders honest offline, upgrade-required, and read-failed retry states", async () => {

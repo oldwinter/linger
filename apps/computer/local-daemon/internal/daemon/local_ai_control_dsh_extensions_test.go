@@ -102,11 +102,12 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 		t.Fatalf("expected enabled=true rolled_back=false, got %#v", toggleRes)
 	}
 
-	// 3. Toggle with failing probe rolls back automatically and reports rolled_back=true.
-	probePass = false
+	// 3. Toggle with failing probe rolls back automatically and reports rolled_back=true
+	// (disable runs with probePass=true first since disable is also probed!).
 	if _, err := ctrl.ExecuteContext(context.Background(), "dsh_extensions_set_enabled", json.RawMessage(`{"package_name":"@deepseek-ai/dsh-bundle-memory","enabled":false}`)); err != nil {
 		t.Fatalf("disable before rollback test: %v", err)
 	}
+	probePass = false
 	rbRes, err := ctrl.ExecuteContext(context.Background(), "dsh_extensions_set_enabled", json.RawMessage(`{"package_name":"@deepseek-ai/dsh-bundle-memory","enabled":true}`))
 	if err != nil {
 		t.Fatalf("toggle with failing probe should return structured rollback result, got err: %v", err)
@@ -203,8 +204,8 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 
 	ctrl := NewLocalAiController("comp-custom-dsh")
 	ctrl.SetStateDir(stateDir)
-	ctrl.SetDSHRuntimeLookup(func(context.Context) (string, string, map[string]string, bool) {
-		return fakeBin, "0.3.0-rc.4", map[string]string{}, true
+	ctrl.SetDSHRuntimeLookup(func(context.Context) (string, string, map[string]string, bool, error) {
+		return fakeBin, "0.3.0-rc.4", map[string]string{}, true, nil
 	})
 
 	listRes, err := ctrl.ExecuteContext(context.Background(), "dsh_extensions_list", nil)
@@ -213,5 +214,13 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 	}
 	if listRes["dsh_installed"] != true || listRes["dsh_version"] != "0.3.0-rc.4" {
 		t.Fatalf("expected custom runtime lookup result, got %#v", listRes)
+	}
+
+	// P1-12: Failing custom lookup MUST fail closed instead of falling back to PATH.
+	ctrl.SetDSHRuntimeLookup(func(context.Context) (string, string, map[string]string, bool, error) {
+		return "", "", nil, false, os.ErrNotExist
+	})
+	if _, err := ctrl.ExecuteContext(context.Background(), "dsh_extensions_list", nil); err == nil {
+		t.Fatal("expected error when custom runtime lookup fails")
 	}
 }

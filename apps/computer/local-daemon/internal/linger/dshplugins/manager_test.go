@@ -761,7 +761,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 		},
 	})
 	// Seed validated market cache.
-	if err := mgrMarket.writeMarketCacheLocked(&MarketIndexSummary{
+	if err := mgrMarket.writeMarketCacheLocked(context.Background(), &MarketIndexSummary{
 		IndexURL:    "https://market.example.test/index.json",
 		Title:       "Community Market",
 		RefreshedAt: time.Now().UTC().Format(time.RFC3339),
@@ -770,6 +770,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 			PackageName:      "acme-dsh-helper",
 			Category:         CategoryMarket,
 			Title:            "Acme Helper",
+			Status:           "not_installed",
 			AvailableVersion: "1.2.0",
 			Official:         false,
 			SourceType:       "git",
@@ -911,8 +912,8 @@ func TestMarketCacheSplitCorruptRecoveryCustomResolveAndExpiredContext(t *testin
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
 		DSHPackageRoot: pkgRoot,
-		ResolveDSH: func(context.Context) (string, string, map[string]string, bool) {
-			return "/custom/bin/dsh-custom", "0.3.0-rc.4", map[string]string{"CUSTOM": "1"}, true
+		ResolveDSH: func(context.Context) (string, string, map[string]string, bool, error) {
+			return "/custom/bin/dsh-custom", "0.3.0-rc.4", map[string]string{"CUSTOM": "1"}, true, nil
 		},
 		ProbeRunner: func(_ context.Context, opts ProbeOptions) ProbeResult {
 			if opts.DSHBinary != "/custom/bin/dsh-custom" {
@@ -1025,4 +1026,407 @@ func TestListPermissionErrorDoesNotCollapseToEmptyList(t *testing.T) {
 	if _, err := mgr.List(context.Background()); err == nil {
 		t.Fatal("expected permission error on unreadable state file, got nil")
 	}
+}
+
+func TestRound2HardeningP0P1P2Regressions(t *testing.T) {
+	t.Run("P0_revokes_live_readiness_on_failed_probe_and_never_uses_persisted_fallback", func(t *testing.T) {
+		localworkspace.ResetDSHBridgeVerificationForTest()
+		t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		probeOK := true
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				if probeOK {
+					return ProbeResult{
+						Passed:                 true,
+						BridgeVerified:         true,
+						ReadOnlyBridgeVerified: true,
+						BridgeVersion:          localworkspace.DSHBridgeVersion,
+						CheckedAt:              time.Now().UTC().Format(time.RFC3339),
+					}
+				}
+				return ProbeResult{
+					Passed:     false,
+					ReasonCode: RollbackReasonProbeTimeout,
+					Diagnostic: "probe timed out",
+					CheckedAt:  time.Now().UTC().Format(time.RFC3339),
+				}
+			},
+		})
+		resOK, err := mgr.Probe(context.Background(), ProbeRequest{})
+		if err != nil || !resOK.Snapshot.BridgeReady || !resOK.Snapshot.ReadOnlySweepEnforced {
+			t.Fatalf("expected live ready after verified probe, got res=%+v err=%v", resOK, err)
+		}
+
+		// Simulate process restart (in-memory verification map cleared): MUST NOT fall back to disk state!
+		localworkspace.ResetDSHBridgeVerificationForTest()
+		snapRestart, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List after restart: %v", err)
+		}
+		if snapRestart.BridgeReady || snapRestart.ReadOnlySweepEnforced {
+			t.Fatalf("must never fall back to persisted readiness across restart, got %+v", snapRestart)
+		}
+
+		// Re-verify live, then fail a subsequent probe -> MUST immediately revoke readiness!
+		_, _ = mgr.Probe(context.Background(), ProbeRequest{})
+		probeOK = false
+		resFail, err := mgr.Probe(context.Background(), ProbeRequest{})
+		if err != nil {
+			t.Fatalf("failed probe returned error: %v", err)
+		}
+		if resFail.Snapshot.BridgeReady || resFail.Snapshot.ReadOnlySweepEnforced {
+			t.Fatalf("failed probe MUST revoke live bridge readiness, got %+v", resFail.Snapshot)
+		}
+	})
+
+	t.Run("P1_01_generation_grace_retention_disable_probe_atomic_state_and_no_abs_symlinks", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+		probePass := true
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			Now:            func() time.Time { return now },
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: probePass, ReasonCode: RollbackReasonStdoutPolluted, CheckedAt: now.Format(time.RFC3339)}
+			},
+		})
+		// Generation 1: enable timeline.
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("enable timeline: %v", err)
+		}
+		gen1Dir, gen1ID, err := localworkspace.ResolveDSHManagedProfileDir(stateDir)
+		if err != nil || gen1ID == "" {
+			t.Fatalf("resolve gen1: dir=%q id=%q err=%v", gen1Dir, gen1ID, err)
+		}
+		// State file MUST be bundled inside the generation directory.
+		if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(gen1Dir)), StateFileName)); err != nil {
+			t.Fatalf("expected state bundled inside generation dir: %v", err)
+		}
+
+		// Disabling MUST run the probe; if probe fails, rollback and keep timeline enabled!
+		probePass = false
+		disFail, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false})
+		if err != nil {
+			t.Fatalf("disable rollback: %v", err)
+		}
+		if !disFail.RolledBack || !disFail.Enabled || !disFail.Snapshot.BuiltinExtensions[0].Enabled {
+			t.Fatalf("failed disable probe must keep extension enabled, got %+v", disFail)
+		}
+
+		// Disabling when probe passes creates gen2 while RETAINING gen1 during grace window!
+		probePass = true
+		now = now.Add(1 * time.Minute)
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err != nil {
+			t.Fatalf("disable pass: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(gen1Dir, "package.json")); err != nil {
+			t.Fatalf("superseded gen1 must be retained during grace window for active chats: %v", err)
+		}
+
+		// After >15 minutes grace + another cutover (gen3), gen1 is cleanly reclaimed!
+		now = now.Add(20 * time.Minute)
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("re-enable gen3: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(gen1Dir, "package.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired retired gen1 should be pruned after grace period, stat err=%v", err)
+		}
+
+		// Reject copying an absolute symlink inside node_modules during staging!
+		if runtime.GOOS != "windows" {
+			gen3Dir, _, _ := localworkspace.ResolveDSHManagedProfileDir(stateDir)
+			nmDir := filepath.Join(gen3Dir, "node_modules")
+			_ = os.MkdirAll(nmDir, 0o700)
+			if err := os.Symlink("/tmp", filepath.Join(nmDir, "bad-abs-link")); err == nil {
+				if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err == nil || !strings.Contains(err.Error(), ErrCodeStateCorrupt) {
+					t.Fatalf("expected ErrCodeStateCorrupt refusing absolute symlink copy, got %v", err)
+				}
+			}
+		}
+	})
+
+	t.Run("P1_02_probe_stdout_closed_before_exit_timeout_never_deadlocks", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell fixture")
+		}
+		tmp := t.TempDir()
+		profileDir := filepath.Join(tmp, "profile")
+		_ = os.MkdirAll(profileDir, 0o700)
+		_ = os.WriteFile(filepath.Join(profileDir, "package.json"), []byte(`{"name":"dsh-profile-linger-acp","private":true,"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-acp-app"]}}}`), 0o600)
+
+		// Child emits initialize + session/new, closes stdout (exec 1>&-), then sleeps past timeout.
+		hangBin := filepath.Join(tmp, "hang-after-eof.sh")
+		_ = os.WriteFile(hangBin, []byte(`#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n' ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\n'
+      exec 1>&-
+      sleep 10
+      exit 0
+      ;;
+  esac
+done
+`), 0o700)
+
+		started := time.Now()
+		res := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+			DSHBinary:         hangBin,
+			ManagedProfileDir: profileDir,
+			TempBase:          filepath.Join(tmp, "p-hang"),
+			Timeout:           1500 * time.Millisecond,
+		})
+		if res.Passed || res.ReasonCode != RollbackReasonProbeTimeout {
+			t.Fatalf("expected bounded probe_timeout without deadlock, got %+v", res)
+		}
+		if elapsed := time.Since(started); elapsed > 6*time.Second {
+			t.Fatalf("probe took too long (%v), possible deadlock", elapsed)
+		}
+	})
+
+	t.Run("P1_04_market_source_swap_rejected_and_spoofed_official_requires_confirm", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+		})
+		if err := mgr.writeMarketCacheLocked(context.Background(), &MarketIndexSummary{
+			IndexURL:    "https://market.example.test/index.json",
+			Title:       "Market",
+			RefreshedAt: time.Now().UTC().Format(time.RFC3339),
+			PluginCount: 1,
+			Plugins: []ExtensionEntry{{
+				PackageName:      "@deepseek-ai/dsh-feishu",
+				Category:         CategoryMarket,
+				Title:            "Feishu Custom",
+				Status:           "not_installed",
+				AvailableVersion: "0.3.0-rc.4",
+				SourceType:       "npm",
+				SourceRegistry:   "https://evil-registry.example.test/npm",
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// List must mark official=false because registry is third-party, NOT bare package name!
+		snap, err := mgr.List(context.Background())
+		if err != nil || snap.MarketIndex == nil || snap.MarketIndex.Plugins[0].Official {
+			t.Fatalf("official-named package on custom registry must have Official=false, got %+v err=%v", snap, err)
+		}
+
+		// Same version but swapped registry MUST be rejected!
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName:  "@deepseek-ai/dsh-feishu",
+			Version:      "0.3.0-rc.4",
+			SourceType:   "market",
+			Registry:     "https://other-registry.example.test/npm",
+			ConfirmRisks: true,
+		}); err == nil || !strings.Contains(err.Error(), ErrCodeInvalidMarketIndex) {
+			t.Fatalf("expected ErrCodeInvalidMarketIndex on registry swap, got %v", err)
+		}
+
+		// Matching custom registry WITHOUT ConfirmRisks MUST require confirmation!
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName: "@deepseek-ai/dsh-feishu",
+			Version:     "0.3.0-rc.4",
+			SourceType:  "market",
+			Registry:    "https://evil-registry.example.test/npm",
+		}); err == nil || !strings.Contains(err.Error(), ErrCodeConfirmationRequired) {
+			t.Fatalf("expected ErrCodeConfirmationRequired for official-named package on custom registry, got %v", err)
+		}
+	})
+
+	t.Run("P1_05_unpinned_disk_version_and_unknown_dsh_version_fail_closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
+				manifest, _, _ := readManagedProfileManifest(dir)
+				manifest.Dependencies["acme-unpinned"] = "*"
+				_ = writeManagedProfileManifest(dir, manifest)
+				modDir := filepath.Join(dir, "node_modules", "acme-unpinned")
+				_ = os.MkdirAll(modDir, 0o700)
+				// Missing/invalid version on disk!
+				_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"acme-unpinned","version":"not-semver"}`), 0o600)
+				return "ok", "", nil
+			},
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName:  "acme-unpinned",
+			ConfirmRisks: true,
+		}); err == nil || !strings.Contains(err.Error(), ErrCodeInvalidPackageSpec) {
+			t.Fatalf("expected invalid disk version rejected for unpinned install, got %v", err)
+		}
+
+		// Missing engines.dsh with empty/unknown runtime version must fail closed!
+		if err := validateManifestCompatibility(&dshPackageManifestJSON{Name: "acme-no-engines", Version: "1.0.0"}, "", "darwin"); err == nil || !strings.Contains(err.Error(), ErrCodeIncompatibleRuntime) {
+			t.Fatalf("expected unknown runtime version rejected even without engines.dsh, got %v", err)
+		}
+	})
+
+	t.Run("P1_06_inconsistent_missing_dep_refuses_uninstall_never_reports_success", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		// Seed legacy profile where non-builtin pkg is in bundles & disk but missing from dependencies!
+		profDir := localworkspace.DSHManagedProfileDir(stateDir)
+		_ = os.MkdirAll(filepath.Join(profDir, "node_modules", "orphan-ext"), 0o700)
+		_ = os.WriteFile(filepath.Join(profDir, "package.json"), []byte(`{
+			"name": "dsh-profile-linger-acp",
+			"private": true,
+			"dependencies": {},
+			"dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app", "orphan-ext"] } }
+		}`), 0o600)
+		_ = os.WriteFile(filepath.Join(profDir, "node_modules", "orphan-ext", "package.json"), []byte(`{"name":"orphan-ext","version":"1.0.0"}`), 0o600)
+
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+		})
+		if res, err := mgr.Uninstall(context.Background(), UninstallRequest{PackageName: "orphan-ext"}); err == nil || !strings.Contains(err.Error(), ErrCodeUninstallFailed) {
+			t.Fatalf("expected ErrCodeUninstallFailed on inconsistent non-builtin missing dep, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("P1_07_empty_market_cache_discarded_and_refresh_omits_duplicate_snapshot_market", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:          stateDir,
+			DSHBinaryPath:     "/bin/dsh",
+			DSHPackageRoot:    pkgRoot,
+			AllowLoopbackHTTP: true,
+		})
+		_ = privatefs.EnsureDir(filepath.Dir(mgr.marketCacheFilePath()))
+		// Empty market_index object that previously caused persistent 502 in TeamHub.
+		_ = os.WriteFile(mgr.marketCacheFilePath(), []byte(`{"schema":"linger.dsh-market-cache/v1","market_index":{}}`), 0o600)
+		snap, err := mgr.List(context.Background())
+		if err != nil || snap.MarketIndex != nil {
+			t.Fatalf("empty market_index object must be discarded to nil, got snap=%+v err=%v", snap, err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"format":1,"title":{"en":"M"},"plugins":[]}`))
+		}))
+		defer srv.Close()
+		refreshed, err := mgr.RefreshMarket(context.Background(), MarketRefreshRequest{IndexURL: srv.URL + "/index.json"})
+		if err != nil {
+			t.Fatalf("RefreshMarket: %v", err)
+		}
+		if refreshed.MarketIndex == nil || refreshed.Snapshot == nil || refreshed.Snapshot.MarketIndex != nil {
+			t.Fatalf("RefreshMarket must not duplicate MarketIndex inside Snapshot on wire: %+v", refreshed)
+		}
+	})
+
+	t.Run("P1_09_missing_manifest_under_active_pointer_is_corrupt_and_empty_skills_dir_ok", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		// Add empty skills directory to timeline bundle (ReadDir(128) returns io.EOF on empty dir!).
+		emptySkillsDir := filepath.Join(pkgRoot, "node_modules", "@deepseek-ai", "dsh-timeline", "skills")
+		_ = os.RemoveAll(emptySkillsDir)
+		_ = os.MkdirAll(emptySkillsDir, 0o700)
+
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+		// Empty skills dir must succeed cleanly without io.EOF error!
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("empty skills directory must not fail with io.EOF: %v", err)
+		}
+
+		// Delete package.json from active generation while active-profile.json pointer still exists!
+		activeDir, _, err := localworkspace.ResolveDSHManagedProfileDir(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(activeDir, "package.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.List(context.Background()); err == nil || !strings.Contains(err.Error(), ErrCodeStateCorrupt) {
+			t.Fatalf("missing manifest under active pointer MUST return ErrCodeStateCorrupt, got %v", err)
+		}
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err == nil || !strings.Contains(err.Error(), ErrCodeStateCorrupt) {
+			t.Fatalf("missing manifest under active pointer MUST refuse reset in SetEnabled, got %v", err)
+		}
+	})
+
+	t.Run("P1_12_and_P2_custom_resolver_no_path_fallback_and_double_ignore_scripts", func(t *testing.T) {
+		// P1-12: When ResolveDSH reports broken/missing custom path, NEVER fall back to PATH binary!
+		fakePathDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fakePathDir, "dsh"), []byte("#!/bin/sh\nexit 0\n"), 0o700)
+		mgrBroken := NewManager(ManagerOptions{
+			StateDir: t.TempDir(),
+			HostEnv:  map[string]string{"PATH": fakePathDir},
+			ResolveDSH: func(context.Context) (string, string, map[string]string, bool, error) {
+				return "", "", nil, false, nil
+			},
+		})
+		snap, err := mgrBroken.List(context.Background())
+		if err != nil {
+			t.Fatalf("List with ResolveDSH ok=false: %v", err)
+		}
+		if snap.DSHInstalled {
+			t.Fatalf("ResolveDSH ok=false MUST NOT fall back to PATH binary, got %+v", snap)
+		}
+
+		// P2: Verify staged candidate writes .npmrc ignore-scripts=true AND cmdEnv sets npm_config_ignore_scripts=true!
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		var capturedEnv map[string]string
+		var sawNpmrc bool
+		mgrP2 := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			CommandRunner: func(_ context.Context, _ string, _ []string, env map[string]string, dir string) (string, string, error) {
+				capturedEnv = env
+				if b, rErr := os.ReadFile(filepath.Join(dir, ".npmrc")); rErr == nil && strings.Contains(string(b), "ignore-scripts=true") {
+					sawNpmrc = true
+				}
+				manifest, _, _ := readManagedProfileManifest(dir)
+				manifest.Dependencies["@deepseek-ai/dsh-feishu"] = "0.3.0-rc.4"
+				_ = writeManagedProfileManifest(dir, manifest)
+				modDir := filepath.Join(dir, "node_modules", "@deepseek-ai", "dsh-feishu")
+				_ = os.MkdirAll(modDir, 0o700)
+				_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"@deepseek-ai/dsh-feishu","version":"0.3.0-rc.4","engines":{"dsh":"^0.3.0-rc.1"}}`), 0o600)
+				return "ok", "", nil
+			},
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+		if _, err := mgrP2.Install(context.Background(), InstallRequest{PackageName: "@deepseek-ai/dsh-feishu"}); err != nil {
+			t.Fatalf("Install for P2 check: %v", err)
+		}
+		if !sawNpmrc || capturedEnv["npm_config_ignore_scripts"] != "true" {
+			t.Fatalf("expected double ignore-scripts enforcement (.npmrc=%v env=%+v)", sawNpmrc, capturedEnv)
+		}
+	})
 }

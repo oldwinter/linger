@@ -203,6 +203,56 @@ function createFakeCordisCtx() {
     .filter((f) => f.params?.update?.messageId === "msg-after-cancel")
     .map((f) => f.params.update.content.text);
   assert.deepEqual(afterCancelTexts, ["CancelMe"]);
+
+  // P1-03: Late explicit commit for cancelled attempt A on the exact same
+  // (turn, step) MUST NOT fall back and consume retry attempt B's streamed
+  // prefix, or retry B would duplicate "\u54c8" + "\u54c8\u54c8" -> "\u54c8\u54c8\u54c8".
+  const beforeLateRetry = sink.lines().length;
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "start", attemptId: "sess-1:retry-A", revision: 1, turn: 3, step: 1 },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "chunk", attemptId: "sess-1:retry-A", revision: 2, index: 0, chunk: { type: "text-delta", index: 0, text: "\u54c8" } },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "end", attemptId: "sess-1:retry-A", revision: 3, index: 1, outcome: { kind: "cancelled" } },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "start", attemptId: "sess-1:retry-B", revision: 1, turn: 3, step: 1 },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "chunk", attemptId: "sess-1:retry-B", revision: 2, index: 0, chunk: { type: "text-delta", index: 0, text: "\u54c8" } },
+  });
+  // Late explicit commit for cancelled retry-A on same (turn: 3, step: 1).
+  ctx.emit("session/event", session, {
+    type: "assistant/message",
+    data: { turn: 3, step: 1, attemptId: "sess-1:retry-A", message: { id: "msg-late-A", content: [{ type: "text", text: "\u54c8" }] } },
+  });
+  // Retry-B now commits "\u54c8\u54c8".
+  ctx.emit("session/event", session, {
+    type: "assistant/message",
+    data: { turn: 3, step: 1, attemptId: "sess-1:retry-B", message: { id: "msg-retry-B", content: [{ type: "text", text: "\u54c8\u54c8" }] } },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "end", attemptId: "sess-1:retry-B", revision: 3, index: 1, outcome: { kind: "committed", eventType: "assistant/message", seq: 4 } },
+  });
+  sink.stream.write(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", messageId: "msg-retry-B", content: { type: "text", text: "\u54c8\u54c8" } } },
+  }) + "\n");
+  const retryBTexts = sink.lines().slice(beforeLateRetry)
+    .filter((f) => f.params?.update?.sessionUpdate === "agent_message_chunk" &&
+      (f.params?.update?._meta?.lingerx?.attemptId === "sess-1:retry-B" || f.params?.update?.messageId === "msg-retry-B"))
+    .map((f) => f.params.update.content.text);
+  assert.deepEqual(retryBTexts, ["\u54c8", "\u54c8"]);
+  assert.equal(retryBTexts.join(""), "\u54c8\u54c8");
 }
 
 // 2. Tail delta preservation when committed text extends streamed prefix.

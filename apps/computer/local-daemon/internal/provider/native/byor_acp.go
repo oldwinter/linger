@@ -304,10 +304,10 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 }
 
 func probeBYORACPWithArgs(ctx context.Context, kind string, inv Invocation, launchArgs []string) (BYORProbeResult, error) {
-	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "")
+	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "", "")
 }
 
-func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID string) (BYORProbeResult, error) {
+func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID, expectedBridgeNonce string) (BYORProbeResult, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
 		return BYORProbeResult{}, fmt.Errorf("BYOR runtime %q is unsupported", kind)
@@ -326,9 +326,16 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		probeNotify    = make(chan struct{}, 1)
 		bridgeObserved *dshBridgeReadyParams
 	)
-	expectedBridgeNonce := strings.TrimSpace(envMap[localworkspace.DSHBridgeNonceEnvKey])
+	expectedBridgeNonce = strings.TrimSpace(expectedBridgeNonce)
 	if kind == "dsh" {
-		delete(envMap, localworkspace.DSHBridgeNonceEnvKey)
+		if expectedBridgeNonce == "" {
+			expectedBridgeNonce = strings.TrimSpace(localworkspace.EnvLookup(envMap, localworkspace.DSHBridgeNonceEnvKey))
+		}
+		for k := range envMap {
+			if strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) {
+				delete(envMap, k)
+			}
+		}
 		inv = inv.WithEnvironment(envMap)
 	}
 	signalProbe := func() {
@@ -373,6 +380,14 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	defer proc.stop()
 
 	if _, err := acpInitialize(ctx, proc.conn); err != nil {
+		if kind == "dsh" && expectedBridgeNonce != "" {
+			localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+				BinaryPath:    inv.Program,
+				Verified:      false,
+				FailureReason: "ACP initialize failed before bridge verification",
+				VerifiedAt:    time.Now().UTC().Format(time.RFC3339),
+			})
+		}
 		return BYORProbeResult{}, err
 	}
 	if kind == "dsh" && expectedBridgeNonce != "" {
@@ -825,13 +840,17 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	}
 	readOnlySweep := permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
 		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep)
+	expectedProfileNonce := strings.TrimSpace(r.profile.DSHBridgeNonce)
+	if expectedProfileNonce == "" {
+		expectedProfileNonce = strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeNonceEnvKey))
+	}
 	if readOnlySweep {
 		if r.spec.Kind != "dsh" || !localworkspace.DSHBridgeAvailable() {
 			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
 		}
 		if strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHOverlayPatchEnvKey)) == "" ||
 			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeModuleEnvKey)) == "" ||
-			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeNonceEnvKey)) == "" ||
+			expectedProfileNonce == "" ||
 			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeReadOnlyEnvKey)) != "1" {
 			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness read_only_sweep requires @lingerx/dsh-bridge hard enforcement overlay")
 		}
@@ -867,7 +886,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 			launchArgs = append(launchArgs, "--patch", patchPath)
 			dshOverlayPatchPath = patchPath
 		}
-		dshBridgeExpectedNonce = strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHBridgeNonceEnvKey))
+		dshBridgeExpectedNonce = expectedProfileNonce
 		hostHome := localworkspace.EnvLookup(childEnv, "HOME")
 		if hostHome == "" {
 			hostHome = localworkspace.EnvLookup(childEnv, "USERPROFILE")

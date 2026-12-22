@@ -358,4 +358,63 @@ func TestLocalComputerDshExtensionsEndpoints(t *testing.T) {
 	if _, hasBuildScripts := lastPayload["approve_build_scripts"]; hasBuildScripts {
 		t.Fatalf("approve_build_scripts must never be forwarded, got %+v", lastPayload)
 	}
+
+	// 12. P1-01: Specific daemon error codes (EXTENSION_COMMIT_FAILED, EXTENSION_UNINSTALL_FAILED,
+	// PACKAGE_MANAGER_MISSING, LOCAL_AI_CONTROL_EXPIRED) MUST be preserved end-to-end, never
+	// swallowed into generic DAEMON_REQUEST_FAILED.
+	for _, tc := range []struct {
+		upstreamStatus int
+		code           string
+		wantStatus     int
+	}{
+		{http.StatusConflict, "EXTENSION_UNINSTALL_FAILED", http.StatusConflict},
+		{http.StatusConflict, "EXTENSION_COMMIT_FAILED", http.StatusConflict},
+		{http.StatusBadGateway, "EXTENSION_COMMIT_FAILED", http.StatusBadGateway},
+		{http.StatusConflict, "PACKAGE_MANAGER_MISSING", http.StatusConflict},
+		{http.StatusGatewayTimeout, "LOCAL_AI_CONTROL_EXPIRED", http.StatusGatewayTimeout},
+	} {
+		mu.Lock()
+		nextStatus = tc.upstreamStatus
+		nextErrorCode = tc.code
+		nextErrorMsg = "specific failure: " + tc.code
+		mu.Unlock()
+		rec = invokeLocalAiLabHandler(application.uninstallLocalComputerDshExtension, http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/uninstall", `{"package_name":"@deepseek-ai/dsh-feishu"}`, onlineParams)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("code=%s got status=%d want=%d body=%s", tc.code, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+		var errBody struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.Error.Code != tc.code {
+			t.Fatalf("expected error code %q preserved, got %+v (body=%s)", tc.code, errBody, rec.Body.String())
+		}
+	}
+
+	// 13. P1-07: Market refresh re-hydrates Snapshot.MarketIndex when Daemon omits
+	// duplicate snapshot.market_index on the wire to stay under 4 MiB WS cap.
+	snapNoDup := sampleSnapshot()
+	delete(snapNoDup, "market_index")
+	mu.Lock()
+	customResult = map[string]any{
+		"market_index": map[string]any{
+			"index_url":    "https://market.example.test/index.json",
+			"title":        "Deduped Market",
+			"refreshed_at": "2026-12-22T03:00:00Z",
+			"plugin_count": 0,
+			"plugins":      []any{},
+		},
+		"snapshot": snapNoDup,
+	}
+	mu.Unlock()
+	rec = invokeLocalAiLabHandler(application.refreshLocalComputerDshMarket, http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/market-refresh", `{"index_url":"https://market.example.test/index.json"}`, onlineParams)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deduped market refresh status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var mResp httpapi.LocalDshMarketRefreshResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &mResp); err != nil || mResp.Snapshot == nil || mResp.Snapshot.MarketIndex == nil || mResp.Snapshot.MarketIndex.Title != "Deduped Market" {
+		t.Fatalf("expected Snapshot.MarketIndex re-hydrated from MarketIndex, got %+v err=%v", mResp, err)
+	}
 }

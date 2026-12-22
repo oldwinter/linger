@@ -270,12 +270,16 @@ export function ToolDshExtensionsPanel() {
   const [manualRefreshing, setManualRefreshing] = useState(false);
 
   // Scoped install modal state (covers both custom install and non-official/git
-  // catalog confirmation). Bound strictly to (tenantId, computerId, connectionGen).
+  // catalog confirmation). Bound strictly to (tenantId, computerId, connectionGen)
+  // AND per-target confirmation key so changing package/spec/source immediately
+  // clears prior confirmation.
   const [installModalScope, setInstallModalScope] =
     useState<ScopedInstallModalState | null>(null);
   const [installSpec, setInstallSpec] = useState("");
   const [installSource, setInstallSource] = useState<"npm" | "git">("npm");
-  const [confirmRisks, setConfirmRisks] = useState(false);
+  const [confirmedTargetKey, setConfirmedTargetKey] = useState<string | null>(
+    null,
+  );
   const [installModalError, setInstallModalError] = useState<string | null>(
     null,
   );
@@ -321,7 +325,7 @@ export function ToolDshExtensionsPanel() {
     setInstallModalScope(null);
     setInstallSpec("");
     setInstallSource("npm");
-    setConfirmRisks(false);
+    setConfirmedTargetKey(null);
     setInstallModalError(null);
   };
 
@@ -651,12 +655,16 @@ export function ToolDshExtensionsPanel() {
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
+      const mergedSnapshot =
+        res.snapshot && !res.snapshot.market_index && res.market_index
+          ? { ...res.snapshot, market_index: res.market_index }
+          : res.snapshot;
       applyUpdatedSnapshot(
         vars.gen,
         vars.tenantId,
         vars.computerId,
         vars.key,
-        res.snapshot,
+        mergedSnapshot,
       );
       const count = res.market_index?.plugin_count ?? 0;
       setCatalogNotice(t(dm.advancedCatalogUpdated, { count }));
@@ -742,6 +750,43 @@ export function ToolDshExtensionsPanel() {
       ? installModalScope
       : null;
 
+  const currentInstallTargetKey = useMemo(() => {
+    if (!activeInstallModal) return null;
+    if (
+      activeInstallModal.mode === "market" &&
+      activeInstallModal.marketEntry
+    ) {
+      const e = activeInstallModal.marketEntry;
+      return [
+        "market",
+        activeInstallModal.tenantId,
+        activeInstallModal.computerId,
+        String(activeInstallModal.connectionGen),
+        e.package_name,
+        e.available_version ?? "",
+        e.source_type ?? "",
+        e.source_registry ?? "",
+        e.source_git_url ?? "",
+        e.source_commit ?? "",
+        e.source_git_path ?? "",
+      ].join("\0");
+    }
+    const trimmed = installSpec.trim();
+    if (!trimmed) return null;
+    return [
+      "custom",
+      activeInstallModal.tenantId,
+      activeInstallModal.computerId,
+      String(activeInstallModal.connectionGen),
+      installSource,
+      trimmed,
+    ].join("\0");
+  }, [activeInstallModal, installSource, installSpec]);
+
+  const confirmRisks = Boolean(
+    currentInstallTargetKey && confirmedTargetKey === currentInstallTargetKey,
+  );
+
   const activePendingUninstall =
     pendingUninstall &&
     pendingUninstall.tenantId === tenantId &&
@@ -782,7 +827,7 @@ export function ToolDshExtensionsPanel() {
   function openCustomInstallModal() {
     setInstallSpec("");
     setInstallSource("npm");
-    setConfirmRisks(false);
+    setConfirmedTargetKey(null);
     setInstallModalError(null);
     setInstallModalScope({
       computerId,
@@ -794,7 +839,8 @@ export function ToolDshExtensionsPanel() {
 
   function openMarketConfirmModal(entry: LocalDshExtensionEntry) {
     setInstallSpec("");
-    setConfirmRisks(false);
+    setInstallSource(entry.source_type === "git" ? "git" : "npm");
+    setConfirmedTargetKey(null);
     setInstallModalError(null);
     setInstallModalScope({
       computerId,
@@ -924,7 +970,10 @@ export function ToolDshExtensionsPanel() {
               onClick={() => {
                 if (options.fromMarket) {
                   const needsMarketRiskConfirm =
-                    entry.official !== true || entry.source_type === "git";
+                    entry.official !== true ||
+                    entry.source_type === "git" ||
+                    Boolean(entry.source_registry) ||
+                    Boolean(entry.source_git_url);
                   if (needsMarketRiskConfirm) {
                     openMarketConfirmModal(entry);
                     return;
@@ -1435,7 +1484,9 @@ export function ToolDshExtensionsPanel() {
                     activeInstallModal.tenantId !== tenantId ||
                     activeInstallModal.computerId !== computerId ||
                     activeInstallModal.connectionGen !== connectionGen ||
-                    activeGenRef.current !== connectionGen
+                    activeGenRef.current !== connectionGen ||
+                    !currentInstallTargetKey ||
+                    confirmedTargetKey !== currentInstallTargetKey
                   ) {
                     resetInstallModal();
                     return;
@@ -1558,7 +1609,11 @@ export function ToolDshExtensionsPanel() {
                     className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
                     data-testid="dsh-advanced-install-spec"
                     id={`${dialogFormId}-spec`}
-                    onChange={(event) => setInstallSpec(event.target.value)}
+                    onChange={(event) => {
+                      setInstallSpec(event.target.value);
+                      setConfirmedTargetKey(null);
+                      setInstallModalError(null);
+                    }}
                     placeholder={t(dm.installSpecPlaceholder)}
                     type="text"
                     value={installSpec}
@@ -1571,7 +1626,12 @@ export function ToolDshExtensionsPanel() {
                   </span>
                   <div className="flex flex-wrap gap-2">
                     <Button
-                      onClick={() => setInstallSource("npm")}
+                      data-testid="dsh-advanced-install-source-npm"
+                      onClick={() => {
+                        setInstallSource("npm");
+                        setConfirmedTargetKey(null);
+                        setInstallModalError(null);
+                      }}
                       size="compact"
                       tone={installSource === "npm" ? "primary" : "secondary"}
                       type="button"
@@ -1579,7 +1639,12 @@ export function ToolDshExtensionsPanel() {
                       {t(dm.installSourceRegistry)}
                     </Button>
                     <Button
-                      onClick={() => setInstallSource("git")}
+                      data-testid="dsh-advanced-install-source-git"
+                      onClick={() => {
+                        setInstallSource("git");
+                        setConfirmedTargetKey(null);
+                        setInstallModalError(null);
+                      }}
                       size="compact"
                       tone={installSource === "git" ? "primary" : "secondary"}
                       type="button"
@@ -1603,7 +1668,12 @@ export function ToolDshExtensionsPanel() {
                 checked={confirmRisks}
                 className="mt-0.5 shrink-0"
                 data-testid="dsh-advanced-install-confirm-checkbox"
-                onChange={(event) => setConfirmRisks(event.target.checked)}
+                disabled={!currentInstallTargetKey}
+                onChange={(event) =>
+                  setConfirmedTargetKey(
+                    event.target.checked ? currentInstallTargetKey : null,
+                  )
+                }
                 type="checkbox"
               />
               <span>{t(dm.installConfirmCheckbox)}</span>

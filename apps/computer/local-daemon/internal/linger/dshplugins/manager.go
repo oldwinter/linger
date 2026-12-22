@@ -29,10 +29,13 @@ import (
 )
 
 const (
-	pluginCommandTimeout = 120 * time.Second
-	maxStateFileBytes    = 512 * 1024
-	maxMarketCacheBytes  = 4 * 1024 * 1024
-	lockPollInterval     = 25 * time.Millisecond
+	pluginCommandTimeout     = 120 * time.Second
+	maxStateFileBytes        = 512 * 1024
+	maxMarketCacheBytes      = 1536 * 1024
+	maxControlResponseBytes  = 3 * 1024 * 1024
+	lockPollInterval         = 25 * time.Millisecond
+	generationRetentionGrace = 15 * time.Minute
+	retiredMarkerFileName    = ".retired-at"
 )
 
 type persistedExtensionStatus struct {
@@ -72,7 +75,8 @@ type ProbeRunner func(ctx context.Context, opts ProbeOptions) ProbeResult
 // DSHRuntimeLookup resolves the exact DeepSeek Harness executable path,
 // version, and environment selected by the Daemon's runtime discovery/catalog
 // so chats, probes, and extension management always target the same binary.
-type DSHRuntimeLookup func(ctx context.Context) (binaryPath, version string, env map[string]string, ok bool)
+// Returning a non-nil error fails closed instead of falling back to PATH.
+type DSHRuntimeLookup func(ctx context.Context) (binaryPath, version string, env map[string]string, ok bool, err error)
 
 // ManagerOptions configures a DeepSeek Harness extensions Manager.
 type ManagerOptions struct {
@@ -248,24 +252,49 @@ func (m *Manager) lockWithContext(ctx context.Context) (func(), error) {
 	}, nil
 }
 
-func (m *Manager) resolveInstall(ctx context.Context) (dshInstallInfo, map[string]string) {
+func (m *Manager) resolveInstall(ctx context.Context) (dshInstallInfo, map[string]string, error) {
 	env := m.hostEnv
 	if m.resolveDSH != nil {
-		if binPath, version, runtimeEnv, ok := m.resolveDSH(ctx); ok && strings.TrimSpace(binPath) != "" {
-			effectiveEnv := env
-			if len(runtimeEnv) > 0 {
-				effectiveEnv = make(map[string]string, len(env)+len(runtimeEnv))
-				for k, v := range env {
-					effectiveEnv[k] = v
-				}
-				for k, v := range runtimeEnv {
-					effectiveEnv[k] = v
-				}
-			}
-			return resolveDSHInstallation(binPath, m.explicitPkgRoot, version, effectiveEnv), effectiveEnv
+		// When a Daemon/custom DSH resolver is wired, it is authoritative:
+		// never fall back to scanning PATH for a different installation if it
+		// fails or reports the configured binary absent.
+		binPath, version, runtimeEnv, ok, err := m.resolveDSH(ctx)
+		if err != nil {
+			return dshInstallInfo{}, env, newCodedError(
+				ErrCodeDSHNotInstalled,
+				"Failed to resolve the configured DeepSeek Harness runtime.",
+				err,
+			)
 		}
+		effectiveEnv := env
+		if len(runtimeEnv) > 0 {
+			effectiveEnv = make(map[string]string, len(env)+len(runtimeEnv))
+			for k, v := range env {
+				effectiveEnv[k] = v
+			}
+			for k, v := range runtimeEnv {
+				effectiveEnv[k] = v
+			}
+		}
+		if !ok || strings.TrimSpace(binPath) == "" {
+			return dshInstallInfo{}, effectiveEnv, nil
+		}
+		return resolveDSHInstallation(binPath, m.explicitPkgRoot, version, effectiveEnv), effectiveEnv, nil
 	}
-	return resolveDSHInstallation(m.explicitBinary, m.explicitPkgRoot, "", env), env
+	return resolveDSHInstallation(m.explicitBinary, m.explicitPkgRoot, "", env), env, nil
+}
+
+func (m *Manager) activeStateFilePathLocked() (string, error) {
+	profileDir, genID, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
+	if err != nil {
+		return "", newCodedError(ErrCodeStateCorrupt, "Failed to resolve active managed extension profile pointer.", err)
+	}
+	if genID != "" && profileDir != "" {
+		// Generation directory is `<generationsDir>/<genID>`, two levels above `profiles/linger-acp`.
+		genRoot := filepath.Dir(filepath.Dir(profileDir))
+		return filepath.Join(genRoot, StateFileName), nil
+	}
+	return m.stateFilePath(), nil
 }
 
 func (m *Manager) readStateLocked() (persistedState, error) {
@@ -273,16 +302,31 @@ func (m *Manager) readStateLocked() (persistedState, error) {
 		Schema:     StateSchema,
 		Extensions: map[string]persistedExtensionStatus{},
 	}
-	path := m.stateFilePath()
+	path, err := m.activeStateFilePathLocked()
+	if err != nil {
+		return defaults, err
+	}
 	if path == "" {
 		return defaults, nil
 	}
 	raw, err := privatefs.ReadFile(path, maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return defaults, nil
+			// Backward-compatible fallback for pre-generation state file only
+			// when reading from a generation path that predates bundled state.
+			rootPath := m.stateFilePath()
+			if rootPath != "" && rootPath != path {
+				raw, err = privatefs.ReadFile(rootPath, maxStateFileBytes)
+				if errors.Is(err, os.ErrNotExist) {
+					return defaults, nil
+				}
+			} else {
+				return defaults, nil
+			}
 		}
-		return defaults, newCodedError(ErrCodeStateCorrupt, "Failed to read saved DeepSeek extension state from disk.", err)
+		if err != nil {
+			return defaults, newCodedError(ErrCodeStateCorrupt, "Failed to read saved DeepSeek extension state from disk.", err)
+		}
 	}
 	var st persistedState
 	if err := json.Unmarshal(raw, &st); err != nil {
@@ -298,31 +342,66 @@ func (m *Manager) readStateLocked() (persistedState, error) {
 	return st, nil
 }
 
-func (m *Manager) writeStateLocked(st persistedState) error {
-	path := m.stateFilePath()
+func (m *Manager) encodeStateLocked(st persistedState) ([]byte, error) {
+	st.Schema = StateSchema
+	// Never persist live bridge readiness across process restarts (P0).
+	st.BridgeVerification = nil
+	st.UpdatedAt = m.now().UTC().Format(time.RFC3339Nano)
+	encoded, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	encoded = append(encoded, '\n')
+	if len(encoded) > maxStateFileBytes {
+		return nil, newCodedError(ErrCodeStateCorrupt, "Extension state exceeded the maximum allowed file size.", nil)
+	}
+	return encoded, nil
+}
+
+func (m *Manager) writeStateOnlyLocked(ctx context.Context, st persistedState) error {
+	path, err := m.activeStateFilePathLocked()
+	if err != nil {
+		return err
+	}
 	if path == "" {
 		return errors.New("state directory is required to persist extension state")
 	}
 	if err := privatefs.EnsureDir(filepath.Dir(path)); err != nil {
 		return err
 	}
-	st.Schema = StateSchema
-	st.UpdatedAt = m.now().UTC().Format(time.RFC3339Nano)
-	encoded, err := json.MarshalIndent(st, "", "  ")
+	encoded, err := m.encodeStateLocked(st)
 	if err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
-	if len(encoded) > maxStateFileBytes {
-		return newCodedError(ErrCodeStateCorrupt, "Extension state exceeded the maximum allowed file size.", nil)
+	return privatefs.WriteFileContext(ctx, path, encoded, false)
+}
+
+func isValidCachedMarketSummary(summary *MarketIndexSummary) bool {
+	if summary == nil {
+		return false
 	}
-	return privatefs.WriteFile(path, encoded, false)
+	if strings.TrimSpace(summary.IndexURL) == "" ||
+		strings.TrimSpace(summary.Title) == "" ||
+		strings.TrimSpace(summary.RefreshedAt) == "" ||
+		summary.Plugins == nil ||
+		summary.PluginCount != len(summary.Plugins) {
+		return false
+	}
+	for _, p := range summary.Plugins {
+		if strings.TrimSpace(p.PackageName) == "" ||
+			strings.TrimSpace(string(p.Category)) == "" ||
+			strings.TrimSpace(p.Title) == "" ||
+			strings.TrimSpace(p.Status) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // readMarketCacheLocked loads the discardable validated market index cache from
-// its dedicated file. If the cache file is corrupt, oversized, or uses an
-// unsupported schema, it is discarded cleanly so list/toggle/refresh operations
-// are never wedged.
+// its dedicated file. If the cache file is corrupt, oversized, empty, or uses
+// an unsupported schema, it is discarded cleanly so list/toggle/refresh
+// operations are never wedged.
 func (m *Manager) readMarketCacheLocked() *MarketIndexSummary {
 	path := m.marketCacheFilePath()
 	if path == "" {
@@ -336,7 +415,9 @@ func (m *Manager) readMarketCacheLocked() *MarketIndexSummary {
 		return nil
 	}
 	var cache persistedMarketCache
-	if err := json.Unmarshal(raw, &cache); err != nil || (cache.Schema != "" && cache.Schema != MarketCacheSchema) || cache.MarketIndex == nil {
+	if err := json.Unmarshal(raw, &cache); err != nil ||
+		(cache.Schema != "" && cache.Schema != MarketCacheSchema) ||
+		!isValidCachedMarketSummary(cache.MarketIndex) {
 		_ = os.Remove(path)
 		return nil
 	}
@@ -345,8 +426,15 @@ func (m *Manager) readMarketCacheLocked() *MarketIndexSummary {
 
 // writeMarketCacheLocked encodes the validated market cache as compact JSON and
 // enforces the encoded byte limit BEFORE touching disk so large catalogs can
-// never wedge subsequent reads.
-func (m *Manager) writeMarketCacheLocked(summary *MarketIndexSummary) error {
+// never wedge subsequent reads or exceed Runner Gateway WebSocket frame caps.
+func (m *Manager) writeMarketCacheLocked(ctx context.Context, summary *MarketIndexSummary) error {
+	if !isValidCachedMarketSummary(summary) {
+		return newCodedError(
+			ErrCodeInvalidMarketIndex,
+			"Validated extension catalog is empty or malformed.",
+			nil,
+		)
+	}
 	path := m.marketCacheFilePath()
 	if path == "" {
 		return errors.New("state directory is required to persist extension catalog cache")
@@ -370,7 +458,22 @@ func (m *Manager) writeMarketCacheLocked(summary *MarketIndexSummary) error {
 			nil,
 		)
 	}
-	return privatefs.WriteFile(path, encoded, false)
+	return privatefs.WriteFileContext(ctx, path, encoded, false)
+}
+
+func checkWireResponseSize(v any) error {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > maxControlResponseBytes {
+		return newCodedError(
+			ErrCodeInvalidMarketIndex,
+			"Extension catalog response exceeded the maximum transport frame size.",
+			nil,
+		)
+	}
+	return nil
 }
 
 func randomHexToken(nBytes int) (string, error) {
@@ -406,7 +509,10 @@ func seedEmptyProfileDir(profileDir string) error {
 	if err := privatefs.WriteFile(filepath.Join(profileDir, "cordis.yml"), []byte("[]\n"), false); err != nil {
 		return err
 	}
-	return privatefs.WriteFile(filepath.Join(profileDir, "pnpm-workspace.yaml"), []byte("allowBuilds: {}\n"), false)
+	if err := privatefs.WriteFile(filepath.Join(profileDir, "pnpm-workspace.yaml"), []byte("allowBuilds: {}\n"), false); err != nil {
+		return err
+	}
+	return privatefs.WriteFile(filepath.Join(profileDir, ".npmrc"), []byte("ignore-scripts=true\n"), false)
 }
 
 // stageCandidateFromLiveLocked creates an isolated candidate DSH_HOME under
@@ -418,7 +524,7 @@ func (m *Manager) stageCandidateFromLiveLocked() (stageHome string, stageProfile
 	if home == "" {
 		return "", "", func() {}, errors.New("state directory is required to stage DeepSeek extension changes")
 	}
-	liveProfileDir, _, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
+	liveProfileDir, liveGenID, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
 	if err != nil {
 		return "", "", func() {}, newCodedError(ErrCodeStateCorrupt, "Failed to read active DeepSeek extension profile pointer.", err)
 	}
@@ -452,6 +558,10 @@ func (m *Manager) stageCandidateFromLiveLocked() (stageHome string, stageProfile
 	}
 
 	if !hasLivePkg {
+		if liveGenID != "" {
+			cleanup()
+			return "", "", func() {}, newCodedError(ErrCodeStateCorrupt, "Active managed extension generation is missing its package.json manifest.", nil)
+		}
 		if err := seedEmptyProfileDir(stageProfileDir); err != nil {
 			cleanup()
 			return "", "", func() {}, err
@@ -495,14 +605,19 @@ func (m *Manager) stageCandidateFromLiveLocked() (stageHome string, stageProfile
 			return "", "", func() {}, err
 		}
 	}
-	// Lifecycle install build scripts remain strictly disabled in every candidate.
+	// Lifecycle install build scripts remain strictly disabled in every candidate
+	// via both pnpm allowBuilds={} and .npmrc ignore-scripts=true.
 	if err := privatefs.WriteFile(filepath.Join(stageProfileDir, "pnpm-workspace.yaml"), []byte("allowBuilds: {}\n"), false); err != nil {
 		cleanup()
 		return "", "", func() {}, err
 	}
+	if err := privatefs.WriteFile(filepath.Join(stageProfileDir, ".npmrc"), []byte("ignore-scripts=true\n"), false); err != nil {
+		cleanup()
+		return "", "", func() {}, err
+	}
 
-	// Clone node_modules into the staged candidate so `dsh plugin add/remove`
-	// can never mutate the live profile's dependencies in place.
+	// Clone node_modules into the staged candidate with full per-generation
+	// isolation, refusing top-level symlinks and any absolute or escaping symlinks.
 	liveNodeModules := filepath.Join(liveProfileDir, "node_modules")
 	nmInfo, nmErr := os.Lstat(liveNodeModules)
 	if nmErr != nil && !errors.Is(nmErr, os.ErrNotExist) {
@@ -510,28 +625,21 @@ func (m *Manager) stageCandidateFromLiveLocked() (stageHome string, stageProfile
 		return "", "", func() {}, nmErr
 	}
 	if nmErr == nil {
-		if nmInfo.Mode()&os.ModeSymlink != 0 {
-			target, rlErr := os.Readlink(liveNodeModules)
-			if rlErr != nil {
-				cleanup()
-				return "", "", func() {}, rlErr
-			}
-			if slErr := os.Symlink(target, filepath.Join(stageProfileDir, "node_modules")); slErr != nil {
-				cleanup()
-				return "", "", func() {}, slErr
-			}
-		} else if nmInfo.IsDir() {
-			if cpErr := cloneDirectoryTree(liveNodeModules, filepath.Join(stageProfileDir, "node_modules")); cpErr != nil {
-				cleanup()
-				return "", "", func() {}, cpErr
-			}
+		if nmInfo.Mode()&os.ModeSymlink != 0 || !nmInfo.IsDir() {
+			cleanup()
+			return "", "", func() {}, newCodedError(ErrCodeStateCorrupt, "Active managed extension node_modules must be an isolated directory, not a symlink.", nil)
+		}
+		if cpErr := cloneDirectoryTree(liveNodeModules, liveNodeModules, filepath.Join(stageProfileDir, "node_modules")); cpErr != nil {
+			cleanup()
+			return "", "", func() {}, cpErr
 		}
 	}
 
 	return stageHome, stageProfileDir, cleanup, nil
 }
 
-func cloneDirectoryTree(srcDir, dstDir string) error {
+func cloneDirectoryTree(srcRoot, srcDir, dstDir string) error {
+	cleanRoot := filepath.Clean(srcRoot)
 	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		return err
 	}
@@ -552,11 +660,21 @@ func cloneDirectoryTree(srcDir, dstDir string) error {
 			if err != nil {
 				return err
 			}
+			// Never copy absolute symlinks or relative symlinks that escape the
+			// generation's isolated node_modules tree.
+			if filepath.IsAbs(target) {
+				return newCodedError(ErrCodeStateCorrupt, "Refusing to copy an absolute symlink inside managed extension dependencies.", nil)
+			}
+			resolvedTarget := filepath.Clean(filepath.Join(srcDir, target))
+			relToRoot, relErr := filepath.Rel(cleanRoot, resolvedTarget)
+			if relErr != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(os.PathSeparator)) {
+				return newCodedError(ErrCodeStateCorrupt, "Refusing to copy an escaping symlink inside managed extension dependencies.", nil)
+			}
 			if err := os.Symlink(target, dstPath); err != nil {
 				return err
 			}
 		case info.IsDir():
-			if err := cloneDirectoryTree(srcPath, dstPath); err != nil {
+			if err := cloneDirectoryTree(cleanRoot, srcPath, dstPath); err != nil {
 				return err
 			}
 		case info.Mode().IsRegular():
@@ -588,15 +706,32 @@ func copyFileContents(srcPath, dstPath string, mode os.FileMode) error {
 	return out.Close()
 }
 
-// promoteStagedCandidateLocked atomically publishes stageHome as a new
-// immutable generation and flips `active-profile.json`. If ctx has already
-// expired, or if rename / pointer publication fails, the live generation stays
-// completely untouched and an explicit error is returned (never falsely claiming
-// a rollback).
-func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome string) (string, error) {
+// promoteStagedCandidateLocked bundles the new extension state alongside the
+// staged profile inside stageHome, moves stageHome into an immutable generation
+// directory, and flips `active-profile.json` in one atomic context-aware write.
+// Superseded generations are marked with a `.retired-at` timestamp and retained
+// for generationRetentionGrace so active chat sessions never lose their
+// dependency tree mid-turn.
+func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome string, nextState persistedState) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	prevProfileDir, prevGenID, _ := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
+	_ = prevProfileDir
+
+	// Bundle the updated state file inside the candidate generation BEFORE
+	// moving and switching active-profile.json so half-commits are impossible.
+	stateBytes, err := m.encodeStateLocked(nextState)
+	if err != nil {
+		return "", newCodedError(ErrCodeCommitFailed, "Failed to encode managed extension state for activation.", err)
+	}
+	if err := privatefs.WriteFileContext(ctx, filepath.Join(stageHome, StateFileName), stateBytes, false); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return "", err
+		}
+		return "", newCodedError(ErrCodeCommitFailed, "Failed to stage extension state inside candidate generation.", err)
+	}
+
 	generationsDir := localworkspace.DSHManagedGenerationsDir(m.stateDir)
 	if err := privatefs.EnsureDir(generationsDir); err != nil {
 		return "", newCodedError(ErrCodeCommitFailed, "Failed to prepare managed extension storage for activation.", err)
@@ -605,7 +740,8 @@ func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome st
 	if err != nil {
 		return "", newCodedError(ErrCodeCommitFailed, "Failed to allocate managed extension generation identifier.", err)
 	}
-	genID := fmt.Sprintf("gen-%d-%s", m.now().UTC().UnixMilli(), tok)
+	nowUTC := m.now().UTC()
+	genID := fmt.Sprintf("gen-%d-%s", nowUTC.UnixMilli(), tok)
 	genDir := filepath.Join(generationsDir, genID)
 
 	if err := ctx.Err(); err != nil {
@@ -618,7 +754,7 @@ func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome st
 	ptr := localworkspace.DSHManagedActiveProfilePointer{
 		Schema:       localworkspace.DSHManagedActiveProfilePointerSchema,
 		GenerationID: genID,
-		UpdatedAt:    m.now().UTC().Format(time.RFC3339Nano),
+		UpdatedAt:    nowUTC.Format(time.RFC3339Nano),
 	}
 	ptrBytes, err := json.MarshalIndent(ptr, "", "  ")
 	if err != nil {
@@ -626,22 +762,46 @@ func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome st
 		return "", newCodedError(ErrCodeCommitFailed, "Failed to encode active extension profile pointer.", err)
 	}
 	ptrBytes = append(ptrBytes, '\n')
-	if err := ctx.Err(); err != nil {
+	if err := privatefs.WriteFileContext(ctx, localworkspace.DSHManagedActiveProfilePointerPath(m.stateDir), ptrBytes, false); err != nil {
 		_ = os.RemoveAll(genDir)
-		return "", err
-	}
-	if err := privatefs.WriteFile(localworkspace.DSHManagedActiveProfilePointerPath(m.stateDir), ptrBytes, false); err != nil {
-		_ = os.RemoveAll(genDir)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return "", err
+		}
 		return "", newCodedError(ErrCodeCommitFailed, "Failed to atomically switch active extension profile pointer.", err)
 	}
 
-	// Best-effort prune of superseded generations (never removing active genID).
+	// Mark the immediately superseded generation with its retirement timestamp
+	// and only reclaim generations whose grace period has elapsed so live chats
+	// keep reading their generation undisturbed.
+	if prevGenID != "" && prevGenID != genID {
+		prevGenDir := filepath.Join(generationsDir, prevGenID)
+		markerPath := filepath.Join(prevGenDir, retiredMarkerFileName)
+		if _, statErr := os.Stat(markerPath); errors.Is(statErr, os.ErrNotExist) {
+			_ = os.WriteFile(markerPath, []byte(nowUTC.Format(time.RFC3339Nano)+"\n"), 0o600)
+		}
+	}
 	if entries, readErr := os.ReadDir(generationsDir); readErr == nil {
 		for _, entry := range entries {
-			if entry.Name() == genID {
+			name := entry.Name()
+			if name == genID || name == prevGenID {
 				continue
 			}
-			_ = os.RemoveAll(filepath.Join(generationsDir, entry.Name()))
+			entryDir := filepath.Join(generationsDir, name)
+			markerPath := filepath.Join(entryDir, retiredMarkerFileName)
+			rawMarker, rErr := os.ReadFile(markerPath)
+			if rErr != nil {
+				if errors.Is(rErr, os.ErrNotExist) {
+					_ = os.WriteFile(markerPath, []byte(nowUTC.Format(time.RFC3339Nano)+"\n"), 0o600)
+				}
+				continue
+			}
+			retiredAt, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(rawMarker)))
+			if pErr != nil {
+				continue
+			}
+			if nowUTC.Sub(retiredAt) >= generationRetentionGrace {
+				_ = os.RemoveAll(entryDir)
+			}
 		}
 	}
 
@@ -715,52 +875,53 @@ func (m *Manager) List(ctx context.Context) (*Snapshot, error) {
 	return m.buildSnapshotLocked(ctx)
 }
 
-func (m *Manager) resolveLiveBridgeReadiness(install dshInstallInfo, st persistedState) (bridgeReady, readOnlyEnforced bool) {
+func (m *Manager) resolveLiveBridgeReadiness(install dshInstallInfo) (bridgeReady, readOnlyEnforced bool) {
 	if !install.Installed || !localworkspace.DSHBridgeAvailable() {
 		return false, false
 	}
-	// Prefer live in-process verification for this exact DSH binary.
+	// Strictly require live in-process handshake verification for this exact
+	// DSH binary & runtime version; never fall back to persisted disk state
+	// from previous processes or prior runs.
 	if live, ok := localworkspace.LookupDSHBridgeVerification(install.BinaryPath); ok {
-		if install.Version == "" || live.DSHVersion == "" || live.DSHVersion == install.Version {
+		if install.Version != "" && (live.DSHVersion == "" || live.DSHVersion == install.Version) {
 			ready := live.IsReadOnlyReady()
 			return ready, ready
-		}
-	}
-	// Fall back to persisted verification only when both binary path and DSH
-	// version match the active installation.
-	if st.BridgeVerification != nil && st.BridgeVerification.IsReadOnlyReady() {
-		savedBin := filepath.Clean(strings.TrimSpace(st.BridgeVerification.BinaryPath))
-		curBin := filepath.Clean(strings.TrimSpace(install.BinaryPath))
-		if savedBin != "" && curBin != "" && savedBin == curBin &&
-			(install.Version == "" || st.BridgeVerification.DSHVersion == install.Version) {
-			return true, true
 		}
 	}
 	return false, false
 }
 
 func (m *Manager) recordProbeBridgeState(st *persistedState, install dshInstallInfo, probeRes ProbeResult) {
-	if st == nil || !install.Installed {
+	if st != nil {
+		// Never retain persisted bridge readiness across restarts.
+		st.BridgeVerification = nil
+	}
+	if !install.Installed {
 		return
 	}
-	if !probeRes.BridgeVerified && !probeRes.ReadOnlyBridgeVerified && probeRes.BridgeFailureReason == "" {
-		return
+	verified := probeRes.Passed && probeRes.ReadOnlyBridgeVerified
+	reason := strings.TrimSpace(probeRes.BridgeFailureReason)
+	if !verified && reason == "" {
+		if strings.TrimSpace(probeRes.ReasonCode) != "" {
+			reason = probeRes.ReasonCode
+		} else {
+			reason = "live bridge handshake was not confirmed"
+		}
 	}
 	rec := localworkspace.DSHBridgeVerification{
 		BinaryPath:           install.BinaryPath,
 		DSHVersion:           install.Version,
 		BridgeVersion:        probeRes.BridgeVersion,
 		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
-		ReadOnlySweep:        probeRes.ReadOnlyBridgeVerified,
-		PreExecuteRegistered: probeRes.BridgeVerified,
-		Verified:             probeRes.ReadOnlyBridgeVerified,
-		FailureReason:        probeRes.BridgeFailureReason,
+		ReadOnlySweep:        verified,
+		PreExecuteRegistered: verified && probeRes.BridgeVerified,
+		Verified:             verified,
+		FailureReason:        reason,
 		VerifiedAt:           probeRes.CheckedAt,
 	}
-	if !probeRes.ReadOnlyBridgeVerified {
+	if !verified {
 		rec.ProtocolVersion = 0
 	}
-	st.BridgeVerification = &rec
 	localworkspace.RecordDSHBridgeVerification(rec)
 }
 
@@ -777,11 +938,14 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 
-	install, effectiveEnv := m.resolveInstall(ctx)
+	install, effectiveEnv, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
 	catalog := loadOfficialCatalogOffline(install, m.hostPlatform)
 	cachedMarket := m.readMarketCacheLocked()
 
-	profileDir, _, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
+	profileDir, genID, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
 	if err != nil {
 		return nil, newCodedError(ErrCodeStateCorrupt, "Failed to resolve active managed extension profile.", err)
 	}
@@ -795,6 +959,9 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		exists, statErr := fileExistsOrErr(pkgPath)
 		if statErr != nil {
 			return nil, newCodedError(ErrCodeStateCorrupt, "Failed to access managed extension profile directory.", statErr)
+		}
+		if !exists && genID != "" {
+			return nil, newCodedError(ErrCodeStateCorrupt, "Active managed extension generation is missing package.json.", nil)
 		}
 		if exists {
 			manifest, _, readErr := readManagedProfileManifest(profileDir)
@@ -969,7 +1136,7 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		copied.Plugins = make([]ExtensionEntry, len(cachedMarket.Plugins))
 		for i, p := range cachedMarket.Plugins {
 			entry := p
-			entry.Official = isOfficialPackageName(entry.PackageName, catalog)
+			entry.Official = isTrustedOfficialSource(entry.PackageName, entry.SourceType, entry.SourceRegistry, entry.SourceGitURL, catalog)
 			applyPersisted(&entry)
 			copied.Plugins[i] = entry
 		}
@@ -994,9 +1161,9 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 	}
 
 	pnpmAvail := m.pnpmLookup(effectiveEnv) != ""
-	bridgeReady, readOnlyEnforced := m.resolveLiveBridgeReadiness(install, st)
+	bridgeReady, readOnlyEnforced := m.resolveLiveBridgeReadiness(install)
 
-	return &Snapshot{
+	snap := &Snapshot{
 		DSHInstalled:            install.Installed,
 		DSHVersion:              install.Version,
 		ManagedProfileReady:     profileReady,
@@ -1011,7 +1178,11 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		MCPServers:              mcpServers,
 		Skills:                  skills,
 		UpdatedAt:               m.now().UTC().Format(time.RFC3339),
-	}, nil
+	}
+	if err := checkWireResponseSize(snap); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }
 
 // SetEnabled turns a built-in or installed extension on or off inside an
@@ -1033,7 +1204,10 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 	}
 	defer unlock()
 
-	install, effectiveEnv := m.resolveInstall(ctx)
+	install, effectiveEnv, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if !install.Installed {
 		return nil, newCodedError(ErrCodeDSHNotInstalled, "DeepSeek Harness is not installed on this computer.", nil)
 	}
@@ -1053,6 +1227,7 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 	if err != nil {
 		return nil, err
 	}
+	wasEnabled := slices.Contains(manifest.DSH.Profile.Bundles, pkgName)
 
 	// Verify the extension is either a shipped official optional bundle or an
 	// installed dependency inside linger-acp.
@@ -1097,33 +1272,8 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 		return nil, err
 	}
 
-	if !req.Enabled {
-		if _, err := m.promoteStagedCandidateLocked(ctx, stageHome); err != nil {
-			return nil, err
-		}
-		entryState := st.Extensions[pkgName]
-		entryState.RolledBack = false
-		entryState.RollbackReasonCode = ""
-		entryState.RollbackDiagnostic = ""
-		st.Extensions[pkgName] = entryState
-		if err := m.writeStateLocked(st); err != nil {
-			return nil, err
-		}
-		snap, err := m.buildSnapshotLocked(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return &ToggleResult{
-			PackageName: pkgName,
-			Enabled:     false,
-			RolledBack:  false,
-			ProbeStatus: "skipped",
-			Snapshot:    snap,
-		}, nil
-	}
-
 	// Mandatory isolated ACP stdout purity self-check against the STAGED
-	// candidate directory before atomic cutover.
+	// candidate directory for BOTH enabling and disabling before atomic cutover.
 	probeRes := m.probeRunner(ctx, ProbeOptions{
 		DSHBinary:         install.BinaryPath,
 		DSHVersion:        install.Version,
@@ -1146,7 +1296,10 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 		entryState.RollbackReasonCode = probeRes.ReasonCode
 		entryState.RollbackDiagnostic = probeRes.Diagnostic
 		st.Extensions[pkgName] = entryState
-		if err := m.writeStateLocked(st); err != nil {
+		if err := m.writeStateOnlyLocked(ctx, st); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
 			return nil, newCodedError(ErrCodeCommitFailed, "Startup self-check failed and rollback status could not be saved.", err)
 		}
 
@@ -1156,7 +1309,7 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 		}
 		return &ToggleResult{
 			PackageName:        pkgName,
-			Enabled:            false,
+			Enabled:            wasEnabled,
 			RolledBack:         true,
 			ProbeStatus:        "failed",
 			RollbackReasonCode: probeRes.ReasonCode,
@@ -1165,9 +1318,6 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 		}, nil
 	}
 
-	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome); err != nil {
-		return nil, err
-	}
 	entryState := st.Extensions[pkgName]
 	entryState.ProbeStatus = "passed"
 	entryState.LastProbeAt = probeRes.CheckedAt
@@ -1175,7 +1325,7 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 	entryState.RollbackReasonCode = ""
 	entryState.RollbackDiagnostic = ""
 	st.Extensions[pkgName] = entryState
-	if err := m.writeStateLocked(st); err != nil {
+	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome, st); err != nil {
 		return nil, err
 	}
 	snap, err := m.buildSnapshotLocked(ctx)
@@ -1184,7 +1334,7 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 	}
 	return &ToggleResult{
 		PackageName: pkgName,
-		Enabled:     true,
+		Enabled:     req.Enabled,
 		RolledBack:  false,
 		ProbeStatus: "passed",
 		Snapshot:    snap,
@@ -1203,7 +1353,10 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	}
 	defer unlock()
 
-	install, effectiveEnv := m.resolveInstall(ctx)
+	install, effectiveEnv, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if !install.Installed {
 		return nil, newCodedError(ErrCodeDSHNotInstalled, "DeepSeek Harness is not installed on this computer.", nil)
 	}
@@ -1219,9 +1372,10 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		return nil, newCodedError(ErrCodeProtectedBundle, "Core assistant components cannot be modified.", nil)
 	}
 
-	// Non-official / community / git extensions ALWAYS require explicit user risk confirmation.
-	isOfficial := isOfficialPackageName(specInfo.PackageName, catalog)
-	if (!isOfficial || specInfo.SourceType == "git") && !req.ConfirmRisks {
+	// Non-official / untrusted-source / git extensions ALWAYS require explicit
+	// user risk confirmation (judged by trusted source, never bare package name).
+	isOfficial := isTrustedOfficialSource(specInfo.PackageName, specInfo.SourceType, specInfo.Registry, specInfo.GitURL, catalog)
+	if !isOfficial && !req.ConfirmRisks {
 		return nil, newCodedError(
 			ErrCodeConfirmationRequired,
 			"Confirm the extension safety notice before installing third-party or custom extensions.",
@@ -1377,7 +1531,10 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 			SourceGitURL:       specInfo.GitURL,
 			SourceGitPath:      specInfo.GitPath,
 		}
-		if err := m.writeStateLocked(st); err != nil {
+		if err := m.writeStateOnlyLocked(ctx, st); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
 			return nil, newCodedError(ErrCodeCommitFailed, "Startup self-check failed and rollback status could not be saved.", err)
 		}
 
@@ -1397,10 +1554,6 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		}, nil
 	}
 
-	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome); err != nil {
-		return nil, err
-	}
-
 	st.Extensions[installedPkg] = persistedExtensionStatus{
 		ProbeStatus:        "passed",
 		LastProbeAt:        probeRes.CheckedAt,
@@ -1413,7 +1566,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		SourceGitURL:       specInfo.GitURL,
 		SourceGitPath:      specInfo.GitPath,
 	}
-	if err := m.writeStateLocked(st); err != nil {
+	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome, st); err != nil {
 		return nil, err
 	}
 	snap, err := m.buildSnapshotLocked(ctx)
@@ -1449,7 +1602,7 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 	}
 	defer unlock()
 
-	liveProfileDir, _, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
+	liveProfileDir, liveGenID, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
 	if err != nil {
 		return nil, newCodedError(ErrCodeStateCorrupt, "Failed to read active managed extension profile.", err)
 	}
@@ -1461,6 +1614,9 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 		return nil, newCodedError(ErrCodeStateCorrupt, "Failed to access managed extension profile.", statErr)
 	}
 	if !hasLivePkg {
+		if liveGenID != "" {
+			return nil, newCodedError(ErrCodeStateCorrupt, "Active managed extension generation is missing package.json.", nil)
+		}
 		return nil, newCodedError(ErrCodeNotInstalled, "This extension is not installed.", nil)
 	}
 
@@ -1470,8 +1626,43 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 	}
 	_, hasDep := liveManifest.Dependencies[pkgName]
 	inBundles := slices.Contains(liveManifest.DSH.Profile.Bundles, pkgName)
-	if !hasDep && !inBundles {
+	hasDiskFiles := false
+	if rel := packageNodeModulesRelPath(pkgName); rel != "" {
+		if _, lErr := os.Lstat(filepath.Join(liveProfileDir, rel)); lErr == nil {
+			hasDiskFiles = true
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return nil, newCodedError(ErrCodeStateCorrupt, "Failed to inspect installed extension directory on disk.", lErr)
+		}
+	}
+
+	if !hasDep && !inBundles && !hasDiskFiles {
 		return nil, newCodedError(ErrCodeNotInstalled, "This extension is not installed.", nil)
+	}
+
+	install, effectiveEnv, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	catalog := loadOfficialCatalogOffline(install, m.hostPlatform)
+	isShippedBuiltin := false
+	for _, b := range catalog.Builtins {
+		if b.PackageName == pkgName {
+			isShippedBuiltin = true
+			break
+		}
+	}
+	if !hasDep {
+		if isShippedBuiltin {
+			return nil, newCodedError(ErrCodeProtectedBundle, "Built-in extensions can be turned off, not uninstalled.", nil)
+		}
+		// Non-builtin extension is still enabled in bundles or has files on disk,
+		// yet is missing from package.json dependencies: refuse cleanly rather
+		// than skipping `remove` / disk verification and reporting uninstalled=true.
+		return nil, newCodedError(
+			ErrCodeUninstallFailed,
+			"Extension installation metadata is inconsistent (missing dependency record while still present in profile or disk); keeping previous environment intact.",
+			nil,
+		)
 	}
 
 	st, err := m.readStateLocked()
@@ -1479,20 +1670,16 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 		return nil, err
 	}
 
-	install, effectiveEnv := m.resolveInstall(ctx)
-	var pnpmBin string
-	if hasDep {
-		if !install.Installed {
-			return nil, newCodedError(ErrCodeDSHNotInstalled, "DeepSeek Harness is not installed on this computer.", nil)
-		}
-		pnpmBin = m.pnpmLookup(effectiveEnv)
-		if pnpmBin == "" {
-			return nil, newCodedError(
-				ErrCodePackageManagerMissing,
-				"Removing an installed extension requires the local Node package installer, which was not found on this computer.",
-				nil,
-			)
-		}
+	if !install.Installed {
+		return nil, newCodedError(ErrCodeDSHNotInstalled, "DeepSeek Harness is not installed on this computer.", nil)
+	}
+	pnpmBin := m.pnpmLookup(effectiveEnv)
+	if pnpmBin == "" {
+		return nil, newCodedError(
+			ErrCodePackageManagerMissing,
+			"Removing an installed extension requires the local Node package installer, which was not found on this computer.",
+			nil,
+		)
 	}
 
 	stageHome, stageProfileDir, cleanupStage, err := m.stageCandidateFromLiveLocked()
@@ -1501,42 +1688,38 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 	}
 	defer cleanupStage()
 
-	if hasDep {
-		cmdCtx, cancel := context.WithTimeout(ctx, pluginCommandTimeout)
-		defer cancel()
-		_, stderrOut, runErr := m.cmdRunner(
-			cmdCtx,
-			install.BinaryPath,
-			[]string{"plugin", "--profile", ManagedProfileName, "remove", pkgName},
-			buildPluginCommandEnv(effectiveEnv, stageHome, pnpmBin),
-			stageProfileDir,
+	cmdCtx, cancel := context.WithTimeout(ctx, pluginCommandTimeout)
+	defer cancel()
+	_, stderrOut, runErr := m.cmdRunner(
+		cmdCtx,
+		install.BinaryPath,
+		[]string{"plugin", "--profile", ManagedProfileName, "remove", pkgName},
+		buildPluginCommandEnv(effectiveEnv, stageHome, pnpmBin),
+		stageProfileDir,
+	)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if runErr != nil {
+		return nil, newCodedError(
+			ErrCodeUninstallFailed,
+			fmt.Sprintf("Could not remove extension (%s).", sanitizeProbeSample(stderrOut)),
+			runErr,
 		)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if runErr != nil {
-			return nil, newCodedError(
-				ErrCodeUninstallFailed,
-				fmt.Sprintf("Could not remove extension (%s).", sanitizeProbeSample(stderrOut)),
-				runErr,
-			)
-		}
 	}
 
 	manifest, _, err := readManagedProfileManifest(stageProfileDir)
 	if err != nil {
 		return nil, err
 	}
-	if hasDep {
-		if _, stillDep := manifest.Dependencies[pkgName]; stillDep {
-			return nil, newCodedError(ErrCodeUninstallFailed, "Extension dependency remained present after uninstall; keeping previous environment intact.", nil)
-		}
-		if rel := packageNodeModulesRelPath(pkgName); rel != "" {
-			if _, lstatErr := os.Lstat(filepath.Join(stageProfileDir, rel)); lstatErr == nil {
-				return nil, newCodedError(ErrCodeUninstallFailed, "Extension files remained installed on disk after uninstall; keeping previous environment intact.", nil)
-			} else if !errors.Is(lstatErr, os.ErrNotExist) {
-				return nil, newCodedError(ErrCodeUninstallFailed, "Failed to verify removed extension files.", lstatErr)
-			}
+	if _, stillDep := manifest.Dependencies[pkgName]; stillDep {
+		return nil, newCodedError(ErrCodeUninstallFailed, "Extension dependency remained present after uninstall; keeping previous environment intact.", nil)
+	}
+	if rel := packageNodeModulesRelPath(pkgName); rel != "" {
+		if _, lstatErr := os.Lstat(filepath.Join(stageProfileDir, rel)); lstatErr == nil {
+			return nil, newCodedError(ErrCodeUninstallFailed, "Extension files remained installed on disk after uninstall; keeping previous environment intact.", nil)
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return nil, newCodedError(ErrCodeUninstallFailed, "Failed to verify removed extension files.", lstatErr)
 		}
 	}
 
@@ -1547,12 +1730,8 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 		return nil, err
 	}
 
-	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome); err != nil {
-		return nil, err
-	}
-
 	delete(st.Extensions, pkgName)
-	if err := m.writeStateLocked(st); err != nil {
+	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome, st); err != nil {
 		return nil, err
 	}
 	snap, err := m.buildSnapshotLocked(ctx)
@@ -1575,7 +1754,10 @@ func (m *Manager) Probe(ctx context.Context, req ProbeRequest) (*ProbeResult, er
 	}
 	defer unlock()
 
-	install, effectiveEnv := m.resolveInstall(ctx)
+	install, effectiveEnv, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if !install.Installed {
 		return nil, newCodedError(ErrCodeDSHNotInstalled, "DeepSeek Harness is not installed on this computer.", nil)
 	}
@@ -1617,7 +1799,7 @@ func (m *Manager) Probe(ctx context.Context, req ProbeRequest) (*ProbeResult, er
 		entry.LastProbeAt = res.CheckedAt
 		st.Extensions[pkgName] = entry
 	}
-	if err := m.writeStateLocked(st); err != nil {
+	if err := m.writeStateOnlyLocked(ctx, st); err != nil {
 		return nil, err
 	}
 
@@ -1631,7 +1813,9 @@ func (m *Manager) Probe(ctx context.Context, req ProbeRequest) (*ProbeResult, er
 
 // RefreshMarket downloads and strictly validates a format-1 plugin market index
 // JSON document, enforcing Air-Gapped Mode and persisting the validated cache
-// into its own discardable compact-JSON cache file.
+// into its own discardable compact-JSON cache file. The wire response carries
+// the catalog once (omitting duplicate Snapshot.MarketIndex) and enforces the
+// whole-frame byte budget safely below the 4 MiB WebSocket payload limit.
 func (m *Manager) RefreshMarket(ctx context.Context, req MarketRefreshRequest) (*MarketRefreshResult, error) {
 	unlock, err := m.lockWithContext(ctx)
 	if err != nil {
@@ -1639,7 +1823,10 @@ func (m *Manager) RefreshMarket(ctx context.Context, req MarketRefreshRequest) (
 	}
 	defer unlock()
 
-	install, _ := m.resolveInstall(ctx)
+	install, _, err := m.resolveInstall(ctx)
+	if err != nil {
+		return nil, err
+	}
 	summary, err := FetchAndValidateMarketIndex(ctx, req.IndexURL, MarketFetchOptions{
 		HTTPClient:        m.httpClient,
 		Recorder:          m.recorder,
@@ -1654,17 +1841,24 @@ func (m *Manager) RefreshMarket(ctx context.Context, req MarketRefreshRequest) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := m.writeMarketCacheLocked(summary); err != nil {
+	if err := m.writeMarketCacheLocked(ctx, summary); err != nil {
 		return nil, err
 	}
 	snap, err := m.buildSnapshotLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &MarketRefreshResult{
-		MarketIndex: snap.MarketIndex,
-		Snapshot:    snap,
-	}, nil
+	marketOut := snap.MarketIndex
+	snapForWire := *snap
+	snapForWire.MarketIndex = nil
+	res := &MarketRefreshResult{
+		MarketIndex: marketOut,
+		Snapshot:    &snapForWire,
+	}
+	if err := checkWireResponseSize(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func verifyInstalledPackageManifest(stageProfileDir, installedPkg, pinnedVersion, dshVersion, hostPlatform string) error {
@@ -1696,10 +1890,14 @@ func verifyInstalledPackageManifest(stageProfileDir, installedPkg, pinnedVersion
 	if strings.TrimSpace(mf.Name) != installedPkg {
 		return newCodedError(ErrCodeInvalidPackageSpec, "Installed extension package name does not match the requested package.", nil)
 	}
-	if strings.TrimSpace(pinnedVersion) != "" && strings.TrimSpace(mf.Version) != strings.TrimSpace(pinnedVersion) {
+	actualVer := strings.TrimSpace(mf.Version)
+	if actualVer == "" || !isValidExactSemver(actualVer) {
+		return newCodedError(ErrCodeInvalidPackageSpec, "Installed extension package.json is missing a valid version.", nil)
+	}
+	if strings.TrimSpace(pinnedVersion) != "" && actualVer != strings.TrimSpace(pinnedVersion) {
 		return newCodedError(
 			ErrCodeInvalidPackageSpec,
-			fmt.Sprintf("Installed extension version (%s) did not match the pinned version (%s).", strings.TrimSpace(mf.Version), strings.TrimSpace(pinnedVersion)),
+			fmt.Sprintf("Installed extension version (%s) did not match the pinned version (%s).", actualVer, strings.TrimSpace(pinnedVersion)),
 			nil,
 		)
 	}
@@ -1771,9 +1969,11 @@ func resolveAndValidateInstallSpec(
 	reqSource := strings.ToLower(strings.TrimSpace(req.SourceType))
 	pkgName := strings.TrimSpace(req.PackageName)
 
-	// When installing from the verified market catalog, bind and pin exact
-	// version, source type, registry, or git URL + commit hash + path from the
-	// validated market entry.
+	// When installing from the verified market catalog, bind and pin EVERY
+	// identifying field (package name, exact version, source type, registry,
+	// git URL, 40-hex commit, git path) against the cached catalog entry so a
+	// background catalog refresh can never silently swap the source for the
+	// same version after the user reviewed the confirmation dialog.
 	if reqSource == "market" {
 		if !isValidNPMPackageName(pkgName) {
 			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Market installation requires a valid extension package name.", nil)
@@ -1785,12 +1985,15 @@ func resolveAndValidateInstallSpec(
 		if entry.Status == "incompatible" {
 			return validatedInstallSpec{}, newCodedError(ErrCodeIncompatibleRuntime, "This catalog extension is not compatible with this computer.", nil)
 		}
-		if req.Version != "" && strings.TrimSpace(req.Version) != entry.AvailableVersion {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Requested version does not match the verified catalog entry.", nil)
+		if strings.TrimSpace(req.Version) == "" || strings.TrimSpace(req.Version) != strings.TrimSpace(entry.AvailableVersion) {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Requested version does not match the verified catalog entry; refresh and review again.", nil)
 		}
 		if entry.SourceType == "git" {
-			if req.GitCommit != "" && strings.TrimSpace(req.GitCommit) != entry.SourceCommit {
-				return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Requested commit does not match the verified catalog entry.", nil)
+			if strings.TrimSpace(req.Registry) != "" ||
+				strings.TrimSpace(req.GitURL) != strings.TrimSpace(entry.SourceGitURL) ||
+				strings.TrimSpace(req.GitCommit) != strings.TrimSpace(entry.SourceCommit) ||
+				strings.TrimSpace(req.GitPath) != strings.TrimSpace(entry.SourceGitPath) {
+				return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog source changed since confirmation; refresh and review again.", nil)
 			}
 			gitSpec, gitHost, err := buildPinnedGitSpec(entry.SourceGitURL, entry.SourceCommit, entry.SourceGitPath)
 			if err != nil {
@@ -1810,18 +2013,28 @@ func resolveAndValidateInstallSpec(
 		if !isValidExactSemver(entry.AvailableVersion) {
 			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog entry is missing a pinned exact version.", nil)
 		}
+		if strings.TrimSpace(req.GitURL) != "" || strings.TrimSpace(req.GitCommit) != "" || strings.TrimSpace(req.GitPath) != "" {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog source changed since confirmation; refresh and review again.", nil)
+		}
+		reqReg, err := normalizeRegistryURL(req.Registry)
+		if err != nil {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Registry address must be a valid HTTP(S) URL without credentials.", nil)
+		}
+		entryReg, err := normalizeRegistryURL(entry.SourceRegistry)
+		if err != nil {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog entry contains an invalid registry URL.", nil)
+		}
+		if reqReg != entryReg {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog registry source changed since confirmation; refresh and review again.", nil)
+		}
 		var regHost string
-		registry := strings.TrimSpace(entry.SourceRegistry)
-		if registry != "" {
-			u, err := url.Parse(registry)
-			if err != nil || !u.IsAbs() || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-				return validatedInstallSpec{}, newCodedError(ErrCodeInvalidMarketIndex, "Catalog entry contains an invalid registry URL.", nil)
+		if entryReg != "" {
+			if u, uErr := url.Parse(entryReg); uErr == nil {
+				regHost = u.Hostname()
 			}
-			registry = u.String()
-			regHost = u.Hostname()
 		}
 		srcType := "npm"
-		if isOfficialPackageName(entry.PackageName, catalog) {
+		if isTrustedOfficialSource(entry.PackageName, "official", entryReg, "", catalog) {
 			srcType = "official"
 		}
 		return validatedInstallSpec{
@@ -1829,7 +2042,7 @@ func resolveAndValidateInstallSpec(
 			PinnedVersion: entry.AvailableVersion,
 			InstallSpec:   entry.PackageName + "@" + entry.AvailableVersion,
 			SourceType:    srcType,
-			Registry:      registry,
+			Registry:      entryReg,
 			RegistryHost:  regHost,
 		}, nil
 	}
@@ -2032,6 +2245,43 @@ func containsUnsafeArgChars(s string) bool {
 	return false
 }
 
+func normalizeRegistryURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !u.IsAbs() || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid registry url")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String(), nil
+}
+
+func isTrustedOfficialRegistry(registry string) bool {
+	norm, err := normalizeRegistryURL(registry)
+	if err != nil {
+		return false
+	}
+	return norm == "" || norm == "https://registry.npmjs.org"
+}
+
+// isTrustedOfficialSource verifies BOTH that pkgName is in the offline
+// `@deepseek-ai/dsh-official-bundles` catalog AND that its installation source
+// is trusted (never a git repo or third-party registry masquerading under an
+// official package name).
+func isTrustedOfficialSource(pkgName, sourceType, registry, gitURL string, cat officialCatalog) bool {
+	if !isOfficialPackageName(pkgName, cat) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(sourceType), "git") || strings.TrimSpace(gitURL) != "" {
+		return false
+	}
+	return isTrustedOfficialRegistry(registry)
+}
+
 func isOfficialPackageName(pkgName string, cat officialCatalog) bool {
 	for _, entry := range cat.Builtins {
 		if entry.PackageName == pkgName {
@@ -2073,11 +2323,15 @@ func readInstalledDepVersion(profileDir, pkgName string) string {
 func buildPluginCommandEnv(hostEnv map[string]string, dshHomeDir, pnpmBin string) map[string]string {
 	env := native.SanitizeDSHEnvironment(hostEnv)
 	for k := range env {
-		if strings.EqualFold(k, "DSH_HOME") {
+		if strings.EqualFold(k, "DSH_HOME") ||
+			strings.EqualFold(k, "npm_config_ignore_scripts") {
 			delete(env, k)
 		}
 	}
 	env["DSH_HOME"] = dshHomeDir
+	// Double-layer enforcement alongside pnpm-workspace.yaml allowBuilds={} and
+	// managed .npmrc ignore-scripts=true so lifecycle scripts never execute.
+	env["npm_config_ignore_scripts"] = "true"
 	if pnpmDir := filepath.Dir(pnpmBin); pnpmDir != "" {
 		curPath := lookupEnvCaseInsensitive(env, "PATH")
 		if curPath == "" {

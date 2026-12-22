@@ -108,7 +108,13 @@ func resolveDSHInstallation(explicitBinary, explicitPkgRoot, explicitVersion str
 	}
 
 	binPath := strings.TrimSpace(explicitBinary)
-	if binPath == "" {
+	if binPath != "" {
+		info, err := os.Stat(binPath)
+		if err != nil || info.IsDir() {
+			return dshInstallInfo{}
+		}
+		binPath = filepath.Clean(binPath)
+	} else {
 		binPath = locateDSHBinary(env)
 	}
 	if binPath == "" {
@@ -679,18 +685,19 @@ func validateManifestCompatibility(manifest *dshPackageManifestJSON, dshVersion,
 			return err
 		}
 	}
+	trimmedDSHVer := strings.TrimSpace(dshVersion)
+	if trimmedDSHVer == "" || !isValidExactSemver(trimmedDSHVer) {
+		return newCodedError(
+			ErrCodeIncompatibleRuntime,
+			"Could not confirm the installed DeepSeek Harness runtime version.",
+			nil,
+		)
+	}
 	if req := strings.TrimSpace(manifest.Engines.DSH); req != "" {
 		if strings.HasPrefix(req, "workspace:") || !isValidSemverRange(req) {
 			return newCodedError(ErrCodeIncompatibleRuntime, "This extension declares an invalid runtime version requirement.", nil)
 		}
-		if strings.TrimSpace(dshVersion) == "" {
-			return newCodedError(
-				ErrCodeIncompatibleRuntime,
-				"Could not confirm the installed DeepSeek Harness version required by this extension.",
-				nil,
-			)
-		}
-		if !SatisfiesSemverRange(dshVersion, req) {
+		if !SatisfiesSemverRange(trimmedDSHVer, req) {
 			return newCodedError(
 				ErrCodeIncompatibleRuntime,
 				"This extension is not compatible with the installed DeepSeek Harness version.",

@@ -335,8 +335,25 @@ func (a *App) writeDshExtensionsUpstreamError(c *gin.Context, err error, fallbac
 			if code == "" {
 				code = "DAEMON_REQUEST_TIMEOUT"
 			}
+			a.writeError(c, http.StatusGatewayTimeout, code, msg)
+			return
+		case http.StatusRequestEntityTooLarge:
+			if code == "" {
+				code = "PAYLOAD_TOO_LARGE"
+			}
+			a.writeError(c, http.StatusRequestEntityTooLarge, code, msg)
+			return
+		case http.StatusBadGateway, http.StatusInternalServerError:
+			if code == "" {
+				code = "DAEMON_REQUEST_FAILED"
+			}
 			a.writeError(c, http.StatusBadGateway, code, msg)
 			return
+		default:
+			if code != "" {
+				a.writeError(c, http.StatusBadGateway, code, msg)
+				return
+			}
 		}
 	}
 	a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", fallbackMsg)
@@ -632,6 +649,9 @@ func projectDshMarketRefreshResponse(computerID string, raw map[string]any) (htt
 		return httpapi.LocalDshMarketRefreshResponse{}, false
 	}
 	resp.ComputerId = computerID
+	if snap.MarketIndex == nil && resp.MarketIndex != nil {
+		snap.MarketIndex = resp.MarketIndex
+	}
 	resp.Snapshot = &snap
 	return resp, true
 }

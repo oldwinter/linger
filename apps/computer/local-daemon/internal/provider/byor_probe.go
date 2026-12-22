@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -78,17 +80,29 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 func byorLiveReply(ctx context.Context, kind, executable string, environment map[string]string, tempBase string, timeout time.Duration) (string, error) {
 	scoped := scrubBYORUnrelatedSecrets(kind, environment)
 	workDir := environment["HOME"]
+	profile := native.Profile{Program: executable, Env: scoped}
 	if kind == "dsh" {
-		patchPath, probeEnv, release, err := native.PrepareDSHProbePatch(tempBase, scoped)
+		overlay, err := native.PrepareDSHProbeOverlay(tempBase, scoped)
 		if err != nil {
 			return "", err
 		}
-		defer release()
-		probeEnv[localworkspace.DSHOverlayPatchEnvKey] = patchPath
-		scoped = probeEnv
-		workDir = filepath.Dir(patchPath)
+		defer overlay.Release()
+		if strings.TrimSpace(overlay.BridgeModulePath) == "" || strings.TrimSpace(overlay.BridgeNonce) == "" {
+			return "", errors.New("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness live check requires @lingerx/dsh-bridge hard read-only overlay")
+		}
+		parentEnv := make(map[string]string, len(overlay.ChildEnv)+4)
+		for k, v := range overlay.ChildEnv {
+			parentEnv[k] = v
+		}
+		parentEnv[permission.EnvPolicyMode] = string(permission.PolicyModeReadOnlySweep)
+		parentEnv[localworkspace.DSHOverlayPatchEnvKey] = overlay.PatchPath
+		parentEnv[localworkspace.DSHBridgeModuleEnvKey] = overlay.BridgeModulePath
+		parentEnv[localworkspace.DSHBridgeReadOnlyEnvKey] = "1"
+		profile.Env = parentEnv
+		profile.DSHBridgeNonce = overlay.BridgeNonce
+		workDir = filepath.Dir(overlay.PatchPath)
 	}
-	backend, err := native.Open(kind, native.Profile{Program: executable, Env: scoped})
+	backend, err := native.Open(kind, profile)
 	if err != nil {
 		return "", err
 	}
