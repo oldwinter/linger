@@ -252,7 +252,7 @@ function MessageVideo({
   async function handleAnnotateFrame() {
     if (!mediaAnnotation?.canAnnotate || !url) return;
     setAnnotateError(false);
-    const finishFrameCapture = hoverPreview.beginFrameCapture();
+    const captureSession = hoverPreview.beginFrameCapture();
     const videoEl = videoRef.current;
     videoEl?.pause();
     const currentTime =
@@ -261,7 +261,8 @@ function MessageVideo({
       videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
 
     if (!videoEl) {
-      finishFrameCapture();
+      if (!captureSession.isActive()) return;
+      captureSession.finish();
       mediaAnnotation.openVideoAnnotation({
         durationSec: duration,
         filename,
@@ -276,8 +277,14 @@ function MessageVideo({
         () =>
           import("../media-annotation-lingerx/media-annotation-video-capture"),
       );
+      if (!captureSession.isActive()) {
+        return;
+      }
       const captured = captureVideoElementFrame(videoEl);
-      finishFrameCapture();
+      if (!captureSession.isActive()) {
+        return;
+      }
+      captureSession.finish();
       if (captured.ok) {
         mediaAnnotation.openVideoAnnotation({
           durationSec: duration,
@@ -298,7 +305,10 @@ function MessageVideo({
         videoUrl: url,
       });
     } catch {
-      finishFrameCapture();
+      if (!captureSession.isActive()) {
+        return;
+      }
+      captureSession.finish();
       // Surface an independent inline alert without relying on another lazy
       // module chunk that may fail under the same offline/load condition.
       setAnnotateError(true);

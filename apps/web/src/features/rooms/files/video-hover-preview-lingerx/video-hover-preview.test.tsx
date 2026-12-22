@@ -172,6 +172,7 @@ function Harness({
   coordinator,
   enabled = true,
   filename = "demo.mp4",
+  onCaptureStart,
   showFooterAction = false,
   srcKey = "blob:demo",
   testIdPrefix = "vid",
@@ -180,6 +181,11 @@ function Harness({
   coordinator?: HoverPreviewCoordinator;
   enabled?: boolean;
   filename?: string;
+  onCaptureStart?: (
+    session: ReturnType<
+      ReturnType<typeof useVideoHoverPreview>["beginFrameCapture"]
+    >,
+  ) => void;
   showFooterAction?: boolean;
   srcKey?: string;
   testIdPrefix?: string;
@@ -254,7 +260,15 @@ function Harness({
         />
       </div>
       {showFooterAction ? (
-        <button data-testid={`${testIdPrefix}-footer-action`} type="button">
+        <button
+          data-testid={`${testIdPrefix}-footer-action`}
+          onClick={() => {
+            if (onCaptureStart) {
+              onCaptureStart(controller.beginFrameCapture());
+            }
+          }}
+          type="button"
+        >
           Footer action
         </button>
       ) : null}
@@ -1074,6 +1088,196 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
       relatedTarget: footerAction,
     });
     expect(video.currentTime).toBeCloseTo(19.999, 3);
+  });
+
+  it("unlocks keyboard End selection smoothly after vertical entry to track center followed by horizontal sweep 80%->20% (Round 4 P1-1)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} videoTabIndex={0} />);
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    configureVideoElement(video, { duration: 20 });
+    vi.spyOn(video, "getBoundingClientRect").mockReturnValue(
+      makeRect(0, 238, 0, 134),
+    );
+    fireEvent.loadedMetadata(video);
+
+    fireEvent.pointerEnter(stage, { clientY: 24, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    // Compact 238x134 track spans x=[14, 224] (width 210), y=[114, 120].
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(14, 210, 114, 6),
+    );
+
+    scrubber.focus();
+    fireEvent.keyDown(scrubber, { key: "End" });
+    fireEvent.keyDown(scrubber, { key: "End" });
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+
+    // Move vertically down onto track center at 80% (x=182, traversing 6px vertically
+    // from top pad y=111 down to y=117 — previously stuck anchor forever!).
+    const x80 = 14 + 210 * 0.8;
+    fireEvent.pointerEnter(scrubber, {
+      clientX: x80,
+      clientY: 111,
+      pointerType: "mouse",
+    });
+    for (const y of [112, 113.5, 115, 116.5, 117]) {
+      fireEvent.pointerMove(scrubber, {
+        clientX: x80,
+        clientY: y,
+        pointerType: "mouse",
+      });
+    }
+    // Vertical entry alone must NOT overwrite keyboard End yet.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+
+    // Now sweep horizontally from 80% -> 20% at track center y=117: MUST unlock
+    // and track smoothly all the way to 20% (4.0s).
+    const x20 = 14 + 210 * 0.2;
+    for (let step = 1; step <= 6; step++) {
+      const nextX = x80 + ((x20 - x80) * step) / 6;
+      fireEvent.pointerMove(scrubber, {
+        clientX: nextX,
+        clientY: 117,
+        pointerType: "mouse",
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+    }
+    expect(video.currentTime).toBeCloseTo(4, 1);
+  });
+
+  it("invalidates in-flight annotation capture on manual native seek or unmount without reverting timestamp or leaking coordinator listeners (Round 4 P1-2, P2-1)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    const captures: Array<
+      ReturnType<ReturnType<typeof useVideoHoverPreview>["beginFrameCapture"]>
+    > = [];
+    const view = render(
+      <Harness
+        coordinator={coordinator}
+        onCaptureStart={(session) => {
+          captures.push(session);
+        }}
+        showFooterAction
+      />,
+    );
+    const card = screen.getByTestId("vid-card");
+    const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    configureVideoElement(video, { duration: 20 });
+    fireEvent.loadedMetadata(video);
+
+    // 1. P1-2: 6.5s baseline -> scrub 10s -> move to footer -> begin delayed capture
+    // -> user drags native timeline to 13.43s and leaves card -> stale capture is
+    // invalidated (isActive()=false) and calling finish() NEVER reverts 13.43s to 6.5s.
+    video.currentTime = 6.5;
+    fireEvent.pointerEnter(stage, { clientY: 60, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 280, 6),
+    );
+    fireEvent.pointerMove(scrubber, {
+      clientX: 200,
+      clientY: 283,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(10);
+
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+
+    fireEvent.click(footerAction);
+    const capture1 = captures.at(-1)!;
+    expect(capture1.isActive()).toBe(true);
+
+    // User takes over via native timeline drag to 13.43s while lazy import is pending.
+    video.currentTime = 13.43;
+    fireEvent.seeking(video);
+    fireEvent.seeked(video);
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+
+    expect(capture1.isActive()).toBe(false);
+    capture1.finish();
+    expect(video.currentTime).toBe(13.43);
+    expect(coordinator.getActiveId()).toBeNull();
+
+    // 2. P2-1: Unmount card while capture is in flight -> stale capture is
+    // invalidated, and late finish() NEVER re-claims coordinator or adds blur listener.
+    video.currentTime = 6.5;
+    fireEvent.pointerEnter(stage, { clientY: 60, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber2 = screen.getByTestId("video-hover-preview-scrubber");
+    const track2 = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track2, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 280, 6),
+    );
+    fireEvent.pointerMove(scrubber2, {
+      clientX: 200,
+      clientY: 283,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    fireEvent.pointerLeave(scrubber2, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+
+    fireEvent.click(footerAction);
+    const capture2 = captures.at(-1)!;
+    expect(capture2.isActive()).toBe(true);
+
+    const addListenerSpy = vi.spyOn(window, "addEventListener");
+    view.unmount();
+    expect(coordinator.getActiveId()).toBeNull();
+    expect(capture2.isActive()).toBe(false);
+
+    // Late async completion 450ms after unmount must be a pure no-op.
+    addListenerSpy.mockClear();
+    capture2.finish();
+    expect(coordinator.getActiveId()).toBeNull();
+    expect(addListenerSpy).not.toHaveBeenCalledWith("blur", expect.anything());
+    expect(addListenerSpy).not.toHaveBeenCalledWith(
+      "pointermove",
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
   it("freezes and reverts brief downward diagonal drift when exiting the expanded track toward footer actions (Round 2 P2-1, Round 3 P2-2)", async () => {

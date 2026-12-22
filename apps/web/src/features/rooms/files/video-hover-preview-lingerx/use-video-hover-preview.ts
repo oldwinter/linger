@@ -32,9 +32,9 @@ const SCRUB_DESCENT_REVERT_WINDOW_MS = 400;
 const SCRUB_STEEP_DOWNWARD_SLOPE = 0.45;
 const SCRUB_HORIZONTAL_CLEAR_DX_PX = 30;
 const SCRUB_HORIZONTAL_CLEAR_MAX_DY_PX = 2;
-const KEYBOARD_UNLOCK_MIN_DX_PX = 14;
-const KEYBOARD_UNLOCK_MAX_DY_PX = 2;
-const KEYBOARD_UNLOCK_MIN_RATIO = 3;
+const KEYBOARD_UNLOCK_MIN_DX_PX = 8;
+const KEYBOARD_UNLOCK_MAX_DY_PX = 2.5;
+const KEYBOARD_UNLOCK_MIN_RATIO = 2;
 const KEYBOARD_UNLOCK_TRACK_TOP_PAD_PX = 4;
 
 export type VideoHoverPreviewPhase =
@@ -61,14 +61,20 @@ export interface UseVideoHoverPreviewOptions {
   readonly videoRef: RefObject<HTMLVideoElement | null>;
 }
 
+export interface VideoFrameCaptureSession {
+  readonly finish: () => void;
+  readonly isActive: () => boolean;
+}
+
 export interface VideoHoverPreviewController {
   readonly activateButtonRef: RefObject<HTMLButtonElement | null>;
   readonly activateFullPlayback: () => void;
   /**
    * Freezes/cancels preview before frame capture without losing the pre-preview
-   * baseline timestamp; returns a completion callback to run once capture finishes.
+   * baseline timestamp; returns a generation-guarded session whose `isActive()`
+   * invalidates on native user takeover, source change, or unmount.
    */
-  readonly beginFrameCapture: () => () => void;
+  readonly beginFrameCapture: () => VideoFrameCaptureSession;
   readonly cancelPreview: (options?: CancelPreviewOptions) => void;
   readonly currentTimeSec: number;
   readonly durationSec: number | null;
@@ -131,6 +137,12 @@ interface SavedMediaState {
 interface HeldPreviewFrame {
   readonly restoreTime: number;
   readonly video: HTMLVideoElement;
+}
+
+interface ActiveFrameCapture {
+  readonly restore: HeldPreviewFrame | null;
+  readonly token: number;
+  readonly video: HTMLVideoElement | null;
 }
 
 interface ScrubAnchor {
@@ -304,7 +316,9 @@ export function useVideoHoverPreview({
   const pausedForScrubRef = useRef(false);
   const keyboardScrubLockedRef = useRef(false);
   const keyboardUnlockAnchorRef = useRef<PointerPoint | null>(null);
+  const keyboardLastPointerRef = useRef<PointerPoint | null>(null);
   const pendingScrubSpaceRef = useRef(false);
+  const isMountedRef = useRef(true);
   const reducedMotionRef = useRef(reducedMotion);
   const pointerInsideCardRef = useRef(false);
   const pointerInsideStageRef = useRef(false);
@@ -327,7 +341,8 @@ export function useVideoHoverPreview({
   const savedMediaStateRef = useRef<SavedMediaState | null>(null);
   const activePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const heldPreviewRef = useRef<HeldPreviewFrame | null>(null);
-  const capturingFrameRef = useRef(false);
+  const captureTokenSeqRef = useRef(0);
+  const activeCaptureRef = useRef<ActiveFrameCapture | null>(null);
   const pendingFocusTargetRef = useRef<PendingFocusTarget>(null);
   const prevSrcKeyRef = useRef<string | undefined>(undefined);
   const pendingInternalVolumeChangesRef = useRef(0);
@@ -367,10 +382,16 @@ export function useVideoHoverPreview({
   const resetScrubTracking = useCallback(() => {
     keyboardScrubLockedRef.current = false;
     keyboardUnlockAnchorRef.current = null;
+    keyboardLastPointerRef.current = null;
     lastScrubPointRef.current = null;
     descentRevertRef.current = null;
     lastScrubMoveAtRef.current = 0;
     lastScrubMoveYRef.current = null;
+  }, []);
+
+  const invalidateActiveCapture = useCallback(() => {
+    captureTokenSeqRef.current += 1;
+    activeCaptureRef.current = null;
   }, []);
 
   const setInternalMuted = useCallback(
@@ -508,6 +529,7 @@ export function useVideoHoverPreview({
 
   const armHeldRestore = useCallback(
     (held: HeldPreviewFrame) => {
+      if (!isMountedRef.current) return;
       heldPreviewRef.current = held;
       setHasHeldPreview(true);
       coordinator.claim({
@@ -568,17 +590,17 @@ export function useVideoHoverPreview({
     videoRef,
   ]);
 
-  const beginFrameCapture = useCallback(() => {
-    const video =
+  const beginFrameCapture = useCallback((): VideoFrameCaptureSession => {
+    const capturedVideo =
       videoRef.current ??
       activePreviewVideoRef.current ??
       heldPreviewRef.current?.video ??
       null;
     let savedRestore: HeldPreviewFrame | null = heldPreviewRef.current;
 
-    if (phaseRef.current === "hover_preview" && video) {
+    if (phaseRef.current === "hover_preview" && capturedVideo) {
       const restoreTime = savedMediaStateRef.current?.restoreTime ?? 0;
-      savedRestore = { restoreTime, video };
+      savedRestore = { restoreTime, video: capturedVideo };
       stopPreviewToIdle({ pauseVideo: false, resetTime: false });
     } else if (phaseRef.current === "hover_pending") {
       stopPreviewToIdle({ pauseVideo: false, resetTime: false });
@@ -586,32 +608,53 @@ export function useVideoHoverPreview({
       clearHeldPreview();
     }
 
-    if (!savedRestore) {
-      return () => {};
+    if (capturedVideo && !capturedVideo.seeking) {
+      expectedInternalSeekRef.current = null;
     }
 
-    capturingFrameRef.current = true;
+    const token = ++captureTokenSeqRef.current;
+    activeCaptureRef.current = {
+      restore: savedRestore,
+      token,
+      video: capturedVideo,
+    };
+
+    const isActive = (): boolean =>
+      isMountedRef.current &&
+      activeCaptureRef.current?.token === token &&
+      (capturedVideo === null || videoRef.current === capturedVideo);
+
     let completed = false;
-    return () => {
+    const finish = () => {
       if (completed) return;
       completed = true;
-      capturingFrameRef.current = false;
+      if (!isActive()) {
+        if (activeCaptureRef.current?.token === token) {
+          activeCaptureRef.current = null;
+        }
+        return;
+      }
+      const restore = activeCaptureRef.current?.restore ?? null;
+      activeCaptureRef.current = null;
       if (
+        !restore ||
         phaseRef.current === "playing_full" ||
         phaseRef.current === "user_paused"
       ) {
         return;
       }
       if (!pointerInsideCardRef.current) {
-        setInternalCurrentTime(savedRestore.video, savedRestore.restoreTime);
-        setCurrentTimeSec(savedRestore.restoreTime);
+        setInternalCurrentTime(restore.video, restore.restoreTime);
+        setCurrentTimeSec(restore.restoreTime);
         return;
       }
       // Pointer is still inside the card (e.g. resting on the Annotate button);
       // arm held restore so moving off the card or into the Studio dialog
       // restores the original baseline timestamp automatically.
-      armHeldRestore(savedRestore);
+      armHeldRestore(restore);
     };
+
+    return { finish, isActive };
   }, [
     armHeldRestore,
     clearHeldPreview,
@@ -677,6 +720,7 @@ export function useVideoHoverPreview({
   const startHoverPreview = useCallback(() => {
     const video = videoRef.current;
     if (
+      !isMountedRef.current ||
       !video ||
       !enabled ||
       reducedMotionRef.current ||
@@ -693,6 +737,7 @@ export function useVideoHoverPreview({
       return;
     }
 
+    invalidateActiveCapture();
     coordinator.claim({
       id: instanceId,
       stop: () => stopPreviewToIdle({ pauseVideo: true, resetTime: true }),
@@ -731,6 +776,7 @@ export function useVideoHoverPreview({
     coordinator,
     enabled,
     instanceId,
+    invalidateActiveCapture,
     resetScrubTracking,
     setInternalMuted,
     startMutedPlaybackAttempt,
@@ -740,6 +786,7 @@ export function useVideoHoverPreview({
 
   const scheduleHoverDwell = useCallback(() => {
     if (
+      !isMountedRef.current ||
       !enabled ||
       reducedMotionRef.current ||
       hoverBlockedUntilLeaveRef.current ||
@@ -773,6 +820,7 @@ export function useVideoHoverPreview({
         heldPreviewRef.current?.video ??
         null;
       activePreviewVideoRef.current = null;
+      invalidateActiveCapture();
       clearHeldPreview();
       pausedForScrubRef.current = false;
       pendingScrubSpaceRef.current = false;
@@ -834,6 +882,7 @@ export function useVideoHoverPreview({
       commitScrubbing,
       coordinator,
       instanceId,
+      invalidateActiveCapture,
       queueFocusToVideoIfOverlayFocused,
       resetScrubTracking,
       restoreMediaProperties,
@@ -895,7 +944,10 @@ export function useVideoHoverPreview({
       return;
     }
     const handleOutsidePointer = (pointerEvent: globalThis.PointerEvent) => {
-      if (capturingFrameRef.current || heldPreviewRef.current === null) {
+      if (
+        activeCaptureRef.current !== null ||
+        heldPreviewRef.current === null
+      ) {
         return;
       }
       const cardEl = cardRef?.current;
@@ -930,11 +982,13 @@ export function useVideoHoverPreview({
       if (!isVideoInFullscreen(video, cardRef?.current)) {
         return;
       }
+      invalidateActiveCapture();
       clearHeldPreview();
       hoverBlockedUntilLeaveRef.current = true;
       stopPreviewToIdle({ pauseVideo: false, resetTime: false });
     };
     const handleWebkitFullscreen = () => {
+      invalidateActiveCapture();
       clearHeldPreview();
       hoverBlockedUntilLeaveRef.current = true;
       stopPreviewToIdle({ pauseVideo: false, resetTime: false });
@@ -953,7 +1007,13 @@ export function useVideoHoverPreview({
         handleWebkitFullscreen,
       );
     };
-  }, [cardRef, clearHeldPreview, stopPreviewToIdle, videoRef]);
+  }, [
+    cardRef,
+    clearHeldPreview,
+    invalidateActiveCapture,
+    stopPreviewToIdle,
+    videoRef,
+  ]);
 
   // Cancel pending dwell or active hover preview immediately on scroll, wheel,
   // blur, or hidden tab, suppressing synthetic pointerover re-entry on scroll.
@@ -1007,6 +1067,7 @@ export function useVideoHoverPreview({
 
   // Reset metadata and tear down preview when source changes or preview disables.
   useEffect(() => {
+    invalidateActiveCapture();
     stopPreviewToIdle({ pauseVideo: true, resetTime: false });
     hoverBlockedUntilLeaveRef.current = false;
     const srcChanged =
@@ -1018,14 +1079,17 @@ export function useVideoHoverPreview({
     durationRef.current = readyDuration;
     setDurationSec(readyDuration);
     setCurrentTimeSec(0);
-  }, [enabled, srcKey, stopPreviewToIdle, videoRef]);
+  }, [enabled, invalidateActiveCapture, srcKey, stopPreviewToIdle, videoRef]);
 
   // Guaranteed cleanup on unmount.
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      invalidateActiveCapture();
       stopPreviewToIdle({ pauseVideo: true, resetTime: true });
     };
-  }, [stopPreviewToIdle]);
+  }, [invalidateActiveCapture, stopPreviewToIdle]);
 
   const syncDurationFromElement = useCallback(() => {
     const nextDuration = readLiveDuration(videoRef.current);
@@ -1046,6 +1110,7 @@ export function useVideoHoverPreview({
   }, [stopPreviewToIdle, videoRef]);
 
   const handleEmptied = useCallback(() => {
+    invalidateActiveCapture();
     durationRef.current = null;
     setDurationSec(null);
     setCurrentTimeSec(0);
@@ -1056,14 +1121,16 @@ export function useVideoHoverPreview({
       hoverBlockedUntilLeaveRef.current = true;
     }
     stopPreviewToIdle({ pauseVideo: false, resetTime: false });
-  }, [stopPreviewToIdle]);
+  }, [invalidateActiveCapture, stopPreviewToIdle]);
 
   const suppressHoverForNativeControl = useCallback(() => {
     if (phaseRef.current === "hover_preview") return;
     // Any user-initiated native media control interaction (manual seek, mute,
     // volume, playback rate, fullscreen) takes ownership of the playback
-    // timeline and must release any held pre-preview restore snapshot so
-    // leaving the card never reverts the user's new position.
+    // timeline and must cancel any in-flight annotation capture and release
+    // any held pre-preview restore snapshot so leaving the card never reverts
+    // the user's new position.
+    invalidateActiveCapture();
     clearHeldPreview();
     if (
       !pointerInsideCardRef.current &&
@@ -1076,7 +1143,14 @@ export function useVideoHoverPreview({
     if (phaseRef.current === "hover_pending") {
       commitPhase("idle");
     }
-  }, [cardRef, clearHeldPreview, clearHoverTimer, commitPhase, videoRef]);
+  }, [
+    cardRef,
+    clearHeldPreview,
+    clearHoverTimer,
+    commitPhase,
+    invalidateActiveCapture,
+    videoRef,
+  ]);
 
   const handleVideoSeeking = useCallback(() => {
     const video = videoRef.current;
@@ -1262,7 +1336,7 @@ export function useVideoHoverPreview({
       pointerInsideStageRef.current = false;
       pointerInsideScrubberRef.current = false;
       hoverBlockedUntilLeaveRef.current = false;
-      if (capturingFrameRef.current) {
+      if (activeCaptureRef.current !== null) {
         return;
       }
       if (
@@ -1365,10 +1439,16 @@ export function useVideoHoverPreview({
       commitScrubbing(true);
       pauseForActiveScrub();
       if (keyboardScrubLockedRef.current) {
-        keyboardUnlockAnchorRef.current = {
-          x: event.clientX,
-          y: event.clientY,
-        };
+        const trackRect = trackEl?.getBoundingClientRect();
+        const insideVisibleBand =
+          !trackRect ||
+          trackRect.height <= 0 ||
+          event.clientY >= trackRect.top - KEYBOARD_UNLOCK_TRACK_TOP_PAD_PX;
+        const point = insideVisibleBand
+          ? { x: event.clientX, y: event.clientY }
+          : null;
+        keyboardUnlockAnchorRef.current = point;
+        keyboardLastPointerRef.current = point;
       }
     },
     [commitScrubbing, pauseForActiveScrub, videoRef],
@@ -1393,6 +1473,7 @@ export function useVideoHoverPreview({
         pointerInsideScrubberRef.current = false;
         commitScrubbing(false);
         keyboardUnlockAnchorRef.current = null;
+        keyboardLastPointerRef.current = null;
         if (!keyboardScrubLockedRef.current) {
           revertToDescentAnchorIfFresh();
         }
@@ -1401,26 +1482,37 @@ export function useVideoHoverPreview({
 
       // Preserve keyboard-selected frames (e.g. End / ArrowRight) while the
       // pointer passively crosses the scrubber on its way to footer actions.
-      // Only hand back control to mouse scrubbing on explicit horizontal
-      // scrubbing directly across the visible track band.
+      // Reset the horizontal unlock anchor on vertical entry/movement so
+      // moving vertically onto the track and then sweeping horizontally
+      // unlocks smoothly without allowing downward diagonals to overwrite.
       if (keyboardScrubLockedRef.current) {
         if (
           rect.height > 0 &&
           event.clientY < rect.top - KEYBOARD_UNLOCK_TRACK_TOP_PAD_PX
         ) {
           keyboardUnlockAnchorRef.current = null;
+          keyboardLastPointerRef.current = null;
           return;
         }
+        const currentPoint: PointerPoint = {
+          x: event.clientX,
+          y: event.clientY,
+        };
+        const prevPoint = keyboardLastPointerRef.current;
+        keyboardLastPointerRef.current = currentPoint;
         const anchor = keyboardUnlockAnchorRef.current;
-        if (!anchor) {
-          keyboardUnlockAnchorRef.current = {
-            x: event.clientX,
-            y: event.clientY,
-          };
+        if (!anchor || !prevPoint) {
+          keyboardUnlockAnchorRef.current = currentPoint;
           return;
         }
-        const dx = event.clientX - anchor.x;
-        const dy = event.clientY - anchor.y;
+        const stepDx = currentPoint.x - prevPoint.x;
+        const stepDy = currentPoint.y - prevPoint.y;
+        if (Math.abs(stepDy) > Math.abs(stepDx) || stepDy > 1) {
+          keyboardUnlockAnchorRef.current = currentPoint;
+          return;
+        }
+        const dx = currentPoint.x - anchor.x;
+        const dy = currentPoint.y - anchor.y;
         const absDx = Math.abs(dx);
         const absDy = Math.abs(dy);
         const isExplicitHorizontalScrub =
@@ -1432,6 +1524,7 @@ export function useVideoHoverPreview({
         }
         keyboardScrubLockedRef.current = false;
         keyboardUnlockAnchorRef.current = null;
+        keyboardLastPointerRef.current = null;
       }
 
       const now = Date.now();
@@ -1536,6 +1629,7 @@ export function useVideoHoverPreview({
       cancelPendingScrubRaf();
       pointerInsideScrubberRef.current = false;
       keyboardUnlockAnchorRef.current = null;
+      keyboardLastPointerRef.current = null;
       commitScrubbing(false);
 
       const video = videoRef.current;
@@ -1608,6 +1702,7 @@ export function useVideoHoverPreview({
       }
       keyboardScrubLockedRef.current = false;
       keyboardUnlockAnchorRef.current = null;
+      keyboardLastPointerRef.current = null;
       if (
         !pausedForScrubRef.current ||
         pointerInsideScrubberRef.current ||
@@ -1670,6 +1765,7 @@ export function useVideoHoverPreview({
         descentRevertRef.current = null;
         keyboardScrubLockedRef.current = true;
         keyboardUnlockAnchorRef.current = null;
+        keyboardLastPointerRef.current = null;
         pauseForActiveScrub();
         applyScrubSeek(video, nextTime, validDuration);
       }
@@ -1712,6 +1808,7 @@ export function useVideoHoverPreview({
       return;
     }
     abortedPreviewPlayRef.current = false;
+    invalidateActiveCapture();
     clearHeldPreview();
     pausedForScrubRef.current = false;
     pendingScrubSpaceRef.current = false;
@@ -1733,6 +1830,7 @@ export function useVideoHoverPreview({
     commitPhase,
     commitScrubbing,
     coordinator,
+    invalidateActiveCapture,
     resetScrubTracking,
     restoreMediaProperties,
     videoRef,
