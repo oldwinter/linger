@@ -1,3 +1,4 @@
+import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import {
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
@@ -75,6 +76,11 @@ export interface RunnerModelInvokeRequest {
   readonly maxOutputChars?: ModelInvoke["max_output_chars"];
   readonly temperature?: number;
   readonly maxTokens?: number;
+  /** When true, the gateway MUST send an explicit, live, trusted local Pi
+   * `model` on the wire frame (refusing legacy Daemons < 0.62.0 that drop
+   * `model` and aborting with `not_sent` if the bound model vanishes while
+   * queued). */
+  readonly requireBoundLocalModel?: boolean;
   readonly callLease?: ModelLease;
   readonly queue: ModelWork & {
     /** A one-shot call's priority is its kind's and never changes. */
@@ -189,16 +195,26 @@ export class RunnerModelInvocation {
       throw new RangeError("Model invocation prompt exceeds 3 MiB");
     }
     this.#assertAvailable(computerId, request.runtimeType);
-    if (this.owners.connections().getConnection(computerId)?.draining) {
+    const initialConnection = this.owners
+      .connections()
+      .getConnection(computerId);
+    if (initialConnection?.draining) {
       return {
         outcome: "unavailable",
         duration_ms: 0,
         reason: "Local Computer Daemon is draining",
       };
     }
+    if (request.requireBoundLocalModel) {
+      if (!initialConnection) throw new LocalComputerOfflineError();
+      this.#assertBoundLocalModel(
+        computerId,
+        initialConnection.connectionEpoch,
+        request,
+      );
+    }
     if (request.expectedSessionInstanceId !== undefined) {
       const connections = this.owners.connections();
-      const initialConnection = connections.getConnection(computerId);
       if (
         initialConnection &&
         !connections.supportsModelInvokeDelta(
@@ -264,6 +280,13 @@ export class RunnerModelInvocation {
           reason: "Local Computer Daemon is draining",
         };
       }
+      if (request.requireBoundLocalModel) {
+        this.#assertBoundLocalModel(
+          computerId,
+          connection.connectionEpoch,
+          request,
+        );
+      }
       const supportsDeltaFields = connections.supportsModelInvokeDelta(
         computerId,
         connection.connectionEpoch,
@@ -294,6 +317,14 @@ export class RunnerModelInvocation {
         wakeLocalModel,
         queueWaitMs,
       );
+      if (
+        request.requireBoundLocalModel &&
+        (!command.model || command.model !== request.model?.trim())
+      ) {
+        throw new RunnerModelInvokeUnavailableError(
+          "Local-only model invocation requires an explicit bound local model in the wire command",
+        );
+      }
       const outcome = this.#wait(
         command,
         request,
@@ -416,6 +447,45 @@ export class RunnerModelInvocation {
         continue;
       }
       this.#finish(invokeId, { error: new LocalComputerOfflineError() });
+    }
+  }
+
+  #assertBoundLocalModel(
+    computerId: string,
+    connectionEpoch: number,
+    request: RunnerModelInvokeRequest,
+  ): void {
+    const boundModel = request.model?.trim();
+    if (
+      request.runtimeType !== "pi" ||
+      !boundModel ||
+      !isTrustedLocalModelTarget("pi", boundModel)
+    ) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model routing requires a ready, explicitly bound local Pi model",
+      );
+    }
+    const connections = this.owners.connections();
+    if (!connections.supportsModelInvokeModel(computerId, connectionEpoch)) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model routing requires Local Computer Daemon >= 0.62.0 with explicit model selection",
+      );
+    }
+    const piModels = this.owners
+      .preparation()
+      .runtimeModelsForComputer(computerId).pi;
+    const matched = piModels.find(
+      (entry) => entry.runtimeModel?.trim() === boundModel,
+    );
+    if (
+      !matched ||
+      matched.link === "subscription" ||
+      !isTrustedLocalModelTarget("pi", matched.id, matched.link) ||
+      !isTrustedLocalModelTarget("pi", boundModel, matched.link)
+    ) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model is no longer bound in the live Pi catalog",
+      );
     }
   }
 

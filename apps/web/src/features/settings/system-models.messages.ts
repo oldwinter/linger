@@ -96,6 +96,11 @@ export const systemModelsMessages = defineMessages("systemModels", {
   temperatureUnsupportedLookAroundSimple:
     "Look Around automatically follows the selected model's default steadiness.",
   temperatureResetAction: "Reset to recommended ({temp})",
+  temperatureResetToDefaultAction: "Reset to model default",
+  temperatureCloudHint:
+    "Following {model}'s default sampling temperature unless you enter a custom override (0-{maxTemp}).",
+  temperatureCloudHintSimple:
+    "Automatically follows this model's default steadiness unless you enter a custom value (0-{maxTemp}).",
   temperatureModelHint:
     "Different local models work best at different temperatures. Current recommendation for {model}: {temp} for background tasks (chat default {chatTemp}).",
   temperatureModelHintSimple:

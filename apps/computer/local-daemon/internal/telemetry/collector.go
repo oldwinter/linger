@@ -1083,7 +1083,16 @@ func (c *Collector) sampleInference(
 						winningPath:   activePath,
 					}
 					if metricsStatus == http.StatusUnauthorized || slotsStatus == http.StatusUnauthorized {
-						recordLlamaAttemptFailure(&attempt, activeSource, apiKey)
+						if activeSource != "" {
+							recordLlamaAttemptFailure(&attempt, activeSource, apiKey)
+						} else {
+							if sources.indexKeyPath != "" {
+								recordLlamaAttemptFailure(&attempt, loopbackAuthSourceIndex, sources.indexKey)
+							}
+							if sources.deployKeyPath != "" {
+								recordLlamaAttemptFailure(&attempt, loopbackAuthSourceDeploy, sources.deployKey)
+							}
+						}
 						if activeSource == loopbackAuthSourceIndex && sources.deployKey != "" && sources.deployKey == apiKey {
 							recordLlamaAttemptFailure(&attempt, loopbackAuthSourceDeploy, sources.deployKey)
 						} else if activeSource == loopbackAuthSourceDeploy && sources.indexKey != "" && sources.indexKey == apiKey {
@@ -1418,18 +1427,32 @@ func recordLlamaAttemptFailure(attempt *llamaAuthAttemptResult, source loopbackA
 	}
 }
 
+func cleanOptionalPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
 func selectLlamaRetryAuth(
 	initial, latest loopbackAuthSources,
 	activeSource loopbackAuthSourceKind,
 	failedKey string,
 ) (key string, source loopbackAuthSourceKind, keyPath string) {
 	// Abort retry immediately when any bound key file path drifted on disk
-	// (e.g. model redeployed to a new directory/port) so credentials from a
-	// shifted path are never sent to the stale request.
-	if initial.indexKeyPath != "" && (latest.indexKeyPath == "" || filepath.Clean(latest.indexKeyPath) != filepath.Clean(initial.indexKeyPath)) {
+	// (including when the initial key file existed in config but was temporarily
+	// empty, or when a newly configured path appeared mid-401). Only in-place
+	// rotation within the originally bound path(s) may retry this round; path
+	// changes wait for the next poll to re-bind cleanly.
+	initIndexPath := cleanOptionalPath(initial.indexKeyPath)
+	latestIndexPath := cleanOptionalPath(latest.indexKeyPath)
+	initDeployPath := cleanOptionalPath(initial.deployKeyPath)
+	latestDeployPath := cleanOptionalPath(latest.deployKeyPath)
+	if initIndexPath != latestIndexPath {
 		return "", "", ""
 	}
-	if initial.deployKeyPath != "" && (latest.deployKeyPath == "" || filepath.Clean(latest.deployKeyPath) != filepath.Clean(initial.deployKeyPath)) {
+	if initDeployPath != latestDeployPath {
 		return "", "", ""
 	}
 	if latest.indexKey == "" && latest.deployKey == "" {
@@ -1437,25 +1460,25 @@ func selectLlamaRetryAuth(
 	}
 	switch activeSource {
 	case loopbackAuthSourceIndex:
-		if latest.indexKey != "" && latest.indexKey != failedKey {
-			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		if initIndexPath != "" && latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latestIndexPath
 		}
-		if latest.deployKey != "" && latest.deployKey != failedKey {
-			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		if initDeployPath != "" && latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latestDeployPath
 		}
 	case loopbackAuthSourceDeploy:
-		if latest.deployKey != "" && latest.deployKey != failedKey {
-			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		if initDeployPath != "" && latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latestDeployPath
 		}
-		if latest.indexKey != "" && latest.indexKey != failedKey {
-			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		if initIndexPath != "" && latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latestIndexPath
 		}
 	default:
-		if latest.indexKey != "" && latest.indexKey != failedKey {
-			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		if initIndexPath != "" && latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latestIndexPath
 		}
-		if latest.deployKey != "" && latest.deployKey != failedKey {
-			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		if initDeployPath != "" && latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latestDeployPath
 		}
 	}
 	return "", "", ""

@@ -686,6 +686,32 @@ func (rec diskModelRecord) healthURL() string {
 	return loopbackHealthURL(baseURL, true)
 }
 
+// resolveBaseURL returns the effective endpoint BaseURL for a disk model
+// record using the same precedence as toDirectPiSpec.
+func (rec diskModelRecord) resolveBaseURL() string {
+	if rec.PiSpec != nil {
+		if u := strings.TrimSpace(rec.PiSpec.BaseURL); u != "" {
+			return u
+		}
+	}
+	return strings.TrimSpace(rec.BaseURL)
+}
+
+// resolveAPIKeyFile returns the cleaned API key file path for a disk model
+// record using the same precedence as toDirectPiSpec (preferring a valid
+// pi_spec.api_key_file and falling back to top-level api_key_file).
+func (rec diskModelRecord) resolveAPIKeyFile() string {
+	if rec.PiSpec != nil {
+		if p := strings.TrimSpace(rec.PiSpec.APIKeyFile); isSafeAbsolutePath(p) {
+			return filepath.Clean(p)
+		}
+	}
+	if p := strings.TrimSpace(rec.APIKeyFile); isSafeAbsolutePath(p) {
+		return filepath.Clean(p)
+	}
+	return ""
+}
+
 // toDirectPiSpec extracts a DirectPiModelSpec from a persisted pi_spec (when
 // emitted by newer simplex-localmodels kits) or synthesizes one from the record
 // fields and deploy_dir/api-key for kits <= 0.1.0.dev103. Non-loopback
@@ -733,16 +759,7 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if strings.TrimSpace(spec.API) == "" {
 			spec.API = "openai-completions"
 		}
-		if strings.TrimSpace(spec.APIKeyFile) != "" {
-			if isSafeAbsolutePath(spec.APIKeyFile) {
-				spec.APIKeyFile = filepath.Clean(strings.TrimSpace(spec.APIKeyFile))
-			} else {
-				spec.APIKeyFile = ""
-			}
-		}
-		if spec.APIKeyFile == "" {
-			spec.APIKeyFile = rec.APIKeyFile
-		}
+		spec.APIKeyFile = rec.resolveAPIKeyFile()
 		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
 			spec.Engine = rec.Engine
 		}

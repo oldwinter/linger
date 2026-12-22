@@ -200,7 +200,7 @@ type Library struct {
 	jobs            map[string]*job
 	downloadTracker *downloadProgressTracker
 	probes          map[string]*activeProbe
-	probeUnknown    map[string]probeFingerprint
+	probeUnknown    map[string]probeTarget
 	polySlots       map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
 	polySlotGenerations          map[string]uint64
@@ -373,7 +373,7 @@ func New(options Options) *Library {
 		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
 		managedPiRoots:           options.ManagedPiRoots,
 		withPiSettingsSync:       options.WithPiSettingsSync,
-		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
+		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget),
 		polySlots:           make(map[string]polySlotResult),
 		polySlotGenerations: make(map[string]uint64),
 		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
@@ -4450,6 +4450,24 @@ func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool 
 	st := result.status
 	return st.hasStructuredOutput && st.constrainedDecoding &&
 		(!streaming || (st.streamBuffered != nil && !*st.streamBuffered))
+}
+
+func (l *Library) lookupSpecAuthKeyPathLocked(model wire.LocalModel, baseURL string) string {
+	for _, spec := range l.specs {
+		if !sameEndpointRoot(spec.BaseURL, baseURL) {
+			continue
+		}
+		matchesPi := model.PiModel != "" && sameLocalPiModel(spec.PiModel, model.PiModel)
+		matchesID := model.ID != "" && (strings.TrimSpace(spec.Model) == strings.TrimSpace(model.ID) || strings.TrimSpace(spec.PiModel) == strings.TrimSpace(model.ID))
+		if !matchesPi && !matchesID {
+			continue
+		}
+		if trimmedPath := strings.TrimSpace(spec.APIKeyFile); trimmedPath != "" {
+			return filepath.Clean(trimmedPath)
+		}
+		return ""
+	}
+	return ""
 }
 
 func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {

@@ -1861,5 +1861,104 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     } finally {
       postWaitCall.close();
     }
+
+    // 9. Round 5 P2-1: named cloud override targeting a retired model when the
+    //    ready cloud runtime catalog is empty ([]) MUST NOT exit localOnly=true
+    //    to send a model-less default Claude request (while a live named cloud
+    //    model in a populated catalog still works).
+    const emptyCloudHarness = createHarness({
+      readyRuntimes: ["claude"],
+      catalogs: {
+        claude: [],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    const retiredCloudOverridePlacement: ModelPlacement = {
+      ...piPlacement,
+      workloadOverrides: {
+        wiki_lint: {
+          computerId: "computer-1",
+          runtimeType: "claude",
+          model: "claude-retired-model",
+        },
+      },
+    };
+    try {
+      await expect(
+        emptyCloudHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r5-retired-cloud-single",
+          placement: retiredCloudOverridePlacement,
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      await expect(
+        emptyCloudHarness.modelCall.chain(
+          {
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: "wiki:lint:r5-retired-cloud-chain",
+            placement: retiredCloudOverridePlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+          },
+          async (chain) => chain.text({ step: "s1", input: "Private chain" }),
+        ),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(emptyCloudHarness.acquiredEndpoints).toEqual([]);
+      expect(emptyCloudHarness.invokeModel).not.toHaveBeenCalled();
+    } finally {
+      emptyCloudHarness.modelCall.close();
+    }
+
+    const liveCloudHarness = createHarness({
+      readyRuntimes: ["claude"],
+      catalogs: {
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            link: "subscription",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await liveCloudHarness.modelCall.text({
+        kind: "wiki",
+        workloadKind: "wiki_lint",
+        key: "wiki:lint:r5-live-cloud-override",
+        placement: {
+          ...piPlacement,
+          workloadOverrides: {
+            wiki_lint: {
+              computerId: "computer-1",
+              runtimeType: "claude",
+              model: "claude-sonnet-4-6",
+            },
+          },
+        },
+        preferHeterogeneousFrom: { localOnly: true },
+        input: "Explicit live cloud override",
+      });
+      expect(liveCloudHarness.invokeModel).toHaveBeenCalledTimes(1);
+      expect(liveCloudHarness.invokeModel.mock.calls[0]![1].runtimeType).toBe(
+        "claude",
+      );
+      expect(liveCloudHarness.invokeModel.mock.calls[0]![1].model).toBe(
+        "claude-sonnet-4-6",
+      );
+    } finally {
+      liveCloudHarness.modelCall.close();
+    }
   });
 });

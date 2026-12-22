@@ -201,6 +201,16 @@ func (k *loopbackAPIKeyCache) lookupSources(stateDir, modelID, piModel, baseURL 
 			sources.deployKeyPath = pinnedPath
 			break
 		}
+		// Preserve the bound deploy key path even when the file is temporarily
+		// empty so 401 path-drift checks cannot be bypassed by an empty file.
+		if info, statErr := os.Lstat(pinnedPath); statErr == nil && info.Mode().IsRegular() {
+			if _, primaryErr := os.Lstat(primaryPath); primaryErr != nil {
+				sources.deployKeyPath = pinnedPath
+				break
+			}
+		}
+		sources.deployKeyPath = primaryPath
+		break
 	}
 	return sources
 }
@@ -281,6 +291,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 		k.runtimeIndexValid = true
 		k.runtimeIndexModels = entries
 	}
+	var fallbackEmptyPath string
 	for _, entry := range k.runtimeIndexModels {
 		matched := matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, modelID, normalizedTarget) ||
 			(piModel != "" && matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, piModel, normalizedTarget))
@@ -290,8 +301,11 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 		if key := k.loadKeyFileLocked(entry.apiKeyFile); key != "" {
 			return key, entry.apiKeyFile
 		}
+		if fallbackEmptyPath == "" {
+			fallbackEmptyPath = entry.apiKeyFile
+		}
 	}
-	return "", ""
+	return "", fallbackEmptyPath
 }
 
 func (k *loopbackAPIKeyCache) loadDeployFileLocked(modelsDir, name string) (cachedDeployFile, bool) {

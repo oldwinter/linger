@@ -464,6 +464,7 @@ export interface RuntimeModelGateway {
       readonly maxOutputChars?: number;
       readonly temperature?: number;
       readonly maxTokens?: number;
+      readonly requireBoundLocalModel?: boolean;
       readonly callLease?: ModelLease;
       readonly queue: ModelQueueWork & {
         readonly runOperationId?: string;
@@ -482,6 +483,8 @@ export interface RuntimeModelGateway {
     computerId: string,
     runtimeType: LocalRuntimeType,
   ): boolean;
+  /** Whether the connected Computer decodes explicit `model` on model_invoke (>= 0.62.0). */
+  supportsModelInvokeModel?(computerId: string): boolean;
   /** The models a connected Computer reports for a Runtime; undefined while
    * it is offline. */
   runtimeModels(
@@ -1377,9 +1380,6 @@ function hasExplicitLiveNonLocalOverride(
       defaultRuntimeModel(runtimeModels) !== undefined
     );
   }
-  if (runtimeModels.length === 0) {
-    return true;
-  }
   return (
     findRuntimeModelMatch(
       runtimeModels,
@@ -1400,10 +1400,20 @@ function shouldEnforceLocalOnlyConstraint(
   return !hasExplicitLiveNonLocalOverride(gateway, placement);
 }
 
+function supportsExplicitModelSelection(
+  gateway: RuntimeModelGateway,
+  computerId: string,
+): boolean {
+  return gateway.supportsModelInvokeModel
+    ? gateway.supportsModelInvokeModel(computerId)
+    : true;
+}
+
 /**
  * Re-queries the live Pi model catalog (e.g. after waiting for a queue slot)
  * to confirm that `wireModel` is still present, trusted local, and explicitly
- * addressable on `computerId`.
+ * addressable on `computerId`, and that the Computer supports explicit `model`
+ * selection (>= 0.62.0).
  */
 function hasLiveBoundLocalPiModel(
   gateway: RuntimeModelGateway,
@@ -1415,6 +1425,7 @@ function hasLiveBoundLocalPiModel(
   const bound = wireModel?.trim();
   if (!bound) return false;
   if (!gateway.supportsModelInvoke(computerId, "pi")) return false;
+  if (!supportsExplicitModelSelection(gateway, computerId)) return false;
   const liveModels = gateway.runtimeModels(computerId, "pi");
   if (!liveModels?.length) return false;
   const matched = liveModels.find(
@@ -1640,7 +1651,11 @@ async function invokeAttempt(
     try {
       if (
         localOnlyConstraint &&
-        !isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel)
+        (!isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel) ||
+          !supportsExplicitModelSelection(
+            state.options.gateway,
+            placement.computerId,
+          ))
       ) {
         throw new ModelCallError(
           "runtime_unavailable",
@@ -1735,6 +1750,7 @@ async function invokeAttempt(
         ...(effectiveMaxTokens !== undefined
           ? { maxTokens: effectiveMaxTokens }
           : {}),
+        ...(localOnlyConstraint ? { requireBoundLocalModel: true } : {}),
         ...(call.instructions ? { instructions: call.instructions } : {}),
         input,
         ...(call.outputSchema
@@ -2525,6 +2541,19 @@ async function runModelChain<T>(
       chainPreference,
       chainLocalOnly,
     );
+    if (
+      chainLocalOnly &&
+      !supportsExplicitModelSelection(
+        state.options.gateway,
+        placement.computerId,
+      )
+    ) {
+      throw new ModelCallError(
+        "runtime_unavailable",
+        "Local-only model routing requires Local Computer Daemon >= 0.62.0 with explicit model selection",
+        { runtimeOutcome: "runtime_unavailable" },
+      );
+    }
     if (baseResolved.localOnlyBlocked) {
       throw new ModelCallError(
         "runtime_unavailable",

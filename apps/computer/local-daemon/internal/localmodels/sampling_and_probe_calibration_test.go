@@ -775,3 +775,129 @@ func TestProbeAuthCallbackKeyPathDriftAndEmptyBaseHostTelemetryMismatch(t *testi
 		t.Fatal("loopbackSameHost with empty baseHost must return false")
 	}
 }
+
+func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *testing.T) {
+	t.Parallel()
+
+	// 1. P2-2: Multi-slot loaded model whose key path is ONLY registered under
+	//    runtime-index `pi_spec.api_key_file` (no top-level `api_key_file` and no
+	//    deploy-record copy) MUST pass verifyProbeDiskBinding and probe cleanly to 2.
+	stateDir := t.TempDir()
+	keyPath := filepath.Join(stateDir, "pi-spec-only-key")
+	if err := os.WriteFile(keyPath, []byte("pi-spec-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pi-spec-secret" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Spark-PiSpec"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	writeRuntimeIndex(t, stateDir, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":       "spark-pispec-only",
+				"state":    "loaded",
+				"pool":     "unified",
+				"engine":   "llama.cpp",
+				"base_url": srv.URL + "/v1",
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-spark",
+					"model":        "Spark-PiSpec",
+					"pi_model":     "localmodels-lib-spark/Spark-PiSpec",
+					"base_url":     srv.URL + "/v1",
+					"api_key_file": keyPath,
+				},
+			},
+		},
+	})
+
+	key, resolvedPath := lookupRuntimeIndexAuthWithPath(stateDir, "spark-pispec-only", srv.URL+"/v1")
+	if key != "pi-spec-secret" || resolvedPath != filepath.Clean(keyPath) {
+		t.Fatalf("lookupRuntimeIndexAuthWithPath(pi_spec only) = (%q, %q), want (pi-spec-secret, %q)", key, resolvedPath, filepath.Clean(keyPath))
+	}
+	if !verifyProbeDiskBinding(stateDir, "spark-pispec-only", srv.URL+"/v1", keyPath) {
+		t.Fatal("verifyProbeDiskBinding rejected valid pi_spec.api_key_file entry")
+	}
+
+	lib := &Library{
+		stateDir: stateDir,
+		specs: []DirectPiModelSpec{{
+			Provider:   "localmodels-lib-spark",
+			Model:      "Spark-PiSpec",
+			PiModel:    "localmodels-lib-spark/Spark-PiSpec",
+			BaseURL:    srv.URL + "/v1",
+			APIKeyFile: keyPath,
+		}},
+		probes:       make(map[string]*activeProbe),
+		probeUnknown: make(map[string]probeTarget),
+		now:          time.Now,
+	}
+	prober := newConcurrencyProber(t.TempDir(), stateDir)
+	prober.authLookup = lib.lookupProbeAuth
+	prober.authLookupWithBinding = lib.lookupProbeAuthWithBinding
+	prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	lib.prober = prober
+
+	model := wire.LocalModel{
+		ID:      "spark-pispec-only",
+		PiModel: "localmodels-lib-spark/Spark-PiSpec",
+		Engine:  "llama.cpp",
+		State:   "loaded",
+		Pool:    "unified",
+	}
+	detected, measured, bindingInvalidated := prober.probeModelWithStatus(context.Background(), model, srv.URL+"/v1", 2, 16)
+	if !measured || detected != 2 || bindingInvalidated {
+		t.Fatalf("probeModelWithStatus(pi_spec only) = (%d, %v, %v), want (2, true, false)", detected, measured, bindingInvalidated)
+	}
+
+	// 2. P2-2: Changing authKeyPath on the same probeFingerprint evicts stale
+	//    probeUnknown entries so the model is re-probed cleanly instead of staying unknown.
+	keyPathNew := filepath.Join(stateDir, "pi-spec-key-rotated")
+	if err := os.WriteFile(keyPathNew, []byte("pi-spec-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conc := uint64(2)
+	model.Concurrency = &conc
+	model.Endpoint = &wire.LocalModelEndpoint{BaseURL: srv.URL + "/v1"}
+	fp := probeFingerprintFor("1.0.0", model)
+	lib.probeUnknown[model.ID] = probeTarget{
+		fp:          fp,
+		baseURL:     srv.URL + "/v1",
+		authKeyPath: filepath.Clean(keyPath),
+	}
+	lib.specs[0].APIKeyFile = keyPathNew
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lib.ctx = ctx
+	snap := wire.LocalModelsSnapshot{
+		Available:   true,
+		ToolVersion: "1.0.0",
+		Models:      []wire.LocalModel{model},
+	}
+	lib.reconcileProbes(ctx, &snap)
+	lib.mu.Lock()
+	_, stillUnknown := lib.probeUnknown[model.ID]
+	_, probeStarted := lib.probes[model.ID]
+	lib.mu.Unlock()
+	cancel()
+	lib.wg.Wait()
+	if stillUnknown {
+		t.Fatal("stale probeUnknown entry was not evicted after authKeyPath changed on same fingerprint")
+	}
+	if !probeStarted {
+		t.Fatal("expected concurrency probe to re-start after authKeyPath changed")
+	}
+}

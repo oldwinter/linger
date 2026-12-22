@@ -428,3 +428,102 @@ func TestCollectorLlamaDualSourceBackoffAndDeployOnlyRotation(t *testing.T) {
 		t.Fatalf("round 4 unexpectedly retried stale index key instead of preferred deploy source")
 	}
 }
+
+func TestCollectorLlamaScrapeAborts401RetryWhenEmptyKeyFilePathShifts(t *testing.T) {
+	stateDir := t.TempDir()
+	keyPathA := filepath.Join(stateDir, "index-key-empty-A")
+	keyPathB := filepath.Join(stateDir, "index-key-B")
+	// Key file A exists on disk initially but is temporarily empty (0 bytes).
+	if err := os.WriteFile(keyPathA, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPathB, []byte("shifted-secret-B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var round atomic.Int32
+	round.Store(1)
+	var sawSecretBInRound1 atomic.Bool
+	var srvURL atomic.Value
+	var shifted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if round.Load() == 1 && auth == "Bearer shifted-secret-B" {
+			sawSecretBInRound1.Store(true)
+		}
+		if shifted.CompareAndSwap(false, true) {
+			u := srvURL.Load().(string)
+			updatedIndex := fmt.Sprintf(
+				`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"api_key_file":%q}]}`,
+				u+"/v1",
+				keyPathB,
+			)
+			_ = os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(updatedIndex), 0o600)
+			future := time.Now().Add(3 * time.Second)
+			_ = os.Chtimes(filepath.Join(stateDir, "runtime-index.json"), future, future)
+		}
+		if auth != "Bearer shifted-secret-B" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte("llamacpp:requests_processing 0\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":0,"is_processing":false,"n_ctx":4096}]`))
+	}))
+	defer server.Close()
+	srvURL.Store(server.URL)
+
+	initialIndex := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"api_key_file":%q}]}`,
+		server.URL+"/v1",
+		keyPathA,
+	)
+	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(initialIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	collector := NewCollector(Options{
+		LocalModelsStateDir: stateDir,
+		Now:                 func() time.Time { return now },
+		SampleCacheTTL:      1 * time.Millisecond,
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			conc := uint64(2)
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:            "spark-4b",
+						Name:          "Spark 4B",
+						Engine:        "llama.cpp",
+						State:         "loaded",
+						ContextTokens: 4096,
+						Concurrency:   &conc,
+						Endpoint:      &wire.LocalModelEndpoint{BaseURL: server.URL + "/v1"},
+					},
+				},
+			}
+		},
+	})
+	defer func() { _ = collector.Close() }()
+
+	// Round 1 starts with configured path A (empty file). On 401, runtime-index
+	// shifts to path B — path-drift detection MUST still trigger and abort retry.
+	_, _ = collector.Sample(context.Background())
+	if sawSecretBInRound1.Load() {
+		t.Fatal("collector bypassed path-drift check because initial key file A was empty and retried with shifted path B")
+	}
+
+	// Round 2 cleanly re-binds to path B and succeeds.
+	round.Store(2)
+	now = now.Add(5 * time.Second)
+	snap2, err := collector.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("round 2 sample error: %v", err)
+	}
+	if len(snap2.Inference.Slots) != 1 {
+		t.Fatalf("round 2 expected re-bound scrape with keyPathB to succeed, got %+v", snap2.Inference)
+	}
+}

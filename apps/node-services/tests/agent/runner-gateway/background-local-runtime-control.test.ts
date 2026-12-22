@@ -1058,4 +1058,218 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
       connection.disconnect();
     }
   });
+
+  it("refuses localOnly=true on legacy Daemons (< 0.62.0) and aborts queued single-call localOnly requests when Pi catalog shifts to BYOK mid-wait", async () => {
+    const localModel =
+      "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m/Spark-X2.6-4B-Q4_K_M";
+
+    // 1. Legacy Daemon 0.61.0 supports Pi model_invoke (>=0.55.0) but NOT explicit
+    //    `model` selection (<0.62.0). Both single-call and chain localOnly=true
+    //    calls MUST fail closed with zero model_invoke frames sent.
+    const legacyGateway = createTestRunnerGateway();
+    const legacyPeer = new RecordingPeer();
+    const legacyDiags = runtimeDiagnostics({
+      ready: ["pi"],
+      link: "api",
+    }).map((diag) =>
+      diag.type === "pi"
+        ? {
+            ...diag,
+            models: [
+              {
+                id: localModel,
+                label: "Spark-X2.6 4B (Q4_K_M)",
+                allowed_reasoning_effort: ["low", "medium", "high"],
+                is_default: true,
+                link: "api" as const,
+              },
+            ],
+          }
+        : diag,
+    ) as ReturnType<typeof runtimeDiagnostics>;
+
+    const legacyConn = await acceptReadyConnection(
+      legacyGateway,
+      legacyPeer,
+      {
+        ...hello(),
+        daemon_version: "0.61.0",
+        runtimes: ["pi"],
+        runtime_diagnostics: legacyDiags,
+      },
+      defaultAgentPlacement({
+        agentId: "agent-another-me",
+        runtime: { type: "pi" },
+      }),
+    );
+    const legacyModelCall = createRuntimeModelCall({
+      gateway: runtimeModelGateway(legacyGateway),
+      placements: async () => [
+        {
+          tenantId: "tenant-acme",
+          ownerActorId: "actor-alice",
+          agentId: "agent-another-me",
+          agentActorId: "actor-another-me",
+          computerId: "runner-local",
+          runtimeType: "pi",
+          model: localModel,
+        },
+      ],
+    });
+    try {
+      await expect(
+        legacyModelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:legacy-061-single",
+          owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({ kind: "runtime_unavailable" });
+      await expect(
+        legacyModelCall.chain(
+          {
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: "wiki:lint:legacy-061-chain",
+            owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+            preferHeterogeneousFrom: { localOnly: true },
+          },
+          async (chain) => chain.text({ step: "s1", input: "Private chain" }),
+        ),
+      ).rejects.toMatchObject({ kind: "runtime_unavailable" });
+      expect(
+        legacyPeer.sent.filter(
+          (frame) => frame.type === "execute" && frame.kind === "model_invoke",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      legacyModelCall.close();
+      legacyConn.disconnect();
+    }
+
+    // 2. Modern Daemon 0.86.0: single-call localOnly=true queues on a held Pi slot;
+    //    while waiting in ModelQueue, Pi catalog switches to BYOK-only (removing
+    //    localModel). Once admitted, the gateway MUST re-check the live catalog,
+    //    release its slot ("not_sent"), reject with runtime_unavailable, and emit
+    //    ZERO model_invoke frames.
+    const modernGateway = createTestRunnerGateway();
+    const modernPeer = new RecordingPeer();
+    const makeModernDiags = (withLocal: boolean) =>
+      runtimeDiagnostics({
+        ready: ["pi"],
+        link: "api",
+      }).map((diag) =>
+        diag.type === "pi"
+          ? {
+              ...diag,
+              models: withLocal
+                ? [
+                    {
+                      id: localModel,
+                      label: "Spark-X2.6 4B (Q4_K_M)",
+                      allowed_reasoning_effort: [
+                        "none",
+                        "low",
+                        "medium",
+                        "high",
+                      ],
+                      is_default: true,
+                      link: "api" as const,
+                    },
+                  ]
+                : [
+                    {
+                      id: "localmodels-byok/o3",
+                      label: "o3 (BYOK)",
+                      allowed_reasoning_effort: ["low", "medium", "high"],
+                      is_default: true,
+                      link: "api" as const,
+                    },
+                  ],
+            }
+          : diag,
+      ) as ReturnType<typeof runtimeDiagnostics>;
+
+    const modernConn = await acceptReadyConnection(
+      modernGateway,
+      modernPeer,
+      {
+        ...hello(),
+        daemon_version: "0.86.0",
+        runtimes: ["pi"],
+        runtime_diagnostics: makeModernDiags(true),
+      },
+      defaultAgentPlacement({
+        agentId: "agent-another-me",
+        runtime: { type: "pi" },
+      }),
+    );
+    const modernModelCall = createRuntimeModelCall({
+      gateway: runtimeModelGateway(modernGateway),
+      placements: async () => [
+        {
+          tenantId: "tenant-acme",
+          ownerActorId: "actor-alice",
+          agentId: "agent-another-me",
+          agentActorId: "actor-another-me",
+          computerId: "runner-local",
+          runtimeType: "pi",
+          model: localModel,
+        },
+      ],
+    });
+    try {
+      // Hold the single slot on localModel so the single-call localOnly request queues.
+      const holder = await modernGateway.acquireModelCall(
+        { computerId: "runner-local", runtimeType: "pi", model: localModel },
+        { priority: 10, kind: "chat", key: "chat:hold-local-pi" },
+        AbortSignal.timeout(2_000),
+      );
+      const pendingSingle = modernModelCall.text({
+        kind: "wiki",
+        workloadKind: "wiki_lint",
+        key: "wiki:lint:queued-single-drift",
+        owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        preferHeterogeneousFrom: { localOnly: true },
+        input: "Private single call while queued",
+      });
+      await vi.waitFor(() => {
+        const health = modernGateway.queueHealthSummary("runner-local");
+        expect(health.total_waiting).toBe(1);
+      });
+
+      // Switch Pi catalog to BYOK-only while the single-call is queued.
+      await modernConn.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        runtime_diagnostics: makeModernDiags(false),
+      });
+      holder.release({ outcome: "completed" });
+
+      await expect(pendingSingle).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+      });
+      expect(
+        modernPeer.sent.filter(
+          (frame) => frame.type === "execute" && frame.kind === "model_invoke",
+        ),
+      ).toHaveLength(0);
+
+      // Verify the aborted single call released its slot cleanly (immediately re-acquirable).
+      const probeReleased = await modernGateway.acquireModelCall(
+        { computerId: "runner-local", runtimeType: "pi", model: localModel },
+        { priority: 10, kind: "chat", key: "chat:verify-single-released" },
+        AbortSignal.timeout(500),
+      );
+      probeReleased.release({ outcome: "completed" });
+    } finally {
+      modernModelCall.close();
+      modernConn.disconnect();
+    }
+  });
 });

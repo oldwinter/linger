@@ -473,17 +473,19 @@ func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiK
 		return "", ""
 	}
 	for _, record := range index.models {
-		if !sameEndpointRoot(record.BaseURL, baseURL) {
+		if !sameEndpointRoot(record.resolveBaseURL(), baseURL) {
 			continue
 		}
-		if record.ID != trimmedModel && (record.PiModel == "" || record.PiModel != trimmedModel) {
+		matchesModel := record.ID == trimmedModel ||
+			(record.PiModel != "" && record.PiModel == trimmedModel) ||
+			(record.PiSpec != nil && (strings.TrimSpace(record.PiSpec.Model) == trimmedModel || NormalizeLocalPiModel(record.PiSpec.PiModel) == trimmedModel))
+		if !matchesModel {
 			continue
 		}
-		cleanPath := strings.TrimSpace(record.APIKeyFile)
-		if !isSafeAbsolutePath(cleanPath) {
+		cleanPath := record.resolveAPIKeyFile()
+		if cleanPath == "" {
 			continue
 		}
-		cleanPath = filepath.Clean(cleanPath)
 		if key := readTelemetryAPIKey(cleanPath); key != "" {
 			return key, cleanPath
 		}
@@ -785,8 +787,13 @@ func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL str
 }
 
 func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (uint64, bool) {
+	detected, measured, _ := p.probeModelWithStatus(ctx, model, rawBaseURL, configured, promptWords)
+	return detected, measured
+}
+
+func (p *concurrencyProber) probeModelWithStatus(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (detected uint64, measured bool, bindingInvalidated bool) {
 	if configured <= 1 {
-		return 1, false
+		return 1, false, false
 	}
 	if promptWords <= 0 {
 		promptWords = p.cfg.promptWords
@@ -794,26 +801,35 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 	baseURL, ok := parseLoopbackBaseURL(rawBaseURL)
 	if !ok {
 		slog.Warn("local_models.concurrency_probe_rejected_url", "model", model.ID)
-		return 0, false
+		return 0, false, false
 	}
 	binding := p.resolveAuthWithBinding(model, baseURL)
 	requestModel, apiKey := binding.requestModel, binding.apiKey
 	bindingValid := func() bool {
 		return p.verifyAuthBinding(model, baseURL, binding)
 	}
+	if !bindingValid() {
+		return 0, false, true
+	}
 	cacheStoreOff := isOMLXOrMLXEngine(model.Engine)
 
 	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff, bindingValid)
-	if authFailed || !ready || ctx.Err() != nil || !bindingValid() {
-		return 0, false
+	if !bindingValid() {
+		return 0, false, true
+	}
+	if authFailed || !ready || ctx.Err() != nil {
+		return 0, false, false
 	}
 
 	baselineCtx, cancelBaseline := context.WithTimeout(ctx, p.cfg.baselineTimeout)
 	t1, err := p.runChatCompletion(baselineCtx, baseURL, requestModel, apiKey, buildProbePrompt(probeVariantBaseline, promptWords), cacheStoreOff)
 	cancelBaseline()
-	if err != nil || ctx.Err() != nil || !bindingValid() {
+	if !bindingValid() {
+		return 0, false, true
+	}
+	if err != nil || ctx.Err() != nil {
 		slog.Warn("local_models.concurrency_probe_baseline_failed", "model", model.ID, "error", err)
-		return 0, false
+		return 0, false, false
 	}
 
 	// Cap default fixed noise allowance as a strict bounded share of the baseline
@@ -854,9 +870,12 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 		firstTimedOut := isAttemptTimeout(first.err)
 		cancelAttempt()
 		second := <-results
+		if !bindingValid() {
+			return 0, false, true
+		}
 		if ctx.Err() == nil && firstTimedOut &&
 			(second.err == nil || errors.Is(second.err, context.DeadlineExceeded) || errors.Is(second.err, context.Canceled)) {
-			return 1, true
+			return 1, true, false
 		}
 		if ctx.Err() == nil {
 			logErr := first.err
@@ -871,17 +890,23 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 				"error", logErr,
 			)
 		}
-		return 0, false
+		return 0, false, false
 	}
 	if first.duration > threshold {
 		cancelAttempt()
 		<-results
-		return 1, true
+		if !bindingValid() {
+			return 0, false, true
+		}
+		return 1, true, false
 	}
 	second := <-results
 	if second.err != nil {
+		if !bindingValid() {
+			return 0, false, true
+		}
 		if isAttemptTimeout(second.err) {
-			return 1, true
+			return 1, true, false
 		}
 		if ctx.Err() == nil {
 			slog.Warn("local_models.concurrency_probe_parallel_failed",
@@ -892,12 +917,15 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 				"error", second.err,
 			)
 		}
-		return 0, false
+		return 0, false, false
+	}
+	if !bindingValid() {
+		return 0, false, true
 	}
 	if second.duration > threshold {
-		return 1, true
+		return 1, true, false
 	}
-	return min(configured, maxProbedConcurrency), true
+	return min(configured, maxProbedConcurrency), true, false
 }
 
 func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool, bindingValid func() bool) (ready, authFailed bool) {
@@ -1005,8 +1033,9 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, mode
 }
 
 type probeTarget struct {
-	fp      probeFingerprint
-	baseURL string
+	fp          probeFingerprint
+	baseURL     string
+	authKeyPath string
 }
 
 type activeProbe struct {
@@ -1107,7 +1136,10 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		if !ok {
 			continue
 		}
-		target := probeTarget{fp: probeFingerprintFor(snapshot.ToolVersion, model), baseURL: baseURL}
+		target := probeTarget{
+			fp:      probeFingerprintFor(snapshot.ToolVersion, model),
+			baseURL: baseURL,
+		}
 		loadedPoly[model.ID] = target
 		if result, cached := l.polySlots[model.ID]; !cached || result.target != target {
 			l.polySlotGenerations[model.ID]++
@@ -1128,6 +1160,29 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		lookup.slots, lookup.status = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
 	}
 
+	// Resolve disk auth key paths outside l.mu so refresh 1 (before l.specs is
+	// populated) and refresh 2 (after l.specs is populated) produce identical
+	// authKeyPath values when the binding has not changed.
+	diskAuthPaths := make(map[string]string)
+	if l.prober != nil && l.prober.toolStateDir != "" {
+		for _, model := range snapshot.Models {
+			if model.State != "loaded" || model.Endpoint == nil {
+				continue
+			}
+			baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
+			if !ok {
+				continue
+			}
+			_, keyPath := lookupRuntimeIndexAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
+			if keyPath == "" {
+				_, _, keyPath = lookupEndpointBoundDeployAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
+			}
+			if keyPath != "" {
+				diskAuthPaths[model.ID] = filepath.Clean(keyPath)
+			}
+		}
+	}
+
 	type pendingTarget struct {
 		index int
 		probeTarget
@@ -1135,7 +1190,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		promptWords int
 	}
 	desired := make(map[string]pendingTarget)
-	loadedFPs := make(map[string]probeFingerprint)
+	loadedTargets := make(map[string]probeTarget)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ctx.Err() != nil || l.closed || (l.ctx != nil && l.ctx.Err() != nil) {
@@ -1220,7 +1275,6 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = &d
 			continue
 		}
-		loadedFPs[model.ID] = fp
 		if model.Endpoint == nil {
 			slog.Warn("local_models.concurrency_probe_skipped", "model", model.ID, "reason", "missing_endpoint")
 			model.Concurrency = nil
@@ -1232,13 +1286,23 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = nil
 			continue
 		}
+		authKeyPath := l.lookupSpecAuthKeyPathLocked(*model, baseURL)
+		if authKeyPath == "" {
+			authKeyPath = diskAuthPaths[model.ID]
+		}
+		target := probeTarget{
+			baseURL:     baseURL,
+			fp:          fp,
+			authKeyPath: authKeyPath,
+		}
+		loadedTargets[model.ID] = target
 		promptWords := l.prober.cfg.promptWords
 		if unifiedBudget.Constrained24GB || model.Pool == "unified" {
 			promptWords = min(promptWords, unifiedLightProbePromptWords)
 		}
 		desired[model.ID] = pendingTarget{
 			index:       i,
-			probeTarget: probeTarget{baseURL: baseURL, fp: fp},
+			probeTarget: target,
 			model:       *model,
 			promptWords: promptWords,
 		}
@@ -1254,8 +1318,8 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			delete(l.polySlotGenerations, id)
 		}
 	}
-	for id, fp := range l.probeUnknown {
-		if currentFP, ok := loadedFPs[id]; !ok || currentFP != fp {
+	for id, unknownTarget := range l.probeUnknown {
+		if currentTarget, ok := loadedTargets[id]; !ok || currentTarget != unknownTarget {
 			delete(l.probeUnknown, id)
 		}
 	}
@@ -1268,7 +1332,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 	}
 	for id, target := range desired {
 		model := &snapshot.Models[target.index]
-		if unknownFP, marked := l.probeUnknown[id]; marked && unknownFP == target.fp {
+		if unknownTarget, marked := l.probeUnknown[id]; marked && unknownTarget == target.probeTarget {
 			model.Concurrency = nil
 			continue
 		}
@@ -1296,7 +1360,7 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	modelID := model.ID
 	target := probe.target
 	configured := target.fp.ConfiguredConcurrency
-	detected, measured := l.prober.probeModel(ctx, model, target.baseURL, configured, promptWords)
+	detected, measured, bindingInvalidated := l.prober.probeModelWithStatus(ctx, model, target.baseURL, configured, promptWords)
 	l.mu.Lock()
 	if l.probes[modelID] != probe || ctx.Err() != nil {
 		l.mu.Unlock()
@@ -1306,8 +1370,10 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	if measured {
 		l.prober.cache.put(target.fp, detected, l.now())
 		delete(l.probeUnknown, modelID)
+	} else if !bindingInvalidated {
+		l.probeUnknown[modelID] = target
 	} else {
-		l.probeUnknown[modelID] = target.fp
+		delete(l.probeUnknown, modelID)
 	}
 	closed := l.closed
 	l.mu.Unlock()

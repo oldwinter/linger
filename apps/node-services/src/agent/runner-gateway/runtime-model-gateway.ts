@@ -18,6 +18,12 @@ export function runtimeModelGateway(
   return {
     supportsModelInvoke: (computerId, runtimeType) =>
       gateway.supportsModelInvoke(computerId, runtimeType),
+    ...(gateway.supportsModelInvokeModel
+      ? {
+          supportsModelInvokeModel: (computerId) =>
+            gateway.supportsModelInvokeModel!(computerId),
+        }
+      : {}),
     runtimeModels: (computerId, runtimeType) =>
       gateway.runtimeModels(computerId, runtimeType),
     ...(gateway.localModelsSnapshot

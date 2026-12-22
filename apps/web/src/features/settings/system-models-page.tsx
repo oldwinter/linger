@@ -812,7 +812,9 @@ function WorkloadRouteCard({
             {t(m.effectiveTargetLabel)}
           </span>
           <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
-          {activeCapabilities.supportsTemperature ? (
+          {activeCapabilities.supportsTemperature &&
+          (activeCapabilities.isLocalModel ||
+            activeTemperatureResolution.source === "custom") ? (
             <StatusPill
               tone={
                 activeTemperatureResolution.source === "custom"
@@ -980,7 +982,9 @@ function WorkloadRouteCard({
                     ? t(m.temperatureFieldLabelSimple)
                     : t(m.temperatureFieldLabel)}
                 </label>
-                {draftCapabilities.supportsTemperature ? (
+                {draftCapabilities.supportsTemperature &&
+                (draftCapabilities.isLocalModel ||
+                  draftTemperatureResolution.source === "custom") ? (
                   <StatusPill
                     tone={
                       draftTemperatureResolution.source === "custom"
@@ -1003,7 +1007,7 @@ function WorkloadRouteCard({
                 )}
               </div>
               {draftCapabilities.supportsTemperature &&
-              draft.customTemperature !== null ? (
+              effectiveCustomTemperature !== null ? (
                 <Button
                   data-testid="workload-temperature-reset"
                   data-voice-risk="confirm"
@@ -1020,11 +1024,13 @@ function WorkloadRouteCard({
                 >
                   <Icon icon={RotateClockwiseIcon} size={12} />
                   <span>
-                    {t(m.temperatureResetAction, {
-                      temp: formatTemperatureValue(
-                        draftTemperatureResolution.recommendedTemperature,
-                      ),
-                    })}
+                    {draftCapabilities.isLocalModel
+                      ? t(m.temperatureResetAction, {
+                          temp: formatTemperatureValue(
+                            draftTemperatureResolution.recommendedTemperature,
+                          ),
+                        })
+                      : t(m.temperatureResetToDefaultAction)}
                   </span>
                 </Button>
               ) : null}
@@ -1054,7 +1060,15 @@ function WorkloadRouteCard({
                 }}
                 step={0.05}
                 type="range"
-                value={draftTemperatureResolution.temperature}
+                value={
+                  draftCapabilities.isLocalModel ||
+                  effectiveCustomTemperature !== null
+                    ? draftTemperatureResolution.temperature
+                    : Math.min(
+                        draftCapabilities.maxTemperature,
+                        draftTemperatureResolution.recommendedTemperature,
+                      )
+                }
               />
               <input
                 aria-label={t(m.temperatureInputLabel, {
@@ -1086,15 +1100,28 @@ function WorkloadRouteCard({
                     customTemperature: normalized,
                   }));
                 }}
+                placeholder={
+                  !draftCapabilities.isLocalModel &&
+                  effectiveCustomTemperature === null
+                    ? t(m.temperatureBadgeUnsupported)
+                    : undefined
+                }
                 step={0.05}
                 type="number"
-                value={formatTemperatureValue(
-                  draftTemperatureResolution.temperature,
-                )}
+                value={
+                  draftCapabilities.supportsTemperature &&
+                  (draftCapabilities.isLocalModel ||
+                    effectiveCustomTemperature !== null)
+                    ? formatTemperatureValue(
+                        draftTemperatureResolution.temperature,
+                      )
+                    : ""
+                }
               />
             </div>
 
-            {draftCapabilities.supportsTemperature ? (
+            {draftCapabilities.supportsTemperature &&
+            draftCapabilities.isLocalModel ? (
               <>
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
                   {isSimple
@@ -1123,6 +1150,21 @@ function WorkloadRouteCard({
                   </p>
                 ) : null}
               </>
+            ) : draftCapabilities.supportsTemperature ? (
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {isSimple
+                  ? t(m.temperatureCloudHintSimple, {
+                      maxTemp: formatTemperatureValue(
+                        draftCapabilities.maxTemperature,
+                      ),
+                    })
+                  : t(m.temperatureCloudHint, {
+                      maxTemp: formatTemperatureValue(
+                        draftCapabilities.maxTemperature,
+                      ),
+                      model: draftModelLabel,
+                    })}
+              </p>
             ) : (
               <p className="text-[11px] leading-relaxed text-muted-foreground">
                 {formatTemperatureUnsupportedReason(

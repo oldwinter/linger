@@ -2264,30 +2264,49 @@ describe("SystemModelsPage", () => {
       within(approvalCard).getByTestId("workload-temperature-input"),
     ).toBeDisabled();
 
-    // Classic Claude 3.5 enables temperature with protocol cap max="1", omits
-    // out-of-range 1.7 on save, and saves valid 0.8 cleanly.
+    // Classic Claude 3.5 enables temperature with protocol cap max="1", displays
+    // "Temp: model default" / "Model default" (NEVER misleading "0.3 General default")
+    // when stale 1.7 is stripped or no override is set, omits 1.7 on save, and
+    // saves valid 0.8 + resets cleanly back to "Model default".
     const wikiLintCard = workloadsRegion.querySelector(
       '[data-workload-kind="wiki_lint"]',
     ) as HTMLElement;
     expect(
       within(wikiLintCard).getByTestId("workload-temperature-panel"),
     ).toHaveAttribute("data-temperature-supported", "true");
+    expect(within(wikiLintCard).getByText("Temp: model default")).toBeVisible();
+    expect(within(wikiLintCard).getByText("Model default")).toBeVisible();
+    expect(within(wikiLintCard).queryByText(/General default/u)).toBeNull();
     const tempInput = within(wikiLintCard).getByTestId(
       "workload-temperature-input",
     );
     const tempSlider = within(wikiLintCard).getByRole("slider");
     expect(tempInput).toBeEnabled();
     expect(tempInput).toHaveAttribute("max", "1");
+    expect(tempInput).toHaveValue(null);
+    expect(tempInput).toHaveAttribute("placeholder", "Model default");
     expect(tempSlider).toHaveAttribute("max", "1");
     fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(6));
     expect(putSpy.mock.calls[5]![1]).not.toHaveProperty("runtime_temperature");
 
     fireEvent.change(tempInput, { target: { value: "0.8" } });
+    expect(within(wikiLintCard).getByText("Custom")).toBeVisible();
+    expect(
+      within(wikiLintCard).getByTestId("workload-temperature-reset"),
+    ).toHaveTextContent("Reset to model default");
     fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(7));
     expect(putSpy.mock.calls[6]![1]).toEqual(
       expect.objectContaining({ runtime_temperature: 0.8 }),
     );
+
+    // Resetting cloud override restores "Model default" & empty input (no 0.3 fallback).
+    fireEvent.click(
+      within(wikiLintCard).getByTestId("workload-temperature-reset"),
+    );
+    expect(within(wikiLintCard).getByText("Model default")).toBeVisible();
+    expect(tempInput).toHaveValue(null);
+    expect(within(wikiLintCard).queryByText(/General default/u)).toBeNull();
   });
 });

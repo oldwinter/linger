@@ -545,7 +545,7 @@ export function TokenSavingPresetCard({
               isLocalModel: localModelSelected,
             })}
           </StatusPill>
-          {samplingCapabilities.supportsTemperature ? (
+          {samplingCapabilities.supportsTemperature && localModelSelected ? (
             <StatusPill
               tone={
                 temperatureResolution.source === "generic_default"
@@ -574,7 +574,7 @@ export function TokenSavingPresetCard({
             </span>
           ) : null}
         </div>
-        {samplingCapabilities.supportsTemperature ? (
+        {samplingCapabilities.supportsTemperature && localModelSelected ? (
           <>
             <p className="text-xs leading-relaxed text-muted-foreground">
               {isSimple
@@ -599,6 +599,21 @@ export function TokenSavingPresetCard({
               </p>
             ) : null}
           </>
+        ) : samplingCapabilities.supportsTemperature ? (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {isSimple
+              ? t(m.temperatureCloudHintSimple, {
+                  maxTemp: formatTemperatureValue(
+                    samplingCapabilities.maxTemperature,
+                  ),
+                })
+              : t(m.temperatureCloudHint, {
+                  maxTemp: formatTemperatureValue(
+                    samplingCapabilities.maxTemperature,
+                  ),
+                  model: effectiveModelLabel,
+                })}
+          </p>
         ) : (
           <p className="text-xs leading-relaxed text-muted-foreground">
             {formatTemperatureUnsupportedReason(
