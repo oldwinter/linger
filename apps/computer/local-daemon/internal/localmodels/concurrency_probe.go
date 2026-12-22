@@ -277,12 +277,13 @@ func (c *probeCache) writeLocked() {
 }
 
 type concurrencyProber struct {
-	cache        *probeCache
-	toolStateDir string
-	authLookup   func(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
-	client       *http.Client
-	cfg          probeConfig
-	now          func() time.Time
+	cache                 *probeCache
+	toolStateDir          string
+	authLookup            func(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
+	authLookupWithBinding func(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool)
+	client                *http.Client
+	cfg                   probeConfig
+	now                   func() time.Time
 }
 
 func newConcurrencyProber(cacheDir, toolStateDir string) *concurrencyProber {
@@ -688,16 +689,99 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 	return p.probeModel(ctx, wire.LocalModel{ID: modelID}, rawBaseURL, configured, p.cfg.promptWords)
 }
 
-func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string) {
+type probeAuthBinding struct {
+	requestModel string
+	apiKey       string
+	keyPath      string
+	fromCallback bool
+	fromDisk     bool
+}
+
+func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) probeAuthBinding {
+	if p != nil && p.authLookupWithBinding != nil {
+		if reqModel, key, keyPath, ok := p.authLookupWithBinding(model, baseURL); ok {
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			return probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       key,
+				keyPath:      keyPath,
+				fromCallback: true,
+			}
+		}
+	}
 	if p != nil && p.authLookup != nil {
 		if reqModel, key, ok := p.authLookup(model, baseURL); ok {
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			return reqModel, key, ""
+			return probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       key,
+				fromCallback: true,
+			}
 		}
 	}
-	return lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
+	reqModel, key, keyPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
+	return probeAuthBinding{
+		requestModel: reqModel,
+		apiKey:       key,
+		keyPath:      keyPath,
+		fromDisk:     keyPath != "",
+	}
+}
+
+func hasDiskModelRegistry(toolStateDir string) bool {
+	if strings.TrimSpace(toolStateDir) == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(toolStateDir, "runtime-index.json")); err == nil {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(toolStateDir, "library", "models")); err == nil && info.IsDir() {
+		return true
+	}
+	return false
+}
+
+func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL string, binding probeAuthBinding) bool {
+	if binding.fromCallback {
+		if p != nil && p.authLookupWithBinding != nil {
+			reqModel, key, keyPath, ok := p.authLookupWithBinding(model, baseURL)
+			if !ok {
+				return false
+			}
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			if reqModel != binding.requestModel || keyPath != binding.keyPath {
+				return false
+			}
+			if keyPath == "" && key != binding.apiKey {
+				return false
+			}
+			if binding.keyPath != "" && p.toolStateDir != "" && hasDiskModelRegistry(p.toolStateDir) {
+				return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+			}
+			return true
+		}
+		if p != nil && p.authLookup != nil {
+			reqModel, key, ok := p.authLookup(model, baseURL)
+			if !ok {
+				return false
+			}
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			return reqModel == binding.requestModel && key == binding.apiKey
+		}
+		return true
+	}
+	if binding.fromDisk {
+		return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+	}
+	return true
 }
 
 func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (uint64, bool) {
@@ -712,9 +796,10 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 		slog.Warn("local_models.concurrency_probe_rejected_url", "model", model.ID)
 		return 0, false
 	}
-	requestModel, apiKey, keyPath := p.resolveAuthWithBinding(model, baseURL)
+	binding := p.resolveAuthWithBinding(model, baseURL)
+	requestModel, apiKey := binding.requestModel, binding.apiKey
 	bindingValid := func() bool {
-		return keyPath == "" || verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, keyPath)
+		return p.verifyAuthBinding(model, baseURL, binding)
 	}
 	cacheStoreOff := isOMLXOrMLXEngine(model.Engine)
 

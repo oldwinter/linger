@@ -99,6 +99,7 @@ func invokePiModel(
 			Env:                 environment,
 			ManagedMCPExtension: piMCPExtension,
 			LocalEngine:         request.LocalEngine,
+			LocalOnly:           request.LocalOnly,
 			RetainProcessTemp:   retainTemp,
 		},
 		work, scratch, instructionsFile, extensionFile, request.Model, prompt, request.ReasoningEffort, request.OnDelta,

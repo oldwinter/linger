@@ -91,8 +91,25 @@ type Options struct {
 }
 
 type llamaAuthBackoffEntry struct {
-	failedKey string
-	until     time.Time
+	failedIndex   string
+	hasIndexFail  bool
+	failedDeploy  string
+	hasDeployFail bool
+	until         time.Time
+}
+
+type llamaPreferredAuthEntry struct {
+	source  loopbackAuthSourceKind
+	keyPath string
+}
+
+type llamaAuthAttemptResult struct {
+	failedIndex   string
+	hasIndexFail  bool
+	failedDeploy  string
+	hasDeployFail bool
+	winningSource loopbackAuthSourceKind
+	winningPath   string
 }
 
 type metricsObservation struct {
@@ -133,6 +150,7 @@ type Collector struct {
 	lastHistoryAt         time.Time
 	prevMetrics           map[string]metricsObservation
 	llamaAuthBackoff      map[string]llamaAuthBackoffEntry
+	llamaPreferredAuth    map[string]llamaPreferredAuthEntry
 	omlxClients           map[string]*omlxClient
 	cachedModelBytes      *uint64
 	cachedModelAt         time.Time
@@ -1042,8 +1060,9 @@ func (c *Collector) sampleInference(
 			out.omlxDeep = c.sampleOMLXModelTelemetry(ctx, model, engineSnap)
 		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
 			if baseURL, ok := loopbackRootURL(model.Endpoint.BaseURL); ok {
-				apiKey := c.loopbackAPIKey(model)
-				if !c.isLlamaAuthBackedOff(baseURL, apiKey, now) {
+				sources := c.loopbackAuthSources(model)
+				apiKey, activeSource, activePath, backedOff := c.prepareLlamaAuth(model.ID, baseURL, sources, now)
+				if !backedOff {
 					var (
 						metricsStatus int
 						slotsStatus   int
@@ -1059,13 +1078,24 @@ func (c *Collector) sampleInference(
 						out.polledSlots, slotsStatus, out.hasPolledSlots = c.fetchLlamaSlotsWithStatus(ctx, baseURL, apiKey, model.ID)
 					}()
 					llamaWG.Wait()
+					attempt := llamaAuthAttemptResult{
+						winningSource: activeSource,
+						winningPath:   activePath,
+					}
 					if metricsStatus == http.StatusUnauthorized || slotsStatus == http.StatusUnauthorized {
-						// Invalidate cached key and retry once if the key rotated on disk;
-						// otherwise back off scraping this endpoint to prevent 401 storms.
+						recordLlamaAttemptFailure(&attempt, activeSource, apiKey)
+						if activeSource == loopbackAuthSourceIndex && sources.deployKey != "" && sources.deployKey == apiKey {
+							recordLlamaAttemptFailure(&attempt, loopbackAuthSourceDeploy, sources.deployKey)
+						} else if activeSource == loopbackAuthSourceDeploy && sources.indexKey != "" && sources.indexKey == apiKey {
+							recordLlamaAttemptFailure(&attempt, loopbackAuthSourceIndex, sources.indexKey)
+						}
+						// Invalidate cached keys and re-read strictly bound sources;
+						// abort retry immediately if any bound key file path drifted!
 						if c.apiKeys != nil {
 							c.apiKeys.invalidate()
 						}
-						refreshedKey := c.loopbackAPIKey(model)
+						latestSources := c.loopbackAuthSources(model)
+						refreshedKey, refreshedSource, refreshedPath := selectLlamaRetryAuth(sources, latestSources, activeSource, apiKey)
 						if refreshedKey != "" && refreshedKey != apiKey {
 							var retryWG sync.WaitGroup
 							if metricsStatus == http.StatusUnauthorized {
@@ -1084,21 +1114,16 @@ func (c *Collector) sampleInference(
 							}
 							retryWG.Wait()
 							if metricsStatus == http.StatusUnauthorized || slotsStatus == http.StatusUnauthorized {
-								c.recordLlamaAuthBackoff(baseURL, refreshedKey, now)
-							} else {
-								c.clearLlamaAuthBackoff(baseURL)
+								recordLlamaAttemptFailure(&attempt, refreshedSource, refreshedKey)
+								c.recordLlamaAuthBackoff(model.ID, baseURL, attempt, now)
+							} else if out.hasLlamaCounters || out.hasPolledSlots {
+								c.recordLlamaAuthSuccess(model.ID, baseURL, refreshedSource, refreshedPath)
 							}
 						} else {
-							// Back off with the key that actually failed (or empty if no key matched this endpoint)
-							// so a moved endpoint does not keep getting hammered with stale requests.
-							backoffKey := refreshedKey
-							if backoffKey == "" {
-								backoffKey = apiKey
-							}
-							c.recordLlamaAuthBackoff(baseURL, backoffKey, now)
+							c.recordLlamaAuthBackoff(model.ID, baseURL, attempt, now)
 						}
 					} else if out.hasLlamaCounters || out.hasPolledSlots {
-						c.clearLlamaAuthBackoff(baseURL)
+						c.recordLlamaAuthSuccess(model.ID, baseURL, attempt.winningSource, attempt.winningPath)
 					}
 				}
 			}
@@ -1378,36 +1403,160 @@ func (c *Collector) sampleInference(
 	return inf, weightsBytes, kvBytes, computeBytes
 }
 
-func (c *Collector) isLlamaAuthBackedOff(baseURL, currentKey string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.llamaAuthBackoff[baseURL]
-	if !ok {
-		return false
-	}
-	if entry.failedKey != currentKey || !now.Before(entry.until) {
-		delete(c.llamaAuthBackoff, baseURL)
-		return false
-	}
-	return true
+func llamaAuthTargetKey(modelID, baseURL string) string {
+	return strings.TrimSpace(modelID) + "\x00" + normalizeLoopbackKeyURL(baseURL)
 }
 
-func (c *Collector) recordLlamaAuthBackoff(baseURL, failedKey string, now time.Time) {
+func recordLlamaAttemptFailure(attempt *llamaAuthAttemptResult, source loopbackAuthSourceKind, key string) {
+	switch source {
+	case loopbackAuthSourceDeploy:
+		attempt.failedDeploy = key
+		attempt.hasDeployFail = true
+	default:
+		attempt.failedIndex = key
+		attempt.hasIndexFail = true
+	}
+}
+
+func selectLlamaRetryAuth(
+	initial, latest loopbackAuthSources,
+	activeSource loopbackAuthSourceKind,
+	failedKey string,
+) (key string, source loopbackAuthSourceKind, keyPath string) {
+	// Abort retry immediately when any bound key file path drifted on disk
+	// (e.g. model redeployed to a new directory/port) so credentials from a
+	// shifted path are never sent to the stale request.
+	if initial.indexKeyPath != "" && (latest.indexKeyPath == "" || filepath.Clean(latest.indexKeyPath) != filepath.Clean(initial.indexKeyPath)) {
+		return "", "", ""
+	}
+	if initial.deployKeyPath != "" && (latest.deployKeyPath == "" || filepath.Clean(latest.deployKeyPath) != filepath.Clean(initial.deployKeyPath)) {
+		return "", "", ""
+	}
+	if latest.indexKey == "" && latest.deployKey == "" {
+		return "", "", ""
+	}
+	switch activeSource {
+	case loopbackAuthSourceIndex:
+		if latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		}
+		if latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		}
+	case loopbackAuthSourceDeploy:
+		if latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		}
+		if latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		}
+	default:
+		if latest.indexKey != "" && latest.indexKey != failedKey {
+			return latest.indexKey, loopbackAuthSourceIndex, latest.indexKeyPath
+		}
+		if latest.deployKey != "" && latest.deployKey != failedKey {
+			return latest.deployKey, loopbackAuthSourceDeploy, latest.deployKeyPath
+		}
+	}
+	return "", "", ""
+}
+
+func (c *Collector) prepareLlamaAuth(
+	modelID, baseURL string,
+	sources loopbackAuthSources,
+	now time.Time,
+) (apiKey string, source loopbackAuthSourceKind, keyPath string, backedOff bool) {
+	if sources.indexKey != "" {
+		apiKey = sources.indexKey
+		source = loopbackAuthSourceIndex
+		keyPath = sources.indexKeyPath
+	} else if sources.deployKey != "" {
+		apiKey = sources.deployKey
+		source = loopbackAuthSourceDeploy
+		keyPath = sources.deployKeyPath
+	}
+
+	authKey := llamaAuthTargetKey(modelID, baseURL)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if pref, ok := c.llamaPreferredAuth[authKey]; ok {
+		switch pref.source {
+		case loopbackAuthSourceDeploy:
+			if sources.deployKey != "" && (pref.keyPath == "" || filepath.Clean(sources.deployKeyPath) == filepath.Clean(pref.keyPath)) {
+				apiKey = sources.deployKey
+				source = loopbackAuthSourceDeploy
+				keyPath = sources.deployKeyPath
+			}
+		case loopbackAuthSourceIndex:
+			if sources.indexKey != "" && (pref.keyPath == "" || filepath.Clean(sources.indexKeyPath) == filepath.Clean(pref.keyPath)) {
+				apiKey = sources.indexKey
+				source = loopbackAuthSourceIndex
+				keyPath = sources.indexKeyPath
+			}
+		}
+	}
+
+	entry, ok := c.llamaAuthBackoff[authKey]
+	if !ok {
+		return apiKey, source, keyPath, false
+	}
+	if !now.Before(entry.until) {
+		delete(c.llamaAuthBackoff, authKey)
+		return apiKey, source, keyPath, false
+	}
+	indexFresh := sources.indexKey != "" && (!entry.hasIndexFail || entry.failedIndex != sources.indexKey)
+	deployFresh := sources.deployKey != "" && (!entry.hasDeployFail || entry.failedDeploy != sources.deployKey)
+	if !indexFresh && !deployFresh {
+		return apiKey, source, keyPath, true
+	}
+	delete(c.llamaAuthBackoff, authKey)
+	switch {
+	case deployFresh && !indexFresh:
+		return sources.deployKey, loopbackAuthSourceDeploy, sources.deployKeyPath, false
+	case indexFresh && !deployFresh:
+		return sources.indexKey, loopbackAuthSourceIndex, sources.indexKeyPath, false
+	}
+	return apiKey, source, keyPath, false
+}
+
+func (c *Collector) recordLlamaAuthBackoff(modelID, baseURL string, attempt llamaAuthAttemptResult, now time.Time) {
+	authKey := llamaAuthTargetKey(modelID, baseURL)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.llamaAuthBackoff == nil {
 		c.llamaAuthBackoff = make(map[string]llamaAuthBackoffEntry)
 	}
-	c.llamaAuthBackoff[baseURL] = llamaAuthBackoffEntry{
-		failedKey: failedKey,
-		until:     now.Add(llamaAuthBackoffTTL),
+	entry, ok := c.llamaAuthBackoff[authKey]
+	if !ok || !now.Before(entry.until) {
+		entry = llamaAuthBackoffEntry{}
 	}
+	if attempt.hasIndexFail {
+		entry.failedIndex = attempt.failedIndex
+		entry.hasIndexFail = true
+	}
+	if attempt.hasDeployFail {
+		entry.failedDeploy = attempt.failedDeploy
+		entry.hasDeployFail = true
+	}
+	entry.until = now.Add(llamaAuthBackoffTTL)
+	c.llamaAuthBackoff[authKey] = entry
 }
 
-func (c *Collector) clearLlamaAuthBackoff(baseURL string) {
+func (c *Collector) recordLlamaAuthSuccess(modelID, baseURL string, source loopbackAuthSourceKind, keyPath string) {
+	authKey := llamaAuthTargetKey(modelID, baseURL)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.llamaAuthBackoff, baseURL)
+	delete(c.llamaAuthBackoff, authKey)
+	if source != "" {
+		if c.llamaPreferredAuth == nil {
+			c.llamaPreferredAuth = make(map[string]llamaPreferredAuthEntry)
+		}
+		c.llamaPreferredAuth[authKey] = llamaPreferredAuthEntry{
+			source:  source,
+			keyPath: keyPath,
+		}
+	}
 }
 
 func (c *Collector) fetchLlamaMetricsWithStatus(ctx context.Context, baseURL, apiKey string) (LlamaCounters, int, bool) {
@@ -1565,4 +1714,15 @@ func (c *Collector) loopbackAPIKey(model wire.LocalModel) string {
 		return lookupLoopbackAPIKey(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
 	}
 	return c.apiKeys.lookup(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
+}
+
+func (c *Collector) loopbackAuthSources(model wire.LocalModel) loopbackAuthSources {
+	if model.Endpoint == nil {
+		return loopbackAuthSources{}
+	}
+	cache := c.apiKeys
+	if cache == nil {
+		cache = newLoopbackAPIKeyCache()
+	}
+	return cache.lookupSources(c.localModelsStateDir, model.ID, model.PiModel, model.Endpoint.BaseURL)
 }

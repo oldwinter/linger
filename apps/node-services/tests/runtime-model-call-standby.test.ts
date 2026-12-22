@@ -1588,9 +1588,11 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         },
         input: "Summarize",
       });
+      // Round 4 P1-3 & P2-3: hybrid Claude 4.x omits temperature even at effort="none"
+      // so UI, Node, Go, and Pi OpenAI-compatible BYOK stay 100% consistent.
       expect(
         strictCloudTempHarness.invokeModel.mock.calls.at(-1)![1].temperature,
-      ).toBe(0.27);
+      ).toBeUndefined();
 
       await strictCloudTempHarness.modelCall.text({
         kind: "memory",
@@ -1607,6 +1609,257 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       ).toBeUndefined();
     } finally {
       strictCloudTempHarness.modelCall.close();
+    }
+
+    // 6. Round 4 P1-2: localOnly=true stays fail-closed for legacy local prefix
+    //    localmodels-llm/retired AND pi-default under BOTH BYOK default o3 and
+    //    empty Pi catalog (zero queue slots, zero invokeModel calls).
+    for (const overrideModel of ["localmodels-llm/retired", "pi-default"]) {
+      for (const scenario of [
+        {
+          name: "byok-default-o3",
+          piCatalog: [
+            {
+              id: "localmodels-byok/o3",
+              runtimeModel: "localmodels-byok/o3",
+              isDefault: true,
+              link: "api" as const,
+            },
+          ] as const,
+        },
+        { name: "empty-catalog", piCatalog: [] as const },
+      ]) {
+        const h = createHarness({
+          readyRuntimes: ["pi", "claude"],
+          catalogs: {
+            pi: scenario.piCatalog,
+            claude: [
+              {
+                id: "claude-sonnet-4-6",
+                runtimeModel: "claude-sonnet-4-6",
+                isDefault: true,
+                link: "subscription",
+              },
+            ],
+          },
+          snapshot: () => makeSnapshot({ available: false, models: [] }),
+        });
+        const placement: ModelPlacement = {
+          ...piPlacement,
+          model: overrideModel,
+          workloadOverrides: {
+            wiki_lint: {
+              computerId: "computer-1",
+              runtimeType: "pi",
+              model: overrideModel,
+            },
+          },
+        };
+        try {
+          await expect(
+            h.modelCall.text({
+              kind: "wiki",
+              workloadKind: "wiki_lint",
+              key: `wiki:lint:r4-single:${overrideModel}:${scenario.name}`,
+              placement,
+              preferHeterogeneousFrom: { localOnly: true },
+              input: "Strictly local single",
+            }),
+          ).rejects.toMatchObject({
+            kind: "runtime_unavailable",
+            runtimeOutcome: "runtime_unavailable",
+          });
+          await expect(
+            h.modelCall.chain(
+              {
+                kind: "wiki",
+                workloadKind: "wiki_lint",
+                key: `wiki:lint:r4-chain:${overrideModel}:${scenario.name}`,
+                placement,
+                preferHeterogeneousFrom: { localOnly: true },
+              },
+              async (chain) =>
+                chain.text({ step: "s1", input: "Strictly local chain" }),
+            ),
+          ).rejects.toMatchObject({
+            kind: "runtime_unavailable",
+            runtimeOutcome: "runtime_unavailable",
+          });
+          expect(h.acquiredEndpoints).toEqual([]);
+          expect(h.invokeModel).not.toHaveBeenCalled();
+        } finally {
+          h.modelCall.close();
+        }
+      }
+    }
+
+    // 7. Round 4 P1-3: exact-enumerated cloud allowlist + protocol ceiling
+    //    blocks gpt-4o-unknown, deepseek-v3-thinking, and classic Claude > 1.0 (1.7),
+    //    while allowing classic Claude 3.5 <= 1.0 (0.8).
+    const exactAllowlistHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/gpt-4o-unknown",
+            runtimeModel: "localmodels-byok/gpt-4o-unknown",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/deepseek-v3-thinking",
+            runtimeModel: "localmodels-byok/deepseek-v3-thinking",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/claude-3-5-sonnet-20241022",
+            runtimeModel: "localmodels-byok/claude-3-5-sonnet-20241022",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      for (const req of [
+        { model: "localmodels-byok/gpt-4o-unknown", temperature: 0.4 },
+        { model: "localmodels-byok/deepseek-v3-thinking", temperature: 0.4 },
+        {
+          model: "localmodels-byok/claude-3-5-sonnet-20241022",
+          temperature: 1.7,
+        },
+      ]) {
+        await exactAllowlistHarness.modelCall.text({
+          kind: "memory",
+          key: `memory:r4-block:${req.model}:${req.temperature}`,
+          placement: {
+            ...piPlacement,
+            model: req.model,
+            temperature: req.temperature,
+          },
+          input: "Summarize",
+        });
+        expect(
+          exactAllowlistHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+        ).toBeUndefined();
+      }
+
+      await exactAllowlistHarness.modelCall.text({
+        kind: "memory",
+        key: "memory:r4-classic-claude-ok",
+        placement: {
+          ...piPlacement,
+          model: "localmodels-byok/claude-3-5-sonnet-20241022",
+          temperature: 0.8,
+        },
+        input: "Summarize",
+      });
+      expect(
+        exactAllowlistHarness.invokeModel.mock.calls.at(-1)![1].temperature,
+      ).toBe(0.8);
+    } finally {
+      exactAllowlistHarness.modelCall.close();
+    }
+
+    // 8. Round 4 P2-1: localOnly=true chain re-verifies the live Pi catalog
+    //    AFTER waiting for a queue slot; if the bound local model vanished while
+    //    queued, the chain releases its slot ("not_sent") and rejects without
+    //    invoking the removed wireModel.
+    let livePiCatalog: Array<{
+      id: string;
+      runtimeModel: string;
+      isDefault?: boolean;
+      link?: "api" | "subscription";
+    }> = [
+      {
+        id: "localmodels-lib-spark/Spark-X2.6-4B",
+        runtimeModel: "localmodels-lib-spark/Spark-X2.6-4B",
+        isDefault: true,
+        link: "api",
+      },
+    ];
+    let releaseQueueWait!: () => void;
+    let resolveWaitEntered!: () => void;
+    const waitEntered = new Promise<void>((resolve) => {
+      resolveWaitEntered = resolve;
+    });
+    const releasedOutcomes: string[] = [];
+    const postWaitInvoke = vi.fn<RuntimeModelGateway["invokeModel"]>();
+    const postWaitGateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi",
+      runtimeModels: (_c, rt) => (rt === "pi" ? livePiCatalog : undefined),
+      localModelsSnapshot: () =>
+        makeSnapshot({
+          models: [
+            makeLocalModelRow(
+              "Spark-X2.6-4B",
+              "localmodels-lib-spark/Spark-X2.6-4B",
+              "loaded",
+            ),
+          ],
+        }),
+      acquireModelCall: vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+        async () => {
+          resolveWaitEntered();
+          await new Promise<void>((resolve) => {
+            releaseQueueWait = resolve;
+          });
+          return {
+            borrow: () => ({ release: () => {} }),
+            suspend: () => {},
+            resume: async () => {},
+            release: (result) => {
+              releasedOutcomes.push(result.outcome);
+            },
+          };
+        },
+      ),
+      invokeModel: postWaitInvoke,
+    };
+    const postWaitCall = createRuntimeModelCall({
+      gateway: postWaitGateway,
+      placements: async () => [
+        {
+          ...piPlacement,
+          model: "localmodels-lib-spark/Spark-X2.6-4B",
+        },
+      ],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const pendingChain = postWaitCall.chain(
+        {
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r4-chain-post-wait-vanished",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-lib-spark/Spark-X2.6-4B",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+        },
+        async (chain) => chain.text({ step: "s1", input: "Private lint" }),
+      );
+      // Wait until the chain is blocked waiting for its queue slot, then remove
+      // the local model from the live Pi catalog (leaving only a BYOK model).
+      await waitEntered;
+      livePiCatalog = [
+        {
+          id: "localmodels-byok/o3",
+          runtimeModel: "localmodels-byok/o3",
+          isDefault: true,
+          link: "api",
+        },
+      ];
+      releaseQueueWait();
+
+      await expect(pendingChain).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(releasedOutcomes).toContain("not_sent");
+      expect(postWaitInvoke).not.toHaveBeenCalled();
+    } finally {
+      postWaitCall.close();
     }
   });
 });

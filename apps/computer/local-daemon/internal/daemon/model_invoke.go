@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -411,10 +412,11 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
-		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.ReasoningEffort, reasoningEffort, piDisableThinking, request.Temperature),
+		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.Temperature),
 		MaxTokens:               request.MaxTokens,
 		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
+		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
 		Environment:             envOverrides,
 		StreamDeltas:            request.StreamDeltas,
 		OnDelta:                 onDelta,
@@ -710,11 +712,6 @@ func matchesModelTokenPrefix(name, prefix string, allowDigits bool) bool {
 	return allowDigits && next >= '0' && next <= '9'
 }
 
-func isThinkingDisabledEffort(effort string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(effort))
-	return normalized == "none" || normalized == "off"
-}
-
 func isFixedTemperatureModel(model string) bool {
 	base := modelBasenameLower(model)
 	if base == "" {
@@ -722,11 +719,11 @@ func isFixedTemperatureModel(model string) bool {
 	}
 	for _, prefix := range []string{
 		"o1", "o3", "o4", "gpt-5",
-		"deepseek-reasoner",
+		"deepseek-reasoner", "deepseek-v3-thinking",
 		"gemini-2.0-flash-thinking",
-		"claude-opus-4-7", "claude-opus-4.7",
-		"claude-opus-4-8", "claude-opus-4.8",
-		"claude-opus-5", "claude-5",
+		"claude-3-7-sonnet", "claude-3.7-sonnet",
+		"claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+		"claude-5",
 	} {
 		if matchesModelTokenPrefix(base, prefix, false) {
 			return true
@@ -746,6 +743,7 @@ func isTrustedLocalPiModelID(model string) bool {
 	for _, prefix := range []string{
 		"localmodels-lib",
 		"localmodels-library/",
+		"localmodels-llm/",
 		"localmodels/",
 		"local/",
 		"ollama/",
@@ -764,62 +762,82 @@ func isTrustedLocalPiModelID(model string) bool {
 	return false
 }
 
-func isHybridThinkingClaudeCloudModel(base string) bool {
-	for _, prefix := range []string{
-		"claude-3-7-sonnet", "claude-3.7-sonnet",
-		"claude-sonnet-4-6", "claude-sonnet-4.6",
-		"claude-sonnet-4-5", "claude-sonnet-4.5",
-		"claude-sonnet-4-0", "claude-sonnet-4.0",
-		"claude-sonnet-4",
-		"claude-haiku-4-5", "claude-haiku-4.5",
-		"claude-opus-4-6", "claude-opus-4.6",
-		"claude-opus-4-5", "claude-opus-4.5",
-		"claude-opus-4-1", "claude-opus-4.1",
-		"claude-opus-4-0", "claude-opus-4.0",
-		"claude-opus-4",
-	} {
-		if matchesModelTokenPrefix(base, prefix, false) {
-			return true
-		}
-	}
-	return false
+// exactCloudTemperatureMaxByModel mirrors packages/service-kit/src/local-model-sampling.ts:
+// only exact classic non-thinking cloud model IDs receive custom temperature on
+// Pi BYOK, bounded by their provider's protocol ceiling (1.0 for classic
+// Anthropic Claude 3/3.5, 2.0 for classic OpenAI/DeepSeek/Gemini).
+var exactCloudTemperatureMaxByModel = map[string]float64{
+	// OpenAI classic non-thinking (0..2)
+	"gpt-4o":                  2.0,
+	"gpt-4o-2024-05-13":       2.0,
+	"gpt-4o-2024-08-06":       2.0,
+	"gpt-4o-2024-11-20":       2.0,
+	"gpt-4o-mini":             2.0,
+	"gpt-4o-mini-2024-07-18":  2.0,
+	"gpt-4.1":                 2.0,
+	"gpt-4.1-2025-04-14":      2.0,
+	"gpt-4.1-mini":            2.0,
+	"gpt-4.1-mini-2025-04-14": 2.0,
+	"gpt-4.1-nano":            2.0,
+	"gpt-4.1-nano-2025-04-14": 2.0,
+	"gpt-4-turbo":             2.0,
+	"gpt-4-turbo-2024-04-09":  2.0,
+	"gpt-4-0613":              2.0,
+	"gpt-3.5-turbo":           2.0,
+	"gpt-3.5-turbo-0125":      2.0,
+	// Anthropic classic non-thinking Claude 3 / 3.5 ONLY (strictly 0..1)
+	"claude-3-5-sonnet-latest":   1.0,
+	"claude-3-5-sonnet-20241022": 1.0,
+	"claude-3-5-sonnet-20240620": 1.0,
+	"claude-3-5-haiku-latest":    1.0,
+	"claude-3-5-haiku-20241022":  1.0,
+	"claude-3-haiku-20240307":    1.0,
+	"claude-3-sonnet-20240229":   1.0,
+	"claude-3-opus-20240229":     1.0,
+	// DeepSeek classic non-thinking (0..2; excludes deepseek-reasoner & deepseek-v3-thinking)
+	"deepseek-chat":    2.0,
+	"deepseek-v3":      2.0,
+	"deepseek-v3-0324": 2.0,
+	"deepseek-v3.1":    2.0,
+	// Google classic non-thinking (0..2)
+	"gemini-1.5-pro":            2.0,
+	"gemini-1.5-pro-002":        2.0,
+	"gemini-1.5-flash":          2.0,
+	"gemini-1.5-flash-002":      2.0,
+	"gemini-2.0-flash":          2.0,
+	"gemini-2.0-flash-001":      2.0,
+	"gemini-2.0-flash-lite":     2.0,
+	"gemini-2.0-flash-lite-001": 2.0,
 }
 
-func isKnownTemperatureCapableCloudModel(model, requestedEffort, resolvedEffort string, piDisableThinking bool) bool {
+func cloudTemperatureMax(model string) (float64, bool) {
 	if isFixedTemperatureModel(model) {
-		return false
+		return 0, false
 	}
 	base := modelBasenameLower(model)
 	if base == "" {
-		return false
+		return 0, false
 	}
-	// Strictly verified non-thinking classic cloud model versions only.
-	for _, prefix := range []string{
-		"gpt-4o-mini", "gpt-4o",
-		"gpt-4.1-mini", "gpt-4.1-nano", "gpt-4.1",
-		"gpt-4-turbo", "gpt-4-0613", "gpt-3.5-turbo",
-		"claude-3-5-sonnet", "claude-3.5-sonnet",
-		"claude-3-5-haiku", "claude-3.5-haiku",
-		"claude-3-haiku", "claude-3-sonnet", "claude-3-opus",
-		"deepseek-chat", "deepseek-v3",
-		"gemini-1.5-pro", "gemini-1.5-flash",
-		"gemini-2.0-flash-lite", "gemini-2.0-flash-001", "gemini-2.0-flash",
-	} {
-		if matchesModelTokenPrefix(base, prefix, false) {
-			return true
-		}
-	}
-	if isHybridThinkingClaudeCloudModel(base) {
-		return piDisableThinking || isThinkingDisabledEffort(resolvedEffort) || (strings.TrimSpace(resolvedEffort) == "" && isThinkingDisabledEffort(requestedEffort))
-	}
-	return false
+	maxTemp, ok := exactCloudTemperatureMaxByModel[base]
+	return maxTemp, ok
 }
 
-func filterModelInvokeTemperature(runtimeType, model, requestedEffort, resolvedEffort string, piDisableThinking bool, temp *float64) *float64 {
+func filterModelInvokeTemperature(runtimeType, model string, temp *float64) *float64 {
 	if temp == nil || runtimeType != "pi" || isFixedTemperatureModel(model) {
 		return nil
 	}
-	if !isTrustedLocalPiModelID(model) && !isKnownTemperatureCapableCloudModel(model, requestedEffort, resolvedEffort, piDisableThinking) {
+	t := *temp
+	if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 {
+		return nil
+	}
+	if isTrustedLocalPiModelID(model) {
+		if t > 2.0 {
+			return nil
+		}
+		return temp
+	}
+	maxTemp, ok := cloudTemperatureMax(model)
+	if !ok || t > maxTemp {
 		return nil
 	}
 	return temp

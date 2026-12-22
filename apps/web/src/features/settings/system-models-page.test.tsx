@@ -2003,7 +2003,7 @@ describe("SystemModelsPage", () => {
     expect(within(voiceCard).getByText("Custom route")).toBeVisible();
   });
 
-  it("disables temperature for claude-opus-4-7, thinking-enabled Claude 4.x, and unknown cloud models wearing local display labels", async () => {
+  it("disables temperature for hybrid Claude 4.x (even Off), gpt-4o-unknown, deepseek-v3-thinking, and labeled unknown cloud models while capping classic Claude 3.5 at 1.0", async () => {
     const computersWithStrictCloudModels: TeamHubLocalComputerPage = {
       items: [
         {
@@ -2026,6 +2026,21 @@ describe("SystemModelsPage", () => {
                   allowed_reasoning_effort: ["low", "medium", "high"],
                   id: "localmodels-byok/unknown-cloud-v1",
                   label: "Qwen3-4B",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/gpt-4o-unknown",
+                  label: "GPT-4o Unknown (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  id: "localmodels-byok/deepseek-v3-thinking",
+                  label: "DeepSeek V3 Thinking (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  id: "localmodels-byok/claude-3-5-sonnet-20241022",
+                  label: "Claude 3.5 Sonnet (BYOK)",
                 },
               ],
               status: "ready",
@@ -2070,7 +2085,7 @@ describe("SystemModelsPage", () => {
               local_runtime_type: "pi",
               runtime_model: "localmodels-byok/claude-sonnet-4-6",
               runtime_reasoning_effort: "low",
-              runtime_temperature: 0.27,
+              runtime_temperature: 1.7,
             },
             effective: {
               computer_id: "comp_studio",
@@ -2078,7 +2093,7 @@ describe("SystemModelsPage", () => {
               local_runtime_type: "pi",
               runtime_model: "localmodels-byok/claude-sonnet-4-6",
               runtime_reasoning_effort: "low",
-              runtime_temperature: 0.27,
+              runtime_temperature: 1.7,
               source: "custom",
             },
             mode: "custom",
@@ -2104,6 +2119,68 @@ describe("SystemModelsPage", () => {
             mode: "custom",
           };
         }
+        if (item.workload_kind === "memory") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-4o-unknown",
+              runtime_temperature: 0.4,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-4o-unknown",
+              runtime_temperature: 0.4,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "wiki") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/deepseek-v3-thinking",
+              runtime_reasoning_effort: "medium",
+              runtime_temperature: 0.4,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/deepseek-v3-thinking",
+              runtime_reasoning_effort: "medium",
+              runtime_temperature: 0.4,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "wiki_lint") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-3-5-sonnet-20241022",
+              runtime_temperature: 1.7,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/claude-3-5-sonnet-20241022",
+              runtime_temperature: 1.7,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
         return item;
       }),
     };
@@ -2120,6 +2197,9 @@ describe("SystemModelsPage", () => {
                   : {}),
                 ...(body.runtime_reasoning_effort
                   ? { runtime_reasoning_effort: body.runtime_reasoning_effort }
+                  : {}),
+                ...(body.runtime_temperature !== undefined
+                  ? { runtime_temperature: body.runtime_temperature }
                   : {}),
               }
             : undefined,
@@ -2145,9 +2225,15 @@ describe("SystemModelsPage", () => {
       name: "System & background workers",
     });
 
-    // Claude Opus 4.7 (even with effort=none), thinking-enabled Claude Sonnet 4.6,
-    // and unknown-cloud-v1 wearing label "Qwen3-4B" ALL disable temperature controls.
-    for (const kind of ["triage", "approval", "agent_memory"]) {
+    // Claude Opus 4.7, Claude Sonnet 4.6, unknown-cloud-v1 wearing "Qwen3-4B",
+    // gpt-4o-unknown, and deepseek-v3-thinking ALL disable temperature controls.
+    for (const kind of [
+      "triage",
+      "approval",
+      "agent_memory",
+      "memory",
+      "wiki",
+    ]) {
       const card = workloadsRegion.querySelector(
         `[data-workload-kind="${kind}"]`,
       ) as HTMLElement;
@@ -2160,21 +2246,48 @@ describe("SystemModelsPage", () => {
       fireEvent.click(within(card).getByRole("button", { name: "Save" }));
     }
 
-    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(5));
     for (const call of putSpy.mock.calls) {
       expect(call[1]).not.toHaveProperty("runtime_temperature");
     }
 
-    // Switching Claude Sonnet 4.6 thinking effort to Off enables temperature controls.
+    // Round 4 P1-3 & P2-3: Switching Claude Sonnet 4.6 thinking effort to Off
+    // keeps temperature disabled (consistent across UI, Node, Go, and Pi BYOK).
     await selectOption("Thinking effort for Permission review", "Off");
     const approvalCard = workloadsRegion.querySelector(
       '[data-workload-kind="approval"]',
     ) as HTMLElement;
     expect(
       within(approvalCard).getByTestId("workload-temperature-panel"),
-    ).toHaveAttribute("data-temperature-supported", "true");
+    ).toHaveAttribute("data-temperature-supported", "false");
     expect(
       within(approvalCard).getByTestId("workload-temperature-input"),
-    ).toBeEnabled();
+    ).toBeDisabled();
+
+    // Classic Claude 3.5 enables temperature with protocol cap max="1", omits
+    // out-of-range 1.7 on save, and saves valid 0.8 cleanly.
+    const wikiLintCard = workloadsRegion.querySelector(
+      '[data-workload-kind="wiki_lint"]',
+    ) as HTMLElement;
+    expect(
+      within(wikiLintCard).getByTestId("workload-temperature-panel"),
+    ).toHaveAttribute("data-temperature-supported", "true");
+    const tempInput = within(wikiLintCard).getByTestId(
+      "workload-temperature-input",
+    );
+    const tempSlider = within(wikiLintCard).getByRole("slider");
+    expect(tempInput).toBeEnabled();
+    expect(tempInput).toHaveAttribute("max", "1");
+    expect(tempSlider).toHaveAttribute("max", "1");
+    fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(6));
+    expect(putSpy.mock.calls[5]![1]).not.toHaveProperty("runtime_temperature");
+
+    fireEvent.change(tempInput, { target: { value: "0.8" } });
+    fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(7));
+    expect(putSpy.mock.calls[6]![1]).toEqual(
+      expect.objectContaining({ runtime_temperature: 0.8 }),
+    );
   });
 });

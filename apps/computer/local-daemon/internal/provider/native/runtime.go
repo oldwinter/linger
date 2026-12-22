@@ -109,6 +109,10 @@ type Profile struct {
 	// "llama.cpp") resolved from the local model catalog; empty leaves engine
 	// classification to strata_pin and provider/endpoint metadata.
 	LocalEngine string
+	// LocalOnly enforces that Pi model invocations resolve strictly to an
+	// explicitly bound Linger-managed local model (never empty/default or BYOK),
+	// independent of LocalEngine (which may be non-empty for PolyStrata BYOK).
+	LocalOnly bool
 	// RetainProcessTemp is called once per provider process before spawn. The
 	// returned release runs only after the process tree is confirmed gone.
 	RetainProcessTemp func() (release func() error, err error)

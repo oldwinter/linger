@@ -149,12 +149,13 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 	reqEndpoint := &piProviderEndpointMeta{BaseURL: "http://127.0.0.1:18100/v1"}
 
 	// Empty, pi-default, and BYOK models must be rejected BEFORE launching Pi
-	// whenever a local-model constraint (requiredEndpoint or LocalEngine) applies.
+	// whenever LocalOnly=true applies.
 	for _, badModel := range []string{"", "pi-default", "default", "localmodels-byok/o3", "extgw-magpie/gpt-4o"} {
 		commandsFile := filepath.Join(t.TempDir(), "commands.log")
 		_, _, err := invokePiModelStreaming(t.Context(), Profile{
 			Program:     program,
 			LocalEngine: "llama.cpp",
+			LocalOnly:   true,
 			Env: map[string]string{
 				piFakeEnv:             "invoke-clamp",
 				piFakeLogEnv:          commandsFile,
@@ -170,11 +171,12 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 	}
 
 	// Even when a valid local model is requested, if Pi's get_state resolves to a
-	// managed BYOK provider, the local constraint rejects it before prompting.
+	// managed BYOK provider, LocalOnly=true rejects it before prompting.
 	commandsFile := filepath.Join(t.TempDir(), "byok-resolved.log")
 	_, _, err = invokePiModelStreaming(t.Context(), Profile{
 		Program:     program,
 		LocalEngine: "llama.cpp",
+		LocalOnly:   true,
 		Env: map[string]string{
 			piFakeEnv:             "invoke-clamp",
 			piFakeLogEnv:          commandsFile,
@@ -186,5 +188,50 @@ func TestInvokePiModelLocalConstraintRejectsEmptyDefaultAndByokModels(t *testing
 	}
 	if raw, readErr := os.ReadFile(commandsFile); readErr == nil && strings.Contains(string(raw), "prompt") {
 		t.Fatalf("must not send prompt when Pi resolved BYOK under local constraint: %q", string(raw))
+	}
+}
+
+func TestInvokePiModelDecouplesLocalEngineFromLocalOnlyForPolyStrataBYOK(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const byokModel = "localmodels-byok/demo"
+
+	// P1-1: PolyStrata BYOK populates Profile.LocalEngine="polystrata" while
+	// LocalOnly=false — ordinary BYOK invocation MUST succeed cleanly.
+	outcome, reportedModel, err := InvokePiModel(t.Context(), Profile{
+		Program:     program,
+		LocalEngine: "polystrata",
+		LocalOnly:   false,
+		Env: map[string]string{
+			piFakeEnv:             "invoke-clamp",
+			"PI_FAKE_STATE_MODEL": byokModel,
+		},
+	}, t.TempDir(), t.TempDir(), "", byokModel, "hello", "low")
+	if err != nil || outcome.Status != statusCompleted {
+		t.Fatalf("expected LocalOnly=false PolyStrata BYOK %q to succeed, got outcome=%+v err=%v", byokModel, outcome, err)
+	}
+	if reportedModel != byokModel {
+		t.Fatalf("reportedModel = %q, want %q", reportedModel, byokModel)
+	}
+
+	// Same PolyStrata BYOK with LocalOnly=true MUST be rejected BEFORE spawning Pi.
+	commandsFile := filepath.Join(t.TempDir(), "polystrata-localonly.log")
+	_, _, err = InvokePiModel(t.Context(), Profile{
+		Program:     program,
+		LocalEngine: "polystrata",
+		LocalOnly:   true,
+		Env: map[string]string{
+			piFakeEnv:             "invoke-clamp",
+			piFakeLogEnv:          commandsFile,
+			"PI_FAKE_STATE_MODEL": byokModel,
+		},
+	}, t.TempDir(), t.TempDir(), "", byokModel, "hello", "low")
+	if err == nil {
+		t.Fatalf("expected LocalOnly=true to reject PolyStrata BYOK %q", byokModel)
+	}
+	if _, statErr := os.Stat(commandsFile); statErr == nil {
+		t.Fatalf("LocalOnly=true must reject %q BEFORE spawning Pi", byokModel)
 	}
 }

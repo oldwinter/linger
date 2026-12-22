@@ -1334,6 +1334,95 @@ export function resolveTarget(
   };
 }
 
+/**
+ * Returns true ONLY when an explicit workload override names a currently live,
+ * valid non-local model/runtime in the Computer's catalog. All empty, default
+ * (`pi-default`/`default`), unknown, retired, legacy-local (`localmodels-llm/`),
+ * or trusted-local overrides stay fail-closed inside `localOnly=true`.
+ */
+function hasExplicitLiveNonLocalOverride(
+  gateway: RuntimeModelGateway,
+  placement: ModelPlacement,
+): boolean {
+  const configuredModel = placement.model?.trim();
+  if (placement.runtimeType === "pi") {
+    if (
+      !configuredModel ||
+      configuredModel.toLowerCase() === "pi-default" ||
+      configuredModel.toLowerCase() === "default" ||
+      isTrustedLocalModelTarget("pi", configuredModel)
+    ) {
+      return false;
+    }
+    if (!gateway.supportsModelInvoke(placement.computerId, "pi")) {
+      return false;
+    }
+    const piModels = gateway.runtimeModels(placement.computerId, "pi");
+    const matched = findRuntimeModelMatch(piModels, "pi", configuredModel);
+    return Boolean(matched && !isLocalPiModel(matched));
+  }
+  if (
+    !gateway.supportsModelInvoke(placement.computerId, placement.runtimeType)
+  ) {
+    return false;
+  }
+  const runtimeModels = gateway.runtimeModels(
+    placement.computerId,
+    placement.runtimeType,
+  );
+  if (runtimeModels === undefined) return false;
+  if (!configuredModel) {
+    return (
+      runtimeModels.length === 0 ||
+      defaultRuntimeModel(runtimeModels) !== undefined
+    );
+  }
+  if (runtimeModels.length === 0) {
+    return true;
+  }
+  return (
+    findRuntimeModelMatch(
+      runtimeModels,
+      placement.runtimeType,
+      configuredModel,
+    ) !== undefined
+  );
+}
+
+function shouldEnforceLocalOnlyConstraint(
+  gateway: RuntimeModelGateway,
+  placement: ModelPlacement,
+  overridden: boolean,
+  requestedLocalOnly: boolean,
+): boolean {
+  if (!requestedLocalOnly) return false;
+  if (!overridden) return true;
+  return !hasExplicitLiveNonLocalOverride(gateway, placement);
+}
+
+/**
+ * Re-queries the live Pi model catalog (e.g. after waiting for a queue slot)
+ * to confirm that `wireModel` is still present, trusted local, and explicitly
+ * addressable on `computerId`.
+ */
+function hasLiveBoundLocalPiModel(
+  gateway: RuntimeModelGateway,
+  computerId: string,
+  runtimeType: LocalRuntimeType,
+  wireModel: string | undefined,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  const bound = wireModel?.trim();
+  if (!bound) return false;
+  if (!gateway.supportsModelInvoke(computerId, "pi")) return false;
+  const liveModels = gateway.runtimeModels(computerId, "pi");
+  if (!liveModels?.length) return false;
+  const matched = liveModels.find(
+    (entry) => entry.runtimeModel?.trim() === bound,
+  );
+  return isTrustedLocalFinalTarget("pi", matched, bound);
+}
+
 /** The session an attempt runs in. A retry gets a fresh one: the session's
  * thread already holds the failed answer, and only a session call keeps its
  * reply cap. */
@@ -1380,17 +1469,16 @@ async function invokeAttempt(
   const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
   const preference = call.target.preferHeterogeneousFrom;
-  // Preserve localOnly=true whenever the workload was NOT explicitly overridden
-  // to a non-local cloud route (i.e. unoverridden calls AND explicit local Pi
-  // overrides must NEVER spill to BYOK/cloud/subscription). An explicit user
-  // override targeting a non-local runtime (e.g. wiki_lint -> claude) is
-  // respected as an intentional user choice.
-  const localOnlyConstraint =
-    preference?.localOnly === true &&
-    (!overridden ||
-      (placement.runtimeType === "pi" &&
-        (!placement.model ||
-          isTrustedLocalModelTarget("pi", placement.model))));
+  // Fail-closed localOnly: keep localOnly=true for all unoverridden calls AND
+  // for any override pointing to local, legacy-local (localmodels-llm/),
+  // retired, unknown, or default (pi-default) targets. Only an explicit
+  // override matching a live non-local target in the current catalog exits.
+  const localOnlyConstraint = shouldEnforceLocalOnlyConstraint(
+    state.options.gateway,
+    placement,
+    overridden,
+    preference?.localOnly === true,
+  );
   const rawPreference = overridden ? undefined : preference;
   const resolved = resolveTarget(
     state.options.gateway,
@@ -1561,6 +1649,22 @@ async function invokeAttempt(
         );
       }
       if (entry.chain) lease = await entry.chain.acquire(call.key, signal);
+      if (
+        localOnlyConstraint &&
+        (!isTrustedLocalFinalTarget(runtimeType, targetModel, wireModel) ||
+          !hasLiveBoundLocalPiModel(
+            state.options.gateway,
+            placement.computerId,
+            runtimeType,
+            wireModel,
+          ))
+      ) {
+        throw new ModelCallError(
+          "runtime_unavailable",
+          "Local-only model is no longer bound in the live Pi catalog",
+          { runtimeOutcome: "runtime_unavailable" },
+        );
+      }
       if (call.budget?.spent)
         throw new ModelBudgetSpentError("The model step's budget is spent");
       stopBudget = call.budget?.run();
@@ -1596,10 +1700,16 @@ async function invokeAttempt(
       const isLocalPiTarget =
         runtimeType === "pi" &&
         (targetModel ? isLocalPiModel(targetModel) : samplingCaps.isLocalModel);
+      const configuredTemp =
+        !fallbackApplied &&
+        placement.temperature !== undefined &&
+        placement.temperature <= samplingCaps.maxTemperature
+          ? placement.temperature
+          : undefined;
       const effectiveTemperature = !samplingCaps.supportsTemperature
         ? undefined
-        : !fallbackApplied && placement.temperature !== undefined
-          ? placement.temperature
+        : configuredTemp !== undefined
+          ? configuredTemp
           : isLocalPiTarget
             ? resolveEffectiveTemperature({
                 modelId: targetModelId,
@@ -2400,12 +2510,12 @@ async function runModelChain<T>(
         (await resolvePlacement(state, { owner }, s)).placement,
       signal: controller.signal,
     });
-    const chainLocalOnly =
-      spec.preferHeterogeneousFrom?.localOnly === true &&
-      (!overridden ||
-        (placement.runtimeType === "pi" &&
-          (!placement.model ||
-            isTrustedLocalModelTarget("pi", placement.model))));
+    const chainLocalOnly = shouldEnforceLocalOnlyConstraint(
+      state.options.gateway,
+      placement,
+      overridden,
+      spec.preferHeterogeneousFrom?.localOnly === true,
+    );
     const chainPreference = overridden
       ? undefined
       : spec.preferHeterogeneousFrom;
@@ -2521,6 +2631,25 @@ async function runModelChain<T>(
       throw error;
     }
     controller.signal.throwIfAborted();
+    // P2-1: Re-verify the live Pi catalog after waiting for the queue slot; if
+    // the bound local wireModel was removed or replaced with BYOK while queued,
+    // release the slot immediately and fail closed without issuing any request.
+    if (
+      chainLocalOnly &&
+      !hasLiveBoundLocalPiModel(
+        state.options.gateway,
+        placement.computerId,
+        activeRuntimeType,
+        activeWireModel,
+      )
+    ) {
+      releaseUnused("not_sent");
+      throw new ModelCallError(
+        "runtime_unavailable",
+        "Local-only model disappeared from the live Pi catalog while waiting for a queue slot",
+        { runtimeOutcome: "runtime_unavailable" },
+      );
+    }
     const chainAvoidFamily = spec.preferHeterogeneousFrom
       ? resolveAvoidFamily(
           spec.preferHeterogeneousFrom,

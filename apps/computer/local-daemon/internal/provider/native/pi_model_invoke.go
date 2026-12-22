@@ -186,7 +186,7 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	if err != nil {
 		return Outcome{}, "", err
 	}
-	requireLocalModel := strings.TrimSpace(profile.LocalEngine) != ""
+	requireLocalModel := profile.LocalOnly
 	if requireLocalModel {
 		if isPiDefaultModelAlias(model) || !IsLocalManagedPiModel(model) {
 			return Outcome{}, "", errors.New("Pi local model constraint requires an explicit managed local model")

@@ -119,46 +119,53 @@ func TestFilterModelInvokeTemperatureBlocksNonPiAndFixedTempReasoningModels(t *t
 
 	v := 0.27
 	for _, allowed := range []struct {
-		runtime         string
-		model           string
-		requestedEffort string
-		resolvedEffort  string
-		disableThinking bool
+		runtime string
+		model   string
 	}{
-		{"pi", "localmodels-lib-spark/Spark-X2.6-4B", "low", "low", false},
-		{"pi", "ollama/qwen3:4b", "low", "low", false},
-		{"pi", "localmodels-byok/gpt-4o", "low", "low", false},
-		{"pi", "localmodels-byok/claude-3-5-sonnet-20241022", "low", "low", false},
-		{"pi", "localmodels-byok/claude-sonnet-4-6", "none", "off", false},
+		{"pi", "localmodels-lib-spark/Spark-X2.6-4B"},
+		{"pi", "localmodels-llm/spark-4b"},
+		{"pi", "ollama/qwen3:4b"},
+		{"pi", "localmodels-byok/gpt-4o"},
+		{"pi", "localmodels-byok/claude-3-5-sonnet-20241022"},
 	} {
-		if got := filterModelInvokeTemperature(allowed.runtime, allowed.model, allowed.requestedEffort, allowed.resolvedEffort, allowed.disableThinking, &v); got == nil || *got != 0.27 {
+		if got := filterModelInvokeTemperature(allowed.runtime, allowed.model, &v); got == nil || *got != 0.27 {
 			t.Fatalf("filterModelInvokeTemperature(%+v) = %v, want 0.27", allowed, got)
 		}
 	}
+
+	// Classic Anthropic Claude 3.5 accepts <= 1.0 and rejects > 1.0 (e.g. 1.7).
+	validAnthropic := 0.8
+	if got := filterModelInvokeTemperature("pi", "localmodels-byok/claude-3-5-sonnet-20241022", &validAnthropic); got == nil || *got != 0.8 {
+		t.Fatalf("classic claude 0.8 = %v, want 0.8", got)
+	}
+	tooHighAnthropic := 1.7
+	if got := filterModelInvokeTemperature("pi", "localmodels-byok/claude-3-5-sonnet-20241022", &tooHighAnthropic); got != nil {
+		t.Fatalf("classic claude 1.7 = %v, want nil (> 1.0 protocol cap)", *got)
+	}
+
 	for _, blocked := range []struct {
-		runtime         string
-		model           string
-		requestedEffort string
-		resolvedEffort  string
-		disableThinking bool
+		runtime string
+		model   string
 	}{
-		{"pi", "localmodels-byok/o3", "none", "off", false},
-		{"pi", "openai/o3-mini", "none", "off", false},
-		{"pi", "o1-preview", "none", "off", false},
-		{"pi", "openai/o4-mini", "none", "off", false},
-		{"pi", "localmodels-byok/gpt-5-mini", "none", "off", false},
-		{"pi", "localmodels-byok/gpt-5-nano", "none", "off", false},
-		{"pi", "openai/gpt-5.4", "none", "off", false},
-		{"pi", "localmodels-byok/claude-opus-4-7", "none", "off", true},
-		{"pi", "anthropic/claude-opus-4.7", "low", "low", false},
-		{"pi", "localmodels-byok/claude-sonnet-4-6", "low", "low", false},
-		{"pi", "localmodels-byok/claude-sonnet-4-6", "", "", false},
-		{"pi", "localmodels-byok/deepseek-reasoner", "none", "off", false},
-		{"pi", "localmodels-byok/unknown-cloud-v1", "none", "off", false},
-		{"claude", "claude-sonnet-4-6", "none", "off", false},
-		{"codex", "gpt-5.4", "none", "off", false},
+		{"pi", "localmodels-byok/o3"},
+		{"pi", "openai/o3-mini"},
+		{"pi", "o1-preview"},
+		{"pi", "openai/o4-mini"},
+		{"pi", "localmodels-byok/gpt-5-mini"},
+		{"pi", "localmodels-byok/gpt-5-nano"},
+		{"pi", "openai/gpt-5.4"},
+		{"pi", "localmodels-byok/gpt-4o-unknown"},
+		{"pi", "localmodels-byok/deepseek-v3-thinking"},
+		{"pi", "localmodels-byok/claude-opus-4-7"},
+		{"pi", "anthropic/claude-opus-4.7"},
+		{"pi", "localmodels-byok/claude-sonnet-4-6"},
+		{"pi", "localmodels-byok/claude-3-7-sonnet-20250219"},
+		{"pi", "localmodels-byok/deepseek-reasoner"},
+		{"pi", "localmodels-byok/unknown-cloud-v1"},
+		{"claude", "claude-sonnet-4-6"},
+		{"codex", "gpt-5.4"},
 	} {
-		if got := filterModelInvokeTemperature(blocked.runtime, blocked.model, blocked.requestedEffort, blocked.resolvedEffort, blocked.disableThinking, &v); got != nil {
+		if got := filterModelInvokeTemperature(blocked.runtime, blocked.model, &v); got != nil {
 			t.Fatalf("filterModelInvokeTemperature(%+v) = %v, want nil", blocked, *got)
 		}
 	}
@@ -190,6 +197,16 @@ func TestPiStructuredOutputExtensionEmitsSingleClampedTokenCapField(t *testing.T
 	if err != nil {
 		t.Fatalf("WritePiRequestOptionsExtension (thinking): %v", err)
 	}
+	highTemp := 1.7
+	highTempDir := t.TempDir()
+	highTempExtPath, err := native.WritePiRequestOptionsExtension(highTempDir, native.PiRequestOptions{
+		Temperature:     &highTemp,
+		MaxTokens:       512,
+		DisableThinking: true,
+	})
+	if err != nil {
+		t.Fatalf("WritePiRequestOptionsExtension (high temp): %v", err)
+	}
 	fileURLJSON, err := json.Marshal("file://" + filepath.ToSlash(extPath))
 	if err != nil {
 		t.Fatalf("marshal file url: %v", err)
@@ -198,13 +215,20 @@ func TestPiStructuredOutputExtensionEmitsSingleClampedTokenCapField(t *testing.T
 	if err != nil {
 		t.Fatalf("marshal thinking file url: %v", err)
 	}
+	highTempFileURLJSON, err := json.Marshal("file://" + filepath.ToSlash(highTempExtPath))
+	if err != nil {
+		t.Fatalf("marshal high temp file url: %v", err)
+	}
 	script := `
 import register from ` + string(fileURLJSON) + `;
 import registerThinking from ` + string(thinkingFileURLJSON) + `;
+import registerHighTemp from ` + string(highTempFileURLJSON) + `;
 const handlers = {};
 register({ on(name, fn) { handlers[name] = fn; } });
 const thinkingHandlers = {};
 registerThinking({ on(name, fn) { thinkingHandlers[name] = fn; } });
+const highTempHandlers = {};
+registerHighTemp({ on(name, fn) { highTempHandlers[name] = fn; } });
 const withCompletionCap = handlers.before_provider_request({
   payload: { model: "spark", max_completion_tokens: 8192, reasoning_effort: "high" }
 });
@@ -223,11 +247,23 @@ const withGpt5Mini = handlers.before_provider_request({
 const withClaudeOpus47 = handlers.before_provider_request({
   payload: { model: "claude-opus-4-7", temperature: 0.7 }
 });
+const withClaudeSonnet46DisableThinking = handlers.before_provider_request({
+  payload: { model: "claude-sonnet-4-6", temperature: 0.7 }
+});
 const withClaudeThinkingEnabled = thinkingHandlers.before_provider_request({
   payload: { model: "claude-sonnet-4-6", thinking: { type: "enabled" }, temperature: 0.7 }
 });
 const withClaudeDefaultThinking = thinkingHandlers.before_provider_request({
   payload: { model: "claude-sonnet-4-6" }
+});
+const withDeepSeekThinking = handlers.before_provider_request({
+  payload: { model: "deepseek-v3-thinking", temperature: 0.7 }
+});
+const withClassicClaudeTooHigh = highTempHandlers.before_provider_request({
+  payload: { model: "claude-3-5-sonnet-20241022", temperature: 1.7 }
+});
+const withClassicClaudeValid = handlers.before_provider_request({
+  payload: { model: "claude-3-5-sonnet-20241022" }
 });
 process.stdout.write(JSON.stringify({
   withCompletionCap,
@@ -236,8 +272,12 @@ process.stdout.write(JSON.stringify({
   withNoExistingCap,
   withGpt5Mini,
   withClaudeOpus47,
+  withClaudeSonnet46DisableThinking,
   withClaudeThinkingEnabled,
   withClaudeDefaultThinking,
+  withDeepSeekThinking,
+  withClassicClaudeTooHigh,
+  withClassicClaudeValid,
 }));
 `
 	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script)
@@ -246,14 +286,18 @@ process.stdout.write(JSON.stringify({
 		t.Fatalf("node execution failed: %v\n%s", err, string(out))
 	}
 	var res struct {
-		WithCompletionCap         map[string]any `json:"withCompletionCap"`
-		WithBothCapsLowerMax      map[string]any `json:"withBothCapsLowerMax"`
-		WithLowerExistingCap      map[string]any `json:"withLowerExistingCap"`
-		WithNoExistingCap         map[string]any `json:"withNoExistingCap"`
-		WithGpt5Mini              map[string]any `json:"withGpt5Mini"`
-		WithClaudeOpus47          map[string]any `json:"withClaudeOpus47"`
-		WithClaudeThinkingEnabled map[string]any `json:"withClaudeThinkingEnabled"`
-		WithClaudeDefaultThinking map[string]any `json:"withClaudeDefaultThinking"`
+		WithCompletionCap                 map[string]any `json:"withCompletionCap"`
+		WithBothCapsLowerMax              map[string]any `json:"withBothCapsLowerMax"`
+		WithLowerExistingCap              map[string]any `json:"withLowerExistingCap"`
+		WithNoExistingCap                 map[string]any `json:"withNoExistingCap"`
+		WithGpt5Mini                      map[string]any `json:"withGpt5Mini"`
+		WithClaudeOpus47                  map[string]any `json:"withClaudeOpus47"`
+		WithClaudeSonnet46DisableThinking map[string]any `json:"withClaudeSonnet46DisableThinking"`
+		WithClaudeThinkingEnabled         map[string]any `json:"withClaudeThinkingEnabled"`
+		WithClaudeDefaultThinking         map[string]any `json:"withClaudeDefaultThinking"`
+		WithDeepSeekThinking              map[string]any `json:"withDeepSeekThinking"`
+		WithClassicClaudeTooHigh          map[string]any `json:"withClassicClaudeTooHigh"`
+		WithClassicClaudeValid            map[string]any `json:"withClassicClaudeValid"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
 		t.Fatalf("unmarshal node output: %v (%s)", err, string(out))
@@ -284,15 +328,23 @@ process.stdout.write(JSON.stringify({
 	if res.WithNoExistingCap["max_tokens"] != float64(512) {
 		t.Fatalf("default max_tokens = %v, want 512", res.WithNoExistingCap["max_tokens"])
 	}
-	// P1-2: Fixed-temperature GPT-5, Claude Opus 4.7, and thinking-enabled Claude omit/strip temperature.
+	// P1-3 & P2-3: Fixed-temperature GPT-5, Claude Opus 4.7, hybrid Claude 4.x
+	// (even with disable_thinking), deepseek-v3-thinking, and >1.0 classic Claude
+	// all omit/strip temperature; classic Claude 3.5 with 0.2 keeps 0.2.
 	for name, payload := range map[string]map[string]any{
-		"gpt-5-mini":              res.WithGpt5Mini,
-		"claude-opus-4-7":         res.WithClaudeOpus47,
-		"claude-thinking-enabled": res.WithClaudeThinkingEnabled,
-		"claude-default-thinking": res.WithClaudeDefaultThinking,
+		"gpt-5-mini":                 res.WithGpt5Mini,
+		"claude-opus-4-7":            res.WithClaudeOpus47,
+		"claude-sonnet-4-6-disabled": res.WithClaudeSonnet46DisableThinking,
+		"claude-thinking-enabled":    res.WithClaudeThinkingEnabled,
+		"claude-default-thinking":    res.WithClaudeDefaultThinking,
+		"deepseek-v3-thinking":       res.WithDeepSeekThinking,
+		"classic-claude-1.7":         res.WithClassicClaudeTooHigh,
 	} {
 		if _, hasTemp := payload["temperature"]; hasTemp {
 			t.Fatalf("%s payload must omit temperature: %+v", name, payload)
 		}
+	}
+	if res.WithClassicClaudeValid["temperature"] != 0.2 {
+		t.Fatalf("classic claude 3.5 valid temperature = %v, want 0.2", res.WithClassicClaudeValid["temperature"])
 	}
 }

@@ -402,6 +402,7 @@ func New(options Options) *Library {
 	}
 	library.prober = newConcurrencyProber(probeCacheDir, toolStateDir)
 	library.prober.authLookup = library.lookupProbeAuth
+	library.prober.authLookupWithBinding = library.lookupProbeAuthWithBinding
 	if options.Now != nil {
 		library.prober.now = options.Now
 	}
@@ -4452,16 +4453,25 @@ func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool 
 }
 
 func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
+	reqModel, key, _, found := l.lookupProbeAuthWithBinding(model, baseURL)
+	return reqModel, key, found
+}
+
+func (l *Library) lookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool) {
 	for _, backend := range l.backends {
-		if provider, supported := backend.(BackendAuthProvider); supported {
+		if provider, supported := backend.(BackendAuthBindingProvider); supported {
+			if reqModel, key, resolvedPath, found := provider.LookupProbeAuthWithBinding(model, baseURL); found {
+				return reqModel, key, resolvedPath, true
+			}
+		} else if provider, supported := backend.(BackendAuthProvider); supported {
 			if reqModel, key, found := provider.LookupProbeAuth(model, baseURL); found {
-				return reqModel, key, true
+				return reqModel, key, "", true
 			}
 		}
 	}
 	normalizedBase := normalizeEndpointURL(baseURL)
 	if normalizedBase == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	l.mu.Lock()
 	specs := slices.Clone(l.specs)
@@ -4480,14 +4490,18 @@ func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (reques
 			reqModel = model.ID
 		}
 		key := strings.TrimSpace(spec.APIKey)
-		if key == "" && strings.TrimSpace(spec.APIKeyFile) != "" {
-			if resolved := readLocalAPIKey(spec.APIKeyFile); resolved != defaultDirectAPIKey {
-				key = resolved
+		var resolvedPath string
+		if trimmedPath := strings.TrimSpace(spec.APIKeyFile); trimmedPath != "" {
+			resolvedPath = filepath.Clean(trimmedPath)
+			if key == "" {
+				if resolved := readLocalAPIKey(resolvedPath); resolved != defaultDirectAPIKey {
+					key = resolved
+				}
 			}
 		}
-		return reqModel, key, true
+		return reqModel, key, resolvedPath, true
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (l *Library) hasLoadableBackend() bool {

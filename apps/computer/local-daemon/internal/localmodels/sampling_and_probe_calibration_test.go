@@ -680,3 +680,98 @@ func TestConcurrencyProbeVersion5InvalidatesV4Cache(t *testing.T) {
 		t.Fatal("stale ProbeVersion=4 cache entry must miss under concurrencyProbeVersion >= 5")
 	}
 }
+
+func TestProbeAuthCallbackKeyPathDriftAndEmptyBaseHostTelemetryMismatch(t *testing.T) {
+	t.Parallel()
+
+	// 1. P1-4: Library.lookupProbeAuthWithBinding returns non-empty cleaned keyPath
+	//    from spec.APIKeyFile, and concurrencyProber.probeModel aborts when keyPath
+	//    drifts mid-probe (instead of treating callback bindings as always valid).
+	dir := t.TempDir()
+	keyOld := filepath.Join(dir, "key-old")
+	keyNew := filepath.Join(dir, "key-new")
+	if err := os.WriteFile(keyOld, []byte("secret-old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyNew, []byte("secret-new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var lib *Library
+	var driftOnce sync.Once
+	var chatCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			driftOnce.Do(func() {
+				lib.mu.Lock()
+				lib.specs[0].APIKeyFile = keyNew
+				lib.mu.Unlock()
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Spark-X2.6-4B"}]}`)
+			return
+		}
+		chatCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	lib = &Library{
+		specs: []DirectPiModelSpec{{
+			Provider:   "localmodels-lib-spark",
+			Model:      "Spark-X2.6-4B",
+			PiModel:    "localmodels-lib-spark/Spark-X2.6-4B",
+			BaseURL:    srv.URL + "/v1",
+			APIKeyFile: keyOld,
+		}},
+	}
+	reqModel, apiKey, keyPath, ok := lib.lookupProbeAuthWithBinding(
+		wire.LocalModel{ID: "Spark-X2.6-4B", PiModel: "localmodels-lib-spark/Spark-X2.6-4B"},
+		srv.URL+"/v1",
+	)
+	if !ok || reqModel != "Spark-X2.6-4B" || apiKey != "secret-old" || keyPath != filepath.Clean(keyOld) {
+		t.Fatalf("lookupProbeAuthWithBinding = (%q, %q, %q, %v), want non-empty cleaned keyPath", reqModel, apiKey, keyPath, ok)
+	}
+
+	prober := newConcurrencyProber(t.TempDir(), "")
+	prober.authLookup = lib.lookupProbeAuth
+	prober.authLookupWithBinding = lib.lookupProbeAuthWithBinding
+	prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	detected, measured := prober.probeModel(
+		context.Background(),
+		wire.LocalModel{ID: "Spark-X2.6-4B", PiModel: "localmodels-lib-spark/Spark-X2.6-4B"},
+		srv.URL+"/v1",
+		2,
+		16,
+	)
+	if measured || detected != 0 {
+		t.Fatalf("probeModel with drifting callback keyPath = (%d, %v), want (0, false)", detected, measured)
+	}
+	if chatCalls.Load() != 0 {
+		t.Fatalf("probeModel issued %d chat requests after callback keyPath drifted, want 0", chatCalls.Load())
+	}
+
+	// 2. P1-4: Empty baseURL with cross-port absolute slots/metrics URLs must reject
+	//    with host_mismatch and NEVER attach credentials across ports.
+	target := buildEngineTelemetryTarget(
+		"spark-cross-port",
+		"llama.cpp",
+		"unified",
+		EngineTelemetryBasisRuntimeIndex,
+		"",
+		"",
+		"http://127.0.0.1:18001/slots",
+		"http://127.0.0.1:18002/metrics",
+		keyOld,
+	)
+	if target.skipReason != "host_mismatch" {
+		t.Fatalf("cross-port empty-baseURL skipReason = %q, want host_mismatch", target.skipReason)
+	}
+	if target.apiKey != "" {
+		t.Fatalf("cross-port host_mismatch target must not attach apiKey, got %q", target.apiKey)
+	}
+	if loopbackSameHost("http://127.0.0.1:18002/metrics", "") {
+		t.Fatal("loopbackSameHost with empty baseHost must return false")
+	}
+}

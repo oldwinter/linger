@@ -167,6 +167,10 @@ describe("local-model-sampling", () => {
     expect(
       isLocalModelTarget("pi", "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M"),
     ).toBe(true);
+    expect(isTrustedLocalModelTarget("pi", "localmodels-llm/retired")).toBe(
+      true,
+    );
+    expect(isLocalModelTarget("pi", "localmodels-llm/qwen3-4b")).toBe(true);
     expect(
       isTrustedLocalModelTarget(
         "pi",
@@ -290,15 +294,20 @@ describe("local-model-sampling", () => {
     expect(ollamaCaps.supportsTemperature).toBe(true);
     expect(ollamaCaps.supportsThinkingNone).toBe(true);
 
-    // Round 3 P1-2 & P2-2: Claude Opus 4.7 unconditionally blocks temperature,
-    // thinking-enabled Claude 4.x blocks temperature unless effort="none", and
-    // display labels never unlock temperature on unknown cloud/BYOK models.
+    // Round 4 P1-3 & P2-3: Strict exact-enumerated classic non-thinking cloud
+    // allowlist + protocol ceilings. Hybrid-thinking Claude 3.7/4.x (even with
+    // effort="none"), Claude Opus 4.7, broad-prefix unknowns (gpt-4o-unknown,
+    // deepseek-v3-thinking), and display-labeled unknown cloud models ALL block
+    // custom temperature; classic Claude 3/3.5 caps temperature at <= 1.0.
     expect(
       isFixedTemperatureReasoningModel("localmodels-byok/claude-opus-4-7"),
     ).toBe(true);
     expect(isFixedTemperatureReasoningModel("anthropic/claude-opus-4.7")).toBe(
       true,
     );
+    expect(
+      isFixedTemperatureReasoningModel("localmodels-byok/deepseek-v3-thinking"),
+    ).toBe(true);
     for (const effort of [undefined, "none", "low", "high"]) {
       const opus47Caps = resolveModelSamplingCapabilities({
         runtimeType: "pi",
@@ -309,27 +318,36 @@ describe("local-model-sampling", () => {
       expect(opus47Caps.temperatureUnsupportedReason).toBe(
         "model_fixed_temperature",
       );
+      const sonnet46Caps = resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId: "localmodels-byok/claude-sonnet-4-6",
+        reasoningEffort: effort,
+      });
+      expect(sonnet46Caps.supportsTemperature).toBe(false);
+      expect(sonnet46Caps.temperatureUnsupportedReason).toBe(
+        "model_fixed_temperature",
+      );
     }
-    expect(
-      resolveModelSamplingCapabilities({
+    for (const disallowedCloud of [
+      "localmodels-byok/gpt-4o-unknown",
+      "localmodels-byok/deepseek-v3-thinking",
+      "localmodels-byok/claude-3-7-sonnet-20250219",
+    ]) {
+      const caps = resolveModelSamplingCapabilities({
         runtimeType: "pi",
-        modelId: "localmodels-byok/claude-sonnet-4-6",
-        reasoningEffort: "low",
-      }).supportsTemperature,
-    ).toBe(false);
-    expect(
-      resolveModelSamplingCapabilities({
-        runtimeType: "pi",
-        modelId: "localmodels-byok/claude-sonnet-4-6",
-      }).supportsTemperature,
-    ).toBe(false);
-    expect(
-      resolveModelSamplingCapabilities({
-        runtimeType: "pi",
-        modelId: "localmodels-byok/claude-sonnet-4-6",
+        modelId: disallowedCloud,
         reasoningEffort: "none",
-      }).supportsTemperature,
-    ).toBe(true);
+      });
+      expect(caps.supportsTemperature).toBe(false);
+      expect(caps.temperatureUnsupportedReason).toBe("model_fixed_temperature");
+    }
+    const classicClaudeCaps = resolveModelSamplingCapabilities({
+      runtimeType: "pi",
+      modelId: "localmodels-byok/claude-3-5-sonnet-20241022",
+      reasoningEffort: "none",
+    });
+    expect(classicClaudeCaps.supportsTemperature).toBe(true);
+    expect(classicClaudeCaps.maxTemperature).toBe(1);
     const labeledUnknownCloud = resolveModelSamplingCapabilities({
       runtimeType: "pi",
       modelId: "localmodels-byok/unknown-cloud-v1",
@@ -369,6 +387,8 @@ describe("local-model-sampling", () => {
     expect(normalizeTemperature(0)).toBe(0);
     expect(normalizeTemperature(2)).toBe(2);
     expect(normalizeTemperature(0.256)).toBe(0.26);
+    expect(normalizeTemperature(0.8, 1)).toBe(0.8);
+    expect(normalizeTemperature(1.7, 1)).toBeUndefined();
     expect(normalizeTemperature(-0.1)).toBeUndefined();
     expect(normalizeTemperature(2.1)).toBeUndefined();
     expect(normalizeTemperature(Number.NaN)).toBeUndefined();

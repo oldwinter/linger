@@ -14,15 +14,15 @@ const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 
 const FIXED_TEMPERATURE_MODEL_RE =
-  /(?:^|[/:])(?:o1|o3|o4|gpt-5|deepseek-reasoner|gemini-2\.0-flash-thinking|claude-opus-4[-_.]7|claude-opus-4[-_.]8|claude-opus-5|claude-5)(?:[-_.\s:]|$)/iu;
+  /(?:^|[/:])(?:o1|o3|o4|gpt-5|deepseek-reasoner|deepseek-v3-thinking|gemini-2\.0-flash-thinking|claude-3[-_.]7-sonnet|claude-(?:sonnet|opus|haiku)-4|claude-5)(?:[-_.\s:]|$)/iu;
 
 const CLAUDE_MODEL_RE = /(?:^|[/:])claude(?:[-_.\s:]|$)/iu;
 
-const HYBRID_THINKING_CLAUDE_RE =
-  /(?:^|[/:])(?:claude-3[-_.]7-sonnet|claude-sonnet-4(?:[-_.](?:0|5|6))?|claude-haiku-4[-_.]5|claude-opus-4(?:[-_.](?:0|1|5|6))?)(?:[-_.\s:]|$)/iu;
-
-function isClaudeThinkingEnabled(payload, payloadModel) {
+function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
   if (!CLAUDE_MODEL_RE.test(payloadModel)) return false;
+  if (typeof requestedTemp === "number" && requestedTemp > 1.0) {
+    return true;
+  }
   const thinkingType =
     payload.thinking && typeof payload.thinking === "object"
       ? String(payload.thinking.type ?? "").toLowerCase()
@@ -38,13 +38,6 @@ function isClaudeThinkingEnabled(payload, payloadModel) {
       ? payload.reasoning_effort.trim().toLowerCase()
       : "";
   if (effort && effort !== "none" && effort !== "off") {
-    return true;
-  }
-  if (
-    HYBRID_THINKING_CLAUDE_RE.test(payloadModel) &&
-    disableThinking !== true &&
-    thinkingType !== "disabled"
-  ) {
     return true;
   }
   return false;
@@ -66,7 +59,7 @@ export default function registerStructuredOutputExtension(pi) {
       typeof event.payload.model === "string" ? event.payload.model : "";
     const temperatureBlocked =
       FIXED_TEMPERATURE_MODEL_RE.test(payloadModel) ||
-      isClaudeThinkingEnabled(event.payload, payloadModel);
+      isClaudeTemperatureBlocked(event.payload, payloadModel, temperature);
     const allowTemperature =
       typeof temperature === "number" &&
       Number.isFinite(temperature) &&

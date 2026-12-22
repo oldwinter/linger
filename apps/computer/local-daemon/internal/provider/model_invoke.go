@@ -174,6 +174,10 @@ type ModelInvokeRequest struct {
 	// "omlx", "mlx", or "llama.cpp") resolved from the local model catalog for
 	// telemetry and cache-isolation hooks.
 	LocalEngine string
+	// LocalOnly enforces that Pi model invocations target an explicitly bound
+	// managed local model (never empty/default or BYOK), decoupled from
+	// LocalEngine so PolyStrata BYOK endpoints work normally when LocalOnly=false.
+	LocalOnly bool
 	// Environment carries per-call overrides (for example PI_CODING_AGENT_DIR
 	// injected after waking a standby local model).
 	Environment map[string]string

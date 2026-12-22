@@ -986,8 +986,8 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 			target.activeSource = engineAuthSourceIndex
 			target.activeKeyPath = target.apiKeyFile
 		}
-		if target.skipReason == "" && stateDir != "" {
-			if _, fallbackKey, fallbackPath := lookupEndpointBoundDeployAuthWithPath(stateDir, rec.ID, rec.BaseURL); fallbackKey != "" {
+		if target.skipReason == "" && target.baseURL != "" && stateDir != "" {
+			if _, fallbackKey, fallbackPath := lookupEndpointBoundDeployAuthWithPath(stateDir, rec.ID, target.baseURL); fallbackKey != "" {
 				target.deployKey = fallbackKey
 				target.deployKeyFile = fallbackPath
 				if target.apiKey == "" {
@@ -1022,6 +1022,24 @@ func buildEngineTelemetryTarget(id, engine, pool, basis, baseURL, healthURL, slo
 		}
 		baseHost = parsed.Host
 		target.baseURL = parsed.Scheme + "://" + parsed.Host + strings.TrimSuffix(parsed.Path, "/v1")
+	} else {
+		// When base_url is omitted, anchor to a single loopback host from the
+		// first explicit absolute URL so health/slots/metrics cannot span
+		// different loopback ports under one shared credential.
+		for _, candidate := range []string{healthURL, slots, metrics} {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" || !strings.Contains(trimmed, "://") {
+				continue
+			}
+			parsed, ok := parseLoopbackHTTPURL(trimmed, true)
+			if !ok {
+				target.skipReason = "non_loopback"
+				return target
+			}
+			baseHost = parsed.Host
+			target.baseURL = parsed.Scheme + "://" + parsed.Host
+			break
+		}
 	}
 	if health := strings.TrimSpace(healthURL); health != "" {
 		if !loopbackSameHost(health, baseHost) {
@@ -1065,19 +1083,19 @@ func buildEngineTelemetryTarget(id, engine, pool, basis, baseURL, healthURL, slo
 			target.basis = EngineTelemetryBasisDerivedLlama
 		}
 	}
-	if strings.TrimSpace(keyFile) != "" {
+	if target.skipReason == "" && target.baseURL != "" && strings.TrimSpace(keyFile) != "" {
 		target.apiKey = readTelemetryAPIKey(keyFile)
 	}
 	return target
 }
 
 func loopbackSameHost(raw, baseHost string) bool {
+	if strings.TrimSpace(baseHost) == "" {
+		return false
+	}
 	parsed, ok := parseLoopbackHTTPURL(raw, true)
 	if !ok {
 		return false
-	}
-	if baseHost == "" {
-		return true
 	}
 	return strings.EqualFold(parsed.Host, baseHost)
 }

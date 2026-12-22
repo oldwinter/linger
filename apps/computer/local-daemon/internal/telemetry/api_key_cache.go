@@ -31,6 +31,20 @@ type cachedRuntimeIndexEntry struct {
 	apiKeyFile    string
 }
 
+type loopbackAuthSourceKind string
+
+const (
+	loopbackAuthSourceIndex  loopbackAuthSourceKind = "index"
+	loopbackAuthSourceDeploy loopbackAuthSourceKind = "deploy"
+)
+
+type loopbackAuthSources struct {
+	indexKey      string
+	indexKeyPath  string
+	deployKey     string
+	deployKeyPath string
+}
+
 type cachedAPIKeyFile struct {
 	size    int64
 	modNano int64
@@ -87,10 +101,21 @@ func (k *loopbackAPIKeyCache) invalidate() {
 }
 
 func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
+	sources := k.lookupSources(stateDir, modelID, "", baseURL)
+	if sources.indexKey != "" {
+		return sources.indexKey
+	}
+	return sources.deployKey
+}
+
+func (k *loopbackAPIKeyCache) lookupSources(stateDir, modelID, piModel, baseURL string) loopbackAuthSources {
 	if stateDir == "" {
-		return ""
+		return loopbackAuthSources{}
 	}
 	normalizedTarget := normalizeLoopbackKeyURL(baseURL)
+	if normalizedTarget == "" {
+		return loopbackAuthSources{}
+	}
 
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -105,9 +130,8 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		clear(k.keys)
 	}
 
-	if key := k.lookupRuntimeIndexLocked(stateDir, modelID, normalizedTarget); key != "" {
-		return key
-	}
+	var sources loopbackAuthSources
+	sources.indexKey, sources.indexKeyPath = k.lookupRuntimeIndexLocked(stateDir, modelID, piModel, normalizedTarget)
 
 	modelsDir := filepath.Join(stateDir, "library", "models")
 	dirInfo, err := os.Stat(modelsDir)
@@ -117,7 +141,7 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 			k.orderedNames = nil
 			clear(k.files)
 		}
-		return ""
+		return sources
 	}
 
 	dirModNano := dirInfo.ModTime().UnixNano()
@@ -125,7 +149,7 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		entries, readErr := os.ReadDir(modelsDir)
 		if readErr != nil {
 			k.dirValid = false
-			return ""
+			return sources
 		}
 		names := make([]string, 0, len(entries))
 		present := make(map[string]struct{}, len(entries))
@@ -157,20 +181,28 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		if !ok || !rec.valid {
 			continue
 		}
-		if !matchesLoopbackKeyTarget(rec.id, rec.piModel, rec.gatewayModel, rec.endpointModel, rec.normalizedURL, modelID, normalizedTarget) {
+		matched := matchesLoopbackKeyTarget(rec.id, rec.piModel, rec.gatewayModel, rec.endpointModel, rec.normalizedURL, modelID, normalizedTarget) ||
+			(piModel != "" && matchesLoopbackKeyTarget(rec.id, rec.piModel, rec.gatewayModel, rec.endpointModel, rec.normalizedURL, piModel, normalizedTarget))
+		if !matched {
 			continue
 		}
 		if rec.deployDir == "" {
 			continue
 		}
-		if key := k.loadKeyFileLocked(filepath.Join(rec.deployDir, "api-key")); key != "" {
-			return key
+		primaryPath := filepath.Clean(filepath.Join(rec.deployDir, "api-key"))
+		if key := k.loadKeyFileLocked(primaryPath); key != "" {
+			sources.deployKey = key
+			sources.deployKeyPath = primaryPath
+			break
 		}
-		if key := k.loadKeyFileLocked(filepath.Join(rec.deployDir, ".pinned-api-key")); key != "" {
-			return key
+		pinnedPath := filepath.Clean(filepath.Join(rec.deployDir, ".pinned-api-key"))
+		if key := k.loadKeyFileLocked(pinnedPath); key != "" {
+			sources.deployKey = key
+			sources.deployKeyPath = pinnedPath
+			break
 		}
 	}
-	return ""
+	return sources
 }
 
 // matchesLoopbackKeyTarget requires BOTH normalized endpoint match AND exact
@@ -198,13 +230,13 @@ func matchesLoopbackKeyTarget(
 	return entryEndpointModel != "" && entryEndpointModel == trimmedModel
 }
 
-func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normalizedTarget string) string {
+func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piModel, normalizedTarget string) (string, string) {
 	indexPath := filepath.Join(stateDir, "runtime-index.json")
 	info, err := os.Lstat(indexPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxDeployFileSize {
 		k.runtimeIndexValid = false
 		k.runtimeIndexModels = nil
-		return ""
+		return "", ""
 	}
 	modNano := info.ModTime().UnixNano()
 	if !k.runtimeIndexValid || k.runtimeIndexSize != info.Size() || k.runtimeIndexMod != modNano {
@@ -212,7 +244,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 		if readErr != nil {
 			k.runtimeIndexValid = false
 			k.runtimeIndexModels = nil
-			return ""
+			return "", ""
 		}
 		var doc struct {
 			Models []struct {
@@ -227,7 +259,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 		if json.Unmarshal(raw, &doc) != nil {
 			k.runtimeIndexValid = false
 			k.runtimeIndexModels = nil
-			return ""
+			return "", ""
 		}
 		entries := make([]cachedRuntimeIndexEntry, 0, len(doc.Models))
 		for _, m := range doc.Models {
@@ -250,14 +282,16 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 		k.runtimeIndexModels = entries
 	}
 	for _, entry := range k.runtimeIndexModels {
-		if !matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, modelID, normalizedTarget) {
+		matched := matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, modelID, normalizedTarget) ||
+			(piModel != "" && matchesLoopbackKeyTarget(entry.id, entry.piModel, entry.gatewayModel, entry.endpointModel, entry.normalizedURL, piModel, normalizedTarget))
+		if !matched {
 			continue
 		}
 		if key := k.loadKeyFileLocked(entry.apiKeyFile); key != "" {
-			return key
+			return key, entry.apiKeyFile
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func (k *loopbackAPIKeyCache) loadDeployFileLocked(modelsDir, name string) (cachedDeployFile, bool) {

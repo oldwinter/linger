@@ -223,3 +223,208 @@ func TestCollectorLlamaScrapeRefreshesRotatedKeyAndBacksOffPersistent401(t *test
 		t.Fatalf("expected successful slot scrape after key rotation, got %+v", snap.Inference)
 	}
 }
+
+func TestCollectorLlamaScrapeAborts401RetryOnKeyPathDrift(t *testing.T) {
+	stateDir := t.TempDir()
+	keyPathOld := filepath.Join(stateDir, "index-key-old")
+	keyPathNew := filepath.Join(stateDir, "index-key-new")
+	if err := os.WriteFile(keyPathOld, []byte("stale-old-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPathNew, []byte("shifted-path-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawShiftedSecret atomic.Bool
+	var srvURL atomic.Value
+	var shifted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer shifted-path-secret" {
+			sawShiftedSecret.Store(true)
+		}
+		if shifted.CompareAndSwap(false, true) {
+			u := srvURL.Load().(string)
+			updatedIndex := fmt.Sprintf(
+				`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"api_key_file":%q}]}`,
+				u+"/v1",
+				keyPathNew,
+			)
+			_ = os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(updatedIndex), 0o600)
+			future := time.Now().Add(3 * time.Second)
+			_ = os.Chtimes(filepath.Join(stateDir, "runtime-index.json"), future, future)
+		}
+		http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	srvURL.Store(server.URL)
+
+	initialIndex := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"api_key_file":%q}]}`,
+		server.URL+"/v1",
+		keyPathOld,
+	)
+	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(initialIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	collector := NewCollector(Options{
+		LocalModelsStateDir: stateDir,
+		Now:                 func() time.Time { return now },
+		SampleCacheTTL:      1 * time.Millisecond,
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			conc := uint64(2)
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:            "spark-4b",
+						Name:          "Spark 4B",
+						Engine:        "llama.cpp",
+						State:         "loaded",
+						ContextTokens: 4096,
+						Concurrency:   &conc,
+						Endpoint:      &wire.LocalModelEndpoint{BaseURL: server.URL + "/v1"},
+					},
+				},
+			}
+		},
+	})
+	defer func() { _ = collector.Close() }()
+
+	_, _ = collector.Sample(context.Background())
+	if sawShiftedSecret.Load() {
+		t.Fatal("collector retried 401 scrape using a key from a shifted api_key_file path")
+	}
+}
+
+func TestCollectorLlamaDualSourceBackoffAndDeployOnlyRotation(t *testing.T) {
+	stateDir := t.TempDir()
+	modelsDir := filepath.Join(stateDir, "library", "models")
+	deployDir := filepath.Join(stateDir, "deploy", "spark")
+	if err := os.MkdirAll(modelsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(deployDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	indexKeyPath := filepath.Join(stateDir, "index-key")
+	deployKeyPath := filepath.Join(deployDir, "api-key")
+	if err := os.WriteFile(indexKeyPath, []byte("stale-key-A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deployKeyPath, []byte("stale-key-B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	var staleIndexHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Authorization") == "Bearer stale-key-A" {
+			staleIndexHits.Add(1)
+		}
+		if r.Header.Get("Authorization") != "Bearer valid-deploy-C" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte("llamacpp:requests_processing 0\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":0,"is_processing":false,"n_ctx":4096}]`))
+	}))
+	defer server.Close()
+
+	modelJSON := fmt.Sprintf(`{"id":"spark-4b","plan":{"endpoint":{"base_url":%q},"service":{"deploy_dir":%q}}}`, server.URL+"/v1", deployDir)
+	if err := os.WriteFile(filepath.Join(modelsDir, "spark-4b.json"), []byte(modelJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	indexJSON := fmt.Sprintf(`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"api_key_file":%q}]}`, server.URL+"/v1", indexKeyPath)
+	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(indexJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	collector := NewCollector(Options{
+		LocalModelsStateDir: stateDir,
+		Now:                 func() time.Time { return now },
+		SampleCacheTTL:      1 * time.Millisecond,
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			conc := uint64(2)
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:            "spark-4b",
+						Name:          "Spark 4B",
+						Engine:        "llama.cpp",
+						State:         "loaded",
+						ContextTokens: 4096,
+						Concurrency:   &conc,
+						Endpoint:      &wire.LocalModelEndpoint{BaseURL: server.URL + "/v1"},
+					},
+				},
+			}
+		},
+	})
+	defer func() { _ = collector.Close() }()
+
+	// Round 1 fails 401 on stale-key-A, retries deploy stale-key-B (also 401),
+	// and records BOTH sources in backoff.
+	_, _ = collector.Sample(context.Background())
+	hitsAfterRound1 := hits.Load()
+	if hitsAfterRound1 != 4 {
+		t.Fatalf("round 1 hits = %d, want 4 (initial 2 + deploy retry 2)", hitsAfterRound1)
+	}
+
+	// Round 2 (5s later): BOTH stale-key-A and stale-key-B remain backed off -> 0 new hits!
+	now = now.Add(5 * time.Second)
+	_, _ = collector.Sample(context.Background())
+	if hits.Load() != hitsAfterRound1 {
+		t.Fatalf("round 2 broke dual-source backoff: extra hits=%d", hits.Load()-hitsAfterRound1)
+	}
+
+	// Rotate ONLY deploy/api-key to valid-deploy-C while leaving index-key stale at stale-key-A.
+	if err := os.WriteFile(deployKeyPath, []byte("valid-deploy-C\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(4 * time.Second)
+	if err := os.Chtimes(deployKeyPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 3 lifts backoff immediately and succeeds with deploy key (2 hits, 0 stale-key-A hits).
+	staleBeforeRound3 := staleIndexHits.Load()
+	now = now.Add(5 * time.Second)
+	snap3, err := collector.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("round 3 error: %v", err)
+	}
+	if len(snap3.Inference.Slots) != 1 {
+		t.Fatalf("round 3 expected successful slot scrape on deploy-only rotation, got %+v", snap3.Inference)
+	}
+	if hits.Load() != hitsAfterRound1+2 {
+		t.Fatalf("round 3 hits = %d, want %d", hits.Load(), hitsAfterRound1+2)
+	}
+	if staleIndexHits.Load() != staleBeforeRound3 {
+		t.Fatalf("round 3 unexpectedly hit stale index key before rotated deploy key")
+	}
+
+	// Round 4 reuses remembered preferred deploy source directly (2 hits, zero 401s on stale-key-A).
+	hitsAfterRound3 := hits.Load()
+	now = now.Add(5 * time.Second)
+	snap4, err := collector.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("round 4 error: %v", err)
+	}
+	if len(snap4.Inference.Slots) != 1 {
+		t.Fatalf("round 4 expected preferred deploy source success, got %+v", snap4.Inference)
+	}
+	if hits.Load() != hitsAfterRound3+2 {
+		t.Fatalf("round 4 hits = %d, want %d (preferred deploy source without retrying stale index)", hits.Load(), hitsAfterRound3+2)
+	}
+	if staleIndexHits.Load() != staleBeforeRound3 {
+		t.Fatalf("round 4 unexpectedly retried stale index key instead of preferred deploy source")
+	}
+}

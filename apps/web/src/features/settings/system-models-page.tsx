@@ -599,10 +599,15 @@ function WorkloadRouteCard({
     workloadKind: item.workload_kind,
   });
 
-  const draftTemperatureResolution = resolveEffectiveTemperature({
-    configuredTemperature: draftCapabilities.supportsTemperature
+  const effectiveCustomTemperature =
+    draftCapabilities.supportsTemperature &&
+    draft.customTemperature !== null &&
+    draft.customTemperature <= draftCapabilities.maxTemperature
       ? draft.customTemperature
-      : null,
+      : null;
+
+  const draftTemperatureResolution = resolveEffectiveTemperature({
+    configuredTemperature: effectiveCustomTemperature,
     modelId: draftModelId,
     modelLabel: draftCapabilities.isLocalModel
       ? selectedModelMeta?.label
@@ -630,9 +635,13 @@ function WorkloadRouteCard({
     workloadKind: item.workload_kind,
   });
   const activeTemperatureResolution = resolveEffectiveTemperature({
-    configuredTemperature: activeCapabilities.supportsTemperature
-      ? item.effective?.runtime_temperature
-      : null,
+    configuredTemperature:
+      activeCapabilities.supportsTemperature &&
+      item.effective?.runtime_temperature !== undefined &&
+      item.effective?.runtime_temperature !== null &&
+      item.effective.runtime_temperature <= activeCapabilities.maxTemperature
+        ? item.effective.runtime_temperature
+        : null,
     modelId: activeEffectiveModelId,
     modelLabel: activeCapabilities.isLocalModel
       ? activeEffectiveModelMeta?.label
@@ -651,9 +660,7 @@ function WorkloadRouteCard({
   const dirty = isDraftDirty(item, {
     ...draft,
     computerId: effectiveComputerId,
-    customTemperature: draftCapabilities.supportsTemperature
-      ? draft.customTemperature
-      : null,
+    customTemperature: effectiveCustomTemperature,
     effort: effectiveDraftEffort,
   });
   const canSaveCustom = Boolean(effectiveComputerId && draft.runtimeType);
@@ -746,9 +753,8 @@ function WorkloadRouteCard({
                 effectiveDraftEffort as TeamHubSystemModelReasoningEffort,
             }
           : {}),
-        ...(draftCapabilities.supportsTemperature &&
-        draft.customTemperature !== null
-          ? { runtime_temperature: draft.customTemperature }
+        ...(effectiveCustomTemperature !== null
+          ? { runtime_temperature: effectiveCustomTemperature }
           : {}),
       });
     } finally {
@@ -1032,11 +1038,14 @@ function WorkloadRouteCard({
                 className="h-2 min-w-36 flex-1 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={busy || !draftCapabilities.supportsTemperature}
                 id={temperatureSliderId}
-                max={2}
+                max={draftCapabilities.maxTemperature}
                 min={0}
                 onChange={(event) => {
                   const parsed = Number.parseFloat(event.target.value);
-                  const normalized = normalizeTemperature(parsed);
+                  const normalized = normalizeTemperature(
+                    parsed,
+                    draftCapabilities.maxTemperature,
+                  );
                   if (normalized === undefined) return;
                   setDraft((previous) => ({
                     ...previous,
@@ -1055,7 +1064,7 @@ function WorkloadRouteCard({
                 data-testid="workload-temperature-input"
                 disabled={busy || !draftCapabilities.supportsTemperature}
                 id={temperatureInputId}
-                max={2}
+                max={draftCapabilities.maxTemperature}
                 min={0}
                 onChange={(event) => {
                   const raw = event.target.value.trim();
@@ -1067,7 +1076,10 @@ function WorkloadRouteCard({
                     return;
                   }
                   const parsed = Number.parseFloat(raw);
-                  const normalized = normalizeTemperature(parsed);
+                  const normalized = normalizeTemperature(
+                    parsed,
+                    draftCapabilities.maxTemperature,
+                  );
                   if (normalized === undefined) return;
                   setDraft((previous) => ({
                     ...previous,
