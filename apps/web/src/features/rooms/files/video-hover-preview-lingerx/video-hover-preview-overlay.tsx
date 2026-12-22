@@ -1,5 +1,11 @@
 import { VolumeMute01Icon } from "@hugeicons/core-free-icons";
-import type { KeyboardEvent, MouseEvent, PointerEvent, RefObject } from "react";
+import type {
+  FocusEvent,
+  KeyboardEvent,
+  MouseEvent,
+  PointerEvent,
+  RefObject,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -19,7 +25,7 @@ export interface VideoHoverPreviewOverlayProps {
   readonly filename: string;
   readonly isScrubbing: boolean;
   readonly onActivateFullPlayback: () => void;
-  readonly onScrubBlur?: () => void;
+  readonly onScrubBlur?: (event: FocusEvent<HTMLDivElement>) => void;
   readonly onScrubClick: (event: MouseEvent<HTMLDivElement>) => void;
   readonly onScrubKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   readonly onScrubKeyUp?: (event: KeyboardEvent<HTMLDivElement>) => void;

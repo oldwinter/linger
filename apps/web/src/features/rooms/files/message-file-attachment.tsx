@@ -252,7 +252,7 @@ function MessageVideo({
   async function handleAnnotateFrame() {
     if (!mediaAnnotation?.canAnnotate || !url) return;
     setAnnotateError(false);
-    hoverPreview.cancelPreview({ pauseVideo: false, resetTime: false });
+    const finishFrameCapture = hoverPreview.beginFrameCapture();
     const videoEl = videoRef.current;
     videoEl?.pause();
     const currentTime =
@@ -261,6 +261,7 @@ function MessageVideo({
       videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
 
     if (!videoEl) {
+      finishFrameCapture();
       mediaAnnotation.openVideoAnnotation({
         durationSec: duration,
         filename,
@@ -276,6 +277,7 @@ function MessageVideo({
           import("../media-annotation-lingerx/media-annotation-video-capture"),
       );
       const captured = captureVideoElementFrame(videoEl);
+      finishFrameCapture();
       if (captured.ok) {
         mediaAnnotation.openVideoAnnotation({
           durationSec: duration,
@@ -296,6 +298,7 @@ function MessageVideo({
         videoUrl: url,
       });
     } catch {
+      finishFrameCapture();
       // Surface an independent inline alert without relying on another lazy
       // module chunk that may fail under the same offline/load condition.
       setAnnotateError(true);
@@ -306,6 +309,7 @@ function MessageVideo({
   return (
     <div
       className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black"
+      onPointerEnter={hoverPreview.handleCardPointerEnter}
       onPointerLeave={hoverPreview.handleCardPointerLeave}
       ref={cardRef}
     >
@@ -315,6 +319,7 @@ function MessageVideo({
         onPointerDown={hoverPreview.handleStagePointerDown}
         onPointerEnter={hoverPreview.handleStagePointerEnter}
         onPointerLeave={hoverPreview.handleStagePointerLeave}
+        onPointerMove={hoverPreview.handleStagePointerMove}
         ref={stageRef}
       >
         {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
@@ -330,7 +335,11 @@ function MessageVideo({
           onLoadedMetadata={hoverPreview.handleLoadedMetadata}
           onPause={hoverPreview.handleVideoPause}
           onPlay={hoverPreview.handleVideoPlay}
+          onRateChange={hoverPreview.handleVideoRateChange}
+          onSeeked={hoverPreview.handleVideoSeeked}
+          onSeeking={hoverPreview.handleVideoSeeking}
           onTimeUpdate={hoverPreview.handleTimeUpdate}
+          onVolumeChange={hoverPreview.handleVideoVolumeChange}
           playsInline
           preload="metadata"
           ref={videoRef}
