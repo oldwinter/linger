@@ -766,6 +766,40 @@ function computeSegmentMatchPlan(
       effectiveCursorBase = snapshotCursor(partial.cursor);
     }
 
+    const parentFenceCursor = snapshotCursor(parentCursor);
+    const parentFenceIndent = parentBlank
+      ? 0
+      : consumeWhitespaceCols(line, parentFenceCursor);
+    const parentContentStart = parentFenceCursor.idx;
+    const parentContentOffset = sourceLine.start + parentContentStart;
+    const insideBlockCode = isLineInsideBlockCode(
+      sourceLine.start,
+      parentContentOffset,
+      sourceLine.end,
+      parentBlank,
+      blockRanges,
+    );
+
+    // Round-13 P1-1: release a pending parent opener at a hard Markdown
+    // block boundary (heading, thematic break, setext underline, or a
+    // list/quote after a blank line) before opening child containers on
+    // that line. Such a boundary invalidates any later pair for the
+    // pending opener in the DP (hasBlockBreak), so following lines such
+    // as a real `- $$` list item must not be suppressed as math content.
+    if (
+      pendingParentFence !== null &&
+      !insideBlockCode &&
+      !parentBlank &&
+      isNonCodeBlockBreakLine(
+        line.slice(parentContentStart),
+        parentFenceIndent,
+        prevLineWasBlank,
+        prevLineWasNonCodeNonBlank,
+      )
+    ) {
+      pendingParentFence = null;
+    }
+
     // While a parent-container `$$` opener is pending its matching closer,
     // arithmetic lines such as `- y` are math content, not a new child list
     // container that could steal the parent closing fence (0..3 indent).
@@ -784,20 +818,6 @@ function computeSegmentMatchPlan(
       );
     }
     extraFrames = effectiveExtra;
-
-    const parentFenceCursor = snapshotCursor(parentCursor);
-    const parentFenceIndent = parentBlank
-      ? 0
-      : consumeWhitespaceCols(line, parentFenceCursor);
-    const parentContentStart = parentFenceCursor.idx;
-    const parentContentOffset = sourceLine.start + parentContentStart;
-    const insideBlockCode = isLineInsideBlockCode(
-      sourceLine.start,
-      parentContentOffset,
-      sourceLine.end,
-      parentBlank,
-      blockRanges,
-    );
 
     const effectiveFenceCursor = snapshotCursor(effectiveCursorBase);
     const effectiveBlank = isRemainingBlank(line, effectiveFenceCursor);
@@ -878,6 +898,8 @@ function computeSegmentMatchPlan(
             const pending: FenceLineEntry = pendingParentFence;
             const pairHasNonSpace: boolean =
               fenceEntry.nonSpaceBefore - pending.nonSpaceAfter > 0;
+            const pairHasBlank: boolean =
+              fenceEntry.nonCodeBlankBefore - pending.nonCodeBlankAfter > 0;
             const pairHasBlockBreak: boolean =
               fenceEntry.blockBreakBefore - pending.blockBreakAfter > 0;
             const pairIntersectsProtected: boolean = rangeIntersectsRanges(
@@ -885,10 +907,34 @@ function computeSegmentMatchPlan(
               fenceEntry.lineEnd,
               protectedRanges,
             );
-            pendingParentFence =
-              pairHasNonSpace && !pairIntersectsProtected && !pairHasBlockBreak
-                ? null
-                : fenceEntry;
+            if (
+              pairHasNonSpace &&
+              !pairIntersectsProtected &&
+              !pairHasBlockBreak
+            ) {
+              pendingParentFence = null;
+            } else {
+              // Round-13 P1-1: a hard-rejected candidate pair (the exact
+              // DP hard-taint conditions) clears pending instead of
+              // storing the rejected closer as a pending opener.
+              let hardRejected = false;
+              if (pairIntersectsProtected) {
+                const crossedBlockCode: boolean = rangeIntersectsBlockCode(
+                  pending.startOffset,
+                  fenceEntry.startOffset,
+                  blockRanges,
+                );
+                hardRejected =
+                  !pairHasBlockBreak && !pairHasBlank && !crossedBlockCode;
+              } else if (
+                !pairHasNonSpace &&
+                !pairHasBlockBreak &&
+                !pairHasBlank
+              ) {
+                hardRejected = true;
+              }
+              pendingParentFence = hardRejected ? null : fenceEntry;
+            }
           } else {
             pendingParentFence = fenceEntry;
           }
@@ -1173,50 +1219,65 @@ function resolveMatchedClosingMathFence(
   // root keep their `[quote]` identity.
   if (parsedPrefix.blockquoteSpaces.length > 0) {
     const parsedFrames = parsedPrefix.frames;
-    const insertByQIndex = new Map<number, number>();
-    for (const record of parsedPrefix.blockquoteSpaces) {
-      if (record.spaces >= 1 && record.spaces <= 3) {
-        insertByQIndex.set(record.qIndex, record.spaces);
-      }
-    }
-    const buildInsertCandidate = (onlyQIndex?: number): ContainerFrame[] => {
+    const insertRecords = parsedPrefix.blockquoteSpaces.filter(
+      (record) => record.spaces >= 1 && record.spaces <= 3,
+    );
+    const buildInsertCandidate = (
+      widthByQIndex: ReadonlyMap<number, number>,
+    ): ContainerFrame[] => {
       const candidate: ContainerFrame[] = [];
       parsedFrames.forEach((frame, frameIndex) => {
-        const spaces = insertByQIndex.get(frameIndex);
-        if (
-          spaces !== undefined &&
-          (onlyQIndex === undefined || onlyQIndex === frameIndex)
-        ) {
-          candidate.push({ indent: spaces, kind: "list" });
+        const width = widthByQIndex.get(frameIndex);
+        if (width !== undefined) {
+          candidate.push({ indent: width, kind: "list" });
         }
         candidate.push(frame);
       });
       return candidate;
     };
     let accepted: readonly ContainerFrame[] | null = null;
-    if (insertByQIndex.size > 0) {
-      const allCandidate = buildInsertCandidate();
-      if (
-        segmentStartsWithListOpenerForFrames(
-          context,
-          allCandidate,
-          openLineStart,
-        )
-      ) {
-        accepted = allCandidate;
-      } else {
-        for (const qIndex of insertByQIndex.keys()) {
-          const singleCandidate = buildInsertCandidate(qIndex);
-          if (
-            segmentStartsWithListOpenerForFrames(
-              context,
-              singleCandidate,
-              openLineStart,
-            )
-          ) {
-            accepted = singleCandidate;
-            break;
-          }
+    if (insertRecords.length > 0) {
+      // Round-13 P1-2: `spaces` before `>` may be list width plus 0..3
+      // optional blockquote indent (e.g. 3 spaces = width 2 + 1 optional
+      // in quote3). Test every width in [max(1, spaces-3), spaces]
+      // against the established list-plus-quote segments, preferring
+      // larger widths first to preserve the Round-12 behaviour.
+      const widthsForSpaces = (spaces: number): number[] => {
+        const widths: number[] = [];
+        for (let width = spaces; width >= Math.max(1, spaces - 3); width -= 1) {
+          widths.push(width);
+        }
+        return widths;
+      };
+      const searchWidthCombos = (
+        records: readonly BlockquoteSpaceRecord[],
+        position: number,
+        widthByQIndex: Map<number, number>,
+      ): readonly ContainerFrame[] | null => {
+        if (position >= records.length) {
+          const candidate = buildInsertCandidate(widthByQIndex);
+          return segmentStartsWithListOpenerForFrames(
+            context,
+            candidate,
+            openLineStart,
+          )
+            ? candidate
+            : null;
+        }
+        const record = records[position]!;
+        for (const width of widthsForSpaces(record.spaces)) {
+          widthByQIndex.set(record.qIndex, width);
+          const found = searchWidthCombos(records, position + 1, widthByQIndex);
+          if (found !== null) return found;
+        }
+        widthByQIndex.delete(record.qIndex);
+        return null;
+      };
+      accepted = searchWidthCombos(insertRecords, 0, new Map<number, number>());
+      if (accepted === null) {
+        for (const record of insertRecords) {
+          accepted = searchWidthCombos([record], 0, new Map<number, number>());
+          if (accepted !== null) break;
         }
       }
     }

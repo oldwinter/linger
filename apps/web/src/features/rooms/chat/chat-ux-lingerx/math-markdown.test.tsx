@@ -1528,4 +1528,101 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       preserved.unmount();
     }
   });
+
+  it.each([
+    {
+      body: [
+        "$$",
+        "see `$?`",
+        "$$",
+        "",
+        "- $$",
+        "  a",
+        "  $$",
+        "",
+        "Result",
+        "$$",
+        "b",
+        "",
+        "c",
+        "$$",
+      ].join("\n"),
+      name: "rejectedList",
+      tex: ["a", "b\n\nc"],
+    },
+    {
+      body: [
+        "$$",
+        "`x`",
+        "$$",
+        "",
+        "- $$",
+        "  a",
+        "  $$",
+        "Result",
+        "$$",
+        "b",
+        "$$",
+      ].join("\n"),
+      name: "inline-nonblank",
+      tex: ["a", "b"],
+    },
+    {
+      body: ["$$", "see `$?`", "$$", "Result", "$$", "x", "- y", "  $$"].join(
+        "\n",
+      ),
+      name: "rejectedone",
+      tex: ["x\n- y"],
+    },
+    {
+      body: [
+        "$$",
+        "see `$?`",
+        "$$",
+        "Result",
+        "$$",
+        "x",
+        "- y",
+        "  $$",
+        "Result",
+        "$$",
+        "z",
+        "$$",
+      ].join("\n"),
+      name: "rejectedtwo",
+      tex: ["x\n- y", "z"],
+    },
+    {
+      body: [
+        "- > $$",
+        "   > a",
+        "   > $$",
+        "   > $$",
+        "   > b",
+        "   > $$",
+      ].join("\n"),
+      name: "quote3",
+      tex: ["a", "b"],
+    },
+  ])(
+    "renders $name display math without errors (Round-13)",
+    async ({ body, tex }) => {
+      const { container } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(
+          tex.length,
+        ),
+      );
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(tex);
+    },
+  );
 });
