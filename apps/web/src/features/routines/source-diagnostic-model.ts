@@ -107,7 +107,27 @@ const STATUS_CODE_RIGHT = "(?![\\dA-Za-z_]|[.,]\\d)";
 const HYPHENATED_NON_PREFIX_RE = /\bnon-[A-Za-z0-9_-]+\b/giu;
 const NEGATION_LEAD_RE =
   /\b(?:no|not|without|never|neither|nor|zero|wasn't|weren't|didn't|isn't|aren't|haven't|hasn't)\b/giu;
-const POSITIVE_AUTH_NEGATION_FOLLOW_RE = /^ (?:authorized|authenticated)\b/iu;
+
+// Idiomatic positive missing/unauthenticated error phrases ("no healthy upstream",
+// "No valid token", "not logged in") describe real failures rather than negating
+// an error; exempt them from negation stripping and classify them directly so
+// conflicting follow-up statuses (e.g. "No valid token: HTTP 503") still resolve
+// honestly to "unknown".
+const POSITIVE_NO_ERROR_LOOKAHEAD =
+  "(?! (?:error|errors|failure|failures|issue|issues|problem|problems|warning|warnings|exception|exceptions)\\b)";
+const POSITIVE_NO_AUTH_PHRASE = `(?:valid (?:(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-])?(?:tokens?|credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))|(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-]tokens?|(?:oauth |auth(?:entication)? )?credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))\\b${POSITIVE_NO_ERROR_LOOKAHEAD}`;
+const POSITIVE_NO_TRANSIENT_PHRASE = `(?:(?:healthy|available) (?:upstreams?|backends?|hosts?|servers?|endpoints?)|(?:upstreams?|backends?) available|route to host|such host)\\b${POSITIVE_NO_ERROR_LOOKAHEAD}`;
+const POSITIVE_NOT_AUTH_PHRASE =
+  "(?:authorized|authenticated|logged in|signed in)\\b";
+
+const POSITIVE_NO_FOLLOW_RE = new RegExp(
+  `^ (?:${POSITIVE_NO_AUTH_PHRASE}|${POSITIVE_NO_TRANSIENT_PHRASE})`,
+  "iu",
+);
+const POSITIVE_NOT_FOLLOW_RE = new RegExp(
+  `^ ${POSITIVE_NOT_AUTH_PHRASE}`,
+  "iu",
+);
 
 const AUTH_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   new RegExp(
@@ -127,7 +147,8 @@ const AUTH_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /\b(?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)(?: *[:=] *| )(?:has )?(?:expired|revoked|invalid|missing|rejected|denied)\b/iu,
   /\b(?:expired|revoked|invalid|missing) (?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)\b/iu,
   /\bbad credentials\b/iu,
-  /\bnot (?:authorized|authenticated)\b/iu,
+  new RegExp(`\\bnot ${POSITIVE_NOT_AUTH_PHRASE}`, "iu"),
+  new RegExp(`\\bno ${POSITIVE_NO_AUTH_PHRASE}`, "iu"),
   /\brequires? (?:re-?auth(?:orization|entication)?|authentication)\b/iu,
   /\b(?:connection|channel) status is (?:expired|revoked|unauthorized|needs_reauth)\b/iu,
 ];
@@ -153,6 +174,7 @@ const TRANSIENT_SERVICE_PATTERNS: readonly RegExp[] = [
   /\b(?:outbound_circuit_open|circuit_open|circuit_breaker_open|service_unavailable|temporarily_unavailable|upstream_unavailable|provider_unavailable|bad_gateway|gateway_timeout|internal_server_error|upstream_error|upstream_5xx|rate_limit|rate_limited|rate_limit_exceeded|too_many_requests|request_timeout|deadline_exceeded|network_error|connection_reset|connection_refused|connection_closed|dns_error|timed_out)\b/iu,
   /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ERR_NETWORK|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT)\b/u,
   /\b(?:circuit (?:breaker )?(?:is )?open|temporarily unavailable|service unavailable|bad gateway|gateway time-?out|internal server error|too many requests|rate limit(?: exceeded)?|timed out|i\/o time-?out|client\.time-?out exceeded|(?:request|connect|connection|read|write|upstream|socket|operation|tls handshake) time-?out|time-?out (?:exceeded|reached|waiting|after|error)|(?:error|failed): ?time-?out|context deadline exceeded|network error|connection (?:reset|refused|closed|aborted)|dns lookup failed|temporary failure in name resolution|unexpected eof|socket hang up)\b/iu,
+  new RegExp(`\\bno ${POSITIVE_NO_TRANSIENT_PHRASE}`, "iu"),
   /^time-?out$/iu,
   /\( ?time-?out ?\)/iu,
 ];
@@ -280,17 +302,12 @@ function isWhitespace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
 }
 
-function isAsciiDigit(ch: string | undefined): boolean {
-  if (!ch) return false;
-  const code = ch.charCodeAt(0);
-  return code >= 0x30 && code <= 0x39;
-}
-
 /**
  * Strips negated clauses (from a standalone negation lead-in word up to the
- * next clause boundary) in one linear pass before running classification rules,
- * preventing downstream patterns from matching inside negated statements such as
- * `"no HTTP 401 Unauthorized encountered"` or `"no timeout occurred"`.
+ * next strong clause boundary) in one linear pass before running classification
+ * rules, preventing downstream patterns from matching inside negated statements
+ * such as `"No HTTP errors (HTTP 500, HTTP 401) encountered"` or `"no timeout
+ * occurred"`.
  */
 function stripNegatedClauses(normalized: string): string {
   const withoutNonPrefix = normalized.replace(HYPHENATED_NON_PREFIX_RE, " ");
@@ -311,11 +328,22 @@ function stripNegatedClauses(normalized: string): string {
     const matchEnd = matchStart + match[0].length;
     const word = match[0].toLowerCase();
 
-    // Preserve positive auth-failure predicates ("not authorized" / "not authenticated")
-    // and inability lead-ins ("could not connect: dial tcp: i/o timeout").
-    if (word === "not") {
-      const isPositiveAuth = POSITIVE_AUTH_NEGATION_FOLLOW_RE.test(
-        withoutNonPrefix.slice(matchEnd, matchEnd + 20),
+    // Preserve idiomatic positive missing/unauthenticated error phrases
+    // ("no healthy upstream", "No valid token", "not logged in") and
+    // inability lead-ins ("could not connect: dial tcp: i/o timeout").
+    if (word === "no") {
+      if (
+        POSITIVE_NO_FOLLOW_RE.test(
+          withoutNonPrefix.slice(matchEnd, matchEnd + 64),
+        )
+      ) {
+        chunks.push(withoutNonPrefix.slice(cursor, matchEnd));
+        cursor = matchEnd;
+        continue;
+      }
+    } else if (word === "not") {
+      const isPositiveAuth = POSITIVE_NOT_FOLLOW_RE.test(
+        withoutNonPrefix.slice(matchEnd, matchEnd + 32),
       );
       const precededByCould =
         matchStart >= 6 &&
@@ -331,8 +359,10 @@ function stripNegatedClauses(normalized: string): string {
 
     chunks.push(withoutNonPrefix.slice(cursor, matchStart), " ");
 
-    // Scan forward monotonically to the next clause boundary without treating
-    // decimal points (401.5) or thousands separators (500,000) as boundaries.
+    // Scan forward monotonically to the next strong clause boundary.
+    // Never terminate inside balanced parentheses or on commas so negated
+    // enumerations ("No HTTP errors (HTTP 500, HTTP 401)", "no HTTP 401
+    // Unauthorized, 403 Forbidden or timeout occurred") are stripped whole.
     let idx = matchEnd;
     let parenDepth = 0;
     while (idx < withoutNonPrefix.length) {
@@ -348,26 +378,21 @@ function stripNegatedClauses(normalized: string): string {
         idx += 1;
         continue;
       }
-      if (
-        ch === ";" ||
-        ch === "\n" ||
-        ch === "\r" ||
-        ch === "\uff0c" ||
-        ch === "\uff1b"
-      ) {
-        break;
-      }
-      if (ch === ",") {
-        const prev = withoutNonPrefix[idx - 1];
-        const next = withoutNonPrefix[idx + 1];
-        if (!(isAsciiDigit(prev) && isAsciiDigit(next))) {
+      if (parenDepth === 0) {
+        if (
+          ch === ";" ||
+          ch === "\uff1b" ||
+          ch === "\n" ||
+          ch === "\r" ||
+          ch === "\u3002"
+        ) {
           break;
         }
-      }
-      if (ch === ".") {
-        const next = withoutNonPrefix[idx + 1];
-        if (next === undefined || isWhitespace(next)) {
-          break;
+        if (ch === ".") {
+          const next = withoutNonPrefix[idx + 1];
+          if (next === undefined || isWhitespace(next)) {
+            break;
+          }
         }
       }
       idx += 1;

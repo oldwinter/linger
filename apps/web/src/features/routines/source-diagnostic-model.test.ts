@@ -33,7 +33,15 @@ describe("source-diagnostic-model", () => {
       "connection status is revoked",
       "insufficient_scope for repository read",
       "not authorized to read repository",
-      "no HTTP 503 error, bad credentials",
+      "not logged in",
+      "not signed in",
+      "No valid token: HTTP 401 Unauthorized",
+      "No valid token found",
+      "No access token",
+      "No auth token",
+      "No credentials configured",
+      "No API key",
+      "no HTTP 503 error; bad credentials",
     ])("classifies explicit auth/credential failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("auth_credential");
     });
@@ -59,10 +67,17 @@ describe("source-diagnostic-model", () => {
       "request timed out after 30s (ETIMEDOUT)",
       "connect ECONNREFUSED 127.0.0.1:443",
       "network error: socket hang up",
+      "no healthy upstream (HTTP 503)",
+      "no healthy upstream",
+      "no available upstream",
+      "no healthy backend",
+      "dial tcp 10.0.0.1:443: connect: no route to host",
+      "lookup api.github.com: no such host",
       "context deadline exceeded",
       "gateway timeout",
       "timeout",
       "(no timeout occurred) HTTP 503 error",
+      "(no HTTP 401, 403 or timeout occurred) HTTP 503 error",
       "no HTTP 401.5 or 500,000 encountered. HTTP 503 error",
     ])("classifies explicit transient service failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("transient_service");
@@ -91,6 +106,15 @@ describe("source-diagnostic-model", () => {
       "status=0.503",
       "status=1,500",
       "no HTTP 401 Unauthorized encountered",
+      // Codex Round 3 counter-examples: parenthesized and comma-separated negated enumerations.
+      "No HTTP errors (HTTP 500, HTTP 401) encountered",
+      "No HTTP errors (HTTP 401, HTTP 500) encountered",
+      "No HTTP errors (HTTP 500; HTTP 401) encountered",
+      "No HTTP errors (e.g. HTTP 500. HTTP 401) encountered",
+      "no HTTP 401 Unauthorized, 403 Forbidden or timeout occurred",
+      "no HTTP 503 error, bad credentials",
+      "no credentials error occurred",
+      "no api key errors",
       "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
@@ -106,6 +130,9 @@ describe("source-diagnostic-model", () => {
       "connected source was removed or disconnected",
       "connection status is error",
       // Conflicting signals must fall back honestly to unknown.
+      "No valid token: HTTP 503",
+      "no healthy upstream (HTTP 401)",
+      "not signed in: HTTP 503 Service Unavailable",
       "HTTP 500 error after HTTP 401",
       "HTTP 503 error: bad credentials",
       "HTTP 401 error, outbound_circuit_open",
@@ -209,6 +236,7 @@ describe("source-diagnostic-model", () => {
         `${"A".repeat(64)}\n`.repeat(320),
         `source "${"x".repeat(20_000)}`,
         `no ${"word ".repeat(4_000)}`,
+        `no (HTTP 500, HTTP 401) ${"word ".repeat(4_000)}`,
       ];
 
       const startMs = performance.now();
@@ -218,6 +246,9 @@ describe("source-diagnostic-model", () => {
         const parsed = parseAutomationSourceDiagnostic(sample);
         expect(parsed.kind).toBe("unknown");
       }
+      expect(
+        parseAutomationSourceDiagnostic("no valid token ".repeat(1_300)).kind,
+      ).toBe("auth_credential");
       const elapsedMs = performance.now() - startMs;
       expect(elapsedMs).toBeLessThan(250);
     });

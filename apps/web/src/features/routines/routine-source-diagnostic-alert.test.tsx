@@ -596,6 +596,97 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-22T01:53:00Z",
       },
+      {
+        id: "rt-neg-paren-500-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Negated Paren 500 401",
+        instruction: "Check negated errors",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:54:00Z",
+        last_fire_detail: "No HTTP errors (HTTP 500, HTTP 401) encountered",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:54:00Z",
+      },
+      {
+        id: "rt-neg-paren-401-500",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Negated Paren 401 500",
+        instruction: "Check negated errors reverse order",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:55:00Z",
+        last_fire_detail: "No HTTP errors (HTTP 401, HTTP 500) encountered",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:55:00Z",
+      },
+      {
+        id: "rt-neg-comma-list",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Negated Comma List",
+        instruction: "Check negated list",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:56:00Z",
+        last_fire_detail:
+          "no HTTP 401 Unauthorized, 403 Forbidden or timeout occurred",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:56:00Z",
+      },
+      {
+        id: "rt-no-healthy-upstream",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Healthy Upstream Watch",
+        instruction: "Watch upstream proxy",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:57:00Z",
+        last_fire_detail: "no healthy upstream (HTTP 503)",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:57:00Z",
+      },
+      {
+        id: "rt-no-valid-token-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Valid Token 401 Watch",
+        instruction: "Watch token auth",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:58:00Z",
+        last_fire_detail: "No valid token: HTTP 401 Unauthorized",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:58:00Z",
+      },
+      {
+        id: "rt-no-valid-token-503",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Valid Token 503 Conflict",
+        instruction: "Watch conflicting token status",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:59:00Z",
+        last_fire_detail: "No valid token: HTTP 503",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:59:00Z",
+      },
     ]);
 
     const countAlert = await screen.findByTestId(
@@ -682,6 +773,92 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     );
     expect(unicodeAlert.textContent).toContain(
       zhDiag.summaryTransientWithSource.replace("{source}", "\u0130stanbul"),
+    );
+
+    const negParen500401Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-neg-paren-500-401",
+    );
+    expect(negParen500401Alert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(negParen500401Alert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(negParen500401Alert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+    expect(negParen500401Alert.textContent).not.toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+
+    const negParen401500Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-neg-paren-401-500",
+    );
+    expect(negParen401500Alert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(negParen401500Alert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(negParen401500Alert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+    expect(negParen401500Alert.textContent).not.toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+
+    const negCommaListAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-neg-comma-list",
+    );
+    expect(negCommaListAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(negCommaListAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(negCommaListAlert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+    expect(negCommaListAlert.textContent).not.toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+
+    const noHealthyUpstreamAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-no-healthy-upstream",
+    );
+    expect(noHealthyUpstreamAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(noHealthyUpstreamAlert.textContent).toContain(
+      zhDiag.categoryTransient,
+    );
+    expect(noHealthyUpstreamAlert.textContent).toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+
+    const noValidToken401Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-no-valid-token-401",
+    );
+    expect(noValidToken401Alert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "auth_credential",
+    );
+    expect(noValidToken401Alert.textContent).toContain(zhDiag.categoryAuth);
+    expect(noValidToken401Alert.textContent).toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+
+    const noValidToken503Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-no-valid-token-503",
+    );
+    expect(noValidToken503Alert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(noValidToken503Alert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(noValidToken503Alert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+    expect(noValidToken503Alert.textContent).not.toContain(
+      zhDiag.summaryTransientGeneric,
     );
   });
 
