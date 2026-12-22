@@ -522,6 +522,7 @@ export function WhoIsAwakePage() {
                                   )}
                                   className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-medium text-app-subtle transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                                   data-testid="runtime-diagnostic-details-toggle"
+                                  data-voice-close={detailsOpen || undefined}
                                   onClick={() =>
                                     setExpandedDiagnosticByActor((current) => {
                                       if (
