@@ -28,11 +28,25 @@ export interface UnsettledFailureClaim {
   aborted?: boolean;
 }
 
+/**
+ * Snapshot of input revision, runtime readiness generation, and wall-clock
+ * cutoff captured at the start of a restore/activation attempt (before any
+ * async authority reads), so concurrent arrivals during blocked reads are
+ * never swept into an exhausted or failed batch.
+ */
+export interface RestoreAttemptObservation {
+  readonly freshInputRevisionAtStart: number;
+  readonly readyWakeGenerationAtStart: number;
+  readonly attemptStartedAtMs: number;
+}
+
 /** Frozen steer group captured once at the start of a failure sweep. */
 export interface FrozenSteerGroup {
   readonly groupId: string;
   readonly isRuntimeResponse: boolean;
   readonly targetRunId?: string;
+  readonly inputIds: readonly string[];
+  readonly createdAtMs?: number;
   readonly messages: readonly Message[];
 }
 
@@ -60,6 +74,7 @@ export interface FrozenFailureBatch {
  */
 export interface InlineFailureSweepSession {
   readonly batch: FrozenFailureBatch;
+  readonly signal: AbortSignal;
   readonly shouldAbort: () => boolean;
   getClaim(): UnsettledFailureClaim | null;
   setClaim(claim: UnsettledFailureClaim | null): void;
@@ -107,7 +122,7 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   persistTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
-    options?: SetTargetResidencyOptions,
+    options?: SetTargetResidencyOptions & { readonly onPersisted?: () => void },
   ): Promise<"updated" | "aborted">;
   releaseIdleContext(
     executor: TExecutor,
@@ -158,6 +173,14 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
     source?: RunWakeSource,
   ): Promise<void>;
   /**
+   * Captures the attempt-start input revision, runtime-ready generation, and
+   * wall-clock cutoff before async activation work starts.
+   */
+  captureAttemptObservation?(
+    ref: ExecutionContextRef,
+    runtime: Readonly<TRuntimeSettings>,
+  ): RestoreAttemptObservation;
+  /**
    * Starts a frozen, registry-tracked inline failure sweep so activation
    * failures (`authentication_required`, `model_not_offered`,
    * `cleanup_unconfirmed`) share batch boundaries and unconfirmed-claim
@@ -166,6 +189,7 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   beginInlineFailureSweep?(
     executor: TExecutor,
     failure: RuntimeExecutionFailure,
+    observedBefore?: RestoreAttemptObservation,
   ): InlineFailureSweepSession;
   /**
    * Requeues any pending unconfirmed failure-sweep claim under its original

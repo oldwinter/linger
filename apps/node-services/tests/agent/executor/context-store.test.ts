@@ -987,6 +987,20 @@ describe("TeamHub Execution Context store", () => {
         }),
       ).resolves.toBe("aborted");
       expect(setContextResidency).toHaveBeenCalledTimes(1);
+
+      // onUpdatedRevision reports the exact write receipt from TeamHub.
+      const observedRevisions: string[] = [];
+      setContextResidency.mockResolvedValueOnce({
+        ...runtimeContext("active"),
+        state_revision: "2",
+      });
+      await expect(
+        store.setTargetResidency(roomRef, "active", {
+          expectedRevision: "1",
+          onUpdatedRevision: (rev) => observedRevisions.push(rev),
+        }),
+      ).resolves.toBe("updated");
+      expect(observedRevisions).toEqual(["2"]);
     } finally {
       await store.close();
     }

@@ -92,7 +92,21 @@ export interface MessageSteer {
   readonly inputId: string;
   readonly inboxId?: string;
   readonly runId?: string;
+  /** TeamHub input sequence (positive decimal string), when provided. */
+  readonly sequence?: string;
+  /** TeamHub input `created_at` (epoch ms), when provided. */
+  readonly createdAtMs?: number;
   readonly message: Message;
+}
+
+export interface FinishLocalRunOptions {
+  /**
+   * Maximum transient failure attempts inside `finishLocalRun`. Omit for
+   * RunLoop's unbounded terminal persistence; failure-sweep and reconciliation
+   * callers pass `1` so transient 503s yield control to the registry's bounded
+   * reconcile budget and never hold per-Context locks indefinitely.
+   */
+  readonly maxTransientAttempts?: number;
 }
 
 export type TrustedNotificationAcceptance =
@@ -143,8 +157,12 @@ export interface ContextRuntimeStatePort {
   claimLocalRun(options?: {
     readonly claimId?: string;
     readonly possiblyCommitted?: boolean;
+    readonly signal?: AbortSignal;
   }): RuntimeStateAwaitable<ClaimedLocalRun | null>;
-  requeueLocalRun(runId: string): RuntimeStateAwaitable<void>;
+  requeueLocalRun(
+    runId: string,
+    signal?: AbortSignal,
+  ): RuntimeStateAwaitable<void>;
   /**
    * Resolves to "upstream_canceled" when TeamHub had already canceled the Run
    * for a reason and kept that terminal instead of this one.
@@ -154,6 +172,7 @@ export interface ContextRuntimeStatePort {
     terminal: LocalRunTerminal,
     session?: ProviderRuntimeSession,
     stopSignal?: AbortSignal,
+    options?: FinishLocalRunOptions,
   ): RuntimeStateAwaitable<"upstream_canceled" | void>;
   /** Resolve only a confirmed upstream cancellation of this revoked execution. */
   reconcileRevokedLocalRun?(
@@ -164,7 +183,7 @@ export interface ContextRuntimeStatePort {
     { type: "canceled" }
   > | null>;
   /** Re-read queued Local Runs after MCP resolve can make a Document Run claimable. */
-  refreshWorkState?(): RuntimeStateAwaitable<void>;
+  refreshWorkState?(signal?: AbortSignal): RuntimeStateAwaitable<void>;
   /** Message steers the last work-state read listed, each handed out once. */
   takeMessageSteers?(): readonly MessageSteer[];
   /** Read-only view of message steers from the last work-state read without marking them taken. */
@@ -172,7 +191,10 @@ export interface ContextRuntimeStatePort {
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
   cancelLocalRun(runId: string): RuntimeStateAwaitable<RunCancellationStatus>;
-  getLocalRun(runId: string): RuntimeStateAwaitable<LocalRun | null>;
+  getLocalRun(
+    runId: string,
+    signal?: AbortSignal,
+  ): RuntimeStateAwaitable<LocalRun | null>;
   /**
    * Reports whether TeamHub persisted a visible reply for the Run, so an
    * apparent missing reply from activity classification can be confirmed
@@ -186,12 +208,14 @@ export interface ContextRuntimeStatePort {
   enqueueSteer(
     groupId: string,
     messages: NonEmptyReadonlyArray<Message>,
+    signal?: AbortSignal,
   ): RuntimeStateAwaitable<string>;
   assignSteerRun(groupId: string, runId: string): RuntimeStateAwaitable<void>;
   completeSteer(
     groupId: string,
     runId: string,
     outcome: "applied" | "uncertain",
+    signal?: AbortSignal,
   ): RuntimeStateAwaitable<void>;
   hasQueuedRuns(): boolean;
   hasPendingWork(): boolean;
@@ -603,6 +627,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async claimLocalRun(options?: {
     readonly claimId?: string;
     readonly possiblyCommitted?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<ClaimedLocalRun | null> {
     this.#assertOpen();
     this.#nextQueuedRun = null;
@@ -622,12 +647,16 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#unconfirmedClaim = activeClaim;
     const revisionAdvanced = this.#trackOwnRevisionAdvance?.();
     let result: Awaited<ReturnType<TeamHubRuntimeStateClient["claimRun"]>>;
+    const claimBody = {
+      context_key: this.#contextKey,
+      epoch: this.#epoch,
+      claim_id: activeClaim.claimId,
+    };
     try {
-      result = await this.#client.claimRun({
-        context_key: this.#contextKey,
-        epoch: this.#epoch,
-        claim_id: activeClaim.claimId,
-      });
+      result =
+        options?.signal !== undefined
+          ? await this.#client.claimRun(claimBody, options.signal)
+          : await this.#client.claimRun(claimBody);
     } catch (error) {
       if (isClaimOutcomeUnknownError(error)) {
         activeClaim.possiblyCommitted = true;
@@ -645,7 +674,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       this.#unconfirmedClaim = null;
     }
     if (!result.claimed || !result.run) {
-      await this.#refreshWorkState();
+      await this.#refreshWorkState(options?.signal);
       return null;
     }
     revisionAdvanced?.();
@@ -731,16 +760,21 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     };
   }
 
-  async requeueLocalRun(runId: string): Promise<void> {
+  async requeueLocalRun(runId: string, signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
-    await this.#client.requeueRun({
+    const requeueBody = {
       context_key: this.#contextKey,
       epoch: this.#epoch,
       run_id: runId,
-    });
+    };
+    if (signal !== undefined) {
+      await this.#client.requeueRun(requeueBody, signal);
+    } else {
+      await this.#client.requeueRun(requeueBody);
+    }
     this.#recordQueuedWork();
     this.#appliedWorkStateSeq = ++this.#workStateSeq;
-    await this.#refreshWorkState();
+    await this.#refreshWorkState(signal);
   }
 
   async finishLocalRun(
@@ -748,18 +782,34 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     terminal: LocalRunTerminal,
     session?: ProviderRuntimeSession,
     stopSignal?: AbortSignal,
+    options?: FinishLocalRunOptions,
   ): Promise<"upstream_canceled" | void> {
     this.#assertOpen();
     const signal = stopSignal
       ? AbortSignal.any([stopSignal, this.#terminalRecoveryStop.signal])
       : this.#terminalRecoveryStop.signal;
+    const maxTransientAttempts = options?.maxTransientAttempts;
+    if (
+      maxTransientAttempts !== undefined &&
+      (!Number.isSafeInteger(maxTransientAttempts) || maxTransientAttempts < 1)
+    ) {
+      throw new TypeError(
+        "finishLocalRun maxTransientAttempts must be a positive safe integer",
+      );
+    }
     let body: Parameters<TeamHubRuntimeStateClient["finishRun"]>[0] | undefined;
     let delayMs = 1_000;
     let retry = false;
     let writeAttempt = 0;
+    let transientFailures = 0;
     let upstreamCanceled: boolean;
     for (;;) {
       this.#assertOpen();
+      if (maxTransientAttempts !== undefined && signal.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error("TeamHub finishLocalRun aborted");
+      }
       try {
         if (!body) {
           const checkpoint =
@@ -775,7 +825,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           };
         }
         // Even during stop, allow one bounded attempt to record cancellation.
-        // Subsequent attempts are interruptible and repeat the exact request.
+        // Subsequent attempts — and bounded failure-sweep/reconcile calls —
+        // are immediately interruptible via signal.
         writeAttempt += 1;
         logAgentEvent("info", "local_run.finish_requested", {
           runId,
@@ -785,7 +836,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         });
         const result = await this.#client.finishRun(
           body,
-          retry ? signal : undefined,
+          retry || maxTransientAttempts !== undefined ? signal : undefined,
         );
         logAgentEvent("info", "local_run.finish_acknowledged", {
           runId,
@@ -914,6 +965,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           continue;
         }
         if (!isTransientTerminalFailure(error) || signal.aborted) throw error;
+        transientFailures += 1;
+        if (
+          maxTransientAttempts !== undefined &&
+          transientFailures >= maxTransientAttempts
+        ) {
+          throw error;
+        }
         try {
           await waitForTerminalRetry(delayMs, signal);
         } catch {
@@ -925,10 +983,14 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     }
     // The terminal is already acknowledged. A failed read cannot undo it or
     // cause the executor to submit a contradictory failed terminal.
-    try {
-      await this.#refreshWorkState();
-    } catch (error) {
-      if (!isTransientTerminalFailure(error)) throw error;
+    if (!signal.aborted) {
+      try {
+        await this.#refreshWorkState(
+          maxTransientAttempts !== undefined ? signal : undefined,
+        );
+      } catch (error) {
+        if (!isTransientTerminalFailure(error) && !signal.aborted) throw error;
+      }
     }
     return upstreamCanceled ? "upstream_canceled" : undefined;
   }
@@ -977,11 +1039,17 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     return result.status;
   }
 
-  async getLocalRun(runId: string): Promise<LocalRun | null> {
+  async getLocalRun(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<LocalRun | null> {
     this.#assertOpen();
     let result;
     try {
-      result = await this.#client.getRun(this.#contextKey, runId);
+      result =
+        signal !== undefined
+          ? await this.#client.getRun(this.#contextKey, runId, signal)
+          : await this.#client.getRun(this.#contextKey, runId);
     } catch (error) {
       if (isTeamHubNotFound(error)) return null;
       throw error;
@@ -1029,18 +1097,23 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async enqueueSteer(
     groupId: string,
     messages: NonEmptyReadonlyArray<Message>,
+    signal?: AbortSignal,
   ): Promise<string> {
     this.#assertOpen();
-    const result = await this.#client.enqueueSteer({
+    const body = {
       context_key: this.#contextKey,
       epoch: this.#epoch,
       group_id: groupId,
-    });
+    };
+    const result =
+      signal !== undefined
+        ? await this.#client.enqueueSteer(body, signal)
+        : await this.#client.enqueueSteer(body);
     this.#recordAcceptedRun(result.run_id);
     this.#locallyQueuedRuns.set(result.run_id, collectSourceInboxIds(messages));
     this.#recordQueuedWork();
     this.#appliedWorkStateSeq = ++this.#workStateSeq;
-    await this.#refreshWorkState();
+    await this.#refreshWorkState(signal);
     return result.run_id;
   }
 
@@ -1058,17 +1131,23 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     groupId: string,
     runId: string,
     outcome: "applied" | "uncertain",
+    signal?: AbortSignal,
   ): Promise<void> {
     this.#assertOpen();
-    await this.#client.completeSteer({
+    const body = {
       context_key: this.#contextKey,
       epoch: this.#epoch,
       group_id: groupId,
       run_id: runId,
       outcome,
-    });
+    };
+    if (signal !== undefined) {
+      await this.#client.completeSteer(body, signal);
+    } else {
+      await this.#client.completeSteer(body);
+    }
     this.#appliedWorkStateSeq = ++this.#workStateSeq;
-    await this.#refreshWorkState();
+    await this.#refreshWorkState(signal);
   }
 
   hasQueuedRuns(): boolean {
@@ -1261,15 +1340,18 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     };
   }
 
-  async refreshWorkState(): Promise<void> {
+  async refreshWorkState(signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
-    await this.#refreshWorkState();
+    await this.#refreshWorkState(signal);
   }
 
-  async #refreshWorkState(): Promise<void> {
+  async #refreshWorkState(signal?: AbortSignal): Promise<void> {
     const seq = ++this.#workStateSeq;
     const mark = this.#queuedWorkMark;
-    const state = await this.#client.getWorkState(this.#contextKey);
+    const state =
+      signal !== undefined
+        ? await this.#client.getWorkState(this.#contextKey, signal)
+        : await this.#client.getWorkState(this.#contextKey);
     if (this.#closed || seq < this.#appliedWorkStateSeq) return;
     this.#appliedWorkStateSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
@@ -1293,21 +1375,28 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     if (!queuedMeanwhile) {
       this.#externalQueuedPending = false;
     }
-    const steers = (state.message_steers ?? []).flatMap((input) =>
-      input.steer_group_id
-        ? [
-            Object.freeze({
-              groupId: input.steer_group_id,
-              ...(input.local_run_id ? { runId: input.local_run_id } : {}),
-              ...(input.source_inbox_id
-                ? { inboxId: input.source_inbox_id }
-                : {}),
-              inputId: input.input_id,
-              message: toMessage(input.payload),
-            }),
-          ]
-        : [],
-    );
+    const steers = (state.message_steers ?? []).flatMap((input) => {
+      if (!input.steer_group_id) return [];
+      const parsedCreatedAtMs =
+        typeof input.created_at === "string"
+          ? Date.parse(input.created_at)
+          : Number.NaN;
+      return [
+        Object.freeze({
+          groupId: input.steer_group_id,
+          ...(input.local_run_id ? { runId: input.local_run_id } : {}),
+          ...(input.source_inbox_id ? { inboxId: input.source_inbox_id } : {}),
+          ...(typeof input.sequence === "string" && input.sequence.length > 0
+            ? { sequence: input.sequence }
+            : {}),
+          ...(Number.isFinite(parsedCreatedAtMs)
+            ? { createdAtMs: parsedCreatedAtMs }
+            : {}),
+          inputId: input.input_id,
+          message: toMessage(input.payload),
+        }),
+      ];
+    });
     const listed = new Set(steers.map((steer) => steer.groupId));
     for (const groupId of this.#takenSteerGroups)
       if (!listed.has(groupId)) this.#takenSteerGroups.delete(groupId);

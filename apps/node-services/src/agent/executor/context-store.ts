@@ -546,10 +546,6 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     }
   }
 
-  cachedRevision(ref: ExecutionContextRef): string | undefined {
-    return this.#contexts.get(encodeExecutionContextRef(ref))?.state_revision;
-  }
-
   setTargetResidency(
     ref: ExecutionContextRef,
     targetResidency: ContextTargetResidency,
@@ -577,6 +573,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           expected_revision: options.expectedRevision,
           target_residency: targetResidency,
         });
+        options.onUpdatedRevision?.(updated.state_revision);
         if (this.#closed) return "updated";
         this.#remember(
           updated,
@@ -610,6 +607,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           expected_revision: revision,
           target_residency: targetResidency,
         });
+        options?.onUpdatedRevision?.(updated.state_revision);
         if (this.#closed) return "updated";
         this.#remember(
           updated,

@@ -284,6 +284,12 @@ export interface SetTargetResidencyOptions {
    * instead of re-reading and overwriting concurrent foreground input.
    */
   readonly expectedRevision?: string;
+  /**
+   * Invoked synchronously with the exact `state_revision` returned by the
+   * store's CAS write receipt, so callers can pin a rollback write to their
+   * own immutable receipt rather than re-reading mutable store cache.
+   */
+  readonly onUpdatedRevision?: (revision: string) => void;
 }
 
 export interface ExecutionContextStore {
@@ -303,8 +309,6 @@ export interface ExecutionContextStore {
     targetResidency: ContextTargetResidency,
     options?: SetTargetResidencyOptions,
   ): Promise<"updated" | "not_found" | "aborted">;
-  /** Last observed CAS state_revision for `ref`, if tracked by this store. */
-  cachedRevision?(ref: ExecutionContextRef): string | undefined;
   remove(ref: ExecutionContextRef): Promise<"removed" | "not_found">;
   removeByAgent(agentId: string): Promise<number>;
   evictByAgent?(agentId: string): Promise<number>;

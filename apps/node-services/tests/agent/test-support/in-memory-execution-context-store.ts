@@ -59,11 +59,6 @@ class InMemoryExecutionContextStore implements ExecutionContextStore {
     return (await this.list()).filter(({ ref }) => ref.agentId === agentId);
   }
 
-  cachedRevision(ref: ExecutionContextRecord["ref"]): string | undefined {
-    const rev = this.#revisions.get(encodeExecutionContextRef(ref));
-    return rev === undefined ? undefined : String(rev);
-  }
-
   setTargetResidency(
     ref: ExecutionContextRecord["ref"],
     targetResidency: ContextTargetResidency,
@@ -110,7 +105,9 @@ class InMemoryExecutionContextStore implements ExecutionContextStore {
           : { compactionState: existing.compactionState }),
       }),
     );
-    this.#revisions.set(key, (this.#revisions.get(key) ?? 1) + 1);
+    const nextRevision = (this.#revisions.get(key) ?? 1) + 1;
+    this.#revisions.set(key, nextRevision);
+    options?.onUpdatedRevision?.(String(nextRevision));
     return "updated";
   }
 

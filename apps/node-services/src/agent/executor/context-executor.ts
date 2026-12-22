@@ -55,6 +55,7 @@ import {
 } from "./context-ref.js";
 import {
   isClaimOutcomeUnknownError,
+  isNonRetryableClaimReconcileError,
   type ClaimedLocalRun,
   type ContextRuntimeStatePort,
   type MessageSteer,
@@ -70,6 +71,7 @@ import type {
   FrozenFailureBatch,
   FrozenSteerGroup,
   InlineFailureSweepSession,
+  RestoreAttemptObservation,
   UnsettledFailureClaim,
 } from "./executor-host.js";
 import type { Ghost } from "./ghost.js";
@@ -171,11 +173,14 @@ export interface FailPendingRunsOptions {
    * survives Context suspension, unbinding, or executor recreation.
    */
   readonly claimAccessor?: FailureClaimAccessor;
+  /** Cancels in-flight claim/finish/requeue calls immediately on registry close. */
+  readonly signal?: AbortSignal;
 }
 
 export type FailPendingRunsResult =
   | { readonly status: "completed" }
-  | { readonly status: "aborted" };
+  | { readonly status: "aborted" }
+  | { readonly status: "snapshot_unavailable" };
 
 export interface ContextExecutorOptions<TRuntimeSettings> {
   readonly host: ExecutorHost<
@@ -823,7 +828,13 @@ export class ContextExecutor<TRuntimeSettings> {
     );
   }
 
-  requestActive(reason: string, persistTarget = true): Promise<void> {
+  requestActive(
+    reason: string,
+    persistTarget = true,
+    persistOptions?: SetTargetResidencyOptions & {
+      readonly onPersisted?: () => void;
+    },
+  ): Promise<void> {
     const requestedAt = performance.now();
     const observedTerminalFailureSeq =
       this.#runtimeRecovery.terminalFailureSequence;
@@ -850,7 +861,11 @@ export class ContextExecutor<TRuntimeSettings> {
     const operation = this.#appendTransition(async () => {
       const transitionStartedAt = performance.now();
       if (persistTarget && !(alreadyActive && this.#isReadyForQueuedInput())) {
-        await this.#host.persistTargetResidency(this.ref, "active");
+        await this.#host.persistTargetResidency(
+          this.ref,
+          "active",
+          persistOptions,
+        );
       }
       if (
         this.#status === "active" &&
@@ -1996,6 +2011,10 @@ export class ContextExecutor<TRuntimeSettings> {
     const state = this.#requireState();
     const agent = this.#runtimeAgent!;
     const features = this.features;
+    const attemptObservation = this.#host.captureAttemptObservation?.(
+      this.ref,
+      this.runtime,
+    );
     const wakeLocalModel =
       this.#preparation === null &&
       (explicitWakeLocalModel || state.hasPendingWork());
@@ -2390,7 +2409,12 @@ export class ContextExecutor<TRuntimeSettings> {
         ? preOpenedStatus.opening?.runId
         : undefined;
       if (failure) {
-        await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
+        await this.#failQueuedRuns(
+          failure,
+          activationId,
+          preOpenedRunId,
+          attemptObservation,
+        );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
           preOpenedSession.publish([
@@ -2423,9 +2447,14 @@ export class ContextExecutor<TRuntimeSettings> {
    */
   async requeueUnsettledFailureClaim(
     claimAccessor: FailureClaimAccessor = this.#localClaimAccessor(),
+    signal?: AbortSignal,
   ): Promise<void> {
     if (this.#stopped || !this.#state) return;
-    await requeueUnsettledFailureClaimWithState(this.#state, claimAccessor);
+    await requeueUnsettledFailureClaimWithState(
+      this.#state,
+      claimAccessor,
+      signal,
+    );
   }
 
   /**
@@ -2459,8 +2488,9 @@ export class ContextExecutor<TRuntimeSettings> {
       enqueuedSteerRunIds: new Set(),
     };
     const shouldAbort = options?.shouldAbort;
+    const signal = options?.signal;
     if (shouldAbort?.()) {
-      await this.requeueUnsettledFailureClaim(claimAccessor);
+      await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       return { status: "aborted" };
     }
     const steerOutcome = await this.#settleOrphanedSteersForFailure(
@@ -2468,11 +2498,16 @@ export class ContextExecutor<TRuntimeSettings> {
       batch,
       {
         ...(shouldAbort ? { shouldAbort } : {}),
+        ...(signal ? { signal } : {}),
+        hasExistingClaim: () => claimAccessor.get() !== null,
         rethrowOnError: true,
       },
     );
+    if (steerOutcome === "snapshot_unavailable") {
+      return { status: "snapshot_unavailable" };
+    }
     if (steerOutcome === "aborted") {
-      await this.requeueUnsettledFailureClaim(claimAccessor);
+      await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       return { status: "aborted" };
     }
     const sweepOutcome = await this.#failQueuedRunsInternal(
@@ -2482,6 +2517,7 @@ export class ContextExecutor<TRuntimeSettings> {
       undefined,
       {
         ...(shouldAbort ? { shouldAbort } : {}),
+        ...(signal ? { signal } : {}),
         rethrowOnError: true,
       },
     );
@@ -2491,7 +2527,7 @@ export class ContextExecutor<TRuntimeSettings> {
     if (shouldAbort?.()) {
       return { status: "aborted" };
     }
-    await state.refreshWorkState?.();
+    await state.refreshWorkState?.(signal);
     if (shouldAbort?.() || state.hasPendingWork() || state.hasQueuedRuns()) {
       return { status: "aborted" };
     }
@@ -2504,8 +2540,10 @@ export class ContextExecutor<TRuntimeSettings> {
     options?: {
       readonly shouldAbort?: () => boolean;
       readonly rethrowOnError?: boolean;
+      readonly signal?: AbortSignal;
+      readonly hasExistingClaim?: () => boolean;
     },
-  ): Promise<"completed" | "aborted"> {
+  ): Promise<"completed" | "aborted" | "snapshot_unavailable"> {
     const state = this.#state;
     if (!state || this.#stopped) {
       return "completed";
@@ -2518,14 +2556,26 @@ export class ContextExecutor<TRuntimeSettings> {
     // re-scan steers to pull newly arrived input into an old failure batch.
     if (!batch.steerSnapshotTaken) {
       try {
-        await state.refreshWorkState?.();
+        await state.refreshWorkState?.(options?.signal);
       } catch (error) {
         this.#log("warn", "runtime.activation.pending_work_refresh_failed", {
           activationId,
           error,
         });
-        if (options?.rethrowOnError) throw error;
-        return "completed";
+        // Never defer an unestablished snapshot to a later retry that could
+        // widen the batch to pull in steers arriving after cutoff. If a known
+        // claim_id exists, freeze steers empty and reconcile only that claim;
+        // if a non-retryable fatal error (e.g. 403) occurred, pause cleanly;
+        // otherwise abandon this uncertain sweep.
+        batch.steerSnapshotTaken = true;
+        if (
+          options?.hasExistingClaim?.() === true ||
+          isNonRetryableClaimReconcileError(error)
+        ) {
+          if (options?.rethrowOnError) throw error;
+          return "completed";
+        }
+        return "snapshot_unavailable";
       }
       if (options?.shouldAbort?.()) {
         return "aborted";
@@ -2534,6 +2584,15 @@ export class ContextExecutor<TRuntimeSettings> {
         const rawSteers = state.peekMessageSteers
           ? state.peekMessageSteers()
           : (state.takeMessageSteers?.() ?? []);
+        if (
+          rawSteers.some(
+            (steer) =>
+              steer.createdAtMs !== undefined &&
+              steer.createdAtMs > batch.cutoffTimestampMs,
+          )
+        ) {
+          return "aborted";
+        }
         const groupedSteers = new Map<string, MessageSteer[]>();
         for (const steer of rawSteers) {
           let entries = groupedSteers.get(steer.groupId);
@@ -2548,10 +2607,24 @@ export class ContextExecutor<TRuntimeSettings> {
             (steer) => (steer.message.runtimeResponses?.length ?? 0) > 0,
           );
           const targetRunId = steers.find((steer) => steer.runId)?.runId;
+          let earliestCreatedAtMs: number | undefined;
+          for (const steer of steers) {
+            if (
+              steer.createdAtMs !== undefined &&
+              (earliestCreatedAtMs === undefined ||
+                steer.createdAtMs < earliestCreatedAtMs)
+            ) {
+              earliestCreatedAtMs = steer.createdAtMs;
+            }
+          }
           const group: FrozenSteerGroup = {
             groupId,
             isRuntimeResponse,
             ...(targetRunId ? { targetRunId } : {}),
+            inputIds: steers.map((steer) => steer.inputId),
+            ...(earliestCreatedAtMs !== undefined
+              ? { createdAtMs: earliestCreatedAtMs }
+              : {}),
             messages: steers.map((steer) => steer.message),
           };
           batch.remainingSteerGroups.set(groupId, group);
@@ -2566,7 +2639,12 @@ export class ContextExecutor<TRuntimeSettings> {
       try {
         if (group.isRuntimeResponse) {
           if (group.targetRunId) {
-            await state.completeSteer(groupId, group.targetRunId, "uncertain");
+            await state.completeSteer(
+              groupId,
+              group.targetRunId,
+              "uncertain",
+              options?.signal,
+            );
           }
         } else {
           const first = group.messages[0];
@@ -2575,7 +2653,11 @@ export class ContextExecutor<TRuntimeSettings> {
               first,
               ...group.messages.slice(1),
             ];
-            const runId = await state.enqueueSteer(groupId, messages);
+            const runId = await state.enqueueSteer(
+              groupId,
+              messages,
+              options?.signal,
+            );
             batch.enqueuedSteerRunIds.add(runId);
           }
         }
@@ -2607,14 +2689,16 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
+    observedBefore?: RestoreAttemptObservation,
   ): Promise<void> {
     const session: InlineFailureSweepSession | undefined =
-      this.#host.beginInlineFailureSweep?.(this, failure);
+      this.#host.beginInlineFailureSweep?.(this, failure, observedBefore);
     const batch: FrozenFailureBatch = session?.batch ?? {
       failure,
-      cutoffTimestampMs: Date.now(),
-      freshInputRevisionAtStart: 0,
-      readyWakeGenerationAtStart: 0,
+      cutoffTimestampMs: observedBefore?.attemptStartedAtMs ?? Date.now(),
+      freshInputRevisionAtStart: observedBefore?.freshInputRevisionAtStart ?? 0,
+      readyWakeGenerationAtStart:
+        observedBefore?.readyWakeGenerationAtStart ?? 0,
       wasRuntimeReadyAtStart: false,
       steerSnapshotTaken: false,
       remainingSteerGroups: new Map(),
@@ -2627,17 +2711,24 @@ export class ContextExecutor<TRuntimeSettings> {
         }
       : this.#localClaimAccessor();
     const shouldAbort = session?.shouldAbort;
+    const sweepSignal = session?.signal;
     try {
       const steerOutcome = await this.#settleOrphanedSteersForFailure(
         activationId,
         batch,
         {
           ...(shouldAbort ? { shouldAbort } : {}),
+          ...(sweepSignal ? { signal: sweepSignal } : {}),
+          hasExistingClaim: () => claimAccessor.get() !== null,
           rethrowOnError: session !== undefined,
         },
       );
+      if (steerOutcome === "snapshot_unavailable") {
+        session?.complete("completed");
+        return;
+      }
       if (steerOutcome === "aborted") {
-        await this.requeueUnsettledFailureClaim(claimAccessor);
+        await this.requeueUnsettledFailureClaim(claimAccessor, sweepSignal);
         this.#lastInlineFailureAborted = true;
         session?.complete("aborted");
         return;
@@ -2649,6 +2740,7 @@ export class ContextExecutor<TRuntimeSettings> {
         preOpenedStatusRunId,
         {
           ...(shouldAbort ? { shouldAbort } : {}),
+          ...(sweepSignal ? { signal: sweepSignal } : {}),
           rethrowOnError: session !== undefined,
         },
       );
@@ -2661,7 +2753,8 @@ export class ContextExecutor<TRuntimeSettings> {
         if (
           claimAccessor.get() !== null ||
           batch.remainingSteerGroups.size > 0 ||
-          batch.enqueuedSteerRunIds.size > 0
+          batch.enqueuedSteerRunIds.size > 0 ||
+          isNonRetryableClaimReconcileError(error)
         ) {
           session.scheduleReconcile(error);
         } else {
@@ -2679,10 +2772,12 @@ export class ContextExecutor<TRuntimeSettings> {
     options?: {
       readonly shouldAbort?: () => boolean;
       readonly rethrowOnError?: boolean;
+      readonly signal?: AbortSignal;
     },
   ): Promise<"completed" | "aborted"> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
+    const signal = options?.signal;
     const terminal = {
       type: "failed",
       error: "Runtime activation failed",
@@ -2695,13 +2790,16 @@ export class ContextExecutor<TRuntimeSettings> {
           if (existingClaim.aborted || options?.shouldAbort?.()) {
             existingClaim.aborted = true;
             claimAccessor.set(existingClaim);
-            await requeueOrVerifySettled(state, existingClaim.runId);
+            await requeueOrVerifySettled(state, existingClaim.runId, signal);
             claimAccessor.set(null);
             return "aborted";
           }
           const settled = await state.finishLocalRun(
             existingClaim.runId,
             terminal,
+            undefined,
+            signal,
+            { maxTransientAttempts: 1 },
           );
           const finishedRunId = existingClaim.runId;
           claimAccessor.set(null);
@@ -2720,7 +2818,11 @@ export class ContextExecutor<TRuntimeSettings> {
           // stranded in `running`.
           const abortedBeforeClaim =
             existingClaim.aborted === true || options?.shouldAbort?.() === true;
-          const claimed = await claimForFailureSweep(state, claimAccessor);
+          const claimed = await claimForFailureSweep(
+            state,
+            claimAccessor,
+            signal,
+          );
           if (!claimed) {
             return abortedBeforeClaim ? "aborted" : "completed";
           }
@@ -2734,7 +2836,7 @@ export class ContextExecutor<TRuntimeSettings> {
               current.aborted = true;
               claimAccessor.set(current);
             }
-            await requeueOrVerifySettled(state, claimed.runId);
+            await requeueOrVerifySettled(state, claimed.runId, signal);
             claimAccessor.set(null);
             return "aborted";
           }
@@ -2746,13 +2848,18 @@ export class ContextExecutor<TRuntimeSettings> {
             epoch,
             preOpenedStatusRunId,
             claimAccessor,
+            signal,
           );
           continue;
         }
         if (options?.shouldAbort?.()) {
           return "aborted";
         }
-        const claimed = await claimForFailureSweep(state, claimAccessor);
+        const claimed = await claimForFailureSweep(
+          state,
+          claimAccessor,
+          signal,
+        );
         if (!claimed) {
           return "completed";
         }
@@ -2765,7 +2872,7 @@ export class ContextExecutor<TRuntimeSettings> {
             current.aborted = true;
             claimAccessor.set(current);
           }
-          await requeueOrVerifySettled(state, claimed.runId);
+          await requeueOrVerifySettled(state, claimed.runId, signal);
           claimAccessor.set(null);
           return "aborted";
         }
@@ -2777,6 +2884,7 @@ export class ContextExecutor<TRuntimeSettings> {
           epoch,
           preOpenedStatusRunId,
           claimAccessor,
+          signal,
         );
       }
     } catch (error) {
@@ -2804,6 +2912,7 @@ export class ContextExecutor<TRuntimeSettings> {
     epoch: string | undefined,
     preOpenedStatusRunId: string | undefined,
     claimAccessor: FailureClaimAccessor,
+    signal?: AbortSignal,
   ): Promise<void> {
     // Opening the Run status lets TeamHub show the terminal in the Room.
     if (
@@ -2831,7 +2940,13 @@ export class ContextExecutor<TRuntimeSettings> {
           });
         });
     }
-    const settled = await state.finishLocalRun(claimed.runId, terminal);
+    const settled = await state.finishLocalRun(
+      claimed.runId,
+      terminal,
+      undefined,
+      signal,
+      { maxTransientAttempts: 1 },
+    );
     claimAccessor.set(null);
     this.#log("info", "runtime.activation.queued_run_failed", {
       activationId,
@@ -3307,21 +3422,21 @@ const isPostCutoffClaimedRun = (
   batch: FrozenFailureBatch,
 ): boolean =>
   claimed.inputReceivedAtMs !== undefined &&
-  claimed.inputReceivedAtMs > batch.cutoffTimestampMs &&
-  !batch.enqueuedSteerRunIds.has(claimed.runId);
+  claimed.inputReceivedAtMs > batch.cutoffTimestampMs;
 
 async function requeueOrVerifySettled(
   state: ContextRuntimeStatePort,
   runId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   try {
-    await state.requeueLocalRun(runId);
+    await state.requeueLocalRun(runId, signal);
   } catch (error) {
     if (
       error instanceof TeamHubRuntimeStateError &&
       (error.status === 404 || error.status === 409)
     ) {
-      const existing = await state.getLocalRun(runId);
+      const existing = await state.getLocalRun(runId, signal);
       if (!existing || existing.status !== "running") return;
     }
     throw error;
@@ -3331,6 +3446,7 @@ async function requeueOrVerifySettled(
 async function claimForFailureSweep(
   state: ContextRuntimeStatePort,
   claimAccessor: FailureClaimAccessor,
+  signal?: AbortSignal,
 ): Promise<ClaimedLocalRun | null> {
   const existing = claimAccessor.get();
   const activeClaim: UnsettledFailureClaim = existing ?? {
@@ -3343,6 +3459,7 @@ async function claimForFailureSweep(
     claimed = await state.claimLocalRun({
       claimId: activeClaim.claimId,
       possiblyCommitted: activeClaim.possiblyCommitted,
+      ...(signal ? { signal } : {}),
     });
   } catch (error) {
     if (isClaimOutcomeUnknownError(error)) {
@@ -3375,16 +3492,17 @@ async function claimForFailureSweep(
 export async function requeueUnsettledFailureClaimWithState(
   state: ContextRuntimeStatePort,
   claimAccessor: FailureClaimAccessor,
+  signal?: AbortSignal,
 ): Promise<void> {
   const unsettled = claimAccessor.get();
   if (!unsettled) return;
   if (unsettled.runId === undefined) {
-    const claimed = await claimForFailureSweep(state, claimAccessor);
+    const claimed = await claimForFailureSweep(state, claimAccessor, signal);
     if (!claimed) return;
   }
   const current = claimAccessor.get();
   if (!current?.runId) return;
-  await requeueOrVerifySettled(state, current.runId);
+  await requeueOrVerifySettled(state, current.runId, signal);
   claimAccessor.set(null);
 }
 
@@ -3398,6 +3516,7 @@ export async function settleDetachedFailureClaimWithState(
   batch: FrozenFailureBatch,
   claimAccessor: FailureClaimAccessor,
   shouldAbort: () => boolean,
+  signal?: AbortSignal,
 ): Promise<"completed" | "aborted"> {
   const unsettled = claimAccessor.get();
   if (!unsettled) {
@@ -3406,7 +3525,7 @@ export async function settleDetachedFailureClaimWithState(
   const abortedBeforeClaim =
     unsettled.aborted === true || shouldAbort() === true;
   if (unsettled.runId === undefined) {
-    const claimed = await claimForFailureSweep(state, claimAccessor);
+    const claimed = await claimForFailureSweep(state, claimAccessor, signal);
     if (!claimed) {
       return abortedBeforeClaim ? "aborted" : "completed";
     }
@@ -3420,7 +3539,7 @@ export async function settleDetachedFailureClaimWithState(
         current.aborted = true;
         claimAccessor.set(current);
       }
-      await requeueOrVerifySettled(state, claimed.runId);
+      await requeueOrVerifySettled(state, claimed.runId, signal);
       claimAccessor.set(null);
       return "aborted";
     }
@@ -3432,7 +3551,7 @@ export async function settleDetachedFailureClaimWithState(
   if (current.aborted || shouldAbort()) {
     current.aborted = true;
     claimAccessor.set(current);
-    await requeueOrVerifySettled(state, current.runId);
+    await requeueOrVerifySettled(state, current.runId, signal);
     claimAccessor.set(null);
     return "aborted";
   }
@@ -3441,7 +3560,9 @@ export async function settleDetachedFailureClaimWithState(
     error: "Runtime activation failed",
     failure: batch.failure,
   } as const;
-  await state.finishLocalRun(current.runId, terminal);
+  await state.finishLocalRun(current.runId, terminal, undefined, signal, {
+    maxTransientAttempts: 1,
+  });
   claimAccessor.set(null);
   return "completed";
 }
