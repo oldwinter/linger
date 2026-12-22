@@ -25,6 +25,7 @@ export interface InboxSourceHost {
     context: BoundFeatureContext,
     kind: RunWakeKind,
     source?: RunWakeSource,
+    wakeTick?: number,
   ): void;
 }
 
@@ -57,8 +58,8 @@ export function createInboxSourceFeature(
         onContextBound: () => {
           const handle = deps.wakes.registerTarget({
             ref: Object.freeze({ ...context.ref }),
-            wake: (kind, source) =>
-              deps.host.takeUpQueuedInput(context, kind, source),
+            wake: (kind, source, wakeTick) =>
+              deps.host.takeUpQueuedInput(context, kind, source, wakeTick),
           });
           return {
             stop: async () => handle.stop(),

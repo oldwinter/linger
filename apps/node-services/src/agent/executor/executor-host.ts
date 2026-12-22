@@ -82,6 +82,11 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   ): boolean;
   /** Schedules a restore retry for an input whose activation failed recoverably. */
   retryActivationLater(executor: TExecutor, error: unknown): Promise<void>;
+  /**
+   * Pauses periodic fallback scans when waiting work could not be settled on
+   * authentication failure (e.g. missing boundary or older TeamHub 405).
+   */
+  pauseUnsettledWaitingWork?(executor: TExecutor): Promise<void> | void;
   /** Whether a suspended Context may be activated now for maintenance. */
   canRunMaintenance(runtime: Readonly<TRuntimeSettings>): boolean;
   /** The Agent's Runtime or placement changed after this executor was created. */
@@ -94,5 +99,6 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
     executor: TExecutor,
     kind: RunWakeKind,
     source?: RunWakeSource,
+    wakeTick?: number,
   ): Promise<void>;
 }

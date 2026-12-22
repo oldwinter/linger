@@ -15,7 +15,10 @@ import {
   resolveContextRestoreMaxRetryAttempts,
   resolveContextRestoreRetryDelayMs,
 } from "../../../src/agent/executor/application.js";
-import { createContextViewSessions } from "../../../src/agent/executor/activation.js";
+import {
+  createContextViewSessions,
+  type ActivatedContextRuntime,
+} from "../../../src/agent/executor/activation.js";
 import { ContextExecutor } from "../../../src/agent/executor/context-executor.js";
 import {
   encodeExecutionContextRef,
@@ -2019,6 +2022,586 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       } finally {
         p24Wakes.close();
         await p24Registry.close().catch(() => undefined);
+      }
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 3 regressions: P2-2 retryRestore re-tracks switched placement scope, P2-3 trusted/start/resume track in-flight ready, P2-4 cold [A] invalidates for coalesced B on first queued/steered wake, P2-5 auth missing-boundary/405 pauses scanNow and self-heals", async () => {
+    vi.useFakeTimers({
+      ...FAKE_TIMER_OPTIONS,
+      toFake: [...FAKE_TIMER_OPTIONS.toFake],
+    });
+    const root = await mkdtemp(path.join(os.tmpdir(), "linger-1999-r3-"));
+    const makePlacementRuntime = (
+      computerId: string,
+      runtimeType: LocalRuntimeType,
+      model: string,
+    ): LocalRuntimeSettings => ({
+      type: "local",
+      model,
+      placement: {
+        type: "local",
+        computerId,
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        runtimeType,
+        workspaceGrantId: "grant-owner",
+        assignmentRevision: 1,
+      },
+    });
+    const c1Codex = makePlacementRuntime("c1", "codex", "gpt-5.4");
+    const c2Ag = makePlacementRuntime("c2", "antigravity", "ag-pro");
+    const admissionError = new LocalRuntimeAdmissionUnavailableError(
+      'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+      {
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      },
+    );
+
+    const makeActivatedRuntime = (
+      ref: ExecutionContextRef,
+      name: string,
+    ): ActivatedContextRuntime => ({
+      ref,
+      provider: {
+        createSession: async () => ({ threadId: `thread-${name}` }),
+        resumeSession: async (session) => session,
+        inspectHistory: async () => {
+          throw new Error("unused");
+        },
+        compactSession: async () => {
+          throw new Error("unused");
+        },
+        startRun: async () => {
+          throw new Error("unused");
+        },
+        steer: async () => ({ turnId: "turn-1" }),
+        close: async () => undefined,
+      },
+      runtimeName: "test",
+      runtimeSession: { threadId: `thread-${name}` },
+      sessionSpec: {
+        workingDirectory: "/workspace",
+        threadName: name,
+        sandboxMode: "workspace-write",
+        resources: { mcpServers: [] },
+      },
+      prepareNextRun: () => Promise.resolve(true),
+      setActiveRunContext() {},
+      deactivate: async () => undefined,
+    });
+
+    try {
+      // P2-2: #retryRestore switches from c1/codex to c2/antigravity during materialize;
+      // the ONLY c2 ready fires during c2 activation before throwing admissionError.
+      // Must short-circuit immediately at 0ms instead of sleeping 60_000ms!
+      const p22Ghost = createInMemoryGhostStore<LocalRuntimeSettings>();
+      await p22Ghost.insert({
+        agentId: "agent-switch",
+        tenantId: "tenant-acme",
+        revision: "1",
+        agent: { name: "Switch Agent", instructions: "Help" },
+        runtime: c1Codex,
+      });
+      await p22Ghost.setActorId("agent-switch", "actor-switch");
+      const p22Store = createInMemoryExecutionContextStore();
+      const p22Ref = metaRef("agent-switch", "room-switch");
+      await p22Store.ensure(p22Ref, "active");
+
+      let p22Attempts = 0;
+      const p22Registry: ExecutorRegistry<LocalRuntimeSettings> =
+        new ExecutorRegistry<LocalRuntimeSettings>({
+          identityResolver: {
+            resolveIdentity: async () => ({
+              actorId: "actor-switch",
+              agentType: "general",
+              sponsor: { actorId: "actor-alice", displayName: "Alice" },
+            }),
+          },
+          ghostStore: p22Ghost,
+          contextStore: p22Store,
+          executorServices: {
+            activator: {
+              activate: vi.fn(async ({ ref }) => {
+                p22Attempts += 1;
+                if (p22Attempts === 1) throw admissionError;
+                if (p22Attempts === 2) {
+                  // Inside c2/antigravity activation: fire ONLY c2/antigravity ready, then fail.
+                  p22Registry.wakeDeferredContextRestores(
+                    ({ runtime: rt }) =>
+                      rt.placement.computerId === "c2" &&
+                      rt.placement.runtimeType === "antigravity",
+                    ["c2\0antigravity"],
+                  );
+                  throw admissionError;
+                }
+                return makeActivatedRuntime(ref, "c2");
+              }),
+            },
+            stateFactory: async ({ ref }) =>
+              new TestContextRuntimeState({
+                databasePath: path.join(root, `p22-${ref.agentId}.sqlite`),
+                ref,
+              }),
+          },
+          features: createBuiltinAgentFeatures({
+            services: {
+              logger: {
+                log: () => undefined,
+                child() {
+                  return this;
+                },
+              },
+            },
+          }),
+          restoreRecovery: {
+            isRecoverable: ({ error }) =>
+              isRecoverableContextRestoreFailure({ error }),
+            classifyRetryCategory: ({ error }) =>
+              classifyContextRestoreRetryCategory({ error }),
+            maxRetryAttempts: () => 5,
+            retryDelayMs: () => 60_000,
+            readyScopeKey: (rt) =>
+              `${rt.placement.computerId}\0${rt.placement.runtimeType}`,
+          },
+        });
+      try {
+        await p22Registry.restore();
+        expect(p22Attempts).toBe(1);
+
+        // Switch placement to c2/antigravity, then wake via c1/codex ready.
+        const currentGhost = (await p22Ghost.get("agent-switch"))!;
+        await p22Ghost.replace?.("agent-switch", "1", {
+          ...currentGhost,
+          revision: "2",
+          runtimeRevision: "2",
+          runtime: c2Ag,
+        });
+        p22Registry.wakeDeferredContextRestores(
+          ({ runtime: rt }) =>
+            rt.placement.computerId === "c1" &&
+            rt.placement.runtimeType === "codex",
+          ["c1\0codex"],
+        );
+        // Must immediately run attempt 2 (c2), catch c2 ready, short-circuit at 0ms,
+        // and succeed on attempt 3 well before the 60_000ms backoff!
+        await vi.advanceTimersByTimeAsync(100);
+        await waitUntil(() => p22Attempts === 3);
+        expect(p22Attempts).toBe(3);
+      } finally {
+        await p22Registry.close().catch(() => undefined);
+      }
+
+      // P2-3: submitTrustedTurn, startContext, and resumeContext on bound active Contexts
+      // must track scope/generation across retryActivationLater so an in-flight matching
+      // ready triggers immediate 0ms retry instead of waiting 30_000ms.
+      const p23Ghost = createInMemoryGhostStore<LocalRuntimeSettings>();
+      await p23Ghost.insert({
+        agentId: "agent-p23",
+        tenantId: "tenant-acme",
+        revision: "1",
+        agent: { name: "P23 Agent", instructions: "Help" },
+        runtime: c2Ag,
+      });
+      await p23Ghost.setActorId("agent-p23", "actor-p23");
+      const p23Store = createInMemoryExecutionContextStore();
+      const trustedRef = metaRef("agent-p23", "room-p23-trusted");
+      const startRef = metaRef("agent-p23", "room-p23-start");
+      const resumeRef = metaRef("agent-p23", "room-p23-resume");
+      await p23Store.ensure(trustedRef, "active");
+      await p23Store.ensure(startRef, "active");
+      await p23Store.ensure(resumeRef, "active");
+      const p23AttemptsByRoom = new Map<string, number>();
+      const p23Registry: ExecutorRegistry<LocalRuntimeSettings> =
+        new ExecutorRegistry<LocalRuntimeSettings>({
+          identityResolver: {
+            resolveIdentity: async () => ({
+              actorId: "actor-p23",
+              agentType: "general",
+              sponsor: { actorId: "actor-alice", displayName: "Alice" },
+            }),
+          },
+          ghostStore: p23Ghost,
+          contextStore: p23Store,
+          executorServices: {
+            activator: {
+              activate: vi.fn(async ({ ref }) => {
+                const room = ref.kind === "meta" ? ref.roomId : "other";
+                const count = (p23AttemptsByRoom.get(room) ?? 0) + 1;
+                p23AttemptsByRoom.set(room, count);
+                if (count === 1) {
+                  p23Registry.wakeDeferredContextRestores(
+                    ({ runtime: rt }) =>
+                      rt.placement.computerId === "c2" &&
+                      rt.placement.runtimeType === "antigravity",
+                    ["c2\0antigravity"],
+                  );
+                  throw admissionError;
+                }
+                return makeActivatedRuntime(ref, room);
+              }),
+            },
+            stateFactory: async ({ ref }) =>
+              new TestContextRuntimeState({
+                databasePath: path.join(
+                  root,
+                  `p23-${ref.kind === "meta" ? ref.roomId : "x"}.sqlite`,
+                ),
+                ref,
+              }),
+          },
+          features: createBuiltinAgentFeatures({
+            services: {
+              logger: {
+                log: () => undefined,
+                child() {
+                  return this;
+                },
+              },
+            },
+          }),
+          restoreRecovery: {
+            isRecoverable: ({ error }) =>
+              isRecoverableContextRestoreFailure({ error }),
+            classifyRetryCategory: ({ error }) =>
+              classifyContextRestoreRetryCategory({ error }),
+            maxRetryAttempts: () => 5,
+            retryDelayMs: () => 30_000,
+            readyScopeKey: (rt) =>
+              `${rt.placement.computerId}\0${rt.placement.runtimeType}`,
+          },
+        });
+      try {
+        // Trigger all 3 entry points; each fails once with in-flight matching ready.
+        await expect(
+          p23Registry.submitTrustedTurn({
+            target: trustedRef,
+            messages: [
+              {
+                messageId: "msg-p23-trusted",
+                rawMessage: "hi",
+                segments: [{ type: "text", content: "hi" }],
+              },
+            ],
+          }),
+        ).rejects.toThrow(LocalRuntimeAdmissionUnavailableError);
+        await expect(p23Registry.startContext(startRef)).rejects.toThrow(
+          LocalRuntimeAdmissionUnavailableError,
+        );
+        await expect(p23Registry.resumeContext(resumeRef)).rejects.toThrow(
+          LocalRuntimeAdmissionUnavailableError,
+        );
+
+        // Well before 30_000ms backoff, all three must immediately short-circuit and succeed!
+        await vi.advanceTimersByTimeAsync(100);
+        await waitUntil(
+          () =>
+            p23AttemptsByRoom.get("room-p23-trusted") === 2 &&
+            p23AttemptsByRoom.get("room-p23-start") === 2 &&
+            p23AttemptsByRoom.get("room-p23-resume") === 2,
+        );
+        expect(p23AttemptsByRoom.get("room-p23-trusted")).toBe(2);
+        expect(p23AttemptsByRoom.get("room-p23-start")).toBe(2);
+        expect(p23AttemptsByRoom.get("room-p23-resume")).toBe(2);
+      } finally {
+        await p23Registry.close().catch(() => undefined);
+      }
+
+      // P2-4: Cold Context loaded from suspended with non-empty [A], then B coalesces into
+      // the same Inbox Run ([A, B]). First queued OR steered wake MUST invalidate the older
+      // [A] snapshot and pass allowedInputIds=["msg-a","msg-b"] on the very first activation!
+      for (const wakeKind of ["queued", "steered"] as const) {
+        const p24State = createInMemoryTeamHubRuntimeState();
+        putLocalAgent(p24State, "agent-ag", "antigravity", "ag-pro");
+        const roomId = `room-p24-${wakeKind}`;
+        const ref = metaRef("agent-ag", roomId);
+        const key = encodeExecutionContextRef(ref);
+        await p24State.client.ensureContext({
+          ref: { kind: "meta", agent_id: "agent-ag", room_id: roomId },
+          target_residency: "suspended",
+        });
+        let serverWaitingIds: string[] = ["msg-a"];
+        let serverMaxSeq = "1";
+        const receivedAllowlists: Array<readonly string[] | undefined> = [];
+        const p24Client = new Proxy(p24State.client, {
+          get(target, prop) {
+            if (prop === "getWorkState") {
+              return async () => ({
+                has_pending_work: serverWaitingIds.length > 0,
+                has_queued_runs: serverWaitingIds.length > 0,
+                message_steers: [],
+                max_input_sequence: serverMaxSeq,
+                waiting_input_ids: [...serverWaitingIds],
+              });
+            }
+            if (prop === "failUnavailableWaiting") {
+              return async (body: {
+                readonly allowed_input_ids?: readonly string[];
+              }) => {
+                receivedAllowlists.push(body.allowed_input_ids);
+                const allowed = new Set(body.allowed_input_ids ?? []);
+                // Coalesced Run requires ALL inputs in serverWaitingIds to be allowed.
+                const allAllowed =
+                  serverWaitingIds.length > 0 &&
+                  serverWaitingIds.every((id) => allowed.has(id));
+                if (allAllowed) {
+                  serverWaitingIds = [];
+                  return {
+                    skipped_running: false,
+                    failed_run_ids: ["run-ab"],
+                    settled_steer_count: 0,
+                    remaining_waiting_count: 0,
+                    suspended: false,
+                  };
+                }
+                return {
+                  skipped_running: false,
+                  failed_run_ids: [],
+                  settled_steer_count: 0,
+                  remaining_waiting_count: 1,
+                  suspended: false,
+                };
+              };
+            }
+            return Reflect.get(target, prop, target);
+          },
+        });
+        const wakes = new RunWakeDispatcher({
+          claimContext: async () => undefined,
+          listWaitingContexts: async () =>
+            serverWaitingIds.length > 0 ? [key] : [],
+        });
+        const ghost = createInMemoryGhostStore<LocalRuntimeSettings>();
+        await ghost.insert({
+          agentId: "agent-ag",
+          tenantId: "tenant-acme",
+          revision: "1",
+          agent: { name: "AG Agent", instructions: "Help" },
+          runtime: c2Ag,
+        });
+        await ghost.setActorId("agent-ag", "actor-ag");
+        const ctxStore = createInMemoryExecutionContextStore();
+        await ctxStore.ensure(ref, "suspended");
+        const reg = new ExecutorRegistry<LocalRuntimeSettings>({
+          identityResolver: {
+            resolveIdentity: async () => ({
+              actorId: "actor-ag",
+              agentType: "general",
+              sponsor: { actorId: "actor-alice", displayName: "Alice" },
+            }),
+          },
+          ghostStore: ghost,
+          contextStore: ctxStore,
+          executorServices: {
+            activator: {
+              activate: vi.fn(async () => {
+                throw new LocalRuntimeAuthenticationRequiredError(
+                  "antigravity",
+                );
+              }),
+            },
+            stateFactory: async ({ ref: stateRef }) =>
+              createTeamHubContextRuntimeState({
+                client: p24Client,
+                ref: stateRef,
+                configurationRevision: "1",
+                providerKind: "antigravity",
+                nativeProviderType: "antigravity",
+              }),
+          },
+          features: createBuiltinAgentFeatures({
+            services: {
+              runWakes: wakes,
+              logger: {
+                log: () => undefined,
+                child() {
+                  return this;
+                },
+              },
+            },
+          }),
+        });
+        try {
+          // Cold restore loads [A] while Context stays suspended (never activated yet).
+          await reg.restore();
+          expect(receivedAllowlists).toEqual([]);
+
+          // B coalesces into A's same-Inbox Run BEFORE the wake arrives.
+          serverWaitingIds = ["msg-a", "msg-b"];
+          serverMaxSeq = "2";
+          wakes.wake(key, wakeKind);
+          await vi.advanceTimersByTimeAsync(20);
+          await waitUntil(() => receivedAllowlists.length === 1);
+          // First wake MUST pass ["msg-a", "msg-b"] and fail the coalesced Run immediately!
+          expect(receivedAllowlists).toEqual([["msg-a", "msg-b"]]);
+          expect(serverWaitingIds).toEqual([]);
+        } finally {
+          wakes.close();
+          await reg.close().catch(() => undefined);
+        }
+      }
+
+      // P2-5: Authentication failure hitting missing boundary OR old TeamHub 405 must
+      // pause periodic scanNow (3 scans -> 0 new activations / 0 new 405s even if
+      // isRuntimeReady returns true!), and unlock on live new-input wake or ready transition.
+      for (const scenario of ["missing_boundary", "legacy_405"] as const) {
+        const p25State = createInMemoryTeamHubRuntimeState();
+        putLocalAgent(p25State, "agent-ag", "antigravity", "ag-pro");
+        const roomId = `room-p25-${scenario}`;
+        const ref = metaRef("agent-ag", roomId);
+        const key = encodeExecutionContextRef(ref);
+        await p25State.client.ensureContext({
+          ref: { kind: "meta", agent_id: "agent-ag", room_id: roomId },
+          target_residency: "active",
+        });
+        let upgraded = false;
+        let activateCalls = 0;
+        let failEndpointCalls = 0;
+        let serverWaitingIds: string[] = ["msg-a"];
+        const p25Client = new Proxy(p25State.client, {
+          get(target, prop) {
+            if (prop === "getWorkState") {
+              return async () => {
+                if (!upgraded && scenario === "missing_boundary") {
+                  return {
+                    has_pending_work: true,
+                    has_queued_runs: true,
+                    message_steers: [],
+                  };
+                }
+                return {
+                  has_pending_work: serverWaitingIds.length > 0,
+                  has_queued_runs: serverWaitingIds.length > 0,
+                  message_steers: [],
+                  max_input_sequence: upgraded ? "2" : "1",
+                  waiting_input_ids: [...serverWaitingIds],
+                };
+              };
+            }
+            if (prop === "failUnavailableWaiting") {
+              return async (body: {
+                readonly allowed_input_ids?: readonly string[];
+              }) => {
+                failEndpointCalls += 1;
+                if (!upgraded) {
+                  throw new TeamHubRuntimeStateError(
+                    405,
+                    "method not allowed",
+                    "METHOD_NOT_ALLOWED",
+                    false,
+                  );
+                }
+                const allowed = new Set(body.allowed_input_ids ?? []);
+                serverWaitingIds = serverWaitingIds.filter(
+                  (id) => !allowed.has(id),
+                );
+                return {
+                  skipped_running: false,
+                  failed_run_ids: ["run-settled"],
+                  settled_steer_count: 0,
+                  remaining_waiting_count: serverWaitingIds.length,
+                  suspended: false,
+                };
+              };
+            }
+            return Reflect.get(target, prop, target);
+          },
+        });
+        const wakes = new RunWakeDispatcher({
+          claimContext: async () => undefined,
+          listWaitingContexts: async () =>
+            serverWaitingIds.length > 0 ? [key] : [],
+        });
+        const ghost = createInMemoryGhostStore<LocalRuntimeSettings>();
+        await ghost.insert({
+          agentId: "agent-ag",
+          tenantId: "tenant-acme",
+          revision: "1",
+          agent: { name: "AG Agent", instructions: "Help" },
+          runtime: c2Ag,
+        });
+        await ghost.setActorId("agent-ag", "actor-ag");
+        const ctxStore = createInMemoryExecutionContextStore();
+        await ctxStore.ensure(ref, "active");
+        const reg = new ExecutorRegistry<LocalRuntimeSettings>({
+          identityResolver: {
+            resolveIdentity: async () => ({
+              actorId: "actor-ag",
+              agentType: "general",
+              sponsor: { actorId: "actor-alice", displayName: "Alice" },
+            }),
+          },
+          ghostStore: ghost,
+          contextStore: ctxStore,
+          executorServices: {
+            activator: {
+              activate: vi.fn(async () => {
+                activateCalls += 1;
+                throw new LocalRuntimeAuthenticationRequiredError(
+                  "antigravity",
+                );
+              }),
+            },
+            stateFactory: async ({ ref: stateRef }) =>
+              createTeamHubContextRuntimeState({
+                client: p25Client,
+                ref: stateRef,
+                configurationRevision: "1",
+                providerKind: "antigravity",
+                nativeProviderType: "antigravity",
+              }),
+          },
+          features: createBuiltinAgentFeatures({
+            services: {
+              runWakes: wakes,
+              logger: {
+                log: () => undefined,
+                child() {
+                  return this;
+                },
+              },
+            },
+          }),
+          restoreRecovery: {
+            isRecoverable: ({ error }) =>
+              isRecoverableContextRestoreFailure({ error }),
+            classifyRetryCategory: ({ error }) =>
+              classifyContextRestoreRetryCategory({ error }),
+            readyScopeKey: (rt) =>
+              `${rt.placement.computerId}\0${rt.placement.runtimeType}`,
+            // Even if runtime diagnostics still report ready, scanNow MUST stay paused!
+            isRuntimeReady: () => true,
+          },
+        });
+        try {
+          await expect(reg.restore()).rejects.toThrow(AggregateError);
+          expect(activateCalls).toBe(1);
+          expect(failEndpointCalls).toBe(scenario === "legacy_405" ? 1 : 0);
+
+          // 3 periodic scans MUST NOT re-activate or repeat 405s!
+          for (let i = 0; i < 3; i += 1) {
+            await wakes.scanNow();
+            await vi.advanceTimersByTimeAsync(35_000);
+          }
+          expect(activateCalls).toBe(1);
+          expect(failEndpointCalls).toBe(scenario === "legacy_405" ? 1 : 0);
+
+          // TeamHub upgrades and live new input B arrives -> unlocks pause & settles!
+          upgraded = true;
+          serverWaitingIds = ["msg-a", "msg-b"];
+          wakes.wake(key, "queued");
+          await vi.advanceTimersByTimeAsync(50);
+          await waitUntil(() => serverWaitingIds.length === 0);
+          expect(activateCalls).toBe(2);
+          expect(failEndpointCalls).toBe(scenario === "legacy_405" ? 2 : 1);
+        } finally {
+          wakes.close();
+          await reg.close().catch(() => undefined);
+        }
       }
     } finally {
       vi.useRealTimers();

@@ -88,11 +88,14 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
       : (this.#generations.get(scopeKey) ?? 0);
   }
 
-  inFlightGeneration(key: string): number | undefined {
+  inFlightGeneration(key: string, scopeKey?: string): number | undefined {
     const entries = this.#inFlight.get(key);
     if (!entries || entries.size === 0) return undefined;
     let latest: number | undefined;
-    for (const tracked of entries.values()) latest = tracked.generation;
+    for (const tracked of entries.values()) {
+      if (scopeKey !== undefined && tracked.scopeKey !== scopeKey) continue;
+      latest = tracked.generation;
+    }
     return latest;
   }
 

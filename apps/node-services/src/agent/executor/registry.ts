@@ -2,9 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { asError } from "@linger/service-kit";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
 import type { ContextBootstrap } from "../agent-features/contracts.js";
-import type {
-  RunWakeKind,
-  RunWakeSource,
+import {
+  nextWaitingSnapshotTick,
+  type RunWakeKind,
+  type RunWakeSource,
 } from "../agent-features/inbox-source/types.js";
 import {
   createAgentLogger,
@@ -277,6 +278,7 @@ export class ExecutorRegistry<
       readonly runtime: TRuntimeSettings;
       readonly pausedAtMaxInputSequence?: string;
       readonly pausedAtWaitingInputIds?: ReadonlySet<string>;
+      readonly requireReadyTransition?: boolean;
     }
   >();
   readonly #closeAbort = new AbortController();
@@ -363,7 +365,8 @@ export class ExecutorRegistry<
       this.#shouldSuspendRestoreFailure(ref, runtime, error),
     retryActivationLater: async (context, error) => {
       const record = await this.#contextStore.get(context.ref);
-      if (record)
+      if (record) {
+        const scopeKey = this.#scopeKey(context.runtime);
         await this.#scheduleRestoreRetry(
           record,
           "restored",
@@ -371,14 +374,20 @@ export class ExecutorRegistry<
           error,
           1,
           {
-            readyGenBefore: this.#readyTracker.inFlightGeneration(context.key),
+            readyGenBefore: this.#readyTracker.inFlightGeneration(
+              context.key,
+              scopeKey,
+            ),
           },
         );
+      }
     },
+    pauseUnsettledWaitingWork: (context) =>
+      this.#pauseUnsettledWaitingWork(context),
     canRunMaintenance: (runtime) => this.#canRunMaintenance?.(runtime) === true,
     isSuperseded: (context) => this.#isSuperseded(context),
-    takeUpQueuedInputSlow: (context, kind, source) =>
-      this.#takeUpQueuedInputSlow(context, kind, source),
+    takeUpQueuedInputSlow: (context, kind, source, wakeTick) =>
+      this.#takeUpQueuedInputSlow(context, kind, source, wakeTick),
   };
   #unsubscribeContextStore: (() => void) | null = null;
   #unsubscribeContextUnbind: (() => void) | null = null;
@@ -1006,7 +1015,8 @@ export class ExecutorRegistry<
       );
       const runId = await context.acceptTrustedTurn(delivery.messages);
       try {
-        await context.requestActive("trusted_turn");
+        await this.#activateWithReadyTracking(context, "trusted_turn");
+        this.#readyTracker.clearKey(context.key);
       } catch (error) {
         this.#contextLogger(delivery.target).log(
           "warn",
@@ -1101,7 +1111,8 @@ export class ExecutorRegistry<
             encodeExecutionContextRef(ref),
           );
           const context = await this.#ensureMaterializedContext(ref, false);
-          await context.requestActive("start");
+          await this.#activateWithReadyTracking(context, "start");
+          this.#readyTracker.clearKey(context.key);
         }),
       ref,
     );
@@ -1123,7 +1134,8 @@ export class ExecutorRegistry<
             );
           }
           const context = await this.#materializeCurrentContextRevision(record);
-          await context.requestActive("resume");
+          await this.#activateWithReadyTracking(context, "resume");
+          this.#readyTracker.clearKey(context.key);
         }),
       ref,
     );
@@ -2119,9 +2131,17 @@ export class ExecutorRegistry<
       await this.#stopUnboundContext(record.ref);
       return;
     }
-    const scopeKey = this.#scopeKey(runtime);
-    this.#readyTracker.retainScope(scopeKey);
-    const readyGenBefore = this.#readyTracker.current(scopeKey);
+    let trackedScopeKey = this.#scopeKey(runtime);
+    this.#readyTracker.retainScope(trackedScopeKey);
+    let readyGenBefore = this.#readyTracker.current(trackedScopeKey);
+    const switchTrackedScope = (nextRuntime: TRuntimeSettings): void => {
+      const nextScopeKey = this.#scopeKey(nextRuntime);
+      if (nextScopeKey === trackedScopeKey) return;
+      this.#readyTracker.retainScope(nextScopeKey);
+      this.#readyTracker.releaseScope(trackedScopeKey);
+      trackedScopeKey = nextScopeKey;
+      readyGenBefore = this.#readyTracker.current(trackedScopeKey);
+    };
     const nextAttemptFor = (err: unknown, rt: TRuntimeSettings) =>
       (categoryAttempts?.get(
         this.#retryCategory({ error: err, ref: record.ref, runtime: rt }),
@@ -2162,15 +2182,16 @@ export class ExecutorRegistry<
           bootstrap,
         );
         activeRuntime = context.runtime;
+        switchTrackedScope(activeRuntime);
         if (
           current.targetResidency === "active" &&
           (!this.#lazyRestoreReasons.has(key) ||
-            (await this.#restoreRequiresActivation(current, context.runtime)))
+            (await this.#restoreRequiresActivation(current, activeRuntime)))
         ) {
           await this.#readyTracker.track(
             key,
-            this.#scopeKey(context.runtime),
-            context.runtime,
+            trackedScopeKey,
+            activeRuntime,
             () => context.requestActive("restore_retry"),
           );
         }
@@ -2206,7 +2227,7 @@ export class ExecutorRegistry<
         );
       }
     } finally {
-      this.#readyTracker.releaseScope(scopeKey);
+      this.#readyTracker.releaseScope(trackedScopeKey);
     }
   }
 
@@ -2437,10 +2458,54 @@ export class ExecutorRegistry<
     );
   }
 
+  async #activateWithReadyTracking(
+    context: ContextExecutor<TRuntimeSettings>,
+    reason: string,
+    persistTarget = true,
+  ): Promise<void> {
+    const scopeKey = this.#scopeKey(context.runtime);
+    this.#readyTracker.retainScope(scopeKey);
+    try {
+      await this.#readyTracker.track(
+        context.key,
+        scopeKey,
+        context.runtime,
+        () => context.requestActive(reason, persistTarget),
+      );
+    } finally {
+      this.#readyTracker.releaseScope(scopeKey);
+    }
+  }
+
+  #pauseUnsettledWaitingWork(context: ContextExecutor<TRuntimeSettings>): void {
+    const key = context.key;
+    if (
+      this.#closeAbort.signal.aborted ||
+      this.#deletingAgents.has(context.ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
+      return;
+    }
+    const pausedAtMaxInputSequence = context.observedWaitingInputSequence();
+    const observedIds = context.observedWaitingInputIds();
+    this.#pausedUnavailableRestores.set(key, {
+      record: context.record,
+      runtime: context.runtime,
+      requireReadyTransition: true,
+      ...(pausedAtMaxInputSequence !== undefined
+        ? { pausedAtMaxInputSequence }
+        : {}),
+      ...(observedIds !== undefined
+        ? { pausedAtWaitingInputIds: new Set(observedIds) }
+        : {}),
+    });
+  }
+
   async #takeUpQueuedInputSlow(
     context: ContextExecutor<TRuntimeSettings>,
     kind: RunWakeKind,
     source: RunWakeSource = "event",
+    wakeTick = nextWaitingSnapshotTick(),
   ): Promise<void> {
     const record = context.record;
     const ref = record.ref;
@@ -2468,6 +2533,7 @@ export class ExecutorRegistry<
       const paused = this.#pausedUnavailableRestores.get(key);
       if (paused) {
         const readyNow =
+          !paused.requireReadyTransition &&
           this.#restoreRecovery?.isRuntimeReady?.(context.runtime) === true;
         let hasNewerInput = false;
         if (!readyNow) {
@@ -2517,32 +2583,18 @@ export class ExecutorRegistry<
             targetResidency: "active",
           })
         : ((await this.#replaceSupersededIdleContext(context)) ?? context);
-      // Invalidate stale/empty waiting-input snapshots before activating on a
-      // queued/steered wake so post-settlement arrivals are captured before
-      // preflight (while preserving zero extra round trips on a freshly
-      // initialized Context that already observed non-empty waiting inputs).
-      const cachedIds = current.observedWaitingInputIds();
-      if (
-        current.hasAttemptedActivation ||
-        cachedIds === undefined ||
-        cachedIds.length === 0
-      ) {
-        current.invalidateWaitingInputSnapshot();
-      }
+      // Invalidate any cached waiting-input snapshot read before this wake
+      // arrived (so cold-loaded [A] never misses coalesced B), while reusing a
+      // snapshot proven to have been read after this wake (e.g. fresh early-wake
+      // claim initialize or the pause check refresh above).
+      current.invalidateWaitingInputSnapshotBefore(wakeTick);
       // TeamHub needs no residency write for a Context that already targets
       // active residency; only a suspended one is recorded as wanted again.
-      const wakeScopeKey = this.#scopeKey(current.runtime);
-      this.#readyTracker.retainScope(wakeScopeKey);
-      try {
-        await this.#readyTracker.track(key, wakeScopeKey, current.runtime, () =>
-          current.requestActive(
-            "queued_input",
-            current.targetResidency !== "active",
-          ),
-        );
-      } finally {
-        this.#readyTracker.releaseScope(wakeScopeKey);
-      }
+      await this.#activateWithReadyTracking(
+        current,
+        "queued_input",
+        current.targetResidency !== "active",
+      );
       this.#pausedUnavailableRestores.delete(key);
       this.#readyTracker.clearKey(key);
       current.notifyQueuedInput(kind);
@@ -2868,7 +2920,10 @@ export class ExecutorRegistry<
       this.#pausedUnavailableRestores.has(key)
     ) {
       const paused = this.#pausedUnavailableRestores.get(key)!;
-      if (this.#restoreRecovery?.isRuntimeReady?.(paused.runtime) !== true) {
+      if (
+        paused.requireReadyTransition ||
+        this.#restoreRecovery?.isRuntimeReady?.(paused.runtime) !== true
+      ) {
         return;
       }
       this.#pausedUnavailableRestores.delete(key);

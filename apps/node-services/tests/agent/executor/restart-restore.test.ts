@@ -1017,4 +1017,76 @@ describe("restart Context restore orchestration", () => {
       eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
     ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
   });
+
+  it("does not drop a single ready fired four queueMicrotasks after first admit returns runtime_unavailable", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    let unsubscribes = 0;
+    const listeners = new Set<
+      (
+        computerId: string,
+        readyRuntimeTypes?: readonly LocalRuntimeType[],
+      ) => void
+    >();
+    let readyNow = false;
+    const { deps, logs } = harness({
+      keys: [keyOf("room-microtask-gap")],
+      subscribeLocalComputerReady: vi.fn((listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          unsubscribes += 1;
+        };
+      }),
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          // Schedule the ONLY ready event 4 microtask turns after admit returns,
+          // exercising the former gap between attempt's finally unsubscribe and outer park().
+          queueMicrotask(() =>
+            queueMicrotask(() =>
+              queueMicrotask(() =>
+                queueMicrotask(() => {
+                  readyNow = true;
+                  for (const listener of [...listeners]) {
+                    listener("computer-1", ["antigravity"]);
+                  }
+                }),
+              ),
+            ),
+          );
+          return {
+            status: "runtime_unavailable",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return readyNow
+          ? {
+              status: "eligible",
+              computerId: "computer-1",
+              runtimeType: "antigravity",
+            }
+          : {
+              status: "runtime_unavailable",
+              computerId: "computer-1",
+              runtimeType: "antigravity",
+            };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    await vi.waitFor(() => {
+      expect(restoreCalls).toBe(1);
+      expect(listeners.size).toBe(0);
+    });
+    expect(admitCalls).toBe(2);
+    // Must never have dropped the subscription mid-handoff (only 1 final unsubscribe after restore).
+    expect(unsubscribes).toBe(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+  });
 });

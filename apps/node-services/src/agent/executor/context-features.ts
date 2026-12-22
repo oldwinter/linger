@@ -46,7 +46,11 @@ export interface ContextFeatureBinding {
     message: Message,
     options?: FeatureSubmitOptions,
   ): Promise<FeatureSubmitResult>;
-  takeUpQueuedInput(kind: RunWakeKind, source?: RunWakeSource): Promise<void>;
+  takeUpQueuedInput(
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+    wakeTick?: number,
+  ): Promise<void>;
   /** A feature timer fired on the bound executor. */
   onTimer(name: string): void;
   trackBackground(
@@ -132,10 +136,10 @@ export function composeExecutorFeatures(input: {
     binding.isBound();
   const host: BuiltinFeatureHost = {
     inbox: {
-      takeUpQueuedInput: (context, kind, source) => {
+      takeUpQueuedInput: (context, kind, source, wakeTick) => {
         if (!bound(context)) return;
         binding.trackBackground(
-          binding.takeUpQueuedInput(kind, source),
+          binding.takeUpQueuedInput(kind, source, wakeTick),
           record.ref,
           "activation.after_queued_input_failed",
           { kind, ...(source ? { source } : {}) },

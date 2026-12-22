@@ -52,10 +52,18 @@ export type RunWakeKind = "queued" | "steered";
 /** Whether a wake came from a live TeamHub input event or a periodic fallback scan. */
 export type RunWakeSource = "event" | "scan";
 
+let waitingSnapshotClock = 0;
+
+/** Monotonic process-local causal tick ordering work-state snapshots against wakes. */
+export function nextWaitingSnapshotTick(): number {
+  waitingSnapshotClock += 1;
+  return waitingSnapshotClock;
+}
+
 /** One bound Context instance that takes up its queued TeamHub work. */
 export interface RunWakeTarget {
   readonly ref: Readonly<ExecutionContextRef>;
-  wake(kind: RunWakeKind, source?: RunWakeSource): void;
+  wake(kind: RunWakeKind, source?: RunWakeSource, wakeTick?: number): void;
 }
 
 export interface RunWakeTargetHandle {

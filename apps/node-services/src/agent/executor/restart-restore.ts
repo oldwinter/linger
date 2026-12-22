@@ -418,15 +418,22 @@ export const restoreRecentlyUsedContexts = async (
         );
         if (step.done) {
           if (
-            (step.outcome.status === "offline" ||
-              step.outcome.status === "runtime_unavailable") &&
-            step.readyEpochAtReturn !== undefined &&
-            readyEpoch(step.outcome.computerId, step.outcome.runtimeType) !==
-              step.readyEpochAtReturn &&
-            claimDegradeRetries < 2
+            step.outcome.status === "offline" ||
+            step.outcome.status === "runtime_unavailable"
           ) {
-            claimDegradeRetries += 1;
-            continue;
+            if (
+              step.readyEpochAtReturn !== undefined &&
+              readyEpoch(step.outcome.computerId, step.outcome.runtimeType) !==
+                step.readyEpochAtReturn &&
+              claimDegradeRetries < 2
+            ) {
+              claimDegradeRetries += 1;
+              continue;
+            }
+            // Park synchronously BEFORE exiting attempt's finally/releaseIfIdle
+            // so there is zero microtask gap between checking readyEpoch,
+            // registering in parked, and releasing temporary subscriptions.
+            park(ref, step.outcome.computerId, step.outcome.runtimeType);
           }
           return step.outcome;
         }
@@ -534,18 +541,13 @@ export const restoreRecentlyUsedContexts = async (
     ensureSubscription();
   };
 
-  // Shared by the first pass and deferred restores: offline and runtime-unavailable
-  // outcomes park again until the matching Computer/Runtime becomes ready.
+  // attempt() parks offline and runtime-unavailable outcomes synchronously
+  // before releasing its active attempt count, so deferred and initial passes
+  // simply pass the outcome through.
   const settle = (
-    ref: Readonly<ExecutionContextRef>,
+    _ref: Readonly<ExecutionContextRef>,
     outcome: AttemptOutcome,
   ): AttemptOutcome => {
-    if (
-      outcome.status === "offline" ||
-      outcome.status === "runtime_unavailable"
-    ) {
-      park(ref, outcome.computerId, outcome.runtimeType);
-    }
     releaseIfIdle();
     return outcome;
   };

@@ -3,12 +3,13 @@ import {
   createAgentLogger,
   type AgentLogger,
 } from "../../observability/agent-log.js";
-import type {
-  RunWakeKind,
-  RunWakeSource,
-  RunWakeTarget,
-  RunWakeTargetHandle,
-  RunWakeTargetRegistrar,
+import {
+  nextWaitingSnapshotTick,
+  type RunWakeKind,
+  type RunWakeSource,
+  type RunWakeTarget,
+  type RunWakeTargetHandle,
+  type RunWakeTargetRegistrar,
 } from "./types.js";
 
 export interface RunWakeDispatcherOptions {
@@ -57,7 +58,10 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
   readonly #earlyWakes = new Map<
     string,
     {
-      readonly kinds: Map<RunWakeKind, RunWakeSource>;
+      readonly kinds: Map<
+        RunWakeKind,
+        { readonly source: RunWakeSource; readonly wakeTick: number }
+      >;
       readonly receivedAt: number;
     }
   >();
@@ -90,8 +94,8 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       throw new Error(`Run wake target already exists for ${key}`);
     this.#targets.set(key, target);
     const early = this.#takeEarlyWake(key);
-    for (const [kind, source] of early ?? [])
-      this.#deliver(key, target, kind, source);
+    for (const [kind, entry] of early ?? [])
+      this.#deliver(key, target, kind, entry.source, entry.wakeTick);
     return {
       stop: () => {
         if (this.#targets.get(key) === target) this.#targets.delete(key);
@@ -106,12 +110,13 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     source: RunWakeSource = "event",
   ): void {
     if (this.#stop.signal.aborted) return;
+    const wakeTick = nextWaitingSnapshotTick();
     const target = this.#targets.get(contextKey);
     if (target) {
-      this.#deliver(contextKey, target, kind, source);
+      this.#deliver(contextKey, target, kind, source, wakeTick);
       return;
     }
-    this.#recordEarlyWake(contextKey, kind, source);
+    this.#recordEarlyWake(contextKey, kind, source, wakeTick);
     void Promise.resolve()
       .then(() => {
         if (this.#stop.signal.aborted) return;
@@ -189,10 +194,10 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     target: RunWakeTarget,
     kind: RunWakeKind,
     source: RunWakeSource,
+    wakeTick: number,
   ) {
     try {
-      if (source === "scan") target.wake(kind, "scan");
-      else target.wake(kind);
+      target.wake(kind, source, wakeTick);
     } catch (error) {
       this.#logger.log("warn", RUN_WAKE_LOG_EVENTS.targetFailed, {
         contextKey,
@@ -207,6 +212,7 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     contextKey: string,
     kind: RunWakeKind,
     source: RunWakeSource,
+    wakeTick: number,
   ): void {
     const now = this.#now();
     this.#purgeEarlyWakes(now);
@@ -217,10 +223,17 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
       const oldest = this.#earlyWakes.keys().next().value;
       if (oldest !== undefined) this.#earlyWakes.delete(oldest);
     }
-    const kinds = existing?.kinds ?? new Map<RunWakeKind, RunWakeSource>();
-    if (kinds.get(kind) !== "event") {
-      kinds.set(kind, source);
-    }
+    const kinds =
+      existing?.kinds ??
+      new Map<
+        RunWakeKind,
+        { readonly source: RunWakeSource; readonly wakeTick: number }
+      >();
+    const prev = kinds.get(kind);
+    kinds.set(kind, {
+      source: prev?.source === "event" ? "event" : source,
+      wakeTick: prev ? Math.max(prev.wakeTick, wakeTick) : wakeTick,
+    });
     this.#earlyWakes.set(contextKey, {
       kinds,
       receivedAt: now,
@@ -229,7 +242,12 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
 
   #takeEarlyWake(
     contextKey: string,
-  ): ReadonlyMap<RunWakeKind, RunWakeSource> | undefined {
+  ):
+    | ReadonlyMap<
+        RunWakeKind,
+        { readonly source: RunWakeSource; readonly wakeTick: number }
+      >
+    | undefined {
     this.#purgeEarlyWakes(this.#now());
     const wake = this.#earlyWakes.get(contextKey);
     this.#earlyWakes.delete(contextKey);

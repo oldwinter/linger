@@ -1,3 +1,4 @@
+import { nextWaitingSnapshotTick } from "../agent-features/inbox-source/types.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import { acceptedNotificationInput } from "../prompt/accepted-notification.js";
 import type { RecentContextMessages } from "../prompt/inbox-notification.js";
@@ -178,6 +179,11 @@ export interface ContextRuntimeStatePort {
   >;
   /** Marks cached waiting-input snapshots stale so the next capture refreshes. */
   invalidateWaitingInputSnapshot?(): void;
+  /**
+   * Marks cached waiting-input snapshots stale unless the snapshot read
+   * started at or after `tick` (e.g. a wake-claimed cold-start initialize).
+   */
+  invalidateWaitingInputSnapshotBefore?(tick: number): void;
   /** Last observed max waiting input_sequence without triggering a network read. */
   observedWaitingInputSequence?(): string | undefined;
   /** Last observed visible waiting input_ids without triggering a network read. */
@@ -479,6 +485,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   #observedMaxInputSequence: bigint | undefined;
   #observedWaitingInputIds: Set<string> | undefined;
   #waitingInputSnapshotFresh = false;
+  #waitingInputSnapshotTick: number | undefined;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -1217,6 +1224,16 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   invalidateWaitingInputSnapshot(): void {
     this.#waitingInputSnapshotFresh = false;
+    this.#waitingInputSnapshotTick = undefined;
+  }
+
+  invalidateWaitingInputSnapshotBefore(tick: number): void {
+    if (
+      this.#waitingInputSnapshotTick === undefined ||
+      this.#waitingInputSnapshotTick < tick
+    ) {
+      this.#waitingInputSnapshotFresh = false;
+    }
   }
 
   async captureWaitingInputIds(): Promise<readonly string[] | undefined> {
@@ -1297,6 +1314,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         input.signal,
       );
       this.#waitingInputSnapshotFresh = false;
+      this.#waitingInputSnapshotTick = undefined;
       if (result.remaining_waiting_count === 0) {
         this.#hasQueuedRuns = false;
         this.#hasPendingWork = false;
@@ -1334,6 +1352,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = false;
     this.#waitingInputSnapshotFresh = false;
+    this.#waitingInputSnapshotTick = undefined;
     this.#terminalRecoveryStop.abort();
     this.#onClose?.();
   }
@@ -1403,6 +1422,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async #refreshWorkState(): Promise<void> {
     const seq = ++this.#workStateSeq;
     const mark = this.#queuedWorkMark;
+    const readStartedAtTick = nextWaitingSnapshotTick();
     const state = await this.#client.getWorkState(this.#contextKey);
     if (this.#closed || seq < this.#appliedWorkStateSeq) return;
     this.#appliedWorkStateSeq = seq;
@@ -1433,12 +1453,15 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       if (state.waiting_input_ids !== undefined) {
         this.#observedWaitingInputIds = new Set(state.waiting_input_ids);
         this.#waitingInputSnapshotFresh = true;
+        this.#waitingInputSnapshotTick = readStartedAtTick;
       } else {
         this.#observedWaitingInputIds = undefined;
         this.#waitingInputSnapshotFresh = false;
+        this.#waitingInputSnapshotTick = undefined;
       }
     } else {
       this.#waitingInputSnapshotFresh = false;
+      this.#waitingInputSnapshotTick = undefined;
       if (state.max_input_sequence !== undefined) {
         this.#advanceObservedInputSequence(state.max_input_sequence);
       }
@@ -1486,6 +1509,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = true;
     this.#waitingInputSnapshotFresh = false;
+    this.#waitingInputSnapshotTick = undefined;
     this.#recordQueuedWork();
   }
 

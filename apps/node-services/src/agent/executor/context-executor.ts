@@ -11,9 +11,10 @@ import {
 } from "../observability/agent-log.js";
 import type { ComposedContextFeatures } from "../agent-features/compose.js";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
-import type {
-  RunWakeKind,
-  RunWakeSource,
+import {
+  nextWaitingSnapshotTick,
+  type RunWakeKind,
+  type RunWakeSource,
 } from "../agent-features/inbox-source/types.js";
 import { TOOL_APPROVAL_FEATURE_ID } from "../agent-features/tool-approval/index.js";
 import { inboxInputFact } from "../agent-features/inbox-source/accepted-fact.js";
@@ -338,6 +339,14 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   invalidateWaitingInputSnapshot(): void {
+    this.#state?.invalidateWaitingInputSnapshot?.();
+  }
+
+  invalidateWaitingInputSnapshotBefore(tick: number): void {
+    if (this.#state?.invalidateWaitingInputSnapshotBefore) {
+      this.#state.invalidateWaitingInputSnapshotBefore(tick);
+      return;
+    }
     this.#state?.invalidateWaitingInputSnapshot?.();
   }
 
@@ -750,6 +759,7 @@ export class ContextExecutor<TRuntimeSettings> {
   async takeUpQueuedInput(
     kind: RunWakeKind,
     source: RunWakeSource = "event",
+    wakeTick = nextWaitingSnapshotTick(),
   ): Promise<void> {
     // An unused preparation takes the slow path, which re-reads the Agent's
     // configuration once: a profile edit does not notify Agent Service, and
@@ -764,7 +774,7 @@ export class ContextExecutor<TRuntimeSettings> {
       return;
     }
     await this.#ready;
-    await this.#host.takeUpQueuedInputSlow(this, kind, source);
+    await this.#host.takeUpQueuedInputSlow(this, kind, source, wakeTick);
   }
 
   #isReadyForQueuedInput(): boolean {
@@ -2413,6 +2423,9 @@ export class ContextExecutor<TRuntimeSettings> {
             "runtime.activation.auth_failure_settle_skipped_without_boundary",
             { activationId, failureCode: failure.code },
           );
+          if (authFailureInputIds === undefined || state.hasPendingWork()) {
+            await this.#host.pauseUnsettledWaitingWork?.(this);
+          }
           return;
         }
         const settled = await state.failUnavailableWaiting({
@@ -2428,6 +2441,7 @@ export class ContextExecutor<TRuntimeSettings> {
             "runtime.activation.auth_failure_settle_unsupported",
             { activationId, failureCode: failure.code },
           );
+          await this.#host.pauseUnsettledWaitingWork?.(this);
           return;
         }
         for (const runId of settled.failedRunIds) {
