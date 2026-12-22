@@ -173,6 +173,22 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 	return meta, true
 }
 
+// parseSkillFrontmatterName extracts a trimmed frontmatter name from a bounded
+// prefix even when the manifest is oversized or missing a valid description.
+func parseSkillFrontmatterName(raw []byte) string {
+	parts := strings.SplitN(strings.ReplaceAll(string(raw), "\r\n", "\n"), "---", 3)
+	if len(parts) < 3 || strings.TrimSpace(parts[0]) != "" {
+		return ""
+	}
+	var meta struct {
+		Name string
+	}
+	if yaml.Unmarshal([]byte(parts[1]), &meta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Name)
+}
+
 // SyncClaudeSkills links inherited Skills into the isolated Claude
 // configuration directory, which the Runtime loads as its `user` setting
 // source. Claude Code identifies a Skill by its directory name, not by the
@@ -200,9 +216,15 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		skills = nil
 	}
 	platform := map[string]bool{}
-	if entries, err := os.ReadDir(platformSkillRoot); err == nil {
-		for _, entry := range entries {
-			platform[entry.Name()] = true
+	if platformSkillRoot != "" {
+		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
+		if exceeded {
+			return nil, fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		if err == nil {
+			for _, entry := range entries {
+				platform[entry.Name()] = true
+			}
 		}
 	}
 	expected := map[string]string{}
@@ -212,26 +234,27 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	entries, err := os.ReadDir(root)
+	skillsRoot, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
-		path := filepath.Join(root, entry.Name())
-		linked, err := os.Readlink(path)
-		if err != nil {
+	defer skillsRoot.Close()
+	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+		name := entry.Name()
+		linked, linkErr := skillsRoot.Readlink(name)
+		if linkErr != nil {
 			// This directory is daemon-owned. Anything in it that is no longer a
 			// link is stale state to replace, not an Operation failure.
-			if err := os.RemoveAll(path); err != nil {
-				return nil, err
-			}
-			continue
+			return os.RemoveAll(filepath.Join(root, name))
 		}
-		if expected[entry.Name()] != linked {
-			if err := os.Remove(path); err != nil {
-				return nil, err
+		if expected[name] != linked {
+			if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return removeErr
 			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	names := make([]string, 0, len(expected))
 	for name, source := range expected {

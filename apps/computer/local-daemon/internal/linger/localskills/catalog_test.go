@@ -655,3 +655,181 @@ func TestCatalogCodexScanFailsOnUnreadableConfigWithoutWashingDisabledState(t *t
 		}
 	}
 }
+
+func TestCatalogCodexAgentsAliasDoesNotPreemptReadyCodexSkill(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+
+	// Cross-root alias: ~/.agents/skills/report-alias -> ~/.codex/skills/report.
+	// ~/.agents/skills is scanned first, so the alias must NOT occupy seenDirs
+	// and downgrade codex/report to unsupported with a zero digest (P2-2).
+	codexReport := filepath.Join(codexRoot, "report")
+	writeSkillFile(t, filepath.Join(codexReport, "SKILL.md"),
+		"---\nname: report\ndescription: Codex report skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexReport, "references", "template.md"),
+		"CODEX_REPORT\n", 0o600)
+	if err := os.MkdirAll(agentsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := createTestDirectoryLink(codexReport, filepath.Join(agentsRoot, "report-alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Intra-root alias sorted before real directory: ~/.agents/skills/aaa-alias -> my-skill.
+	userSkill := filepath.Join(agentsRoot, "my-skill")
+	writeSkillFile(t, filepath.Join(userSkill, "SKILL.md"),
+		"---\nname: my-skill\ndescription: User skill\n---\n", 0o600)
+	if err := createTestDirectoryLink(userSkill, filepath.Join(agentsRoot, "aaa-alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+	scan := testCommand(now)
+	scan.RuntimeType = "codex"
+	scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+	if scanned.Outcome != wire.OutcomeSucceeded {
+		t.Fatalf("scan outcome = %q, want succeeded", scanned.Outcome)
+	}
+	byName := make(map[string]Candidate, len(scanned.Items))
+	for _, item := range scanned.Items {
+		byName[item.Name] = item
+	}
+	zeroSHA := strings.Repeat("0", 64)
+	for _, name := range []string{"report", "my-skill"} {
+		cand, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing ready candidate %q in %+v", name, scanned.Items)
+		}
+		if cand.Importability != "ready" || cand.PackageSHA256 == "" || cand.PackageSHA256 == zeroSHA {
+			t.Fatalf("candidate %q was preempted by alias: %+v", name, cand)
+		}
+	}
+
+	// Confirm packaging report with the scanned digest succeeds.
+	pkgCmd := Command{
+		Type: wire.TypeExecute, Kind: wire.KindSkillsPackage, ProtocolVersion: wire.ProtocolVersion,
+		CommandID: "command-package-alias", RunnerID: "computer-local", TenantID: "tenant-acme",
+		OwnerActorID: "actor-alice", ConnectionEpoch: 1, ExpiresAt: now.Add(time.Hour),
+		RuntimeType: "codex", SkillName: "report", ExpectedPackageSHA256: byName["report"].PackageSHA256,
+	}
+	packaged := handleOutcome[packagedOutcome](t, catalog, pkgCmd)
+	if packaged.Outcome != wire.OutcomeSucceeded || packaged.PackageSHA256 != byName["report"].PackageSHA256 {
+		t.Fatalf("package report failed: %+v", packaged)
+	}
+}
+
+func TestInspectSkillBoundsLargeDirectoryRead(t *testing.T) {
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "huge-skill")
+	writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"),
+		"---\nname: huge-skill\ndescription: Huge skill dir\n---\n", 0o600)
+	refsDir := filepath.Join(skillDir, "references")
+	if err := os.MkdirAll(refsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxLocalSkillScanEntries+4; i++ {
+		if err := os.WriteFile(filepath.Join(refsDir, fmt.Sprintf("doc-%04d.md", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := inspectSkill(skillDir, os.Getuid())
+	typed := asCatalogError(err)
+	if typed == nil || typed.Code != "LOCAL_SKILL_LIMIT_EXCEEDED" {
+		t.Fatalf("inspectSkill on 4100-file dir = %v, want LOCAL_SKILL_LIMIT_EXCEEDED", err)
+	}
+}
+
+func TestCatalogScanClassifiesAndSanitizesPermissionErrorsWithoutPathLeak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 000 does not block owner reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX 000 file permissions")
+	}
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
+	assertSanitizedFailure := func(t *testing.T, catalog *Catalog, home, runtimeType, wantCode string) {
+		t.Helper()
+		scan := testCommand(now)
+		scan.RuntimeType = runtimeType
+		encoded, err := json.Marshal(scan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawOutcome, err := catalog.Handle(context.Background(), encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawJSON := string(rawOutcome)
+		if strings.Contains(rawJSON, home) || strings.Contains(rawJSON, filepath.Base(home)) {
+			t.Fatalf("error JSON leaked host HOME path %q: %s", home, rawJSON)
+		}
+		var failed failedOutcome
+		if err := json.Unmarshal(rawOutcome, &failed); err != nil {
+			t.Fatalf("unmarshal failed outcome: %v (%s)", err, rawJSON)
+		}
+		if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != wantCode {
+			t.Fatalf("runtime %s error = %+v, want failed %s", runtimeType, failed, wantCode)
+		}
+	}
+
+	t.Run("unreadable_codex_config_toml", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, ".codex", "config.toml")
+		writeSkillFile(t, cfgPath, "[[skills.config]]\nname = \"x\"\nenabled = false\n", 0o600)
+		if err := os.Chmod(cfgPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "codex", "LOCAL_SKILL_CONFIG_UNREADABLE")
+	})
+
+	t.Run("malformed_codex_config_toml", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, ".codex", "config.toml")
+		writeSkillFile(t, cfgPath, "[[skills.config]\nbroken = [", 0o600)
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "codex", "LOCAL_SKILL_CONFIG_UNREADABLE")
+	})
+
+	t.Run("unreadable_agents_skills_dir", func(t *testing.T) {
+		home := t.TempDir()
+		agentsDir := filepath.Join(home, ".agents", "skills")
+		if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(agentsDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "codex", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
+
+	t.Run("unreadable_codex_skills_dir", func(t *testing.T) {
+		home := t.TempDir()
+		codexDir := filepath.Join(home, ".codex", "skills")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(codexDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(codexDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "codex", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
+
+	t.Run("unreadable_claude_skills_dir", func(t *testing.T) {
+		home := t.TempDir()
+		claudeDir := filepath.Join(home, ".claude", "skills")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(claudeDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(claudeDir, 0o700) })
+		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "claude", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
+	})
+}

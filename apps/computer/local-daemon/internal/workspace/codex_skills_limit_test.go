@@ -1,19 +1,23 @@
 package workspace
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -1005,8 +1009,9 @@ func TestCodexSkillProjectionFailsClosedOn4096To4097To4096PreservingDisableRules
 
 	disabledDir := writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "off-skill"), "off-skill", "Must remain disabled")
 	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "on-skill"), "on-skill", "Enabled skill")
-	// Fill up to exactly MaxCodexSkillScanEntries (4096) with hidden entries.
-	for i := 0; i < MaxCodexSkillScanEntries-2; i++ {
+	// Fill up to exactly MaxCodexSkillScanEntries (4096) total scanned entries:
+	// 4092 hidden files + 2 skill dirs + 2 SKILL.md entries inside those dirs.
+	for i := 0; i < MaxCodexSkillScanEntries-4; i++ {
 		if err := os.WriteFile(filepath.Join(agentsRoot, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1977,7 +1982,8 @@ func TestCodexProjectionValidatesStateBeforeSyncAndRollsBackCreatedLinksOnFailur
 		if err := os.MkdirAll(target, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(target, projectionState), []byte(`{"configuration":"abc","assets":["../escape"]}`), 0o600); err != nil {
+		validDigest := strings.Repeat("a", 64)
+		if err := os.WriteFile(filepath.Join(target, projectionState), []byte(`{"configuration":"`+validDigest+`","assets":["../escape"]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1989,6 +1995,41 @@ func TestCodexProjectionValidatesStateBeforeSyncAndRollsBackCreatedLinksOnFailur
 			t.Fatalf("PrepareCodexHome created skill links before validating invalid projection asset: %+v", entries)
 		}
 	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "empty_file_rejected_before_creating_links", payload: ""},
+		{name: "json_null_rejected_before_creating_links", payload: "null\n"},
+		{name: "empty_json_object_rejected_before_creating_links", payload: "{}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, ".codex")
+			target := filepath.Join(user, "context")
+			writeSyntheticCodexSkill(t, filepath.Join(user, ".agents", "skills", "skill-one"), "skill-one", "Skill one")
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(target, projectionState), []byte(tc.payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{}))
+			if err == nil {
+				t.Fatalf("PrepareCodexHome unexpectedly accepted invalid projectionState %q", tc.payload)
+			}
+			if entries, readErr := os.ReadDir(filepath.Join(target, "skills")); readErr == nil && len(entries) > 0 {
+				t.Fatalf("PrepareCodexHome created skill links before rejecting invalid projectionState %q: %+v", tc.payload, entries)
+			}
+		})
+	}
 
 	t.Run("publish_failure_after_sync_rolls_back_newly_created_links", func(t *testing.T) {
 		t.Parallel()
@@ -2025,6 +2066,582 @@ func TestCodexProjectionValidatesStateBeforeSyncAndRollsBackCreatedLinksOnFailur
 		sumAfter := inspectProjectedCodexSkills(t, target)
 		if sumAfter.LinkCount != 1 || sumAfter.NameCounts["existing-skill"] != 1 || sumAfter.NameCounts["new-skill"] != 0 {
 			t.Fatalf("newly created link was not rolled back cleanly on publish failure: %+v", sumAfter)
+		}
+	})
+}
+
+type realCodexCLISkill struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Path    string `json:"path"`
+}
+
+// queryRealCodexSkillsIfConfigured queries a real Codex CLI executable when
+// LINGER_CODEX_SKILL_PROBE is set, returning (skills, true). Otherwise it
+// returns (nil, false) so unit CI runs without an external Codex binary.
+func queryRealCodexSkillsIfConfigured(t *testing.T, userHome, targetHome string) ([]realCodexCLISkill, bool) {
+	t.Helper()
+	binary := os.Getenv("LINGER_CODEX_SKILL_PROBE")
+	if binary == "" {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "app-server", "--disable", "plugins", "--listen", "stdio://")
+	cmd.Dir = userHome
+	cmd.Env = append(os.Environ(), "CODEX_HOME="+targetHome, "HOME="+userHome)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	_, _ = fmt.Fprintln(stdin, `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"linger-skill-regression","version":"1"},"capabilities":{"experimentalApi":true}}}`)
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 65536), 8*1024*1024)
+	for scanner.Scan() {
+		var msg struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+			continue
+		}
+		if msg.ID == 1 {
+			_, _ = fmt.Fprintln(stdin, `{"method":"initialized"}`)
+			req, _ := json.Marshal(map[string]any{"id": 2, "method": "skills/list", "params": map[string]any{"cwds": []string{userHome}, "forceReload": true}})
+			_, _ = fmt.Fprintln(stdin, string(req))
+		}
+		if msg.ID == 2 {
+			var res struct {
+				Data []struct {
+					Skills []realCodexCLISkill `json:"skills"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(msg.Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			var out []realCodexCLISkill
+			for _, d := range res.Data {
+				for _, s := range d.Skills {
+					if !strings.Contains(s.Path, ".system") {
+						out = append(out, s)
+					}
+				}
+			}
+			return out, true
+		}
+	}
+	t.Fatalf("real Codex skills/list did not complete: %v", scanner.Err())
+	return nil, false
+}
+
+func TestCodexSkillOversizedNativeManifestStaysDisabledAndUpdatesDigest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("source_scoped_name_disable_survives_200B_to_70000B_to_200B", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+
+		dupDir := filepath.Join(agentsRoot, "dup")
+		if err := os.MkdirAll(dupDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Source-scoped name rule user:dup disables dup in Linger, while native
+		// Codex CLI does not understand source-qualified names on its own and
+		// relies on the exact path disable rule even when SKILL.md exceeds 64 KiB.
+		cfg := "[[skills.config]]\nname = \"user:dup\"\nenabled = false\n"
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dupManifest := filepath.Join(dupDir, "SKILL.md")
+		smallBody := "---\nname: dup\ndescription: Small manifest\n---\n" + strings.Repeat("a", 160) + "\n"
+		largeBody := "---\nname: dup\ndescription: Oversized manifest\n---\n" + strings.Repeat("b", 70000) + "\n"
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+		checkDisabled := func(stage string) CodexProjection {
+			t.Helper()
+			proj, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+			if err != nil {
+				t.Fatalf("PrepareCodexHome(%s) failed: %v", stage, err)
+			}
+			if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+				t.Fatalf("stage %s projected unexpected links: %+v", stage, sum)
+			}
+			rules := decodeProjectedSkillConfigs(t, target)
+			if !hasDisabledPathRule(rules, dupManifest) {
+				t.Fatalf("stage %s missing exact path disable rule for %s: %+v", stage, dupManifest, rules)
+			}
+			if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+				sawDup := false
+				for _, s := range cliSkills {
+					if s.Name == "dup" {
+						sawDup = true
+						if s.Enabled {
+							t.Fatalf("stage %s: real Codex CLI leaked dup as enabled: %+v", stage, s)
+						}
+					}
+				}
+				if !sawDup {
+					t.Fatalf("stage %s: real Codex CLI did not list dup: %+v", stage, cliSkills)
+				}
+			}
+			return proj
+		}
+
+		// 1) 200 B: valid disabled manifest.
+		if err := os.WriteFile(dupManifest, []byte(smallBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		projSmall1 := checkDisabled("200B_initial")
+
+		// 2) 70000 B (>64 KiB): must remain disabled by exact path AND change SkillDigest.
+		if err := os.WriteFile(dupManifest, []byte(largeBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		projLarge := checkDisabled("70000B_oversized")
+		if projLarge.SkillDigest == projSmall1.SkillDigest {
+			t.Fatalf("SkillDigest did not change when dup/SKILL.md grew to 70000B: %q", projLarge.SkillDigest)
+		}
+
+		// 3) Shrink back to 200 B: remains disabled and restores exact initial SkillDigest.
+		if err := os.WriteFile(dupManifest, []byte(smallBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		projSmall2 := checkDisabled("200B_recovered")
+		if projSmall2.SkillDigest != projSmall1.SkillDigest {
+			t.Fatalf("SkillDigest after shrinking back to 200B = %q, want %q", projSmall2.SkillDigest, projSmall1.SkillDigest)
+		}
+	})
+
+	t.Run("256_valid_plus_oversized_native_manifest_stays_capped_at_256", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("skill-%03d", i)
+			writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, name), name, "Valid skill")
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+		proj256, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256) failed: %v", err)
+		}
+
+		overDir := filepath.Join(agentsRoot, "oversized-extra")
+		if err := os.MkdirAll(overDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		overManifest := filepath.Join(overDir, "SKILL.md")
+		if err := os.WriteFile(overManifest, []byte("---\nname: oversized-extra\ndescription: Oversized\n---\n"+strings.Repeat("z", 70000)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		projWithOver, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256+oversized) failed: %v", err)
+		}
+		if projWithOver.SkillDigest == proj256.SkillDigest {
+			t.Fatalf("SkillDigest ignored added oversized native manifest: %q", projWithOver.SkillDigest)
+		}
+		rules := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rules, overManifest) {
+			t.Fatalf("oversized native manifest missing exact path disable rule: %+v", rules)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			enabled := 0
+			for _, s := range cliSkills {
+				if s.Enabled {
+					enabled++
+					if s.Name == "oversized-extra" {
+						t.Fatalf("real Codex CLI enabled oversized-extra beyond 256 cap: %+v", s)
+					}
+				}
+			}
+			if enabled != 256 {
+				t.Fatalf("real Codex CLI enabled count = %d, want 256", enabled)
+			}
+		}
+	})
+}
+
+func TestCodexSkillRecursiveWalkCoversRootManifestAndNestedChildrenInsideSkillDirs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("256_plus_child_inside_existing_skill_dir_stays_bounded_at_256", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("skill-%03d", i)
+			writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, name), name, "Parent skill")
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+		proj256, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256) failed: %v", err)
+		}
+
+		// Add a nested child skill inside skill-001 (which ALREADY has SKILL.md).
+		childDir := writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "skill-001", "zz-nested-child"), "zz-nested-child", "Nested inside parent skill")
+		logs := &captureLogHandler{}
+		proj257, err := PrepareCodexHome(target, opts, slog.New(logs))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256+nested child) failed: %v", err)
+		}
+		if proj257.SkillDigest == proj256.SkillDigest {
+			t.Fatalf("SkillDigest did not change after adding nested child under skill-001: %q", proj257.SkillDigest)
+		}
+		if warns := logs.warnings(); len(warns) != 1 || warns[0].Attrs["omitted_count"] != int64(1) {
+			t.Fatalf("expected 1 truncation warning for nested child 257th skill, got %+v", warns)
+		}
+		sum := inspectProjectedCodexSkills(t, target)
+		if sum.LinkCount != 256 || sum.NameCounts["zz-nested-child"] != 0 {
+			t.Fatalf("projected links=%d zz-nested-child=%d, want 256/0", sum.LinkCount, sum.NameCounts["zz-nested-child"])
+		}
+		rules := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rules, filepath.Join(childDir, "SKILL.md")) {
+			t.Fatalf("omitted nested child missing exact path suppression in config.toml: %+v", rules)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			enabled := 0
+			for _, s := range cliSkills {
+				if s.Enabled {
+					enabled++
+					if s.Name == "zz-nested-child" {
+						t.Fatalf("real Codex CLI enabled 257th nested child: %+v", s)
+					}
+				}
+			}
+			if enabled != 256 {
+				t.Fatalf("real Codex CLI enabled count = %d, want 256", enabled)
+			}
+		}
+	})
+
+	t.Run("root_manifest_in_agents_skills_respects_256_cap_and_digest", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+
+		for i := 1; i <= 256; i++ {
+			name := fmt.Sprintf("skill-%03d", i)
+			writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, name), name, "Top-level skill")
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+		proj256, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256) failed: %v", err)
+		}
+
+		// Place a SKILL.md directly in ~/.agents/skills/SKILL.md (257th skill).
+		rootManifest := filepath.Join(agentsRoot, "SKILL.md")
+		writeSyntheticCodexSkill(t, agentsRoot, "zz-root-skill", "Root-level skill")
+		projWithRoot, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256+zz-root) failed: %v", err)
+		}
+		if projWithRoot.SkillDigest == proj256.SkillDigest {
+			t.Fatalf("SkillDigest did not change when root ~/.agents/skills/SKILL.md was added: %q", projWithRoot.SkillDigest)
+		}
+		rules := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rules, rootManifest) {
+			t.Fatalf("omitted root SKILL.md missing suppression rule in config.toml: %+v", rules)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			enabled := 0
+			for _, s := range cliSkills {
+				if s.Enabled {
+					enabled++
+					if s.Name == "zz-root-skill" {
+						t.Fatalf("real Codex CLI enabled 257th zz-root-skill: %+v", s)
+					}
+				}
+			}
+			if enabled != 256 {
+				t.Fatalf("real Codex CLI enabled count with zz-root-skill = %d, want 256", enabled)
+			}
+		}
+
+		// Rename root skill to aa-root-skill so it enters the top 256 and displaces skill-256.
+		writeSyntheticCodexSkill(t, agentsRoot, "aa-root-skill", "High-priority root skill")
+		projWithTopRoot, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256+aa-root) failed: %v", err)
+		}
+		if projWithTopRoot.SkillDigest == projWithRoot.SkillDigest {
+			t.Fatalf("SkillDigest did not change when root skill priority changed: %q", projWithTopRoot.SkillDigest)
+		}
+		rulesTop := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rulesTop, filepath.Join(agentsRoot, "skill-256", "SKILL.md")) {
+			t.Fatalf("displaced skill-256 missing suppression rule: %+v", rulesTop)
+		}
+		if hasDisabledPathRule(rulesTop, rootManifest) {
+			t.Fatalf("selected aa-root-skill was erroneously suppressed: %+v", rulesTop)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			enabled := 0
+			sawRootEnabled := false
+			for _, s := range cliSkills {
+				if s.Enabled {
+					enabled++
+					if s.Name == "aa-root-skill" {
+						sawRootEnabled = true
+					}
+					if s.Name == "skill-256" {
+						t.Fatalf("real Codex CLI enabled displaced skill-256: %+v", s)
+					}
+				}
+			}
+			if enabled != 256 || !sawRootEnabled {
+				t.Fatalf("real Codex CLI enabled=%d sawRootEnabled=%v, want 256/true", enabled, sawRootEnabled)
+			}
+		}
+	})
+
+	t.Run("adding_parent_manifest_preserves_directory_disabled_child", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		agentsRoot := filepath.Join(user, ".agents", "skills")
+
+		groupDir := filepath.Join(agentsRoot, "group")
+		childDir := writeSyntheticCodexSkill(t, filepath.Join(groupDir, "child"), "group-child", "Child skill")
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Disable group/child by directory path (without /SKILL.md).
+		cfg := fmt.Sprintf("[[skills.config]]\npath = %s\nenabled = false\n", tomlString(childDir))
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+		projBefore, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(before parent SKILL.md) failed: %v", err)
+		}
+		if rules := decodeProjectedSkillConfigs(t, target); !hasDisabledPathRule(rules, filepath.Join(childDir, "SKILL.md")) {
+			t.Fatalf("group/child missing disable rule before parent SKILL.md: %+v", rules)
+		}
+
+		// Add group/SKILL.md: group-parent is projected while group/child MUST stay disabled!
+		writeSyntheticCodexSkill(t, groupDir, "group-parent", "Parent skill")
+		projAfter, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(after parent SKILL.md) failed: %v", err)
+		}
+		if projAfter.SkillDigest == projBefore.SkillDigest {
+			t.Fatalf("SkillDigest did not change after adding group/SKILL.md: %q", projAfter.SkillDigest)
+		}
+		sum := inspectProjectedCodexSkills(t, target)
+		if sum.LinkCount != 1 || sum.NameCounts["group-parent"] != 1 || sum.NameCounts["group-child"] != 0 {
+			t.Fatalf("unexpected projection after adding parent SKILL.md: %+v", sum)
+		}
+		rulesAfter := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rulesAfter, filepath.Join(childDir, "SKILL.md")) {
+			t.Fatalf("adding group/SKILL.md dropped disable rule for group/child: %+v", rulesAfter)
+		}
+		if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+			var sawParentEnabled, sawChildDisabled bool
+			for _, s := range cliSkills {
+				if s.Name == "group-parent" && s.Enabled {
+					sawParentEnabled = true
+				}
+				if s.Name == "group-child" {
+					if s.Enabled {
+						t.Fatalf("real Codex CLI re-enabled directory-disabled group/child after adding group/SKILL.md: %+v", s)
+					}
+					sawChildDisabled = true
+				}
+			}
+			if !sawParentEnabled || !sawChildDisabled {
+				t.Fatalf("real Codex CLI mismatch: parentEnabled=%v childDisabled=%v (%+v)", sawParentEnabled, sawChildDisabled, cliSkills)
+			}
+		}
+	})
+
+	t.Run("escaping_symlink_inside_projected_codex_skill_subtree_fails_closed", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, ".codex")
+		target := filepath.Join(user, "context")
+		outside := t.TempDir()
+
+		parentDir := writeSyntheticCodexSkill(t, filepath.Join(shared, "skills", "parent"), "codex-parent", "Codex parent skill")
+		outsideSkill := writeSyntheticCodexSkill(t, filepath.Join(outside, "evil"), "evil-skill", "Outside skill")
+		if err := createTestDirectoryLink(outsideSkill, filepath.Join(parentDir, "escaped-child")); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{})); !errors.Is(err, ErrCodexNativeVisibilityUnsafe) {
+			t.Fatalf("PrepareCodexHome with escaping child inside projected codex skill err = %v, want ErrCodexNativeVisibilityUnsafe", err)
+		}
+	})
+}
+
+func TestCodexSkillSyncAndRollbackStayPinnedAcrossDirectoryRename(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows disallows renaming an open directory handle")
+	}
+
+	user := t.TempDir()
+	shared := filepath.Join(user, ".codex")
+	target := filepath.Join(user, "context")
+	agentsRoot := filepath.Join(user, ".agents", "skills")
+
+	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "pinned-skill"), "pinned-skill", "Pinned skill")
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origSkillsDir := filepath.Join(target, "skills")
+	if err := os.MkdirAll(origSkillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	skillsRoot, err := os.OpenRoot(origSkillsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer skillsRoot.Close()
+
+	// Rename the original skills directory and recreate a decoy directory at the
+	// old path AFTER skillsRoot has been pinned (P2-1 TOCTOU test).
+	movedSkillsDir := filepath.Join(target, "skills-moved")
+	if err := os.Rename(origSkillsDir, movedSkillsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(origSkillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	syncRes, err := syncCodexSkills(skillsRoot, target, shared, user, nil, slog.New(&captureLogHandler{}))
+	if err != nil {
+		t.Fatalf("syncCodexSkills on pinned skillsRoot failed: %v", err)
+	}
+	if len(syncRes.CreatedLinks) != 1 {
+		t.Fatalf("CreatedLinks = %v, want 1 link", syncRes.CreatedLinks)
+	}
+	// Link MUST land strictly inside the original pinned inode (movedSkillsDir),
+	// NEVER in the decoy directory created at origSkillsDir.
+	decoyEntries, err := os.ReadDir(origSkillsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoyEntries) != 0 {
+		t.Fatalf("symlink escaped pinned skillsRoot into recreated decoy directory: %+v", decoyEntries)
+	}
+	movedEntries, err := os.ReadDir(movedSkillsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(movedEntries) != 1 || movedEntries[0].Name() != syncRes.CreatedLinks[0] {
+		t.Fatalf("pinned directory entries = %+v, want [%s]", movedEntries, syncRes.CreatedLinks[0])
+	}
+
+	// Rollback using the same pinned skillsRoot handle MUST remove the link from
+	// movedSkillsDir with zero leftovers in either directory.
+	if err := rollbackCreatedCodexSkillLinks(skillsRoot, syncRes.CreatedLinks); err != nil {
+		t.Fatalf("rollbackCreatedCodexSkillLinks failed: %v", err)
+	}
+	movedAfter, err := os.ReadDir(movedSkillsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(movedAfter) != 0 {
+		t.Fatalf("rollback left orphaned links in moved directory: %+v", movedAfter)
+	}
+}
+
+func TestSyncClaudeSkillsEnforcesBoundedPlatformAndBatchedCleanup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("platform_root_exceeding_4096_fails_fast", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		configRoot := filepath.Join(root, "config-root")
+		configHome := filepath.Join(root, "claude-home")
+		platformRoot := filepath.Join(root, "platform-skills")
+		if err := os.MkdirAll(platformRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < MaxCodexSkillScanEntries+4; i++ {
+			if err := os.WriteFile(filepath.Join(platformRoot, fmt.Sprintf("plat-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := SyncClaudeSkills(configRoot, configHome, platformRoot); !errors.Is(err, ErrSkillScanLimitExceeded) {
+			t.Fatalf("SyncClaudeSkills(4100 platform entries) err = %v, want ErrSkillScanLimitExceeded", err)
+		}
+	})
+
+	t.Run("batched_cleanup_removes_large_stale_dir_and_links_active_skill", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		configRoot := filepath.Join(root, "config-root")
+		configHome := filepath.Join(root, "claude-home")
+		writeSyntheticCodexSkill(t, filepath.Join(configHome, "skills", "active-skill"), "active-skill", "Active Claude skill")
+
+		staleDir := filepath.Join(configRoot, "skills")
+		if err := os.MkdirAll(staleDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 600; i++ {
+			if err := os.WriteFile(filepath.Join(staleDir, fmt.Sprintf("stale-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		linked, err := SyncClaudeSkills(configRoot, configHome, "")
+		if err != nil {
+			t.Fatalf("SyncClaudeSkills batched cleanup failed: %v", err)
+		}
+		if len(linked) != 1 || linked[0] != "active-skill" {
+			t.Fatalf("SyncClaudeSkills linked = %v, want [active-skill]", linked)
+		}
+		entries, err := os.ReadDir(staleDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "active-skill" {
+			t.Fatalf("stale entries survived SyncClaudeSkills cleanup: %d entries", len(entries))
 		}
 	})
 }

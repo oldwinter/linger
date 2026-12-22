@@ -352,10 +352,38 @@ func isLowerHexSHA256(value string) bool {
 	return true
 }
 
+func classifyNativeScanError(err error, allowConfigError bool) error {
+	if errors.Is(err, workspace.ErrSkillScanLimitExceeded) || errors.Is(err, workspace.ErrCodexConfigLimitExceeded) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
+			Message: "Local Skill scan exceeds safety limits",
+		}
+	}
+	if allowConfigError && errors.Is(err, workspace.ErrCodexConfigUnreadable) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_CONFIG_UNREADABLE",
+			Message: "Codex Skill configuration could not be read",
+		}
+	}
+	if errors.Is(err, workspace.ErrSkillDirectoryUnreadable) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+			Message: "Local Skill directory could not be read",
+		}
+	}
+	if allowConfigError {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_OPERATION_FAILED",
+			Message: "Local Skill operation failed",
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, error) {
 	// Native inheritance metadata is additive, except bounded scan/config cap
-	// errors which must be reported explicitly rather than silently falling
-	// back to an unbounded walk without native_enabled=false metadata.
+	// and permission errors which must be reported explicitly with sanitized
+	// messages rather than silently falling back without native_enabled=false.
 	nativeByPath := map[string]nativeSkill{}
 	nativeEnabledCount := 0
 	switch command.RuntimeType {
@@ -366,19 +394,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		native, nativeErr := workspace.DiscoverCodexSkills(source, c.home)
 		if nativeErr != nil {
-			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) || errors.Is(nativeErr, workspace.ErrCodexConfigLimitExceeded) {
-				return scannedOutcome{}, &catalogError{
-					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
-					Message: nativeErr.Error(),
-				}
-			}
-			// Never silently succeed on unreadable/corrupt config.toml (e.g.
-			// chmod 000) and wash native_enabled=false skills into unmarked
-			// ready candidates (P2-5).
-			return scannedOutcome{}, &catalogError{
-				Code:    "LOCAL_SKILL_CONFIG_UNREADABLE",
-				Message: fmt.Sprintf("Codex Skill configuration could not be read: %v", nativeErr),
-			}
+			return scannedOutcome{}, classifyNativeScanError(nativeErr, true)
 		}
 		for idx, skill := range native {
 			nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
@@ -393,11 +409,8 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	case "claude":
 		native, nativeErr := workspace.DiscoverClaudeSkills(filepath.Join(c.home, ".claude"))
 		if nativeErr != nil {
-			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) {
-				return scannedOutcome{}, &catalogError{
-					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
-					Message: nativeErr.Error(),
-				}
+			if classified := classifyNativeScanError(nativeErr, false); classified != nil {
+				return scannedOutcome{}, classified
 			}
 		} else {
 			for idx, skill := range native {
@@ -414,11 +427,8 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	default:
 		native, nativeErr := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir)
 		if nativeErr != nil {
-			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) {
-				return scannedOutcome{}, &catalogError{
-					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
-					Message: nativeErr.Error(),
-				}
+			if classified := classifyNativeScanError(nativeErr, false); classified != nil {
+				return scannedOutcome{}, classified
 			}
 		} else {
 			for idx, skill := range native {
@@ -447,17 +457,32 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	)
 
 	roots := c.skillRootsForRuntime(command.RuntimeType)
-	seenDirs := map[string]bool{}
+	canonicalRoots := make([]string, len(roots))
+	for i, root := range roots {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			canonicalRoots[i] = filepath.Clean(resolved)
+		}
+	}
+	seenReadyDirs := map[string]bool{}
+	type deferredUnsupportedEntry struct {
+		item   Candidate
+		source string
+	}
+	deferredUnsupported := map[string]deferredUnsupportedEntry{}
+	var deferredUnsupportedOrder []string
 	scannedEntries := 0
 	// When native discovery already selected 256 enabled Skills, all 256
 	// output slots are reserved for them so disabled or invalid leading
 	// entries never crowd out projected Skills.
 	slotsFullByNativeEnabled := nativeEnabledCount >= maxCandidates
 
-	for _, root := range roots {
+	for rootIdx, root := range roots {
 		directories, count, exceeded, err := immediateDirectoriesBounded(root, maxLocalSkillScanEntries-scannedEntries)
 		if err != nil {
-			return scannedOutcome{}, err
+			return scannedOutcome{}, &catalogError{
+				Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+				Message: "Local Skill directory could not be read",
+			}
 		}
 		if exceeded {
 			return scannedOutcome{}, &catalogError{
@@ -469,10 +494,27 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		for _, source := range directories {
 			nativePath, evalErr := filepath.EvalSymlinks(source)
 			if evalErr == nil && nativePath != "" {
-				if seenDirs[nativePath] {
+				nativePath = filepath.Clean(nativePath)
+				if seenReadyDirs[nativePath] {
 					continue
 				}
-				seenDirs[nativePath] = true
+				// Defer cross-root aliases (e.g., ~/.agents/skills/alias ->
+				// ~/.codex/skills/report) to their owning root so an alias
+				// never preempts the real validated candidate with unsupported
+				// status and a zero digest (P2-2).
+				inCurrentRoot := canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
+				if !inCurrentRoot {
+					ownedByOtherRoot := false
+					for otherIdx, otherRoot := range canonicalRoots {
+						if otherIdx != rootIdx && otherRoot != "" && isPathInside(otherRoot, nativePath) {
+							ownedByOtherRoot = true
+							break
+						}
+					}
+					if ownedByOtherRoot {
+						continue
+					}
+				}
 			}
 			native, hasNative := nativeByPath[nativePath]
 			if slotsFullByNativeEnabled && (!hasNative || !native.Enabled) {
@@ -482,28 +524,64 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			if item == nil {
 				continue
 			}
-			if hasNative {
-				item.Name = native.Name
-				item.Description = native.Description
-				item.NativeSource = native.Source
-				enabled := native.Enabled
-				item.NativeEnabled = &enabled
-				delete(nativeByPath, nativePath)
-				entry := prioritizedCandidate{candidate: *item, order: native.Order, path: nativePath}
-				if native.Enabled {
-					selectedEnabled = append(selectedEnabled, entry)
-				} else {
-					nativeDisabled = append(nativeDisabled, entry)
+			if item.Importability == "ready" {
+				if nativePath != "" {
+					seenReadyDirs[nativePath] = true
+					delete(deferredUnsupported, nativePath)
+				}
+				if hasNative {
+					item.Name = native.Name
+					item.Description = native.Description
+					item.NativeSource = native.Source
+					enabled := native.Enabled
+					item.NativeEnabled = &enabled
+					delete(nativeByPath, nativePath)
+					entry := prioritizedCandidate{candidate: *item, order: native.Order, path: nativePath}
+					if native.Enabled {
+						selectedEnabled = append(selectedEnabled, entry)
+					} else {
+						nativeDisabled = append(nativeDisabled, entry)
+					}
+					continue
+				}
+				otherReady = append(otherReady, prioritizedCandidate{candidate: *item, path: source})
+				continue
+			}
+			// Defer unsupported candidates keyed by canonical path so a later
+			// owning-root or canonical-name candidate can replace them as ready.
+			if nativePath != "" {
+				if _, exists := deferredUnsupported[nativePath]; !exists {
+					deferredUnsupportedOrder = append(deferredUnsupportedOrder, nativePath)
+					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
 				}
 				continue
 			}
-			entry := prioritizedCandidate{candidate: *item, path: source}
-			if item.Importability == "ready" {
-				otherReady = append(otherReady, entry)
-			} else {
-				otherUnsupported = append(otherUnsupported, entry)
-			}
+			otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: *item, path: source})
 		}
+	}
+
+	for _, nativePath := range deferredUnsupportedOrder {
+		deferred, ok := deferredUnsupported[nativePath]
+		if !ok {
+			continue
+		}
+		item := deferred.item
+		if native, hasNative := nativeByPath[nativePath]; hasNative {
+			item.Name = native.Name
+			item.Description = native.Description
+			item.NativeSource = native.Source
+			enabled := native.Enabled
+			item.NativeEnabled = &enabled
+			delete(nativeByPath, nativePath)
+			entry := prioritizedCandidate{candidate: item, order: native.Order, path: nativePath}
+			if native.Enabled {
+				selectedEnabled = append(selectedEnabled, entry)
+			} else {
+				nativeDisabled = append(nativeDisabled, entry)
+			}
+			continue
+		}
+		otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: item, path: deferred.source})
 	}
 
 	remainingNative := make([]nativeSkill, 0, len(nativeByPath))

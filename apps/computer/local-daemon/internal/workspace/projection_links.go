@@ -35,29 +35,3 @@ func ensureSymlink(source, destination string) error {
 	}
 	return nil
 }
-
-// createExclusiveDirectoryLink creates a directory symlink (or Windows
-// directory junction when symlink privilege is unavailable) at destination
-// without removing any pre-existing entry. If a file, directory, or link
-// (including a case-insensitive alias) already exists at destination, it fails
-// without modifying or deleting the existing entry.
-func createExclusiveDirectoryLink(source, destination string) error {
-	info, err := os.Stat(source)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return errors.New("Skill projection source is not a directory")
-	}
-	absolute, err := filepath.Abs(source)
-	if err != nil {
-		return err
-	}
-	if linkErr := os.Symlink(absolute, destination); linkErr != nil {
-		if errors.Is(linkErr, os.ErrExist) {
-			return linkErr
-		}
-		return recoverProjectionLink(absolute, destination, true, linkErr)
-	}
-	return nil
-}

@@ -167,34 +167,28 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		}
 	}
 	// Validate any existing projection record BEFORE mutating links or files
-	// so corrupt state never leaves orphaned Skill links behind (P2-6).
+	// so corrupt, empty, null, or incomplete state never leaves orphaned Skill
+	// links behind (P2-5, P2-6).
 	var previous projectionRecord
 	previousBytes, readErr := root.ReadFile(projectionState)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return CodexProjection{}, readErr
-	}
-	if len(previousBytes) > 0 && json.Unmarshal(previousBytes, &previous) != nil {
-		return CodexProjection{}, errors.New("invalid Codex projection record")
-	}
-	for _, name := range previous.Assets {
-		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
-			return CodexProjection{}, errors.New("invalid Codex projection asset")
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return CodexProjection{}, readErr
 		}
+	} else {
+		parsedPrevious, parseErr := parseCodexProjectionRecord(previousBytes)
+		if parseErr != nil {
+			return CodexProjection{}, parseErr
+		}
+		previous = parsedPrevious
 	}
 
 	var (
 		skillDigest       string
+		skillsRoot        *os.Root
 		createdSkillLinks []string
 		committed         bool
 	)
-	defer func() {
-		if committed || len(createdSkillLinks) == 0 {
-			return
-		}
-		if rbErr := rollbackCreatedCodexSkillLinks(root, createdSkillLinks); rbErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("rollback created Codex Skill links: %w", rbErr))
-		}
-	}()
 	if !opts.probeOnly {
 		userHome := opts.UserHome
 		if userHome == "" {
@@ -203,10 +197,27 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		if err := localProjectionDirectory(root, "skills"); err != nil {
 			return CodexProjection{}, err
 		}
+		// Pin the skills directory handle once for sync, exclusive link
+		// creation, failure cleanup, and publish-failure rollback so a
+		// concurrent directory rename cannot split validation and mutation.
+		openedSkillsRoot, openErr := root.OpenRoot("skills")
+		if openErr != nil {
+			return CodexProjection{}, openErr
+		}
+		skillsRoot = openedSkillsRoot
+		defer skillsRoot.Close()
+		defer func() {
+			if committed || len(createdSkillLinks) == 0 {
+				return
+			}
+			if rbErr := rollbackCreatedCodexSkillLinks(skillsRoot, createdSkillLinks); rbErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("rollback created Codex Skill links: %w", rbErr))
+			}
+		}()
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(root, home, opts.SharedHome, userHome, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, config, logger)
 		if syncErr != nil {
 			if logger != nil {
 				logger.Warn(
@@ -304,6 +315,49 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		SkillDigest:   skillDigest,
 		ModelProvider: codexProjectedModelProvider(settings),
 	}, nil
+}
+
+// parseCodexProjectionRecord strictly validates an existing
+// .linger-projection.json file, rejecting empty files, JSON null, missing
+// configuration digests ({}), unknown fields, trailing tokens, and invalid
+// asset paths.
+func parseCodexProjectionRecord(raw []byte) (projectionRecord, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	var record projectionRecord
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&record); err != nil {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	if !isLowerHexSHA256(record.Configuration) {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	for _, name := range record.Assets {
+		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
+			return projectionRecord{}, errors.New("invalid Codex projection asset")
+		}
+	}
+	return record, nil
+}
+
+func isLowerHexSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := range len(value) {
+		ch := value[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // codexProjectedModelProvider resolves the active model_provider declared in

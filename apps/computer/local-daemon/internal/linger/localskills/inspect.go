@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -33,6 +34,7 @@ const (
 	maxManifestExcerptRunes  = 4096
 	maxShebangInspectBytes   = 256
 	maxLocalSkillScanEntries = workspace.MaxCodexSkillScanEntries
+	skillDirReadBatchSize    = 256
 )
 
 var packageNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
@@ -86,11 +88,10 @@ func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bo
 	if maxEntries < 0 {
 		return nil, 0, true, nil
 	}
-	const readBatchSize = 256
 	var entries []os.DirEntry
 	for len(entries) <= maxEntries {
 		remaining := maxEntries + 1 - len(entries)
-		batch := min(remaining, readBatchSize)
+		batch := min(remaining, skillDirReadBatchSize)
 		chunk, readErr := f.ReadDir(batch)
 		entries = append(entries, chunk...)
 		if errors.Is(readErr, io.EOF) {
@@ -119,6 +120,38 @@ func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bo
 		}
 	}
 	return result, len(entries), false, nil
+}
+
+// readSkillDirEntriesBounded reads entries from a pinned skillDir handle in
+// fixed-size batches and stops with LOCAL_SKILL_LIMIT_EXCEEDED if the
+// directory exceeds maxEntries, shared identically by Unix and Windows.
+func readSkillDirEntriesBounded(file *os.File, maxEntries int) ([]os.DirEntry, error) {
+	if maxEntries < 0 {
+		return nil, &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains too many files"}
+	}
+	var entries []os.DirEntry
+	for len(entries) <= maxEntries {
+		remaining := maxEntries + 1 - len(entries)
+		batch := min(remaining, skillDirReadBatchSize)
+		chunk, readErr := file.ReadDir(batch)
+		entries = append(entries, chunk...)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(chunk) == 0 {
+			break
+		}
+	}
+	if len(entries) > maxEntries {
+		return nil, &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains too many files"}
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+	return entries, nil
 }
 
 func inspectCandidate(root, source string, currentUID int) *Candidate {
@@ -196,7 +229,8 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
 	files := make([]SkillFile, 0)
 	total := int64(0)
-	if err := collectFilesFromDir(dir.path, dir, currentUID, &files, &total); err != nil {
+	scannedEntries := 0
+	if err := collectFilesFromDir(dir.path, dir, currentUID, &files, &total, &scannedEntries); err != nil {
 		return nil, err
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -237,11 +271,12 @@ func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
 	}, nil
 }
 
-func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]SkillFile, total *int64) error {
-	entries, err := dir.ReadDir()
+func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]SkillFile, total *int64, scannedEntries *int) error {
+	entries, err := dir.readDirBounded(maxLocalSkillScanEntries - *scannedEntries)
 	if err != nil {
 		return err
 	}
+	*scannedEntries += len(entries)
 	for _, entry := range entries {
 		if len(*files) >= maxFiles {
 			return &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains too many files"}
@@ -263,7 +298,7 @@ func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]Sk
 			return err
 		}
 		if subDir != nil {
-			walkErr := collectFilesFromDir(root, subDir, currentUID, files, total)
+			walkErr := collectFilesFromDir(root, subDir, currentUID, files, total, scannedEntries)
 			closeErr := subDir.Close()
 			if walkErr != nil {
 				return walkErr
