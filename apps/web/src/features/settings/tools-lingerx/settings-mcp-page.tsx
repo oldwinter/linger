@@ -50,6 +50,7 @@ import {
   validateMcpServerName,
   validateMcpServerUrl,
 } from "./mcp-safety";
+import { DshExtensionsMcpSection } from "./dsh-extensions-mcp-section";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
@@ -580,398 +581,404 @@ export function SettingsMcpPage() {
       ) : null}
 
       {activeTab === "shared" ? (
-        <SettingsSection
-          description={t(tm.mcpSharedSectionDescription)}
-          meta={
-            sharedServers.length > 0 ? (
-              <SettingsStatusBadge>
-                {t(tm.mcpServerCount, { count: sharedServers.length })}
-              </SettingsStatusBadge>
-            ) : null
-          }
-          title={t(tm.mcpSharedSectionTitle)}
-        >
-          {mutationError ? (
-            <p
-              className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3.5 py-2.5 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {mutationError}
-            </p>
-          ) : null}
-
-          {showAddForm && canAddSharedServer ? (
-            <SettingsCard divided={false}>
-              <form
-                className="flex flex-col gap-3.5 p-4 text-sm"
-                data-testid="mcp-shared-create-form"
-                onSubmit={handleCreateSubmit}
-              >
-                <fieldset
-                  className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0"
-                  disabled={createSharedMutation.isPending}
-                >
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="flex flex-col gap-1">
-                      <label
-                        className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-name`}
-                      >
-                        {t(tm.mcpNameLabel)}
-                      </label>
-                      <input
-                        className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                        id={`${formId}-name`}
-                        onChange={(event) => {
-                          touchDraft();
-                          setName(event.target.value);
-                        }}
-                        placeholder={t(tm.mcpNamePlaceholder)}
-                        type="text"
-                        value={name}
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      <label
-                        className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-transport`}
-                      >
-                        {t(tm.mcpTransportLabel)}
-                      </label>
-                      <Select
-                        aria-label={t(tm.mcpTransportLabel)}
-                        className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
-                        disabled={createSharedMutation.isPending}
-                        id={`${formId}-transport`}
-                        onValueChange={(next) =>
-                          handleTransportChange(next as AgentMcpTransport)
-                        }
-                        value={transport}
-                        variant="field"
-                      >
-                        <SelectItem value="streamable_http">
-                          {t(tm.mcpTransportStreamableHttp)}
-                        </SelectItem>
-                        <SelectItem value="sse">
-                          {t(tm.mcpTransportSse)}
-                        </SelectItem>
-                        <SelectItem value="stdio">
-                          {t(tm.mcpTransportStdio)}
-                        </SelectItem>
-                      </Select>
-                    </div>
-                  </div>
-
-                  {transport === "stdio" ? (
-                    <div className="flex flex-col gap-3">
-                      <div className="flex flex-col gap-1 sm:max-w-xs">
-                        <label
-                          className="text-xs font-medium text-foreground"
-                          htmlFor={`${formId}-command`}
-                        >
-                          {t(tm.mcpCommandLabel)}
-                        </label>
-                        <Select
-                          aria-label={t(tm.mcpCommandLabel)}
-                          className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
-                          disabled={createSharedMutation.isPending}
-                          id={`${formId}-command`}
-                          onValueChange={handleCommandChange}
-                          value={command}
-                          variant="field"
-                        >
-                          {ALLOWED_STDIO_COMMANDS.map((cmd) => (
-                            <SelectItem key={cmd} value={cmd}>
-                              {cmd}
-                            </SelectItem>
-                          ))}
-                        </Select>
-                      </div>
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-foreground">
-                            {t(tm.mcpArgsLabel)}
-                          </span>
-                          <Button
-                            data-testid="mcp-args-add-btn"
-                            disabled={
-                              createSharedMutation.isPending ||
-                              argsList.length >= MCP_MAX_ARGS_COUNT
-                            }
-                            onClick={() => {
-                              touchDraft();
-                              setArgsList((prev) => [...prev, ""]);
-                            }}
-                            size="compact"
-                            tone="secondary"
-                            type="button"
-                          >
-                            <Icon icon={PlusSignIcon} size={13} />
-                            {t(tm.mcpArgsAddButton)}
-                          </Button>
-                        </div>
-                        {argsList.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">
-                            {t(tm.mcpArgsEmptyHint)}
-                          </p>
-                        ) : (
-                          <div className="flex flex-col gap-2">
-                            {argsList.map((arg, index) => (
-                              <div
-                                className="flex items-center gap-2"
-                                key={index}
-                              >
-                                <input
-                                  aria-label={`${t(tm.mcpArgsLabel)} ${index + 1}`}
-                                  className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                                  data-testid={`mcp-arg-input-${index}`}
-                                  onChange={(event) => {
-                                    const nextVal = event.target.value;
-                                    touchDraft();
-                                    setArgsList((prev) =>
-                                      prev.map((item, i) =>
-                                        i === index ? nextVal : item,
-                                      ),
-                                    );
-                                  }}
-                                  placeholder={t(tm.mcpArgsPlaceholder)}
-                                  type="text"
-                                  value={arg}
-                                />
-                                <Button
-                                  aria-label={t(tm.mcpArgsRemoveButton, {
-                                    index: index + 1,
-                                  })}
-                                  data-testid={`mcp-arg-remove-${index}`}
-                                  data-voice-risk="never"
-                                  disabled={createSharedMutation.isPending}
-                                  onClick={() => {
-                                    touchDraft();
-                                    setArgsList((prev) =>
-                                      prev.filter((_, i) => i !== index),
-                                    );
-                                  }}
-                                  size="compact"
-                                  tone="ghost"
-                                  type="button"
-                                >
-                                  <Icon icon={Cancel01Icon} size={14} />
-                                </Button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        {showArgsSecretWarning ? (
-                          <p
-                            className="text-xs text-(--app-status-warning-text)"
-                            data-testid="mcp-args-secret-warning"
-                            role="status"
-                          >
-                            {t(tm.mcpArgsSecretWarning)}
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col gap-2">
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        <div className="flex flex-col gap-1">
-                          <label
-                            className="text-xs font-medium text-foreground"
-                            htmlFor={`${formId}-url`}
-                          >
-                            {t(tm.mcpUrlLabel)}
-                          </label>
-                          <input
-                            className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                            id={`${formId}-url`}
-                            onChange={(event) =>
-                              handleUrlChange(event.target.value)
-                            }
-                            placeholder={t(tm.mcpUrlPlaceholder)}
-                            type="url"
-                            value={url}
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <label
-                            className="text-xs font-medium text-foreground"
-                            htmlFor={`${formId}-token`}
-                          >
-                            {t(tm.mcpBearerTokenLabel)}
-                          </label>
-                          <input
-                            autoComplete="new-password"
-                            className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                            id={`${formId}-token`}
-                            onChange={(event) =>
-                              handleBearerTokenChange(event.target.value)
-                            }
-                            placeholder={t(tm.mcpBearerTokenPlaceholder)}
-                            type="password"
-                            value={bearerToken}
-                          />
-                        </div>
-                      </div>
-                      {showUrlQueryTip ? (
-                        <p
-                          className="text-xs text-(--app-status-warning-text)"
-                          data-testid="mcp-url-query-notice"
-                          role="status"
-                        >
-                          {t(tm.mcpUrlQueryNotice)}
-                        </p>
-                      ) : null}
-                    </div>
-                  )}
-
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {t(tm.mcpSecretPlacementNotice)}
-                  </p>
-                </fieldset>
-
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button
-                    data-testid="mcp-shared-cancel-btn"
-                    disabled={createSharedMutation.isPending}
-                    onClick={resetAddForm}
-                    size="compact"
-                    tone="ghost"
-                    type="button"
-                  >
-                    {t(tm.mcpCancelAdd)}
-                  </Button>
-                  <Button
-                    data-testid="mcp-shared-submit-btn"
-                    loading={createSharedMutation.isPending}
-                    size="compact"
-                    tone="primary"
-                    type="submit"
-                  >
-                    {createSharedMutation.isPending
-                      ? t(tm.mcpCreatingServer)
-                      : t(tm.mcpCreateServer)}
-                  </Button>
-                </div>
-              </form>
-            </SettingsCard>
-          ) : null}
-
-          {sharedQuery.isPending ? (
-            <SettingsCard divided={false}>
-              <div
-                className="px-4 py-6 text-sm text-muted-foreground"
-                role="status"
-              >
-                {t(tm.mcpLoading)}
-              </div>
-            </SettingsCard>
-          ) : sharedQuery.isError ? (
-            <SettingsCard divided={false}>
-              <div
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+        <>
+          <SettingsSection
+            description={t(tm.mcpSharedSectionDescription)}
+            meta={
+              sharedServers.length > 0 ? (
+                <SettingsStatusBadge>
+                  {t(tm.mcpServerCount, { count: sharedServers.length })}
+                </SettingsStatusBadge>
+              ) : null
+            }
+            title={t(tm.mcpSharedSectionTitle)}
+          >
+            {mutationError ? (
+              <p
+                className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3.5 py-2.5 text-xs text-(--app-status-danger-text)"
                 role="alert"
               >
-                <p className="text-sm text-app-danger">
-                  {sharedQuery.error instanceof Error
-                    ? sharedQuery.error.message
-                    : t(tm.mcpLoadFailed)}
-                </p>
-                <Button
-                  onClick={() => void sharedQuery.refetch()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
+                {mutationError}
+              </p>
+            ) : null}
+
+            {showAddForm && canAddSharedServer ? (
+              <SettingsCard divided={false}>
+                <form
+                  className="flex flex-col gap-3.5 p-4 text-sm"
+                  data-testid="mcp-shared-create-form"
+                  onSubmit={handleCreateSubmit}
                 >
-                  <Icon icon={RefreshIcon} size={14} />
-                  {t(commonMessages.retry)}
-                </Button>
-              </div>
-            </SettingsCard>
-          ) : sharedServers.length === 0 ? (
-            <SettingsCard divided={false}>
-              <div className="flex flex-col items-start gap-1.5 px-4 py-6">
-                <p className="text-sm font-medium text-foreground">
-                  {t(tm.mcpSharedEmpty)}
-                </p>
-                <p className="text-xs leading-5 text-muted-foreground">
-                  {t(tm.mcpSharedEmptyHint)}
-                </p>
-              </div>
-            </SettingsCard>
-          ) : (
-            <SettingsCard>
-              {sharedServers.map((server) => {
-                const safeEndpoint = formatSafeMcpEndpoint(server);
-                const hasAuth =
-                  Boolean(server.auth_configured) ||
-                  (Array.isArray(server.secret_previews) &&
-                    server.secret_previews.length > 0);
-                return (
-                  <SettingRow
-                    description={
-                      safeEndpoint.primary ? (
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {safeEndpoint.primary}
-                        </span>
-                      ) : undefined
-                    }
-                    key={server.mcp_server_id}
-                    label={
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span>{server.name}</span>
-                        <SettingsStatusBadge>
-                          {formatTransportLabel(server.transport, t)}
-                        </SettingsStatusBadge>
-                        {safeEndpoint.argCount > 0 ? (
-                          <SettingsStatusBadge>
-                            {t(tm.mcpArgsRedactedCount, {
-                              count: safeEndpoint.argCount,
-                            })}
-                          </SettingsStatusBadge>
-                        ) : null}
-                        {safeEndpoint.redactedQuery ? (
-                          <SettingsStatusBadge>
-                            {t(tm.mcpUrlQueryRedactedBadge)}
-                          </SettingsStatusBadge>
-                        ) : null}
-                        {hasAuth ? (
-                          <SettingsStatusBadge>
-                            {t(tm.mcpHeaderAuthConfigured)}
-                          </SettingsStatusBadge>
-                        ) : null}
-                      </span>
-                    }
-                    leading={
-                      <span className="flex size-8 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
-                        <Icon icon={PlugSocketIcon} size={15} />
-                      </span>
-                    }
+                  <fieldset
+                    className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0"
+                    disabled={createSharedMutation.isPending}
                   >
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1">
+                        <label
+                          className="text-xs font-medium text-foreground"
+                          htmlFor={`${formId}-name`}
+                        >
+                          {t(tm.mcpNameLabel)}
+                        </label>
+                        <input
+                          className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                          id={`${formId}-name`}
+                          onChange={(event) => {
+                            touchDraft();
+                            setName(event.target.value);
+                          }}
+                          placeholder={t(tm.mcpNamePlaceholder)}
+                          type="text"
+                          value={name}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label
+                          className="text-xs font-medium text-foreground"
+                          htmlFor={`${formId}-transport`}
+                        >
+                          {t(tm.mcpTransportLabel)}
+                        </label>
+                        <Select
+                          aria-label={t(tm.mcpTransportLabel)}
+                          className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
+                          disabled={createSharedMutation.isPending}
+                          id={`${formId}-transport`}
+                          onValueChange={(next) =>
+                            handleTransportChange(next as AgentMcpTransport)
+                          }
+                          value={transport}
+                          variant="field"
+                        >
+                          <SelectItem value="streamable_http">
+                            {t(tm.mcpTransportStreamableHttp)}
+                          </SelectItem>
+                          <SelectItem value="sse">
+                            {t(tm.mcpTransportSse)}
+                          </SelectItem>
+                          <SelectItem value="stdio">
+                            {t(tm.mcpTransportStdio)}
+                          </SelectItem>
+                        </Select>
+                      </div>
+                    </div>
+
+                    {transport === "stdio" ? (
+                      <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-1 sm:max-w-xs">
+                          <label
+                            className="text-xs font-medium text-foreground"
+                            htmlFor={`${formId}-command`}
+                          >
+                            {t(tm.mcpCommandLabel)}
+                          </label>
+                          <Select
+                            aria-label={t(tm.mcpCommandLabel)}
+                            className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
+                            disabled={createSharedMutation.isPending}
+                            id={`${formId}-command`}
+                            onValueChange={handleCommandChange}
+                            value={command}
+                            variant="field"
+                          >
+                            {ALLOWED_STDIO_COMMANDS.map((cmd) => (
+                              <SelectItem key={cmd} value={cmd}>
+                                {cmd}
+                              </SelectItem>
+                            ))}
+                          </Select>
+                        </div>
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-foreground">
+                              {t(tm.mcpArgsLabel)}
+                            </span>
+                            <Button
+                              data-testid="mcp-args-add-btn"
+                              disabled={
+                                createSharedMutation.isPending ||
+                                argsList.length >= MCP_MAX_ARGS_COUNT
+                              }
+                              onClick={() => {
+                                touchDraft();
+                                setArgsList((prev) => [...prev, ""]);
+                              }}
+                              size="compact"
+                              tone="secondary"
+                              type="button"
+                            >
+                              <Icon icon={PlusSignIcon} size={13} />
+                              {t(tm.mcpArgsAddButton)}
+                            </Button>
+                          </div>
+                          {argsList.length === 0 ? (
+                            <p className="text-xs text-muted-foreground">
+                              {t(tm.mcpArgsEmptyHint)}
+                            </p>
+                          ) : (
+                            <div className="flex flex-col gap-2">
+                              {argsList.map((arg, index) => (
+                                <div
+                                  className="flex items-center gap-2"
+                                  key={index}
+                                >
+                                  <input
+                                    aria-label={`${t(tm.mcpArgsLabel)} ${index + 1}`}
+                                    className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                                    data-testid={`mcp-arg-input-${index}`}
+                                    onChange={(event) => {
+                                      const nextVal = event.target.value;
+                                      touchDraft();
+                                      setArgsList((prev) =>
+                                        prev.map((item, i) =>
+                                          i === index ? nextVal : item,
+                                        ),
+                                      );
+                                    }}
+                                    placeholder={t(tm.mcpArgsPlaceholder)}
+                                    type="text"
+                                    value={arg}
+                                  />
+                                  <Button
+                                    aria-label={t(tm.mcpArgsRemoveButton, {
+                                      index: index + 1,
+                                    })}
+                                    data-testid={`mcp-arg-remove-${index}`}
+                                    data-voice-risk="never"
+                                    disabled={createSharedMutation.isPending}
+                                    onClick={() => {
+                                      touchDraft();
+                                      setArgsList((prev) =>
+                                        prev.filter((_, i) => i !== index),
+                                      );
+                                    }}
+                                    size="compact"
+                                    tone="ghost"
+                                    type="button"
+                                  >
+                                    <Icon icon={Cancel01Icon} size={14} />
+                                  </Button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {showArgsSecretWarning ? (
+                            <p
+                              className="text-xs text-(--app-status-warning-text)"
+                              data-testid="mcp-args-secret-warning"
+                              role="status"
+                            >
+                              {t(tm.mcpArgsSecretWarning)}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="flex flex-col gap-1">
+                            <label
+                              className="text-xs font-medium text-foreground"
+                              htmlFor={`${formId}-url`}
+                            >
+                              {t(tm.mcpUrlLabel)}
+                            </label>
+                            <input
+                              className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                              id={`${formId}-url`}
+                              onChange={(event) =>
+                                handleUrlChange(event.target.value)
+                              }
+                              placeholder={t(tm.mcpUrlPlaceholder)}
+                              type="url"
+                              value={url}
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <label
+                              className="text-xs font-medium text-foreground"
+                              htmlFor={`${formId}-token`}
+                            >
+                              {t(tm.mcpBearerTokenLabel)}
+                            </label>
+                            <input
+                              autoComplete="new-password"
+                              className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                              id={`${formId}-token`}
+                              onChange={(event) =>
+                                handleBearerTokenChange(event.target.value)
+                              }
+                              placeholder={t(tm.mcpBearerTokenPlaceholder)}
+                              type="password"
+                              value={bearerToken}
+                            />
+                          </div>
+                        </div>
+                        {showUrlQueryTip ? (
+                          <p
+                            className="text-xs text-(--app-status-warning-text)"
+                            data-testid="mcp-url-query-notice"
+                            role="status"
+                          >
+                            {t(tm.mcpUrlQueryNotice)}
+                          </p>
+                        ) : null}
+                      </div>
+                    )}
+
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t(tm.mcpSecretPlacementNotice)}
+                    </p>
+                  </fieldset>
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
                     <Button
-                      aria-label={`${t(tm.mcpDeleteAction)}: ${server.name}`}
-                      data-testid={`mcp-shared-delete-${server.mcp_server_id}`}
-                      data-voice-risk="never"
-                      disabled={
-                        !canManageSharedMcp || deleteSharedMutation.isPending
-                      }
-                      onClick={() => {
-                        deleteSharedMutation.reset();
-                        setPendingDelete(server);
-                      }}
+                      data-testid="mcp-shared-cancel-btn"
+                      disabled={createSharedMutation.isPending}
+                      onClick={resetAddForm}
                       size="compact"
                       tone="ghost"
                       type="button"
                     >
-                      <Icon icon={Delete02Icon} size={14} />
-                      {t(commonMessages.delete)}
+                      {t(tm.mcpCancelAdd)}
                     </Button>
-                  </SettingRow>
-                );
-              })}
-            </SettingsCard>
-          )}
-        </SettingsSection>
+                    <Button
+                      data-testid="mcp-shared-submit-btn"
+                      loading={createSharedMutation.isPending}
+                      size="compact"
+                      tone="primary"
+                      type="submit"
+                    >
+                      {createSharedMutation.isPending
+                        ? t(tm.mcpCreatingServer)
+                        : t(tm.mcpCreateServer)}
+                    </Button>
+                  </div>
+                </form>
+              </SettingsCard>
+            ) : null}
+
+            {sharedQuery.isPending ? (
+              <SettingsCard divided={false}>
+                <div
+                  className="px-4 py-6 text-sm text-muted-foreground"
+                  role="status"
+                >
+                  {t(tm.mcpLoading)}
+                </div>
+              </SettingsCard>
+            ) : sharedQuery.isError ? (
+              <SettingsCard divided={false}>
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+                  role="alert"
+                >
+                  <p className="text-sm text-app-danger">
+                    {sharedQuery.error instanceof Error
+                      ? sharedQuery.error.message
+                      : t(tm.mcpLoadFailed)}
+                  </p>
+                  <Button
+                    onClick={() => void sharedQuery.refetch()}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={RefreshIcon} size={14} />
+                    {t(commonMessages.retry)}
+                  </Button>
+                </div>
+              </SettingsCard>
+            ) : sharedServers.length === 0 ? (
+              <SettingsCard divided={false}>
+                <div className="flex flex-col items-start gap-1.5 px-4 py-6">
+                  <p className="text-sm font-medium text-foreground">
+                    {t(tm.mcpSharedEmpty)}
+                  </p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    {t(tm.mcpSharedEmptyHint)}
+                  </p>
+                </div>
+              </SettingsCard>
+            ) : (
+              <SettingsCard>
+                {sharedServers.map((server) => {
+                  const safeEndpoint = formatSafeMcpEndpoint(server);
+                  const hasAuth =
+                    Boolean(server.auth_configured) ||
+                    (Array.isArray(server.secret_previews) &&
+                      server.secret_previews.length > 0);
+                  return (
+                    <SettingRow
+                      description={
+                        safeEndpoint.primary ? (
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {safeEndpoint.primary}
+                          </span>
+                        ) : undefined
+                      }
+                      key={server.mcp_server_id}
+                      label={
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span>{server.name}</span>
+                          <SettingsStatusBadge>
+                            {formatTransportLabel(server.transport, t)}
+                          </SettingsStatusBadge>
+                          {safeEndpoint.argCount > 0 ? (
+                            <SettingsStatusBadge>
+                              {t(tm.mcpArgsRedactedCount, {
+                                count: safeEndpoint.argCount,
+                              })}
+                            </SettingsStatusBadge>
+                          ) : null}
+                          {safeEndpoint.redactedQuery ? (
+                            <SettingsStatusBadge>
+                              {t(tm.mcpUrlQueryRedactedBadge)}
+                            </SettingsStatusBadge>
+                          ) : null}
+                          {hasAuth ? (
+                            <SettingsStatusBadge>
+                              {t(tm.mcpHeaderAuthConfigured)}
+                            </SettingsStatusBadge>
+                          ) : null}
+                        </span>
+                      }
+                      leading={
+                        <span className="flex size-8 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
+                          <Icon icon={PlugSocketIcon} size={15} />
+                        </span>
+                      }
+                    >
+                      <Button
+                        aria-label={`${t(tm.mcpDeleteAction)}: ${server.name}`}
+                        data-testid={`mcp-shared-delete-${server.mcp_server_id}`}
+                        data-voice-risk="never"
+                        disabled={
+                          !canManageSharedMcp || deleteSharedMutation.isPending
+                        }
+                        onClick={() => {
+                          deleteSharedMutation.reset();
+                          setPendingDelete(server);
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                        {t(commonMessages.delete)}
+                      </Button>
+                    </SettingRow>
+                  );
+                })}
+              </SettingsCard>
+            )}
+          </SettingsSection>
+          <DshExtensionsMcpSection
+            sharedServers={sharedServers}
+            tenantId={tenantId}
+          />
+        </>
       ) : (
         <SettingsSection
           description={t(tm.mcpAgentSectionDescription)}

@@ -782,6 +782,12 @@ components:
             - hardware_accel_set
             - dsh_settings_get
             - dsh_settings_set
+            - dsh_extensions_list
+            - dsh_extensions_set_enabled
+            - dsh_extensions_install
+            - dsh_extensions_uninstall
+            - dsh_extensions_probe
+            - dsh_extensions_refresh_market
             - local_benchmark_start
             - local_benchmark_status
             - local_benchmark_cancel
@@ -1414,3 +1420,395 @@ components:
       properties:
         allow_host_plugins:
           type: boolean
+    LocalDshExtensionEntry:
+      description: One managed or catalog DeepSeek Harness extension entry.
+      type: object
+      additionalProperties: false
+      required:
+        - package_name
+        - category
+        - title
+        - installed
+        - enabled
+        - status
+      properties:
+        package_name:
+          type: string
+        category:
+          type: string
+          description: "Extension tier: builtin | connector | on_demand | custom | market."
+        title:
+          type: string
+        title_zh:
+          type: string
+        description:
+          type: string
+        description_zh:
+          type: string
+        icon:
+          type: string
+        platforms:
+          type: array
+          items:
+            type: string
+        engines_dsh:
+          type: string
+        manifest_version:
+          type: integer
+        experimental:
+          type: boolean
+        installed:
+          type: boolean
+        enabled:
+          type: boolean
+        status:
+          type: string
+          description: "Extension status: enabled | disabled | checking | rolled_back | incompatible | not_installed."
+        installed_version:
+          type: string
+        available_version:
+          type: string
+        probe_status:
+          type: string
+          description: "Self-check status: unknown | passed | failed."
+        last_probe_at:
+          type: string
+        rollback_reason_code:
+          type: string
+        rollback_diagnostic:
+          type: string
+        overlap_hint:
+          type: string
+        official:
+          type: boolean
+        source_type:
+          type: string
+        source_commit:
+          type: string
+        source_registry:
+          type: string
+        source_git_url:
+          type: string
+        source_git_path:
+          type: string
+        can_uninstall:
+          type: boolean
+    LocalDshExtensionMcpServer:
+      description: Secret-redacted read-only MCP service provided by an enabled DeepSeek extension.
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - transport
+        - source_extension
+        - enabled
+      properties:
+        name:
+          type: string
+        transport:
+          type: string
+        endpoint:
+          type: string
+        source_extension:
+          type: string
+        source_extension_title:
+          type: string
+        source_extension_title_zh:
+          type: string
+        enabled:
+          type: boolean
+    LocalDshExtensionSkill:
+      description: Read-only Skill provided by an enabled DeepSeek extension.
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - source_extension
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        source_extension:
+          type: string
+        source_extension_title:
+          type: string
+        source_extension_title_zh:
+          type: string
+    LocalDshMarketIndexSummary:
+      description: Validated DeepSeek extension catalog index summary.
+      type: object
+      additionalProperties: false
+      required:
+        - index_url
+        - title
+        - refreshed_at
+        - plugin_count
+        - plugins
+      properties:
+        index_url:
+          type: string
+        title:
+          type: string
+        title_zh:
+          type: string
+        description:
+          type: string
+        description_zh:
+          type: string
+        refreshed_at:
+          type: string
+        plugin_count:
+          type: integer
+        plugins:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionEntry"
+    LocalDshExtensionsView:
+      description: Managed DeepSeek Harness extensions view for an owned Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - online
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        unsupported:
+          type: boolean
+        dsh_installed:
+          type: boolean
+        dsh_version:
+          type: string
+        managed_profile_ready:
+          type: boolean
+        allow_host_plugins:
+          type: boolean
+        bridge_ready:
+          type: boolean
+        read_only_sweep_enforced:
+          type: boolean
+        package_manager_available:
+          type: boolean
+        builtin_extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionEntry"
+        connector_extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionEntry"
+        installed_extensions:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionEntry"
+        market_index:
+          $ref: "#/components/schemas/LocalDshMarketIndexSummary"
+        mcp_servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionMcpServer"
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalDshExtensionSkill"
+        updated_at:
+          type: string
+    LocalDshExtensionToggleRequest:
+      description: Enable or disable one DeepSeek Harness extension in the isolated managed environment.
+      type: object
+      additionalProperties: false
+      required:
+        - package_name
+        - enabled
+      properties:
+        package_name:
+          type: string
+          minLength: 1
+          maxLength: 214
+        enabled:
+          type: boolean
+    LocalDshExtensionToggleResponse:
+      description: Outcome of enabling or disabling a DeepSeek Harness extension, including startup check rollback details.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - package_name
+        - enabled
+        - rolled_back
+        - probe_status
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        package_name:
+          type: string
+        enabled:
+          type: boolean
+        rolled_back:
+          type: boolean
+        probe_status:
+          type: string
+          description: "Self-check outcome: passed | failed | skipped."
+        rollback_reason_code:
+          type: string
+        diagnostic:
+          type: string
+        snapshot:
+          $ref: "#/components/schemas/LocalDshExtensionsView"
+    LocalDshExtensionInstallRequest:
+      description: Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment.
+      type: object
+      additionalProperties: false
+      properties:
+        package_name:
+          type: string
+          maxLength: 214
+        spec:
+          type: string
+          maxLength: 512
+        version:
+          type: string
+          maxLength: 64
+        source_type:
+          type: string
+          description: "Install source: official | npm | git | market."
+        registry:
+          type: string
+          maxLength: 512
+        git_url:
+          type: string
+          maxLength: 512
+        git_commit:
+          type: string
+          maxLength: 64
+        git_path:
+          type: string
+          maxLength: 256
+        confirm_risks:
+          type: boolean
+    LocalDshExtensionInstallResponse:
+      description: Outcome of installing a DeepSeek Harness extension, including startup check rollback details.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - package_name
+        - installed
+        - enabled
+        - rolled_back
+        - probe_status
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        package_name:
+          type: string
+        installed:
+          type: boolean
+        enabled:
+          type: boolean
+        rolled_back:
+          type: boolean
+        probe_status:
+          type: string
+          description: "Self-check outcome: passed | failed | skipped."
+        rollback_reason_code:
+          type: string
+        diagnostic:
+          type: string
+        snapshot:
+          $ref: "#/components/schemas/LocalDshExtensionsView"
+    LocalDshExtensionUninstallRequest:
+      description: Remove a non-core installed DeepSeek Harness extension.
+      type: object
+      additionalProperties: false
+      required:
+        - package_name
+      properties:
+        package_name:
+          type: string
+          minLength: 1
+          maxLength: 214
+    LocalDshExtensionUninstallResponse:
+      description: Outcome of removing a DeepSeek Harness extension.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - package_name
+        - uninstalled
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        package_name:
+          type: string
+        uninstalled:
+          type: boolean
+        snapshot:
+          $ref: "#/components/schemas/LocalDshExtensionsView"
+    LocalDshExtensionProbeRequest:
+      description: Run an isolated startup self-check against the managed DeepSeek Harness environment.
+      type: object
+      additionalProperties: false
+      properties:
+        package_name:
+          type: string
+          maxLength: 214
+    LocalDshExtensionProbeResponse:
+      description: Result of an isolated DeepSeek Harness extension self-check.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - passed
+        - duration_ms
+        - checked_at
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        passed:
+          type: boolean
+        duration_ms:
+          type: integer
+        reason_code:
+          type: string
+        diagnostic:
+          type: string
+        bridge_verified:
+          type: boolean
+        read_only_bridge_verified:
+          type: boolean
+        bridge_version:
+          type: string
+        bridge_failure_reason:
+          type: string
+        checked_at:
+          type: string
+        snapshot:
+          $ref: "#/components/schemas/LocalDshExtensionsView"
+    LocalDshMarketRefreshRequest:
+      description: Refresh and validate an online DeepSeek extension catalog index.
+      type: object
+      additionalProperties: false
+      required:
+        - index_url
+      properties:
+        index_url:
+          type: string
+          minLength: 1
+          maxLength: 512
+    LocalDshMarketRefreshResponse:
+      description: Validated catalog index and updated DeepSeek extensions snapshot.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        market_index:
+          $ref: "#/components/schemas/LocalDshMarketIndexSummary"
+        snapshot:
+          $ref: "#/components/schemas/LocalDshExtensionsView"

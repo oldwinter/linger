@@ -35,6 +35,7 @@ import {
   FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
+  isDshExtensionsControlAction,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
   FIRST_SYSTEM_TELEMETRY_COMPUTER_VERSION,
@@ -695,6 +696,14 @@ export class RunnerLocalCapabilities {
     ) {
       throw new LocalComputerCapabilityError(
         "Local Computer must be upgraded to support local model health checkup",
+      );
+    }
+    if (
+      isDshExtensionsControlAction(command.action) &&
+      !connection.dshExtensionsSupported
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to support DeepSeek Harness extension management",
       );
     }
     const timeoutMs = localAiControlTimeoutMs(command.action);
@@ -1508,6 +1517,10 @@ const SYSTEM_TELEMETRY_TIMEOUT_MS = 10_000;
 const LOCAL_AI_CONTROL_TIMEOUT_MS = 10_000;
 const LOCAL_HEALTH_MUTATION_TIMEOUT_MS = 30_000;
 const LOCAL_OCR_TIMEOUT_MS = 60_000;
+const DSH_EXTENSIONS_LIST_TIMEOUT_MS = 15_000;
+const DSH_EXTENSIONS_MARKET_TIMEOUT_MS = 25_000;
+const DSH_EXTENSIONS_PROBE_TIMEOUT_MS = 35_000;
+const DSH_EXTENSIONS_INSTALL_TIMEOUT_MS = 150_000;
 const LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS: ReadonlySet<string> = new Set([
   "local_health_run_checkup",
   "local_health_prepare_apply",
@@ -1517,6 +1530,24 @@ const LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 const localAiControlTimeoutMs = (action: string): number => {
   if (action === "local_ocr") return LOCAL_OCR_TIMEOUT_MS;
+  if (
+    action === "dsh_extensions_install" ||
+    action === "dsh_extensions_uninstall"
+  ) {
+    return DSH_EXTENSIONS_INSTALL_TIMEOUT_MS;
+  }
+  if (
+    action === "dsh_extensions_set_enabled" ||
+    action === "dsh_extensions_probe"
+  ) {
+    return DSH_EXTENSIONS_PROBE_TIMEOUT_MS;
+  }
+  if (action === "dsh_extensions_refresh_market") {
+    return DSH_EXTENSIONS_MARKET_TIMEOUT_MS;
+  }
+  if (action === "dsh_extensions_list") {
+    return DSH_EXTENSIONS_LIST_TIMEOUT_MS;
+  }
   return LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS.has(action)
     ? LOCAL_HEALTH_MUTATION_TIMEOUT_MS
     : LOCAL_AI_CONTROL_TIMEOUT_MS;

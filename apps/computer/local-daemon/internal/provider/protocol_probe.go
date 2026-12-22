@@ -73,6 +73,7 @@ type runtimeProbeOutcome struct {
 type probeOptions struct {
 	runtimeHomeRoot               string
 	tempBase                      string
+	runtimeVersion                string
 	skipModelCatalog              bool
 	skipAntigravityContextWindows bool
 	antigravityCustomWrapper      bool
@@ -114,6 +115,9 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 	protoEnded := protoCtx.Err() != nil
 	protoCancel()
 	if protoErr != nil {
+		if runtimeType == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(executable, options.runtimeVersion, "DeepSeek Harness protocol probe failed")
+		}
 		if protoEnded || errors.Is(protoErr, context.DeadlineExceeded) || errors.Is(protoErr, context.Canceled) {
 			return runtimeProbeOutcome{
 				Status:   "error",
@@ -173,14 +177,14 @@ func probeRuntimeProtocol(ctx context.Context, runtimeType, executable string, e
 		args = acpArgs
 		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
 	case "dsh":
-		patchPath, probeEnv, releaseProbe, err := native.PrepareDSHProbePatch(tempBase, environment)
+		overlay, err := native.PrepareDSHProbeOverlay(tempBase, environment)
 		if err != nil {
 			slog.Warn("runner.runtime_probe.prepare_failed", "runtime_type", runtimeType, "error", redact.Text(err.Error()))
 			return &probePreparationError{err: err}
 		}
-		defer releaseProbe()
-		args = []string{"--profile", "acp", "--patch", patchPath}
-		environment = probeEnv
+		defer overlay.Release()
+		args = []string{"--profile", "acp", "--patch", overlay.PatchPath}
+		environment = overlay.ChildEnv
 		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
 	case "claude":
 		args = []string{

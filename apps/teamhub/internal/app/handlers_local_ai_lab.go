@@ -2053,7 +2053,18 @@ func (a *App) dispatchDaemonLocalAiControl(
 	if payload != nil {
 		body["payload"] = payload
 	}
-	resp, err := a.fetchNodeServicesJSON(ctx, http.MethodPost, path, body, localAiControlTimeout)
+	timeout := localAiControlTimeout
+	switch action {
+	case "dsh_extensions_install", "dsh_extensions_uninstall":
+		timeout = 160 * time.Second
+	case "dsh_extensions_set_enabled", "dsh_extensions_probe":
+		timeout = 45 * time.Second
+	case "dsh_extensions_refresh_market":
+		timeout = 30 * time.Second
+	case "dsh_extensions_list":
+		timeout = 20 * time.Second
+	}
+	resp, err := a.fetchNodeServicesJSON(ctx, http.MethodPost, path, body, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -2100,7 +2111,27 @@ func (a *App) fetchNodeServicesJSON(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &nodeServicesStatusError{StatusCode: resp.StatusCode}
+		statusErr := &nodeServicesStatusError{StatusCode: resp.StatusCode}
+		var errBody struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Error   *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if rawErr, rErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024)); rErr == nil && len(rawErr) > 0 {
+			if json.Unmarshal(rawErr, &errBody) == nil {
+				if errBody.Error != nil {
+					statusErr.Code = strings.TrimSpace(errBody.Error.Code)
+					statusErr.Message = strings.TrimSpace(errBody.Error.Message)
+				} else {
+					statusErr.Code = strings.TrimSpace(errBody.Code)
+					statusErr.Message = strings.TrimSpace(errBody.Message)
+				}
+			}
+		}
+		return nil, statusErr
 	}
 	var decoded map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
@@ -2111,9 +2142,14 @@ func (a *App) fetchNodeServicesJSON(
 
 type nodeServicesStatusError struct {
 	StatusCode int
+	Code       string
+	Message    string
 }
 
 func (e *nodeServicesStatusError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("node services returned HTTP %d (%s): %s", e.StatusCode, e.Code, e.Message)
+	}
 	return fmt.Sprintf("node services returned HTTP %d", e.StatusCode)
 }
 

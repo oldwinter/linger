@@ -1938,7 +1938,10 @@ type acpUpdate struct {
 	Used          *int64            `json:"used,omitempty"`
 	Size          json.RawMessage   `json:"size,omitempty"`
 	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
-	Entries       []struct {
+	// Meta stays raw JSON so unrelated ACP providers that emit arbitrary
+	// types inside `_meta` never cause `session/update` decoding to drop frames.
+	Meta    json.RawMessage `json:"_meta,omitempty"`
+	Entries []struct {
 		Content string `json:"content"`
 		Status  string `json:"status"`
 	} `json:"entries"`

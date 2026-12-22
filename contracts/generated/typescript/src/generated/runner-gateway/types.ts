@@ -113,7 +113,8 @@ export type ServiceFeature =
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
-  | "model_response_telemetry";
+  | "model_response_telemetry"
+  | "dsh_extensions";
 export type JsonValue =
   | null
   | boolean
@@ -433,6 +434,12 @@ export type LocalAiControlAction =
   | "hardware_accel_set"
   | "dsh_settings_get"
   | "dsh_settings_set"
+  | "dsh_extensions_list"
+  | "dsh_extensions_set_enabled"
+  | "dsh_extensions_install"
+  | "dsh_extensions_uninstall"
+  | "dsh_extensions_probe"
+  | "dsh_extensions_refresh_market"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -2976,6 +2983,10 @@ export interface RunnerHeartbeat {
    */
   host_ram_available_bytes?: number;
   host_memory_pressure_policy?: HostMemoryPressurePolicy;
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
 }
 /**
  * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
@@ -3037,6 +3048,10 @@ export interface RunnerRuntimeDiagnostics {
    * Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
    */
   agent_runners?: AgentRunnerSnapshot[];
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
   /**
    * Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.
    */

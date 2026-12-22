@@ -43,6 +43,9 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   toolCredentialVault: "Credential Vault",
   toolCredentialVaultDescription:
     "Store encrypted login credentials in your local keychain for safe tool sign-ins.",
+  toolDeepSeekExtensions: "DeepSeek Extensions",
+  toolDeepSeekExtensionsDescription:
+    "Manage official built-in extensions, connectors, and safety self-checks for DeepSeek Harness.",
 
   // Extensions -> MCP page
   mcpPageTitle: "MCP",

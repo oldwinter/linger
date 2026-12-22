@@ -579,6 +579,7 @@ export class RunnerConnections {
       operationReconciled: false,
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
+      dshExtensionsSupported: false,
       byokDisplayNameSupported: false,
       localModelsRevision: 0,
       localModelsKitRevision: 0,
@@ -773,6 +774,9 @@ export class RunnerConnections {
         connection.draining = envelope.draining;
         this.owners.operations().wakeCapacityWaiters();
       }
+      if (typeof envelope.dsh_extensions_supported === "boolean") {
+        connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
+      }
       observeHostHeartbeat(this.owners, connection.runnerId, envelope);
       if (connection.operationReconciled) {
         const now = Date.now();
@@ -821,6 +825,9 @@ export class RunnerConnections {
         (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
       try {
         connection.runtimeDiagnosticsRevision = envelope.revision;
+        if (typeof envelope.dsh_extensions_supported === "boolean") {
+          connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
+        }
         if (envelope.windows_git_bash !== undefined) {
           connection.windowsGitBash = envelope.windows_git_bash;
           this.#recordWindowsGitBash(

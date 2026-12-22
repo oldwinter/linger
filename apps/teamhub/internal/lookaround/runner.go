@@ -141,8 +141,7 @@ var lookAroundRuntimeCapabilities = []RuntimeSecurityCapabilities{
 		RuntimeType:               "dsh",
 		IsolatedHome:              true,
 		ForcedApprovalFlags:       true,
-		ReadOnlySweepHardEnforced: false,
-		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+		ReadOnlySweepHardEnforced: true,
 	},
 }
 
@@ -174,7 +173,7 @@ func ValidateLookAroundRuntime(runtimeType string) error {
 	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
 	if normalized == "" {
 		return fmt.Errorf(
-			"%w (%s): local runtime type is empty; switch to a runtime with hard read_only_sweep enforcement (codex, claude, pi, or antigravity)",
+			"%w (%s): local runtime type is empty; switch to a runtime with hard read_only_sweep enforcement (codex, claude, pi, antigravity, or dsh)",
 			ErrForbidden,
 			ErrCodeLookAroundRuntimeUnsupported,
 		)

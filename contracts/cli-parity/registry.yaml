@@ -2784,6 +2784,48 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Interactive DeepSeek Harness host extension reuse toggle in Settings > Computers.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions
+    operation_id: getLocalComputerDshExtensions
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Extensions catalog and MCP/Skills summary in Settings > Extensions.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle
+    operation_id: toggleLocalComputerDshExtension
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Extension toggle with startup self-check and auto-rollback in Settings > Extensions > Tools.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install
+    operation_id: installLocalComputerDshExtension
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Connector and confirmed advanced extension install in Settings > Extensions > Tools.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/uninstall
+    operation_id: uninstallLocalComputerDshExtension
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Extension removal in Settings > Extensions > Tools.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/probe
+    operation_id: probeLocalComputerDshExtensions
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive isolated DeepSeek Extension startup safety self-check in Settings > Extensions > Tools.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/market-refresh
+    operation_id: refreshLocalComputerDshMarket
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive Air-Gap-aware DeepSeek Extension catalog refresh in Settings > Extensions > Tools.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
     operation_id: getLocalComputerMultimodalStatus
     domain: models

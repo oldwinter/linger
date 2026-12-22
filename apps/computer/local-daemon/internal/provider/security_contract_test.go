@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 type capturedBYORChildState struct {
@@ -100,6 +101,16 @@ func TestSecurityContractBYORHelperProcess(t *testing.T) {
 }
 
 func TestSecurityContractMatrixNineRuntimesByPolicyMode(t *testing.T) {
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		BridgeVersion:        "1.0.0",
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		Verified:             true,
+	})
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
 	allCaps := AllRuntimeSecurityCapabilities()
 	if len(allCaps) != 9 {
 		t.Fatalf("AllRuntimeSecurityCapabilities() len = %d, want 9", len(allCaps))
@@ -117,7 +128,7 @@ func TestSecurityContractMatrixNineRuntimesByPolicyMode(t *testing.T) {
 		"cursor":      {readOnlyEnforced: false, isBYOR: true},
 		"opencode":    {readOnlyEnforced: false, isBYOR: true},
 		"hermes":      {readOnlyEnforced: false, isBYOR: true},
-		"dsh":         {readOnlyEnforced: false, isBYOR: true},
+		"dsh":         {readOnlyEnforced: true, isBYOR: true},
 	}
 
 	for _, caps := range allCaps {

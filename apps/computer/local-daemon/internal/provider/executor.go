@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -562,15 +563,21 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if emit == nil {
 		return nil, errors.New("provider executor requires an event emitter")
 	}
-	if spec.Provider == "" || spec.ExecutablePath == "" {
+	if strings.TrimSpace(spec.Provider) == "" || strings.TrimSpace(spec.ExecutablePath) == "" {
 		return nil, errors.New("provider and executable path are required")
 	}
+	spec.Provider = strings.TrimSpace(spec.Provider)
+	spec.ExecutablePath = strings.TrimSpace(spec.ExecutablePath)
 	if spec.WorkingDirectory == "" {
 		return nil, errors.New("working directory is required")
 	}
 	if permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep {
-		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+		resolvedExe, err := ResolveAndValidateReadOnlySweepRuntime(spec.Provider, spec.ExecutablePath, spec.CodexVersion, spec.Environment)
+		if err != nil {
 			return nil, err
+		}
+		if resolvedExe != "" {
+			spec.ExecutablePath = resolvedExe
 		}
 	}
 	// For isolated dsh operations without an external gateway, defer Air-Gap
@@ -603,7 +610,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	var piExtGwOverlayDir string
 	var ownedDSHOverlayDir string
 	var releaseDSHOverlayDir func() error
+	var dshManagedProfileLease *localworkspace.DSHManagedProfileLease
+	var keepDSHLeaseForUnconfirmedExit atomic.Bool
 	var dshOverlayPatchPath string
+	var dshBridgeModulePath string
 	var releaseGatewayOnce sync.Once
 	releaseGateway := func() {
 		releaseGatewayOnce.Do(func() {
@@ -613,10 +623,19 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			if dshOverlayPatchPath != "" {
 				_ = os.Remove(dshOverlayPatchPath)
 			}
+			if dshBridgeModulePath != "" {
+				_ = os.Remove(dshBridgeModulePath)
+			}
 			if releaseDSHOverlayDir != nil {
 				_ = releaseDSHOverlayDir()
 			} else if ownedDSHOverlayDir != "" {
 				_ = os.RemoveAll(ownedDSHOverlayDir)
+			}
+			// If shutdown ended with ExitUnconfirmed, ownership of the active
+			// generation lease was handed off to the native exit reaper so GC
+			// cannot delete the generation while the child may still be alive.
+			if dshManagedProfileLease != nil && !keepDSHLeaseForUnconfirmedExit.Load() {
+				_ = dshManagedProfileLease.Close()
 			}
 			if ownedPiOverlayDir != "" {
 				_ = os.RemoveAll(ownedPiOverlayDir)
@@ -637,8 +656,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	readOnlySweep := permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
 	if readOnlySweep {
-		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+		resolvedExe, err := ResolveAndValidateReadOnlySweepRuntime(spec.Provider, spec.ExecutablePath, spec.CodexVersion, spec.Environment)
+		if err != nil {
 			return nil, err
+		}
+		if resolvedExe != "" {
+			spec.ExecutablePath = resolvedExe
 		}
 		spec.PermissionReview = true
 		spec.WithoutNativeWebTools = true
@@ -862,8 +885,21 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if e.RuntimeHomeRoot != "" && native.IsBYORACPRuntime(spec.Provider) {
 		var byorOpts localworkspace.BYORHomeOptions
 		if spec.Provider == "dsh" {
-			if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
-				byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
+			if readOnlySweep {
+				byorOpts.DSHReadOnlySweep = true
+				byorOpts.DSHWithoutNativeWebTools = true
+				byorOpts.DSHAllowHostPlugins = false
+			} else {
+				byorOpts.DSHWithoutNativeWebTools = spec.WithoutNativeWebTools
+				if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
+					byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
+				}
+				if lease, leaseErr := localworkspace.AcquireActiveDSHManagedProfileLease(e.StateDirectory); leaseErr != nil {
+					logger.Warn("dsh.managed_profile.lease_failed", "error", leaseErr)
+				} else if lease != nil {
+					dshManagedProfileLease = lease
+					byorOpts.DSHManagedProfileDir = lease.ProfileDir
+				}
 			}
 			byorOpts.DSHOuterOSSandbox = operationUsesRunSandbox(spec.OperationKind) && (runtime.GOOS == "darwin" || e.SandboxHelper != "")
 			if operationTemp != nil && operationTemp.Path != "" {
@@ -956,6 +992,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		runtimeHome = byorHome
 		if spec.Provider == "dsh" {
 			dshOverlayPatchPath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHOverlayPatchEnvKey)
+			dshBridgeModulePath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHBridgeModuleEnvKey)
 		}
 		environment = localworkspace.ApplyIsolatedVars(environment, byorOverrides)
 	}
@@ -1074,8 +1111,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
-	if spec.Provider == "dsh" && sandboxPolicy != nil && dshOverlayPatchPath != "" {
-		sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
+	if spec.Provider == "dsh" && sandboxPolicy != nil {
+		if dshOverlayPatchPath != "" {
+			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
+		}
+		if dshBridgeModulePath != "" {
+			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshBridgeModulePath)
+		}
 	}
 	if spec.Provider == "pi" && sandboxPolicy != nil {
 		if piSourceAgentDir != "" {
@@ -1100,32 +1142,39 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
+	var dshProfileLeaseRelease func() error
+	if dshManagedProfileLease != nil {
+		lease := dshManagedProfileLease
+		dshProfileLeaseRelease = lease.Close
+	}
 	backend, err := newBackend(spec.Provider, native.Profile{
-		AntigravityCredential: pinned.credFingerprint,
-		Program:               spec.ExecutablePath,
-		ManagedMCPExtension:   e.PiMCPExtension,
-		TeamHubCLIBin:         spec.TeamHubCLIBin,
-		IsLocalPiProxy:        spec.IsLocalPiProxy,
-		WindowsGitBashPath:    e.activeWindowsGitBashPath(),
-		Env:                   environment,
-		RetainProcessTemp:     retainProcessTemp,
-		TempBase:              e.TempBase,
-		ContextKey:            spec.ScopeID,
-		ExecutionRunRef:       spec.ExecutionRunRef,
-		AgentID:               spec.AgentID,
-		Logger:                logger,
-		TaskID:                spec.TaskID,
-		RuntimeID:             spec.RegistrationID,
-		ComputerVersion:       spec.DaemonVersion,
-		CodexConfigArgs:       codexConfigArgs,
-		CodexConfigDigest:     codexConfigDigest,
-		CodexModelProvider:    codexModelProvider,
-		PiConfigDigest:        piConfigDigest,
-		ResidentSkillDigest:   residentSkillDigest,
-		LocalEngine:           spec.LocalEngine,
-		SandboxPolicy:         sandboxPolicy,
-		SandboxApplyOptions:   sandboxOpts,
-		OnSandboxCleanup:      registerSandboxCleanup,
+		AntigravityCredential:  pinned.credFingerprint,
+		RuntimeVersion:         spec.CodexVersion,
+		Program:                spec.ExecutablePath,
+		ManagedMCPExtension:    e.PiMCPExtension,
+		TeamHubCLIBin:          spec.TeamHubCLIBin,
+		IsLocalPiProxy:         spec.IsLocalPiProxy,
+		WindowsGitBashPath:     e.activeWindowsGitBashPath(),
+		Env:                    environment,
+		RetainProcessTemp:      retainProcessTemp,
+		DSHProfileLeaseRelease: dshProfileLeaseRelease,
+		TempBase:               e.TempBase,
+		ContextKey:             spec.ScopeID,
+		ExecutionRunRef:        spec.ExecutionRunRef,
+		AgentID:                spec.AgentID,
+		Logger:                 logger,
+		TaskID:                 spec.TaskID,
+		RuntimeID:              spec.RegistrationID,
+		ComputerVersion:        spec.DaemonVersion,
+		CodexConfigArgs:        codexConfigArgs,
+		CodexConfigDigest:      codexConfigDigest,
+		CodexModelProvider:     codexModelProvider,
+		PiConfigDigest:         piConfigDigest,
+		ResidentSkillDigest:    residentSkillDigest,
+		LocalEngine:            spec.LocalEngine,
+		SandboxPolicy:          sandboxPolicy,
+		SandboxApplyOptions:    sandboxOpts,
+		OnSandboxCleanup:       registerSandboxCleanup,
 	})
 	if err != nil {
 		runSandboxCleanups()
@@ -1149,6 +1198,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		finish := func(result Result) {
 			if result.Status == "completed" && spec.OnSessionStarted != nil {
 				spec.OnSessionStarted(result.SessionID)
+			}
+			if result.CleanupUnconfirmed && dshManagedProfileLease != nil {
+				keepDSHLeaseForUnconfirmedExit.Store(true)
 			}
 			releaseGateway()
 			runSandboxCleanups()
@@ -1520,6 +1572,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		providerResult, ok := <-session.Outcome
+		if ok && providerResult.ExitUnconfirmed && dshManagedProfileLease != nil {
+			// Immediately mark lease ownership transferred to the native exit
+			// reaper as soon as ExitUnconfirmed is observed so NO subsequent
+			// cleanup/marshal/emit error branch can prematurely close the lease.
+			keepDSHLeaseForUnconfirmedExit.Store(true)
+		}
 		execution.mu.Lock()
 		execution.done = true
 		execution.mu.Unlock()
@@ -1563,11 +1621,21 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			for _, projected := range projection.project(native.Event{Kind: native.EventText, ID: stableEventID("message", spec.TaskID+"\x00final"), Body: providerResult.Output}) {
 				payload, marshalErr := json.Marshal(projected)
 				if marshalErr != nil {
-					finish(Result{Status: "failed", Error: fmt.Sprintf("marshal final provider output: %v", marshalErr)})
+					finish(Result{
+						Status:             "failed",
+						Error:              fmt.Sprintf("marshal final provider output: %v", marshalErr),
+						CleanupConfirmed:   cleanupConfirmed,
+						CleanupUnconfirmed: providerResult.ExitUnconfirmed,
+					})
 					return
 				}
 				if emitErr := emit(ctx, protocol.Event{Type: protocol.EventOperationEvent, SentAt: time.Now().UTC(), Payload: payload}); emitErr != nil {
-					finish(Result{Status: "failed", Error: fmt.Sprintf("emit final provider output: %v", emitErr)})
+					finish(Result{
+						Status:             "failed",
+						Error:              fmt.Sprintf("emit final provider output: %v", emitErr),
+						CleanupConfirmed:   cleanupConfirmed,
+						CleanupUnconfirmed: providerResult.ExitUnconfirmed,
+					})
 					return
 				}
 			}

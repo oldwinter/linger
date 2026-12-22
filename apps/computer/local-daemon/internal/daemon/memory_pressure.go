@@ -186,13 +186,14 @@ func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal
 }
 
 type heartbeatPayload struct {
-	ActiveOperationIDs    []string                       `json:"active_operation_ids"`
-	Draining              *bool                          `json:"draining,omitempty"`
-	HostMemoryPressure    string                         `json:"host_memory_pressure,omitempty"`
-	HostSwapUsedBytes     *uint64                        `json:"host_swap_used_bytes,omitempty"`
-	HostRAMTotalBytes     *uint64                        `json:"host_ram_total_bytes,omitempty"`
-	HostRAMAvailableBytes *uint64                        `json:"host_ram_available_bytes,omitempty"`
-	PressurePolicy        *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	ActiveOperationIDs     []string                       `json:"active_operation_ids"`
+	Draining               *bool                          `json:"draining,omitempty"`
+	HostMemoryPressure     string                         `json:"host_memory_pressure,omitempty"`
+	HostSwapUsedBytes      *uint64                        `json:"host_swap_used_bytes,omitempty"`
+	HostRAMTotalBytes      *uint64                        `json:"host_ram_total_bytes,omitempty"`
+	HostRAMAvailableBytes  *uint64                        `json:"host_ram_available_bytes,omitempty"`
+	PressurePolicy         *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	DshExtensionsSupported *bool                          `json:"dsh_extensions_supported,omitempty"`
 }
 
 func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
@@ -200,6 +201,10 @@ func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
 	if d.runnerDraining.Load() {
 		draining := d.IsDraining()
 		payload.Draining = &draining
+	}
+	if d.dshExtensions.Load() {
+		supported := true
+		payload.DshExtensionsSupported = &supported
 	}
 	policy := CurrentMemoryPressurePolicy()
 	pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()

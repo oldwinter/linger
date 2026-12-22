@@ -76,8 +76,8 @@ export const RUNTIME_SECURITY_CAPABILITIES: Readonly<
   dsh: {
     isolatedHome: true,
     forcedApprovalFlags: true,
-    readOnlySweepHardEnforced: false,
-    unverifiedIsolation: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
   },
 };
 

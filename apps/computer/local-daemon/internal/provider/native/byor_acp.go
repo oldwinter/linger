@@ -1,6 +1,7 @@
 package native
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -142,7 +144,9 @@ func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
 		return nil, fmt.Errorf("BYOR runtime %q is unsupported", kind)
 	}
 	if spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep {
-		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", kind)
+		if kind != "dsh" || !localworkspace.DSHBridgeAvailable() {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", kind)
+		}
 	}
 	if len(spec.ComputerArgs) > 0 || len(spec.AgentArgs) > 0 {
 		return nil, fmt.Errorf("%s accepts no custom launch arguments", byor.DisplayName)
@@ -301,11 +305,184 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 	return probeBYORACPWithArgs(ctx, kind, inv, nil)
 }
 
-func probeBYORACPWithArgs(ctx context.Context, kind string, inv Invocation, launchArgs []string) (BYORProbeResult, error) {
-	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "")
+func parseNonEmptyACPSession(raw json.RawMessage) (acpSession, error) {
+	var session acpSession
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return acpSession{}, err
+	}
+	trimmed := strings.TrimSpace(session.SessionID)
+	if trimmed == "" {
+		return acpSession{}, errors.New("empty sessionId")
+	}
+	session.SessionID = trimmed
+	return session, nil
 }
 
-func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID string) (BYORProbeResult, error) {
+func parseResumedACPSession(raw json.RawMessage, fallbackResumeID string) (acpSession, error) {
+	trimmedRaw := bytes.TrimSpace(raw)
+	if len(trimmedRaw) > 0 && string(trimmedRaw) != "null" {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(trimmedRaw, &fields); err != nil {
+			return acpSession{}, err
+		}
+		if rawID, present := fields["sessionId"]; present {
+			var sid string
+			if err := json.Unmarshal(rawID, &sid); err != nil || strings.TrimSpace(sid) == "" {
+				return acpSession{}, errors.New("empty sessionId")
+			}
+		}
+		var session acpSession
+		if err := json.Unmarshal(trimmedRaw, &session); err != nil {
+			return acpSession{}, err
+		}
+		session.SessionID = strings.TrimSpace(session.SessionID)
+		if session.SessionID == "" {
+			session.SessionID = strings.TrimSpace(fallbackResumeID)
+		}
+		if session.SessionID == "" {
+			return acpSession{}, errors.New("empty sessionId")
+		}
+		return session, nil
+	}
+	fallback := strings.TrimSpace(fallbackResumeID)
+	if fallback == "" {
+		return acpSession{}, errors.New("empty sessionId")
+	}
+	return acpSession{SessionID: fallback}, nil
+}
+
+func envLookupPresent(env map[string]string, key string) (string, bool) {
+	if v, ok := env[key]; ok {
+		return v, true
+	}
+	for k, v := range env {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func lookPathInEnvironment(name string, env map[string]string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", errors.New("executable name is empty")
+	}
+	if filepath.IsAbs(trimmed) {
+		return trimmed, nil
+	}
+	if strings.ContainsAny(trimmed, `/\`) {
+		found, err := exec.LookPath(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if abs, absErr := filepath.Abs(found); absErr == nil {
+			return abs, nil
+		}
+		return found, nil
+	}
+	envPath, hasPath := envLookupPresent(env, "PATH")
+	if !hasPath {
+		found, err := exec.LookPath(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if abs, absErr := filepath.Abs(found); absErr == nil {
+			return abs, nil
+		}
+		return found, nil
+	}
+	if strings.TrimSpace(envPath) == "" {
+		return "", &exec.Error{Name: trimmed, Err: exec.ErrNotFound}
+	}
+	if envPath == os.Getenv("PATH") {
+		found, err := exec.LookPath(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if abs, absErr := filepath.Abs(found); absErr == nil {
+			return abs, nil
+		}
+		return found, nil
+	}
+	exts := []string{""}
+	if runtime.GOOS == "windows" && filepath.Ext(trimmed) == "" {
+		rawExt := localworkspace.EnvLookup(env, "PATHEXT")
+		if rawExt == "" {
+			rawExt = os.Getenv("PATHEXT")
+		}
+		if rawExt == "" {
+			rawExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		exts = nil
+		for _, part := range strings.Split(rawExt, ";") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				exts = append(exts, part)
+			}
+		}
+		if len(exts) == 0 {
+			exts = []string{".EXE", ".CMD", ".BAT"}
+		}
+	}
+	for _, dir := range filepath.SplitList(envPath) {
+		if strings.TrimSpace(dir) == "" {
+			dir = "."
+		}
+		for _, ext := range exts {
+			candidate := filepath.Join(dir, trimmed+ext)
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+				continue
+			}
+			if abs, absErr := filepath.Abs(candidate); absErr == nil {
+				return abs, nil
+			}
+			return candidate, nil
+		}
+	}
+	return "", &exec.Error{Name: trimmed, Err: exec.ErrNotFound}
+}
+
+// ResolveBYORProgram resolves the exact executable path for a BYOR ACP runtime
+// using the exact same precedence as byorACPRuntime.Start: an explicit
+// configured program (absolute or resolved on PATH) or the runtime's
+// DefaultProgram and FallbackPrograms resolved on env["PATH"] (or process PATH).
+func ResolveBYORProgram(kind, configuredProgram string, env map[string]string) (string, error) {
+	byor, ok := byorSpecByKind[strings.ToLower(strings.TrimSpace(kind))]
+	if !ok {
+		return "", fmt.Errorf("native runtime %q is unsupported", kind)
+	}
+	program := strings.TrimSpace(configuredProgram)
+	if program != "" {
+		if filepath.IsAbs(program) {
+			return program, nil
+		}
+		return lookPathInEnvironment(program, env)
+	}
+	candidates := append([]string{byor.DefaultProgram}, byor.FallbackPrograms...)
+	var lastErr error
+	for _, candidate := range candidates {
+		resolved, err := lookPathInEnvironment(candidate, env)
+		if err == nil {
+			return resolved, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("%s executable not found", byor.DisplayName)
+}
+
+func probeBYORACPWithArgs(ctx context.Context, kind string, inv Invocation, launchArgs []string) (BYORProbeResult, error) {
+	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "", "", "")
+}
+
+func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID, expectedBridgeNonce, runtimeVersion string) (BYORProbeResult, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
 		return BYORProbeResult{}, fmt.Errorf("BYOR runtime %q is unsupported", kind)
@@ -317,12 +494,25 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	}
 
 	var (
-		probeMu       sync.Mutex
-		probeSizeByID = map[string]int{}
-		probeAnySize  int
-		probeDone     bool
-		probeNotify   = make(chan struct{}, 1)
+		probeMu        sync.Mutex
+		probeSizeByID  = map[string]int{}
+		probeAnySize   int
+		probeDone      bool
+		probeNotify    = make(chan struct{}, 1)
+		bridgeObserved *dshBridgeReadyParams
 	)
+	expectedBridgeNonce = strings.TrimSpace(expectedBridgeNonce)
+	if kind == "dsh" {
+		if expectedBridgeNonce == "" {
+			expectedBridgeNonce = strings.TrimSpace(localworkspace.EnvLookup(envMap, localworkspace.DSHBridgeNonceEnvKey))
+		}
+		for k := range envMap {
+			if strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) {
+				delete(envMap, k)
+			}
+		}
+		inv = inv.WithEnvironment(envMap)
+	}
 	signalProbe := func() {
 		select {
 		case probeNotify <- struct{}{}:
@@ -330,6 +520,15 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		}
 	}
 	proc, err := startBYORACPProcess(inv, byor, dir, func(_ *acpConn, frame acpFrame) {
+		if kind == "dsh" && frame.Method == localworkspace.DSHBridgeReadyMethod {
+			if parsed, ok := parseDSHBridgeReadyParams(frame.Params); ok {
+				probeMu.Lock()
+				bridgeObserved = &parsed
+				probeMu.Unlock()
+				signalProbe()
+			}
+			return
+		}
 		if frame.Method != "session/update" {
 			return
 		}
@@ -351,13 +550,21 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		signalProbe()
 	}, launchArgs)
 	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "DeepSeek Harness probe subprocess failed to start")
+		}
 		return BYORProbeResult{}, err
 	}
 	defer proc.stop()
 
-	if _, err := acpInitialize(ctx, proc.conn); err != nil {
+	caps, err := acpInitialize(ctx, proc.conn)
+	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "ACP initialize failed before bridge verification")
+		}
 		return BYORProbeResult{}, err
 	}
+	effectiveDSHVersion := cmp.Or(strings.TrimSpace(runtimeVersion), strings.TrimSpace(caps.AgentVersion))
 	raw, err := byorOpenSession(ctx, proc.conn, byor, envMap, func() (json.RawMessage, error) {
 		return proc.conn.call(ctx, "session/new", map[string]any{
 			"cwd":        dir,
@@ -365,14 +572,29 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		})
 	})
 	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new failed before bridge verification completed")
+		}
 		if acpNeedsAuth(err) {
 			return BYORProbeResult{AuthenticationRequired: true}, nil
 		}
 		return BYORProbeResult{}, err
 	}
-	var session acpSession
-	if err := json.Unmarshal(raw, &session); err != nil {
+	session, err := parseNonEmptyACPSession(raw)
+	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new returned missing or invalid sessionId")
+		}
 		return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
+	}
+	// Record live @lingerx/dsh-bridge readiness ONLY after the full probe
+	// (initialize + session/new + valid session payload) AND live bridge
+	// handshake have all succeeded, bound strictly to (program, runtimeVersion).
+	if kind == "dsh" && expectedBridgeNonce != "" {
+		probeMu.Lock()
+		obs := bridgeObserved
+		probeMu.Unlock()
+		recordDSHBridgeLiveVerification(inv.Program, effectiveDSHVersion, expectedBridgeNonce, true, obs)
 	}
 
 	// Give CLIs that emit usage_update asynchronously right after session/new a
@@ -774,35 +996,29 @@ func newBYORACPRuntime(kind string, profile Profile) (Runtime, error) {
 }
 
 func (r *byorACPRuntime) resolveProgram() (string, error) {
-	program := strings.TrimSpace(r.profile.Program)
-	if program != "" {
-		if filepath.IsAbs(program) {
-			return program, nil
-		}
-		return exec.LookPath(program)
-	}
-	candidates := append([]string{r.spec.DefaultProgram}, r.spec.FallbackPrograms...)
-	var lastErr error
-	for _, candidate := range candidates {
-		resolved, err := exec.LookPath(candidate)
-		if err == nil {
-			return resolved, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", fmt.Errorf("%s executable not found", r.spec.DisplayName)
+	return ResolveBYORProgram(r.spec.Kind, r.profile.Program, r.profile.Env)
 }
 
 func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
 	if spec.PrepareOnly {
 		return nil, ErrProviderPrepareNotEligible
 	}
-	if permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
-		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep) {
-		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
+	readOnlySweep := permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
+		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep)
+	expectedProfileNonce := strings.TrimSpace(r.profile.DSHBridgeNonce)
+	if expectedProfileNonce == "" {
+		expectedProfileNonce = strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeNonceEnvKey))
+	}
+	if readOnlySweep {
+		if r.spec.Kind != "dsh" || !localworkspace.DSHBridgeAvailable() {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
+		}
+		if strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHOverlayPatchEnvKey)) == "" ||
+			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeModuleEnvKey)) == "" ||
+			expectedProfileNonce == "" ||
+			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeReadOnlyEnvKey)) != "1" {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness read_only_sweep requires @lingerx/dsh-bridge hard enforcement overlay")
+		}
 	}
 	if spec.AssignSessionID != "" {
 		return nil, fmt.Errorf("%s names its own sessions", r.spec.DisplayName)
@@ -821,20 +1037,35 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	dshHostPlugins := false
 	dshEffectiveHome := ""
 	dshOverlayPatchPath := ""
+	dshBridgeExpectedNonce := ""
 	if r.spec.Kind == "dsh" {
+		if !readOnlySweep && strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHProfileNameEnvKey)) == "linger-acp" {
+			for i := 0; i+1 < len(launchArgs); i++ {
+				if launchArgs[i] == "--profile" {
+					launchArgs[i+1] = "linger-acp"
+					break
+				}
+			}
+		}
 		if patchPath := strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHOverlayPatchEnvKey)); patchPath != "" {
 			launchArgs = append(launchArgs, "--patch", patchPath)
 			dshOverlayPatchPath = patchPath
 		}
+		dshBridgeExpectedNonce = expectedProfileNonce
 		hostHome := localworkspace.EnvLookup(childEnv, "HOME")
 		if hostHome == "" {
 			hostHome = localworkspace.EnvLookup(childEnv, "USERPROFILE")
 		}
 		dshEffectiveHome = localworkspace.ResolveHostDSHHome(childEnv, hostHome)
-		dshHostPlugins = strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHHostPluginsEnvKey)) == "1"
+		dshHostPlugins = !readOnlySweep && strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHHostPluginsEnvKey)) == "1"
 		sanitized := SanitizeDSHEnvironment(childEnv)
 		for k := range sanitized {
-			if strings.EqualFold(k, localworkspace.DSHOverlayPatchEnvKey) || strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) {
+			if strings.EqualFold(k, localworkspace.DSHOverlayPatchEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeModuleEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeReadOnlyEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHProfileNameEnvKey) {
 				delete(sanitized, k)
 			}
 		}
@@ -861,19 +1092,25 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		}
 	}
 
+	dshRuntimeVersion := cmp.Or(strings.TrimSpace(r.profile.RuntimeVersion), strings.TrimSpace(spec.CodexVersion))
 	turn := &byorACPTurn{
-		spec:                r.spec,
-		profile:             r.profile,
-		runSpec:             spec,
-		events:              make(chan Event, antigravityEventBuffer),
-		outcome:             make(chan Outcome, 1),
-		tools:               map[byorToolCallKey]BackgroundTool{},
-		toolCalls:           map[byorToolCallKey]acpUpdate{},
-		requests:            newModelRequestClock(GranularityDelta),
-		releaseTemp:         releaseTemp,
-		dshHostPlugins:      dshHostPlugins,
-		dshEffectiveHome:    dshEffectiveHome,
-		dshOverlayPatchPath: dshOverlayPatchPath,
+		spec:                   r.spec,
+		profile:                r.profile,
+		runSpec:                spec,
+		events:                 make(chan Event, antigravityEventBuffer),
+		outcome:                make(chan Outcome, 1),
+		tools:                  map[byorToolCallKey]BackgroundTool{},
+		toolCalls:              map[byorToolCallKey]acpUpdate{},
+		requests:               newModelRequestClock(GranularityDelta),
+		releaseTemp:            releaseTemp,
+		dshProfileLeaseRelease: r.profile.DSHProfileLeaseRelease,
+		dshProgram:             program,
+		dshRuntimeVersion:      dshRuntimeVersion,
+		dshHostPlugins:         dshHostPlugins,
+		dshEffectiveHome:       dshEffectiveHome,
+		dshOverlayPatchPath:    dshOverlayPatchPath,
+		dshReadOnlySweep:       readOnlySweep,
+		dshBridgeExpectedNonce: dshBridgeExpectedNonce,
 	}
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
 	turn.runCtx = runCtx
@@ -882,6 +1119,9 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	inv := profileInvocation(program, nil, childEnv).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup)
 	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, launchArgs)
 	if err != nil {
+		if r.spec.Kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(program, dshRuntimeVersion, "DeepSeek Harness process failed to start")
+		}
 		cancel()
 		if releaseTemp != nil {
 			_ = releaseTemp()
@@ -929,18 +1169,23 @@ func isNonNullJSON(raw json.RawMessage) bool {
 }
 
 type byorACPTurn struct {
-	spec                BYORSpec
-	profile             Profile
-	runSpec             RunSpec
-	runCtx              context.Context
-	cancel              context.CancelFunc
-	proc                *byorACPProcess
-	events              chan Event
-	outcome             chan Outcome
-	releaseTemp         func() error
-	dshHostPlugins      bool
-	dshEffectiveHome    string
-	dshOverlayPatchPath string
+	spec                   BYORSpec
+	profile                Profile
+	runSpec                RunSpec
+	runCtx                 context.Context
+	cancel                 context.CancelFunc
+	proc                   *byorACPProcess
+	events                 chan Event
+	outcome                chan Outcome
+	releaseTemp            func() error
+	dshProfileLeaseRelease func() error
+	dshProgram             string
+	dshRuntimeVersion      string
+	dshHostPlugins         bool
+	dshEffectiveHome       string
+	dshOverlayPatchPath    string
+	dshReadOnlySweep       bool
+	dshBridgeExpectedNonce string
 
 	emitMu       sync.RWMutex
 	eventsClosed bool
@@ -962,6 +1207,7 @@ type byorACPTurn struct {
 	pendingContextWindowAnon  int
 	latestUsedTokens          *int64
 	toolCallCount             int
+	dshBridgeReady            *dshBridgeReadyParams
 }
 
 func (t *byorACPTurn) emit(event Event) {
@@ -987,6 +1233,14 @@ func (t *byorACPTurn) closeEvents() {
 
 func (t *byorACPTurn) handleFrame(conn *acpConn, frame acpFrame) {
 	switch frame.Method {
+	case localworkspace.DSHBridgeReadyMethod:
+		if t.spec.Kind == "dsh" {
+			if parsed, ok := parseDSHBridgeReadyParams(frame.Params); ok {
+				t.mu.Lock()
+				t.dshBridgeReady = &parsed
+				t.mu.Unlock()
+			}
+		}
 	case "session/update":
 		t.handleSessionUpdate(frame.Params)
 	case "session/request_permission":
@@ -1196,9 +1450,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		if text == "" {
 			return
 		}
-		if t.requests != nil {
-			t.requests.item("", observed)
-		}
 		t.mu.Lock()
 		if t.textID == "" {
 			t.textID = t.spec.Kind + "-text-" + piRandomHex(12)
@@ -1209,15 +1460,18 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.output.WriteString(text)
 		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
+		if t.requests != nil {
+			t.requests.item("", observed)
+		}
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
-			if t.requests != nil {
-				t.requests.item("", observed)
-			}
 			t.mu.Lock()
 			t.sawActivity = true
 			t.mu.Unlock()
+			if t.requests != nil {
+				t.requests.item("", observed)
+			}
 			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
 		}
 	case "tool_call":
@@ -1487,6 +1741,57 @@ func byorComposePrompt(prompt string, spec RunSpec, resumed bool) string {
 	return strings.Join(sections, "\n\n") + "\n\n" + prompt
 }
 
+const (
+	byorReaperCheckBudget    = 200 * time.Millisecond
+	byorReaperInitialBackoff = 200 * time.Millisecond
+	byorReaperMaxBackoff     = 5 * time.Second
+)
+
+// reapUnconfirmedDSHProcessTree waits asynchronously for a lingering DSH
+// subprocess tree to exit before releasing the managed profile generation
+// lease. When ownership/tree checks fail or return false rapidly (for example
+// on transient OS query errors), it uses capped exponential backoff so the
+// reaper never busy-spins while strictly keeping the lease held until tree exit
+// is genuinely confirmed.
+func reapUnconfirmedDSHProcessTree(
+	proc *byorACPProcess,
+	initialBackoff, maxBackoff time.Duration,
+	releaseLease func() error,
+) {
+	if initialBackoff <= 0 {
+		initialBackoff = byorReaperInitialBackoff
+	}
+	if maxBackoff < initialBackoff {
+		maxBackoff = initialBackoff
+	}
+	if proc != nil {
+		if proc.exited != nil {
+			<-proc.exited
+		}
+		backoff := initialBackoff
+		for {
+			if byorTreeGone(proc.cmd, byorReaperCheckBudget) {
+				break
+			}
+			if proc.cmd != nil {
+				_ = process.Signal(proc.cmd, syscall.SIGKILL)
+			}
+			timer := time.NewTimer(backoff)
+			<-timer.C
+			backoff = min(backoff*2, maxBackoff)
+		}
+		if proc.cancel != nil {
+			proc.cancel()
+		}
+		if proc.cmd != nil {
+			process.Release(proc.cmd)
+		}
+	}
+	if releaseLease != nil {
+		_ = releaseLease()
+	}
+}
+
 func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 	started := time.Now()
 	outcome := t.exchange(prompt, mcpServers)
@@ -1495,8 +1800,25 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 	confirmed := t.proc.stop()
 	outcome.ExitConfirmed = confirmed
 	outcome.ExitUnconfirmed = !confirmed
-	if confirmed && t.releaseTemp != nil {
-		_ = t.releaseTemp()
+	if confirmed {
+		if t.releaseTemp != nil {
+			_ = t.releaseTemp()
+		}
+		if t.dshProfileLeaseRelease != nil {
+			_ = t.dshProfileLeaseRelease()
+		}
+	} else if t.dshProfileLeaseRelease != nil {
+		// Hand off ONLY the active managed DSH generation lease to the
+		// asynchronous exit reaper so GC cannot reclaim the generation while a
+		// lingering subprocess tree may still be executing (preserving the
+		// existing invariant that retained process temp directories stay sealed
+		// whenever shutdown is unconfirmed).
+		go reapUnconfirmedDSHProcessTree(
+			t.proc,
+			byorReaperInitialBackoff,
+			byorReaperMaxBackoff,
+			t.dshProfileLeaseRelease,
+		)
 	}
 	t.closeEvents()
 	t.outcome <- outcome
@@ -1506,6 +1828,9 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	caps, err := acpInitialize(t.runCtx, t.proc.conn)
 	if err != nil {
+		if t.spec.Kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(t.dshProgram, t.dshRuntimeVersion, "DeepSeek Harness ACP initialize failed")
+		}
 		code, diag := acpErrorFailure(err)
 		errMsg := t.spec.DisplayName + " initialize failed: " + err.Error()
 		publicDetail := ""
@@ -1517,10 +1842,12 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 		return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: errMsg, PublicDetail: publicDetail}
 	}
+	effectiveDSHVersion := cmp.Or(strings.TrimSpace(t.dshRuntimeVersion), strings.TrimSpace(caps.AgentVersion))
 
 	var session acpSession
 	resumed := false
-	if t.runSpec.ResumeID != "" {
+	resumeID := strings.TrimSpace(t.runSpec.ResumeID)
+	if resumeID != "" {
 		primaryMethod := "session/load"
 		fallbackMethod := "session/resume"
 		if caps.SessionResume || t.spec.ResumePreference == "resume" {
@@ -1528,7 +1855,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			fallbackMethod = "session/load"
 		}
 		resumeParams := map[string]any{
-			"sessionId":  t.runSpec.ResumeID,
+			"sessionId":  resumeID,
 			"cwd":        t.runSpec.Dir,
 			"mcpServers": mcpServers,
 		}
@@ -1541,10 +1868,14 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			})
 		}
 		if resumeErr == nil {
-			_ = json.Unmarshal(raw, &session)
-			if session.SessionID == "" {
-				session.SessionID = t.runSpec.ResumeID
+			parsedSession, parseErr := parseResumedACPSession(raw, resumeID)
+			if parseErr != nil {
+				if t.spec.Kind == "dsh" {
+					localworkspace.RevokeDSHBridgeVerification(t.dshProgram, effectiveDSHVersion, "DeepSeek Harness session resume returned invalid or blank sessionId")
+				}
+				return Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"}
 			}
+			session = parsedSession
 			resumed = true
 		} else {
 			t.mu.Lock()
@@ -1569,7 +1900,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
-	if session.SessionID == "" {
+	if strings.TrimSpace(session.SessionID) == "" {
 		raw, err := byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
 			return t.proc.conn.call(t.runCtx, "session/new", map[string]any{
 				"cwd":        t.runSpec.Dir,
@@ -1577,12 +1908,20 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			})
 		})
 		if err != nil {
+			if t.spec.Kind == "dsh" {
+				localworkspace.RevokeDSHBridgeVerification(t.dshProgram, effectiveDSHVersion, "DeepSeek Harness ACP session/new failed")
+			}
 			code, diag := acpErrorFailure(err)
 			return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/new failed: " + err.Error()}
 		}
-		if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
+		parsedSession, parseErr := parseNonEmptyACPSession(raw)
+		if parseErr != nil {
+			if t.spec.Kind == "dsh" {
+				localworkspace.RevokeDSHBridgeVerification(t.dshProgram, effectiveDSHVersion, "DeepSeek Harness returned missing or blank sessionId")
+			}
 			return Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"}
 		}
+		session = parsedSession
 	}
 
 	initialModel := byorSessionCurrentModelForKind(t.spec.Kind, session)
@@ -1824,6 +2163,28 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		t.activeModel = ""
 	}
 	t.mu.Unlock()
+
+	// Fail-closed live bridge handshake verification BEFORE session/prompt
+	// whenever DeepSeek Harness runs in PolicyModeReadOnlySweep: require the
+	// active child subprocess to have proven bridge version, active read-only
+	// policy, matching cryptographic nonce, and real tools/pre-execute hook
+	// registration. Never trust static embedded source availability alone.
+	if t.spec.Kind == "dsh" && t.dshReadOnlySweep {
+		t.mu.Lock()
+		observed := t.dshBridgeReady
+		t.mu.Unlock()
+		if ok, reason := recordDSHBridgeLiveVerification(t.dshProgram, effectiveDSHVersion, t.dshBridgeExpectedNonce, true, observed); !ok {
+			msg := fmt.Sprintf("LOOK_AROUND_RUNTIME_UNSUPPORTED: %s; refusing to send session/prompt", reason)
+			return Outcome{
+				Status:       statusFailed,
+				SessionID:    session.SessionID,
+				FailureCode:  "LOOK_AROUND_RUNTIME_UNSUPPORTED",
+				Warnings:     warnings,
+				Error:        msg,
+				PublicDetail: "DeepSeek Harness read-only protection could not be verified in this runtime.",
+			}
+		}
+	}
 
 	turnID := t.spec.Kind + "-turn-" + piRandomHex(8)
 	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})

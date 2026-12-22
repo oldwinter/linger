@@ -1,8 +1,11 @@
+import { ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -237,6 +240,18 @@ export function DshExtensionSettingsCard({
             <p className="mt-1 text-[11px] text-muted-foreground/85">
               {isOffline ? t(m.offlineHint) : t(m.safetyHint)}
             </p>
+            {tenantId && computerId ? (
+              <div className="mt-2.5">
+                <Link
+                  className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground/90 transition-colors hover:bg-muted/80"
+                  data-dsh-manage-extensions-link=""
+                  to={`/t/${encodeURIComponent(tenantId)}/settings/tools/deepseek-extensions?computer=${encodeURIComponent(computerId)}`}
+                >
+                  <span>{t(m.manageExtensionsLink)}</span>
+                  <Icon icon={ArrowRight01Icon} size={13} />
+                </Link>
+              </div>
+            ) : null}
           </div>
         </div>
 

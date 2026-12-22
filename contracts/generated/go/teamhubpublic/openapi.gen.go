@@ -26256,6 +26256,214 @@ type LocalCustomModelView struct {
 // LocalCustomModelViewState defines model for LocalCustomModelView.State.
 type LocalCustomModelViewState string
 
+// LocalDshExtensionEntry One managed or catalog DeepSeek Harness extension entry.
+type LocalDshExtensionEntry struct {
+	AvailableVersion *string `json:"available_version,omitempty"`
+	CanUninstall     *bool   `json:"can_uninstall,omitempty"`
+
+	// Category Extension tier: builtin | connector | on_demand | custom | market.
+	Category         string    `json:"category"`
+	Description      *string   `json:"description,omitempty"`
+	DescriptionZh    *string   `json:"description_zh,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	EnginesDsh       *string   `json:"engines_dsh,omitempty"`
+	Experimental     *bool     `json:"experimental,omitempty"`
+	Icon             *string   `json:"icon,omitempty"`
+	Installed        bool      `json:"installed"`
+	InstalledVersion *string   `json:"installed_version,omitempty"`
+	LastProbeAt      *string   `json:"last_probe_at,omitempty"`
+	ManifestVersion  *int      `json:"manifest_version,omitempty"`
+	Official         *bool     `json:"official,omitempty"`
+	OverlapHint      *string   `json:"overlap_hint,omitempty"`
+	PackageName      string    `json:"package_name"`
+	Platforms        *[]string `json:"platforms,omitempty"`
+
+	// ProbeStatus Self-check status: unknown | passed | failed.
+	ProbeStatus        *string `json:"probe_status,omitempty"`
+	RollbackDiagnostic *string `json:"rollback_diagnostic,omitempty"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	SourceCommit       *string `json:"source_commit,omitempty"`
+	SourceGitPath      *string `json:"source_git_path,omitempty"`
+	SourceGitUrl       *string `json:"source_git_url,omitempty"`
+	SourceRegistry     *string `json:"source_registry,omitempty"`
+	SourceType         *string `json:"source_type,omitempty"`
+
+	// Status Extension status: enabled | disabled | checking | rolled_back | incompatible | not_installed.
+	Status  string  `json:"status"`
+	Title   string  `json:"title"`
+	TitleZh *string `json:"title_zh,omitempty"`
+}
+
+// LocalDshExtensionInstallRequest Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment.
+type LocalDshExtensionInstallRequest struct {
+	ConfirmRisks *bool   `json:"confirm_risks,omitempty"`
+	GitCommit    *string `json:"git_commit,omitempty"`
+	GitPath      *string `json:"git_path,omitempty"`
+	GitUrl       *string `json:"git_url,omitempty"`
+	PackageName  *string `json:"package_name,omitempty"`
+	Registry     *string `json:"registry,omitempty"`
+
+	// SourceType Install source: official | npm | git | market.
+	SourceType *string `json:"source_type,omitempty"`
+	Spec       *string `json:"spec,omitempty"`
+	Version    *string `json:"version,omitempty"`
+}
+
+// LocalDshExtensionInstallResponse Outcome of installing a DeepSeek Harness extension, including startup check rollback details.
+type LocalDshExtensionInstallResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id      `json:"computer_id"`
+	Diagnostic  *string `json:"diagnostic,omitempty"`
+	Enabled     bool    `json:"enabled"`
+	Installed   bool    `json:"installed"`
+	PackageName string  `json:"package_name"`
+
+	// ProbeStatus Self-check outcome: passed | failed | skipped.
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionMcpServer Secret-redacted read-only MCP service provided by an enabled DeepSeek extension.
+type LocalDshExtensionMcpServer struct {
+	Enabled                bool    `json:"enabled"`
+	Endpoint               *string `json:"endpoint,omitempty"`
+	Name                   string  `json:"name"`
+	SourceExtension        string  `json:"source_extension"`
+	SourceExtensionTitle   *string `json:"source_extension_title,omitempty"`
+	SourceExtensionTitleZh *string `json:"source_extension_title_zh,omitempty"`
+	Transport              string  `json:"transport"`
+}
+
+// LocalDshExtensionProbeRequest Run an isolated startup self-check against the managed DeepSeek Harness environment.
+type LocalDshExtensionProbeRequest struct {
+	PackageName *string `json:"package_name,omitempty"`
+}
+
+// LocalDshExtensionProbeResponse Result of an isolated DeepSeek Harness extension self-check.
+type LocalDshExtensionProbeResponse struct {
+	BridgeFailureReason *string `json:"bridge_failure_reason,omitempty"`
+	BridgeVerified      *bool   `json:"bridge_verified,omitempty"`
+	BridgeVersion       *string `json:"bridge_version,omitempty"`
+	CheckedAt           string  `json:"checked_at"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId             Id      `json:"computer_id"`
+	Diagnostic             *string `json:"diagnostic,omitempty"`
+	DurationMs             int     `json:"duration_ms"`
+	Passed                 bool    `json:"passed"`
+	ReadOnlyBridgeVerified *bool   `json:"read_only_bridge_verified,omitempty"`
+	ReasonCode             *string `json:"reason_code,omitempty"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionSkill Read-only Skill provided by an enabled DeepSeek extension.
+type LocalDshExtensionSkill struct {
+	Description            *string `json:"description,omitempty"`
+	Name                   string  `json:"name"`
+	SourceExtension        string  `json:"source_extension"`
+	SourceExtensionTitle   *string `json:"source_extension_title,omitempty"`
+	SourceExtensionTitleZh *string `json:"source_extension_title_zh,omitempty"`
+}
+
+// LocalDshExtensionToggleRequest Enable or disable one DeepSeek Harness extension in the isolated managed environment.
+type LocalDshExtensionToggleRequest struct {
+	Enabled     bool   `json:"enabled"`
+	PackageName string `json:"package_name"`
+}
+
+// LocalDshExtensionToggleResponse Outcome of enabling or disabling a DeepSeek Harness extension, including startup check rollback details.
+type LocalDshExtensionToggleResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id      `json:"computer_id"`
+	Diagnostic  *string `json:"diagnostic,omitempty"`
+	Enabled     bool    `json:"enabled"`
+	PackageName string  `json:"package_name"`
+
+	// ProbeStatus Self-check outcome: passed | failed | skipped.
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
+// LocalDshExtensionUninstallRequest Remove a non-core installed DeepSeek Harness extension.
+type LocalDshExtensionUninstallRequest struct {
+	PackageName string `json:"package_name"`
+}
+
+// LocalDshExtensionUninstallResponse Outcome of removing a DeepSeek Harness extension.
+type LocalDshExtensionUninstallResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  Id     `json:"computer_id"`
+	PackageName string `json:"package_name"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot    *LocalDshExtensionsView `json:"snapshot,omitempty"`
+	Uninstalled bool                    `json:"uninstalled"`
+}
+
+// LocalDshExtensionsView Managed DeepSeek Harness extensions view for an owned Local Computer.
+type LocalDshExtensionsView struct {
+	AllowHostPlugins  *bool                     `json:"allow_host_plugins,omitempty"`
+	BridgeReady       *bool                     `json:"bridge_ready,omitempty"`
+	BuiltinExtensions *[]LocalDshExtensionEntry `json:"builtin_extensions,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId          Id                        `json:"computer_id"`
+	ConnectorExtensions *[]LocalDshExtensionEntry `json:"connector_extensions,omitempty"`
+	DshInstalled        *bool                     `json:"dsh_installed,omitempty"`
+	DshVersion          *string                   `json:"dsh_version,omitempty"`
+	InstalledExtensions *[]LocalDshExtensionEntry `json:"installed_extensions,omitempty"`
+	ManagedProfileReady *bool                     `json:"managed_profile_ready,omitempty"`
+
+	// MarketIndex Validated DeepSeek extension catalog index summary.
+	MarketIndex             *LocalDshMarketIndexSummary   `json:"market_index,omitempty"`
+	McpServers              *[]LocalDshExtensionMcpServer `json:"mcp_servers,omitempty"`
+	Online                  bool                          `json:"online"`
+	PackageManagerAvailable *bool                         `json:"package_manager_available,omitempty"`
+	ReadOnlySweepEnforced   *bool                         `json:"read_only_sweep_enforced,omitempty"`
+	Skills                  *[]LocalDshExtensionSkill     `json:"skills,omitempty"`
+	Unsupported             *bool                         `json:"unsupported,omitempty"`
+	UpdatedAt               *string                       `json:"updated_at,omitempty"`
+}
+
+// LocalDshMarketIndexSummary Validated DeepSeek extension catalog index summary.
+type LocalDshMarketIndexSummary struct {
+	Description   *string                  `json:"description,omitempty"`
+	DescriptionZh *string                  `json:"description_zh,omitempty"`
+	IndexUrl      string                   `json:"index_url"`
+	PluginCount   int                      `json:"plugin_count"`
+	Plugins       []LocalDshExtensionEntry `json:"plugins"`
+	RefreshedAt   string                   `json:"refreshed_at"`
+	Title         string                   `json:"title"`
+	TitleZh       *string                  `json:"title_zh,omitempty"`
+}
+
+// LocalDshMarketRefreshRequest Refresh and validate an online DeepSeek extension catalog index.
+type LocalDshMarketRefreshRequest struct {
+	IndexUrl string `json:"index_url"`
+}
+
+// LocalDshMarketRefreshResponse Validated catalog index and updated DeepSeek extensions snapshot.
+type LocalDshMarketRefreshResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// MarketIndex Validated DeepSeek extension catalog index summary.
+	MarketIndex *LocalDshMarketIndexSummary `json:"market_index,omitempty"`
+
+	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
+	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
+}
+
 // LocalDshSettingsUpdateRequest Request body to toggle host DeepSeek Harness extension reuse on a Local Computer.
 type LocalDshSettingsUpdateRequest struct {
 	AllowHostPlugins bool `json:"allow_host_plugins"`
@@ -39464,6 +39672,21 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// InstallLocalComputerDshExtensionJSONRequestBody defines body for InstallLocalComputerDshExtension for application/json ContentType.
+type InstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionInstallRequest
+
+// RefreshLocalComputerDshMarketJSONRequestBody defines body for RefreshLocalComputerDshMarket for application/json ContentType.
+type RefreshLocalComputerDshMarketJSONRequestBody = LocalDshMarketRefreshRequest
+
+// ProbeLocalComputerDshExtensionsJSONRequestBody defines body for ProbeLocalComputerDshExtensions for application/json ContentType.
+type ProbeLocalComputerDshExtensionsJSONRequestBody = LocalDshExtensionProbeRequest
+
+// ToggleLocalComputerDshExtensionJSONRequestBody defines body for ToggleLocalComputerDshExtension for application/json ContentType.
+type ToggleLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionToggleRequest
+
+// UninstallLocalComputerDshExtensionJSONRequestBody defines body for UninstallLocalComputerDshExtension for application/json ContentType.
+type UninstallLocalComputerDshExtensionJSONRequestBody = LocalDshExtensionUninstallRequest
 
 // SetLocalComputerDshSettingsJSONRequestBody defines body for SetLocalComputerDshSettings for application/json ContentType.
 type SetLocalComputerDshSettingsJSONRequestBody = LocalDshSettingsUpdateRequest

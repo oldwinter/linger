@@ -21,6 +21,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/autoreview"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
@@ -167,6 +168,8 @@ type LocalAiController struct {
 	hasActiveOperation    func() bool
 	localMedia            *LocalMediaService
 	externalGateway       *ExternalGatewayService
+	dshPlugins            *dshplugins.Manager
+	dshRuntimeLookup      dshplugins.DSHRuntimeLookup
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
 	omlxDescriptorPath    string
@@ -1508,6 +1511,18 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid dsh_settings_set payload")
 		}
 		return c.dshSettingsSet(*req.AllowHostPlugins)
+	case "dsh_extensions_list":
+		return c.dshExtensionsList(ctx)
+	case "dsh_extensions_set_enabled":
+		return c.dshExtensionsSetEnabled(ctx, rawPayload)
+	case "dsh_extensions_install":
+		return c.dshExtensionsInstall(ctx, rawPayload)
+	case "dsh_extensions_uninstall":
+		return c.dshExtensionsUninstall(ctx, rawPayload)
+	case "dsh_extensions_probe":
+		return c.dshExtensionsProbe(ctx, rawPayload)
+	case "dsh_extensions_refresh_market":
+		return c.dshExtensionsRefreshMarket(ctx, rawPayload)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -2108,7 +2123,9 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 	}
 
 	d.bindEnterpriseControlContext(request.Action, request.TenantID, request.OwnerActorID)
-	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
+	execCtx, cancelExec := context.WithDeadline(ctx, expiresAt)
+	defer cancelExec()
+	result, err := d.localAiControl.ExecuteContext(execCtx, request.Action, request.Payload)
 	if err != nil {
 		code, message, retryable := classifyLocalAiControlErrorWithEnterprise(err)
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)
