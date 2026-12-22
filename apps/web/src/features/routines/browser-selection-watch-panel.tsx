@@ -6,7 +6,7 @@ import {
   RefreshIcon,
   Target02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -14,7 +14,17 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { RoutineDialogPrefill } from "@/features/rooms/task-sidebar/routine-dialog";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
+import {
+  DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
+  formatSelectionWatchRelocateHint,
+  resolveSelectionWatchRelocateGuidance,
+  SELECTED_CURRENT,
+  SELECTED_SELECTOR,
+  UNRELATED_SELECTOR,
+} from "./browser-selection-watch-model";
+import { selectionWatchLingerxMessages as swm } from "./browser-selection-watch.messages";
 import { routinesHubMessages as m } from "./routines-page.messages";
 
 type WatchFrequency = 10 | 30 | 60;
@@ -22,10 +32,9 @@ type ComparisonRule = "text" | "number";
 type WatchStatus = "enabled" | "paused";
 
 const CONTROLLED_PAGE_URL = "https://status.example.test/overview";
-const SELECTED_SELECTOR = "#service-status";
-const UNRELATED_SELECTOR = "#release-note";
 const SELECTED_BASELINE = "Operational";
-const SELECTED_CURRENT = "Maintenance scheduled";
+const RELOCATE_BUTTON_ID = "selection-watch-relocate-button";
+const RELOCATE_HINT_ID = "selection-watch-relocate-hint";
 
 export interface BrowserSelectionWatchPanelProps {
   readonly onEnableScheduledAutomation: (prefill: RoutineDialogPrefill) => void;
@@ -49,6 +58,7 @@ export function BrowserSelectionWatchPanel({
   onEnableScheduledAutomation,
 }: BrowserSelectionWatchPanelProps) {
   const t = useT();
+  const panelRef = useRef<HTMLElement>(null);
   const [selector, setSelector] = useState(SELECTED_SELECTOR);
   const [frequency, setFrequency] = useState<WatchFrequency>(30);
   const [comparisonRule, setComparisonRule] = useState<ComparisonRule>("text");
@@ -58,13 +68,41 @@ export function BrowserSelectionWatchPanel({
   const [selecting, setSelecting] = useState(false);
   const [previewed, setPreviewed] = useState(false);
 
+  useEffect(() => {
+    if (!selecting) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const target = event.target;
+      if (target instanceof Node && !panel.contains(target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSelecting(false);
+      panel.querySelector<HTMLButtonElement>(`#${RELOCATE_BUTTON_ID}`)?.focus();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [selecting]);
+
+  const normalizedSelector = selector.trim();
+
   const selectorState = useMemo(() => {
-    const normalized = selector.trim();
-    if (!normalized) return "empty" as const;
-    if (normalized === SELECTED_SELECTOR) return "selected" as const;
-    if (normalized === UNRELATED_SELECTOR) return "unrelated" as const;
+    if (!normalizedSelector) return "empty" as const;
+    if (normalizedSelector === SELECTED_SELECTOR) return "selected" as const;
+    if (normalizedSelector === UNRELATED_SELECTOR) return "unrelated" as const;
     return "missing" as const;
-  }, [selector]);
+  }, [normalizedSelector]);
+
+  const relocateGuidance = useMemo(
+    () =>
+      resolveSelectionWatchRelocateGuidance(
+        DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS,
+        selector,
+      ),
+    [selector],
+  );
+  const relocateHint = formatSelectionWatchRelocateHint(relocateGuidance, t);
 
   const extractionValue =
     selectorState === "selected"
@@ -77,7 +115,7 @@ export function BrowserSelectionWatchPanel({
     onEnableScheduledAutomation({
       cadenceKind: "every_n_minutes",
       instruction: selectionWatchInstruction(
-        selector.trim() || SELECTED_SELECTOR,
+        normalizedSelector || SELECTED_SELECTOR,
         frequency,
         comparisonRule,
       ),
@@ -112,6 +150,7 @@ export function BrowserSelectionWatchPanel({
               setDeleted(false);
               setStatus("enabled");
               setSelector(SELECTED_SELECTOR);
+              setSelecting(false);
               setPreviewed(false);
             }}
             size="compact"
@@ -133,6 +172,7 @@ export function BrowserSelectionWatchPanel({
       aria-labelledby="selection-watch-title"
       className="rounded-xl border border-border bg-card p-4 shadow-town-sm"
       data-testid="selection-watch-panel"
+      ref={panelRef}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -177,52 +217,105 @@ export function BrowserSelectionWatchPanel({
               {t(m.selectionWatchPreviewHeading)}
             </div>
             <div className="space-y-2 p-3 text-xs">
-              <button
-                className={`w-full rounded-md border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                  selectorState === "selected"
-                    ? "border-primary bg-primary/5 text-foreground"
-                    : "border-border bg-card text-muted-foreground hover:border-primary/50"
-                }`}
-                data-testid="selection-watch-target"
-                onClick={() => {
-                  setSelector(SELECTED_SELECTOR);
-                  setSelecting(false);
-                  setPreviewed(false);
-                }}
-                type="button"
-              >
-                <span className="flex items-center justify-between gap-2">
-                  <span>
-                    <span className="block font-medium text-foreground">
-                      Service status
+              {DEFAULT_SELECTION_WATCH_PREVIEW_REGIONS.map((region) => {
+                if (!region.selectable) {
+                  return (
+                    <div
+                      className="rounded-md border border-dashed border-border px-3 py-2 text-muted-foreground"
+                      data-testid="selection-watch-unrelated"
+                      key={region.id}
+                    >
+                      <span className="block font-medium text-foreground">
+                        {region.label}
+                      </span>
+                      <span className="mt-1 block">{region.currentValue}</span>
+                      <span className="mt-1 block text-2xs">
+                        {t(m.selectionWatchUnrelatedChange)}
+                      </span>
+                    </div>
+                  );
+                }
+
+                const isSelected = normalizedSelector === region.selector;
+                const targetAriaLabel = selecting
+                  ? isSelected
+                    ? t(swm.targetConfirmAria, {
+                        region: region.label,
+                        value: region.currentValue,
+                      })
+                    : t(swm.targetRestoreAria, {
+                        region: region.label,
+                        value: region.currentValue,
+                      })
+                  : isSelected
+                    ? t(swm.targetSelectedAria, {
+                        region: region.label,
+                        value: region.currentValue,
+                      })
+                    : t(swm.targetUnselectedAria, {
+                        region: region.label,
+                        value: region.currentValue,
+                      });
+
+                return (
+                  <button
+                    aria-describedby={selecting ? RELOCATE_HINT_ID : undefined}
+                    aria-label={targetAriaLabel}
+                    aria-pressed={isSelected}
+                    className={cn(
+                      "w-full rounded-md border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                      isSelected && selecting
+                        ? "border-primary bg-primary/10 text-foreground ring-2 ring-primary/25"
+                        : isSelected
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : selecting
+                            ? "border-primary/80 bg-primary/5 text-foreground ring-2 ring-primary/25 hover:bg-primary/10"
+                            : "border-border bg-card text-muted-foreground hover:border-primary/50",
+                    )}
+                    data-relocating={selecting ? "true" : "false"}
+                    data-testid="selection-watch-target"
+                    key={region.id}
+                    onClick={() => {
+                      setSelector(region.selector);
+                      setSelecting(false);
+                      setPreviewed(false);
+                    }}
+                    type="button"
+                  >
+                    <span className="flex items-center justify-between gap-2">
+                      <span>
+                        <span className="block font-medium text-foreground">
+                          {region.label}
+                        </span>
+                        <span className="mt-1 block text-muted-foreground">
+                          {region.currentValue}
+                        </span>
+                      </span>
+                      {isSelected ? (
+                        <StatusPill tone="success">
+                          {t(m.selectionWatchSelectedBadge)}
+                        </StatusPill>
+                      ) : selecting ? (
+                        <StatusPill tone="info">
+                          {t(
+                            relocateGuidance.kind === "single-restore"
+                              ? swm.targetRestoreBadge
+                              : swm.targetSelectableBadge,
+                          )}
+                        </StatusPill>
+                      ) : null}
                     </span>
-                    <span className="mt-1 block text-muted-foreground">
-                      {SELECTED_CURRENT}
-                    </span>
-                  </span>
-                  {selectorState === "selected" ? (
-                    <StatusPill tone="success">
-                      {t(m.selectionWatchSelectedBadge)}
-                    </StatusPill>
-                  ) : null}
-                </span>
-              </button>
-              <div
-                className="rounded-md border border-dashed border-border px-3 py-2 text-muted-foreground"
-                data-testid="selection-watch-unrelated"
-              >
-                <span className="block font-medium text-foreground">
-                  Release note
-                </span>
-                <span className="mt-1 block">Release 2026.12</span>
-                <span className="mt-1 block text-2xs">
-                  {t(m.selectionWatchUnrelatedChange)}
-                </span>
-              </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
             <Button
+              aria-describedby={selecting ? RELOCATE_HINT_ID : undefined}
+              aria-pressed={selecting}
+              data-testid="selection-watch-relocate"
+              id={RELOCATE_BUTTON_ID}
               onClick={() => {
                 setSelecting((current) => !current);
                 setPreviewed(false);
@@ -246,8 +339,15 @@ export function BrowserSelectionWatchPanel({
             </Button>
           </div>
           {selecting ? (
-            <p className="mt-2 text-2xs text-app-muted" role="status">
-              {t(m.selectionWatchRelocateHint)}
+            <p
+              aria-atomic="true"
+              aria-live="polite"
+              className="mt-2 text-2xs leading-4 text-app-muted"
+              data-testid="selection-watch-relocate-hint"
+              id={RELOCATE_HINT_ID}
+              role="status"
+            >
+              {relocateHint}
             </p>
           ) : null}
         </div>
@@ -398,7 +498,10 @@ export function BrowserSelectionWatchPanel({
           </Button>
           <Button
             data-voice-risk="never"
-            onClick={() => setDeleted(true)}
+            onClick={() => {
+              setSelecting(false);
+              setDeleted(true);
+            }}
             size="compact"
             tone="ghost"
             type="button"
