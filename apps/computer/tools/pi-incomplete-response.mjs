@@ -284,6 +284,10 @@ function* scanXMLTags(text, from = 0, state = null) {
     }
     const name = nameMatch[0].toLowerCase();
     j += nameMatch[0].length;
+    if (!CONTROL_TAG_NAMES.includes(name)) {
+      i = j;
+      continue;
+    }
     let quote = "";
     let lastNonWS = "";
     let k = j;

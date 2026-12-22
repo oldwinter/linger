@@ -12249,6 +12249,52 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     quotedTurnEnd?.entries?.some((entry) => entry.type === "context_edit"),
   ).toBe(true);
 
+  // 4c. Round-10: a non-control "<n" prefix must not swallow the following
+  // control header as its attributes; both quote styles fail closed with
+  // error + target-specific context_edit null replacement omission.
+  for (const [index, prefixText] of [
+    'i<n <think arg="a>private-note',
+    "i<n <think arg='a>private-note",
+  ].entries()) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const prefixMsg = {
+      role: "assistant",
+      stopReason: "length",
+      content: [{ type: "text", text: prefixText }],
+      usage: { input: 200, output: 4096 },
+    };
+    const prefixResult = (await handlers.get("message_end")?.(
+      { message: prefixMsg },
+      ctx,
+    )) as MessageEndResult;
+    expect(prefixResult?.message?.stopReason).toBe("error");
+    expect(prefixResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+    const targetId = `entry-prefix-${index}`;
+    const prefixTurnEnd = handlers.get("turn_end")?.(
+      { message: prefixMsg, messageEntryId: targetId, entries: [] },
+      ctx,
+    ) as
+      | {
+          entries?: Array<{
+            type?: string;
+            targetId?: string;
+            replacement?: unknown;
+          }>;
+        }
+      | undefined;
+    expect(
+      prefixTurnEnd?.entries?.some(
+        (entry) =>
+          entry.type === "context_edit" &&
+          entry.targetId === targetId &&
+          entry.replacement === null,
+      ),
+    ).toBe(true);
+  }
+
   // 5. P2-1: Negotiates Daemon retry budget in message_end BEFORE discarding safe prose:
   // explicit 6/6 exhaustion preserves safe prose; pre-approved retries do not double-charge
   // in agent_before_settle; timeout / inactive denial / abort still fail closed.
