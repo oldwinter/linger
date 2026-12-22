@@ -265,6 +265,24 @@ describe("CI outputs", () => {
     expect(outputs.teamhub).toBe("true");
     expect(outputs.web).toBe("false");
   });
+
+  it("triggers p0-agent-runtime CI gate for P0 gate scripts including p0-agent-runtime-local-smoke.mjs", () => {
+    for (const file of [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
+      "scripts/ci/test-upgrade-resume-live.mjs",
+      "scripts/ci/test-upgrade-resume-live.test.ts",
+    ]) {
+      const outputs = ci([file]);
+      expect(
+        outputs["p0-agent-runtime"],
+        `expected p0-agent-runtime for ${file}`,
+      ).toBe("true");
+      expect(outputs.web).toBe("false");
+      expect(outputs.teamhub).toBe("false");
+      expect(outputs["node-services"]).toBe("false");
+    }
+  });
 });
 
 describe("local plan", () => {

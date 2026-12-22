@@ -274,6 +274,7 @@ export const TARGETS = [
     local: false,
     paths: [
       "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
       "scripts/ci/test-upgrade-resume-live.mjs",
       "scripts/ci/test-upgrade-resume-live.test.ts",
       "apps/node-services/tests/agent/runner-gateway/",

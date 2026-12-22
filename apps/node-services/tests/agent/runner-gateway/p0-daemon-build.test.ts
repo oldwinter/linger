@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -11,7 +12,12 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { validatePrebuiltP0Artifact } from "./p0-daemon-build.js";
+import {
+  daemonSourceRoots,
+  teamHubCliSourceRoots,
+  teamHubSourceRoots,
+  validatePrebuiltP0Artifact,
+} from "./p0-daemon-build.js";
 
 const tempDirs: string[] = [];
 
@@ -153,5 +159,141 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
         sourceRoots: [srcDir],
       }),
     ).rejects.toThrow(/Stale prebuilt artifact/i);
+  });
+
+  it("rejects symlinked artifacts, symlink directory escapes, and symlinked teamhub.js entries", async () => {
+    const dir = makeTempDir("linger-prebuilt-symlink-");
+    const srcDir = path.join(dir, "src");
+    const realBin = path.join(dir, "real-daemon");
+    const binLink = path.join(dir, "daemon-symlink");
+    const escapeBinLink = path.join(dir, "escape-to-bin-sh");
+    const escapeParentLink = path.join(dir, "escape-parent-dir");
+    const cliDirWithSymlinkEntry = path.join(dir, "cli-symlink-entry");
+    const realTeamhubJs = path.join(dir, "real-teamhub.js");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(cliDirWithSymlinkEntry, { recursive: true });
+
+    const srcFile = path.join(srcDir, "main.go");
+    writeFileSync(srcFile, "package main\n");
+    writeFileSync(realBin, "#!/bin/sh\nexit 0\n");
+    writeFileSync(realTeamhubJs, "// cli\n");
+    chmodSync(realBin, 0o755);
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(srcFile, oldTime, oldTime);
+
+    symlinkSync(realBin, binLink);
+    symlinkSync("/bin/sh", escapeBinLink);
+    symlinkSync("/bin", escapeParentLink);
+    symlinkSync(realTeamhubJs, path.join(cliDirWithSymlinkEntry, "teamhub.js"));
+
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "daemon",
+        rawPath: binLink,
+        kind: "executable",
+        sourceRoots: [srcDir],
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "daemon",
+        rawPath: escapeBinLink,
+        kind: "executable",
+        sourceRoots: [srcDir],
+      }),
+    ).rejects.toThrow(/symbolic link|outside trusted/i);
+
+    // Parent directory symlink pointing to /bin escapes trusted root even if leaf is regular.
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "daemon",
+        rawPath: path.join(escapeParentLink, "sh"),
+        kind: "executable",
+        sourceRoots: [srcDir],
+      }),
+    ).rejects.toThrow(/outside trusted/i);
+
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_TEAMHUB_CLI_DIR",
+        label: "cli",
+        rawPath: cliDirWithSymlinkEntry,
+        kind: "cli-dir",
+        sourceRoots: [srcDir],
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+  });
+
+  it("checks Go replace and workspace dependency freshness inputs for daemon, teamhub, and teamhub-cli", async () => {
+    const dir = makeTempDir("linger-prebuilt-dep-freshness-");
+    const appDir = path.join(dir, "app");
+    const depDir = path.join(dir, "packages", "secguard-go");
+    mkdirSync(appDir, { recursive: true });
+    mkdirSync(depDir, { recursive: true });
+
+    const appFile = path.join(appDir, "main.go");
+    const depFile = path.join(depDir, "guard.go");
+    const binFile = path.join(dir, "daemon-bin");
+    writeFileSync(appFile, "package main\n");
+    writeFileSync(depFile, "package secguard\n");
+    writeFileSync(binFile, "#!/bin/sh\nexit 0\n");
+    chmodSync(binFile, 0o755);
+
+    const oldTime = new Date(Date.now() - 120_000);
+    const binTime = new Date(Date.now() - 60_000);
+    const newerDepTime = new Date(Date.now() - 5_000);
+    utimesSync(appFile, oldTime, oldTime);
+    utimesSync(binFile, binTime, binTime);
+    utimesSync(depFile, newerDepTime, newerDepTime);
+
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "daemon",
+        rawPath: binFile,
+        kind: "executable",
+        sourceRoots: [appDir, depDir],
+      }),
+    ).rejects.toThrow(/Stale prebuilt artifact.*guard\.go/i);
+
+    const daemonRoots = daemonSourceRoots();
+    expect(
+      daemonRoots.some((p) =>
+        p.endsWith("contracts/generated/go/runnergateway"),
+      ),
+    ).toBe(true);
+    expect(
+      daemonRoots.some((p) => p.endsWith("packages/localmodels-multimodal")),
+    ).toBe(true);
+    expect(daemonRoots.some((p) => p.endsWith("packages/secguard-go"))).toBe(
+      true,
+    );
+
+    const teamHubRoots = teamHubSourceRoots();
+    expect(teamHubRoots.some((p) => p.endsWith("contracts/generated/go"))).toBe(
+      true,
+    );
+    expect(teamHubRoots.some((p) => p.endsWith("packages/secguard-go"))).toBe(
+      true,
+    );
+    expect(teamHubRoots.some((p) => p.endsWith("/skills"))).toBe(true);
+
+    const cliRoots = teamHubCliSourceRoots();
+    expect(cliRoots.some((p) => p.endsWith("packages/service-kit/src"))).toBe(
+      true,
+    );
+    expect(
+      cliRoots.some((p) => p.endsWith("packages/wire-contracts/src")),
+    ).toBe(true);
+    expect(
+      cliRoots.some((p) => p.endsWith("packages/document-files/src")),
+    ).toBe(true);
+    expect(
+      cliRoots.some((p) => p.endsWith("contracts/generated/typescript")),
+    ).toBe(true);
   });
 });

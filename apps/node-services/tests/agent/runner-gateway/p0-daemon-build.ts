@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants, existsSync, realpathSync } from "node:fs";
-import { access, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { access, lstat, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -116,11 +116,14 @@ export interface PrebuiltArtifactSpec {
 
 /**
  * Validates a caller-provided prebuilt P0 binary or CLI directory:
- *  1. Absolute path with no control characters, resolved via realpath.
- *  2. Must reside under a trusted workspace or temp root (repo, os.tmpdir, RUNNER_TEMP).
+ *  1. Absolute path with no control characters.
+ *  2. Artifact itself (and `teamhub.js` for CLI dirs) must NOT be a symlink,
+ *     and both the lexical path and its realpath must reside inside trusted
+ *     workspace or temp roots (repo, os.tmpdir, RUNNER_TEMP) — blocking symlink
+ *     escapes into arbitrary system or user directories.
  *  3. Executable regular file (or real directory containing readable `teamhub.js`).
- *  4. Source freshness: fails closed if any non-test source file is strictly newer
- *     than the prebuilt artifact (with 1s filesystem timestamp tolerance).
+ *  4. Source freshness: fails closed if any non-test source or dependency file
+ *     is strictly newer than the prebuilt artifact (with 1s mtime slack).
  */
 const hasControlChar = (value: string): boolean => {
   for (let i = 0; i < value.length; i += 1) {
@@ -147,6 +150,17 @@ export const validatePrebuiltP0Artifact = async (
       `${spec.envVar} must be an absolute path (got "${trimmed}")`,
     );
   }
+
+  const linkInfo = await lstat(trimmed).catch(() => undefined);
+  if (!linkInfo) {
+    throw new Error(`${spec.envVar} does not exist: ${trimmed}`);
+  }
+  if (linkInfo.isSymbolicLink()) {
+    throw new Error(
+      `${spec.envVar} must not be a symbolic link (symlink escape rejected): ${trimmed}`,
+    );
+  }
+
   const canonical = canonicalPath(trimmed);
   const trusted = trustedPrebuiltRoots();
   if (!trusted.some((root) => isWithinRoot(canonical, root))) {
@@ -170,6 +184,28 @@ export const validatePrebuiltP0Artifact = async (
       throw new Error(`${spec.envVar} is not a directory: ${canonical}`);
     }
     checkPath = path.join(canonical, "teamhub.js");
+    const entryLinkInfo = await lstat(checkPath).catch(() => undefined);
+    if (!entryLinkInfo) {
+      throw new Error(
+        `${spec.envVar} is missing readable teamhub.js: ${checkPath}`,
+      );
+    }
+    if (entryLinkInfo.isSymbolicLink()) {
+      throw new Error(
+        `${spec.envVar} teamhub.js must not be a symbolic link: ${checkPath}`,
+      );
+    }
+    if (!entryLinkInfo.isFile()) {
+      throw new Error(
+        `${spec.envVar} teamhub.js is not a regular file: ${checkPath}`,
+      );
+    }
+    const canonicalEntry = canonicalPath(checkPath);
+    if (!isWithinRoot(canonicalEntry, canonical)) {
+      throw new Error(
+        `${spec.envVar} teamhub.js escapes CLI directory: ${canonicalEntry}`,
+      );
+    }
     await access(checkPath, fsConstants.R_OK).catch(() => {
       throw new Error(
         `${spec.envVar} is missing readable teamhub.js: ${checkPath}`,
@@ -192,33 +228,49 @@ export const validatePrebuiltP0Artifact = async (
   return canonical;
 };
 
-const daemonSourceRoots = (): string[] => {
-  const root = path.resolve(process.cwd(), "../computer/local-daemon");
+export const daemonSourceRoots = (): string[] => {
+  const repo = repoRoot();
+  const root = path.join(repo, "apps/computer/local-daemon");
   return [
     path.join(root, "cmd"),
     path.join(root, "internal"),
     path.join(root, "go.mod"),
     path.join(root, "go.sum"),
+    path.join(repo, "contracts/generated/go/runnergateway"),
+    path.join(repo, "packages/localmodels-multimodal"),
+    path.join(repo, "packages/secguard-go"),
   ];
 };
 
-const teamHubCliSourceRoots = (): string[] => {
-  const root = path.resolve(process.cwd(), "../teamhub-cli");
+export const teamHubCliSourceRoots = (): string[] => {
+  const repo = repoRoot();
+  const root = path.join(repo, "apps/teamhub-cli");
   return [
     path.join(root, "src"),
     path.join(root, "scripts"),
     path.join(root, "package.json"),
+    path.join(repo, "packages/document-files/src"),
+    path.join(repo, "packages/document-files/package.json"),
+    path.join(repo, "packages/service-kit/src"),
+    path.join(repo, "packages/service-kit/package.json"),
+    path.join(repo, "packages/wire-contracts/src"),
+    path.join(repo, "packages/wire-contracts/package.json"),
+    path.join(repo, "contracts/generated/typescript"),
   ];
 };
 
-const teamHubSourceRoots = (): string[] => {
-  const root = path.resolve(process.cwd(), "../teamhub");
+export const teamHubSourceRoots = (): string[] => {
+  const repo = repoRoot();
+  const root = path.join(repo, "apps/teamhub");
   return [
     path.join(root, "cmd"),
     path.join(root, "internal"),
     path.join(root, "migrations"),
     path.join(root, "go.mod"),
     path.join(root, "go.sum"),
+    path.join(repo, "contracts/generated/go"),
+    path.join(repo, "packages/secguard-go"),
+    path.join(repo, "skills"),
   ];
 };
 

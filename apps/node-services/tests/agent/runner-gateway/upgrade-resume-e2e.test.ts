@@ -211,10 +211,12 @@ const seedLegacyDaemonContextViews = async (input: {
 };
 
 /**
- * Seeds authentic historical runtime-home session files at the EXACT path
- * resolved by `workspace.PrepareAntigravityRuntimeHome` and
- * `workspace.PrepareCodexRuntimeHome` so upgraded runtime processes genuinely
- * read and update legacy runtime-home session state on resume.
+ * Seeds authentic historical runtime-home session files at the EXACT paths and
+ * schemas parsed by Go `runtimehistory.InspectAntigravity` and
+ * `runtimehistory.Inspect` (`workspace.PrepareAntigravityRuntimeHome` and
+ * `workspace.PrepareCodexRuntimeHome`):
+ *  - Antigravity: `<runtimeHome>/gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`
+ *  - Codex:       `<runtimeHome>/sessions/2026/12/22/rollout-2026-12-22T00-00-00-<threadId>.jsonl`
  */
 const seedLegacyRuntimeHome = async (input: {
   readonly stateDir: string;
@@ -229,8 +231,14 @@ const seedLegacyRuntimeHome = async (input: {
   const homeDir = computeRuntimeHomeDir(input);
   if (input.providerType === "antigravity") {
     const appDataDir = path.join(homeDir, "gemini", "antigravity-cli");
-    const sessionsDir = path.join(appDataDir, "sessions");
-    await mkdir(sessionsDir, { recursive: true, mode: 0o700 });
+    const logsDir = path.join(
+      appDataDir,
+      "brain",
+      input.sessionId,
+      ".system_generated",
+      "logs",
+    );
+    await mkdir(logsDir, { recursive: true, mode: 0o700 });
     await writeFile(
       path.join(appDataDir, "settings.json"),
       JSON.stringify({ selectedAuthType: "oauth-personal" }),
@@ -241,25 +249,65 @@ const seedLegacyRuntimeHome = async (input: {
       "legacy-v0110-agy-install-id\n",
       { mode: 0o600 },
     );
+    const transcriptLines = [
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        step_index: 0,
+        created_at: "2026-12-22T00:00:00Z",
+        content: "init",
+      }),
+      JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 1,
+        created_at: "2026-12-22T00:00:01Z",
+        content: "Pre-v0.12.0 legacy Antigravity prompt",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        created_at: "2026-12-22T00:00:02Z",
+        content: input.legacyHistoryFact,
+      }),
+    ].join("\n");
     await writeFile(
-      path.join(sessionsDir, `${input.sessionId}.json`),
-      JSON.stringify(
-        {
-          sessionId: input.sessionId,
-          version: "v0.11.0",
-          turns: [{ role: "history", summary: input.legacyHistoryFact }],
-        },
-        null,
-        2,
-      ),
+      path.join(logsDir, "transcript.jsonl"),
+      `${transcriptLines}\n`,
       { mode: 0o600 },
     );
   } else {
-    const sessionsDir = path.join(homeDir, "sessions");
-    await mkdir(sessionsDir, { recursive: true, mode: 0o700 });
+    const sessionsDayDir = path.join(homeDir, "sessions", "2026", "12", "22");
+    await mkdir(sessionsDayDir, { recursive: true, mode: 0o700 });
+    const rolloutLines = [
+      JSON.stringify({
+        timestamp: "2026-12-22T00:00:00Z",
+        type: "session_meta",
+        payload: {
+          id: input.sessionId,
+          timestamp: "2026-12-22T00:00:00Z",
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-22T00:00:01Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-legacy-0" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-22T00:00:02Z",
+        type: "event_msg",
+        payload: { type: "agent_message", message: input.legacyHistoryFact },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-22T00:00:03Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-legacy-0" },
+      }),
+    ].join("\n");
     await writeFile(
-      path.join(sessionsDir, `${input.sessionId}.jsonl`),
-      `${JSON.stringify({ threadId: input.sessionId, version: "v0.11.0", summary: input.legacyHistoryFact })}\n`,
+      path.join(
+        sessionsDayDir,
+        `rollout-2026-12-22T00-00-00-${input.sessionId}.jsonl`,
+      ),
+      `${rolloutLines}\n`,
       { mode: 0o600 },
     );
   }
@@ -373,10 +421,10 @@ sys.exit(code)
 interface RuntimeExecutionRecord {
   readonly runtime: "antigravity" | "codex";
   readonly method: string;
+  readonly sessionMode: "new" | "resume" | "none";
   readonly sessionId: string;
   readonly cwd: string;
   readonly agentMemoryContent: string;
-  readonly playgroundSummaryContent: string;
   readonly legacyContent: string;
   readonly runtimeHomeDir: string;
   readonly runtimeHomeHistory: readonly string[];
@@ -385,12 +433,7 @@ interface RuntimeExecutionRecord {
   readonly promptText?: string;
 }
 
-const readRuntimeRecords = (workspaceDir: string): RuntimeExecutionRecord[] => {
-  const filePath = path.join(
-    workspaceDir,
-    "playground",
-    "e2e-runtime-records.jsonl",
-  );
+const readRuntimeRecordsFile = (filePath: string): RuntimeExecutionRecord[] => {
   if (!existsSync(filePath)) return [];
   const raw = readFileSync(filePath, "utf8").trim();
   if (!raw) return [];
@@ -400,11 +443,36 @@ const readRuntimeRecords = (workspaceDir: string): RuntimeExecutionRecord[] => {
     .map((line) => JSON.parse(line) as RuntimeExecutionRecord);
 };
 
+const readRuntimeRecords = (
+  workspaceDir: string,
+  runtimeHomeRecordPath?: string,
+): RuntimeExecutionRecord[] => {
+  const fromPlayground = readRuntimeRecordsFile(
+    path.join(workspaceDir, "playground", "e2e-runtime-records.jsonl"),
+  );
+  if (fromPlayground.length > 0) return fromPlayground;
+  return runtimeHomeRecordPath
+    ? readRuntimeRecordsFile(runtimeHomeRecordPath)
+    : [];
+};
+
+interface TurnHoldSpec {
+  readonly matchToken: string;
+  readonly startedFileName: string;
+  readonly releaseFile: string;
+  readonly timeoutMs?: number;
+}
+
 /**
  * Executable Node script speaking the real Antigravity ACP JSON-RPC protocol:
- *  - Reads & persists real session history under `<gemini-dir>/antigravity-cli/sessions/<sessionId>.json`.
+ *  - Reads & appends native Antigravity transcripts at
+ *    `<gemini-dir>/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`
+ *    using the exact `USER_INPUT` / `PLANNER_RESPONSE` schema recognized by
+ *    Go `runtimehistory.InspectAntigravity`.
+ *  - `session/new` ALWAYS mints a fresh globally unique UUID-suffixed session ID
+ *    so it can NEVER collide with any pre-seeded or previous session ID (P1-2).
  *  - When `requireSeededRuntimeHome` is true, `session/resume` FAILS CLOSED with
- *    a JSON-RPC error if the legacy session file is absent in the isolated runtime home!
+ *    a JSON-RPC error if the native transcript file is absent!
  *  - When `probeGateFile` is configured (Scenario 4), blocks `initialize` until
  *    the gate file exists, and FAILS CLOSED (exit 1) on timeout — NEVER silently proceeding!
  *  - Delivers every reply through real `teamhub message send` inside a PTY.
@@ -415,15 +483,11 @@ const fakeAntigravityExecutable = (
     readonly probeGateFile?: string;
     readonly probeGateTimeoutMs?: number;
     readonly requireSeededRuntimeHome?: boolean;
-    readonly turnHold?: {
-      readonly matchToken: string;
-      readonly startedFileName: string;
-      readonly releaseFile: string;
-      readonly timeoutMs?: number;
-    };
+    readonly turnHolds?: readonly TurnHoldSpec[];
   },
 ): string => `#!/bin/sh
 exec ${JSON.stringify(nodeBin)} -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -447,7 +511,7 @@ const parseArgValue = (flag) => {
 const probeGateFile = ${JSON.stringify(options?.probeGateFile ?? "")};
 const probeGateTimeoutMs = ${JSON.stringify(options?.probeGateTimeoutMs ?? 30000)};
 const requireSeededRuntimeHome = ${JSON.stringify(options?.requireSeededRuntimeHome === true)};
-const turnHold = ${JSON.stringify(options?.turnHold ?? null)};
+const turnHolds = ${JSON.stringify(options?.turnHolds ?? [])};
 
 const waitForFileFailClosed = (gateFile, timeoutMs, label) => {
   if (!gateFile) return;
@@ -475,41 +539,54 @@ const resolveAppDataDir = () => {
 };
 
 const appDataDir = resolveAppDataDir();
-const sessionsDir = path.join(appDataDir, "sessions");
 
-const fallbackSessionsDir = (cwd) =>
-  path.join(cwd || process.cwd(), "playground", ".agy-sessions");
+const primaryTranscriptPath = (sid) =>
+  path.join(appDataDir, "brain", sid, ".system_generated", "logs", "transcript.jsonl");
 
-const readSessionHistoryFromDir = (dir, sid) => {
-  const file = path.join(dir, sid + ".json");
+const fallbackTranscriptPath = (sid, cwd) =>
+  path.join(cwd || process.cwd(), "playground", ".agy-brain", sid, ".system_generated", "logs", "transcript.jsonl");
+
+const readTranscriptFile = (file) => {
   if (!fs.existsSync(file)) return null;
-  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  return Array.isArray(parsed.turns) ? parsed.turns.map((t) => String(t.summary || "")) : [];
+  const raw = fs.readFileSync(file, "utf8").trim();
+  if (!raw) return [];
+  const facts = [];
+  for (const line of raw.split(/\\r?\\n/)) {
+    if (!line.trim()) continue;
+    const parsed = JSON.parse(line);
+    if (parsed.type === "PLANNER_RESPONSE" && typeof parsed.content === "string" && parsed.content.trim()) {
+      facts.push(parsed.content.trim());
+    }
+  }
+  return facts;
 };
 
 const readSessionHistory = (sid, cwd) => {
-  const primary = readSessionHistoryFromDir(sessionsDir, sid);
+  const primary = readTranscriptFile(primaryTranscriptPath(sid));
   if (primary !== null || requireSeededRuntimeHome) return primary;
-  return readSessionHistoryFromDir(fallbackSessionsDir(cwd), sid);
+  return readTranscriptFile(fallbackTranscriptPath(sid, cwd));
 };
 
-const writeSessionHistoryToDir = (dir, sid, summary) => {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, sid + ".json");
-  let data = { sessionId: sid, version: "v0.12.x", turns: [] };
-  if (fs.existsSync(file)) {
-    try {
-      data = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {}
-  }
-  if (!Array.isArray(data.turns)) data.turns = [];
-  data.turns.push({ role: "assistant", summary });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
+const countLines = (file) => {
+  if (!fs.existsSync(file)) return 0;
+  const raw = fs.readFileSync(file, "utf8").trim();
+  return raw ? raw.split(/\\r?\\n/).filter(Boolean).length : 0;
 };
 
-const appendSessionHistory = (sid, summary, cwd) => {
+const appendTranscriptToFile = (file, userContent, plannerContent) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const baseStep = countLines(file);
+  const now = new Date().toISOString();
+  const lines = [
+    JSON.stringify({ type: "USER_INPUT", step_index: baseStep, created_at: now, content: userContent }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", step_index: baseStep + 1, created_at: now, content: plannerContent }),
+  ].join("\\n") + "\\n";
+  fs.appendFileSync(file, lines, { mode: 0o600 });
+};
+
+const appendSessionHistory = (sid, userContent, plannerContent, cwd) => {
   try {
-    writeSessionHistoryToDir(sessionsDir, sid, summary);
+    appendTranscriptToFile(primaryTranscriptPath(sid), userContent, plannerContent);
   } catch (err) {
     if (
       requireSeededRuntimeHome ||
@@ -517,7 +594,7 @@ const appendSessionHistory = (sid, summary, cwd) => {
     ) {
       throw err;
     }
-    writeSessionHistoryToDir(fallbackSessionsDir(cwd), sid, summary);
+    appendTranscriptToFile(fallbackTranscriptPath(sid, cwd), userContent, plannerContent);
   }
 };
 
@@ -529,27 +606,23 @@ const readTrimmed = (p) => {
     return "";
   }
 };
-const readPlaygroundSummary = (cwd) => {
-  const pgDir = path.join(cwd, "playground");
-  try {
-    for (const entry of fs.readdirSync(pgDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      for (const name of ["turn2-summary.md", "turn-summary.md"]) {
-        const candidate = path.join(pgDir, entry.name, name);
-        if (fs.existsSync(candidate)) {
-          return fs.readFileSync(candidate, "utf8").trim();
-        }
-      }
-    }
-  } catch {}
-  return "";
-};
 const appendRecord = (cwd, rec) => {
-  if (!cwd) return;
-  const pgDir = path.join(cwd, "playground");
+  // Never log daemon startup model-catalog probes that run in operation-tmp.
+  if (appDataDir.includes("operation-tmp") || (cwd && cwd.includes("operation-tmp"))) {
+    return;
+  }
+  const line = JSON.stringify(rec) + "\\n";
+  if (cwd) {
+    try {
+      const pgDir = path.join(cwd, "playground");
+      fs.mkdirSync(pgDir, { recursive: true });
+      fs.appendFileSync(path.join(pgDir, "e2e-runtime-records.jsonl"), line, { mode: 0o600 });
+    } catch {}
+  }
   try {
-    fs.mkdirSync(pgDir, { recursive: true });
-    fs.appendFileSync(path.join(pgDir, "e2e-runtime-records.jsonl"), JSON.stringify(rec) + "\\n", { mode: 0o600 });
+    const brainDir = path.join(appDataDir, "brain");
+    fs.mkdirSync(brainDir, { recursive: true });
+    fs.appendFileSync(path.join(brainDir, "e2e-runtime-records.jsonl"), line, { mode: 0o600 });
   } catch {}
 };
 const extractPromptText = (prompt) => {
@@ -561,7 +634,8 @@ const extractPromptText = (prompt) => {
 let seq = 0;
 let turnCount = 0;
 let activeCwd = process.cwd();
-let activeSessionId = "agy-fresh-0";
+let activeSessionId = "agy-uninitialized-" + process.pid;
+let activeSessionMode = "none";
 const sessionResult = (sid) => ({
   sessionId: sid,
   configOptions: [
@@ -599,14 +673,17 @@ rl.on("line", (line) => {
   }
   if (req.method === "session/new") {
     seq += 1;
-    activeSessionId = "agy-new-" + seq;
+    // Always mint a fresh globally unique session ID — NEVER collide with any prior/seeded ID (P1-2).
+    activeSessionId = "agy-new-" + process.pid + "-" + seq + "-" + crypto.randomUUID().slice(0, 8);
+    activeSessionMode = "new";
     if (req.params && typeof req.params.cwd === "string" && req.params.cwd) {
       activeCwd = req.params.cwd;
     }
-    appendSessionHistory(activeSessionId, "created-new-session", activeCwd);
+    appendSessionHistory(activeSessionId, "session/new", "created-new-session", activeCwd);
     appendRecord(activeCwd, {
       runtime: "antigravity",
       method: "session/new",
+      sessionMode: activeSessionMode,
       sessionId: activeSessionId,
       cwd: activeCwd,
       agentMemoryContent: readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md")),
@@ -619,6 +696,7 @@ rl.on("line", (line) => {
   }
   if (req.method === "session/resume" || req.method === "session/load") {
     activeSessionId = (req.params && req.params.sessionId) || activeSessionId;
+    activeSessionMode = "resume";
     if (req.params && typeof req.params.cwd === "string" && req.params.cwd) {
       activeCwd = req.params.cwd;
     }
@@ -627,13 +705,17 @@ rl.on("line", (line) => {
       send({
         jsonrpc: "2.0",
         id: req.id,
-        error: { code: -32004, message: "Legacy Antigravity runtime-home session missing: " + activeSessionId + " in " + sessionsDir },
+        error: {
+          code: -32004,
+          message: "Legacy Antigravity native transcript missing: " + primaryTranscriptPath(activeSessionId),
+        },
       });
       return;
     }
     appendRecord(activeCwd, {
       runtime: "antigravity",
       method: req.method,
+      sessionMode: activeSessionMode,
       sessionId: activeSessionId,
       cwd: activeCwd,
       agentMemoryContent: readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md")),
@@ -665,18 +747,19 @@ rl.on("line", (line) => {
     const factRe = /RECORD_FACT=([A-Za-z0-9_-]+)/g;
     let fm;
     while ((fm = factRe.exec(promptText)) !== null) allFacts.push(fm[1]);
-    if (turnHold && allTokens.includes(turnHold.matchToken)) {
-      const startedPath = path.join(activeCwd, "playground", turnHold.startedFileName);
-      fs.mkdirSync(path.join(activeCwd, "playground"), { recursive: true });
-      fs.writeFileSync(startedPath, "started\\n", { mode: 0o600 });
-      waitForFileFailClosed(turnHold.releaseFile, turnHold.timeoutMs || 30000, "antigravity turn hold");
+    for (const hold of turnHolds) {
+      if (allTokens.includes(hold.matchToken)) {
+        const startedPath = path.join(activeCwd, "playground", hold.startedFileName);
+        fs.mkdirSync(path.join(activeCwd, "playground"), { recursive: true });
+        fs.writeFileSync(startedPath, "started\\n", { mode: 0o600 });
+        waitForFileFailClosed(hold.releaseFile, hold.timeoutMs || 30000, "antigravity turn hold " + hold.matchToken);
+      }
     }
     const historyBefore = readSessionHistory(sid, activeCwd) || [];
     const legacy = readTrimmed(path.join(activeCwd, "playground", "legacy-note.txt"));
     const agentMemory = readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md"));
-    const pgSummary = readPlaygroundSummary(activeCwd);
     for (const fact of allFacts) {
-      appendSessionHistory(sid, fact, activeCwd);
+      appendSessionHistory(sid, "prompt:" + token, fact, activeCwd);
     }
     try {
       fs.mkdirSync(path.join(activeCwd, "playground"), { recursive: true });
@@ -689,10 +772,10 @@ rl.on("line", (line) => {
     appendRecord(activeCwd, {
       runtime: "antigravity",
       method: "session/prompt",
+      sessionMode: activeSessionMode,
       sessionId: sid,
       cwd: activeCwd,
       agentMemoryContent: agentMemory,
-      playgroundSummaryContent: pgSummary,
       legacyContent: legacy,
       runtimeHomeDir: appDataDir,
       runtimeHomeHistory: historyBefore,
@@ -701,13 +784,13 @@ rl.on("line", (line) => {
       promptText,
     });
     const replyText =
-      "agy-ok session=" + sid +
+      "agy-ok mode=" + activeSessionMode +
+      " session=" + sid +
       " token=" + token +
       (allTokens.length > 1 ? " tokens=" + allTokens.join(",") : "") +
       (legacy ? " legacy=" + legacy : "") +
       (historyBefore.length > 0 ? " hist=" + historyBefore.join(",") : "") +
-      (pgSummary ? " summary=" + pgSummary.replace(/\\s+/g, " ").slice(0, 120) : "") +
-      (agentMemory ? " mem=" + agentMemory.replace(/\\s+/g, " ").slice(0, 120) : "");
+      (agentMemory ? " mem=" + agentMemory.replace(/\\s+/g, " ").slice(0, 140) : "");
     const pyRunner = ${JSON.stringify(PTY_TEAMHUB_SEND_PY_RUNNER)};
     const run = spawnSync("python3", ["-c", pyRunner, replyText], { encoding: "utf8", timeout: 20000 });
     const exitCode = run.error ? 1 : (run.status ?? 1);
@@ -760,9 +843,15 @@ rl.on("line", (line) => {
 
 /**
  * Executable Node script speaking the real Codex app-server protocol:
- *  - Reads & persists real rollout history under `$CODEX_HOME/sessions/<threadId>.jsonl`.
+ *  - Reads & appends native Codex rollout files under
+ *    `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-...-<threadId>.jsonl`
+ *    starting with the exact `session_meta` header and `event_msg` records
+ *    recognized by Go `runtimehistory.Inspect`.
+ *  - `thread/start` ALWAYS mints a fresh globally unique UUID-suffixed thread ID
+ *    so it can NEVER collide with any pre-seeded or previous thread ID (P1-2).
  *  - When `requireSeededRuntimeHome` is true, `thread/resume` FAILS CLOSED with
- *    a JSON-RPC error if the legacy rollout file is missing in `$CODEX_HOME/sessions/`.
+ *    a JSON-RPC error if the native rollout file or its `session_meta` header
+ *    is missing in `$CODEX_HOME/sessions/`.
  *  - Delivers every reply through real `teamhub message send` inside a PTY.
  */
 const fakeCodexExecutable = (
@@ -770,6 +859,7 @@ const fakeCodexExecutable = (
   options?: { readonly requireSeededRuntimeHome?: boolean },
 ): string => `#!/bin/sh
 exec ${JSON.stringify(nodeBin)} -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -785,21 +875,80 @@ const requireSeededRuntimeHome = ${JSON.stringify(options?.requireSeededRuntimeH
 const codexHome = process.env.CODEX_HOME || path.join(process.env.HOME || ".", ".codex");
 const sessionsDir = path.join(codexHome, "sessions");
 
-const readThreadHistory = (tid) => {
-  const file = path.join(sessionsDir, tid + ".jsonl");
-  if (!fs.existsSync(file)) return null;
-  const raw = fs.readFileSync(file, "utf8").trim();
-  if (!raw) return [];
-  return raw.split(/\\r?\\n/).filter(Boolean).map((line) => {
-    const parsed = JSON.parse(line);
-    return String(parsed.summary || "");
-  });
+const findRolloutFile = (tid) => {
+  if (!fs.existsSync(sessionsDir)) return null;
+  const suffix = "-" + tid + ".jsonl";
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const hit = walk(full);
+        if (hit) return hit;
+      } else if (entry.isFile() && entry.name.endsWith(suffix)) {
+        return full;
+      }
+    }
+    return null;
+  };
+  return walk(sessionsDir);
 };
 
-const appendThreadHistory = (tid, summary) => {
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  const file = path.join(sessionsDir, tid + ".jsonl");
-  fs.appendFileSync(file, JSON.stringify({ threadId: tid, summary }) + "\\n", { mode: 0o600 });
+const defaultRolloutFile = (tid) =>
+  path.join(sessionsDir, "2026", "12", "22", "rollout-2026-12-22T00-00-00-" + tid + ".jsonl");
+
+const readThreadHistory = (tid) => {
+  const file = findRolloutFile(tid);
+  if (!file) return null;
+  const raw = fs.readFileSync(file, "utf8").trim();
+  if (!raw) return null;
+  const lines = raw.split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));
+  if (
+    lines.length === 0 ||
+    lines[0].type !== "session_meta" ||
+    !lines[0].payload ||
+    lines[0].payload.id !== tid
+  ) {
+    return null;
+  }
+  const facts = [];
+  for (const item of lines.slice(1)) {
+    if (
+      item.type === "event_msg" &&
+      item.payload &&
+      item.payload.type === "agent_message" &&
+      typeof item.payload.message === "string" &&
+      item.payload.message.trim()
+    ) {
+      facts.push(item.payload.message.trim());
+    }
+  }
+  return facts;
+};
+
+const ensureRolloutInitialized = (tid) => {
+  const existing = findRolloutFile(tid);
+  if (existing) return existing;
+  const file = defaultRolloutFile(tid);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const now = new Date().toISOString();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ timestamp: now, type: "session_meta", payload: { id: tid, timestamp: now } }) + "\\n",
+    { mode: 0o600 },
+  );
+  return file;
+};
+
+const appendThreadHistory = (tid, turnId, message) => {
+  const file = ensureRolloutInitialized(tid);
+  const now = new Date().toISOString();
+  const lines = [
+    JSON.stringify({ timestamp: now, type: "event_msg", payload: { type: "task_started", turn_id: turnId } }),
+    JSON.stringify({ timestamp: now, type: "event_msg", payload: { type: "agent_message", message } }),
+    JSON.stringify({ timestamp: now, type: "event_msg", payload: { type: "task_complete", turn_id: turnId } }),
+  ].join("\\n") + "\\n";
+  fs.appendFileSync(file, lines, { mode: 0o600 });
 };
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -810,27 +959,21 @@ const readTrimmed = (p) => {
     return "";
   }
 };
-const readPlaygroundSummary = (cwd) => {
-  const pgDir = path.join(cwd, "playground");
-  try {
-    for (const entry of fs.readdirSync(pgDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      for (const name of ["turn2-summary.md", "turn-summary.md"]) {
-        const candidate = path.join(pgDir, entry.name, name);
-        if (fs.existsSync(candidate)) {
-          return fs.readFileSync(candidate, "utf8").trim();
-        }
-      }
-    }
-  } catch {}
-  return "";
-};
 const appendRecord = (cwd, rec) => {
-  if (!cwd) return;
-  const pgDir = path.join(cwd, "playground");
+  if (codexHome.includes("operation-tmp") || (cwd && cwd.includes("operation-tmp"))) {
+    return;
+  }
+  const line = JSON.stringify(rec) + "\\n";
+  if (cwd) {
+    try {
+      const pgDir = path.join(cwd, "playground");
+      fs.mkdirSync(pgDir, { recursive: true });
+      fs.appendFileSync(path.join(pgDir, "e2e-runtime-records.jsonl"), line, { mode: 0o600 });
+    } catch {}
+  }
   try {
-    fs.mkdirSync(pgDir, { recursive: true });
-    fs.appendFileSync(path.join(pgDir, "e2e-runtime-records.jsonl"), JSON.stringify(rec) + "\\n", { mode: 0o600 });
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.appendFileSync(path.join(codexHome, "e2e-runtime-records.jsonl"), line, { mode: 0o600 });
   } catch {}
 };
 const extractInputText = (input) => {
@@ -842,7 +985,8 @@ const extractInputText = (input) => {
 let seq = 0;
 let turnCount = 0;
 let activeCwd = process.cwd();
-let activeThreadId = "codex-fresh-0";
+let activeThreadId = "codex-uninitialized-" + process.pid;
+let activeSessionMode = "none";
 const loadedThreads = new Set();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -887,15 +1031,18 @@ rl.on("line", (line) => {
   }
   if (req.method === "thread/start") {
     seq += 1;
-    activeThreadId = "codex-new-" + seq;
+    // Always mint a fresh globally unique thread ID — NEVER collide with any prior/seeded ID (P1-2).
+    activeThreadId = "codex-new-" + process.pid + "-" + seq + "-" + crypto.randomUUID().slice(0, 8);
+    activeSessionMode = "new";
     loadedThreads.add(activeThreadId);
     if (req.params && typeof req.params.cwd === "string" && req.params.cwd) {
       activeCwd = req.params.cwd;
     }
-    appendThreadHistory(activeThreadId, "created-new-thread");
+    appendThreadHistory(activeThreadId, "turn-init-" + seq, "created-new-thread");
     appendRecord(activeCwd, {
       runtime: "codex",
       method: "thread/start",
+      sessionMode: activeSessionMode,
       sessionId: activeThreadId,
       cwd: activeCwd,
       agentMemoryContent: readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md")),
@@ -908,6 +1055,7 @@ rl.on("line", (line) => {
   }
   if (req.method === "thread/resume") {
     activeThreadId = (req.params && req.params.threadId) || activeThreadId;
+    activeSessionMode = "resume";
     loadedThreads.add(activeThreadId);
     if (req.params && typeof req.params.cwd === "string" && req.params.cwd) {
       activeCwd = req.params.cwd;
@@ -917,13 +1065,14 @@ rl.on("line", (line) => {
       send({
         jsonrpc: "2.0",
         id: req.id,
-        error: { code: -32004, message: "Legacy Codex runtime-home rollout missing: " + activeThreadId + " in " + sessionsDir },
+        error: { code: -32004, message: "Legacy Codex native rollout missing: " + activeThreadId + " in " + sessionsDir },
       });
       return;
     }
     appendRecord(activeCwd, {
       runtime: "codex",
       method: "thread/resume",
+      sessionMode: activeSessionMode,
       sessionId: activeThreadId,
       cwd: activeCwd,
       agentMemoryContent: readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md")),
@@ -964,9 +1113,8 @@ rl.on("line", (line) => {
     const historyBefore = readThreadHistory(threadId) || [];
     const legacy = readTrimmed(path.join(activeCwd, "playground", "legacy-note.txt"));
     const agentMemory = readTrimmed(path.join(activeCwd, "agent-memory", "MEMORY.md"));
-    const pgSummary = readPlaygroundSummary(activeCwd);
     if (factMatch) {
-      appendThreadHistory(threadId, factMatch[1]);
+      appendThreadHistory(threadId, turnId, factMatch[1]);
     }
     try {
       fs.mkdirSync(path.join(activeCwd, "playground"), { recursive: true });
@@ -979,10 +1127,10 @@ rl.on("line", (line) => {
     appendRecord(activeCwd, {
       runtime: "codex",
       method: "turn/start",
+      sessionMode: activeSessionMode,
       sessionId: threadId,
       cwd: activeCwd,
       agentMemoryContent: agentMemory,
-      playgroundSummaryContent: pgSummary,
       legacyContent: legacy,
       runtimeHomeDir: codexHome,
       runtimeHomeHistory: historyBefore,
@@ -990,12 +1138,12 @@ rl.on("line", (line) => {
       promptText,
     });
     const replyText =
-      "codex-ok thread=" + threadId +
+      "codex-ok mode=" + activeSessionMode +
+      " thread=" + threadId +
       " token=" + token +
       (legacy ? " legacy=" + legacy : "") +
       (historyBefore.length > 0 ? " hist=" + historyBefore.join(",") : "") +
-      (pgSummary ? " summary=" + pgSummary.replace(/\\s+/g, " ").slice(0, 120) : "") +
-      (agentMemory ? " mem=" + agentMemory.replace(/\\s+/g, " ").slice(0, 120) : "");
+      (agentMemory ? " mem=" + agentMemory.replace(/\\s+/g, " ").slice(0, 140) : "");
     send({ jsonrpc: "2.0", id: req.id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId } } });
     const cmdLine = "teamhub message send --content " + JSON.stringify(replyText);
@@ -1571,31 +1719,32 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         const agySessionId = "agy-sess-v0110-retained";
         const codexThreadId = "codex-thr-v0110-retained";
 
-        const memV1 =
-          "# Agent Memory v1\n- Legacy fact: pre-v0.12.0 baseline\n";
-        const memV2 =
-          "# Agent Memory v2\n- Refreshed after Turn 1: TURN2_FRESH_MEMORY_V2\n";
-        await stack.commitAgentMemory({
-          agentId: agyAgent.agentId,
-          memory: memV1,
-          summary: "Pre-upgrade memory v1",
-        });
-        await stack.commitAgentMemory({
-          agentId: codexAgent.agentId,
-          memory: memV1,
-          summary: "Pre-upgrade memory v1",
-        });
-        await stack.writePlaygroundContextSummary({
+        const agyContextRef = {
+          kind: "meta" as const,
           agentId: agyAgent.agentId,
           roomId: agyRoomId,
-          filename: "turn-summary.md",
-          content: "CONTEXT_SUMMARY_V1_PRE_UPGRADE\n",
-        });
-        await stack.writePlaygroundContextSummary({
+        };
+        const codexContextRef = {
+          kind: "meta" as const,
           agentId: codexAgent.agentId,
           roomId: codexRoomId,
-          filename: "turn-summary.md",
-          content: "CONTEXT_SUMMARY_V1_PRE_UPGRADE\n",
+        };
+
+        const memV1 =
+          "# Agent Memory v1\n- Legacy fact: TURN1_INITIAL_MEMORY_V1\n";
+        const memV2 =
+          "# Agent Memory v2\n- Refreshed before Turn 2: TURN2_FRESH_MEMORY_V2\n";
+        const memV3 =
+          "# Agent Memory v3\n- Refreshed before Turn 3: TURN3_POST_RESTART_MEMORY_V3\n";
+        await stack.commitAgentMemory({
+          agentId: agyAgent.agentId,
+          memory: memV1,
+          summary: "Pre-upgrade memory v1",
+        });
+        await stack.commitAgentMemory({
+          agentId: codexAgent.agentId,
+          memory: memV1,
+          summary: "Pre-upgrade memory v1",
         });
 
         // Gracefully shut down pre-upgrade daemon before seeding the exact pre-v0.12.0
@@ -1783,12 +1932,52 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           codexRoomId,
           codexRun1.replyMessageIds[0]!,
         );
+        expect(agyReply1.body).toContain("mode=resume");
         expect(agyReply1.body).toContain("token=t1_agy");
         expect(agyReply1.body).toContain(`session=${agySessionId}`);
         expect(agyReply1.body).toContain("LEGACY_RH_AGY_V0110");
+        expect(agyReply1.body).toContain("TURN1_INITIAL_MEMORY_V1");
+        expect(codexReply1.body).toContain("mode=resume");
         expect(codexReply1.body).toContain("token=t1_codex");
         expect(codexReply1.body).toContain(`thread=${codexThreadId}`);
         expect(codexReply1.body).toContain("LEGACY_RH_CODEX_V0110");
+        expect(codexReply1.body).toContain("TURN1_INITIAL_MEMORY_V1");
+
+        // Prove the REAL compiled daemon's Go history readers
+        // (`runtimehistory.InspectAntigravity` & `runtimehistory.Inspect`)
+        // natively recognize our seeded legacy `runtime-homes` transcripts AND
+        // Turn 1 appended facts (P1-1)!
+        const [agyHistoryAfterT1, codexHistoryAfterT1] = await Promise.all([
+          stack.inspectDebugContextHistory(agyContextRef, { limit: 50 }),
+          stack.inspectDebugContextHistory(codexContextRef, { limit: 50 }),
+        ]);
+        expect(
+          agyHistoryAfterT1.status,
+          JSON.stringify(agyHistoryAfterT1),
+        ).toBe("available");
+        if (agyHistoryAfterT1.status === "available") {
+          expect(agyHistoryAfterT1.source).toBe("antigravity_transcript");
+        }
+        expect(JSON.stringify(agyHistoryAfterT1.records)).toContain(
+          "LEGACY_RH_AGY_V0110",
+        );
+        expect(JSON.stringify(agyHistoryAfterT1.records)).toContain(
+          "TURN1_FACT_AGY",
+        );
+
+        expect(
+          codexHistoryAfterT1.status,
+          JSON.stringify(codexHistoryAfterT1),
+        ).toBe("available");
+        if (codexHistoryAfterT1.status === "available") {
+          expect(codexHistoryAfterT1.source).toBe("codex_rollout");
+        }
+        expect(JSON.stringify(codexHistoryAfterT1.records)).toContain(
+          "LEGACY_RH_CODEX_V0110",
+        );
+        expect(JSON.stringify(codexHistoryAfterT1.records)).toContain(
+          "TURN1_FACT_CODEX",
+        );
 
         const agyViewAfterT1 = readContextViewDbRow(stateDir, agyContextKey);
         const codexViewAfterT1 = readContextViewDbRow(
@@ -1798,22 +1987,12 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(agyViewAfterT1?.instanceId).toBe(activeInstanceId);
         expect(codexViewAfterT1?.instanceId).toBe(activeInstanceId);
 
-        // Prepare Turn 2: Update the live Context Host playground summary AND
-        // commit updated Agent Memory (memV2) so Turn 2 IMMEDIATELY receives a
-        // fresh Context View Digest and updated context summary (NOT delayed to Turn 3!),
-        // and Turn 3 (after full-stack restart) also receives memV2 in agent-memory/MEMORY.md.
-        await stack.writePlaygroundContextSummary({
-          agentId: agyAgent.agentId,
-          roomId: agyRoomId,
-          filename: "turn2-summary.md",
-          content: "TURN2_FRESH_SUMMARY_V2\n",
-        });
-        await stack.writePlaygroundContextSummary({
-          agentId: codexAgent.agentId,
-          roomId: codexRoomId,
-          filename: "turn2-summary.md",
-          content: "TURN2_FRESH_SUMMARY_V2\n",
-        });
+        // Prepare Turn 2 WITHOUT restarting daemon, TeamHub, or Node Services,
+        // and WITHOUT hand-writing any playground stand-in file:
+        //  1. Commit memV2 (`TURN2_FRESH_MEMORY_V2`) to real TeamHub/PostgreSQL.
+        //  2. Suspend the idle Context via real AgentManager `suspendContext`.
+        //  3. Trigger real TeamHub `room_presence` (`compose`) so `prepareRuntime`
+        //     projects genuine fresh `agent-memory/MEMORY.md` (`memV2`) on Turn 2!
         await stack.commitAgentMemory({
           agentId: agyAgent.agentId,
           memory: memV2,
@@ -1824,30 +2003,23 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           memory: memV2,
           summary: "Turn 2 refreshed memory v2",
         });
-        await stack.updateAgentConfiguration({
-          actorId: agyAgent.actorId,
-          expectedConfigurationRevision: agyAgent.configurationRevision,
-          description: "Refreshed before Turn 2",
-        });
-        await stack.updateAgentConfiguration({
-          actorId: codexAgent.actorId,
-          expectedConfigurationRevision: codexAgent.configurationRevision,
-          description: "Refreshed before Turn 2",
-        });
-
-        // Trigger real room_presence compose hint to refresh superseded idle Contexts.
+        await stack.suspendContext(agyContextRef);
+        await stack.suspendContext(codexContextRef);
         await stack.notifyRoomPresence(agyRoomId, "compose");
         await stack.notifyRoomPresence(codexRoomId, "compose");
 
-        // Turn 2: Follow-up question — MUST immediately observe Turn 1's updated
-        // runtime-homes summary AND refreshed agent-memory/MEMORY.md (memV2)!
+        // Turn 2: Follow-up question BEFORE any restart — wakes the suspended
+        // Context via real TeamHub -> Node Services -> Daemon, re-running
+        // `prepareRuntime` so Turn 2 MUST immediately read Turn 1's native
+        // runtime-home fact AND the real projected `memV2` in
+        // `agent-memory/MEMORY.md` (NOT stale v1)!
         const agyMsg2 = await stack.postHumanRoomMessage({
           roomId: agyRoomId,
-          text: "TURN_TOKEN=t2_agy RECORD_FACT=TURN2_FACT_AGY Verify Turn 2 sees Turn 1 summary and memory v2 immediately",
+          text: "TURN_TOKEN=t2_agy RECORD_FACT=TURN2_FACT_AGY Verify Turn 2 sees Turn 1 summary and real projected memory v2 immediately",
         });
         const codexMsg2 = await stack.postHumanRoomMessage({
           roomId: codexRoomId,
-          text: "TURN_TOKEN=t2_codex RECORD_FACT=TURN2_FACT_CODEX Verify Turn 2 sees Turn 1 summary and memory v2 immediately",
+          text: "TURN_TOKEN=t2_codex RECORD_FACT=TURN2_FACT_CODEX Verify Turn 2 sees Turn 1 summary and real projected memory v2 immediately",
         });
         const [agyRun2, codexRun2] = await Promise.all([
           stack.waitForRunForSourceMessage({
@@ -1878,18 +2050,23 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           codexRoomId,
           codexRun2.replyMessageIds[0]!,
         );
-        // Assert Turn 2 IMMEDIATELY read Turn 1's persisted runtime-homes fact
-        // AND the refreshed Turn 2 Context View summary (NOT stale v1)!
+        // Assert Turn 2 IMMEDIATELY read Turn 1's persisted native runtime-home fact
+        // AND the genuine refreshed `agent-memory/MEMORY.md` (`memV2`, NOT stale v1)!
+        expect(agyReply2.body).toContain("mode=resume");
         expect(agyReply2.body).toContain("token=t2_agy");
         expect(agyReply2.body).toContain(`session=${agySessionId}`);
         expect(agyReply2.body).toContain("TURN1_FACT_AGY");
-        expect(agyReply2.body).toContain("TURN2_FRESH_SUMMARY_V2");
+        expect(agyReply2.body).toContain("TURN2_FRESH_MEMORY_V2");
+        expect(agyReply2.body).not.toContain("TURN1_INITIAL_MEMORY_V1");
+
+        expect(codexReply2.body).toContain("mode=resume");
         expect(codexReply2.body).toContain("token=t2_codex");
         expect(codexReply2.body).toContain(`thread=${codexThreadId}`);
         expect(codexReply2.body).toContain("TURN1_FACT_CODEX");
-        expect(codexReply2.body).toContain("TURN2_FRESH_SUMMARY_V2");
+        expect(codexReply2.body).toContain("TURN2_FRESH_MEMORY_V2");
+        expect(codexReply2.body).not.toContain("TURN1_INITIAL_MEMORY_V1");
 
-        // Verify ViewDigest genuinely refreshed on Turn 2!
+        // Verify ViewDigest genuinely refreshed on Turn 2 from real Agent Memory projection!
         const agyViewAfterT2 = readContextViewDbRow(stateDir, agyContextKey);
         const codexViewAfterT2 = readContextViewDbRow(
           stateDir,
@@ -1899,6 +2076,18 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(codexViewAfterT2?.viewDigest).not.toBe(
           codexViewAfterT1?.viewDigest,
         );
+
+        // Commit memV3 before full-stack restart so Turn 3 proves fresh post-restart projection too!
+        await stack.commitAgentMemory({
+          agentId: agyAgent.agentId,
+          memory: memV3,
+          summary: "Turn 3 post-restart memory v3",
+        });
+        await stack.commitAgentMemory({
+          agentId: codexAgent.agentId,
+          memory: memV3,
+          summary: "Turn 3 post-restart memory v3",
+        });
 
         // Full-stack restart before Turn 3: stop daemon gracefully + restart BOTH
         // real TeamHub AND node-services against the SAME PostgreSQL database!
@@ -1972,12 +2161,30 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           codexRoomId,
           codexRun3.replyMessageIds[0]!,
         );
+        expect(agyReply3.body).toContain("mode=resume");
         expect(agyReply3.body).toContain("token=t3_agy");
+        expect(agyReply3.body).toContain(`session=${agySessionId}`);
         expect(agyReply3.body).toContain("TURN2_FACT_AGY");
-        expect(agyReply3.body).toContain("TURN2_FRESH_MEMORY_V2");
+        expect(agyReply3.body).toContain("TURN3_POST_RESTART_MEMORY_V3");
+        expect(codexReply3.body).toContain("mode=resume");
         expect(codexReply3.body).toContain("token=t3_codex");
+        expect(codexReply3.body).toContain(`thread=${codexThreadId}`);
         expect(codexReply3.body).toContain("TURN2_FACT_CODEX");
-        expect(codexReply3.body).toContain("TURN2_FRESH_MEMORY_V2");
+        expect(codexReply3.body).toContain("TURN3_POST_RESTART_MEMORY_V3");
+
+        // Post-restart Go history reader still reads full cumulative native history!
+        const [agyHistoryAfterT3, codexHistoryAfterT3] = await Promise.all([
+          stack.inspectDebugContextHistory(agyContextRef, { limit: 50 }),
+          stack.inspectDebugContextHistory(codexContextRef, { limit: 50 }),
+        ]);
+        expect(agyHistoryAfterT3.status).toBe("available");
+        expect(JSON.stringify(agyHistoryAfterT3.records)).toContain(
+          "TURN2_FACT_AGY",
+        );
+        expect(codexHistoryAfterT3.status).toBe("available");
+        expect(JSON.stringify(codexHistoryAfterT3.records)).toContain(
+          "TURN2_FACT_CODEX",
+        );
 
         // Assert ZERO context conflicts or undelivered replies across both daemon boots.
         for (const log of [daemon1.getStderr(), daemon2.getStderr()]) {
@@ -2006,9 +2213,10 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(codexIds.has(codexRun2.replyMessageIds[0]!)).toBe(true);
         expect(codexIds.has(codexRun3.replyMessageIds[0]!)).toBe(true);
 
-        // Verify authentic runtime-home execution records:
-        //  - ZERO session/new or thread/start fallbacks
-        //  - Turn 2 immediately observed TURN1_FACT_* and memV2 (NOT stale memV1!)
+        // Verify authentic runtime-home execution records (P1-1 & P1-2):
+        //  - STRICTLY 0 session/new or thread/start fallbacks
+        //  - Every prompt/turn strictly executed in `sessionMode === "resume"` with exact original ID
+        //  - Turn 2 immediately read genuine `agent-memory/MEMORY.md` (`memV2`, NOT stale `v1`)!
         //  - Legacy workspace files survived untouched across upgrade & restarts
         const agyViewDir = agyViewAfterT2!.workspacePath;
         const codexViewDir = codexViewAfterT2!.workspacePath;
@@ -2019,11 +2227,20 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           true,
         );
         expect(agyRecords.some((r) => r.method === "session/new")).toBe(false);
-        const agyTurn2Rec = agyRecords.find(
-          (r) => r.method === "session/prompt" && r.turnToken === "t2_agy",
+        const agyPromptRecs = agyRecords.filter(
+          (r) => r.method === "session/prompt",
         );
-        expect(agyTurn2Rec?.playgroundSummaryContent).toContain(
-          "TURN2_FRESH_SUMMARY_V2",
+        expect(agyPromptRecs).toHaveLength(3);
+        for (const rec of agyPromptRecs) {
+          expect(rec.sessionMode).toBe("resume");
+          expect(rec.sessionId).toBe(agySessionId);
+        }
+        const agyTurn2Rec = agyPromptRecs.find((r) => r.turnToken === "t2_agy");
+        expect(agyTurn2Rec?.agentMemoryContent).toContain(
+          "TURN2_FRESH_MEMORY_V2",
+        );
+        expect(agyTurn2Rec?.agentMemoryContent).not.toContain(
+          "TURN1_INITIAL_MEMORY_V1",
         );
         expect(agyTurn2Rec?.runtimeHomeHistory).toContain("TURN1_FACT_AGY");
         expect(
@@ -2031,11 +2248,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
             path.join(agyRuntimeHome, "gemini"),
           ),
         ).toBe(true);
-        const agyTurn3Rec = agyRecords.find(
-          (r) => r.method === "session/prompt" && r.turnToken === "t3_agy",
-        );
+        const agyTurn3Rec = agyPromptRecs.find((r) => r.turnToken === "t3_agy");
         expect(agyTurn3Rec?.agentMemoryContent).toContain(
-          "TURN2_FRESH_MEMORY_V2",
+          "TURN3_POST_RESTART_MEMORY_V3",
         );
 
         expect(codexRecords.some((r) => r.method === "thread/resume")).toBe(
@@ -2044,19 +2259,30 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(codexRecords.some((r) => r.method === "thread/start")).toBe(
           false,
         );
-        const codexTurn2Rec = codexRecords.find(
-          (r) => r.method === "turn/start" && r.turnToken === "t2_codex",
+        const codexTurnRecs = codexRecords.filter(
+          (r) => r.method === "turn/start",
         );
-        expect(codexTurn2Rec?.playgroundSummaryContent).toContain(
-          "TURN2_FRESH_SUMMARY_V2",
+        expect(codexTurnRecs).toHaveLength(3);
+        for (const rec of codexTurnRecs) {
+          expect(rec.sessionMode).toBe("resume");
+          expect(rec.sessionId).toBe(codexThreadId);
+        }
+        const codexTurn2Rec = codexTurnRecs.find(
+          (r) => r.turnToken === "t2_codex",
+        );
+        expect(codexTurn2Rec?.agentMemoryContent).toContain(
+          "TURN2_FRESH_MEMORY_V2",
+        );
+        expect(codexTurn2Rec?.agentMemoryContent).not.toContain(
+          "TURN1_INITIAL_MEMORY_V1",
         );
         expect(codexTurn2Rec?.runtimeHomeHistory).toContain("TURN1_FACT_CODEX");
         expect(codexTurn2Rec?.runtimeHomeDir).toBe(codexRuntimeHome);
-        const codexTurn3Rec = codexRecords.find(
-          (r) => r.method === "turn/start" && r.turnToken === "t3_codex",
+        const codexTurn3Rec = codexTurnRecs.find(
+          (r) => r.turnToken === "t3_codex",
         );
         expect(codexTurn3Rec?.agentMemoryContent).toContain(
-          "TURN2_FRESH_MEMORY_V2",
+          "TURN3_POST_RESTART_MEMORY_V3",
         );
 
         // Verify legacy pre-v0.12.0 files & Turn 1/2/3 markers remain preserved on disk.
@@ -2398,24 +2624,97 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           codexAgent.directRoomId,
           postCodexRun.replyMessageIds[0]!,
         );
+        expect(postAgyReply.body).toContain("mode=resume");
         expect(postAgyReply.body).toContain("token=s2_post_agy");
+        expect(postAgyReply.body).toContain(
+          `session=${agySessionBefore.threadId}`,
+        );
         expect(postAgyReply.body).toContain("S2_PRE_AGY");
+        expect(postCodexReply.body).toContain("mode=resume");
         expect(postCodexReply.body).toContain("token=s2_post_codex");
+        expect(postCodexReply.body).toContain(
+          `thread=${codexSessionBefore.threadId}`,
+        );
         expect(postCodexReply.body).toContain("S2_PRE_CODEX");
 
-        // Verify original sessions preserved and legacy Context Views adopted.
+        // Verify original sessions preserved (0 post-rotation rebuilds, P1-2)
+        // and legacy Context Views adopted.
         expect((await stack.getPersistedSession(agyContextKey)).threadId).toBe(
           agySessionBefore.threadId,
         );
         expect(
           (await stack.getPersistedSession(codexContextKey)).threadId,
         ).toBe(codexSessionBefore.threadId);
-        expect(readContextViewDbRow(stateDir, agyContextKey)?.instanceId).toBe(
-          upgradedInstanceId,
+        const agyS2View = readContextViewDbRow(stateDir, agyContextKey);
+        const codexS2View = readContextViewDbRow(stateDir, codexContextKey);
+        expect(agyS2View?.instanceId).toBe(upgradedInstanceId);
+        expect(codexS2View?.instanceId).toBe(upgradedInstanceId);
+
+        const agyS2RuntimeHome = computeRuntimeHomeDir({
+          stateDir,
+          tenantId: stack.tenantId,
+          ownerActorId: stack.ownerActorId,
+          agentId: agyAgent.agentId,
+          executionContextKey: agyContextKey,
+          providerType: "antigravity",
+        });
+        const codexS2RuntimeHome = computeRuntimeHomeDir({
+          stateDir,
+          tenantId: stack.tenantId,
+          ownerActorId: stack.ownerActorId,
+          agentId: codexAgent.agentId,
+          executionContextKey: codexContextKey,
+          providerType: "codex",
+        });
+        const agyS2Records = readRuntimeRecords(
+          agyS2View!.workspacePath,
+          path.join(
+            agyS2RuntimeHome,
+            "gemini",
+            "antigravity-cli",
+            "brain",
+            "e2e-runtime-records.jsonl",
+          ),
+        );
+        const codexS2Records = readRuntimeRecords(
+          codexS2View!.workspacePath,
+          path.join(codexS2RuntimeHome, "e2e-runtime-records.jsonl"),
         );
         expect(
-          readContextViewDbRow(stateDir, codexContextKey)?.instanceId,
-        ).toBe(upgradedInstanceId);
+          agyS2Records.filter((r) => r.method === "session/new"),
+          `agyS2Records=${JSON.stringify(agyS2Records)}`,
+        ).toHaveLength(1);
+        expect(
+          agyS2Records.some(
+            (r) =>
+              r.method === "session/resume" &&
+              r.sessionId === agySessionBefore.threadId,
+          ),
+          `agyS2Records=${JSON.stringify(agyS2Records)}`,
+        ).toBe(true);
+        const agyPostRec = agyS2Records.find(
+          (r) => r.method === "session/prompt" && r.turnToken === "s2_post_agy",
+        );
+        expect(agyPostRec?.sessionMode).toBe("resume");
+        expect(agyPostRec?.sessionId).toBe(agySessionBefore.threadId);
+
+        expect(
+          codexS2Records.filter((r) => r.method === "thread/start"),
+          `codexS2Records=${JSON.stringify(codexS2Records)}`,
+        ).toHaveLength(1);
+        expect(
+          codexS2Records.some(
+            (r) =>
+              r.method === "thread/resume" &&
+              r.sessionId === codexSessionBefore.threadId,
+          ),
+        ).toBe(true);
+        const codexPostRec = codexS2Records.find(
+          (r) => r.method === "turn/start" && r.turnToken === "s2_post_codex",
+        );
+        expect(codexPostRec?.sessionMode).toBe("resume");
+        expect(codexPostRec?.sessionId).toBe(codexSessionBefore.threadId);
+
         expect(daemon2.getStderr()).not.toContain("CONTEXT_VIEW_FAILED");
         expect(daemon2.getStderr()).not.toContain("context_conflict");
 
@@ -2779,22 +3078,59 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           stack.getMessageViaApi(roomBId, roomBRun1.replyMessageIds[0]!),
         ]);
 
+      expect(legacyReply2.body).toContain("mode=resume");
       expect(legacyReply2.body).toContain(`session=${legacySessionId}`);
       expect(legacyReply2.body).toContain("S3A_LEGACY_RH_FACT");
       expect(legacyReply2.body).toContain("S3A_LEG_T1");
       expect(legacyReply2.body).toContain("S3A_LEGACY_UNBOUND_FILE_INTACT");
 
+      expect(roomAReply2.body).toContain("mode=resume");
       expect(roomAReply2.body).toContain(
         `session=${roomASessionBeforeSwitch.threadId}`,
       );
       expect(roomAReply2.body).toContain("S3A_ROOMA_T1");
 
+      expect(defReply2.body).toContain("mode=resume");
       expect(defReply2.body).toContain(
         `session=${defSessionBeforeSwitch.threadId}`,
       );
       expect(defReply2.body).toContain("S3A_DEF_T1");
 
       expect(roomBReply1.body).toContain("token=s3a_roomB1");
+
+      // Strict P1-2 runtime record assertions: 0 post-upgrade / post-switch session rebuilds!
+      const legacyS3Records = readRuntimeRecords(
+        readContextViewDbRow(stateDir, legacyCtxKey)!.workspacePath,
+      );
+      expect(legacyS3Records.some((r) => r.method === "session/new")).toBe(
+        false,
+      );
+      for (const rec of legacyS3Records.filter(
+        (r) => r.method === "session/prompt",
+      )) {
+        expect(rec.sessionMode).toBe("resume");
+        expect(rec.sessionId).toBe(legacySessionId);
+      }
+
+      const roomAS3Records = readRuntimeRecords(customFolderA);
+      expect(
+        roomAS3Records.filter((r) => r.method === "session/new"),
+      ).toHaveLength(1);
+      const roomATurn2Rec = roomAS3Records.find(
+        (r) => r.method === "session/prompt" && r.turnToken === "s3a_roomA2",
+      );
+      expect(roomATurn2Rec?.sessionMode).toBe("resume");
+      expect(roomATurn2Rec?.sessionId).toBe(roomASessionBeforeSwitch.threadId);
+
+      const defS3Records = readRuntimeRecords(defBinding!.visibleFolder);
+      expect(
+        defS3Records.filter((r) => r.method === "session/new"),
+      ).toHaveLength(1);
+      const defTurn2Rec = defS3Records.find(
+        (r) => r.method === "session/prompt" && r.turnToken === "s3a_def2",
+      );
+      expect(defTurn2Rec?.sessionMode).toBe("resume");
+      expect(defTurn2Rec?.sessionId).toBe(defSessionBeforeSwitch.threadId);
 
       // Verify persisted sessions in PostgreSQL kept exact original IDs!
       expect((await stack.getPersistedSession(legacyCtxKey)).threadId).toBe(
@@ -3014,12 +3350,13 @@ describe.skipIf(!runGoLocalDaemonE2E)(
     }, 120_000);
 
     // =========================================================================
-    // Scenario 4 (P1-4, anti-regression #1999): Heterogeneous Runtime
+    // Scenario 4 (P1-4 & P2-1, anti-regression #1999): Heterogeneous Runtime
     // coexistence & isolation with FAIL-CLOSED probe gate, ZERO 400ms magic
-    // sleep, and >=2 queued Antigravity messages delivered in strict FIFO order
-    // (exactly once each) once the delayed Runtime becomes ready.
+    // sleep, >=2 pre-readiness queued Antigravity messages AND strict separate
+    // batched delivery order (Batch 1 -> Batch 2 -> Batch 3, 3 distinct runs
+    // and 3 distinct persisted Room messages in monotonic room_seq order).
     // =========================================================================
-    it("Scenario 4 (#1999): isolates ready Codex from gated Antigravity and delivers >=2 queued Antigravity messages in strict FIFO order once ready", async () => {
+    it("Scenario 4 (#1999): isolates ready Codex from gated Antigravity and delivers queued and batched Antigravity replies in strict 1 -> 2 -> 3 FIFO order", async () => {
       const root = await makeTempDir("linger-upgrade-s4-");
       const stateDir = path.join(root, "state");
       const homeDir = path.join(root, "home");
@@ -3029,6 +3366,8 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       const probeGateFile = path.join(root, "release-antigravity-probe.gate");
       const turn1StartedFileName = "s4-turn1-started.flag";
       const turn1ReleaseFile = path.join(root, "s4-turn1-release.flag");
+      const turn2StartedFileName = "s4-turn2-started.flag";
+      const turn2ReleaseFile = path.join(root, "s4-turn2-release.flag");
 
       const fakeCodexPath = path.join(root, "fake-codex-ready");
       const fakeAgyUngatedPath = path.join(root, "fake-agy-ungated");
@@ -3051,12 +3390,20 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           probeGateFile,
           probeGateTimeoutMs: 45_000,
           requireSeededRuntimeHome: true,
-          turnHold: {
-            matchToken: "s4_fifo_1",
-            startedFileName: turn1StartedFileName,
-            releaseFile: turn1ReleaseFile,
-            timeoutMs: 30_000,
-          },
+          turnHolds: [
+            {
+              matchToken: "s4_fifo_1",
+              startedFileName: turn1StartedFileName,
+              releaseFile: turn1ReleaseFile,
+              timeoutMs: 30_000,
+            },
+            {
+              matchToken: "s4_batch_2",
+              startedFileName: turn2StartedFileName,
+              releaseFile: turn2ReleaseFile,
+              timeoutMs: 30_000,
+            },
+          ],
         }),
         { mode: 0o700 },
       );
@@ -3334,24 +3681,57 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         30_000,
       );
 
-      // Enqueue a 3rd follow-up message while Run 1 is actively running to prove
-      // Run 2 queues behind Run 1 and executes strictly AFTER Run 1 in FIFO order!
-      const agyMsg3 = await stack.postHumanRoomMessage({
+      // Enqueue Batch 2 (`s4_batch_2`) while Batch 1 (`s4_fifo_1`, `s4_fifo_2`)
+      // is actively executing, then release Batch 1 -> wait for Batch 2 to start
+      // and hold -> enqueue Batch 3 (`s4_batch_3`) -> release Batch 2!
+      // This proves BOTH pre-readiness multi-message queuing AND strict separate
+      // batched delivery order `Batch 1 -> Batch 2 -> Batch 3` (P2-1) with ZERO
+      // reordering or coalesced hiding between Batch 2 and Batch 3!
+      const agyMsgBatch2 = await stack.postHumanRoomMessage({
         roomId: agyRoomId,
-        text: "TURN_TOKEN=s4_fifo_3 Third queued Antigravity message behind active Run 1",
+        text: "TURN_TOKEN=s4_batch_2 RECORD_FACT=S4_BATCH_2_DONE Separate Batch 2 queued behind active Batch 1",
       });
       await waitUntil(async () => {
         const inputs = await stack.inspectInputsForSourceMessages({
           contextKey: agyCtxKey,
-          sourceMessageIds: [agyMsg3.messageId],
+          sourceMessageIds: [agyMsgBatch2.messageId],
         });
         return inputs.length === 1;
-      }, "s4_fifo_3 persisted in agent_runtime_inputs while Run 1 is active");
+      }, "s4_batch_2 persisted in agent_runtime_inputs while Batch 1 is active");
 
-      // Release Run 1 and wait for ALL queued messages to finish!
+      // Release Batch 1 and deterministically wait for Batch 2 to enter its hold!
       await writeFile(turn1ReleaseFile, "go\n", { mode: 0o600 });
+      await waitUntil(
+        () => {
+          const row = readContextViewDbRow(stateDir, agyCtxKey);
+          return Boolean(
+            row &&
+            existsSync(
+              path.join(row.workspacePath, "playground", turn2StartedFileName),
+            ),
+          );
+        },
+        "Antigravity Batch 2 started executing after Batch 1 finished",
+        30_000,
+      );
 
-      const [agyRun1, agyRun2, agyRun3] = await Promise.all([
+      // Enqueue Batch 3 (`s4_batch_3`) while Batch 2 is actively held!
+      const agyMsgBatch3 = await stack.postHumanRoomMessage({
+        roomId: agyRoomId,
+        text: "TURN_TOKEN=s4_batch_3 Separate Batch 3 queued behind active Batch 2",
+      });
+      await waitUntil(async () => {
+        const inputs = await stack.inspectInputsForSourceMessages({
+          contextKey: agyCtxKey,
+          sourceMessageIds: [agyMsgBatch3.messageId],
+        });
+        return inputs.length === 1;
+      }, "s4_batch_3 persisted in agent_runtime_inputs while Batch 2 is active");
+
+      // Release Batch 2 and wait for ALL batches (1, 2, 3) to complete!
+      await writeFile(turn2ReleaseFile, "go\n", { mode: 0o600 });
+
+      const [agyRun1, agyRun2, agyRunBatch2, agyRunBatch3] = await Promise.all([
         stack.waitForRunForSourceMessage({
           contextKey: agyCtxKey,
           sourceMessageId: agyMsg1.messageId,
@@ -3366,7 +3746,13 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         }),
         stack.waitForRunForSourceMessage({
           contextKey: agyCtxKey,
-          sourceMessageId: agyMsg3.messageId,
+          sourceMessageId: agyMsgBatch2.messageId,
+          timeoutMs: 45_000,
+          daemonStderr: daemon.getStderr,
+        }),
+        stack.waitForRunForSourceMessage({
+          contextKey: agyCtxKey,
+          sourceMessageId: agyMsgBatch3.messageId,
           timeoutMs: 45_000,
           daemonStderr: daemon.getStderr,
         }),
@@ -3377,19 +3763,35 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       expect(agyRun2.status, JSON.stringify(agyRun2.terminal)).toBe(
         "succeeded",
       );
-      expect(agyRun3.status, JSON.stringify(agyRun3.terminal)).toBe(
+      expect(agyRunBatch2.status, JSON.stringify(agyRunBatch2.terminal)).toBe(
+        "succeeded",
+      );
+      expect(agyRunBatch3.status, JSON.stringify(agyRunBatch3.terminal)).toBe(
         "succeeded",
       );
       expect(agyRun1.replyMessageIds).toHaveLength(1);
       expect(agyRun2.replyMessageIds).toHaveLength(1);
-      expect(agyRun3.replyMessageIds).toHaveLength(1);
-      // Run 3 MUST be a distinct run & reply message delivered strictly AFTER Run 1/2!
-      expect(agyRun3.runId).not.toBe(agyRun1.runId);
-      expect(agyRun3.replyMessageIds[0]).not.toBe(agyRun1.replyMessageIds[0]);
+      expect(agyRunBatch2.replyMessageIds).toHaveLength(1);
+      expect(agyRunBatch3.replyMessageIds).toHaveLength(1);
 
-      const [agyReply1, agyReply3] = await Promise.all([
+      // Strictly assert 3 pairwise distinct runs & 3 pairwise distinct reply
+      // messages across Batch 1 -> Batch 2 -> Batch 3 (P2-1: 2 -> 3 cannot be
+      // reordered or merged)!
+      expect(agyRunBatch2.runId).not.toBe(agyRun1.runId);
+      expect(agyRunBatch2.runId).not.toBe(agyRun2.runId);
+      expect(agyRunBatch3.runId).not.toBe(agyRun1.runId);
+      expect(agyRunBatch3.runId).not.toBe(agyRunBatch2.runId);
+      expect(agyRunBatch2.replyMessageIds[0]).not.toBe(
+        agyRun1.replyMessageIds[0],
+      );
+      expect(agyRunBatch3.replyMessageIds[0]).not.toBe(
+        agyRunBatch2.replyMessageIds[0],
+      );
+
+      const [agyReply1, agyReplyBatch2, agyReplyBatch3] = await Promise.all([
         stack.getMessageViaApi(agyRoomId, agyRun1.replyMessageIds[0]!),
-        stack.getMessageViaApi(agyRoomId, agyRun3.replyMessageIds[0]!),
+        stack.getMessageViaApi(agyRoomId, agyRunBatch2.replyMessageIds[0]!),
+        stack.getMessageViaApi(agyRoomId, agyRunBatch3.replyMessageIds[0]!),
       ]);
       // Pre-readiness queued messages s4_fifo_1 & s4_fifo_2 both delivered in exact FIFO order!
       if (agyRun1.runId === agyRun2.runId) {
@@ -3403,41 +3805,81 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(agyReply2.body).toContain("token=s4_fifo_2");
         expect(agyReply2.room_seq!).toBeGreaterThan(agyReply1.room_seq!);
       }
+      expect(agyReply1.body).toContain("mode=resume");
       expect(agyReply1.body).toContain(`session=${agySessionId}`);
-      expect(agyReply3.body).toContain("token=s4_fifo_3");
-      expect(agyReply3.body).toContain(`session=${agySessionId}`);
-      // Run 3 must observe BOTH Run 1 facts recorded in runtime-homes — proving strict FIFO!
-      expect(agyReply3.body).toContain("S4_FIFO_1_DONE");
-      expect(agyReply3.body).toContain("S4_FIFO_2_DONE");
 
-      // Verify strict monotonic room_seq and timeline order in real TeamHub!
-      expect(agyReply3.room_seq!).toBeGreaterThan(agyReply1.room_seq!);
+      // Batch 2 MUST run strictly after Batch 1 (observing S4_FIFO_1_DONE & S4_FIFO_2_DONE)
+      // and BEFORE Batch 3 (not yet having S4_BATCH_2_DONE in historyBefore).
+      expect(agyReplyBatch2.body).toContain("mode=resume");
+      expect(agyReplyBatch2.body).toContain("token=s4_batch_2");
+      expect(agyReplyBatch2.body).toContain(`session=${agySessionId}`);
+      expect(agyReplyBatch2.body).toContain("S4_FIFO_1_DONE");
+      expect(agyReplyBatch2.body).toContain("S4_FIFO_2_DONE");
+      expect(agyReplyBatch2.body).not.toContain("S4_BATCH_2_DONE");
+
+      // Batch 3 MUST run strictly after Batch 2 (observing S4_FIFO_1_DONE, S4_FIFO_2_DONE,
+      // AND S4_BATCH_2_DONE from native runtime-homes)!
+      expect(agyReplyBatch3.body).toContain("mode=resume");
+      expect(agyReplyBatch3.body).toContain("token=s4_batch_3");
+      expect(agyReplyBatch3.body).toContain(`session=${agySessionId}`);
+      expect(agyReplyBatch3.body).toContain("S4_FIFO_1_DONE");
+      expect(agyReplyBatch3.body).toContain("S4_FIFO_2_DONE");
+      expect(agyReplyBatch3.body).toContain("S4_BATCH_2_DONE");
+
+      // Verify strict monotonic room_seq and timeline order `1 < 2 < 3` in real TeamHub!
+      expect(agyReplyBatch2.room_seq!).toBeGreaterThan(agyReply1.room_seq!);
+      expect(agyReplyBatch3.room_seq!).toBeGreaterThan(
+        agyReplyBatch2.room_seq!,
+      );
       const timeline = await stack.listRoomMessagesViaApi(agyRoomId);
       const idx1 = timeline.findIndex(
         (m) => m.id === agyRun1.replyMessageIds[0],
       );
+      const idx2 = timeline.findIndex(
+        (m) => m.id === agyRunBatch2.replyMessageIds[0],
+      );
       const idx3 = timeline.findIndex(
-        (m) => m.id === agyRun3.replyMessageIds[0],
+        (m) => m.id === agyRunBatch3.replyMessageIds[0],
       );
       expect(idx1).toBeGreaterThanOrEqual(0);
-      expect(idx3).toBeGreaterThan(idx1);
+      expect(idx2).toBeGreaterThan(idx1);
+      expect(idx3).toBeGreaterThan(idx2);
 
-      // Verify exact flattened FIFO token order across runtime execution records + zero session/new!
+      // Verify exact flattened FIFO token order across runtime execution records,
+      // 0 session/new / thread/start rebuilds, and strict sessionMode === "resume" (P1-2)!
       const agyViewDir = readContextViewDbRow(
         stateDir,
         agyCtxKey,
       )!.workspacePath;
-      const agyPromptTokenSequence = readRuntimeRecords(agyViewDir)
-        .filter((r) => r.method === "session/prompt")
-        .flatMap((r) => r.turnTokens ?? (r.turnToken ? [r.turnToken] : []));
+      const agyRecords = readRuntimeRecords(agyViewDir);
+      const agyPromptRecs = agyRecords.filter(
+        (r) => r.method === "session/prompt",
+      );
+      const agyPromptTokenSequence = agyPromptRecs.flatMap(
+        (r) => r.turnTokens ?? (r.turnToken ? [r.turnToken] : []),
+      );
       expect(agyPromptTokenSequence).toEqual([
         "s4_fifo_1",
         "s4_fifo_2",
-        "s4_fifo_3",
+        "s4_batch_2",
+        "s4_batch_3",
       ]);
-      expect(
-        readRuntimeRecords(agyViewDir).some((r) => r.method === "session/new"),
-      ).toBe(false);
+      expect(agyRecords.some((r) => r.method === "session/new")).toBe(false);
+      for (const rec of agyPromptRecs) {
+        expect(rec.sessionMode).toBe("resume");
+        expect(rec.sessionId).toBe(agySessionId);
+      }
+
+      const codexViewDir = readContextViewDbRow(
+        stateDir,
+        codexCtxKey,
+      )!.workspacePath;
+      const codexRecords = readRuntimeRecords(codexViewDir);
+      expect(codexRecords.some((r) => r.method === "thread/start")).toBe(false);
+      for (const rec of codexRecords.filter((r) => r.method === "turn/start")) {
+        expect(rec.sessionMode).toBe("resume");
+        expect(rec.sessionId).toBe(codexThreadId);
+      }
 
       const dExit = await daemon.stopGracefully();
       expect(dExit.exitCode).toBe(0);

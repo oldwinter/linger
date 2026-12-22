@@ -307,23 +307,34 @@ export function sanitizeText(value, homeDir = os.homedir(), tmpRoot = "") {
     "<isolated-tmp>",
   );
   // Redact Linger, OAuth, JWT, cloud, VCS, Slack, and generic secret formats.
-  out = out.replace(/th_(?:agent|run)_[A-Za-z0-9_.-]+/g, "<redacted-token>");
-  out = out.replace(/sr1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "<redacted-sr1>");
+  // Use `(?<![A-Za-z0-9])` instead of `\b` so underscore-prefixed keys such as
+  // `token_AIza...` or `key_ghp_...` are also scrubbed cleanly.
   out = out.replace(
-    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    /(?<![A-Za-z0-9])th_(?:agent|run)_[A-Za-z0-9_.-]+/g,
+    "<redacted-token>",
+  );
+  out = out.replace(
+    /(?<![A-Za-z0-9])sr1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+    "<redacted-sr1>",
+  );
+  out = out.replace(
+    /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     "<redacted-jwt>",
   );
-  out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "<redacted-api-key>");
   out = out.replace(
-    /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b/g,
+    /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}\b/g,
+    "<redacted-api-key>",
+  );
+  out = out.replace(
+    /(?<![A-Za-z0-9])(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b/g,
     "<redacted-gh-token>",
   );
   out = out.replace(
-    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}\b/g,
     "<redacted-slack-token>",
   );
   out = out.replace(
-    /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g,
+    /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g,
     "<redacted-api-key>",
   );
   out = out.replace(
@@ -351,19 +362,116 @@ export function sanitizeText(value, homeDir = os.homedir(), tmpRoot = "") {
 }
 
 export function sanitizeReport(report, homeDir = os.homedir(), tmpRoot = "") {
+  const seen = new WeakSet();
   const scrub = (node) => {
     if (typeof node === "string") return sanitizeText(node, homeDir, tmpRoot);
+    if (node instanceof Error) {
+      const next = {
+        name: sanitizeText(node.name, homeDir, tmpRoot),
+        message: sanitizeText(node.message, homeDir, tmpRoot),
+        ...(node.stack
+          ? { stack: sanitizeText(node.stack, homeDir, tmpRoot) }
+          : {}),
+      };
+      for (const [k, v] of Object.entries(node)) {
+        next[sanitizeText(k, homeDir, tmpRoot)] = scrub(v);
+      }
+      return next;
+    }
     if (Array.isArray(node)) return node.map(scrub);
     if (node && typeof node === "object") {
+      if (seen.has(node)) return "<circular>";
+      seen.add(node);
       const next = {};
       for (const [k, v] of Object.entries(node)) {
-        next[k] = scrub(v);
+        const cleanKey = sanitizeText(k, homeDir, tmpRoot);
+        next[cleanKey] = scrub(v);
       }
       return next;
     }
     return node;
   };
   return scrub(report);
+}
+
+const RESIDUAL_SECRET_PATTERNS = [
+  {
+    label: "Linger token",
+    pattern: /(?<![A-Za-z0-9])th_(?:agent|run)_[A-Za-z0-9_.-]+/,
+  },
+  {
+    label: "Linger sr1 token",
+    pattern: /(?<![A-Za-z0-9])sr1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
+  },
+  {
+    label: "JWT",
+    pattern:
+      /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  },
+  {
+    label: "Google API key",
+    pattern: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}\b/,
+  },
+  {
+    label: "GitHub token",
+    pattern: /(?<![A-Za-z0-9])(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}\b/,
+  },
+  {
+    label: "Slack token",
+    pattern: /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  },
+  {
+    label: "API key sk-*",
+    pattern:
+      /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/,
+  },
+  {
+    label: "Postgres password URI",
+    pattern: /postgres(?:ql)?:\/\/[^:\s/@]+:(?!<redacted>)[^@\s/]+@/i,
+  },
+  {
+    label: "macOS per-user temp path",
+    pattern: /(?:\/private)?\/var\/folders\/[^\s"'<>)\]]+/,
+  },
+];
+
+export function assertNoSensitiveResidue(
+  serializedJson,
+  homeDir = os.homedir(),
+  tmpRoot = "",
+) {
+  for (const alias of collectPathAliases(homeDir)) {
+    if (serializedJson.includes(alias)) {
+      throw new Error(
+        "Redaction audit failed: raw user home directory alias survived serialization",
+      );
+    }
+  }
+  for (const alias of collectPathAliases(tmpRoot)) {
+    if (serializedJson.includes(alias)) {
+      throw new Error(
+        "Redaction audit failed: raw temporary root alias survived serialization",
+      );
+    }
+  }
+  for (const check of RESIDUAL_SECRET_PATTERNS) {
+    if (check.pattern.test(serializedJson)) {
+      throw new Error(
+        `Redaction audit failed: unsanitized ${check.label} survived serialization`,
+      );
+    }
+  }
+}
+
+export function serializeSanitizedReport(
+  report,
+  homeDir = os.homedir(),
+  tmpRoot = "",
+) {
+  const scrubbed = sanitizeReport(report, homeDir, tmpRoot);
+  const json = `${JSON.stringify(scrubbed, null, 2)}\n`;
+  assertNoSensitiveResidue(json, homeDir, tmpRoot);
+  return { report: scrubbed, json };
 }
 
 function isExecutableFile(filePath) {
@@ -398,6 +506,17 @@ function findExecutable(explicitPath, envVar, candidates) {
   return "";
 }
 
+function pickWhitelistedEnv(baseEnv, allowedKeys) {
+  const out = {};
+  for (const key of allowedKeys) {
+    const value = baseEnv?.[key];
+    if (typeof value === "string" && value.length > 0) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
 export function buildMinimalProbeEnv(probeHome, extraPathDir = "") {
   const pathEntries = [
     extraPathDir,
@@ -414,6 +533,108 @@ export function buildMinimalProbeEnv(probeHome, extraPathDir = "") {
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
     NO_COLOR: "1",
+  };
+}
+
+export function buildMinimalGoBuildEnv(buildTmpDir, baseEnv = process.env) {
+  const env = {
+    ...pickWhitelistedEnv(baseEnv, [
+      "HOME",
+      "PATH",
+      "GOPATH",
+      "GOMODCACHE",
+      "GOCACHE",
+      "GOTOOLCHAIN",
+      "GOPROXY",
+      "GONOSUMDB",
+      "GOSUMDB",
+      "GOPRIVATE",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "no_proxy",
+    ]),
+    TMPDIR: buildTmpDir,
+    CGO_ENABLED: "0",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+  };
+  const goModPath = path.join(repoRoot, "apps/teamhub/go.mod");
+  if (
+    (!env.GOTOOLCHAIN || env.GOTOOLCHAIN === "auto") &&
+    existsSync(goModPath)
+  ) {
+    const match = /^toolchain\s+(\S+)/m.exec(readFileSync(goModPath, "utf8"));
+    if (match?.[1]) {
+      env.GOTOOLCHAIN = match[1];
+    }
+  }
+  return env;
+}
+
+export function buildMinimalNodeBuildEnv(buildTmpDir, baseEnv = process.env) {
+  return {
+    ...pickWhitelistedEnv(baseEnv, ["HOME", "PATH", "NODE_OPTIONS"]),
+    TMPDIR: buildTmpDir,
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    NO_COLOR: "1",
+  };
+}
+
+export function buildMinimalLiveRunnerEnv({
+  isolatedHome,
+  tmpRoot,
+  binaries,
+  eligibleRuntimes = [],
+  baseEnv = process.env,
+}) {
+  const allowedBase = [
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "NODE_OPTIONS",
+    "RUNNER_TEMP",
+    "LINGER_P0_PG_BIN",
+    "LINGER_P0_POSTGRES_ADMIN_URL",
+    "E2E_REAL_PG_BIN",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+  ];
+  if (eligibleRuntimes.includes("codex")) {
+    allowedBase.push("OPENAI_API_KEY");
+  }
+  if (eligibleRuntimes.includes("antigravity")) {
+    allowedBase.push("GEMINI_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE");
+  }
+  return {
+    ...pickWhitelistedEnv(baseEnv, allowedBase),
+    HOME: isolatedHome,
+    TMPDIR: tmpRoot,
+    RUNNER_TEMP:
+      (baseEnv?.RUNNER_TEMP ?? "").trim() ||
+      path.dirname(path.resolve(tmpRoot)),
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    NO_COLOR: "1",
+    ...(eligibleRuntimes.includes("antigravity")
+      ? { AGY_CLI_DISABLE_AUTO_UPDATE: "1" }
+      : {}),
+    LINGER_P0_DAEMON_BINARY: binaries.daemonBin,
+    LINGER_P0_TEAMHUB_CLI_DIR: binaries.cliDir,
+    LINGER_P0_TEAMHUB_BINARY: binaries.teamhubBin,
+    LINGER_P0_TEAMHUB_MIGRATE_BINARY: binaries.migrateBin,
+    LINGER_P0_TEAMHUB_ACCOUNT_BINARY: binaries.accountBin,
   };
 }
 
@@ -531,7 +752,7 @@ function isPidAlive(pid) {
   }
 }
 
-function terminateChildGroupSync(pid) {
+function terminateChildGroupSync(pid, graceMs = 5_000) {
   const sendSignal = (sig) => {
     if (process.platform !== "win32") {
       try {
@@ -548,41 +769,52 @@ function terminateChildGroupSync(pid) {
     }
   };
   sendSignal("SIGTERM");
-  const deadline = Date.now() + 1_500;
+  const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return;
     sleepSync(50);
   }
   sendSignal("SIGKILL");
-  const killDeadline = Date.now() + 500;
+  const killDeadline = Date.now() + 1_500;
   while (Date.now() < killDeadline && isPidAlive(pid)) {
     sleepSync(25);
   }
 }
 
-function buildGoEnv() {
-  const env = { ...process.env, CGO_ENABLED: "0" };
-  if (env.GOROOT) {
-    const check = spawnSync("go", ["env", "GOROOT"], {
-      env: { ...env, GOROOT: undefined },
-      encoding: "utf8",
-    });
-    const actual = (check.stdout ?? "").trim();
-    if (check.status !== 0 || (actual && actual !== env.GOROOT)) {
-      delete env.GOROOT;
+/**
+ * Defense-in-depth cleanup: locates any `postmaster.pid` remaining under a
+ * temporary root, terminates its `postgres` process (waiting until confirmed
+ * dead), and lets the caller safely delete the entire directory tree.
+ */
+function stopResidualPostgresUnderRootSync(rootDir) {
+  const visit = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
     }
-  }
-  const goModPath = path.join(repoRoot, "apps/teamhub/go.mod");
-  if (
-    (!env.GOTOOLCHAIN || env.GOTOOLCHAIN === "auto") &&
-    existsSync(goModPath)
-  ) {
-    const match = /^toolchain\s+(\S+)/m.exec(readFileSync(goModPath, "utf8"));
-    if (match?.[1]) {
-      env.GOTOOLCHAIN = match[1];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile() && entry.name === "postmaster.pid") {
+        try {
+          const firstLine = readFileSync(full, "utf8")
+            .split(/\r?\n/)[0]
+            ?.trim();
+          const pid = Number.parseInt(firstLine ?? "", 10);
+          if (Number.isInteger(pid) && pid > 1 && isPidAlive(pid)) {
+            terminateChildGroupSync(pid, 3_000);
+          }
+        } catch {
+          // Best-effort defense-in-depth.
+        }
+      }
     }
-  }
-  return env;
+  };
+  visit(rootDir);
 }
 
 function spawnTrackedAsync(command, args, spawnOptions, tracker) {
@@ -622,7 +854,8 @@ async function ensureBinaries(options, tmpRoot, homeDir, tracker) {
   assertIsolatedPath(buildDir, tmpRoot, homeDir);
   mkdirSync(buildDir, { recursive: true, mode: 0o700 });
 
-  const goEnv = buildGoEnv();
+  const goEnv = buildMinimalGoBuildEnv(buildDir, process.env);
+  const nodeBuildEnv = buildMinimalNodeBuildEnv(buildDir, process.env);
   const tasks = [];
 
   let daemonBin = (
@@ -680,7 +913,7 @@ async function ensureBinaries(options, tmpRoot, homeDir, tracker) {
           "--outdir",
           cliDir,
         ],
-        { cwd: repoRoot },
+        { cwd: repoRoot, env: nodeBuildEnv },
         tracker,
       ).then((res) => {
         if (res.code !== 0) {
@@ -745,11 +978,39 @@ async function ensureBinaries(options, tmpRoot, homeDir, tracker) {
   return { daemonBin, cliDir, teamhubBin, migrateBin, accountBin };
 }
 
-async function runLiveRunner(specFile, binaries, tracker) {
+async function runLiveRunner(
+  specFile,
+  binaries,
+  isolatedHome,
+  tmpRoot,
+  eligibleRuntimes,
+  tracker,
+) {
+  const nodeServicesDir = path.join(repoRoot, "apps/node-services");
   const runnerScript = path.join(
-    repoRoot,
-    "apps/node-services/tests/agent/runner-gateway/upgrade-resume-live-runner.ts",
+    nodeServicesDir,
+    "tests/agent/runner-gateway/upgrade-resume-live-runner.ts",
   );
+  const localTsxBin = path.join(
+    nodeServicesDir,
+    "node_modules/.bin",
+    process.platform === "win32" ? "tsx.cmd" : "tsx",
+  );
+  const env = buildMinimalLiveRunnerEnv({
+    isolatedHome,
+    tmpRoot,
+    binaries,
+    eligibleRuntimes,
+    baseEnv: process.env,
+  });
+  if (existsSync(localTsxBin)) {
+    return spawnTrackedAsync(
+      localTsxBin,
+      [runnerScript, specFile],
+      { cwd: nodeServicesDir, env },
+      tracker,
+    );
+  }
   return spawnTrackedAsync(
     "pnpm",
     [
@@ -760,17 +1021,7 @@ async function runLiveRunner(specFile, binaries, tracker) {
       runnerScript,
       specFile,
     ],
-    {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        LINGER_P0_DAEMON_BINARY: binaries.daemonBin,
-        LINGER_P0_TEAMHUB_CLI_DIR: binaries.cliDir,
-        LINGER_P0_TEAMHUB_BINARY: binaries.teamhubBin,
-        LINGER_P0_TEAMHUB_MIGRATE_BINARY: binaries.migrateBin,
-        LINGER_P0_TEAMHUB_ACCOUNT_BINARY: binaries.accountBin,
-      },
-    },
+    { cwd: repoRoot, env },
     tracker,
   );
 }
@@ -835,6 +1086,7 @@ export async function main(argv = process.argv.slice(2)) {
     tracker.childPids.clear();
     for (const dir of [...tracker.tmpRoots]) {
       try {
+        stopResidualPostgresUnderRootSync(dir);
         makeWritableTreeSync(dir);
         rmSync(dir, { recursive: true, force: true });
       } catch {
@@ -891,7 +1143,7 @@ export async function main(argv = process.argv.slice(2)) {
     );
 
     if (options.dryRun) {
-      const report = sanitizeReport(
+      const { report, json } = serializeSanitizedReport(
         {
           schema_version: "1",
           mode: "dry_run",
@@ -912,14 +1164,13 @@ export async function main(argv = process.argv.slice(2)) {
         homeDir,
         probeHome,
       );
-      const json = `${JSON.stringify(report, null, 2)}\n`;
       writeReportFile(options.reportPath, json, homeDir);
       process.stdout.write(json);
       return report.ok ? 0 : 1;
     }
 
     if (options.requireAll && missingRequired.length > 0) {
-      const report = sanitizeReport(
+      const { json } = serializeSanitizedReport(
         {
           schema_version: "1",
           mode: "live",
@@ -936,7 +1187,6 @@ export async function main(argv = process.argv.slice(2)) {
         homeDir,
         probeHome,
       );
-      const json = `${JSON.stringify(report, null, 2)}\n`;
       writeReportFile(options.reportPath, json, homeDir);
       process.stdout.write(json);
       return 1;
@@ -946,7 +1196,7 @@ export async function main(argv = process.argv.slice(2)) {
       (rt) => probes[rt].eligible_for_live,
     );
     if (eligibleRuntimes.length === 0) {
-      const report = sanitizeReport(
+      const { json } = serializeSanitizedReport(
         {
           schema_version: "1",
           mode: "live",
@@ -964,7 +1214,6 @@ export async function main(argv = process.argv.slice(2)) {
         homeDir,
         probeHome,
       );
-      const json = `${JSON.stringify(report, null, 2)}\n`;
       writeReportFile(options.reportPath, json, homeDir);
       process.stdout.write(json);
       return 0;
@@ -1007,7 +1256,14 @@ export async function main(argv = process.argv.slice(2)) {
       { mode: 0o600 },
     );
 
-    const execRes = await runLiveRunner(specFile, binaries, tracker);
+    const execRes = await runLiveRunner(
+      specFile,
+      binaries,
+      isolatedHome,
+      tmpRoot,
+      eligibleRuntimes,
+      tracker,
+    );
     let runnerResults = {};
     if (existsSync(resultFile)) {
       runnerResults = JSON.parse(readFileSync(resultFile, "utf8"));
@@ -1029,7 +1285,7 @@ export async function main(argv = process.argv.slice(2)) {
         (rt) => combinedRuntimes[rt]?.execution?.status === "passed",
       );
 
-    const report = sanitizeReport(
+    const { json } = serializeSanitizedReport(
       {
         schema_version: "1",
         mode: "live",
@@ -1053,7 +1309,6 @@ export async function main(argv = process.argv.slice(2)) {
       tmpRoot,
     );
 
-    const json = `${JSON.stringify(report, null, 2)}\n`;
     writeReportFile(options.reportPath, json, homeDir);
     process.stdout.write(json);
     return ok ? 0 : 1;
@@ -1066,6 +1321,7 @@ export async function main(argv = process.argv.slice(2)) {
     tracker.childPids.clear();
     for (const dir of [...tracker.tmpRoots]) {
       try {
+        stopResidualPostgresUnderRootSync(dir);
         makeWritableTreeSync(dir);
         rmSync(dir, { recursive: true, force: true });
       } catch {

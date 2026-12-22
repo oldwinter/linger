@@ -1262,6 +1262,8 @@ describe("Release workflow & packaging static gates", () => {
       .map((s) => s.run ?? "")
       .join("\n");
     expect(macRuns).toContain("go mod download");
+    expect(macRuns).toContain("is_usable_pg_bin");
+    expect(macRuns).toContain("falling back to SHA-256 pinned PostgreSQL");
     expect(macRuns).toContain("LINGER_P0_PG_BIN=");
     expect(macRuns).toContain("LINGER_P0_DAEMON_BINARY=");
     expect(macRuns).toContain("LINGER_P0_TEAMHUB_BINARY=");
@@ -1317,17 +1319,20 @@ describe("Release workflow & packaging static gates", () => {
       '"$P0_AGENT_RUNTIME_CHANGED" = true',
     );
 
-    // Regression: editing only scripts/ci/p0-agent-runtime-gate.sh MUST select p0-agent-runtime.
+    // Regression: editing only P0 gate scripts MUST select p0-agent-runtime.
     const workspace = readWorkspace(repoRoot);
-    const gateScriptOnlyPlan = planChecks(
-      ["scripts/ci/p0-agent-runtime-gate.sh"],
-      workspace,
-    );
-    expect(
-      gateScriptOnlyPlan.selected.some(
-        (entry) => entry.ci === "p0-agent-runtime",
-      ),
-    ).toBe(true);
+    for (const file of [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
+    ]) {
+      const gateScriptOnlyPlan = planChecks([file], workspace);
+      expect(
+        gateScriptOnlyPlan.selected.some(
+          (entry) => entry.ci === "p0-agent-runtime",
+        ),
+        `expected p0-agent-runtime gate for ${file}`,
+      ).toBe(true);
+    }
 
     for (const relWorkflow of [
       ".github/workflows/release.yml",

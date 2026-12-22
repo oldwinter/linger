@@ -47,28 +47,65 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          pg_fallback_version="17.4.0"
+          pg_fallback_root="$RUNNER_TEMP/p0-pg-$pg_fallback_version"
+          is_usable_pg_bin() {
+            local dir="$1"
+            if [ ! -x "$dir/initdb" ] || [ ! -x "$dir/pg_ctl" ] || [ ! -x "$dir/postgres" ]; then
+              return 1
+            fi
+            local ver_line major
+            ver_line="$("$dir/postgres" --version 2>/dev/null || true)"
+            major="$(printf '%s\n' "$ver_line" | sed -nE 's/.* ([0-9]+)(\.[0-9]+)?.*/\1/p' | head -n 1)"
+            if [ -n "$major" ] && [ "$major" -ge 15 ] 2>/dev/null; then
+              return 0
+            fi
+            return 1
+          }
           find_pg_bin() {
             for candidate in \
+              "$pg_fallback_root/bin" \
               /opt/homebrew/opt/postgresql@17/bin \
               /usr/local/opt/postgresql@17/bin \
               /opt/homebrew/opt/postgresql@16/bin \
               /usr/local/opt/postgresql@16/bin \
+              /opt/homebrew/opt/postgresql@15/bin \
+              /usr/local/opt/postgresql@15/bin \
+              /opt/homebrew/opt/postgresql/bin \
+              /usr/local/opt/postgresql/bin \
               /opt/homebrew/bin \
-              /usr/local/bin; do
-              if [ -x "$candidate/initdb" ] && [ -x "$candidate/pg_ctl" ] && [ -x "$candidate/postgres" ]; then
+              /usr/local/bin \
+              /Applications/Postgres.app/Contents/Versions/latest/bin \
+              /Library/PostgreSQL/17/bin \
+              /Library/PostgreSQL/16/bin \
+              /Library/PostgreSQL/15/bin; do
+              if is_usable_pg_bin "$candidate"; then
                 printf '%s\n' "$candidate"
                 return 0
               fi
             done
-            if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1 && command -v postgres >/dev/null 2>&1; then
-              dirname "$(command -v initdb)"
-              return 0
+            if command -v initdb >/dev/null 2>&1; then
+              local path_dir
+              path_dir="$(dirname "$(command -v initdb)")"
+              if is_usable_pg_bin "$path_dir"; then
+                printf '%s\n' "$path_dir"
+                return 0
+              fi
+            fi
+            if command -v brew >/dev/null 2>&1; then
+              for formula in postgresql@17 postgresql@16 postgresql@15 postgresql; do
+                local brew_prefix
+                brew_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+                if [ -n "$brew_prefix" ] && is_usable_pg_bin "$brew_prefix/bin"; then
+                  printf '%s\n' "$brew_prefix/bin"
+                  return 0
+                fi
+              done
             fi
             return 1
           }
           pg_bin="$(find_pg_bin || true)"
           if [ -z "$pg_bin" ]; then
-            pg_version="17.4.0"
             case "$(uname -m)" in
               arm64)
                 pg_artifact="embedded-postgres-binaries-darwin-arm64v8"
@@ -83,10 +120,9 @@ jobs:
                 exit 1
                 ;;
             esac
-            pg_root="$RUNNER_TEMP/p0-pg-$pg_version"
-            pg_jar="$RUNNER_TEMP/$pg_artifact-$pg_version.jar"
-            pg_url="https://repo1.maven.org/maven2/io/zonky/test/postgres/$pg_artifact/$pg_version/$pg_artifact-$pg_version.jar"
-            echo "Downloading pinned prebuilt PostgreSQL $pg_version ($pg_artifact)..."
+            pg_jar="$RUNNER_TEMP/$pg_artifact-$pg_fallback_version.jar"
+            pg_url="https://repo1.maven.org/maven2/io/zonky/test/postgres/$pg_artifact/$pg_fallback_version/$pg_artifact-$pg_fallback_version.jar"
+            echo "No preinstalled PostgreSQL >= 15 found; falling back to SHA-256 pinned PostgreSQL $pg_fallback_version ($pg_artifact)..."
             curl -fsSL --retry 3 --retry-delay 2 "$pg_url" -o "$pg_jar"
             actual_sha256="$(shasum -a 256 "$pg_jar" | awk '{print $1}')"
             if [ "$actual_sha256" != "$pg_sha256" ]; then
@@ -98,14 +134,14 @@ jobs:
               echo "No .txz archive found inside $pg_jar" >&2
               exit 1
             fi
-            rm -rf "$pg_root"
-            mkdir -p "$pg_root"
-            unzip -p "$pg_jar" "$txz_entry" | tar -xJf - -C "$pg_root"
+            rm -rf "$pg_fallback_root"
+            mkdir -p "$pg_fallback_root"
+            unzip -p "$pg_jar" "$txz_entry" | tar -xJf - -C "$pg_fallback_root"
             rm -f "$pg_jar"
-            pg_bin="$pg_root/bin"
+            pg_bin="$pg_fallback_root/bin"
           fi
-          if [ ! -x "$pg_bin/initdb" ] || [ ! -x "$pg_bin/pg_ctl" ] || [ ! -x "$pg_bin/postgres" ]; then
-            echo "PostgreSQL binaries not found in $pg_bin" >&2
+          if ! is_usable_pg_bin "$pg_bin"; then
+            echo "Usable PostgreSQL >= 15 binaries not found in $pg_bin" >&2
             exit 1
           fi
           echo "Using PostgreSQL binaries at $pg_bin ($("$pg_bin/postgres" --version))"

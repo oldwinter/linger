@@ -1,16 +1,10 @@
-import {
-  execFile,
-  spawn,
-  spawnSync,
-  type ChildProcess,
-} from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import postgres, { type Sql } from "postgres";
 
@@ -20,6 +14,11 @@ import {
   type AgentManagerApplication,
 } from "../../../src/agent/bootstrap/bootstrap-agent-manager.js";
 import { createAgentManagerOperationalReadiness } from "../../../src/agent/bootstrap/agent-manager-operational-readiness.js";
+import type { ExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
+import type {
+  RuntimeHistoryOptions,
+  RuntimeHistoryPage,
+} from "../../../src/agent/executor/history.js";
 import { createTeamHubRuntimeStateClient } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import { createTeamHubAgentCliCredentialIssuer } from "../../../src/agent/runner-gateway/agent-cli-credential-issuer.js";
 import { createComputerDaemonIdentityVerifier } from "../../../src/agent/runner-gateway/daemon-identity-verifier.js";
@@ -29,10 +28,181 @@ import { RunnerGateway } from "../../../src/agent/runner-gateway/runner-gateway.
 import { startHttpHost, type HttpHost } from "../../../src/http-host.js";
 import type { PrebuiltP0FullStackBinaries } from "./p0-daemon-build.js";
 
-const execFileAsync = promisify(execFile);
-
 const ENROLLMENT_REDIRECT_URI = "http://127.0.0.1:9/callback";
 const DEFAULT_OWNER_EMAIL = "owner@linger.local";
+
+export type EmergencyCleanupRegistrar = (cleanupSync: () => void) => () => void;
+
+const sleepSync = (ms: number): void => {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+};
+
+const isPidAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const signalPidOrGroupSync = (pid: number, sig: NodeJS.Signals): void => {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch {
+      // Fall back to direct PID signaling when process is not a group leader.
+    }
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // Already exited.
+  }
+};
+
+const terminatePidAndWaitSync = (pid: number, graceMs = 2_000): void => {
+  if (!isPidAlive(pid)) return;
+  signalPidOrGroupSync(pid, "SIGTERM");
+  const softDeadline = Date.now() + graceMs;
+  while (Date.now() < softDeadline && isPidAlive(pid)) {
+    sleepSync(40);
+  }
+  if (!isPidAlive(pid)) return;
+  signalPidOrGroupSync(pid, "SIGKILL");
+  const hardDeadline = Date.now() + 2_000;
+  while (Date.now() < hardDeadline && isPidAlive(pid)) {
+    sleepSync(25);
+  }
+};
+
+const readPostmasterPid = (dataDir: string): number | null => {
+  if (!dataDir) return null;
+  const pidFile = path.join(dataDir, "postmaster.pid");
+  if (!existsSync(pidFile)) return null;
+  try {
+    const firstLine = readFileSync(pidFile, "utf8").split(/\r?\n/u)[0]?.trim();
+    const parsed = Number.parseInt(firstLine ?? "", 10);
+    return Number.isInteger(parsed) && parsed > 1 ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const buildMinimalUtilityPath = (extraDir?: string): string => {
+  const entries = [
+    extraDir,
+    path.dirname(process.execPath),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ].filter((item): item is string => Boolean(item));
+  return [...new Set(entries)].join(path.delimiter);
+};
+
+const buildMinimalPostgresEnv = (
+  pgBin: string,
+  rootDir: string,
+  pgPassword: string,
+): NodeJS.ProcessEnv => ({
+  PATH: buildMinimalUtilityPath(pgBin),
+  HOME: rootDir,
+  TMPDIR: rootDir,
+  LANG: "C.UTF-8",
+  LC_ALL: "C.UTF-8",
+  PGPASSWORD: pgPassword,
+  PGCONNECT_TIMEOUT: "5",
+});
+
+const buildMinimalTeamHubProcessEnv = (
+  rootDir: string,
+  overrides: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv => ({
+  PATH: buildMinimalUtilityPath(),
+  HOME: rootDir,
+  TMPDIR: rootDir,
+  LANG: "C.UTF-8",
+  LC_ALL: "C.UTF-8",
+  ...overrides,
+});
+
+const runDetachedCommand = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd?: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly timeoutMs: number;
+    readonly activePids: Set<number>;
+    readonly stdinData?: string;
+  },
+): Promise<{ readonly stdout: string; readonly stderr: string }> =>
+  new Promise((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      detached: process.platform !== "win32",
+      stdio: [
+        options.stdinData !== undefined ? "pipe" : "ignore",
+        "pipe",
+        "pipe",
+      ],
+    });
+    if (child.pid) {
+      options.activePids.add(child.pid);
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.pid) options.activePids.delete(child.pid);
+      cb();
+    };
+    const timer = setTimeout(() => {
+      if (child.pid) terminatePidAndWaitSync(child.pid, 500);
+      finish(() =>
+        reject(
+          new Error(
+            `${path.basename(command)} timed out after ${options.timeoutMs}ms: ${stderr.slice(-1_000)}`,
+          ),
+        ),
+      );
+    }, options.timeoutMs);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", (err) => finish(() => reject(err)));
+    child.once("close", (code, signal) => {
+      finish(() => {
+        if (code === 0) {
+          resolve({ stdout, stderr });
+        } else {
+          reject(
+            new Error(
+              `${path.basename(command)} exited with code=${String(code)} signal=${String(signal)}: ${stderr || stdout}`,
+            ),
+          );
+        }
+      });
+    });
+    if (options.stdinData !== undefined && child.stdin) {
+      child.stdin.write(options.stdinData);
+      child.stdin.end();
+    }
+  });
 
 export interface RealPostgresDatabaseHandle {
   readonly databaseName: string;
@@ -170,10 +340,68 @@ const stopProcessGracefully = async (
   );
 };
 
+interface OwnedPostgresClusterState {
+  pgBin: string;
+  rootDir: string;
+  dataDir: string;
+  env: NodeJS.ProcessEnv;
+  readonly inFlightPids: Set<number>;
+  stopped: boolean;
+}
+
+const stopOwnedPostgresClusterSync = (
+  state: OwnedPostgresClusterState,
+): void => {
+  if (state.stopped) return;
+  state.stopped = true;
+  // 1. Terminate any in-flight initdb / pg_ctl / migrate subprocesses first.
+  for (const pid of [...state.inFlightPids]) {
+    terminatePidAndWaitSync(pid, 500);
+  }
+  state.inFlightPids.clear();
+
+  // 2. Capture postmaster PID before issuing pg_ctl immediate stop.
+  let postmasterPid = readPostmasterPid(state.dataDir);
+  if (state.dataDir && existsSync(state.dataDir) && state.pgBin) {
+    try {
+      spawnSync(
+        path.join(state.pgBin, "pg_ctl"),
+        ["-D", state.dataDir, "-m", "immediate", "-w", "stop"],
+        { env: state.env, timeout: 10_000 },
+      );
+    } catch {
+      // Fall through to explicit postmaster PID verification & wait.
+    }
+  }
+  // Re-read postmaster.pid in case pg_ctl wrote it right as the signal arrived.
+  postmasterPid ??= readPostmasterPid(state.dataDir);
+  if (postmasterPid !== null) {
+    terminatePidAndWaitSync(postmasterPid, 3_000);
+  }
+  // 3. Remove the entire cluster root (including pg.password and data dir).
+  if (state.rootDir && existsSync(state.rootDir)) {
+    try {
+      rmSync(state.rootDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort cleanup on signal shutdown.
+    }
+  }
+};
+
+export interface RealPostgresClusterStartOptions {
+  readonly tempParentDir?: string;
+  readonly registerEmergencyCleanup?: EmergencyCleanupRegistrar;
+}
+
 /**
  * Manages a real isolated PostgreSQL instance (either a caller-provided CI
  * PostgreSQL server via `LINGER_P0_POSTGRES_ADMIN_URL` or a self-hosted
- * ephemeral `initdb`/`pg_ctl` cluster under `os.tmpdir()`).
+ * ephemeral `initdb`/`pg_ctl` cluster under `os.tmpdir()` or `tempParentDir`).
+ *
+ * Emergency signal cleanup is registered BEFORE creating directories, writing
+ * `pg.password`, or invoking `initdb`/`pg_ctl`, so interrupting startup with
+ * `SIGINT`/`SIGTERM` leaves zero orphan `postgres` processes and zero
+ * `pg.password` credential residue.
  *
  * TeamHub SQL migrations run ONCE onto a template database so each E2E test
  * clones a 100% isolated, real PostgreSQL database in ~30ms.
@@ -182,12 +410,8 @@ export class RealPostgresCluster {
   readonly #adminUrl: string;
   readonly #adminSql: Sql;
   readonly #templateDbName: string;
-  readonly #ownedCluster?: {
-    readonly pgBin: string;
-    readonly rootDir: string;
-    readonly dataDir: string;
-    readonly env: NodeJS.ProcessEnv;
-  };
+  readonly #ownedCluster?: OwnedPostgresClusterState;
+  readonly #unregisterEmergencyCleanup?: () => void;
   readonly #createdDatabases = new Set<string>();
   #closed = false;
 
@@ -195,21 +419,19 @@ export class RealPostgresCluster {
     adminUrl: string,
     adminSql: Sql,
     templateDbName: string,
-    ownedCluster?: {
-      readonly pgBin: string;
-      readonly rootDir: string;
-      readonly dataDir: string;
-      readonly env: NodeJS.ProcessEnv;
-    },
+    ownedCluster?: OwnedPostgresClusterState,
+    unregisterEmergencyCleanup?: () => void,
   ) {
     this.#adminUrl = adminUrl;
     this.#adminSql = adminSql;
     this.#templateDbName = templateDbName;
     this.#ownedCluster = ownedCluster;
+    this.#unregisterEmergencyCleanup = unregisterEmergencyCleanup;
   }
 
   static async start(
     binaries: Pick<PrebuiltP0FullStackBinaries, "migrate">,
+    options?: RealPostgresClusterStartOptions,
   ): Promise<RealPostgresCluster> {
     const suffix = randomBytes(4).toString("hex");
     const templateDbName = `linger_e2e_tpl_${suffix}`;
@@ -218,37 +440,48 @@ export class RealPostgresCluster {
     ).trim();
 
     let adminUrl: string;
-    let ownedCluster:
-      | {
-          readonly pgBin: string;
-          readonly rootDir: string;
-          readonly dataDir: string;
-          readonly env: NodeJS.ProcessEnv;
-        }
-      | undefined;
+    let ownedCluster: OwnedPostgresClusterState | undefined;
+    let unregisterEmergencyCleanup: (() => void) | undefined;
 
     if (externalAdminUrl) {
       adminUrl = externalAdminUrl;
     } else {
       const pgBin = findPostgresBinDir();
-      const rootDir = await mkdtemp(
-        path.join(os.tmpdir(), "linger-p0-pg-cluster-"),
-      );
-      const dataDir = path.join(rootDir, "data");
-      const pwFile = path.join(rootDir, "pg.password");
-      const logFile = path.join(rootDir, "postgres.log");
-      const pgPassword = randomBytes(16).toString("hex");
-      const pgPort = await reserveEphemeralPort();
-      await writeFile(pwFile, `${pgPassword}\n`, { mode: 0o600 });
+      const parentDir = options?.tempParentDir
+        ? path.resolve(options.tempParentDir)
+        : os.tmpdir();
+      await mkdir(parentDir, { recursive: true, mode: 0o700 });
 
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        PGPASSWORD: pgPassword,
-        PGCONNECT_TIMEOUT: "5",
+      ownedCluster = {
+        pgBin,
+        rootDir: "",
+        dataDir: "",
+        env: {},
+        inFlightPids: new Set<number>(),
+        stopped: false,
       };
+      // Register cleanup handle BEFORE mkdtemp, pg.password, initdb, or pg_ctl!
+      unregisterEmergencyCleanup = options?.registerEmergencyCleanup?.(() =>
+        stopOwnedPostgresClusterSync(ownedCluster!),
+      );
 
       try {
-        await execFileAsync(
+        const rootDir = await mkdtemp(
+          path.join(parentDir, "linger-p0-pg-cluster-"),
+        );
+        const dataDir = path.join(rootDir, "data");
+        const pwFile = path.join(rootDir, "pg.password");
+        const logFile = path.join(rootDir, "postgres.log");
+        const pgPassword = randomBytes(16).toString("hex");
+        const env = buildMinimalPostgresEnv(pgBin, rootDir, pgPassword);
+        ownedCluster.rootDir = rootDir;
+        ownedCluster.dataDir = dataDir;
+        ownedCluster.env = env;
+
+        const pgPort = await reserveEphemeralPort();
+        await writeFile(pwFile, `${pgPassword}\n`, { mode: 0o600 });
+
+        await runDetachedCommand(
           path.join(pgBin, "initdb"),
           [
             "--pgdata",
@@ -265,9 +498,13 @@ export class RealPostgresCluster {
             "UTF8",
             "--no-locale",
           ],
-          { env, timeout: 60_000 },
+          {
+            env,
+            timeoutMs: 60_000,
+            activePids: ownedCluster.inFlightPids,
+          },
         );
-        await execFileAsync(
+        await runDetachedCommand(
           path.join(pgBin, "pg_ctl"),
           [
             "-D",
@@ -279,39 +516,39 @@ export class RealPostgresCluster {
             `-h 127.0.0.1 -p ${pgPort} -k '' -F -c max_connections=128 -c shared_buffers=64MB -c jit=off`,
             "start",
           ],
-          { env, timeout: 60_000 },
+          {
+            env,
+            timeoutMs: 60_000,
+            activePids: ownedCluster.inFlightPids,
+          },
         );
+        adminUrl = `postgres://teamhub:${pgPassword}@127.0.0.1:${pgPort}/postgres?sslmode=disable`;
       } catch (error) {
-        rmSync(rootDir, { recursive: true, force: true });
+        stopOwnedPostgresClusterSync(ownedCluster);
+        unregisterEmergencyCleanup?.();
         throw error;
       }
-
-      adminUrl = `postgres://teamhub:${pgPassword}@127.0.0.1:${pgPort}/postgres?sslmode=disable`;
-      ownedCluster = { pgBin, rootDir, dataDir, env };
     }
 
     const adminSql = postgres(adminUrl, { max: 2, onnotice: () => undefined });
     try {
       await adminSql.unsafe(`CREATE DATABASE ${quotePgIdent(templateDbName)}`);
       const templateUrl = replaceDatabaseInUrl(adminUrl, templateDbName);
-      await execFileAsync(binaries.migrate, [], {
+      const migrateRoot = ownedCluster?.rootDir || os.tmpdir();
+      await runDetachedCommand(binaries.migrate, [], {
         cwd: path.resolve(process.cwd(), "../teamhub"),
-        env: {
-          ...process.env,
+        env: buildMinimalTeamHubProcessEnv(migrateRoot, {
           TEAMHUB_DATABASE_URL: templateUrl,
-        },
-        timeout: 120_000,
+        }),
+        timeoutMs: 120_000,
+        activePids: ownedCluster?.inFlightPids ?? new Set<number>(),
       });
     } catch (error) {
       await adminSql.end({ timeout: 2 }).catch(() => undefined);
       if (ownedCluster) {
-        spawnSync(
-          path.join(ownedCluster.pgBin, "pg_ctl"),
-          ["-D", ownedCluster.dataDir, "-m", "immediate", "-w", "stop"],
-          { env: ownedCluster.env, timeout: 15_000 },
-        );
-        rmSync(ownedCluster.rootDir, { recursive: true, force: true });
+        stopOwnedPostgresClusterSync(ownedCluster);
       }
+      unregisterEmergencyCleanup?.();
       throw error;
     }
 
@@ -320,6 +557,7 @@ export class RealPostgresCluster {
       adminSql,
       templateDbName,
       ownedCluster,
+      unregisterEmergencyCleanup,
     );
   }
 
@@ -375,31 +613,15 @@ export class RealPostgresCluster {
     await this.#dropDatabase(this.#templateDbName);
     await this.#adminSql.end({ timeout: 3 }).catch(() => undefined);
     if (this.#ownedCluster) {
-      spawnSync(
-        path.join(this.#ownedCluster.pgBin, "pg_ctl"),
-        ["-D", this.#ownedCluster.dataDir, "-m", "immediate", "-w", "stop"],
-        { env: this.#ownedCluster.env, timeout: 15_000 },
-      );
-      rmSync(this.#ownedCluster.rootDir, { recursive: true, force: true });
+      stopOwnedPostgresClusterSync(this.#ownedCluster);
     }
+    this.#unregisterEmergencyCleanup?.();
   }
 
   stopSync(): void {
     if (!this.#ownedCluster) return;
-    try {
-      spawnSync(
-        path.join(this.#ownedCluster.pgBin, "pg_ctl"),
-        ["-D", this.#ownedCluster.dataDir, "-m", "immediate", "-w", "stop"],
-        { env: this.#ownedCluster.env, timeout: 10_000 },
-      );
-    } catch {
-      // Ignore best-effort emergency signal shutdown.
-    }
-    try {
-      rmSync(this.#ownedCluster.rootDir, { recursive: true, force: true });
-    } catch {
-      // Ignore best-effort cleanup.
-    }
+    stopOwnedPostgresClusterSync(this.#ownedCluster);
+    this.#unregisterEmergencyCleanup?.();
   }
 }
 
@@ -447,6 +669,7 @@ export class RealUpgradeResumeStack {
   readonly #binaries: PrebuiltP0FullStackBinaries;
   readonly #db: RealPostgresDatabaseHandle;
   readonly #sql: Sql;
+  readonly #rootDir: string;
   readonly #artifactRoot: string;
   readonly #contextHostRoot: string;
   readonly #secretSeed: string;
@@ -457,6 +680,8 @@ export class RealUpgradeResumeStack {
   readonly #nodeServicesInboundToken: string;
   readonly #runnerSigningKey: string;
   readonly #contentSigningKey: string;
+  readonly #activeChildPids: Set<number>;
+  readonly #unregisterEmergencyCleanup?: () => void;
 
   #teamHubPort: number;
   #teamHubBaseUrl: string;
@@ -477,6 +702,7 @@ export class RealUpgradeResumeStack {
     readonly binaries: PrebuiltP0FullStackBinaries;
     readonly db: RealPostgresDatabaseHandle;
     readonly sql: Sql;
+    readonly rootDir: string;
     readonly artifactRoot: string;
     readonly contextHostRoot: string;
     readonly secretSeed: string;
@@ -484,10 +710,13 @@ export class RealUpgradeResumeStack {
     readonly ownerEmail: string;
     readonly ownerPassword: string;
     readonly teamHubPort: number;
+    readonly activeChildPids: Set<number>;
+    readonly unregisterEmergencyCleanup?: () => void;
   }) {
     this.#binaries = input.binaries;
     this.#db = input.db;
     this.#sql = input.sql;
+    this.#rootDir = input.rootDir;
     this.#artifactRoot = input.artifactRoot;
     this.#contextHostRoot = input.contextHostRoot;
     this.#secretSeed = input.secretSeed;
@@ -496,6 +725,8 @@ export class RealUpgradeResumeStack {
     this.#ownerPassword = input.ownerPassword;
     this.#teamHubPort = input.teamHubPort;
     this.#teamHubBaseUrl = `http://127.0.0.1:${input.teamHubPort}`;
+    this.#activeChildPids = input.activeChildPids;
+    this.#unregisterEmergencyCleanup = input.unregisterEmergencyCleanup;
 
     const env = { LINGER_SECRET_SEED: input.secretSeed };
     this.#teamHubInternalToken = serviceCredential("teamhub-internal", env)!;
@@ -515,7 +746,16 @@ export class RealUpgradeResumeStack {
     readonly binaries: PrebuiltP0FullStackBinaries;
     readonly label: string;
     readonly rootDir: string;
+    readonly registerEmergencyCleanup?: EmergencyCleanupRegistrar;
   }): Promise<RealUpgradeResumeStack> {
+    const activeChildPids = new Set<number>();
+    const unregisterEmergencyCleanup = input.registerEmergencyCleanup?.(() => {
+      for (const pid of [...activeChildPids]) {
+        terminatePidAndWaitSync(pid, 1_000);
+      }
+      activeChildPids.clear();
+    });
+
     const db = await input.cluster.createIsolatedDatabase(input.label);
     const sql = postgres(db.databaseUrl, { max: 4, onnotice: () => undefined });
     const artifactRoot = path.join(input.rootDir, "teamhub-artifacts");
@@ -529,45 +769,37 @@ export class RealUpgradeResumeStack {
     const ownerPassword = `pw-${randomBytes(12).toString("hex")}`;
     const teamHubPort = await reserveEphemeralPort();
 
-    // Create the real owner account in PostgreSQL via the compiled account CLI.
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
+    try {
+      // Create the real owner account in PostgreSQL via the compiled account CLI
+      // with a minimal whitelisted environment (no unrelated host secrets).
+      await runDetachedCommand(
         input.binaries.account,
         ["create-owner", "--email", ownerEmail, "--password-stdin"],
         {
           cwd: path.resolve(process.cwd(), "../teamhub"),
-          env: {
-            ...process.env,
+          env: buildMinimalTeamHubProcessEnv(input.rootDir, {
             TEAMHUB_DATABASE_URL: db.databaseUrl,
             LINGER_SECRET_SEED: secretSeed,
             TEAMHUB_SECRET_ENCRYPTION_KEY: encryptionKey,
             TEAMHUB_ARTIFACT_STORAGE_ROOT: artifactRoot,
-          },
-          stdio: ["pipe", "pipe", "pipe"],
+          }),
+          timeoutMs: 30_000,
+          activePids: activeChildPids,
+          stdinData: `${ownerPassword}\n`,
         },
       );
-      let stderr = "";
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        if (code === 0) resolve();
-        else
-          reject(
-            new Error(
-              `account create-owner exited with code ${String(code)}: ${stderr}`,
-            ),
-          );
-      });
-      child.stdin.write(`${ownerPassword}\n`);
-      child.stdin.end();
-    });
+    } catch (error) {
+      unregisterEmergencyCleanup?.();
+      await sql.end({ timeout: 2 }).catch(() => undefined);
+      await db.drop().catch(() => undefined);
+      throw error;
+    }
 
     const stack = new RealUpgradeResumeStack({
       binaries: input.binaries,
       db,
       sql,
+      rootDir: input.rootDir,
       artifactRoot,
       contextHostRoot,
       secretSeed,
@@ -575,6 +807,8 @@ export class RealUpgradeResumeStack {
       ownerEmail,
       ownerPassword,
       teamHubPort,
+      activeChildPids,
+      unregisterEmergencyCleanup,
     });
 
     try {
@@ -664,8 +898,7 @@ export class RealUpgradeResumeStack {
     const gatewayWsUrl = `ws://127.0.0.1:${httpHost.port}/v1/runner-gateway`;
     const publicOrigin = `http://127.0.0.1:${httpHost.port}/`;
 
-    const teamHubEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+    const teamHubEnv = buildMinimalTeamHubProcessEnv(this.#rootDir, {
       GIN_MODE: "release",
       TEAMHUB_DATABASE_URL: this.#db.databaseUrl,
       TEAMHUB_HTTP_ADDRESS: `127.0.0.1:${this.#teamHubPort}`,
@@ -682,14 +915,18 @@ export class RealUpgradeResumeStack {
       TEAMHUB_PERMISSION_REVIEW: "false",
       TEAMHUB_MOBILE_RELAY_URL: "off",
       TEAMHUB_MOBILE_LAN_ADDRESS: "",
-    };
+    });
 
     const teamHubProc = spawn(this.#binaries.teamhub, [], {
       cwd: path.resolve(process.cwd(), "../teamhub"),
       env: teamHubEnv,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.#teamHubProc = teamHubProc;
+    if (teamHubProc.pid) {
+      this.#activeChildPids.add(teamHubProc.pid);
+    }
     let exitedReason: string | undefined;
     teamHubProc.stdout.on("data", (chunk: Buffer) => {
       this.#teamHubLogs += chunk.toString("utf8");
@@ -698,6 +935,9 @@ export class RealUpgradeResumeStack {
       this.#teamHubLogs += chunk.toString("utf8");
     });
     teamHubProc.once("exit", (code, signal) => {
+      if (teamHubProc.pid) {
+        this.#activeChildPids.delete(teamHubProc.pid);
+      }
       exitedReason = `code=${String(code)} signal=${String(signal)}\n${this.#teamHubLogs.slice(-2000)}`;
     });
 
@@ -1502,6 +1742,35 @@ export class RealUpgradeResumeStack {
     };
   }
 
+  /**
+   * Suspends an idle active Execution Context through the real AgentManager
+   * residency transition (without restarting TeamHub, Node Services, or Daemon),
+   * so the next wake/presence preparation re-runs `prepareRuntime` and projects
+   * fresh Agent Memory (`agent-memory/MEMORY.md`) while keeping the native session.
+   */
+  async suspendContext(ref: ExecutionContextRef): Promise<void> {
+    if (!this.#agentApp) {
+      throw new Error("AgentManagerApplication is not running");
+    }
+    await this.#agentApp.agentManager.suspendContext(ref);
+  }
+
+  /**
+   * Invokes the real `debug.inspect` RPC path through Node Services -> WebSocket
+   * -> real compiled `linger-computer-daemon` -> Go `runtimehistory.Inspect` /
+   * `runtimehistory.InspectAntigravity`, proving native `runtime-homes` files
+   * are genuinely recognized by the daemon's real history readers.
+   */
+  async inspectDebugContextHistory(
+    ref: ExecutionContextRef,
+    options: RuntimeHistoryOptions = { limit: 50 },
+  ): Promise<RuntimeHistoryPage> {
+    if (!this.#agentApp) {
+      throw new Error("AgentManagerApplication is not running");
+    }
+    return this.#agentApp.agentManager.inspectDebugContextHistory(ref, options);
+  }
+
   async waitForPresencePreparation(input: {
     readonly contextKey: string;
     readonly timeoutMs?: number;
@@ -1525,6 +1794,7 @@ export class RealUpgradeResumeStack {
     if (this.#closed) return;
     this.#closed = true;
     await this.#stopProcesses();
+    this.#unregisterEmergencyCleanup?.();
     await this.#sql.end({ timeout: 3 }).catch(() => undefined);
     await this.#db.drop().catch(() => undefined);
     await rm(this.#artifactRoot, { recursive: true, force: true }).catch(

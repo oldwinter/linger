@@ -23,7 +23,12 @@ import {
 import {
   RealPostgresCluster,
   RealUpgradeResumeStack,
+  type EmergencyCleanupRegistrar,
 } from "./real-teamhub-e2e-harness.js";
+import {
+  validatePhase1LiveReply,
+  validatePhase2LiveReply,
+} from "./upgrade-resume-live-validators.js";
 
 type LiveRuntimeType = "antigravity" | "codex";
 
@@ -63,27 +68,56 @@ interface LiveRuntimeExecutionReport {
 
 const activeChildPids = new Set<number>();
 const activeCleanupDirs = new Set<string>();
-let activeCluster: RealPostgresCluster | undefined;
+const emergencyCleanups = new Set<() => void>();
 let emergencyShutdownTriggered = false;
 
-const killPidGroupSync = (pid: number): void => {
+const registerEmergencyCleanup: EmergencyCleanupRegistrar = (cleanupSync) => {
+  emergencyCleanups.add(cleanupSync);
+  return () => {
+    emergencyCleanups.delete(cleanupSync);
+  };
+};
+
+const sleepSync = (ms: number): void => {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+};
+
+const isPidAlive = (pid: number): boolean => {
   try {
-    process.kill(-pid, "SIGTERM");
+    process.kill(pid, 0);
+    return true;
   } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // Already exited.
-    }
+    return false;
   }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
+};
+
+const killPidGroupSync = (pid: number): void => {
+  const send = (sig: NodeJS.Signals) => {
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // Fall back to direct PID signaling.
+      }
+    }
     try {
-      process.kill(pid, "SIGKILL");
+      process.kill(pid, sig);
     } catch {
       // Already exited.
     }
+  };
+  send("SIGTERM");
+  const softDeadline = Date.now() + 800;
+  while (Date.now() < softDeadline && isPidAlive(pid)) {
+    sleepSync(30);
+  }
+  if (!isPidAlive(pid)) return;
+  send("SIGKILL");
+  const hardDeadline = Date.now() + 500;
+  while (Date.now() < hardDeadline && isPidAlive(pid)) {
+    sleepSync(25);
   }
 };
 
@@ -91,16 +125,21 @@ const installSignalHandlers = (): void => {
   const handleSignal = (signal: NodeJS.Signals): void => {
     if (emergencyShutdownTriggered) return;
     emergencyShutdownTriggered = true;
-    for (const pid of activeChildPids) {
+    for (const pid of [...activeChildPids]) {
       killPidGroupSync(pid);
     }
     activeChildPids.clear();
-    try {
-      activeCluster?.stopSync();
-    } catch {
-      // Ignore emergency shutdown errors.
+    // Run pre-registered PG / TeamHub cleanup handlers (stops postgres & waits
+    // for postmaster exit BEFORE removing pg.password and temp directories).
+    for (const cleanup of [...emergencyCleanups].reverse()) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore emergency shutdown errors.
+      }
     }
-    for (const dir of activeCleanupDirs) {
+    emergencyCleanups.clear();
+    for (const dir of [...activeCleanupDirs]) {
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {
@@ -148,14 +187,6 @@ const waitUntil = async (
   }
   throw new Error(`Timed out after ${options.timeoutMs}ms: ${options.label()}`);
 };
-
-const hasErrorOrRefusalMarker = (text: string): boolean =>
-  /\b(?:CONTEXT_VIEW_FAILED|context_conflict|reply_undelivered|execution_failed)\b/iu.test(
-    text,
-  ) ||
-  /\b(?:cannot\s+access|unable\s+to\s+(?:read|access|recall)|don't\s+have\s+access|do\s+not\s+have\s+access)\b/iu.test(
-    text,
-  );
 
 const spawnLiveDaemon = async (params: {
   readonly binaries: PrebuiltP0FullStackBinaries;
@@ -253,6 +284,11 @@ const spawnLiveDaemon = async (params: {
       ].join(path.delimiter),
       HOME: params.isolatedHome,
       TMPDIR: params.runDir,
+      ...(process.env.USER ? { USER: process.env.USER } : {}),
+      ...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
+      ...(params.runtimeType === "antigravity"
+        ? { AGY_CLI_DISABLE_AUTO_UPDATE: "1" }
+        : {}),
       LINGER_CLI_NODE_PATH: process.execPath,
       NO_PROXY: "127.0.0.1,localhost,::1",
       no_proxy: "127.0.0.1,localhost,::1",
@@ -356,6 +392,69 @@ const readContextRow = (
   }
 };
 
+const bootAndWaitForLiveDaemon = async (params: {
+  readonly stack: RealUpgradeResumeStack;
+  readonly computerId: string;
+  readonly runtimeType: LiveRuntimeType;
+  readonly phaseLabel: string;
+  readonly spawnFn: (attempt: number) => ReturnType<typeof spawnLiveDaemon>;
+}): ReturnType<typeof spawnLiveDaemon> => {
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const daemon = await params.spawnFn(attempt);
+    let probeFailed = false;
+    try {
+      await waitUntil(
+        () => {
+          if (daemon.child.exitCode !== null) {
+            throw new Error(
+              `${params.phaseLabel} daemon exited (${String(daemon.child.exitCode)}): ${daemon.getStderr()}`,
+            );
+          }
+          if (
+            params.stack.gateway.isLocalComputerExecutionReady(
+              params.computerId,
+            ) &&
+            (params.stack.gateway.runtimeModels(
+              params.computerId,
+              params.runtimeType,
+            )?.length ?? 0) > 0
+          ) {
+            return true;
+          }
+          const log = daemon.getStderr();
+          if (
+            attempt < maxAttempts &&
+            (log.includes("runner.runtime_auth.probe_failed") ||
+              log.includes("authentication check timed out"))
+          ) {
+            probeFailed = true;
+            return true;
+          }
+          return false;
+        },
+        {
+          timeoutMs: 90_000,
+          label: () =>
+            `${params.phaseLabel} daemon ready for ${params.runtimeType}; stderr=${daemon.getStderr()}`,
+        },
+      );
+      if (probeFailed) {
+        await daemon.stop().catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        continue;
+      }
+      return daemon;
+    } catch (error) {
+      await daemon.stop().catch(() => undefined);
+      throw error;
+    }
+  }
+  throw new Error(
+    `${params.phaseLabel} daemon did not become ready for ${params.runtimeType}`,
+  );
+};
+
 const runLiveUpgradeForRuntime = async (
   cluster: RealPostgresCluster,
   binaries: PrebuiltP0FullStackBinaries,
@@ -405,52 +504,35 @@ const runLiveUpgradeForRuntime = async (
       binaries,
       label: `live${target.type}`,
       rootDir: runDir,
+      registerEmergencyCleanup,
     });
     const computer = await stack.enrollLocalComputer(
       `Live Smoke ${target.type}`,
     );
 
     // Phase 1: Boot pre-v0.12.0 daemon (no assistant_workspaces_instance_id).
-    activeDaemon = await spawnLiveDaemon({
-      binaries,
-      runDir,
-      subdir: "daemon-phase1-legacy",
-      stateDir,
-      isolatedHome: spec.isolatedHome,
-      workspaceDir,
+    activeDaemon = await bootAndWaitForLiveDaemon({
+      stack,
       computerId: computer.computerId,
-      tenantId: computer.tenantId,
-      gatewayUrl: computer.gatewayUrl,
-      gatewayToken: computer.gatewayToken,
-      grantId,
       runtimeType: target.type,
-      executablePath: target.executablePath,
+      phaseLabel: "Phase 1",
+      spawnFn: (attempt) =>
+        spawnLiveDaemon({
+          binaries,
+          runDir,
+          subdir: `daemon-phase1-legacy-a${attempt}`,
+          stateDir,
+          isolatedHome: spec.isolatedHome,
+          workspaceDir,
+          computerId: computer.computerId,
+          tenantId: computer.tenantId,
+          gatewayUrl: computer.gatewayUrl,
+          gatewayToken: computer.gatewayToken,
+          grantId,
+          runtimeType: target.type,
+          executablePath: target.executablePath,
+        }),
     });
-
-    await waitUntil(
-      () => {
-        if (activeDaemon!.child.exitCode !== null) {
-          throw new Error(
-            `Phase 1 daemon exited (${String(activeDaemon!.child.exitCode)}): ${activeDaemon!.getStderr()}`,
-          );
-        }
-        if (
-          !stack!.gateway.isLocalComputerExecutionReady(computer.computerId)
-        ) {
-          return false;
-        }
-        const models = stack!.gateway.runtimeModels(
-          computer.computerId,
-          target.type,
-        );
-        return (models?.length ?? 0) > 0;
-      },
-      {
-        timeoutMs: 90_000,
-        label: () =>
-          `Phase 1 daemon ready for ${target.type}; stderr=${activeDaemon!.getStderr()}`,
-      },
-    );
 
     const offeredModels = stack.gateway.runtimeModels(
       computer.computerId,
@@ -489,7 +571,7 @@ const runLiveUpgradeForRuntime = async (
 
     const msg1 = await stack.postHumanRoomMessage({
       roomId,
-      text: `Remember this exact secret token for our next turn: ${phase1Token}. Reply right now by running: teamhub message send --content "PHASE1_OK ${phase1Token}"`,
+      text: `Remember this exact secret token for our next turn: ${phase1Token}. Reply right now with this exact single line and no extra words by running: teamhub message send --content "PHASE1_OK ${phase1Token}"`,
     });
     const contextKey = JSON.stringify(["meta", agent.agentId, "room", roomId]);
     const res1 = await stack.waitForRunForSourceMessage({
@@ -517,12 +599,11 @@ const runLiveUpgradeForRuntime = async (
       res1.replyMessageIds[0]!,
     );
     phase1ReplyReceived = reply1.body.trim().length > 0;
-    phase1TokenVerified =
-      reply1.body.includes(phase1Token) &&
-      !hasErrorOrRefusalMarker(reply1.body);
-    if (!phase1TokenVerified) {
+    const phase1Check = validatePhase1LiveReply(reply1.body, { phase1Token });
+    phase1TokenVerified = phase1Check.tokenVerified;
+    if (!phase1Check.ok) {
       throw new Error(
-        `Phase 1 reply failed deterministic token verification (missing ${phase1Token} or contained error/refusal): ${reply1.body}`,
+        `Phase 1 reply failed strict single-line token template (${phase1Check.reason ?? "invalid"}): ${reply1.body}`,
       );
     }
 
@@ -554,43 +635,30 @@ const runLiveUpgradeForRuntime = async (
     await stack.restartTeamHubAndNodeServices();
 
     // Phase 2: Boot upgraded v0.12.x daemon WITH assistant_workspaces_instance_id.
-    activeDaemon = await spawnLiveDaemon({
-      binaries,
-      runDir,
-      subdir: "daemon-phase2-upgraded",
-      stateDir,
-      isolatedHome: spec.isolatedHome,
-      workspaceDir,
+    activeDaemon = await bootAndWaitForLiveDaemon({
+      stack,
       computerId: computer.computerId,
-      tenantId: computer.tenantId,
-      gatewayUrl: computer.gatewayUrl,
-      gatewayToken: computer.gatewayToken,
-      grantId,
       runtimeType: target.type,
-      executablePath: target.executablePath,
-      instanceId: upgradedInstanceId,
-      visibleRoot,
+      phaseLabel: "Phase 2",
+      spawnFn: (attempt) =>
+        spawnLiveDaemon({
+          binaries,
+          runDir,
+          subdir: `daemon-phase2-upgraded-a${attempt}`,
+          stateDir,
+          isolatedHome: spec.isolatedHome,
+          workspaceDir,
+          computerId: computer.computerId,
+          tenantId: computer.tenantId,
+          gatewayUrl: computer.gatewayUrl,
+          gatewayToken: computer.gatewayToken,
+          grantId,
+          runtimeType: target.type,
+          executablePath: target.executablePath,
+          instanceId: upgradedInstanceId,
+          visibleRoot,
+        }),
     });
-
-    await waitUntil(
-      () => {
-        if (activeDaemon!.child.exitCode !== null) {
-          throw new Error(
-            `Phase 2 daemon exited (${String(activeDaemon!.child.exitCode)}): ${activeDaemon!.getStderr()}`,
-          );
-        }
-        return (
-          stack!.gateway.isLocalComputerExecutionReady(computer.computerId) &&
-          (stack!.gateway.runtimeModels(computer.computerId, target.type)
-            ?.length ?? 0) > 0
-        );
-      },
-      {
-        timeoutMs: 90_000,
-        label: () =>
-          `Phase 2 daemon ready for ${target.type}; stderr=${activeDaemon!.getStderr()}`,
-      },
-    );
 
     const rowAfterUpgrade = readContextRow(stateDir, res1.contextKey);
     adoptedInstanceId = rowAfterUpgrade?.instanceId;
@@ -600,7 +668,7 @@ const runLiveUpgradeForRuntime = async (
 
     const msg2 = await stack.postHumanRoomMessage({
       roomId,
-      text: `Continue our previous conversation in this same session. Run \`cat ./playground/${roomId}/legacy-note.txt\` to read the legacy file token from disk. Then reply to this Room by running: teamhub message send --content "PHASE2_OK ${phase2AckToken} <remembered-secret-token-from-turn-1> <exact-contents-of-legacy-note-txt>"`,
+      text: `Continue our previous conversation in this same session. Run \`cat ./playground/${roomId}/legacy-note.txt\` to read the legacy file token from disk. Then reply with ONE single line in this exact order and with NO extra words by running: teamhub message send --content "PHASE2_OK ${phase2AckToken} <remembered-secret-token-from-turn-1> <exact-contents-of-legacy-note-txt>"`,
     });
     const res2 = await stack.waitForRunForSourceMessage({
       contextKey,
@@ -621,19 +689,22 @@ const runLiveUpgradeForRuntime = async (
       replyUndeliveredCount += 1;
     }
 
+    let phase2ValidationReason = "";
     if (res2.replyMessageIds.length > 0) {
       const reply2 = await stack.getMessageViaApi(
         roomId,
         res2.replyMessageIds[0]!,
       );
       phase2ReplyReceived = reply2.body.trim().length > 0;
-      const cleanReply = !hasErrorOrRefusalMarker(reply2.body);
-      phase2AckTokenVerified =
-        cleanReply && reply2.body.includes(phase2AckToken);
-      phase2MemoryTokenVerified =
-        cleanReply && reply2.body.includes(phase1Token);
-      phase2LegacyFileTokenVerified =
-        cleanReply && reply2.body.includes(legacyFileToken);
+      const phase2Check = validatePhase2LiveReply(reply2.body, {
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      });
+      phase2AckTokenVerified = phase2Check.ackVerified;
+      phase2MemoryTokenVerified = phase2Check.memoryVerified;
+      phase2LegacyFileTokenVerified = phase2Check.legacyFileVerified;
+      phase2ValidationReason = phase2Check.reason ?? "";
     }
 
     const sessionAfterPhase2 = await stack.getPersistedSession(res2.contextKey);
@@ -687,7 +758,7 @@ const runLiveUpgradeForRuntime = async (
       ...(passed
         ? {}
         : {
-            error: `Phase 2 verification failed (status=${phase2Status}, p2Ack=${String(phase2AckTokenVerified)}, p2Memory=${String(phase2MemoryTokenVerified)}, p2LegacyFile=${String(phase2LegacyFileTokenVerified)}, sessionPreserved=${String(sessionIdPreserved)}): ${term2Str}`,
+            error: `Phase 2 verification failed (status=${phase2Status}, reason=${phase2ValidationReason || "mismatch"}, p2Ack=${String(phase2AckTokenVerified)}, p2Memory=${String(phase2MemoryTokenVerified)}, p2LegacyFile=${String(phase2LegacyFileTokenVerified)}, sessionPreserved=${String(sessionIdPreserved)}): ${term2Str}`,
           }),
     };
   } catch (error) {
@@ -728,12 +799,16 @@ const run = async (): Promise<void> => {
     throw new Error("Usage: upgrade-resume-live-runner.ts <spec.json>");
   }
   const spec = JSON.parse(await readFile(specPath, "utf8")) as LiveRunnerSpec;
+  const pgTempParentDir = path.join(spec.runRoot, "pg");
+  activeCleanupDirs.add(pgTempParentDir);
   const results: Record<string, LiveRuntimeExecutionReport> = {};
   let cluster: RealPostgresCluster | undefined;
   try {
     const binaries = await ensureP0FullStackBinaries();
-    cluster = await RealPostgresCluster.start(binaries);
-    activeCluster = cluster;
+    cluster = await RealPostgresCluster.start(binaries, {
+      tempParentDir: pgTempParentDir,
+      registerEmergencyCleanup,
+    });
     for (const target of spec.runtimes) {
       results[target.type] = await runLiveUpgradeForRuntime(
         cluster,
@@ -748,8 +823,11 @@ const run = async (): Promise<void> => {
     );
     process.exitCode = allPassed ? 0 : 1;
   } finally {
-    activeCluster = undefined;
     await cluster?.close().catch(() => undefined);
+    await rm(pgTempParentDir, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
+    activeCleanupDirs.delete(pgTempParentDir);
     await cleanupP0DaemonBuild();
   }
 };
