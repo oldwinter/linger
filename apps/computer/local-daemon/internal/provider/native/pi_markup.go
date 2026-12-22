@@ -305,8 +305,9 @@ type piMarkupFilter struct {
 	// stream progressively. Interactive turns always hold (zero value).
 	leadPassthrough     bool
 	toolOverflow        bool
-	privName            string
-	privDepth           int
+	privStack           []string
+	privPendingName     string
+	privMismatch        bool
 	privPendingOpen     bool
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
@@ -539,7 +540,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		default:
 			if !f.leadDone {
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				if unicode.IsSpace(rune(c)) {
 					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
 					return
 				}
@@ -685,8 +686,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				return
 			}
 			f.closeTag = "</" + strings.ToLower(body) + ">"
-			f.privName = strings.ToLower(body)
-			f.privDepth = 1
+			f.privStack = []string{strings.ToLower(body)}
+			f.privPendingName = ""
+			f.privMismatch = false
 			f.privPendingOpen = false
 			f.state = piPrivateBlock
 			return
@@ -763,57 +765,51 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			} else {
 				f.privPendingOpen = false
 				if f.tagLastByte != '/' {
-					if f.privDepth >= piPrivateMaxDepth {
+					if len(f.privStack) >= piPrivateMaxDepth {
+						f.privMismatch = true
+					} else {
+						f.privStack = append(f.privStack, f.privPendingName)
+					}
+				}
+				f.privPendingName = ""
+			}
+			f.trimPrivateWindow()
+			return
+		}
+		if name, ok := piPrivateCloseSuffix(f.held); ok {
+			if !f.privMismatch {
+				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
+					f.privStack = f.privStack[:n-1]
+					if len(f.privStack) == 0 {
 						f.held = f.held[:0]
 						f.closeTag = ""
-						f.privName = ""
-						f.privDepth = 0
-						f.state = piSuppressChannel
+						f.privPendingName = ""
+						f.state = piPlain
 						return
 					}
-					f.privDepth++
+				} else {
+					// Mismatched close: sticky fail-closed suppression
+					// through EOF (never resume public output).
+					f.privMismatch = true
 				}
 			}
 			f.trimPrivateWindow()
 			return
 		}
-		closed := len(f.held) >= len(f.closeTag) && strings.EqualFold(string(f.held[len(f.held)-len(f.closeTag):]), f.closeTag)
-		openExact := f.privName != "" && len(f.held) >= len(f.privName)+2 &&
-			strings.EqualFold(string(f.held[len(f.held)-(len(f.privName)+2):]), "<"+f.privName+">")
-		openDelim := false
-		if f.privName != "" && len(f.held) >= len(f.privName)+2 {
-			suffix := string(f.held[len(f.held)-(len(f.privName)+2):])
-			last := suffix[len(suffix)-1]
-			openDelim = strings.EqualFold(suffix[:len(suffix)-1], "<"+f.privName) &&
-				(last == ' ' || last == '\t' || last == '\n' || last == '\r' || last == '/')
-		}
-		switch {
-		case openExact || openDelim:
-			if f.privDepth >= piPrivateMaxDepth {
-				f.held = f.held[:0]
-				f.closeTag = ""
-				f.privName = ""
-				f.privDepth = 0
-				f.privPendingOpen = false
-				f.state = piSuppressChannel
-				return
-			}
-			if openExact {
-				f.privDepth++
+		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
+			if exact {
+				if len(f.privStack) >= piPrivateMaxDepth {
+					f.privMismatch = true
+				} else {
+					f.privStack = append(f.privStack, name)
+				}
 			} else {
 				f.privPendingOpen = true
+				f.privPendingName = name
 				f.tagLastByte = c
 			}
-		case closed:
-			f.privDepth--
-			if f.privDepth <= 0 {
-				f.held = f.held[:0]
-				f.closeTag = ""
-				f.privName = ""
-				f.privDepth = 0
-				f.state = piPlain
-				return
-			}
+			f.trimPrivateWindow()
+			return
 		}
 		f.trimPrivateWindow()
 	case piChannelName:
@@ -850,26 +846,42 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	case piTagAttrs:
 		if f.tagTool {
 			f.held = append(f.held, c)
+			if f.toolOverflow {
+				if len(f.held) > len(f.closeTag)-1 {
+					trim := len(f.held) - (len(f.closeTag) - 1)
+					copy(f.held, f.held[trim:])
+					f.held = f.held[:len(f.closeTag)-1]
+				}
+			} else if len(f.held) >= piToolBlockLimit {
+				f.toolOverflow = true
+				if len(f.held) > len(f.closeTag)-1 {
+					trim := len(f.held) - (len(f.closeTag) - 1)
+					copy(f.held, f.held[trim:])
+					f.held = f.held[:len(f.closeTag)-1]
+				}
+			}
 		}
 		if c == '>' {
 			if f.angleSuppress {
 				f.angleSuppress = false
 				f.held = f.held[:0]
 				f.tagTool = false
+				f.toolOverflow = false
 				f.state = piSuppressChannel
 			} else if f.tagLastByte == '/' {
 				f.held = f.held[:0]
 				f.closeTag = ""
 				f.tagTool = false
+				f.toolOverflow = false
 				f.state = piPlain
 			} else if f.tagTool {
 				f.tagTool = false
-				f.toolOverflow = false
 				f.state = piXMLToolBlock
 			} else {
 				f.held = f.held[:0]
-				f.privName = strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")
-				f.privDepth = 1
+				f.privStack = []string{strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")}
+				f.privPendingName = ""
+				f.privMismatch = false
 				f.privPendingOpen = false
 				f.state = piPrivateBlock
 			}
@@ -912,7 +924,7 @@ var piLeadControlKeys = map[string]bool{
 	"action": true, "no_reply": true, "tool_call": true, "tool_calls": true,
 	"tool": true, "tool_name": true, "function_call": true, "function": true,
 	"name": true, "arguments": true, "args": true, "type": true,
-	"content": true, "input": true, "parameters": true, "id": true,
+	"content": true, "input": true, "parameters": true,
 }
 
 func piLeadJSONIsControl(raw []byte) bool {
@@ -973,6 +985,10 @@ func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
 		if len(f.held) > piLeadJSONLimit {
 			f.leadOverflow = true
 			f.held = nil
+			f.leadKeyBuf = nil
+			f.leadKey = ""
+			f.leadPendingKey = false
+			f.leadKeyString = false
 		}
 	}
 	if f.quoted {
@@ -1007,7 +1023,7 @@ func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
 	case '"':
 		f.quoted = true
 		f.escaped = false
-		f.leadKeyString = f.depth == 1 && f.bracket == 0 && f.leadExpectKey
+		f.leadKeyString = !f.leadOverflow && f.depth == 1 && f.bracket == 0 && f.leadExpectKey
 		if f.leadKeyString {
 			f.leadKeyBuf = append(f.leadKeyBuf[:0], c)
 		}
@@ -1040,6 +1056,34 @@ func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
 			}
 		}
 	}
+}
+
+func piPrivateCloseSuffix(held []byte) (string, bool) {
+	for name := range piPrivateBlockTags {
+		tag := "</" + name + ">"
+		if len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func piPrivateOpenSuffix(held []byte) (string, bool, bool) {
+	for name := range piPrivateBlockTags {
+		exact := "<" + name + ">"
+		if len(held) >= len(exact) && strings.EqualFold(string(held[len(held)-len(exact):]), exact) {
+			return name, true, true
+		}
+		if len(held) >= len(name)+2 {
+			suffix := string(held[len(held)-(len(name)+2):])
+			last := suffix[len(suffix)-1]
+			if strings.EqualFold(suffix[:len(suffix)-1], "<"+name) &&
+				(last == ' ' || last == '\t' || last == '\n' || last == '\r' || last == '/') {
+				return name, false, true
+			}
+		}
+	}
+	return "", false, false
 }
 
 func (f *piMarkupFilter) trimPrivateWindow() {

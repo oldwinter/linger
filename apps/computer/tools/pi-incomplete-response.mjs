@@ -267,7 +267,7 @@ function stripClosedPrivateSpans(text) {
     ) {
       continue;
     }
-    const inner = new RegExp(`</?${name}(?:\\s[^>]*)?/?>`, "g");
+    const inner = new RegExp(`</?${name}(?:\\s[^>]*)?/?>`, "gi");
     inner.lastIndex = tagPattern.lastIndex;
     let depth = 1;
     let spanEnd = -1;
@@ -295,55 +295,108 @@ function stripClosedPrivateSpans(text) {
 }
 
 function stripClosedChannelSpans(text) {
-  const tokenPattern = /<\|([^|>]*)\|>/g;
+  // Channel headers/delimiters are dropped entirely; only public payload
+  // text is kept, so visibility/envelope checks see payloads only. Private
+  // payloads (non-final channel after <|message|>, or after a direct private
+  // token) are suppressed until a public/final boundary token.
   let result = "";
-  let copyFrom = 0;
-  let suppressStart = -1;
+  let i = 0;
+  let suppress = false;
   let pendingChannel = null;
-  let match;
-  const flushSpan = (end) => {
-    result += text.slice(copyFrom, suppressStart);
-    copyFrom = end;
-    suppressStart = -1;
-  };
-  while ((match = tokenPattern.exec(text)) !== null) {
-    const core = match[1].trim().toLowerCase();
-    const tokenStart = match.index;
-    const tokenEnd = tokenPattern.lastIndex;
-    if (core === "channel") {
-      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(text.slice(tokenEnd));
-      if (suppressStart >= 0) {
-        flushSpan(tokenStart);
+  while (i < text.length) {
+    const lt = text.indexOf("<|", i);
+    if (lt < 0) {
+      if (!suppress) {
+        result += text.slice(i);
       }
+      break;
+    }
+    if (!suppress) {
+      result += text.slice(i, lt);
+    }
+    const end = text.indexOf("|>", lt + 2);
+    if (end < 0) {
+      if (!suppress) {
+        result += text.slice(lt);
+      }
+      break;
+    }
+    const core = text
+      .slice(lt + 2, end)
+      .trim()
+      .toLowerCase();
+    i = end + 2;
+    if (core === "channel") {
+      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(text.slice(i));
       pendingChannel = nameMatch ? nameMatch[1].toLowerCase() : "";
+      if (nameMatch) {
+        i += nameMatch[0].length;
+      }
+      suppress = false;
       continue;
     }
     if (core === "message") {
       if (
         pendingChannel !== null &&
         pendingChannel !== "" &&
-        pendingChannel !== "final" &&
-        suppressStart < 0
+        pendingChannel !== "final"
       ) {
-        suppressStart = tokenEnd;
+        suppress = true;
+      } else if (pendingChannel === "final") {
+        suppress = false;
       }
       pendingChannel = null;
       continue;
     }
     if (core === "end" || core === "return" || core === "final") {
-      if (suppressStart >= 0) {
-        flushSpan(tokenStart);
-      }
+      suppress = false;
       pendingChannel = null;
       continue;
     }
-    if (PRIVATE_DIRECT_TOKENS.has(core) && suppressStart < 0) {
-      suppressStart = tokenEnd;
+    if (PRIVATE_DIRECT_TOKENS.has(core)) {
+      suppress = true;
       pendingChannel = null;
     }
   }
-  result += text.slice(copyFrom);
   return result;
+}
+
+// Mirrors Go's lead-JSON EOF verdict on sanitized text: when the first
+// visible token is "{", quote-aware brace tracking must return to depth 0
+// (closed) by EOF or the unfinished object fails closed.
+function hasUnclosedLeadingJSON(text) {
+  const lead = /^[\s\p{Cf}]*/u.exec(text);
+  let i = lead ? lead[0].length : 0;
+  if (text[i] !== "{") {
+    return false;
+  }
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (; i < text.length; i += 1) {
+    const c = text[i];
+    if (quoted) {
+      if (escaped) {
+        escaped = false;
+      } else if (c === "\\") {
+        escaped = true;
+      } else if (c === '"') {
+        quoted = false;
+      }
+      continue;
+    }
+    if (c === '"') {
+      quoted = true;
+    } else if (c === "{") {
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return false;
+      }
+    }
+  }
+  return depth > 0 || quoted;
 }
 
 // Parser-state mirror of the Go streaming filter's EOF verdict: unclosed
@@ -616,8 +669,10 @@ function hasUnsafeTruncatedControlMarkup(content) {
   if (!combinedText) {
     return false;
   }
+  const sanitized = stripClosedPrivateSpans(combinedText);
   return (
-    hasControlEnvelope(stripClosedPrivateSpans(combinedText)) ||
+    hasControlEnvelope(sanitized) ||
+    hasUnclosedLeadingJSON(sanitized) ||
     hasUnclosedPrivateMarkup(combinedText) ||
     hasTrailingPartialControlTag(combinedText) ||
     hasUnclosedInlineCallObject(combinedText)

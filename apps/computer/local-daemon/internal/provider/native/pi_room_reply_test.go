@@ -550,6 +550,7 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{`<tool_call id="1">private-note`, piReplyInvalidContent},
 		// Round-4: nested unclosed think, sticky lead-JSON control keys.
 		{"<think><think>plan</think>private-note", piReplyInvalidContent},
+		{"<think><analysis>plan</think>private-note", piReplyInvalidContent},
 		{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
@@ -573,6 +574,9 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 
 	if body, reason := piSafeTruncatedPublicBody(`<tool_call id="1">private-note` + strings.Repeat("x", 16354)); body != "" || reason != piReplyInvalidContent {
 		t.Fatalf("overflow tool block = (%q, %q), want invalid_content", body, reason)
+	}
+	if body, reason := piSafeTruncatedPublicBody(`{"summary":"ok","id":1}`); body != `{"summary":"ok","id":1}` || reason != "" {
+		t.Fatalf("summary+id JSON = (%q, %q), want intact delivery", body, reason)
 	}
 
 	if runtime.GOOS == "windows" {

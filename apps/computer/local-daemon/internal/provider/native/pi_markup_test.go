@@ -96,6 +96,21 @@ var piMarkupExamples = map[string]string{
 
 	// Round-4 P2-1: JSON inside a closed private span is not a public envelope.
 	`<think>{"action":"plan"}</think>Visible answer`: "Visible answer",
+
+	// Round-5 P1-1: mismatched nesting stays suppressed through EOF; balanced
+	// mixed nesting releases public prose only after the outermost close.
+	`<think><analysis>plan</think>private-note`:              "",
+	`<think><analysis>plan</analysis></think>Visible answer`: "Visible answer",
+
+	// Round-5 P1-2: vertical-tab/form-feed leading whitespace is invisible.
+	"\v{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+	"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+	"\vVisible": "\vVisible",
+	"\fVisible": "\fVisible",
+
+	// Round-5 P2-1: "id" alone is not a sticky control key.
+	`{"summary":"ok","id":1}`: `{"summary":"ok","id":1}`,
+	`{"id":1,"summary":"ok"}`: `{"id":1,"summary":"ok"}`,
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
@@ -120,6 +135,36 @@ func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
 	}
 	if got := f.flush(); got != "" {
 		t.Fatalf("flush after close = %q, want empty", got)
+	}
+}
+
+func TestPiMarkupOverflowBoundsBuffers(t *testing.T) {
+	// P2-2: an over-cap leading JSON key string must not retain key bytes
+	// after held overflows; capture is disabled until the object ends.
+	keyInput := `{"` + strings.Repeat("k", 131072)
+	var kf piMarkupFilter
+	if got := kf.push(keyInput); got != "" {
+		t.Fatalf("overflow key stream emitted %d bytes", len(got))
+	}
+	if len(kf.leadKeyBuf) != 0 || len(kf.held) != 0 || kf.leadKey != "" {
+		t.Fatalf("key overflow retained leadKeyBuf=%d held=%d leadKey=%q bytes", len(kf.leadKeyBuf), len(kf.held), kf.leadKey)
+	}
+	if got := kf.flush(); got != "" {
+		t.Fatalf("unresolved overflow JSON flushed %q", got)
+	}
+
+	// P2-3: attributed tool headers enforce the same 16 KiB cap in
+	// piTagAttrs, retaining overflow suppression into piXMLToolBlock.
+	attrInput := `<tool_call id="` + strings.Repeat("a", 131072)
+	var af piMarkupFilter
+	if got := af.push(attrInput); got != "" {
+		t.Fatalf("overflow attr stream emitted %d bytes", len(got))
+	}
+	if af.state != piTagAttrs || !af.toolOverflow || len(af.held) >= piToolBlockLimit {
+		t.Fatalf("attr overflow state=%v toolOverflow=%v held=%d bytes", af.state, af.toolOverflow, len(af.held))
+	}
+	if got := af.push(`">secret</tool_call>Visible`); got != "Visible" {
+		t.Fatalf("after attr overflow close pushed = %q, want Visible", got)
 	}
 }
 

@@ -1530,6 +1530,9 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"Cf prefix after closed think", []string{"<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
 		{"nested think blocks", []string{"<think><think>plan</think>private-note"}, "<think><think>plan</think>private-note", "private-note"},
 		{"overflow unclosed attributed tool_call", []string{`<tool_call id="1">private-note` + strings.Repeat("x", 16354)}, `<tool_call id="1">private-note` + strings.Repeat("x", 16354), "private-note"},
+		{"mismatched nested private tags", []string{"<think><analysis>plan</think>private-note"}, "<think><analysis>plan</think>private-note", "private-note"},
+		{"vertical tab prefix envelope", []string{"\v{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\v{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"form feed prefix envelope", []string{"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\f{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1569,16 +1572,20 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
-		name   string
-		deltas []string
-		raw    string
+		name       string
+		deltas     []string
+		raw        string
+		wantOutput string
 	}{
-		{"closed think block", []string{"<think>plan</think>Visible answer"}, "<think>plan</think>Visible answer"},
-		{"closed think block split chunks", []string{"<thi", "nk>plan</thi", "nk>Visible answer"}, "<think>plan</think>Visible answer"},
-		{"analysis to final channel", []string{"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"}, "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"},
-		{"closed scratchpad block", []string{"<scratchpad>plan</scratchpad>Visible answer"}, "<scratchpad>plan</scratchpad>Visible answer"},
-		{"json inside closed think block", []string{`<think>{"action":"plan"}</think>Visible answer`}, `<think>{"action":"plan"}</think>Visible answer`},
-		{"nested closed think blocks", []string{"<think><think>plan</think></think>Visible answer"}, "<think><think>plan</think></think>Visible answer"},
+		{"closed think block", []string{"<think>plan</think>Visible answer"}, "<think>plan</think>Visible answer", "Visible answer"},
+		{"closed think block split chunks", []string{"<thi", "nk>plan</thi", "nk>Visible answer"}, "<think>plan</think>Visible answer", "Visible answer"},
+		{"analysis to final channel", []string{"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"}, "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer", "Visible answer"},
+		{"closed scratchpad block", []string{"<scratchpad>plan</scratchpad>Visible answer"}, "<scratchpad>plan</scratchpad>Visible answer", "Visible answer"},
+		{"json inside closed think block", []string{`<think>{"action":"plan"}</think>Visible answer`}, `<think>{"action":"plan"}</think>Visible answer`, "Visible answer"},
+		{"nested closed think blocks", []string{"<think><think>plan</think></think>Visible answer"}, "<think><think>plan</think></think>Visible answer", "Visible answer"},
+		{"balanced mixed nested tags", []string{"<think><analysis>plan</analysis></think>Visible answer"}, "<think><analysis>plan</analysis></think>Visible answer", "Visible answer"},
+		{"summary with id key", []string{`{"summary":"ok","id":1}`}, `{"summary":"ok","id":1}`, `{"summary":"ok","id":1}`},
+		{"id key first", []string{`{"id":1,"summary":"ok"}`}, `{"id":1,"summary":"ok"}`, `{"id":1,"summary":"ok"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1600,8 +1607,8 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 			turn.apply(piAssistantEndFrame(t, "length", "", []any{
 				map[string]any{"type": "text", "text": tc.raw},
 			}, 4096), now)
-			if turn.failure != "" || turn.truncatedReason != TruncatedReasonMaxTokens || turn.output != "Visible answer" {
-				t.Fatalf("failure=%q truncatedReason=%q output=%q, want preserved Visible answer with max_tokens", turn.failure, turn.truncatedReason, turn.output)
+			if turn.failure != "" || turn.truncatedReason != TruncatedReasonMaxTokens || turn.output != tc.wantOutput {
+				t.Fatalf("failure=%q truncatedReason=%q output=%q, want preserved %q with max_tokens", turn.failure, turn.truncatedReason, turn.output, tc.wantOutput)
 			}
 			var gotResp *Event
 			for _, ev := range piDrainEmitted(turn) {
@@ -1613,8 +1620,8 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 			if gotResp == nil || gotResp.IsError || gotResp.Response == nil || gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
 				t.Fatalf("model response = %+v, want non-error max_tokens response", gotResp)
 			}
-			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "Visible answer" || reason != "" {
-				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean Visible answer delivery", tc.raw, body, reason)
+			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != tc.wantOutput || reason != "" {
+				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean %q delivery", tc.raw, body, reason, tc.wantOutput)
 			}
 		})
 	}

@@ -11997,6 +11997,9 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     "<think>plan</think>Visible answer",
     "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
     '<think>{"action":"plan"}</think>Visible answer',
+    "<think><analysis>plan</analysis></think>Visible answer",
+    '{"summary":"ok","id":1}',
+    '{"summary":"ok"}',
   ]) {
     handlers.get("before_provider_request")?.(
       { payload: { max_tokens: 4096 } },
@@ -12121,6 +12124,31 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     [{ type: "text", text: "<think><think>plan</think>private-note" }],
     [{ type: "text", text: "<think>plan</think>" }],
     [{ type: "text", text: '<tool_call id="1' }],
+    // Round-5 mirrors: mismatched nesting, \v/\f prefixes, closed channel
+    // markers with empty public payload, case-insensitive close tags, and
+    // unfinished leading JSON at EOF.
+    [{ type: "text", text: "<think><analysis>plan</think>private-note" }],
+    [
+      {
+        type: "text",
+        text: '\v{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '\f{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|>plan<|end|>" }],
+    [
+      {
+        type: "text",
+        text: "<|channel|>analysis<|message|>plan<|end|>",
+      },
+    ],
+    [{ type: "text", text: "<THINK>plan</THINK>" }],
+    [{ type: "text", text: '{"summary":"ok' }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },
