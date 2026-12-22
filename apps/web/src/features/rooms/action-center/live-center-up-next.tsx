@@ -5,6 +5,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  type QueryClient,
   QueryClientContext,
   useMutation,
   useQueries,
@@ -33,9 +34,11 @@ import {
   promoteLookAroundSuggestion,
   sidebarMessages as tm,
 } from "./live-center-ui";
+import type { PopoverSuggestionTarget } from "./popover-lingerx/activity-popover-types";
+import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
 
 const MAX_SUGGESTION_AGENTS = 10;
-const MAX_COMPACT_SUGGESTIONS = 4;
+export const MAX_COMPACT_SUGGESTIONS = 4;
 
 export interface LiveCenterUpNextAgentOption extends LiveCenterAgentOption {
   /** Whether the signed-in user owns this Agent and can run, start, or dismiss Look Around items. Defaults to true when omitted. */
@@ -61,10 +64,13 @@ export interface LiveCenterUpNextSectionProps {
   agentActorId: string | null;
   agentOptions: readonly LiveCenterUpNextAgentOption[];
   compact?: boolean;
+  hasDraft?: (key: string) => boolean;
   hideWhenEmpty?: boolean;
   onPromoted?: (workItemId: string) => void;
+  onSelectSuggestion?: (suggestion: PopoverSuggestionTarget) => void;
   onViewAll?: () => void;
   query: string;
+  selectedTargetKey?: string | null;
   tenantId: string;
 }
 
@@ -94,15 +100,19 @@ export function useLiveCenterUpNextData({
   agentActorId,
   agentOptions,
   query,
+  queryClient: explicitQueryClient,
   tenantId,
 }: {
   agentActorId: string | null;
   agentOptions: readonly LiveCenterUpNextAgentOption[];
   query: string;
+  queryClient?: QueryClient;
   tenantId: string;
 }) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
+  const contextQueryClient = useContext(QueryClientContext);
+  const resolvedQueryClient = explicitQueryClient ?? contextQueryClient;
   const canFetch = Boolean(
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
@@ -127,48 +137,54 @@ export function useLiveCenterUpNextData({
     return prioritized.slice(0, MAX_SUGGESTION_AGENTS);
   }, [agentActorId, agentOptions]);
 
-  const configQueries = useQueries({
-    queries: targetAgents.map((agent) => ({
-      enabled: canFetch && agent.canManage !== false,
-      queryFn: () =>
-        teamHubData(
-          runtime!.client.api.GET(
-            "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
-            {
-              params: { path: { agentId: agent.actorId, tenantId } },
-            },
-          ),
-        ),
-      queryKey: agentLookAroundConfigQueryKey(tenantId, agent.actorId),
-      retry: false,
-      staleTime: 60_000,
-    })),
-  });
-
-  const suggestionQueries = useQueries({
-    queries: targetAgents.map((agent) => ({
-      enabled: canFetch,
-      queryFn: () =>
-        teamHubData(
-          runtime!.client.api.GET(
-            "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
-            {
-              params: {
-                path: { agentId: agent.actorId, tenantId },
-                query: { status: "open" },
+  const configQueries = useQueries(
+    {
+      queries: targetAgents.map((agent) => ({
+        enabled: canFetch && agent.canManage !== false,
+        queryFn: () =>
+          teamHubData(
+            runtime!.client.api.GET(
+              "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+              {
+                params: { path: { agentId: agent.actorId, tenantId } },
               },
-            },
+            ),
           ),
+        queryKey: agentLookAroundConfigQueryKey(tenantId, agent.actorId),
+        retry: false,
+        staleTime: 60_000,
+      })),
+    },
+    resolvedQueryClient,
+  );
+
+  const suggestionQueries = useQueries(
+    {
+      queries: targetAgents.map((agent) => ({
+        enabled: canFetch,
+        queryFn: () =>
+          teamHubData(
+            runtime!.client.api.GET(
+              "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+              {
+                params: {
+                  path: { agentId: agent.actorId, tenantId },
+                  query: { status: "open" },
+                },
+              },
+            ),
+          ),
+        queryKey: agentLookAroundSuggestionsQueryKey(
+          tenantId,
+          agent.actorId,
+          "open",
         ),
-      queryKey: agentLookAroundSuggestionsQueryKey(
-        tenantId,
-        agent.actorId,
-        "open",
-      ),
-      retry: false,
-      staleTime: 60_000,
-    })),
-  });
+        retry: false,
+        staleTime: 60_000,
+      })),
+    },
+    resolvedQueryClient,
+  );
 
   const enabledAgentIds = useMemo(() => {
     const ids: string[] = [];
@@ -236,10 +252,13 @@ function LiveCenterUpNextSectionConnected({
   agentActorId,
   agentOptions,
   compact = false,
+  hasDraft,
   hideWhenEmpty = false,
   onPromoted,
+  onSelectSuggestion,
   onViewAll,
   query,
+  selectedTargetKey,
   tenantId,
 }: LiveCenterUpNextSectionProps) {
   const { t } = useTranslation();
@@ -510,13 +529,11 @@ function LiveCenterUpNextSectionConnected({
           {visibleSuggestions.map((entry) => {
             const key = suggestionKey(entry);
             const isBusy = busyKeys.has(key);
-            return (
-              <div
-                className="flex flex-col gap-2 rounded-xl border border-border/75 bg-card/70 px-2.5 py-2.5 transition-colors hover:border-border-hover hover:bg-accent/40"
-                data-testid={`live-center-suggestion-${entry.id}`}
-                key={key}
-                role="listitem"
-              >
+            const targetKey = `suggestion:${key}`;
+            const selected = selectedTargetKey === targetKey;
+            const suggestionHasDraft = Boolean(hasDraft?.(targetKey));
+            const cardBody = (
+              <>
                 <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                   <ActorAvatar
                     actorId={entry.agentActorId}
@@ -528,8 +545,16 @@ function LiveCenterUpNextSectionConnected({
                   <span className="truncate font-medium text-foreground/80">
                     {entry.agentName}
                   </span>
+                  {suggestionHasDraft ? (
+                    <span
+                      className="ml-auto inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[10px] leading-3.5 font-medium text-foreground/80"
+                      data-testid="live-center-row-draft"
+                    >
+                      {t(pm.draftBadge)}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="min-w-0">
+                <div className="mt-1.5 min-w-0">
                   <p className="min-w-0 text-[13px] leading-5 font-medium text-foreground [overflow-wrap:anywhere]">
                     {entry.title}
                   </p>
@@ -539,6 +564,37 @@ function LiveCenterUpNextSectionConnected({
                     </p>
                   ) : null}
                 </div>
+              </>
+            );
+            return (
+              <div
+                className={cn(
+                  "flex flex-col gap-2 rounded-xl border px-2.5 py-2.5 transition-colors",
+                  selected
+                    ? "border-border-hover bg-accent/65 ring-1 ring-inset ring-border-hover"
+                    : "border-border/75 bg-card/70 hover:border-border-hover hover:bg-accent/40",
+                )}
+                data-popover-selected={selected ? "true" : undefined}
+                data-testid={`live-center-suggestion-${entry.id}`}
+                key={key}
+                role="listitem"
+              >
+                {onSelectSuggestion ? (
+                  <button
+                    className="w-full min-w-0 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    onClick={() =>
+                      onSelectSuggestion({
+                        ...entry,
+                        kind: "suggestion",
+                      })
+                    }
+                    type="button"
+                  >
+                    {cardBody}
+                  </button>
+                ) : (
+                  cardBody
+                )}
                 {entry.canManage ? (
                   <div className="flex items-center gap-1.5">
                     <button

@@ -280,27 +280,29 @@ describe("LiveCenterPanel", () => {
     );
     expect(screen.getByText("Verify staging migration")).toBeVisible();
 
-    // Clicking a Work Item row opens inline detail WITHOUT navigating away from the active chat!
+    // Clicking a Work Item row opens the floating interactive popover WITHOUT navigating away from the active chat,
+    // while keeping the left Live Center feed visible for seamless switching!
     fireEvent.click(screen.getByText("Verify staging migration"));
-    const detailPane = await screen.findByTestId("live-center-detail-pane");
-    expect(detailPane).toBeVisible();
+    const popoverPanel = await screen.findByTestId("activity-popover-panel");
+    expect(popoverPanel).toBeVisible();
+    expect(screen.getByTestId("live-center-feed")).toBeVisible();
     expect(screen.getByTestId("current-location")).toHaveTextContent(
       `/t/${tenantId}/rooms/room-active/chat`,
     );
     expect(onNavigate).not.toHaveBeenCalled();
 
-    // Returning via Back keeps current chat unchanged.
-    fireEvent.click(within(detailPane).getByRole("button", { name: "Back" }));
-    expect(screen.queryByTestId("live-center-detail-pane")).toBeNull();
+    // Closing the popover keeps current chat unchanged.
+    fireEvent.click(within(popoverPanel).getByTestId("activity-popover-close"));
+    expect(screen.queryByTestId("activity-popover-panel")).toBeNull();
     expect(screen.getByTestId("current-location")).toHaveTextContent(
       `/t/${tenantId}/rooms/room-active/chat`,
     );
 
-    // Explicitly clicking Open chat inside inline detail jumps to that item's room.
+    // Explicitly clicking Open in chat inside the popover jumps to that item's room.
     fireEvent.click(screen.getByText("Verify staging migration"));
-    const reopenedDetail = await screen.findByTestId("live-center-detail-pane");
+    const reopenedPopover = await screen.findByTestId("activity-popover-panel");
     fireEvent.click(
-      within(reopenedDetail).getByRole("button", { name: /Open Codex/i }),
+      within(reopenedPopover).getByTestId("activity-popover-open-chat"),
     );
     expect(onNavigate).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("current-location")).toHaveTextContent(
@@ -919,11 +921,11 @@ describe("LiveCenterPanel", () => {
     const decisionCard = await screen.findByTestId(
       "live-center-decision-dec-thread-1",
     );
-    // Open standalone decision detail pane, then jump to room.
+    // Open standalone decision popover, then explicitly jump to room.
     fireEvent.click(within(decisionCard).getByText("Deploy thread"));
-    const detailPane = await screen.findByTestId("live-center-detail-pane");
+    const decisionPopover = await screen.findByTestId("activity-popover-panel");
     fireEvent.click(
-      within(detailPane).getByRole("button", { name: /Open Deploy thread/i }),
+      within(decisionPopover).getByTestId("activity-popover-open-chat"),
     );
     expect(screen.getByTestId("current-location")).toHaveTextContent(
       `/t/${tenantId}/rooms/room-parent/chat?thread=msg-root-deploy&message=msg-dec-9`,

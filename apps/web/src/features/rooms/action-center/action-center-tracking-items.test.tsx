@@ -361,14 +361,15 @@ describe("ActionCenterDrawer due_tracking_items (#924)", () => {
       )?.href,
     ).toBe(`/t/${tenantId}/rooms/room-ops/chat?message=msg-internal`);
 
-    // Cross-tenant or protocol-relative paths fall back safely.
+    // Cross-tenant paths are rejected outright (consistent with Activity
+    // Popover), while unknown protocol-relative paths fall back safely.
     expect(
       resolveTrackingItemSourceLink(
         "/t/other-tenant/rooms/room-ops/chat",
         tenantId,
         roomsById,
-      )?.href,
-    ).toBe(`/t/${tenantId}/library/remembered`);
+      ),
+    ).toBeNull();
     expect(
       resolveTrackingItemSourceLink("//evil.example/phish", tenantId, roomsById)
         ?.href,
