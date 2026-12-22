@@ -390,5 +390,25 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
       "`a|b`",
       "beta",
     ]);
+
+    // Round 3 P1-4: An unclosed backtick in cell 0 must NEVER cross an
+    // unescaped `|` to steal the opening backtick of `` `Beta` `` in cell 1.
+    expect(splitMarkdownTableRow("| Alpha` | `Beta` |")).toEqual([
+      "Alpha`",
+      "`Beta`",
+    ]);
+    expect(splitMarkdownTableRow("| Alpha` | `Beta` |", 2)).toEqual([
+      "Alpha`",
+      "`Beta`",
+    ]);
+    expect(splitMarkdownTableRow("| Alpha` | Beta` |", 2)).toEqual([
+      "Alpha`",
+      "Beta`",
+    ]);
+    expect(splitMarkdownTableRow("| Code | `a|b` | Preserved |", 3)).toEqual([
+      "Code",
+      "`a|b`",
+      "Preserved",
+    ]);
   });
 });

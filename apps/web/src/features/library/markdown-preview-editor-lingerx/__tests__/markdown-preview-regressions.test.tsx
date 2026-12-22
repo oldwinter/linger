@@ -1964,3 +1964,594 @@ describe("Codex Round 2 regressions (all 11 P1 + 4 P2 findings)", () => {
     }
   });
 });
+
+describe("Codex Round 3 regressions (final 4 P1 + 2 P2 findings)", () => {
+  it("Round 3 P1-1: Ctrl+S flush of unblurred property tag/key never emits a transient clean window and survives active query errors", async () => {
+    const dirtyTransitions: boolean[] = [];
+    const setDirtyCalls: boolean[] = [];
+    const originalSetDirty = markdownDirtyGuardRegistry.setDirty.bind(
+      markdownDirtyGuardRegistry,
+    );
+    const setDirtySpy = vi
+      .spyOn(markdownDirtyGuardRegistry, "setDirty")
+      .mockImplementation((id, dirty) => {
+        setDirtyCalls.push(dirty);
+        originalSetDirty(id, dirty);
+      });
+
+    let resolveSave!: () => void;
+    const savedSnapshots: string[] = [];
+    const onSave = vi.fn(
+      (next: string) =>
+        new Promise<void>((resolve) => {
+          savedSnapshots.push(next);
+          resolveSave = resolve;
+        }),
+    );
+
+    try {
+      const view = render(
+        <PanelTabGuardProvider value="file:doc-atomic-flush">
+          <MarkdownPreviewEditor
+            ariaLabel="atomic.md"
+            documentId="doc-atomic-flush"
+            initialMarkdown={
+              "---\nauthor: Alice\ntags:\n  - alpha\n---\n\nBody"
+            }
+            onDirtyChange={(dirty) => dirtyTransitions.push(dirty)}
+            onSave={onSave}
+            resetKey="doc-atomic-flush"
+          />
+        </PanelTabGuardProvider>,
+      );
+
+      // Type ONLY an unblurred tag draft (draftMarkdown still equals savedMarkdown).
+      const tagInput = screen.getByTestId("md-prop-tag-input-tags");
+      fireEvent.change(tagInput, { target: { value: "urgent" } });
+      await waitFor(() => {
+        expect(
+          markdownDirtyGuardRegistry.isTabDirty("file:doc-atomic-flush"),
+        ).toBe(true);
+      });
+
+      // Reset history right before Ctrl+S so we observe every single transition during flush.
+      dirtyTransitions.length = 0;
+      setDirtyCalls.length = 0;
+
+      fireEvent.keyDown(tagInput, { ctrlKey: true, key: "s" });
+      await waitFor(() => expect(savedSnapshots).toHaveLength(1));
+
+      // Neither onDirtyChange nor the dirty guard registry may ever dip to false while saving!
+      expect(dirtyTransitions).not.toContain(false);
+      expect(setDirtyCalls).not.toContain(false);
+      expect(
+        markdownDirtyGuardRegistry.isTabDirty("file:doc-atomic-flush"),
+      ).toBe(true);
+      expect(savedSnapshots[0]).toContain("  - urgent");
+
+      await act(async () => {
+        resolveSave();
+        await Promise.resolve();
+      });
+      view.unmount();
+    } finally {
+      setDirtySpy.mockRestore();
+    }
+  });
+
+  it("Round 3 P1-2: late v2 save resolving while v3 body is still loading never downgrades query cache or cancels v3 fetch", async () => {
+    const runtime = createDocumentTestRuntime();
+    const docV1 = await seedRoomUpload(
+      runtime,
+      "pending-v3-late-v2",
+      {
+        file: new File(["# Doc\n\nBody v1"], "spec.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const v2 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-pending-v3-2",
+      2,
+      "# Doc\n\nSaved v2",
+    );
+    const v3 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-pending-v3-3",
+      3,
+      "# Doc\n\nRemote v3",
+    );
+    const docV3: TeamHubDocument = { ...docV1, current_version: v3 };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(
+      documentQueryKey(docV1.tenant_id, docV1.id),
+      docV1,
+    );
+
+    let resolveLateV2!: (ver: TeamHubDocumentVersion) => void;
+    const uploadSpy = vi
+      .spyOn(runtime.client, "uploadDocumentVersion")
+      .mockImplementationOnce(
+        () =>
+          new Promise<TeamHubDocumentVersion>((resolve) => {
+            resolveLateV2 = resolve;
+          }),
+      );
+
+    const onVersionSaved = vi.fn();
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <DocumentVersionPreview
+              client={runtime.client}
+              document={docV1}
+              onVersionSaved={onVersionSaved}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    // Edit & trigger save (in-flight v2).
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Draft edited on v1" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+
+    // Hold v3 body download pending while v3 metadata arrives.
+    let resolveV3Body!: (res: { blob: Blob; mediaType: string }) => void;
+    let capturedV3Signal: AbortSignal | undefined;
+    const downloadSpy = vi
+      .spyOn(runtime.client, "downloadDocumentVersion")
+      .mockImplementationOnce(
+        (_verId, options) =>
+          new Promise((resolve) => {
+            capturedV3Signal = options?.signal;
+            resolveV3Body = resolve;
+          }),
+      );
+
+    queryClient.setQueryData(
+      documentQueryKey(docV1.tenant_id, docV1.id),
+      docV3,
+    );
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <DocumentVersionPreview
+              client={runtime.client}
+              document={docV3}
+              onVersionSaved={onVersionSaved}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(resolveV3Body).toBeTypeOf("function"));
+
+    // Late v2 save resolves BEFORE v3 body finishes loading -> must be rejected as conflict!
+    await act(async () => {
+      resolveLateV2(v2);
+      await Promise.resolve();
+    });
+
+    expect(onVersionSaved).not.toHaveBeenCalled();
+    expect(capturedV3Signal?.aborted).toBe(false);
+    expect(
+      queryClient.getQueryData<TeamHubDocument>(
+        documentQueryKey(docV1.tenant_id, docV1.id),
+      )?.current_version?.id,
+    ).toBe(v3.id);
+
+    // Finish v3 body download -> conflict banner renders cleanly for v3!
+    const v3Blob = documentSeeds(runtime).contents.get(v3.id)!;
+    await act(async () => {
+      resolveV3Body({ blob: v3Blob, mediaType: "text/markdown" });
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+    expect(downloadSpy).toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("Round 3 P1-3: preserves 409-probed v2 filename after Adopt Latest and prefers fresher same-version rename on Overwrite Save", async () => {
+    const runtime = createDocumentTestRuntime();
+    const docV1 = await seedRoomUpload(
+      runtime,
+      "adopt-probed-rename",
+      {
+        file: new File(["# Spec\n\nBody v1"], "v1-old-title.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const v2 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-adopt-rename-2",
+      2,
+      "# Spec\n\nRemote v2 body",
+      "v2-remote-renamed.md",
+    );
+    const remoteDocV2: TeamHubDocument = {
+      ...docV1,
+      title: "v2-remote-renamed.md",
+      current_version: v2,
+    };
+
+    runtime.server.on("GET", "/v0/documents/{documentId}", () => remoteDocV2);
+
+    const uploadedFilenames: string[] = [];
+    const uploadSpy = vi.spyOn(runtime.client, "uploadDocumentVersion");
+    uploadSpy.mockImplementationOnce(async () => {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      });
+    });
+    uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+      uploadedFilenames.push(payload.file.name);
+      return seedNextMarkdownVersion(
+        runtime,
+        remoteDocV2,
+        "ver-adopt-rename-3",
+        3,
+        await payload.file.text(),
+        payload.file.name,
+      );
+    });
+
+    // Part A: Adopt latest v2 (while parent prop still holds v1-old-title.md), edit, and save.
+    const viewA = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview client={runtime.client} document={docV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Stale edit triggering 409" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Adopt latest v2, edit it, and save while prop `document` still has `v1-old-title.md`.
+    fireEvent.click(screen.getByTestId("md-conflict-adopt"));
+    expect(await screen.findByText("Remote v2 body")).toBeVisible();
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Edited on top of adopted v2" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+
+    await waitFor(() => expect(uploadedFilenames).toHaveLength(1));
+    expect(uploadedFilenames[0]).toBe("v2-remote-renamed.md");
+    viewA.unmount();
+
+    // Part B: Same v2 is renamed AGAIN in props before user clicks Overwrite & save.
+    const docB1 = await seedRoomUpload(
+      runtime,
+      "same-version-rename-overwrite",
+      {
+        file: new File(["# Plan\n\nBody v1"], "plan-v1.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const bV2 = await seedNextMarkdownVersion(
+      runtime,
+      docB1,
+      "ver-same-rename-2",
+      2,
+      "# Plan\n\nRemote v2",
+      "plan-v2-first.md",
+    );
+    const remoteDocB2First: TeamHubDocument = {
+      ...docB1,
+      title: "plan-v2-first.md",
+      current_version: bV2,
+    };
+    const remoteDocB2Second: TeamHubDocument = {
+      ...remoteDocB2First,
+      title: "plan-v2-second.md",
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}",
+      () => remoteDocB2First,
+    );
+
+    const overwriteFilenames: string[] = [];
+    uploadSpy.mockReset();
+    uploadSpy.mockImplementationOnce(async () => {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      });
+    });
+    uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+      overwriteFilenames.push(payload.file.name);
+      return seedNextMarkdownVersion(
+        runtime,
+        remoteDocB2Second,
+        "ver-same-rename-3",
+        3,
+        await payload.file.text(),
+        payload.file.name,
+      );
+    });
+
+    const viewB = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface document={docB1} node={docB1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Local overwrite draft" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Same v2 receives a newer rename in props before clicking Overwrite & save!
+    viewB.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            document={remoteDocB2Second}
+            node={remoteDocB2Second}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByTestId("md-conflict-overwrite"));
+
+    await waitFor(() => expect(overwriteFilenames).toHaveLength(1));
+    expect(overwriteFilenames[0]).toBe("plan-v2-second.md");
+    viewB.unmount();
+  });
+
+  it("Round 3 P1-4: typing a single backtick in left table cell, blurring, reopening, and replacing preserves right `Beta` cell", async () => {
+    const savedSnapshots: string[] = [];
+    render(
+      <MarkdownPreviewEditor
+        ariaLabel="table-reopen-backtick.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| Alpha | `Beta` |"}
+        onSave={async (next) => {
+          savedSnapshots.push(next);
+        }}
+        resetKey="table-reopen-backtick-doc"
+      />,
+    );
+
+    // 1. Open left cell, type a lone unpaired backtick, and blur.
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const firstInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(firstInput, { target: { value: "Alpha`" } });
+    fireEvent.blur(firstInput);
+
+    // Verify both cells remain distinct after blur re-render.
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("Alpha`");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("Beta");
+
+    // 2. Reopen left cell, replace all text with "Gamma", blur, and save.
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const secondInput = screen.getByTestId("md-inline-block-input");
+    expect(secondInput).toHaveValue("Alpha`");
+    fireEvent.change(secondInput, { target: { value: "Gamma" } });
+    fireEvent.blur(secondInput);
+
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(savedSnapshots).toHaveLength(1));
+    expect(savedSnapshots[0]).toContain("| Gamma | `Beta` |");
+  });
+
+  it("Round 3 P2-1 & P2-2: UnifiedDocumentBody localizes plain session errors and successful manual session renewal clears prior refresh error banner", async () => {
+    const runtime = createDocumentTestRuntime();
+    const doc = await seedRoomUpload(
+      runtime,
+      "p2-unified-and-renewal",
+      {
+        file: new File(["# Title\n\nBody text"], "p2.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+
+    // P2-1: UnifiedDocumentBody dirty error banner hides raw English session error strings.
+    const makeModel = (error: string | null): UnifiedDocumentPageModel =>
+      ({
+        actor: undefined,
+        canRetryLoad: true,
+        client: runtime.client,
+        currentVersion: doc.current_version,
+        document: doc,
+        documentActionError: null,
+        documentId: doc.id,
+        error,
+        exportError: null,
+        retryLoad: vi.fn(),
+        session: null,
+        tenantId: doc.tenant_id,
+      }) as unknown as UnifiedDocumentPageModel;
+    const wikiLinks = {
+      error: null,
+      openLink: vi.fn(),
+      pending: false,
+    } as unknown as Parameters<typeof UnifiedDocumentBody>[0]["wikiLinks"];
+    const contentRef = createRef<HTMLDivElement | null>();
+
+    const unifiedView = render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel(null)}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Dirty before session metadata error" },
+    });
+
+    unifiedView.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel(
+                "TeamHub returned inconsistent Document session metadata.",
+              )}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const dirtyBanner = await screen.findByTestId(
+      "unified-document-dirty-error-banner",
+    );
+    expect(dirtyBanner).not.toHaveTextContent(
+      "TeamHub returned inconsistent Document session metadata.",
+    );
+    expect(dirtyBanner).toHaveTextContent(
+      "Could not refresh the latest preview. Your unsaved draft is safely kept.",
+    );
+    unifiedView.unmount();
+
+    // P2-2: Manual session renewal failing once shows refresh error banner; subsequent renewal succeeding clears it.
+    const renewDoc = await seedRoomUpload(
+      runtime,
+      "p2-manual-renew-clears-error",
+      {
+        file: new File(["# Title\n\nOriginal"], "renew.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+
+    const firstExpiresAt = new Date(Date.now() + 60_000).toISOString();
+    let sessionCall = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () => {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return {
+            expires_at: firstExpiresAt,
+            preview_url:
+              "https://preview.example.test/v0/document-previews/tok-1/renew.md",
+          };
+        }
+        if (sessionCall === 2) {
+          throw new Error("Temporary network error");
+        }
+        return {
+          expires_at: new Date(
+            Date.parse(firstExpiresAt) + 120_000,
+          ).toISOString(),
+          preview_url:
+            "https://preview.example.test/v0/document-previews/tok-3/renew.md",
+        };
+      },
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const view = render(
+        <MemoryRouter>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <DocumentVersionPreview
+              client={runtime.client}
+              document={renewDoc}
+            />
+          </TeamHubRuntimeProvider>
+        </MemoryRouter>,
+      );
+      expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+      // Make dirty so failed manual session refresh shows inline error banner.
+      fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+      fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+        target: { value: "Dirty draft during renewal retry" },
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(61_000);
+      });
+      const refreshBtn = await screen.findByRole("button", {
+        name: "Refresh preview",
+      });
+
+      // Attempt 1 fails -> inline refresh error banner appears.
+      fireEvent.click(refreshBtn);
+      expect(
+        await screen.findByTestId("md-preview-refresh-error"),
+      ).toBeVisible();
+
+      // Attempt 2 succeeds -> stale refresh error banner AND expiry notice both clear!
+      fireEvent.click(screen.getByRole("button", { name: "Refresh preview" }));
+      await waitFor(() => {
+        expect(screen.queryByTestId("md-preview-refresh-error")).toBeNull();
+        expect(
+          screen.queryByRole("button", { name: "Refresh preview" }),
+        ).toBeNull();
+      });
+      expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+        "Dirty draft during renewal retry",
+      );
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

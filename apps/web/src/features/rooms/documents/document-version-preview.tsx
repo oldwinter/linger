@@ -80,6 +80,7 @@ interface LoadedDocumentPreview {
 interface PendingRemoteDocumentPreview {
   readonly documentId: string;
   readonly latestFilename: string;
+  readonly observedPropTitle: string;
   readonly preview: LoadedDocumentPreview;
   readonly versionId: string;
   readonly versionNumber?: number;
@@ -139,6 +140,12 @@ export function DocumentVersionPreview({
     readonly versionId: string;
     readonly versionNumber: number;
   } | null>(null);
+  const probedVersionFilenameRef = useRef<{
+    readonly documentId: string;
+    readonly versionId: string;
+    readonly filename: string;
+    readonly observedPropTitle: string;
+  } | null>(null);
   const scopeGenRef = useRef(0);
   const loadGenRef = useRef(0);
   const probeGenRef = useRef(0);
@@ -149,31 +156,15 @@ export function DocumentVersionPreview({
     readonly version: TeamHubDocumentVersion;
   } | null>(null);
 
-  useLayoutEffect(() => {
-    currentDocIdRef.current = document.id;
-    currentDocumentRef.current = document;
-  }, [document]);
-
-  useLayoutEffect(() => {
-    previewRef.current = preview;
-  }, [preview]);
-
   const versionId = document.current_version?.id;
-  const previewFilename =
-    preview?.version.filename ?? documentFileName(document);
-  const wikiPage = Array.isArray(document.from)
-    ? document.from.find((source) => source?.binding_kind === "wiki_page")
-    : undefined;
-  const pageKey = wikiPage?.page_key;
-  // Keep page references intact for useWikiDocumentLinks before the file
-  // preview can rewrite them as assets or drop links to sibling directories.
-  const resolveLink = useCallback(
-    (reference: string) =>
-      pageKey && resolveWikiPageReference(reference, pageKey)
-        ? reference
-        : undefined,
-    [pageKey],
-  );
+  const incomingVersionNumber =
+    versionId !== undefined && knownVersion && knownVersion.id === versionId
+      ? knownVersion.version_number
+      : versionId !== undefined &&
+          document.current_version &&
+          document.current_version.id === versionId
+        ? document.current_version.version_number
+        : undefined;
 
   const recordKnownVersion = useCallback(
     (docId: string, verId: string | undefined, verNum: number | undefined) => {
@@ -193,6 +184,37 @@ export function DocumentVersionPreview({
       }
     },
     [],
+  );
+
+  useLayoutEffect(() => {
+    currentDocIdRef.current = document.id;
+    currentDocumentRef.current = document;
+    // Record incoming remote version metadata immediately (before body loads)
+    // so an in-flight older save response can never downgrade cached state or
+    // cancel the pending newer version load.
+    if (versionId && incomingVersionNumber !== undefined) {
+      recordKnownVersion(document.id, versionId, incomingVersionNumber);
+    }
+  }, [document, incomingVersionNumber, recordKnownVersion, versionId]);
+
+  useLayoutEffect(() => {
+    previewRef.current = preview;
+  }, [preview]);
+
+  const previewFilename =
+    preview?.version.filename ?? documentFileName(document);
+  const wikiPage = Array.isArray(document.from)
+    ? document.from.find((source) => source?.binding_kind === "wiki_page")
+    : undefined;
+  const pageKey = wikiPage?.page_key;
+  // Keep page references intact for useWikiDocumentLinks before the file
+  // preview can rewrite them as assets or drop links to sibling directories.
+  const resolveLink = useCallback(
+    (reference: string) =>
+      pageKey && resolveWikiPageReference(reference, pageKey)
+        ? reference
+        : undefined,
+    [pageKey],
   );
 
   const isStaleVersion = useCallback(
@@ -312,7 +334,12 @@ export function DocumentVersionPreview({
       setError(null);
       if (!sameLoadedDocument) {
         isDirtyRef.current = false;
-        highestKnownVersionRef.current = null;
+        if (highestKnownVersionRef.current?.documentId !== document.id) {
+          highestKnownVersionRef.current = null;
+        }
+        if (probedVersionFilenameRef.current?.documentId !== document.id) {
+          probedVersionFilenameRef.current = null;
+        }
         probeGenRef.current += 1;
         scopeGenRef.current += 1;
         loadedScopeRef.current = null;
@@ -378,6 +405,7 @@ export function DocumentVersionPreview({
                 currentDocumentRef.current,
                 loaded.version.filename,
               ),
+              observedPropTitle: currentDocumentRef.current.title,
               preview: loaded,
               versionId: loadedVerId,
               versionNumber: loadedVerNum,
@@ -457,9 +485,21 @@ export function DocumentVersionPreview({
           probeGen !== probeGenRef.current ||
           currentDocIdRef.current !== targetDocId ||
           !latestVersionId ||
-          latestVersionId === loadedScopeRef.current?.versionId ||
           isStaleVersion(targetDocId, latestVersionId, latestVersionNumber)
         ) {
+          return;
+        }
+        recordKnownVersion(targetDocId, latestVersionId, latestVersionNumber);
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: resolveMarkdownSaveFilename(
+            latestDoc,
+            previewRef.current?.version.filename,
+          ),
+          observedPropTitle: currentDocumentRef.current.title,
+        };
+        if (latestVersionId === loadedScopeRef.current?.versionId) {
           return;
         }
         const controller = new AbortController();
@@ -482,12 +522,21 @@ export function DocumentVersionPreview({
           return;
         }
         recordKnownVersion(targetDocId, latestVersionId, resolvedVerNum);
+        const resolvedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          loaded.version.filename,
+        );
+        const observedPropTitle = currentDocumentRef.current.title;
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: resolvedFilename,
+          observedPropTitle,
+        };
         replaceRemoteUpdate({
           documentId: targetDocId,
-          latestFilename: resolveMarkdownSaveFilename(
-            latestDoc,
-            loaded.version.filename,
-          ),
+          latestFilename: resolvedFilename,
+          observedPropTitle,
           preview: loaded,
           versionId: latestVersionId,
           versionNumber: resolvedVerNum,
@@ -624,6 +673,7 @@ export function DocumentVersionPreview({
           ) {
             return;
           }
+          setBackgroundLoadError(null);
           setPreview((current) => {
             if (!current || current.version.id !== targetVerId) return current;
             return {
@@ -635,6 +685,12 @@ export function DocumentVersionPreview({
           setSessionRefreshCount((count) => count + 1);
         })
         .catch(() => {
+          if (
+            !mountedRef.current ||
+            refreshGen !== sessionRefreshGenRef.current
+          ) {
+            return;
+          }
           if (hasUnsavedDraft()) {
             setBackgroundLoadError(
               translate(markdownPreviewGuardMessages.backgroundRefreshFailed),
@@ -650,11 +706,49 @@ export function DocumentVersionPreview({
     setAttempt((value) => value + 1);
   };
 
+  const resolveEffectiveSaveFilename = (
+    targetDocId: string,
+    expectedVersionId: string,
+    fallbackVersionFilename: string | undefined,
+    conflictInfo?: {
+      readonly latestFilename: string;
+      readonly observedPropTitle: string;
+    },
+  ): string => {
+    const currentDoc = currentDocumentRef.current;
+    const propMatchesVersion =
+      currentDoc.current_version?.id === expectedVersionId;
+    const probed = probedVersionFilenameRef.current;
+    if (
+      probed &&
+      probed.documentId === targetDocId &&
+      probed.versionId === expectedVersionId
+    ) {
+      if (propMatchesVersion && currentDoc.title !== probed.observedPropTitle) {
+        return resolveMarkdownSaveFilename(currentDoc, fallbackVersionFilename);
+      }
+      return probed.filename;
+    }
+    if (conflictInfo) {
+      if (
+        propMatchesVersion &&
+        currentDoc.title !== conflictInfo.observedPropTitle
+      ) {
+        return resolveMarkdownSaveFilename(currentDoc, fallbackVersionFilename);
+      }
+      return conflictInfo.latestFilename;
+    }
+    return resolveMarkdownSaveFilename(currentDoc, fallbackVersionFilename);
+  };
+
   const performSaveMarkdown = async (
     nextMarkdown: string,
     options?: {
       readonly expectedCurrentVersionId?: string;
-      readonly overrideFilename?: string;
+      readonly conflictFilenameInfo?: {
+        readonly latestFilename: string;
+        readonly observedPropTitle: string;
+      };
     },
   ) => {
     const targetDocId = document.id;
@@ -668,12 +762,12 @@ export function DocumentVersionPreview({
     if (!expectedCurrentVersionId) {
       throw new Error(translate(m.noPublishedVersion));
     }
-    const saveFilename =
-      options?.overrideFilename ??
-      resolveMarkdownSaveFilename(
-        currentDocumentRef.current,
-        preview.version.filename,
-      );
+    const saveFilename = resolveEffectiveSaveFilename(
+      targetDocId,
+      expectedCurrentVersionId,
+      preview.version.filename,
+      options?.conflictFilenameInfo,
+    );
     let savedVersion: TeamHubDocumentVersion;
     try {
       savedVersion = await saveMarkdownDocumentVersion({
@@ -743,6 +837,7 @@ export function DocumentVersionPreview({
       savedVersion.id,
       savedVersion.version_number,
     );
+    probedVersionFilenameRef.current = null;
     loadedScopeRef.current = {
       documentId: targetDocId,
       versionId: savedVersion.id,
@@ -790,12 +885,21 @@ export function DocumentVersionPreview({
               documentId: document.id,
               versionId: adopted.versionId,
             };
+            probedVersionFilenameRef.current = {
+              documentId: document.id,
+              versionId: adopted.versionId,
+              filename: adopted.latestFilename,
+              observedPropTitle: adopted.observedPropTitle,
+            };
             replaceActivePreview(adopted.preview);
           },
           onOverwriteSave: (nextMarkdown: string) =>
             performSaveMarkdown(nextMarkdown, {
               expectedCurrentVersionId: remoteUpdate.versionId,
-              overrideFilename: remoteUpdate.latestFilename,
+              conflictFilenameInfo: {
+                latestFilename: remoteUpdate.latestFilename,
+                observedPropTitle: remoteUpdate.observedPropTitle,
+              },
             }),
         }
       : undefined;

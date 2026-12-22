@@ -83,6 +83,7 @@ export type DocumentPreviewTarget = Pick<
 interface PendingRemoteArtifactPreview {
   readonly documentId: string;
   readonly latestFilename: string;
+  readonly observedPropTitle: string;
   readonly preview: LoadedArtifactPreview;
   readonly versionId: string;
   readonly versionNumber?: number;
@@ -141,6 +142,12 @@ export function ArtifactPreviewSurface({
     readonly versionId: string;
     readonly versionNumber: number;
   } | null>(null);
+  const probedVersionFilenameRef = useRef<{
+    readonly documentId: string;
+    readonly versionId: string;
+    readonly filename: string;
+    readonly observedPropTitle: string;
+  } | null>(null);
   const scopeGenRef = useRef(0);
   const loadGenRef = useRef(0);
   const probeGenRef = useRef(0);
@@ -155,17 +162,19 @@ export function ArtifactPreviewSurface({
   const currentFullDocumentRef = useRef(fullDocument);
   const currentNodeRef = useRef(node);
   const versionId = requestedVersionId ?? node.current_version?.id;
+  const incomingVersionNumber =
+    versionId !== undefined && knownVersion && knownVersion.id === versionId
+      ? knownVersion.version_number
+      : versionId !== undefined &&
+          node.current_version &&
+          node.current_version.id === versionId
+        ? node.current_version.version_number
+        : versionId !== undefined &&
+            fullDocument?.current_version &&
+            fullDocument.current_version.id === versionId
+          ? fullDocument.current_version.version_number
+          : undefined;
   const displayName = preview?.version.filename ?? node.title;
-
-  useLayoutEffect(() => {
-    currentDocIdRef.current = documentId;
-    currentFullDocumentRef.current = fullDocument;
-    currentNodeRef.current = node;
-  }, [documentId, fullDocument, node]);
-
-  useLayoutEffect(() => {
-    previewRef.current = preview;
-  }, [preview]);
 
   const recordKnownVersion = useCallback(
     (docId: string, verId: string | undefined, verNum: number | undefined) => {
@@ -186,6 +195,29 @@ export function ArtifactPreviewSurface({
     },
     [],
   );
+
+  useLayoutEffect(() => {
+    currentDocIdRef.current = documentId;
+    currentFullDocumentRef.current = fullDocument;
+    currentNodeRef.current = node;
+    // Record incoming remote version metadata immediately (before body loads)
+    // so an in-flight older save response can never downgrade cached state or
+    // cancel the pending newer version load.
+    if (versionId && incomingVersionNumber !== undefined) {
+      recordKnownVersion(documentId, versionId, incomingVersionNumber);
+    }
+  }, [
+    documentId,
+    fullDocument,
+    incomingVersionNumber,
+    node,
+    recordKnownVersion,
+    versionId,
+  ]);
+
+  useLayoutEffect(() => {
+    previewRef.current = preview;
+  }, [preview]);
 
   const isStaleVersion = useCallback(
     (docId: string, verId: string | undefined, verNum: number | undefined) => {
@@ -301,7 +333,12 @@ export function ArtifactPreviewSurface({
       setError(null);
       if (!sameLoadedDocument) {
         isDirtyRef.current = false;
-        highestKnownVersionRef.current = null;
+        if (highestKnownVersionRef.current?.documentId !== documentId) {
+          highestKnownVersionRef.current = null;
+        }
+        if (probedVersionFilenameRef.current?.documentId !== documentId) {
+          probedVersionFilenameRef.current = null;
+        }
         probeGenRef.current += 1;
         scopeGenRef.current += 1;
         loadedScopeRef.current = null;
@@ -355,12 +392,15 @@ export function ArtifactPreviewSurface({
         if (stillDirtySameDoc) {
           if (loadedScopeRef.current?.versionId !== loadedVerId) {
             recordKnownVersion(documentId, loadedVerId, loadedVerNum);
+            const currentDoc =
+              currentFullDocumentRef.current ?? currentNodeRef.current;
             replaceRemoteUpdate({
               documentId,
               latestFilename: resolveMarkdownSaveFilename(
-                currentFullDocumentRef.current ?? currentNodeRef.current,
+                currentDoc,
                 loadedPreview.version.filename,
               ),
+              observedPropTitle: currentDoc.title,
               preview: loadedPreview,
               versionId: loadedVerId,
               versionNumber: loadedVerNum,
@@ -444,9 +484,23 @@ export function ArtifactPreviewSurface({
           probeGen !== probeGenRef.current ||
           currentDocIdRef.current !== targetDocId ||
           !latestVersionId ||
-          latestVersionId === loadedScopeRef.current?.versionId ||
           isStaleVersion(targetDocId, latestVersionId, latestVersionNumber)
         ) {
+          return;
+        }
+        recordKnownVersion(targetDocId, latestVersionId, latestVersionNumber);
+        const currentPropDoc =
+          currentFullDocumentRef.current ?? currentNodeRef.current;
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: resolveMarkdownSaveFilename(
+            latestDoc,
+            previewRef.current?.version.filename,
+          ),
+          observedPropTitle: currentPropDoc.title,
+        };
+        if (latestVersionId === loadedScopeRef.current?.versionId) {
           return;
         }
         const controller = new AbortController();
@@ -469,12 +523,23 @@ export function ArtifactPreviewSurface({
           return;
         }
         recordKnownVersion(targetDocId, latestVersionId, resolvedVerNum);
+        const resolvedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          loaded.version.filename,
+        );
+        const observedPropTitle = (
+          currentFullDocumentRef.current ?? currentNodeRef.current
+        ).title;
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: resolvedFilename,
+          observedPropTitle,
+        };
         replaceRemoteUpdate({
           documentId: targetDocId,
-          latestFilename: resolveMarkdownSaveFilename(
-            latestDoc,
-            loaded.version.filename,
-          ),
+          latestFilename: resolvedFilename,
+          observedPropTitle,
           preview: loaded,
           versionId: latestVersionId,
           versionNumber: resolvedVerNum,
@@ -586,6 +651,7 @@ export function ArtifactPreviewSurface({
           ) {
             return;
           }
+          setBackgroundLoadError(null);
           setPreview((current) => {
             if (!current || current.version.id !== targetVersionId) {
               return current;
@@ -599,6 +665,12 @@ export function ArtifactPreviewSurface({
           setSessionRefreshCount((count) => count + 1);
         })
         .catch(() => {
+          if (
+            !mountedRef.current ||
+            refreshGen !== sessionRefreshGenRef.current
+          ) {
+            return;
+          }
           if (hasUnsavedDraft()) {
             setBackgroundLoadError(
               translate(markdownPreviewGuardMessages.backgroundRefreshFailed),
@@ -614,11 +686,60 @@ export function ArtifactPreviewSurface({
     setLoadAttempt((attempt) => attempt + 1);
   };
 
+  const resolveEffectiveSaveFilename = (
+    targetDocId: string,
+    expectedVersionId: string,
+    activeDoc: TeamHubDocument,
+    fallbackVersionFilename: string | undefined,
+    conflictInfo?: {
+      readonly latestFilename: string;
+      readonly observedPropTitle: string;
+    },
+  ): string => {
+    const currentPropDoc = activeDoc;
+    const propMatchesVersion =
+      (currentPropDoc.current_version?.id ??
+        currentNodeRef.current.current_version?.id) === expectedVersionId;
+    const probed = probedVersionFilenameRef.current;
+    if (
+      probed &&
+      probed.documentId === targetDocId &&
+      probed.versionId === expectedVersionId
+    ) {
+      if (
+        propMatchesVersion &&
+        currentPropDoc.title !== probed.observedPropTitle
+      ) {
+        return resolveMarkdownSaveFilename(
+          currentPropDoc,
+          fallbackVersionFilename,
+        );
+      }
+      return probed.filename;
+    }
+    if (conflictInfo) {
+      if (
+        propMatchesVersion &&
+        currentPropDoc.title !== conflictInfo.observedPropTitle
+      ) {
+        return resolveMarkdownSaveFilename(
+          currentPropDoc,
+          fallbackVersionFilename,
+        );
+      }
+      return conflictInfo.latestFilename;
+    }
+    return resolveMarkdownSaveFilename(currentPropDoc, fallbackVersionFilename);
+  };
+
   const performSaveMarkdown = async (
     nextMarkdown: string,
     options?: {
       readonly expectedCurrentVersionId?: string;
-      readonly overrideFilename?: string;
+      readonly conflictFilenameInfo?: {
+        readonly latestFilename: string;
+        readonly observedPropTitle: string;
+      };
     },
   ) => {
     const targetDocId = documentId;
@@ -634,9 +755,13 @@ export function ArtifactPreviewSurface({
     if (!expectedCurrentVersionId || !activeDoc) {
       throw new Error(translate(m.noPublishedVersion));
     }
-    const saveFilename =
-      options?.overrideFilename ??
-      resolveMarkdownSaveFilename(activeDoc, preview?.version.filename);
+    const saveFilename = resolveEffectiveSaveFilename(
+      targetDocId,
+      expectedCurrentVersionId,
+      activeDoc,
+      preview?.version.filename,
+      options?.conflictFilenameInfo,
+    );
     let savedVersion: TeamHubDocumentVersion;
     try {
       savedVersion = await saveMarkdownDocumentVersion({
@@ -702,6 +827,7 @@ export function ArtifactPreviewSurface({
       savedVersion.id,
       savedVersion.version_number,
     );
+    probedVersionFilenameRef.current = null;
     loadedScopeRef.current = {
       documentId: targetDocId,
       versionId: savedVersion.id,
@@ -749,12 +875,21 @@ export function ArtifactPreviewSurface({
               documentId,
               versionId: adopted.versionId,
             };
+            probedVersionFilenameRef.current = {
+              documentId,
+              versionId: adopted.versionId,
+              filename: adopted.latestFilename,
+              observedPropTitle: adopted.observedPropTitle,
+            };
             replaceActivePreview(adopted.preview);
           },
           onOverwriteSave: (nextMarkdown: string) =>
             performSaveMarkdown(nextMarkdown, {
               expectedCurrentVersionId: remoteUpdate.versionId,
-              overrideFilename: remoteUpdate.latestFilename,
+              conflictFilenameInfo: {
+                latestFilename: remoteUpdate.latestFilename,
+                observedPropTitle: remoteUpdate.observedPropTitle,
+              },
             }),
         }
       : undefined;

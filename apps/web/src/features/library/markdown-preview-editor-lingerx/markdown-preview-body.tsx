@@ -322,7 +322,8 @@ export function MarkdownPreviewBody({
       rowIndex < 0 ? block.startLine : block.startLine + 2 + rowIndex;
     const rawLines = bodyRef.current.split(/\r?\n/u);
     const existingLine = rawLines[targetLineIndex] ?? "";
-    const parsedCells = splitMarkdownTableRow(existingLine);
+    const expectedColumns = block.alignments.length || block.headers.length;
+    const parsedCells = splitMarkdownTableRow(existingLine, expectedColumns);
     const totalCols = Math.max(
       block.headers.length,
       parsedCells.length,

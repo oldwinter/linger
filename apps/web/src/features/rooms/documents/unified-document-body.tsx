@@ -20,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { documentLogicalTitle } from "@/features/library/document-display-name";
 import { useDirtyDocumentIds } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
+import { markdownPreviewGuardMessages } from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-guard.messages";
 import { myDocumentTreeQueryKey } from "@/features/library/library-queries";
 import { WikiCarriedSentence } from "@/features/wiki/wiki-carried-voice";
 import { WikiConnectionsPanel } from "@/features/wiki/wiki-connections-panel";
@@ -115,6 +116,17 @@ export function UnifiedDocumentBody({
     (activeDocument.format !== "blocknote" ||
       activeDocument.representation_format === "html"),
   );
+  const dirtyErrorBannerMessage = (() => {
+    if (!error) return null;
+    const knownLocalized = new Set([
+      t(m.documentUnavailable),
+      t(m.collaborationOpenFailed),
+      t(m.previewLoadFailed),
+    ]);
+    return knownLocalized.has(error)
+      ? error
+      : t(markdownPreviewGuardMessages.backgroundRefreshFailed);
+  })();
   const onRequestLintFix = useWikiLintFixRequest({
     client,
     pagePath: wikiPath,
@@ -179,7 +191,7 @@ export function UnifiedDocumentBody({
               data-testid="unified-document-dirty-error-banner"
               role="alert"
             >
-              <span>{error}</span>
+              <span>{dirtyErrorBannerMessage}</span>
               {canRetryLoad ? (
                 <Button onClick={retryLoad} size="compact" tone="ghost">
                   {t(commonMessages.retry)}
@@ -196,19 +208,27 @@ export function UnifiedDocumentBody({
             onVersionSaved={(savedVersion) => {
               model.queryClient.setQueryData<TeamHubDocument>(
                 documentQueryKey(tenantId, activeDocument.id),
-                (previous) =>
-                  previous
-                    ? {
-                        ...previous,
-                        current_version: {
-                          id: savedVersion.id,
-                          sha256: savedVersion.sha256,
-                          version_number: savedVersion.version_number,
-                        },
-                        title: savedVersion.filename || previous.title,
-                        updated_at: savedVersion.created_at,
-                      }
-                    : previous,
+                (previous) => {
+                  if (!previous) return previous;
+                  const previousVersionNumber =
+                    previous.current_version?.version_number;
+                  if (
+                    previousVersionNumber !== undefined &&
+                    savedVersion.version_number < previousVersionNumber
+                  ) {
+                    return previous;
+                  }
+                  return {
+                    ...previous,
+                    current_version: {
+                      id: savedVersion.id,
+                      sha256: savedVersion.sha256,
+                      version_number: savedVersion.version_number,
+                    },
+                    title: savedVersion.filename || previous.title,
+                    updated_at: savedVersion.created_at,
+                  };
+                },
               );
               void model.queryClient.invalidateQueries({
                 queryKey: myDocumentTreeQueryKey(tenantId),

@@ -126,6 +126,10 @@ export function MarkdownPreviewProperties({
       for (const flusher of rowFlushersRef.current.values()) {
         next = flusher(next);
       }
+      // Clear local tracking set silently without broadcasting an intermediate
+      // clean state; MarkdownPreviewEditor atomically commits `next` before
+      // publishing the resulting dirty state.
+      pendingRowIdsRef.current.clear();
       return next;
     };
     return () => {
@@ -453,13 +457,12 @@ function EditablePropertyRow({
           setKeyDraft(latestEntry.key);
         }
       }
-      onPendingChange(id, false);
       return next;
     });
     return () => {
       map.delete(id);
     };
-  }, [entry.id, onPendingChange, rowFlushersRef]);
+  }, [entry.id, rowFlushersRef]);
 
   function commitKeyRename() {
     const trimmed = keyDraft.trim();

@@ -221,11 +221,71 @@ function findMatchingBacktickSpanEnd(
 }
 
 /**
- * Splits a Markdown table row into cells while respecting escaped pipes `\|`
- * and pipes inside paired inline code spans `` `a|b` ``. Unpaired backticks
- * are treated as literal characters so they never swallow sibling cells.
+ * Returns the length of an unclosed backtick run inside a single cell segment,
+ * or `0` if every backtick run in the segment is paired (balanced).
  */
-export function splitMarkdownTableRow(line: string): string[] {
+function findTrailingUnclosedBacktickLen(segment: string): number {
+  let i = 0;
+  let unclosedLen = 0;
+  while (i < segment.length) {
+    if (segment[i] === "`") {
+      let runEnd = i;
+      while (runEnd < segment.length && segment[runEnd] === "`") {
+        runEnd += 1;
+      }
+      const tickLen = runEnd - i;
+      if (unclosedLen === 0) {
+        const spanEnd = findMatchingBacktickSpanEnd(segment, i, tickLen);
+        if (spanEnd !== -1) {
+          i = spanEnd;
+          continue;
+        }
+        unclosedLen = tickLen;
+      }
+      i = runEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return unclosedLen;
+}
+
+/**
+ * Checks whether `segment` contains a closing backtick run of length `tickLen`
+ * whose remainder after that closing run is itself completely backtick-balanced
+ * (so merging with a preceding open backtick fragment never steals a backtick
+ * from an already-balanced inline code span like `` `Beta` ``).
+ */
+function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
+  let i = 0;
+  while (i < segment.length) {
+    if (segment[i] === "`") {
+      let runEnd = i;
+      while (runEnd < segment.length && segment[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - i === tickLen) {
+        return findTrailingUnclosedBacktickLen(segment.slice(runEnd)) === 0;
+      }
+      i = runEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/**
+ * Splits a Markdown table row into cells while respecting escaped pipes `\|`
+ * and pipes inside paired inline code spans `` `a|b` ``. Unclosed backticks
+ * are bounded by cell columns so a lone backtick in one cell (such as
+ * ``| Alpha` | `Beta` |``) can never cross an unescaped `|` and swallow a
+ * sibling cell.
+ */
+export function splitMarkdownTableRow(
+  line: string,
+  expectedColumns?: number,
+): string[] {
   const trimmed = line.trim();
   const withoutOuterStart = trimmed.startsWith("|")
     ? trimmed.slice(1)
@@ -235,9 +295,10 @@ export function splitMarkdownTableRow(line: string): string[] {
       ? withoutOuterStart.slice(0, -1)
       : withoutOuterStart;
 
-  const cells: string[] = [];
+  // Step 1: Split strictly on unescaped `|` first so column boundaries are
+  // never crossed by an unclosed backtick.
+  const rawSegments: string[] = [];
   let current = "";
-
   for (let i = 0; i < withoutOuterEnd.length; i += 1) {
     const ch = withoutOuterEnd[i]!;
     if (ch === "\\" && withoutOuterEnd[i + 1] === "|") {
@@ -245,34 +306,59 @@ export function splitMarkdownTableRow(line: string): string[] {
       i += 1;
       continue;
     }
-    if (ch === "`") {
-      let runEnd = i;
-      while (
-        runEnd < withoutOuterEnd.length &&
-        withoutOuterEnd[runEnd] === "`"
-      ) {
-        runEnd += 1;
-      }
-      const tickLen = runEnd - i;
-      const spanEnd = findMatchingBacktickSpanEnd(withoutOuterEnd, i, tickLen);
-      if (spanEnd !== -1) {
-        current += withoutOuterEnd.slice(i, spanEnd);
-        i = spanEnd - 1;
-        continue;
-      }
-      current += withoutOuterEnd.slice(i, runEnd);
-      i = runEnd - 1;
-      continue;
-    }
     if (ch === "|") {
-      cells.push(current.trim());
+      rawSegments.push(current);
       current = "";
       continue;
     }
     current += ch;
   }
-  cells.push(current.trim());
-  return cells;
+  rawSegments.push(current);
+
+  // Step 2: Re-join ONLY fragments genuinely split inside a paired inline code
+  // span (e.g. ``| Code | `a|b` | Preserved |``) without ever crossing into an
+  // already-balanced sibling cell (e.g. ``| Alpha` | `Beta` |``) or collapsing
+  // below `expectedColumns`.
+  const merged = [...rawSegments];
+  let idx = 0;
+  while (idx < merged.length) {
+    if (expectedColumns !== undefined && merged.length <= expectedColumns) {
+      break;
+    }
+    const openTickLen = findTrailingUnclosedBacktickLen(merged[idx]!);
+    if (openTickLen === 0) {
+      idx += 1;
+      continue;
+    }
+    let closeIdx = -1;
+    for (let j = idx + 1; j < merged.length; j += 1) {
+      if (
+        expectedColumns !== undefined &&
+        merged.length - (j - idx) < expectedColumns
+      ) {
+        break;
+      }
+      // Never cross into or steal from a cell that is already balanced.
+      if (findTrailingUnclosedBacktickLen(merged[j]!) === 0) {
+        if (merged[j]!.includes("`")) {
+          break;
+        }
+        continue;
+      }
+      if (closesBacktickRunCleanly(merged[j]!, openTickLen)) {
+        closeIdx = j;
+        break;
+      }
+      break;
+    }
+    if (closeIdx !== -1) {
+      const combined = merged.slice(idx, closeIdx + 1).join("|");
+      merged.splice(idx, closeIdx - idx + 1, combined);
+    }
+    idx += 1;
+  }
+
+  return merged.map((segment) => segment.trim());
 }
 
 function parseTableAlignments(
@@ -496,8 +582,9 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
       isTableSeparatorLine(lines[i + 1]!)
     ) {
       const start = i;
-      const headers = splitMarkdownTableRow(line);
       const alignments = parseTableAlignments(lines[i + 1]!);
+      const expectedColumns = alignments.length;
+      const headers = splitMarkdownTableRow(line, expectedColumns);
       i += 2;
       const rows: string[][] = [];
       while (
@@ -506,7 +593,7 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
         lines[i]!.includes("|") &&
         !FENCE_OPEN_RE.test(lines[i]!)
       ) {
-        rows.push(splitMarkdownTableRow(lines[i]!));
+        rows.push(splitMarkdownTableRow(lines[i]!, expectedColumns));
         i += 1;
       }
       blocks.push({
@@ -737,7 +824,8 @@ export function updateMarkdownTableCell(
   const existingLine = lines[targetLineIndex];
   if (existingLine === undefined) return body;
 
-  const cells = splitMarkdownTableRow(existingLine);
+  const expectedColumns = block.alignments.length || block.headers.length;
+  const cells = splitMarkdownTableRow(existingLine, expectedColumns);
   const totalCols = Math.max(block.headers.length, cells.length, colIndex + 1);
   while (cells.length < totalCols) {
     cells.push("");

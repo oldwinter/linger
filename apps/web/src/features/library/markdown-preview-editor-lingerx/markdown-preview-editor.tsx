@@ -306,10 +306,13 @@ export function MarkdownPreviewEditor({
   /**
    * Synchronously flushes any unblurred property key renames, pending tag
    * inputs, or active heading/cell trim buffers into the latest Markdown string
-   * before saving.
+   * before saving. Commits the flushed draft snapshot BEFORE clearing pending
+   * property input state so no transient clean window can ever unmount a dirty
+   * editor during a concurrent query error.
    */
   const flushPendingInputs = useCallback((): string => {
     let flushed = draftMarkdownRef.current;
+    const hadPendingPropertyInput = hasPendingPropertyInputRef.current;
     if (propertiesFlushRef.current) {
       flushed = propertiesFlushRef.current(flushed);
     }
@@ -324,8 +327,16 @@ export function MarkdownPreviewEditor({
       draftMarkdownRef.current = flushed;
       setHistory((current) => commitDraftChange(current, flushed));
     }
+    if (hadPendingPropertyInput) {
+      hasPendingPropertyInputRef.current = false;
+      setHasPendingPropertyInput(false);
+      const dirtyNow = draftMarkdownRef.current !== savedMarkdownRef.current;
+      isDirtyRef.current = dirtyNow;
+      markdownDirtyGuardRegistry.setDirty(instanceId, dirtyNow);
+      onDirtyChange?.(dirtyNow);
+    }
     return flushed;
-  }, []);
+  }, [instanceId, onDirtyChange]);
 
   const runSave = useCallback(
     async (

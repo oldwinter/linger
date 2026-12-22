@@ -254,19 +254,27 @@ export function FilePanelTab({
           onVersionSaved={(savedVersion) => {
             queryClient.setQueryData<TeamHubDocument>(
               documentQueryKey(document.tenant_id, document.id),
-              (previous) =>
-                previous
-                  ? {
-                      ...previous,
-                      current_version: {
-                        id: savedVersion.id,
-                        sha256: savedVersion.sha256,
-                        version_number: savedVersion.version_number,
-                      },
-                      title: savedVersion.filename || previous.title,
-                      updated_at: savedVersion.created_at,
-                    }
-                  : previous,
+              (previous) => {
+                if (!previous) return previous;
+                const previousVersionNumber =
+                  previous.current_version?.version_number;
+                if (
+                  previousVersionNumber !== undefined &&
+                  savedVersion.version_number < previousVersionNumber
+                ) {
+                  return previous;
+                }
+                return {
+                  ...previous,
+                  current_version: {
+                    id: savedVersion.id,
+                    sha256: savedVersion.sha256,
+                    version_number: savedVersion.version_number,
+                  },
+                  title: savedVersion.filename || previous.title,
+                  updated_at: savedVersion.created_at,
+                };
+              },
             );
           }}
           openDocumentHref={documentHref}
