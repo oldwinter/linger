@@ -125,9 +125,13 @@ describe("source-diagnostic-model", () => {
       "no HTTP 503 error, bad credentials",
       "no credentials error occurred",
       "no api key errors",
-      // Codex Round 4 counter-examples: prose stating no credential is required or rejected.
+      // Codex Round 4 & Round 5 counter-examples: prose stating no credential is required or rejected.
       "Invalid JSON from public endpoint (no API key required)",
+      "No access token required.",
       "No credentials were rejected",
+      "No credentials, API keys or tokens were rejected",
+      "No credentials provided, API keys or tokens were rejected",
+      "No credentials [extra]",
       "No credentials failed",
       "No API key needed",
       "No API key-based auth required",
@@ -135,6 +139,7 @@ describe("source-diagnostic-model", () => {
       "No credentials provided were rejected",
       "No healthy upstream was dropped",
       "No healthy upstream failed",
+      "No healthy upstream, backend or proxy failed",
       "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
@@ -226,15 +231,66 @@ describe("source-diagnostic-model", () => {
       );
     });
 
-    it("preserves non-secret diagnostic prose and error status words", () => {
+    it("redacts explicit colon/JSON/short token credentials and never exempts Authorization headers", () => {
+      expect(sanitizeSourceDiagnosticDetail("token: demoOnly929xAVX")).toBe(
+        "token: [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("token: abc123")).toBe(
+        "token: [REDACTED]",
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail('{"token":"demoOnly929xAVX"}'),
+      ).toBe('{"token":"[REDACTED]"}');
+      expect(sanitizeSourceDiagnosticDetail("token abc123")).toBe(
+        "token [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("Bearer abc123")).toBe(
+        "Bearer [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("Basic abc123")).toBe(
+        "Basic [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("token PrOviDeD")).toBe(
+        "token [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("Token provided")).toBe(
+        "Token [REDACTED]",
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail('{"Authorization":"Token PrOviDeD"}'),
+      ).toBe('{"Authorization":"[REDACTED]"}');
+      expect(
+        sanitizeSourceDiagnosticDetail("Authorization: Token PrOviDeD"),
+      ).toBe("Authorization: Token [REDACTED]");
+      expect(
+        sanitizeSourceDiagnosticDetail("Authorization: Token provided"),
+      ).toBe("Authorization: Token [REDACTED]");
+      expect(sanitizeSourceDiagnosticDetail("Authorization: expired")).toBe(
+        "Authorization: [REDACTED]",
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail('{"message":"token: demoOnly929xAVX"}'),
+      ).toBe('{"message":"token: [REDACTED]"}');
+    });
+
+    it("preserves non-secret diagnostic prose, HTTP statuses after token:, and lowercase token predicates", () => {
       const detail =
         'source "GitHub" failed: HTTP 500 Internal Server Error (outbound_circuit_open)';
       expect(sanitizeSourceDiagnosticDetail(detail)).toBe(detail);
-      expect(sanitizeSourceDiagnosticDetail("Authorization: expired")).toBe(
-        "Authorization: expired",
-      );
       expect(sanitizeSourceDiagnosticDetail("api_key: missing")).toBe(
         "api_key: missing",
+      );
+      expect(sanitizeSourceDiagnosticDetail("No access token required.")).toBe(
+        "No access token required.",
+      );
+      expect(sanitizeSourceDiagnosticDetail("No valid token provided")).toBe(
+        "No valid token provided",
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail("No valid token: HTTP 401 Unauthorized"),
+      ).toBe("No valid token: HTTP 401 Unauthorized");
+      expect(sanitizeSourceDiagnosticDetail("No valid token: HTTP 503")).toBe(
+        "No valid token: HTTP 503",
       );
     });
 
@@ -257,6 +313,9 @@ describe("source-diagnostic-model", () => {
         `source "${"x".repeat(20_000)}`,
         `no ${"word ".repeat(4_000)}`,
         `no (HTTP 500, HTTP 401) ${"word ".repeat(4_000)}`,
+        `{"token":"${"a".repeat(20_000)}`,
+        `${'{"token":"'.repeat(2_000)}`,
+        `token: ${"a".repeat(20_000)}`,
       ];
 
       const startMs = performance.now();
@@ -344,6 +403,33 @@ describe("source-diagnostic-model", () => {
         kind: "auth_credential",
         sourceName: "GitHub",
         sanitizedDetail: 'source "GitHub" failed: No valid token provided',
+      });
+
+      const authHeaderExpired = parseAutomationSourceDiagnostic(
+        'source "GitHub" failed: Authorization: expired',
+      );
+      expect(authHeaderExpired).toEqual({
+        kind: "auth_credential",
+        sourceName: "GitHub",
+        sanitizedDetail: 'source "GitHub" failed: Authorization: [REDACTED]',
+      });
+
+      const noAccessTokenRequired = parseAutomationSourceDiagnostic(
+        "No access token required.",
+      );
+      expect(noAccessTokenRequired).toEqual({
+        kind: "unknown",
+        sourceName: null,
+        sanitizedDetail: "No access token required.",
+      });
+
+      const noCredsCommaList = parseAutomationSourceDiagnostic(
+        "No credentials, API keys or tokens were rejected",
+      );
+      expect(noCredsCommaList).toEqual({
+        kind: "unknown",
+        sourceName: null,
+        sanitizedDetail: "No credentials, API keys or tokens were rejected",
       });
     });
 

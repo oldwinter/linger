@@ -63,14 +63,29 @@ const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
 ];
 
 const URL_USERINFO_RE = /(https?:\/\/)([^/\s:@]{1,128}:[^/\s@]{1,256})@/giu;
-const SCHEME_AUTH_TOKEN_RE =
-  /\b(Bearer|Token|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})/giu;
-const HEADER_SECRET_RE =
-  /\b(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie|Set-Cookie)([ \t]*[:=][ \t]*)(?:(Bearer|Token|Basic)[ \t]+)?(?:\[REDACTED\]|([^\s,;'"}\])]+))/giu;
+const JSON_SECRET_KEY_BODY =
+  "(?:(?:access|refresh|id|auth|session)[_-]?token|token|(?:x[_-])?api[_-]?key|x[_-]auth[_-]token|(?:client|webhook|signing)[_-]?secret|(?:secret|private)[_-]?key|secret|password|passwd|(?:proxy[_-])?authorization|(?:set[_-])?cookie)";
+const JSON_DOUBLE_QUOTE_SECRET_RE = new RegExp(
+  `("${JSON_SECRET_KEY_BODY}"[ \\t]*:[ \\t]*")([^"\\r\\n]+)(")`,
+  "giu",
+);
+const JSON_SINGLE_QUOTE_SECRET_RE = new RegExp(
+  `('${JSON_SECRET_KEY_BODY}'[ \\t]*:[ \\t]*')([^'\\r\\n]+)(')`,
+  "giu",
+);
+const AUTH_HEADER_SECRET_RE =
+  /\b((?:Proxy-)?Authorization)([ \t]*[:=][ \t]*)(?:(Bearer|Token|Basic|ApiKey|OAuth)[ \t]+)?(?:\[REDACTED\]|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;'"}\])]+))/giu;
+const OTHER_HEADER_SECRET_RE =
+  /\b(X-Api-Key|X-Auth-Token|Cookie|Set-Cookie)([ \t]*[:=][ \t]*)(?:(Bearer|Token|Basic)[ \t]+)?(?:\[REDACTED\]|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;'"}\])]+))/giu;
 const QUERY_ASSIGNMENT_SECRET_RE =
-  /\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd|token|secret)([ \t]*=[ \t]*)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s&,;)}\]]+)/giu;
+  /\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd|token|secret)([ \t]*=[ \t]*)(?:\[REDACTED\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s&,;)}\]]+)/giu;
 const COLON_SECRET_RE =
-  /\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd)([ \t]*:[ \t]*)(?:\[REDACTED\]|"([^"]*)"|'([^']*)'|([^\s,;)}\]]+))/giu;
+  /\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd|token|secret)([ \t]*:[ \t]*)(?:\[REDACTED\]|"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;'"}\])]+))/giu;
+const COLON_HTTP_STATUS_FOLLOW_RE = /^HTTP(?:\/\d(?:\.\d)?)?[ \t]+\d{3}\b/iu;
+const BEARER_BASIC_TOKEN_RE =
+  /\b(Bearer|Basic)[ \t]+(?:\[REDACTED\]|([^\s,;'"}\])]+))/giu;
+const STANDALONE_TOKEN_VALUE_RE =
+  /\b(token)[ \t]+(?:\[REDACTED\]|([A-Za-z0-9._~+/=-]+))/giu;
 
 const NON_SECRET_STATUS_WORDS = new Set([
   "denied",
@@ -91,12 +106,42 @@ const NON_SECRET_STATUS_WORDS = new Set([
   "[redacted]",
 ]);
 
-const NON_SECRET_TOKEN_PREDICATE_WORDS = new Set([
+const LOWERCASE_TOKEN_PROSE_WORDS = new Set([
+  "and",
   "attached",
   "available",
   "configured",
+  "denied",
+  "empty",
+  "error",
+  "errors",
+  "expired",
+  "failed",
+  "failure",
+  "failures",
+  "for",
+  "found",
+  "from",
+  "given",
+  "has",
+  "in",
+  "invalid",
+  "is",
+  "missing",
+  "needed",
+  "not",
+  "or",
+  "present",
   "provided",
+  "rejected",
+  "required",
+  "revoked",
+  "set",
   "supplied",
+  "to",
+  "unauthorized",
+  "was",
+  "were",
 ]);
 
 const EXTRA_SOURCE_NAMES: Readonly<Record<string, string>> = {
@@ -119,13 +164,14 @@ const NEGATION_LEAD_RE =
 // Idiomatic positive missing/unauthenticated error phrases ("no healthy upstream",
 // "No valid token", "not logged in") describe real failures rather than negating
 // an error; exempt them from negation stripping and classify them directly only
-// when followed by an explicit phrase boundary or missing-credential predicate so
-// prose like "(no API key required)" or "No credentials were rejected" stays
-// negated, while conflicting pairs ("No valid token: HTTP 503") still resolve
-// honestly to "unknown".
+// when followed by a strong clause terminator or explicit missing-credential
+// predicate (never commas or brackets) so prose like "(no API key required)",
+// "No access token required.", or "No credentials, API keys or tokens were
+// rejected" stays negated, while conflicting pairs ("No valid token: HTTP 503")
+// still resolve honestly to "unknown".
 const PHRASE_END_LOOKAHEAD =
-  "(?=$|[:;,.\\)\\]\\r\\n\\u2014]|-(?=$|[\\s-])| [[(\\-\\u2014])";
-const POSITIVE_NO_AUTH_TAIL = `(?: (?:(?:found|provided|supplied|configured|available|present|set|given|attached)(?=$|[:;,.\\)\\]\\r\\n\\u2014]|-(?=$|[\\s-])| [[(\\-\\u2014]| (?:in|for|on|at)\\b)|in (?:the )?request${PHRASE_END_LOOKAHEAD})|${PHRASE_END_LOOKAHEAD})`;
+  "(?=$|[:;.\\)\\r\\n\\u2014]|-(?=$|[\\s-])| [(\\-\\u2014])";
+const POSITIVE_NO_AUTH_TAIL = `(?: (?:(?:found|provided|supplied|configured|available|present|set|given|attached)(?: in (?:the )?request)?|in (?:the )?request)${PHRASE_END_LOOKAHEAD}|${PHRASE_END_LOOKAHEAD})`;
 const POSITIVE_NO_TRANSIENT_TAIL = `(?: (?:available|found)${PHRASE_END_LOOKAHEAD}|${PHRASE_END_LOOKAHEAD})`;
 const POSITIVE_NO_AUTH_PHRASE = `(?:valid (?:(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-])?(?:tokens?|credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))|(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-]tokens?|(?:oauth |auth(?:entication)? )?credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))\\b${POSITIVE_NO_AUTH_TAIL}`;
 const POSITIVE_NO_TRANSIENT_PHRASE = `(?:(?:healthy|available) (?:upstreams?|backends?|hosts?|servers?|endpoints?)|(?:upstreams?|backends?) available|route to host|such host)\\b${POSITIVE_NO_TRANSIENT_TAIL}`;
@@ -555,35 +601,67 @@ export function sanitizeSourceDiagnosticDetail(
     cleaned = cleaned.replace(pattern, REDACTED_SECRET);
   }
 
+  // Redact explicit JSON/quoted credential fields first so quoted headers like
+  // {"Authorization":"Token PrOviDeD"} and {"token":"demoOnly929xAVX"} are
+  // unconditionally scrubbed before prose-level passes run.
   cleaned = cleaned.replace(
-    SCHEME_AUTH_TOKEN_RE,
-    (match, scheme: string, value: string) => {
-      if (scheme.toLowerCase() === "token") {
-        const lowerValue = value.toLowerCase();
-        if (
-          NON_SECRET_STATUS_WORDS.has(lowerValue) ||
-          NON_SECRET_TOKEN_PREDICATE_WORDS.has(lowerValue)
-        ) {
-          return match;
-        }
+    JSON_DOUBLE_QUOTE_SECRET_RE,
+    `$1${REDACTED_SECRET}$3`,
+  );
+  cleaned = cleaned.replace(
+    JSON_SINGLE_QUOTE_SECRET_RE,
+    `$1${REDACTED_SECRET}$3`,
+  );
+
+  // Explicit Authorization / Proxy-Authorization headers accept zero exemptions.
+  cleaned = cleaned.replace(
+    AUTH_HEADER_SECRET_RE,
+    (
+      _match,
+      header: string,
+      sep: string,
+      scheme: string | undefined,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+    ) => {
+      if (scheme) {
+        return `${header}${sep}${scheme} ${REDACTED_SECRET}`;
       }
-      return `${scheme} ${REDACTED_SECRET}`;
+      if (dqVal !== undefined) {
+        return `${header}${sep}"${REDACTED_SECRET}"`;
+      }
+      if (sqVal !== undefined) {
+        return `${header}${sep}'${REDACTED_SECRET}'`;
+      }
+      return `${header}${sep}${REDACTED_SECRET}`;
     },
   );
 
   cleaned = cleaned.replace(
-    HEADER_SECRET_RE,
+    OTHER_HEADER_SECRET_RE,
     (
       match,
       header: string,
       sep: string,
       scheme: string | undefined,
-      value: string | undefined,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      bareVal: string | undefined,
     ) => {
       if (scheme) {
         return `${header}${sep}${scheme} ${REDACTED_SECRET}`;
       }
-      if (!value || NON_SECRET_STATUS_WORDS.has(value.trim().toLowerCase())) {
+      if (dqVal !== undefined) {
+        return `${header}${sep}"${REDACTED_SECRET}"`;
+      }
+      if (sqVal !== undefined) {
+        return `${header}${sep}'${REDACTED_SECRET}'`;
+      }
+      if (
+        !bareVal ||
+        (bareVal === bareVal.toLowerCase() &&
+          NON_SECRET_STATUS_WORDS.has(bareVal))
+      ) {
         return match;
       }
       return `${header}${sep}${REDACTED_SECRET}`;
@@ -604,16 +682,59 @@ export function sanitizeSourceDiagnosticDetail(
       dqVal: string | undefined,
       sqVal: string | undefined,
       bareVal: string | undefined,
+      offset: number,
+      fullString: string,
     ) => {
-      const candidate = (dqVal ?? sqVal ?? bareVal ?? "").trim();
+      if (dqVal !== undefined) {
+        return dqVal.trim() ? `${key}${sep}"${REDACTED_SECRET}"` : match;
+      }
+      if (sqVal !== undefined) {
+        return sqVal.trim() ? `${key}${sep}'${REDACTED_SECRET}'` : match;
+      }
+      const candidate = (bareVal ?? "").trim();
+      if (!candidate) {
+        return match;
+      }
+      const valueStart = offset + key.length + sep.length;
       if (
-        !candidate ||
-        candidate.length < 6 ||
-        NON_SECRET_STATUS_WORDS.has(candidate.toLowerCase())
+        COLON_HTTP_STATUS_FOLLOW_RE.test(
+          fullString.slice(valueStart, valueStart + 20),
+        )
       ) {
         return match;
       }
+      if (
+        candidate === candidate.toLowerCase() &&
+        NON_SECRET_STATUS_WORDS.has(candidate)
+      ) {
+        return match;
+      }
+      if (candidate.length < 3) {
+        return match;
+      }
       return `${key}${sep}${REDACTED_SECRET}`;
+    },
+  );
+
+  cleaned = cleaned.replace(
+    BEARER_BASIC_TOKEN_RE,
+    (match, scheme: string, value: string | undefined) =>
+      value ? `${scheme} ${REDACTED_SECRET}` : match,
+  );
+
+  cleaned = cleaned.replace(
+    STANDALONE_TOKEN_VALUE_RE,
+    (match, scheme: string, value: string | undefined) => {
+      if (!value || !/[A-Za-z0-9]/u.test(value)) {
+        return match;
+      }
+      if (scheme === "token") {
+        const base = value.endsWith(".") ? value.slice(0, -1) : value;
+        if (/^[a-z]+$/u.test(base) && LOWERCASE_TOKEN_PROSE_WORDS.has(base)) {
+          return match;
+        }
+      }
+      return `${scheme} ${REDACTED_SECRET}`;
     },
   );
 
@@ -655,15 +776,25 @@ export function classifySourceDiagnosticReason(
 }
 
 /**
- * Parses, redacts, and classifies a `failed_missing_source` diagnostic for the
- * global Automations list.
+ * Parses, classifies, and redacts a `failed_missing_source` diagnostic for the
+ * global Automations list. Classification runs strictly BEFORE redaction on the
+ * raw (control-char-stripped) reason body so `[REDACTED]` placeholders can
+ * never alter classification boundaries, while user-visible details and source
+ * badges are derived exclusively from the redacted output.
  */
 export function parseAutomationSourceDiagnostic(
   rawDetail: string | null | undefined,
   routine?: Pick<TeamHubRoutine, "cadence" | "listener" | "watch_pr">,
 ): AutomationSourceDiagnostic {
-  const sanitizedDetail = sanitizeSourceDiagnosticDetail(rawDetail);
-  if (!sanitizedDetail) {
+  if (typeof rawDetail !== "string") {
+    return {
+      kind: "unknown",
+      sourceName: deriveStructuredSourceName(routine),
+      sanitizedDetail: null,
+    };
+  }
+  const cleanRaw = stripControlChars(rawDetail).trim();
+  if (!cleanRaw) {
     return {
       kind: "unknown",
       sourceName: deriveStructuredSourceName(routine),
@@ -671,16 +802,22 @@ export function parseAutomationSourceDiagnostic(
     };
   }
 
-  const parsedPrefix = extractSourcePrefix(sanitizedDetail);
-  const extractedSource = parsedPrefix
-    ? normalizeSourceName(parsedPrefix.rawSource)
+  const rawPrefix = extractSourcePrefix(cleanRaw);
+  const rawReasonBody = rawPrefix ? rawPrefix.reasonBody : cleanRaw;
+  const kind = classifySourceDiagnosticReason(rawReasonBody);
+
+  const sanitizedDetail = sanitizeSourceDiagnosticDetail(cleanRaw);
+  const sanitizedPrefix = sanitizedDetail
+    ? extractSourcePrefix(sanitizedDetail)
     : null;
-  const reasonBody = parsedPrefix ? parsedPrefix.reasonBody : sanitizedDetail;
+  const extractedSource = sanitizedPrefix
+    ? normalizeSourceName(sanitizedPrefix.rawSource)
+    : null;
   const sourceName = extractedSource ?? deriveStructuredSourceName(routine);
 
   return {
-    kind: classifySourceDiagnosticReason(reasonBody),
+    kind,
     sourceName,
-    sanitizedDetail,
+    sanitizedDetail: sanitizedDetail || null,
   };
 }

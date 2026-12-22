@@ -1030,6 +1030,182 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     );
   });
 
+  it("redacts colon/JSON/short token secrets and Authorization headers in expanded details and keeps Round 5 counter-examples unknown in both zh-CN and English", async () => {
+    const r5Routines: TeamHubRoutine[] = [
+      {
+        id: "rt-r5-colon-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Colon Token Leak Guard",
+        instruction: "Check token leak",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:10:00Z",
+        last_fire_detail: "token: demoOnly929xAVX",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:10:00Z",
+      },
+      {
+        id: "rt-r5-json-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "JSON Token Leak Guard",
+        instruction: "Check JSON token leak",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:11:00Z",
+        last_fire_detail: '{"token":"demoOnly929xAVX"}',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:11:00Z",
+      },
+      {
+        id: "rt-r5-short-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Short Token Leak Guard",
+        instruction: "Check short token leak",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:12:00Z",
+        last_fire_detail: "token abc123",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:12:00Z",
+      },
+      {
+        id: "rt-r5-json-auth",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "JSON Authorization Leak Guard",
+        instruction: "Check JSON auth header leak",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:13:00Z",
+        last_fire_detail: '{"Authorization":"Token PrOviDeD"}',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:13:00Z",
+      },
+      {
+        id: "rt-r5-no-access-token-req",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Access Token Required Watch",
+        instruction: "Check public endpoint prose",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:14:00Z",
+        last_fire_detail: "No access token required.",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:14:00Z",
+      },
+      {
+        id: "rt-r5-no-creds-comma",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Creds Comma List Watch",
+        instruction: "Check comma list prose",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:15:00Z",
+        last_fire_detail: "No credentials, API keys or tokens were rejected",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:15:00Z",
+      },
+    ];
+
+    for (const lang of ["zh-CN", "en"] as const) {
+      await setLanguage(lang);
+      const view = renderGlobalAutomationsPage(r5Routines);
+
+      await screen.findByTestId(
+        "global-routine-missing-source-rt-r5-colon-token",
+      );
+
+      for (const [id, forbiddenSecret] of [
+        ["rt-r5-colon-token", "demoOnly929xAVX"],
+        ["rt-r5-json-token", "demoOnly929xAVX"],
+        ["rt-r5-short-token", "abc123"],
+        ["rt-r5-json-auth", "PrOviDeD"],
+      ] as const) {
+        fireEvent.click(
+          screen.getByTestId(`global-routine-missing-source-toggle-${id}`),
+        );
+        const detail = screen.getByTestId(
+          `global-routine-missing-source-detail-${id}`,
+        );
+        expect(detail.textContent).toContain("[REDACTED]");
+        expect(detail.textContent).not.toContain(forbiddenSecret);
+      }
+
+      const noAccessTokenReqAlert = screen.getByTestId(
+        "global-routine-missing-source-rt-r5-no-access-token-req",
+      );
+      expect(noAccessTokenReqAlert).toHaveAttribute(
+        "data-diagnostic-kind",
+        "unknown",
+      );
+      if (lang === "zh-CN") {
+        expect(noAccessTokenReqAlert.textContent).toContain(
+          zhDiag.categoryUnknown,
+        );
+        expect(noAccessTokenReqAlert.textContent).not.toContain(
+          zhDiag.categoryAuth,
+        );
+      } else {
+        expect(noAccessTokenReqAlert.textContent).toContain(
+          "Source read failed",
+        );
+        expect(noAccessTokenReqAlert.textContent).not.toContain(
+          "Authorization failed",
+        );
+      }
+      fireEvent.click(
+        screen.getByTestId(
+          "global-routine-missing-source-toggle-rt-r5-no-access-token-req",
+        ),
+      );
+      const noAccessTokenReqDetail = screen.getByTestId(
+        "global-routine-missing-source-detail-rt-r5-no-access-token-req",
+      );
+      expect(noAccessTokenReqDetail.textContent).toContain(
+        "No access token required.",
+      );
+      expect(noAccessTokenReqDetail.textContent).not.toContain("[REDACTED]");
+
+      const noCredsCommaAlert = screen.getByTestId(
+        "global-routine-missing-source-rt-r5-no-creds-comma",
+      );
+      expect(noCredsCommaAlert).toHaveAttribute(
+        "data-diagnostic-kind",
+        "unknown",
+      );
+      if (lang === "zh-CN") {
+        expect(noCredsCommaAlert.textContent).toContain(zhDiag.categoryUnknown);
+        expect(noCredsCommaAlert.textContent).not.toContain(
+          zhDiag.summaryAuthGeneric,
+        );
+      } else {
+        expect(noCredsCommaAlert.textContent).toContain("Source read failed");
+        expect(noCredsCommaAlert.textContent).not.toContain(
+          "Authorization failed",
+        );
+      }
+
+      view.unmount();
+    }
+  });
+
   it("skips sanitization on collapsed healthy rows and parses missing-source diagnostics only once per row", async () => {
     const parseSpy = vi.spyOn(
       diagnosticModel,
