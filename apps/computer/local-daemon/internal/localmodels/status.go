@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -320,6 +321,24 @@ func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage 
 		} `json:"files"`
 	}
 	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil
+	}
+	// Detect malformed present entries on the RAW paths before any
+	// trimming/cleaning/clipping below loses the evidence.
+	malformed := len(parsed.Files) > 256
+	for _, entry := range parsed.Files {
+		if !entry.Present {
+			continue
+		}
+		trimmedPath := strings.TrimSpace(entry.Path)
+		if trimmedPath == "" || entry.Path != trimmedPath || entry.Path != filepath.Clean(entry.Path) || utf8.RuneCountInString(trimmedPath) > 4096 {
+			malformed = true
+		}
+	}
+	if malformed {
+		// Stateless fail-closed: no storage inventory is exposed, so Trash
+		// delete refuses (storage unknown) instead of trusting normalized
+		// paths that may match unrelated files.
 		return nil
 	}
 	dir := clip(strings.TrimSpace(parsed.Dir), 4096)

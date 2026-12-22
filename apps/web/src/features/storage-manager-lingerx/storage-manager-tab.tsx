@@ -12,6 +12,7 @@ import {
   myDocumentTreeQueryKey,
   sharedDocumentTreeQueryKey,
 } from "@/features/library/library-queries";
+import { ModelStorageRelocateCard } from "@/features/local-models/locmodel-ux-lingerx/model-storage-relocate-panel";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { tenantAgentsQueryOptions } from "@/features/rooms/bootstrap-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -1682,17 +1683,20 @@ export function StorageManagerTab({
           tenantSummary={tenantQuery.data}
         />
       ) : (
-        <StorageLocalDetailsPanel
-          desktopError={isDesktopAvailable && desktopQuery.isError}
-          desktopLoading={isDesktopAvailable && desktopQuery.isPending}
-          desktopSummary={desktopQuery.data}
-          isDesktopAvailable={isDesktopAvailable}
-          mode={mode}
-          onOpenFolder={handleOpenFolder}
-          onRetryDesktop={handleRetryDesktop}
-          openingTarget={openingTarget}
-          tenantId={tenantId}
-        />
+        <div className="flex flex-col gap-4">
+          <StorageLocalDetailsPanel
+            desktopError={isDesktopAvailable && desktopQuery.isError}
+            desktopLoading={isDesktopAvailable && desktopQuery.isPending}
+            desktopSummary={desktopQuery.data}
+            isDesktopAvailable={isDesktopAvailable}
+            mode={mode}
+            onOpenFolder={handleOpenFolder}
+            onRetryDesktop={handleRetryDesktop}
+            openingTarget={openingTarget}
+            tenantId={tenantId}
+          />
+          <ModelStorageRelocateCard />
+        </div>
       )}
     </div>
   );

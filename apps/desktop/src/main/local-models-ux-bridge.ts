@@ -6,8 +6,15 @@ import type {
   LocalModelEngineLogsResponse,
   LocalModelLogSourceId,
   LocalModelLogSourceInfo,
+  LocalModelRelocatePreflight,
+  LocalModelRelocationPhase,
+  LocalModelRelocationStatus,
   LocalModelResetDefaultsRequest,
   LocalModelResetDefaultsResult,
+  LocalModelStorageResult,
+  LocalModelStorageSnapshot,
+  LocalModelTrashDeleteData,
+  LocalModelTrashDeleteRequest,
 } from "../shared/local-models-ux-api.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { readSanitizedLogTail } from "./v2-service-logs.js";
@@ -115,6 +122,61 @@ function mapLogSources(
 export interface LocalModelsUxBridgeOptions {
   readonly requestDaemon: DaemonControlRequester;
   readonly userDataDir: string;
+  /** Native folder picker (Electron dialog in production wiring). */
+  readonly pickDirectory?: () => Promise<string | undefined>;
+}
+
+const RELOCATION_PHASES: readonly LocalModelRelocationPhase[] = [
+  "preflight",
+  "copying",
+  "verifying",
+  "switching",
+  "cleaning",
+  "done",
+  "failed",
+  "cancelled",
+];
+
+function asFiniteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
+function mapRelocationStatus(raw: unknown): LocalModelRelocationStatus {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const phase = RELOCATION_PHASES.includes(
+    data.phase as LocalModelRelocationPhase,
+  )
+    ? (data.phase as LocalModelRelocationPhase)
+    : "preflight";
+  return {
+    phase,
+    ...(typeof data.source_dir === "string" && data.source_dir
+      ? { sourceDir: data.source_dir }
+      : {}),
+    ...(typeof data.target_dir === "string" && data.target_dir
+      ? { targetDir: data.target_dir }
+      : {}),
+    filesTotal: Math.trunc(asFiniteNumber(data.files_total)),
+    filesCopied: Math.trunc(asFiniteNumber(data.files_copied)),
+    bytesTotal: asFiniteNumber(data.bytes_total),
+    bytesCopied: asFiniteNumber(data.bytes_copied),
+    ...(typeof data.current_file === "string" && data.current_file
+      ? { currentFile: data.current_file }
+      : {}),
+    speedBps: asFiniteNumber(data.speed_bps),
+    sameFilesystem: data.same_filesystem === true,
+    ...(typeof data.warning === "string" && data.warning
+      ? { warning: data.warning }
+      : {}),
+    ...(typeof data.error_code === "string" && data.error_code
+      ? { errorCode: data.error_code }
+      : {}),
+    ...(typeof data.error_message === "string" && data.error_message
+      ? { errorMessage: data.error_message }
+      : {}),
+  };
 }
 
 /**
@@ -122,11 +184,21 @@ export interface LocalModelsUxBridgeOptions {
  * (`/v1/local-models/logs`) and one-click tuning default reset
  * (`/v1/local-models/reset-defaults`) over the owner-only Daemon control.sock.
  */
+function isIndeterminateTransportError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const kind = (error as { readonly kind?: unknown }).kind;
+  return (
+    kind === "timeout" || kind === "aborted" || kind === "connection_reset"
+  );
+}
+
 export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   readonly #requestDaemon: DaemonControlRequester;
   readonly #daemonLogPath: string;
+  readonly #pickDirectory?: () => Promise<string | undefined>;
 
   constructor(options: LocalModelsUxBridgeOptions) {
+    this.#pickDirectory = options.pickDirectory;
     this.#requestDaemon = options.requestDaemon;
     this.#daemonLogPath = path.join(
       options.userDataDir,
@@ -323,6 +395,175 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
             ? error.message
             : "Local Computer Daemon is unavailable.",
       };
+    }
+  }
+
+  async #controlCall<T>(
+    method: "GET" | "POST",
+    route: string,
+    body: Record<string, unknown> | undefined,
+    map: (data: Record<string, unknown>) => T,
+    fallbackCode: string,
+    timeoutMs = 120_000,
+    unconfirmedOnIndeterminate = false,
+  ): Promise<LocalModelStorageResult<T>> {
+    try {
+      const res = await this.#requestDaemon(method, route, body, {
+        timeoutMs,
+      });
+      const env = res.body as ControlEnvelope<Record<string, unknown>> | null;
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        env?.ok === true &&
+        env.data
+      ) {
+        return { ok: true, data: map(env.data) };
+      }
+      return {
+        ok: false,
+        code:
+          typeof env?.error?.code === "string" && env.error.code
+            ? env.error.code
+            : fallbackCode,
+        message:
+          typeof env?.error?.message === "string" && env.error.message
+            ? env.error.message
+            : "Local model storage request failed.",
+      };
+    } catch (error) {
+      if (unconfirmedOnIndeterminate && isIndeterminateTransportError(error)) {
+        return {
+          ok: false,
+          code: "DELETE_OUTCOME_UNCONFIRMED",
+          message:
+            "The delete outcome is unconfirmed. Verify the model state before retrying.",
+        };
+      }
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async getModelStorage(): Promise<
+    LocalModelStorageResult<LocalModelStorageSnapshot>
+  > {
+    return this.#controlCall<LocalModelStorageSnapshot>(
+      "GET",
+      "/v1/local-models/storage",
+      undefined,
+      (data) => ({
+        modelsDir: typeof data.models_dir === "string" ? data.models_dir : "",
+        ...(typeof data.base_dir === "string" && data.base_dir
+          ? { baseDir: data.base_dir }
+          : {}),
+        totalBytes: asFiniteNumber(data.total_bytes),
+        freeBytes: asFiniteNumber(data.free_bytes),
+        busy: data.busy === true,
+        ...(typeof data.busy_detail === "string" && data.busy_detail
+          ? { busyDetail: data.busy_detail }
+          : {}),
+        relocation: mapRelocationStatus(data.relocation),
+      }),
+      "STORAGE_UNAVAILABLE",
+    );
+  }
+
+  async preflightRelocate(request: {
+    readonly targetDir: string;
+  }): Promise<LocalModelStorageResult<LocalModelRelocatePreflight>> {
+    return this.#controlCall<LocalModelRelocatePreflight>(
+      "POST",
+      "/v1/local-models/storage/relocate/preflight",
+      { target_dir: request.targetDir },
+      (data) => ({
+        sourceDir: typeof data.source_dir === "string" ? data.source_dir : "",
+        targetDir: typeof data.target_dir === "string" ? data.target_dir : "",
+        filesTotal: Math.trunc(asFiniteNumber(data.files_total)),
+        bytesTotal: asFiniteNumber(data.bytes_total),
+        freeBytes: asFiniteNumber(data.free_bytes),
+        sameFilesystem: data.same_filesystem === true,
+        requiresCopy: data.requires_copy === true,
+      }),
+      "PREFLIGHT_FAILED",
+    );
+  }
+
+  async relocateModels(request: {
+    readonly targetDir: string;
+  }): Promise<
+    LocalModelStorageResult<{ readonly relocation: LocalModelRelocationStatus }>
+  > {
+    return this.#controlCall<{ relocation: LocalModelRelocationStatus }>(
+      "POST",
+      "/v1/local-models/storage/relocate",
+      { target_dir: request.targetDir },
+      (data) => ({ relocation: mapRelocationStatus(data.relocation) }),
+      "RELOCATE_FAILED",
+    );
+  }
+
+  async cancelRelocateModels(): Promise<
+    LocalModelStorageResult<{
+      readonly cancelled: boolean;
+      readonly relocation: LocalModelRelocationStatus;
+    }>
+  > {
+    return this.#controlCall<{
+      cancelled: boolean;
+      relocation: LocalModelRelocationStatus;
+    }>(
+      "POST",
+      "/v1/local-models/storage/relocate/cancel",
+      {},
+      (data) => ({
+        cancelled: data.cancelled === true,
+        relocation: mapRelocationStatus(data.relocation),
+      }),
+      "CANCEL_FAILED",
+    );
+  }
+
+  async trashDeleteModel(
+    request: LocalModelTrashDeleteRequest,
+  ): Promise<LocalModelStorageResult<LocalModelTrashDeleteData>> {
+    return this.#controlCall<LocalModelTrashDeleteData>(
+      "POST",
+      "/v1/local-models/trash-delete",
+      { model_id: request.modelId, permanent: request.permanent },
+      (data) => ({
+        modelId:
+          typeof data.model_id === "string" ? data.model_id : request.modelId,
+        permanent: data.permanent === true,
+        trashed: data.trashed === true,
+        freedBytes: asFiniteNumber(data.freed_bytes),
+        ...(typeof data.warning === "string" && data.warning
+          ? { warning: data.warning }
+          : {}),
+      }),
+      "TRASH_DELETE_FAILED",
+      // Exceeds the daemon's 3-minute permanent-delete deadline so an
+      // unconfirmed outcome surfaces as DELETE_OUTCOME_UNCONFIRMED (504)
+      // instead of a generic transport timeout; if the transport still
+      // times out indeterminately, map it to the same unconfirmed code.
+      210_000,
+      true,
+    );
+  }
+
+  async pickModelsDir(): Promise<{ readonly path: string | null }> {
+    if (!this.#pickDirectory) return { path: null };
+    try {
+      const picked = await this.#pickDirectory();
+      return { path: picked && picked.trim() ? picked : null };
+    } catch {
+      return { path: null };
     }
   }
 }

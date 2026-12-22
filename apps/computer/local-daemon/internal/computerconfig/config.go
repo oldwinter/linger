@@ -537,6 +537,93 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 	return privatefs.WriteFile(trimmedPath, encoded, false)
 }
 
+// UpdateLocalModelsBaseDirectory atomically updates only
+// local_models.base_directory inside the Computer config at path while
+// holding setup.lock and preserving all other fields. It is the config
+// switch step of the local models folder relocation: the caller must have
+// fully placed model data at the new location first, and rolls the data
+// back when this returns an error.
+func UpdateLocalModelsBaseDirectory(path, baseDirectory string) error {
+	trimmedPath := strings.TrimSpace(path)
+	cleanBase := filepath.Clean(strings.TrimSpace(baseDirectory))
+	if trimmedPath == "" || !filepath.IsAbs(cleanBase) {
+		return errors.New("local_models base_directory update requires config path and absolute base_directory")
+	}
+	initial, err := readOwnerFile(trimmedPath, MaxConfigBytes)
+	if err != nil {
+		return fmt.Errorf("read Computer config: %w", err)
+	}
+	var peek struct {
+		StateDirectory string `json:"state_directory"`
+	}
+	if err := json.Unmarshal(initial, &peek); err != nil || !filepath.IsAbs(peek.StateDirectory) {
+		return errors.New("Computer state directory is invalid")
+	}
+	if err := privatefs.EnsureDir(peek.StateDirectory); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(peek.StateDirectory, SetupLockName)
+	var lock *os.File
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var acquired bool
+		lock, acquired, err = privatefs.AcquireLock(lockPath)
+		if err != nil {
+			return err
+		}
+		if acquired {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("Computer configuration is being updated")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer privatefs.ReleaseLock(lock)
+
+	current, err := readOwnerFile(trimmedPath, MaxConfigBytes)
+	if err != nil {
+		return fmt.Errorf("read Computer config: %w", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(current, &fields); err != nil || fields == nil {
+		return errors.New("decode Computer config: invalid JSON object")
+	}
+	rawLM, exists := fields["local_models"]
+	if !exists || len(bytes.TrimSpace(rawLM)) == 0 || bytes.Equal(bytes.TrimSpace(rawLM), []byte("null")) {
+		return errors.New("Computer config has no local_models section")
+	}
+	var lmFields map[string]json.RawMessage
+	if err := json.Unmarshal(rawLM, &lmFields); err != nil || lmFields == nil {
+		return errors.New("Computer config local_models section is invalid")
+	}
+	var existingBase string
+	_ = json.Unmarshal(lmFields["base_directory"], &existingBase)
+	if existingBase == cleanBase {
+		return nil
+	}
+	encodedBase, err := json.Marshal(cleanBase)
+	if err != nil {
+		return err
+	}
+	lmFields["base_directory"] = encodedBase
+	updatedLM, err := json.Marshal(lmFields)
+	if err != nil {
+		return err
+	}
+	fields["local_models"] = updatedLM
+	encoded, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	var validated encodedConfig
+	if err := decodeConfig(encoded, &validated); err != nil {
+		return fmt.Errorf("validate updated Computer config: %w", err)
+	}
+	return privatefs.WriteFile(trimmedPath, encoded, false)
+}
+
 // UpdateAssistantWorkspaces atomically updates default_assistant_workspace_root
 // and assistant_workspace_overrides in the Computer config at path while
 // holding setup.lock and preserving all other fields.

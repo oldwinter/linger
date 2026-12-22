@@ -415,20 +415,10 @@ func TestMapStatusSanitizesHostAndModelStorage(t *testing.T) {
 	if snapshot.Models[0].Storage != nil {
 		t.Fatalf("absent model kept storage: %+v", snapshot.Models[0].Storage)
 	}
-	got := snapshot.Models[1].Storage
-	want := &wire.LocalModelStorage{
-		Dir:          "/home/alice/models",
-		PrimaryPath:  "/home/alice/models/qwen.gguf",
-		DedicatedDir: false,
-		DiskBytes:    0,
-		FilesPresent: true,
-		Files: []wire.LocalModelStorageFile{
-			{Path: "/home/alice/models/qwen.gguf", Role: "weights", SizeBytes: 1234, Present: true, Shared: false},
-			{Path: "/home/alice/models/assets/extra.bin", Role: "other", SizeBytes: 0, Present: false, Shared: true},
-		},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("sanitized storage = %+v, want %+v", got, want)
+	// Row 1 has padded/blank present=true paths: malformed raw inventory
+	// now drops the whole storage instead of trimming into a usable one.
+	if got := snapshot.Models[1].Storage; got != nil {
+		t.Fatalf("malformed inventory must yield nil storage, got %+v", got)
 	}
 	if snapshot.Models[2].Storage != nil {
 		t.Fatalf("model with no valid storage files kept storage: %+v", snapshot.Models[2].Storage)

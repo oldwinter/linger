@@ -1286,7 +1286,15 @@ func run(args []string) (resultErr error) {
 		OMLXBasePath:        omlxLogBasePath,
 		OnResetDefaults:     localDaemon.ResetLocalModelDefaults,
 	})
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, localModelsControlHandler)
+	localModelsStorageHandler := localmodels.NewModelStorageHTTPHandler(localmodels.ModelStorageOptions{
+		Library:    localModels,
+		ConfigPath: absoluteConfig,
+		PersistBaseDir: func(_ context.Context, newBaseDir string) error {
+			return computerconfig.UpdateLocalModelsBaseDirectory(absoluteConfig, newBaseDir)
+		},
+	})
+	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, unifiedLocalModelsHandler)
 	if err != nil {
 		return err
 	}

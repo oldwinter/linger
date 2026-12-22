@@ -530,6 +530,29 @@ function readExistingAssistantWorkspacesMirror(
   }
 }
 
+// The relocated local-models base directory persists in the generated
+// daemon config: the daemon atomically switches `local_models.base_directory`
+// there on a successful models-folder relocation, while Desktop regenerates
+// that file from runtime-settings env on every launch. Reading the existing
+// value back (like the assistant-workspaces mirror) keeps a relocation from
+// reverting to the stale env path across a daemon restart.
+function readExistingLocalModelsBaseDir(
+  configFile: string,
+): string | undefined {
+  try {
+    const raw = readFileSync(configFile, "utf8");
+    const parsed = JSON.parse(raw) as {
+      readonly local_models?: { readonly base_directory?: unknown };
+    };
+    const value = parsed?.local_models?.base_directory;
+    return typeof value === "string" && value.trim() && path.isAbsolute(value)
+      ? value
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // The Go daemon config (computerconfig.Load). Owners come from the
 // credential's claims.
 export const daemonConfig = (
@@ -546,6 +569,7 @@ export const daemonConfig = (
     readonly activeLingerHome?: string;
     readonly assistantWorkspacesInstanceId?: string;
     readonly existingAssistantWorkspacesMirror?: ExistingAssistantWorkspacesMirror;
+    readonly existingLocalModelsBaseDir?: string;
   },
 ) => {
   const platformPath = options.platformPath ?? path;
@@ -554,7 +578,18 @@ export const daemonConfig = (
     const value = options.env?.[name];
     if (value && platformPath.isAbsolute(value)) runtimePaths[runtime] = value;
   }
-  const localModels = localmodelsToolFromEnvironment(options.env, platformPath);
+  const envLocalModels = localmodelsToolFromEnvironment(
+    options.env,
+    platformPath,
+  );
+  const persistedBaseDir = options.existingLocalModelsBaseDir;
+  const localModels =
+    envLocalModels &&
+    persistedBaseDir &&
+    platformPath.isAbsolute(persistedBaseDir) &&
+    persistedBaseDir !== envLocalModels.baseDirectory
+      ? { ...envLocalModels, baseDirectory: persistedBaseDir }
+      : envLocalModels;
   const resolvedInstanceId =
     options.assistantWorkspacesInstanceId ??
     (options.activeLingerHome
@@ -1401,6 +1436,10 @@ export class ComputerDaemonModule implements Module {
   // or when it names no localmodels tool.
   localmodelsBaseDirectory(): string | undefined {
     if (!this.#env || !this.#ctx) return undefined;
+    const persisted = readExistingLocalModelsBaseDir(
+      path.join(this.#options.directory, "config.json"),
+    );
+    if (persisted) return persisted;
     return localmodelsToolFromEnvironment(
       this.#launchEnvironment(this.#env, this.#ctx.config.get()),
     )?.baseDirectory;
@@ -2861,6 +2900,7 @@ export class ComputerDaemonModule implements Module {
     mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
     const file = path.join(directory, "config.json");
     const existingMirror = readExistingAssistantWorkspacesMirror(file);
+    const existingLocalModelsBaseDir = readExistingLocalModelsBaseDir(file);
     const payload = daemonConfig(config, credential, {
       directory,
       cuaSocket: this.#driver?.socket,
@@ -2880,6 +2920,7 @@ export class ComputerDaemonModule implements Module {
       ...(existingMirror
         ? { existingAssistantWorkspacesMirror: existingMirror }
         : {}),
+      ...(existingLocalModelsBaseDir ? { existingLocalModelsBaseDir } : {}),
       env,
     });
     const serialized = `${JSON.stringify(payload, null, 2)}\n`;
