@@ -2837,6 +2837,17 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if !ok {
 		return
 	}
+	// oMLX corrective cleanup requires an actual admitted operation
+	// captured at admission; with none (gen == 0 on a generation-aware
+	// backend) there is nothing to reconcile — release cleanly with
+	// zero unload cleanup instead of falling through to plain unload.
+	if expectGen == 0 {
+		if _, genAware := backend.(interface {
+			ProcessGenerationAndExited() (uint64, chan struct{})
+		}); genAware {
+			return
+		}
+	}
 	owns := func() bool {
 		if ownReservation == nil {
 			return true

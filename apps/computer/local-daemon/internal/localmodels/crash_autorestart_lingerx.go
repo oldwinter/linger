@@ -1908,11 +1908,13 @@ func (l *Library) runCrashAutoRestartAttempt(
 		if checker, ok := backend.(interface{ PendingAsyncLoad(string) bool }); ok && checker.PendingAsyncLoad(modelID) {
 			handoffGen, handoffExited := pending.expectGen, pending.expectExited
 			if handoffGen == 0 {
-				if genBackend, ok := backend.(interface {
-					ProcessGenerationAndExited() (uint64, chan struct{})
-				}); ok {
-					handoffGen, handoffExited = genBackend.ProcessGenerationAndExited()
-				}
+				// No operation was ever admitted (e.g. failed pre-POST
+				// readiness): never retain or drain for this attempt.
+				// (PendingAsyncLoad was true a moment ago only via the
+				// checker; without a slot binding there is no op to join.)
+				retained = false
+				reservationTransferred = false
+				goto retentionDone
 			}
 			l.wg.Add(1)
 			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen, handoffGen, handoffExited)
@@ -1920,6 +1922,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 			reservationTransferred = true
 		}
 	}
+retentionDone:
 	if !retained {
 		l.releaseLoadReservation(pending.reservation)
 	}
