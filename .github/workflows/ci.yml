@@ -1283,6 +1283,7 @@ jobs:
       - computer_go_unit
       - computer_go_windows
       - teamhub_cli_windows
+      - p0_agent_runtime_gate
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -1305,6 +1306,8 @@ jobs:
             --keep-latest go-computer-go-Linux- \
             --keep-latest go-computer-go-race-Linux- \
             --keep-latest go-computer-go-windows- \
+            --keep-latest go-p0-agent-runtime-macOS-X64- \
+            --keep-latest go-p0-agent-runtime-macOS-ARM64- \
             --keep-latest go-relay-Linux- \
             --keep-latest go-companion-cloud-Linux- \
             --keep-latest go-contracts-Linux- \
@@ -1313,6 +1316,8 @@ jobs:
             --keep-latest web-eslint-Linux- \
             --keep-latest web-tsbuildinfo-Linux- \
             --keep-latest gomod-Linux-X64- \
+            --keep-latest gomod-macOS-X64- \
+            --keep-latest gomod-macOS-ARM64- \
             --keep-latest gomod-relay-v2-Linux-X64- \
             --keep-latest gomod-companion-cloud-v1-Linux-X64- \
             --keep-latest gomod-Windows-X64- \

@@ -1,15 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# P0 Agent Runtime Availability & OS Sandbox Pre-flight Gate.
+# P0 Agent Runtime Availability, OS Sandbox & Cross-Version Upgrade-Resume Gate.
 #
 # Runs deterministic, zero-API-key checks that block PR merges and releases
 # whenever any built-in Agent runtime (Antigravity, Claude, Codex, Pi) loses
-# required OS sandbox permissions, breaks credential isolation, or fails
-# end-to-end Room reply delivery and failure classification.
+# required OS sandbox permissions, breaks credential isolation, regresses
+# end-to-end Room reply delivery, or fails cross-version upgrade session resume.
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
+
+UPGRADE_RESUME_ONLY=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --upgrade-resume-only)
+      UPGRADE_RESUME_ONLY=true
+      ;;
+    -h | --help)
+      echo "Usage: scripts/ci/p0-agent-runtime-gate.sh [--upgrade-resume-only]"
+      exit 0
+      ;;
+    *)
+      echo "p0-agent-runtime-gate: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
 
 # If the caller's shell exports a stale GOROOT that disagrees with the `go`
 # binary on PATH (for example mise Go 1.27.3 vs Homebrew Go 1.27.5), unset
@@ -64,20 +82,55 @@ run_go_p0_test() {
   fi
 }
 
-echo "==> [P0-1] Agent Runtime OS Sandbox & Policy Matrix ($(uname -s)/$(uname -m))"
-if [ "$(uname -s)" = "Darwin" ]; then
-  run_go_p0_test "./internal/process/sandbox" \
-    '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied)$'
-fi
-run_go_p0_test "./internal/provider" \
-  '^(TestP0|TestBuildOperationSandboxPolicy|TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG)'
-run_go_p0_test "./internal/provider/native" '^TestP0'
+prebuild_p0_e2e_binaries() {
+  if [ -n "${LINGER_P0_DAEMON_BINARY:-}" ] &&
+    [ -x "${LINGER_P0_DAEMON_BINARY}" ] &&
+    [ -n "${LINGER_P0_TEAMHUB_CLI_DIR:-}" ] &&
+    [ -r "${LINGER_P0_TEAMHUB_CLI_DIR}/teamhub.js" ]; then
+    echo "==> [P0-0] Reusing prebuilt P0 E2E binaries (daemon=$LINGER_P0_DAEMON_BINARY, cli=$LINGER_P0_TEAMHUB_CLI_DIR)"
+    return 0
+  fi
 
-echo "==> [P0-2] Cross-Backend Daemon -> RunnerGateway -> RunLoop Room Reply E2E"
+  local bin_dir="$GATE_TMPDIR/p0-e2e-bins"
+  mkdir -p "$bin_dir"
+  echo "==> [P0-0] Prebuilding linger-computer-daemon (fixture tag) and teamhub-cli"
+  (
+    cd "$REPO_ROOT/apps/computer/local-daemon"
+    CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
+  )
+  node "$REPO_ROOT/apps/teamhub-cli/scripts/build-cli.mjs" --outdir "$bin_dir/cli"
+  export LINGER_P0_DAEMON_BINARY="$bin_dir/linger-computer-daemon"
+  export LINGER_P0_TEAMHUB_CLI_DIR="$bin_dir/cli"
+}
+
+if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
+  echo "==> [P0-1] Agent Runtime OS Sandbox & Policy Matrix ($(uname -s)/$(uname -m))"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    run_go_p0_test "./internal/process/sandbox" \
+      '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied)$'
+  fi
+  run_go_p0_test "./internal/provider" \
+    '^(TestP0|TestBuildOperationSandboxPolicy|TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG)'
+  run_go_p0_test "./internal/provider/native" '^TestP0'
+fi
+
+prebuild_p0_e2e_binaries
+
+if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
+  echo "==> [P0-2] Cross-Backend Daemon -> RunnerGateway -> RunLoop Room Reply E2E"
+  LINGER_GO_LOCAL_DAEMON_TEST=1 \
+    pnpm --filter @linger/node-services exec vitest run \
+    --project agent \
+    tests/agent/runner-gateway/p0-agent-runtime-e2e.test.ts \
+    --maxWorkers=1 \
+    --retry 0
+fi
+
+echo "==> [P0-3] Cross-Version Upgrade & Antigravity/Codex Session Resume Real-Process E2E"
 LINGER_GO_LOCAL_DAEMON_TEST=1 \
   pnpm --filter @linger/node-services exec vitest run \
   --project agent \
-  tests/agent/runner-gateway/p0-agent-runtime-e2e.test.ts \
+  tests/agent/runner-gateway/upgrade-resume-e2e.test.ts \
   --maxWorkers=1 \
   --retry 0
 

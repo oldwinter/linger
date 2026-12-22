@@ -1253,12 +1253,24 @@ describe("Release workflow & packaging static gates", () => {
     const linuxJob = p0Gate.jobs?.["p0-agent-runtime-linux"];
     expect(macJob && isMacosRunner(macJob)).toBe(true);
     expect(String(linuxJob?.["runs-on"] ?? "")).toContain("ubuntu");
-    expect((macJob?.steps ?? []).map((s) => s.run ?? "").join("\n")).toContain(
-      "pnpm test:p0:agent-runtime",
+    const macRuns = (macJob?.steps ?? []).map((s) => s.run ?? "").join("\n");
+    const linuxRuns = (linuxJob?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    expect(macRuns).toContain("go mod download");
+    expect(macRuns).toContain("LINGER_P0_DAEMON_BINARY=");
+    expect(macRuns).toContain("LINGER_P0_TEAMHUB_CLI_DIR=");
+    expect(macRuns).toContain("pnpm test:p0:agent-runtime");
+    expect(macRuns.indexOf("LINGER_P0_DAEMON_BINARY=")).toBeLessThan(
+      macRuns.indexOf("pnpm test:p0:agent-runtime"),
     );
-    expect(
-      (linuxJob?.steps ?? []).map((s) => s.run ?? "").join("\n"),
-    ).toContain("pnpm test:p0:agent-runtime");
+    expect(linuxRuns).toContain("go mod download");
+    expect(linuxRuns).toContain("LINGER_P0_DAEMON_BINARY=");
+    expect(linuxRuns).toContain("LINGER_P0_TEAMHUB_CLI_DIR=");
+    expect(linuxRuns).toContain("pnpm test:p0:agent-runtime");
+    expect(linuxRuns.indexOf("LINGER_P0_DAEMON_BINARY=")).toBeLessThan(
+      linuxRuns.indexOf("pnpm test:p0:agent-runtime"),
+    );
 
     const ciYml = readWorkflow(".github/workflows/ci.yml");
     expect(ciYml.jobs?.p0_agent_runtime_gate?.uses).toBe(
@@ -1291,10 +1303,30 @@ describe("Release workflow & packaging static gates", () => {
       "scripts/ci/p0-agent-runtime-gate.sh",
     );
     const gateScript = readFileSync(gateScriptPath, "utf8");
+    expect(gateScript).toContain(
+      "tests/agent/runner-gateway/p0-agent-runtime-e2e.test.ts",
+    );
+    expect(gateScript).toContain(
+      "tests/agent/runner-gateway/upgrade-resume-e2e.test.ts",
+    );
+    expect(gateScript).toContain("--upgrade-resume-only");
     expect(findUnguardedEmptyArrayExpansions(gateScript)).toEqual([]);
     const syntax = spawnSync("bash", ["-n", gateScriptPath], {
       encoding: "utf8",
     });
     expect(syntax.status, syntax.stderr).toBe(0);
+
+    const rootPkg = JSON.parse(readRepoFile("package.json")) as {
+      scripts?: Record<string, string>;
+    };
+    expect(rootPkg.scripts?.["test:p0:agent-runtime"]).toBe(
+      "bash scripts/ci/p0-agent-runtime-gate.sh",
+    );
+    expect(rootPkg.scripts?.["test:e2e:upgrade-resume"]).toBe(
+      "bash scripts/ci/p0-agent-runtime-gate.sh --upgrade-resume-only",
+    );
+    expect(rootPkg.scripts?.["test:e2e:upgrade-resume:live"]).toBe(
+      "node scripts/ci/test-upgrade-resume-live.mjs",
+    );
   });
 });

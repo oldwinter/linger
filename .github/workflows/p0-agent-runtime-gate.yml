@@ -3,7 +3,10 @@ name: P0 Agent Runtime Gate
 # Reusable pre-flight gate invoked by PR CI (`ci.yml`) and release workflows
 # (`release.yml`, `desktop-release.yml`). Runs deterministic, zero-API-key P0
 # checks on both macOS (real Seatbelt OS sandbox matrix + cross-backend daemon
-# Room reply E2E) and Linux (policy checks + cross-backend daemon E2E).
+# Room reply E2E + cross-version upgrade session resume E2E) and Linux (policy
+# checks + cross-backend daemon E2E + cross-version upgrade session resume E2E).
+# Prebuilds `linger-computer-daemon` and `teamhub-cli` before Vitest so Go
+# module downloads and compilation never run inside Vitest test-hook timeouts.
 on:
   workflow_call: {}
   workflow_dispatch: {}
@@ -26,7 +29,8 @@ jobs:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
           pnpm-filters: ". @linger/node-services... @linger/teamhub-cli..."
-      - uses: actions/cache/restore@v6
+      - id: gomod
+        uses: actions/cache/restore@v6
         with:
           path: ~/go/pkg/mod
           key: gomod-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}
@@ -38,8 +42,34 @@ jobs:
           restore-keys: |
             go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
             go-p0-agent-runtime-macOS-${{ runner.arch }}-
-      - name: Run P0 Agent Runtime OS Sandbox & Cross-Backend E2E Gate (macOS)
+      - name: Prebuild P0 E2E binaries (daemon + teamhub-cli)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/p0-e2e-bins"
+          mkdir -p "$bin_dir"
+          (
+            cd apps/computer/local-daemon
+            go mod download
+            CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
+          )
+          node apps/teamhub-cli/scripts/build-cli.mjs --outdir "$bin_dir/cli"
+          {
+            echo "LINGER_P0_DAEMON_BINARY=$bin_dir/linger-computer-daemon"
+            echo "LINGER_P0_TEAMHUB_CLI_DIR=$bin_dir/cli"
+          } >>"$GITHUB_ENV"
+      - name: Run P0 Agent Runtime OS Sandbox, Cross-Backend & Upgrade-Resume E2E Gate (macOS)
         run: pnpm test:p0:agent-runtime
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.gomod.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
 
   p0-agent-runtime-linux:
     name: P0 agent runtime & E2E (Linux)
@@ -63,5 +93,21 @@ jobs:
           restore-keys: |
             go-computer-go-Linux-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
             go-computer-go-Linux-
-      - name: Run P0 Agent Runtime Policy & Cross-Backend E2E Gate (Linux)
+      - name: Prebuild P0 E2E binaries (daemon + teamhub-cli)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/p0-e2e-bins"
+          mkdir -p "$bin_dir"
+          (
+            cd apps/computer/local-daemon
+            go mod download
+            CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
+          )
+          node apps/teamhub-cli/scripts/build-cli.mjs --outdir "$bin_dir/cli"
+          {
+            echo "LINGER_P0_DAEMON_BINARY=$bin_dir/linger-computer-daemon"
+            echo "LINGER_P0_TEAMHUB_CLI_DIR=$bin_dir/cli"
+          } >>"$GITHUB_ENV"
+      - name: Run P0 Agent Runtime Policy, Cross-Backend & Upgrade-Resume E2E Gate (Linux)
         run: pnpm test:p0:agent-runtime
