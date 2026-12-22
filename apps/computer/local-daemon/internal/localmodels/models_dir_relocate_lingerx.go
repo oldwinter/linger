@@ -336,7 +336,7 @@ func (r *DirRelocator) Start(ctx context.Context, targetDir string) (RelocationS
 	if err != nil {
 		if jobCtx.Err() != nil {
 			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
-			return r.Status(), nil
+			return r.Status(), nil //nolint:nilerr // user cancellation during preflight is a clean cancelled status, not a Start failure
 		}
 		r.clearJob(jobCtx)
 		cancel()
@@ -344,7 +344,7 @@ func (r *DirRelocator) Start(ctx context.Context, targetDir string) (RelocationS
 	}
 	if jobCtx.Err() != nil {
 		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
-		return r.Status(), nil
+		return r.Status(), nil //nolint:nilerr // cancelled after preflight succeeded; report the cancelled job status
 	}
 	r.mu.Lock()
 	if r.job == nil || r.job.ctx != jobCtx {
@@ -641,7 +641,7 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 			if rerr == nil {
 				kept = append(kept, rel)
 			}
-			return nil
+			return nil //nolint:nilerr // unverifiable entry is kept untouched; continue inspecting siblings
 		}
 		if path == source {
 			return nil
@@ -649,7 +649,7 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 		rel, rerr := filepath.Rel(source, path)
 		if rerr != nil {
 			kept = append(kept, path)
-			return nil
+			return nil //nolint:nilerr // unrelatable entry is kept untouched; continue inspecting siblings
 		}
 		if d.IsDir() {
 			dirs = append(dirs, path)
