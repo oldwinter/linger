@@ -17,9 +17,11 @@ import {
   SentIcon,
   SmilePlusIcon,
   SparklesIcon,
+  StopCircleIcon,
   TextQuoteIcon,
   Tick02Icon,
   Undo03Icon,
+  VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -77,7 +79,7 @@ import { resolvePointChatTextBlock } from "@/features/teamhub/point-chat-envelop
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
 import {
   knownRoomMessageCard,
@@ -119,6 +121,15 @@ import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { MessageReplyTelemetrySlot } from "./reply-telemetry-lingerx/reply-telemetry-slot";
+import { readAloudMessages } from "../read-aloud-lingerx/read-aloud.messages";
+import {
+  canReadAloudMessage,
+  MessageReadAloudSlot,
+} from "../read-aloud-lingerx/read-aloud-slot";
+import {
+  toggleMessageReadAloud,
+  useIsMessageReadingAloud,
+} from "../read-aloud-lingerx/read-aloud-store";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
 import { PointChatContextChip } from "./point-chat-context-chip";
@@ -506,6 +517,7 @@ function ConversationMessageRow({
         }
       : undefined;
   const hasCardPayload = message.card !== undefined;
+  const readAloudEligible = canReadAloudMessage(message, hasCardPayload);
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
   const { cheer, cheerOnAdd } = useReactionCheer();
@@ -647,6 +659,7 @@ function ConversationMessageRow({
       onSaveToHelper={onSaveToHelper}
       onReply={onReply}
       onReplyWithQuote={onReplyWithQuote}
+      readAloudEligible={readAloudEligible}
       restoreFocusTo={rowRef.current}
       tenantId={tenantId}
     />
@@ -910,6 +923,7 @@ function ConversationMessageRow({
       data-author-kind={message.author.kind}
       data-current-actor={isOwn}
       data-group-start={showAuthor}
+      data-has-read-aloud={readAloudEligible ? "true" : undefined}
       data-has-reply={onReply ? "true" : undefined}
       {...focusPulseAttributes(focused, focusNonce)}
       data-message-author={authorName}
@@ -1116,6 +1130,9 @@ function ConversationMessageRow({
               tenantId={tenantId}
             />
             <MessageReplyTelemetrySlot message={message} />
+            {readAloudEligible ? (
+              <MessageReadAloudSlot messageId={message.id} />
+            ) : null}
           </>
         ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
@@ -1205,6 +1222,7 @@ function ConversationMessageActions({
   onReplyWithQuote,
   onToggleReaction,
   onTogglePin,
+  readAloudEligible,
   restoreFocusTo,
   tenantId,
 }: Pick<
@@ -1232,9 +1250,10 @@ function ConversationMessageActions({
   onCloseContextMenu: () => void;
   onToggleReaction?: (reactionId: TeamHubMessageReactionId) => void;
   onTogglePin?: () => void;
+  readAloudEligible: boolean;
   restoreFocusTo?: HTMLElement | null;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
     source: "link" | "message" | "quote" | "selection" | "text";
@@ -1320,6 +1339,18 @@ function ConversationMessageActions({
 
   const rawMessage =
     typeof message.raw_message === "string" ? message.raw_message : "";
+  const isReadingAloud = useIsMessageReadingAloud(message.id);
+  const handleToggleReadAloud = () => {
+    toggleMessageReadAloud({
+      client: runtime?.client,
+      fallbackLanguage: language === "zh-CN" ? "zh" : "en",
+      messageId: message.id,
+      queryClient,
+      rawText: rawMessage,
+      roomId: message.room_id,
+      tenantId,
+    });
+  };
   const devMode = useOptionalDeveloperMode();
   const canFork = !hasCardPayload && message.message_kind === "conversation";
   const tearOffEnabled = useCanTearOffMessage(tenantId, message.room_id);
@@ -1361,8 +1392,26 @@ function ConversationMessageActions({
       ]
     : [];
 
-  // Section 1: Continue conversation (Quote reply, Reply to thread, Side Chat, Pin).
+  // Section 1: Continue conversation (Read aloud, Quote reply, Reply to thread, Side Chat, Pin).
   const continueItems: ActionMenuItem[] = [];
+  if (readAloudEligible) {
+    continueItems.push({
+      icon: (
+        <Icon
+          icon={isReadingAloud ? StopCircleIcon : VolumeHighIcon}
+          size={14}
+        />
+      ),
+      id: "msg-read-aloud",
+      label: t(
+        isReadingAloud
+          ? readAloudMessages.stopReadingAction
+          : readAloudMessages.readAloudAction,
+      ),
+      onSelect: handleToggleReadAloud,
+      testId: "message-read-aloud-menu-item",
+    });
+  }
   if (onReplyWithQuote) {
     continueItems.push({
       icon: <Icon icon={TextQuoteIcon} size={14} />,
@@ -1626,6 +1675,28 @@ function ConversationMessageActions({
           <Icon icon={Copy01Icon} size={16} />
         )}
       </MessageActionButton>
+      {readAloudEligible ? (
+        <MessageActionButton
+          aria-label={t(
+            isReadingAloud
+              ? readAloudMessages.stopReadingAction
+              : readAloudMessages.readAloudAction,
+          )}
+          aria-pressed={isReadingAloud}
+          data-testid="message-read-aloud-button"
+          onClick={handleToggleReadAloud}
+          tooltip={t(
+            isReadingAloud
+              ? readAloudMessages.stopReadingAction
+              : readAloudMessages.readAloudAction,
+          )}
+        >
+          <Icon
+            icon={isReadingAloud ? StopCircleIcon : VolumeHighIcon}
+            size={16}
+          />
+        </MessageActionButton>
+      ) : null}
       {menuSections.length ? (
         <ActionMenu
           anchorPoint={anchorPoint}

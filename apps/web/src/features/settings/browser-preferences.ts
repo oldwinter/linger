@@ -90,6 +90,10 @@ import {
   clearReplyTelemetryVisibility,
   hasReplyTelemetryVisibility,
 } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
+import {
+  clearReadAloudRate,
+  hasReadAloudRate,
+} from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -259,5 +263,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     label: "Reply inference stats display",
     module:
       "features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference.ts",
+  },
+  {
+    clear: clearReadAloudRate,
+    hasAnything: hasReadAloudRate,
+    label: "Read aloud playback speed",
+    module: "features/rooms/read-aloud-lingerx/read-aloud-preference.ts",
   },
 ];

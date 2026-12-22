@@ -19,6 +19,7 @@ import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
 import { MediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
+import { ReadAloudRoomDock } from "../read-aloud-lingerx/read-aloud-slot";
 import type { DecisionDraftSelection } from "@/features/helpers/helper-selection-control";
 
 const LazyAnotherMeIntro = lazy(async () => ({
@@ -276,6 +277,7 @@ export function RoomChatImpl() {
               />
             </Suspense>
           ) : null}
+          <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
           <RoomChatComposerSection
             onStarterAvailabilityChange={setCanStart}
             actions={actions}
