@@ -344,21 +344,22 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 			}, nil
 		},
 	})
-	_, weights, _, _, retBytes, retSource := collector.sampleInferenceWithRetrieval(
+	_, weights, _, _, retBytes, retSource, retUnavail := collector.sampleInferenceWithRetrieval(
 		context.Background(),
 		&wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}},
 		TrackerSummary{},
+		true,
 		true,
 		time.Now(),
 	)
 	if weights != 0 {
 		t.Fatalf("expected 0 chat weights, got %d", weights)
 	}
-	if retBytes != 750_000_000 || retSource != "measured" {
-		t.Fatalf("expected independent oMLX retrieval (750MB, measured), got (%d, %q)", retBytes, retSource)
+	if retBytes != 750_000_000 || retSource != "measured" || retUnavail {
+		t.Fatalf("expected independent oMLX retrieval (750MB, measured, unavail=false), got (%d, %q, %v)", retBytes, retSource, retUnavail)
 	}
 
-	// 3. Reconciled measured vs estimated provenance propagates to SystemTelemetryMemory.
+	// 3. Reconciled measured vs estimated vs unavailable provenance propagates to SystemTelemetryMemory.
 	hwMeasured := buildHardwareTelemetryWithCompanion(
 		rawHostSample{
 			Architecture:            "uma",
@@ -386,5 +387,63 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 	}
 	if hwMeasured.Memory.PinnedRetrievalSource != "measured" {
 		t.Fatalf("expected pinned_retrieval_source=measured, got %q", hwMeasured.Memory.PinnedRetrievalSource)
+	}
+
+	// 4. Health timeout / missing retrieval telemetry -> unavailable source, nil bytes, OS Wired untouched.
+	timeoutCollector := NewCollector(Options{
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}}
+		},
+		SnapshotCompanionMemory: func() CompanionMemorySample {
+			return CompanionMemorySample{OMLXConfigured: true}
+		},
+		ScrapeEngineTelemetry: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+			return localmodels.EngineTelemetrySnapshot{
+				OMLX: &localmodels.EngineOMLXRuntimeStatus{
+					Configured: true,
+					Running:    true,
+					Healthy:    false,
+					Reason:     "timeout",
+				},
+			}, nil
+		},
+	})
+	_, _, _, _, tBytes, _, tUnavail := timeoutCollector.sampleInferenceWithRetrieval(
+		context.Background(),
+		&wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}},
+		TrackerSummary{},
+		false,
+		true,
+		time.Now(),
+	)
+	if tBytes != 0 || !tUnavail {
+		t.Fatalf("expected timeout to set unavailable=true with 0 bytes, got (%d, %v)", tBytes, tUnavail)
+	}
+	hwUnavailable := buildHardwareTelemetryWithCompanion(
+		rawHostSample{
+			Architecture:            "uma",
+			Platform:                "darwin",
+			Arch:                    "arm64",
+			SystemRAMTotalBytes:     24 * GiB,
+			SystemRAMAvailableBytes: 10 * GiB,
+			OSWiredBytes:            5 * GiB,
+			ActiveAppsBytes:         8 * GiB,
+			CompressedBytes:         1 * GiB,
+		},
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		CompanionMemorySample{
+			PinnedRetrievalSource: "unavailable",
+		},
+		0,
+	)
+	if hwUnavailable.Memory.PinnedRetrievalBytes != nil || hwUnavailable.Memory.PinnedRetrievalSource != "unavailable" {
+		t.Fatalf("expected nil bytes with unavailable source, got bytes=%v source=%q", hwUnavailable.Memory.PinnedRetrievalBytes, hwUnavailable.Memory.PinnedRetrievalSource)
+	}
+	if derefUint64(hwUnavailable.Memory.OsWiredBytes) != 5*GiB {
+		t.Fatalf("expected OS Wired 5 GiB untouched when unavailable, got %d", derefUint64(hwUnavailable.Memory.OsWiredBytes))
 	}
 }

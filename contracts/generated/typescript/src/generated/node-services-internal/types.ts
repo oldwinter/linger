@@ -2923,10 +2923,10 @@ export interface components {
        */
       pinned_retrieval_bytes?: number | null;
       /**
-       * @description Provenance of pinned_retrieval_bytes (measured from live engine telemetry or estimated from an active runtime; absent on legacy daemons that reported static arbiter reserve).
+       * @description Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
        * @enum {string|null}
        */
-      pinned_retrieval_source?: "measured" | "estimated" | null;
+      pinned_retrieval_source?: "measured" | "estimated" | "unavailable" | null;
       /**
        * Format: int64
        * @description Active on-demand multimodal leases (image and video engines) from the memory arbiter.

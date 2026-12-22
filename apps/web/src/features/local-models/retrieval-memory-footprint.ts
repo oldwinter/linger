@@ -1,17 +1,58 @@
 import type {
+  LocalModelPool,
   LocalMultimodalEngineView,
   LocalMultimodalModelView,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 
+export type LocalModelPoolHolder = LocalModelPool["holders"][number];
+
 /** Matches Go `multimodal.DefaultPinnedReserveBytes` (~1.3 GiB for Qwen3 Embed + Rerank 0.6B 8-bit). */
 export const PINNED_RETRIEVAL_RESERVE_BYTES = 1_395_864_371;
 
-const ONNX_EMBEDDING_MODEL_ID = "qwen3-embedding-0.6b-onnx";
-const ONNX_RERANKER_MODEL_ID = "qwen3-reranker-0.6b-onnx";
+export const ONNX_EMBEDDING_MODEL_ID = "qwen3-embedding-0.6b-onnx";
+export const ONNX_RERANKER_MODEL_ID = "qwen3-reranker-0.6b-onnx";
 const ONNX_EMBEDDING_ESTIMATED_BYTES = 750_000_000;
 const ONNX_RERANKER_ESTIMATED_BYTES = 645_864_371;
 const PARTIAL_RESERVE_THRESHOLD = 0.75;
+
+const NON_RETRIEVAL_COMPONENT_RE =
+  /\b(?:speech|stt|tts|whisper|kokoro|audio|voice|ocr|image|flux|video|wan|mflux)\b/iu;
+const RETRIEVAL_COMPONENT_RE =
+  /\b(?:embed(?:ding)?s?|rerank(?:er)?s?|retrieval|bge|pinned[-_ ]?retrieval)\b/iu;
+
+export function isOnnxRetrievalModelId(modelId: string): boolean {
+  return (
+    modelId === ONNX_EMBEDDING_MODEL_ID || modelId === ONNX_RERANKER_MODEL_ID
+  );
+}
+
+/**
+ * Extracts bytes strictly from positively identified retrieval component
+ * holders (such as `embedding` / `reranker`) in legacy unified pool snapshots,
+ * excluding speech/audio/OCR/image/video/unknown component holders.
+ */
+export function extractLegacyRetrievalPoolComponentBytes(
+  holders: readonly LocalModelPoolHolder[] | null | undefined,
+): number {
+  if (!Array.isArray(holders) || holders.length === 0) {
+    return 0;
+  }
+  let total = 0;
+  for (const holder of holders) {
+    if (!holder || holder.kind !== "component") continue;
+    if (typeof holder.bytes !== "number" || !Number.isFinite(holder.bytes)) {
+      continue;
+    }
+    if (holder.bytes <= 0) continue;
+    const descriptor = `${holder.id ?? ""} ${holder.name ?? ""}`.trim();
+    if (!descriptor) continue;
+    if (NON_RETRIEVAL_COMPONENT_RE.test(descriptor)) continue;
+    if (!RETRIEVAL_COMPONENT_RE.test(descriptor)) continue;
+    total += holder.bytes;
+  }
+  return total;
+}
 
 /**
  * Discriminated footprint state separating live measured/estimated resident
@@ -24,6 +65,7 @@ export type PinnedRetrievalFootprint =
       readonly reservedBytes: number;
       readonly installedCount: number;
       readonly totalCount: number;
+      readonly onnxOverlapBytes: 0;
     }
   | {
       readonly kind: "measured_resident";
@@ -31,6 +73,7 @@ export type PinnedRetrievalFootprint =
       readonly reservedBytes: number;
       readonly activeModels: readonly string[];
       readonly partial: boolean;
+      readonly onnxOverlapBytes: 0;
     }
   | {
       readonly kind: "estimated_resident";
@@ -38,50 +81,96 @@ export type PinnedRetrievalFootprint =
       readonly reservedBytes: number;
       readonly activeModels: readonly string[];
       readonly partial: boolean;
-      readonly source: "component_pool" | "omlx" | "onnx";
+      readonly source: "component_pool" | "mixed" | "omlx" | "onnx";
+      readonly onnxOverlapBytes: number;
     }
   | {
       readonly kind: "telemetry_unavailable";
       readonly residentBytes: null;
       readonly reservedBytes: number;
+      readonly activeModels?: readonly string[];
+      readonly onnxOverlapBytes: 0;
     };
 
 export interface ResolvePinnedRetrievalInput {
   readonly defaultReserveBytes?: number;
   /**
-   * When true, active ONNX retrieval workers (`qwen3-embedding-0.6b-onnx`,
-   * `qwen3-reranker-0.6b-onnx`) are surfaced as estimated resident retrieval
-   * memory when oMLX retrieval is inactive. Keep false on surfaces that
-   * already render a separate ONNX runtime memory segment so bytes are never
-   * double-counted.
+   * Controls whether active ONNX retrieval workers (`qwen3-embedding-0.6b-onnx`,
+   * `qwen3-reranker-0.6b-onnx`) are reconciled alongside oMLX retrieval.
+   * Defaults to `true` so Topology, Budget Card, and Hardware Monitor share one
+   * reconciled total; surfaces displaying a separate ONNX segment deduct
+   * `footprint.onnxOverlapBytes` once from general ONNX bytes.
    */
   readonly includeOnnxRetrieval?: boolean;
   readonly liveStatus?: LocalMultimodalStatusView | null;
   readonly poolComponentBytes?: number;
+  readonly poolHolders?: readonly LocalModelPoolHolder[] | null;
 }
 
-function resolveOnnxRetrievalResident(
-  liveStatus: LocalMultimodalStatusView | null | undefined,
-): { readonly activeModels: readonly string[]; readonly bytes: number } | null {
-  const arbiter =
-    liveStatus?.online && liveStatus?.available
-      ? liveStatus.arbiter
-      : undefined;
-  const onnxBytes = Math.max(0, arbiter?.onnx_resident_bytes ?? 0);
-  const onnxModels = Array.isArray(arbiter?.onnx_active_models)
-    ? arbiter.onnx_active_models
-    : [];
-  if (onnxBytes <= 0 || onnxModels.length === 0) {
+type KnownPinnedResidentBasis = "estimated" | "measured" | "unavailable";
+
+function normalizePinnedResidentBasis(
+  raw: unknown,
+): KnownPinnedResidentBasis | "invalid" | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw === "measured" || raw === "estimated" || raw === "unavailable") {
+    return raw;
+  }
+  return "invalid";
+}
+
+function normalizeNonNegativeFiniteBytes(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
     return null;
   }
-  const activeRetrieval = onnxModels.filter(
-    (id) => id === ONNX_EMBEDDING_MODEL_ID || id === ONNX_RERANKER_MODEL_ID,
-  );
-  if (activeRetrieval.length === 0) {
-    return null;
+  return raw;
+}
+
+function normalizeModelIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
   }
-  if (activeRetrieval.length === onnxModels.length) {
-    return { activeModels: activeRetrieval, bytes: onnxBytes };
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort();
+  return out;
+}
+
+function mergeModelIds(
+  primary: readonly string[],
+  secondary: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of [...primary, ...secondary]) {
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort();
+  return out;
+}
+
+function estimateOnnxRetrievalBytes(
+  activeRetrieval: readonly string[],
+  allOnnxModels: readonly string[],
+  totalOnnxBytes: number,
+): number {
+  if (totalOnnxBytes <= 0 || activeRetrieval.length === 0) {
+    return 0;
+  }
+  if (activeRetrieval.length === allOnnxModels.length) {
+    return totalOnnxBytes;
   }
   let estimated = 0;
   for (const id of activeRetrieval) {
@@ -91,10 +180,41 @@ function resolveOnnxRetrievalResident(
       estimated += ONNX_RERANKER_ESTIMATED_BYTES;
     }
   }
-  return {
-    activeModels: activeRetrieval,
-    bytes: Math.min(onnxBytes, estimated || onnxBytes),
-  };
+  return Math.min(totalOnnxBytes, estimated || totalOnnxBytes);
+}
+
+function resolveOnnxRetrievalResident(
+  liveStatus: LocalMultimodalStatusView | null | undefined,
+  excludeModels: readonly string[] = [],
+): { readonly activeModels: readonly string[]; readonly bytes: number } | null {
+  const arbiter =
+    liveStatus?.online && liveStatus?.available
+      ? liveStatus.arbiter
+      : undefined;
+  const onnxBytes = Math.max(
+    0,
+    normalizeNonNegativeFiniteBytes(arbiter?.onnx_resident_bytes) ?? 0,
+  );
+  const onnxModels = normalizeModelIds(arbiter?.onnx_active_models);
+  if (onnxBytes <= 0 || onnxModels.length === 0) {
+    return null;
+  }
+  const excluded = new Set(excludeModels);
+  const activeRetrieval = onnxModels.filter(
+    (id) => isOnnxRetrievalModelId(id) && !excluded.has(id),
+  );
+  if (activeRetrieval.length === 0) {
+    return null;
+  }
+  const bytes = estimateOnnxRetrievalBytes(
+    activeRetrieval,
+    onnxModels,
+    onnxBytes,
+  );
+  if (bytes <= 0) {
+    return null;
+  }
+  return { activeModels: activeRetrieval, bytes };
 }
 
 function isPartialResidency(
@@ -119,14 +239,16 @@ function isPartialResidency(
 }
 
 /**
- * Resolves live retrieval memory residency without fabricating active usage
- * from static budget reservations or blindly zeroing measured processes.
+ * Resolves reconciled live retrieval memory residency across oMLX and ONNX
+ * without fabricating active usage from static budget reservations or blindly
+ * zeroing measured processes.
  */
 export function resolvePinnedRetrievalFootprint({
   defaultReserveBytes = 0,
-  includeOnnxRetrieval = false,
+  includeOnnxRetrieval = true,
   liveStatus,
-  poolComponentBytes = 0,
+  poolComponentBytes,
+  poolHolders,
 }: ResolvePinnedRetrievalInput): PinnedRetrievalFootprint {
   const liveConnected = Boolean(liveStatus?.online && liveStatus?.available);
   const liveArbiter = liveConnected ? liveStatus?.arbiter : undefined;
@@ -155,103 +277,160 @@ export function resolvePinnedRetrievalFootprint({
     (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
     0,
   );
-  const arbiterReserveBytes = Math.max(0, liveArbiter?.pinned_bytes ?? 0);
+  const arbiterReserveBytes = Math.max(
+    0,
+    normalizeNonNegativeFiniteBytes(liveArbiter?.pinned_bytes) ?? 0,
+  );
   const reservedBytes =
     arbiterReserveBytes > 0
       ? arbiterReserveBytes
       : catalogReserveBytes > 0
         ? catalogReserveBytes
-        : Math.max(0, defaultReserveBytes);
+        : Math.max(
+            0,
+            normalizeNonNegativeFiniteBytes(defaultReserveBytes) ?? 0,
+          );
 
-  const onnxRetrieval = includeOnnxRetrieval
+  const rawOnnxBytes = Math.max(
+    0,
+    normalizeNonNegativeFiniteBytes(liveArbiter?.onnx_resident_bytes) ?? 0,
+  );
+  const explicitOnnxOverlap = normalizeNonNegativeFiniteBytes(
+    liveArbiter?.onnx_retrieval_resident_bytes,
+  );
+  const onnxRetrievalAll = includeOnnxRetrieval
     ? resolveOnnxRetrievalResident(liveStatus)
     : null;
-  const makeOnnxFallback = (): PinnedRetrievalFootprint | null =>
-    onnxRetrieval
+
+  const makeOnnxOnlyResult = (): PinnedRetrievalFootprint | null =>
+    onnxRetrievalAll
       ? {
-          activeModels: onnxRetrieval.activeModels,
+          activeModels: onnxRetrievalAll.activeModels,
           kind: "estimated_resident",
-          partial: onnxRetrieval.activeModels.length < 2,
+          onnxOverlapBytes: Math.min(rawOnnxBytes, onnxRetrievalAll.bytes),
+          partial: onnxRetrievalAll.activeModels.length < 2,
           reservedBytes,
-          residentBytes: onnxRetrieval.bytes,
+          residentBytes: onnxRetrievalAll.bytes,
           source: "onnx",
         }
       : null;
 
   // 1. Authoritative daemon residency telemetry (measured / estimated / unavailable).
-  const basis = liveArbiter?.pinned_resident_basis;
-  if (liveArbiter && basis !== undefined) {
-    const activeModels = Array.isArray(liveArbiter.pinned_active_models)
-      ? liveArbiter.pinned_active_models
-      : [];
-    const residentBytes = Math.max(0, liveArbiter.pinned_resident_bytes ?? 0);
-
-    switch (basis) {
-      case "measured":
-        if (residentBytes > 0) {
-          return {
-            activeModels,
-            kind: "measured_resident",
-            partial: isPartialResidency(
-              activeModels,
-              residentBytes,
-              reservedBytes,
-              omlxRetrievalModels.length,
-            ),
-            reservedBytes,
-            residentBytes,
-          };
-        }
-        return (
-          makeOnnxFallback() ?? {
-            installedCount: installedRetrievalModels.length,
-            kind: "inactive",
-            reservedBytes,
-            residentBytes: 0,
-            totalCount: omlxRetrievalModels.length,
-          }
-        );
-
-      case "estimated":
-        if (residentBytes > 0) {
-          return {
-            activeModels,
-            kind: "estimated_resident",
-            partial: isPartialResidency(
-              activeModels,
-              residentBytes,
-              reservedBytes,
-              omlxRetrievalModels.length,
-            ),
-            reservedBytes,
-            residentBytes,
-            source: "omlx",
-          };
-        }
-        return (
-          makeOnnxFallback() ?? {
-            installedCount: installedRetrievalModels.length,
-            kind: "inactive",
-            reservedBytes,
-            residentBytes: 0,
-            totalCount: omlxRetrievalModels.length,
-          }
-        );
-
-      case "unavailable":
-        return (
-          makeOnnxFallback() ?? {
-            kind: "telemetry_unavailable",
-            reservedBytes,
-            residentBytes: null,
-          }
-        );
-
-      default: {
-        const _exhaustive: never = basis;
-        return _exhaustive;
-      }
+  const normalizedBasis = liveArbiter
+    ? normalizePinnedResidentBasis(liveArbiter.pinned_resident_basis)
+    : undefined;
+  if (liveArbiter && normalizedBasis !== undefined) {
+    const activeModels = normalizeModelIds(liveArbiter.pinned_active_models);
+    if (normalizedBasis === "invalid") {
+      return {
+        ...(activeModels.length > 0 ? { activeModels } : {}),
+        kind: "telemetry_unavailable",
+        onnxOverlapBytes: 0,
+        reservedBytes,
+        residentBytes: null,
+      };
     }
+
+    if (normalizedBasis === "unavailable") {
+      return {
+        ...(activeModels.length > 0 ? { activeModels } : {}),
+        kind: "telemetry_unavailable",
+        onnxOverlapBytes: 0,
+        reservedBytes,
+        residentBytes: null,
+      };
+    }
+
+    const parsedBytes = normalizeNonNegativeFiniteBytes(
+      liveArbiter.pinned_resident_bytes,
+    );
+    if (parsedBytes === null) {
+      // Missing, null, NaN, or negative bytes with a claimed basis must not
+      // collapse into inactive 0 GB.
+      return {
+        ...(activeModels.length > 0 ? { activeModels } : {}),
+        kind: "telemetry_unavailable",
+        onnxOverlapBytes: 0,
+        reservedBytes,
+        residentBytes: null,
+      };
+    }
+
+    // Reconcile any active ONNX retrieval models not already included in daemon
+    // pinned_resident_bytes (for older payloads or mixed-runtime fixtures).
+    const daemonAlreadyReconciledOnnx = explicitOnnxOverlap !== null;
+    const unreconciledOnnx =
+      includeOnnxRetrieval && !daemonAlreadyReconciledOnnx
+        ? resolveOnnxRetrievalResident(liveStatus, activeModels)
+        : null;
+
+    const totalResidentBytes = parsedBytes + (unreconciledOnnx?.bytes ?? 0);
+    const mergedModels = unreconciledOnnx
+      ? mergeModelIds(activeModels, unreconciledOnnx.activeModels)
+      : activeModels;
+    const resolvedOnnxOverlap = includeOnnxRetrieval
+      ? Math.min(
+          rawOnnxBytes,
+          daemonAlreadyReconciledOnnx
+            ? explicitOnnxOverlap
+            : (unreconciledOnnx?.bytes ?? 0),
+        )
+      : 0;
+
+    if (totalResidentBytes === 0) {
+      return {
+        installedCount: installedRetrievalModels.length,
+        kind: "inactive",
+        onnxOverlapBytes: 0,
+        reservedBytes,
+        residentBytes: 0,
+        totalCount: omlxRetrievalModels.length,
+      };
+    }
+
+    const hasOnnxContribution =
+      resolvedOnnxOverlap > 0 ||
+      mergedModels.some((id) => isOnnxRetrievalModelId(id));
+    const hasOmlxContribution =
+      parsedBytes > resolvedOnnxOverlap ||
+      mergedModels.some((id) => !isOnnxRetrievalModelId(id));
+
+    if (normalizedBasis === "measured" && !hasOnnxContribution) {
+      return {
+        activeModels: mergedModels,
+        kind: "measured_resident",
+        onnxOverlapBytes: 0,
+        partial: isPartialResidency(
+          mergedModels,
+          totalResidentBytes,
+          reservedBytes,
+          omlxRetrievalModels.length,
+        ),
+        reservedBytes,
+        residentBytes: totalResidentBytes,
+      };
+    }
+
+    const source: "mixed" | "omlx" | "onnx" =
+      hasOnnxContribution && hasOmlxContribution
+        ? "mixed"
+        : hasOnnxContribution
+          ? "onnx"
+          : "omlx";
+    return {
+      activeModels: mergedModels,
+      kind: "estimated_resident",
+      onnxOverlapBytes: resolvedOnnxOverlap,
+      partial: isPartialResidency(
+        mergedModels,
+        totalResidentBytes,
+        reservedBytes,
+        omlxRetrievalModels.length,
+      ),
+      reservedBytes,
+      residentBytes: totalResidentBytes,
+      source,
+    };
   }
 
   // 2. Legacy daemon fallback: managed engine + disk inventory probe without explicit basis.
@@ -262,9 +441,10 @@ export function resolvePinnedRetrievalFootprint({
   ) {
     if (!omlxEngine.running || installedRetrievalModels.length === 0) {
       return (
-        makeOnnxFallback() ?? {
+        makeOnnxOnlyResult() ?? {
           installedCount: installedRetrievalModels.length,
           kind: "inactive",
+          onnxOverlapBytes: 0,
           reservedBytes,
           residentBytes: 0,
           totalCount: omlxRetrievalModels.length,
@@ -275,45 +455,71 @@ export function resolvePinnedRetrievalFootprint({
       (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
       0,
     );
-    const estBytes =
+    const omlxEstBytes =
       reservedBytes > 0
         ? Math.min(reservedBytes, installedPeakBytes || reservedBytes)
         : installedPeakBytes;
-    if (estBytes > 0) {
+    const omlxIds = installedRetrievalModels.map((mdl) => mdl.id);
+    const onnxBytes = onnxRetrievalAll?.bytes ?? 0;
+    const onnxIds = onnxRetrievalAll?.activeModels ?? [];
+    const totalEstBytes = omlxEstBytes + onnxBytes;
+    if (totalEstBytes > 0) {
+      const merged = mergeModelIds(omlxIds, onnxIds);
       return {
-        activeModels: installedRetrievalModels.map((mdl) => mdl.id),
+        activeModels: merged,
         kind: "estimated_resident",
-        partial: installedRetrievalModels.length < omlxRetrievalModels.length,
+        onnxOverlapBytes: Math.min(rawOnnxBytes, onnxBytes),
+        partial: isPartialResidency(
+          merged,
+          totalEstBytes,
+          reservedBytes,
+          omlxRetrievalModels.length,
+        ),
         reservedBytes,
-        residentBytes: estBytes,
-        source: "omlx",
+        residentBytes: totalEstBytes,
+        source:
+          omlxEstBytes > 0 && onnxBytes > 0
+            ? "mixed"
+            : onnxBytes > 0
+              ? "onnx"
+              : "omlx",
       };
     }
     return {
       installedCount: installedRetrievalModels.length,
       kind: "inactive",
+      onnxOverlapBytes: 0,
       reservedBytes,
       residentBytes: 0,
       totalCount: omlxRetrievalModels.length,
     };
   }
 
-  // 3. Explicit component holder reported inside the unified memory pool snapshot.
-  if (poolComponentBytes > 0) {
+  // 3. Explicit positively identified retrieval component holder in legacy pool snapshot.
+  const resolvedPoolBytes =
+    poolHolders !== undefined
+      ? extractLegacyRetrievalPoolComponentBytes(poolHolders)
+      : Math.max(0, normalizeNonNegativeFiniteBytes(poolComponentBytes) ?? 0);
+  if (resolvedPoolBytes > 0) {
+    const onnxBytes = onnxRetrievalAll?.bytes ?? 0;
+    const onnxIds = onnxRetrievalAll?.activeModels ?? [];
+    const totalBytes = resolvedPoolBytes + onnxBytes;
     return {
-      activeModels: [],
+      activeModels: onnxIds,
       kind: "estimated_resident",
+      onnxOverlapBytes: Math.min(rawOnnxBytes, onnxBytes),
       partial: false,
-      reservedBytes: Math.max(reservedBytes, poolComponentBytes),
-      residentBytes: poolComponentBytes,
-      source: "component_pool",
+      reservedBytes: Math.max(reservedBytes, totalBytes),
+      residentBytes: totalBytes,
+      source: onnxBytes > 0 ? "mixed" : "component_pool",
     };
   }
 
-  // 4. Live ONNX retrieval fallback (when caller opts in) or telemetry unavailable.
+  // 4. Live ONNX retrieval fallback or telemetry unavailable.
   return (
-    makeOnnxFallback() ?? {
+    makeOnnxOnlyResult() ?? {
       kind: "telemetry_unavailable",
+      onnxOverlapBytes: 0,
       reservedBytes,
       residentBytes: null,
     }

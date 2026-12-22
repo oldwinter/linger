@@ -343,9 +343,6 @@ export function LocalAiTopologyPanel({
   const unifiedPoolHolders = Array.isArray(view?.pools)
     ? (view.pools.find((pool) => pool?.kind === "unified")?.holders ?? [])
     : [];
-  const poolComponentBytes = unifiedPoolHolders
-    .filter((holder) => holder.kind === "component")
-    .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
   const memoryFootprint = resolvePinnedRetrievalFootprint({
     defaultReserveBytes:
       view && hasUnifiedMultimodalHost(view)
@@ -353,7 +350,7 @@ export function LocalAiTopologyPanel({
         : 0,
     includeOnnxRetrieval: true,
     liveStatus: liveMultimodalStatus,
-    poolComponentBytes,
+    poolHolders: unifiedPoolHolders,
   });
   const memoryFootprintLabel = (() => {
     const reserveText =

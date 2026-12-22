@@ -540,6 +540,18 @@ func (s *LocalMediaService) SetOMLXController(
 	s.SyncONNXRetrievalFallback()
 }
 
+// SetEngineTelemetryScraper replaces the engine telemetry scraper used for live
+// retrieval residency reconciliation (e.g., to track dynamically started oMLX
+// backends after daemon startup without restarting the daemon).
+func (s *LocalMediaService) SetEngineTelemetryScraper(fn func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.engineTelemetryScraper = fn
+	s.mu.Unlock()
+}
+
 // SetAudioMemoryProbe wires live resident audio memory (Sherpa-ONNX + MLX Audio)
 // reporting into the unified memory arbiter snapshot without spawning Python.
 func (s *LocalMediaService) SetAudioMemoryProbe(fn func() (uint64, []string)) {
@@ -582,46 +594,79 @@ func (s *LocalMediaService) OMLXRunning() bool {
 	return probe()
 }
 
+// ONNXResidentMemoryBreakdown returns an atomic single-lock breakdown of active
+// ONNX worker memory split across retrieval (embedding/reranker) and
+// non-retrieval (such as PP-OCRv6) models. Never spawns Python.
+func (s *LocalMediaService) ONNXResidentMemoryBreakdown() multimodal.ONNXResidentMemoryBreakdown {
+	if s == nil || s.onnx == nil {
+		return multimodal.ONNXResidentMemoryBreakdown{}
+	}
+	return s.onnx.ResidentMemoryBreakdown()
+}
+
 // ONNXRetrievalResidentMemory returns estimated resident RAM held specifically
 // by currently loaded ONNX retrieval models (embedding and reranker), or 0 when
 // the ONNX worker is idle/stopped. Never spawns Python.
 func (s *LocalMediaService) ONNXRetrievalResidentMemory() (uint64, []string) {
-	if s == nil || s.onnx == nil {
+	b := s.ONNXResidentMemoryBreakdown()
+	if len(b.RetrievalModels) == 0 {
 		return 0, nil
 	}
-	return s.onnx.RetrievalResidentMemory()
+	return b.RetrievalBytes, b.RetrievalModels
 }
 
 // ONNXNonRetrievalResidentMemory returns estimated resident RAM held by active
 // non-retrieval ONNX models (such as PP-OCRv6), excluding retrieval models so
 // hardware monitor reconciliation never double-counts them.
 func (s *LocalMediaService) ONNXNonRetrievalResidentMemory() uint64 {
-	if s == nil || s.onnx == nil {
-		return 0
-	}
-	total, _ := s.onnx.ResidentMemory()
-	retrieval, _ := s.onnx.RetrievalResidentMemory()
-	if total <= retrieval {
-		return 0
-	}
-	return total - retrieval
+	return s.ONNXResidentMemoryBreakdown().NonRetrievalBytes
 }
 
 const pinnedRetrievalProbeTimeout = 600 * time.Millisecond
 
-func (s *LocalMediaService) probePinnedRetrievalResidency(
+func mergeSortedUniqueStrings(lists ...[]string) []string {
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+	}
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	for _, list := range lists {
+		for _, item := range list {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := seen[trimmed]; ok {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *LocalMediaService) reconcilePinnedRetrievalResidency(
 	ctx context.Context,
 	mgrStatus *multimodal.ManagerStatus,
-) (*uint64, string, []string) {
+	onnxBreakdown multimodal.ONNXResidentMemoryBreakdown,
+) (*uint64, string, []string, uint64) {
 	if s == nil {
-		return nil, multimodal.PinnedResidentBasisUnavailable, nil
+		return nil, multimodal.PinnedResidentBasisUnavailable, nil, 0
 	}
 	s.mu.Lock()
 	omlxProbe := s.omlxRunningProbe
 	scraper := s.engineTelemetryScraper
 	s.mu.Unlock()
 
-	zero := uint64(0)
 	hasManagedOMLXInventory := false
 	omlxInstalledInMgr := false
 	installedOMLXRetrievalCount := 0
@@ -640,52 +685,90 @@ func (s *LocalMediaService) probePinnedRetrievalResidency(
 		}
 	}
 
-	scrapeOMLX := func() (*uint64, string, []string, bool) {
-		if scraper == nil {
-			return nil, "", nil, false
-		}
+	var (
+		omlxKnown    bool
+		omlxBytes    uint64
+		omlxMeasured bool
+		omlxModels   []string
+	)
+	if scraper != nil {
 		probeCtx := ctx
 		if probeCtx == nil {
 			probeCtx = context.Background()
 		}
 		boundedCtx, cancel := context.WithTimeout(probeCtx, pinnedRetrievalProbeTimeout)
-		defer cancel()
 		snap, err := scraper(boundedCtx)
-		if err != nil || snap.OMLX == nil {
-			return nil, "", nil, false
-		}
-		if snap.OMLX.Running && snap.OMLX.Healthy && snap.OMLX.RetrievalTelemetryKnown {
-			v := snap.OMLX.LoadedRetrievalBytes
-			basis := multimodal.PinnedResidentBasisEstimated
-			if v == 0 || snap.OMLX.LoadedRetrievalMeasured {
-				basis = multimodal.PinnedResidentBasisMeasured
+		cancel()
+		switch {
+		case err != nil:
+			omlxKnown = false
+		case snap.OMLX != nil:
+			omlxModels = slices.Clone(snap.OMLX.LoadedRetrievalModels)
+			switch {
+			case snap.OMLX.Running && snap.OMLX.Healthy && snap.OMLX.RetrievalTelemetryKnown:
+				omlxKnown = true
+				omlxBytes = snap.OMLX.LoadedRetrievalBytes
+				omlxMeasured = snap.OMLX.LoadedRetrievalMeasured
+			case snap.OMLX.Configured && !snap.OMLX.Running && snap.OMLX.Reason == localmodels.OMLXHealthReasonUnreachable:
+				omlxKnown = true
+				omlxBytes = 0
+				omlxMeasured = true
+			default:
+				omlxKnown = false
 			}
-			return &v, basis, slices.Clone(snap.OMLX.LoadedRetrievalModels), true
+		case omlxProbe != nil:
+			if !omlxProbe() {
+				omlxKnown = true
+				omlxBytes = 0
+				omlxMeasured = true
+			} else {
+				omlxKnown = false
+			}
+		case hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0):
+			omlxKnown = true
+			omlxBytes = 0
+			omlxMeasured = true
+		default:
+			omlxKnown = false
 		}
-		if snap.OMLX.Configured && !snap.OMLX.Running {
-			z := uint64(0)
-			return &z, multimodal.PinnedResidentBasisMeasured, nil, true
+	} else {
+		switch {
+		case omlxProbe != nil && !omlxProbe():
+			omlxKnown = true
+			omlxBytes = 0
+			omlxMeasured = true
+		case omlxProbe == nil && hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0):
+			omlxKnown = true
+			omlxBytes = 0
+			omlxMeasured = true
+		default:
+			omlxKnown = false
 		}
-		return nil, "", nil, false
 	}
 
-	if omlxProbe != nil {
-		if !omlxProbe() {
-			return &zero, multimodal.PinnedResidentBasisMeasured, nil
-		}
-		if bytes, basis, models, ok := scrapeOMLX(); ok {
-			return bytes, basis, models
-		}
-		return nil, multimodal.PinnedResidentBasisUnavailable, nil
+	combinedModels := mergeSortedUniqueStrings(omlxModels, onnxBreakdown.RetrievalModels)
+	if !omlxKnown {
+		// Leave ONNX retrieval overlap at 0 so Budget Card retains ONNX bytes in
+		// the ONNX segment instead of dropping them while combined retrieval is unavailable.
+		return nil, multimodal.PinnedResidentBasisUnavailable, combinedModels, 0
 	}
 
-	if bytes, basis, models, ok := scrapeOMLX(); ok {
-		return bytes, basis, models
+	combinedBytes := omlxBytes + onnxBreakdown.RetrievalBytes
+	onnxOverlap := onnxBreakdown.RetrievalBytes
+	var basis string
+	switch {
+	case combinedBytes == 0:
+		basis = multimodal.PinnedResidentBasisMeasured
+	case onnxBreakdown.RetrievalBytes > 0:
+		// Any contributing ONNX retrieval runtime uses estimated bytes, so the
+		// combined provenance must stay estimated rather than measured.
+		basis = multimodal.PinnedResidentBasisEstimated
+	case omlxMeasured:
+		basis = multimodal.PinnedResidentBasisMeasured
+	default:
+		basis = multimodal.PinnedResidentBasisEstimated
 	}
-	if hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0) {
-		return &zero, multimodal.PinnedResidentBasisMeasured, nil
-	}
-	return nil, multimodal.PinnedResidentBasisUnavailable, nil
+	return &combinedBytes, basis, combinedModels, onnxOverlap
 }
 
 // SetArbiterEventSink wires a structured event observer for MemoryArbiter
@@ -755,10 +838,11 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	wv := s.wanVideo.Status()
 	ox := s.onnx.Status()
 	arb := s.arbiter.Status()
+	var onnxBreakdown multimodal.ONNXResidentMemoryBreakdown
 	if s.onnx != nil {
-		onnxBytes, onnxModels := s.onnx.ResidentMemory()
-		arb.ONNXResidentBytes = onnxBytes
-		arb.ONNXActiveModels = onnxModels
+		onnxBreakdown = s.onnx.ResidentMemoryBreakdown()
+		arb.ONNXResidentBytes = onnxBreakdown.TotalBytes
+		arb.ONNXActiveModels = onnxBreakdown.ActiveModels
 	}
 	s.mu.Lock()
 	audioProbe := s.audioMemoryProbe
@@ -792,10 +876,11 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 			slog.Debug("local_media.manager_status_failed", "error", err)
 		}
 	}
-	resBytes, resBasis, resModels := s.probePinnedRetrievalResidency(ctx, resolvedMgrStatus)
+	resBytes, resBasis, resModels, onnxOverlap := s.reconcilePinnedRetrievalResidency(ctx, resolvedMgrStatus, onnxBreakdown)
 	arb.PinnedResidentBytes = resBytes
 	arb.PinnedResidentBasis = resBasis
 	arb.PinnedActiveModels = resModels
+	arb.ONNXRetrievalResidentBytes = onnxOverlap
 
 	payload := map[string]any{
 		"available":            true,

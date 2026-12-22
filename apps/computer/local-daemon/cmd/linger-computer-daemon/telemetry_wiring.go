@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	mm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	systel "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -20,9 +25,153 @@ type ttsSnapshotProvider interface {
 	Snapshot() *wire.LocalTtsSnapshot
 }
 
+type extraOMLXEngineTelemetryScraper interface {
+	ScrapeEngineTelemetryWithExtraOMLX(ctx context.Context, extra ...*localmodels.OMLXBackend) (localmodels.EngineTelemetrySnapshot, error)
+}
+
+type omlxRuntimeController struct {
+	stateMu   sync.Mutex
+	controlMu sync.Mutex
+	backend   *localmodels.OMLXBackend
+	mode      localmodels.OMLXDiscoveryMode
+	discover  func(ctx context.Context, opts localmodels.OMLXDiscoveryOptions) (localmodels.OMLXDiscoveryResult, error)
+	baseEnv   map[string]string
+	stateDir  string
+	hostBytes uint64
+}
+
+func newOMLXRuntimeController(
+	initialBackend *localmodels.OMLXBackend,
+	initialMode localmodels.OMLXDiscoveryMode,
+	baseEnv map[string]string,
+	stateDir string,
+	hostBytes uint64,
+) *omlxRuntimeController {
+	return &omlxRuntimeController{
+		backend:   initialBackend,
+		mode:      initialMode,
+		discover:  localmodels.DiscoverOrCreateOMLXBackend,
+		baseEnv:   maps.Clone(baseEnv),
+		stateDir:  stateDir,
+		hostBytes: hostBytes,
+	}
+}
+
+func (c *omlxRuntimeController) CurrentBackend() *localmodels.OMLXBackend {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.Lock()
+	b := c.backend
+	c.stateMu.Unlock()
+	return b
+}
+
+func (c *omlxRuntimeController) Running() bool {
+	b := c.CurrentBackend()
+	if b == nil {
+		return false
+	}
+	if b.Running() {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	return b.Healthy(probeCtx)
+}
+
+func (c *omlxRuntimeController) Control(ctrlCtx context.Context, action string) error {
+	if c == nil {
+		return nil
+	}
+	c.controlMu.Lock()
+	defer c.controlMu.Unlock()
+
+	c.stateMu.Lock()
+	b := c.backend
+	mode := c.mode
+	c.stateMu.Unlock()
+
+	switch action {
+	case "start":
+		if b != nil {
+			if b.Running() {
+				return nil
+			}
+			probeCtx, cancelProbe := context.WithTimeout(ctrlCtx, 600*time.Millisecond)
+			healthy := b.Healthy(probeCtx)
+			cancelProbe()
+			if healthy {
+				return nil
+			}
+			if mode == localmodels.OMLXDiscoveryManaged {
+				return b.Start(ctrlCtx, c.baseEnv)
+			}
+		}
+		startEnv := maps.Clone(c.baseEnv)
+		if startEnv == nil {
+			startEnv = make(map[string]string)
+		}
+		startEnv[localmodels.OMLXAutoStartEnvKey] = "1"
+		discoverFn := c.discover
+		if discoverFn == nil {
+			discoverFn = localmodels.DiscoverOrCreateOMLXBackend
+		}
+		res, discErr := discoverFn(ctrlCtx, localmodels.OMLXDiscoveryOptions{
+			Environment:      startEnv,
+			StateDirectory:   c.stateDir,
+			TotalMemoryBytes: c.hostBytes,
+		})
+		if discErr != nil {
+			return discErr
+		}
+		if res.Backend == nil {
+			return &mm.ManagerActionError{
+				Code:    "ENGINE_NOT_INSTALLED",
+				Message: "oMLX binary is not installed yet. Install oMLX first.",
+			}
+		}
+		c.stateMu.Lock()
+		c.backend = res.Backend
+		c.mode = res.Mode
+		c.stateMu.Unlock()
+		return nil
+	case "stop":
+		if b == nil {
+			return nil
+		}
+		if mode != localmodels.OMLXDiscoveryManaged {
+			return &mm.ManagerActionError{
+				Code:    "EXTERNAL_ENGINE_UNMANAGED",
+				Message: "oMLX is running as an external application; stop it from the oMLX app.",
+			}
+		}
+		return b.Stop(ctrlCtx)
+	default:
+		return &mm.ManagerActionError{
+			Code:    "ACTION_UNSUPPORTED",
+			Message: fmt.Sprintf("Unsupported oMLX action: %s", action),
+		}
+	}
+}
+
+func (c *omlxRuntimeController) DynamicEngineTelemetryScraper(lib extraOMLXEngineTelemetryScraper) systel.EngineTelemetryScraper {
+	return func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+		var extra []*localmodels.OMLXBackend
+		if live := c.CurrentBackend(); live != nil {
+			extra = append(extra, live)
+		}
+		if lib != nil {
+			return lib.ScrapeEngineTelemetryWithExtraOMLX(ctx, extra...)
+		}
+		return localmodels.ScrapeOMLXBackendsTelemetry(ctx, extra...)
+	}
+}
+
 func newDaemonTelemetryCollector(
 	snapshotLocalModels func() *wire.LocalModelsSnapshot,
 	scrapeEngineTelemetry systel.EngineTelemetryScraper,
+	omlxConfigured func() bool,
 	daemonProvider func() *daemon.Daemon,
 	localSpeech speechSnapshotProvider,
 	localTts ttsSnapshotProvider,
@@ -40,6 +189,9 @@ func newDaemonTelemetryCollector(
 		PerfRollupPath:        perfRollupPath,
 		SnapshotCompanionMemory: func() systel.CompanionMemorySample {
 			var sample systel.CompanionMemorySample
+			if omlxConfigured != nil {
+				sample.OMLXConfigured = omlxConfigured()
+			}
 			if daemonProvider != nil {
 				if localDaemon := daemonProvider(); localDaemon != nil {
 					if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
@@ -47,12 +199,13 @@ func newDaemonTelemetryCollector(
 						if arb, ok := localMediaSvc.ArbiterStatus(); ok {
 							sample.MultimodalBytes = arb.ActiveMultimodalBytes
 						}
-						if onnxRetBytes, _ := localMediaSvc.ONNXRetrievalResidentMemory(); onnxRetBytes > 0 {
-							sample.PinnedRetrievalBytes += onnxRetBytes
+						onnxBreakdown := localMediaSvc.ONNXResidentMemoryBreakdown()
+						if onnxBreakdown.RetrievalBytes > 0 {
+							sample.PinnedRetrievalBytes += onnxBreakdown.RetrievalBytes
 							sample.PinnedRetrievalSource = "estimated"
 						}
-						if onnxOtherBytes := localMediaSvc.ONNXNonRetrievalResidentMemory(); onnxOtherBytes > 0 {
-							sample.MultimodalBytes += onnxOtherBytes
+						if onnxBreakdown.NonRetrievalBytes > 0 {
+							sample.MultimodalBytes += onnxBreakdown.NonRetrievalBytes
 						}
 					}
 				}

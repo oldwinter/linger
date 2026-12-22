@@ -65,6 +65,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "dsh_runtime",
     "model_response_telemetry",
     "dsh_extensions",
+    "system_telemetry_pinned_source",
   ];
 
 export function buildWelcomeServiceFeatures(

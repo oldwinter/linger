@@ -114,7 +114,8 @@ export type ServiceFeature =
   | "compaction_token_details"
   | "dsh_runtime"
   | "model_response_telemetry"
-  | "dsh_extensions";
+  | "dsh_extensions"
+  | "system_telemetry_pinned_source";
 export type JsonValue =
   | null
   | boolean
@@ -4923,7 +4924,10 @@ export interface SystemTelemetryMemory {
   kv_cache_bytes: NonNegativeInteger;
   compute_buffer_bytes: NonNegativeInteger;
   pinned_retrieval_bytes?: NonNegativeInteger;
-  pinned_retrieval_source?: "measured" | "estimated";
+  /**
+   * Provenance of pinned_retrieval_bytes (measured, estimated, or unavailable). Sent only when runner.welcome service_features names system_telemetry_pinned_source.
+   */
+  pinned_retrieval_source?: "measured" | "estimated" | "unavailable";
   multimodal_bytes?: NonNegativeInteger;
   voice_bytes?: NonNegativeInteger;
   os_wired_bytes?: NonNegativeInteger;

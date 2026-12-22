@@ -1496,5 +1496,30 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       );
     });
     expect(await screen.findByText("Pinned Retrieval (Reserve)")).toBeVisible();
+
+    // Unavailable telemetry omits fake segment and shows explicit unavailable notice.
+    const unavailableSnap = umaSnapshot();
+    unavailableSnap.hardware = {
+      ...unavailableSnap.hardware,
+      memory: {
+        ...unavailableSnap.hardware.memory,
+        pinned_retrieval_bytes: null,
+        pinned_retrieval_source: "unavailable",
+      },
+    };
+    reactAct(() => {
+      stream.emit(
+        "telemetry",
+        JSON.stringify(
+          makeView("comp-mac", "Mac Studio M4", { telemetry: unavailableSnap }),
+        ),
+      );
+    });
+    expect(
+      container.querySelector('[data-pinned-retrieval-unavailable=""]'),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Retrieval memory telemetry is currently unavailable/i),
+    ).toBeVisible();
   });
 });

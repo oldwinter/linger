@@ -430,6 +430,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_runtime",
         "model_response_telemetry",
         "dsh_extensions",
+        "system_telemetry_pinned_source",
       ],
     },
     ReasoningEffort: {
@@ -2903,8 +2904,10 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/NonNegativeInteger",
         },
         pinned_retrieval_source: {
+          description:
+            "Provenance of pinned_retrieval_bytes (measured, estimated, or unavailable). Sent only when runner.welcome service_features names system_telemetry_pinned_source.",
           type: "string",
-          enum: ["measured", "estimated"],
+          enum: ["measured", "estimated", "unavailable"],
         },
         multimodal_bytes: {
           $ref: "#/$defs/NonNegativeInteger",

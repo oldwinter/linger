@@ -944,19 +944,21 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 					"active_model": "",
 				},
 				"arbiter": map[string]any{
-					"safe_budget_bytes":       16642998272,
-					"host_total_memory_bytes": 25769803776,
-					"pinned_bytes":            1395864371,
-					"pinned_resident_bytes":   0,
-					"pinned_resident_basis":   "measured",
-					"pinned_active_models":    []string{},
-					"loaded_llm_bytes":        0,
-					"active_multimodal_bytes": 11274289152,
-					"yielded_to_modality":     "image",
-					"yielded_models":          []string{"Qwen3.5-9B-MLX-4bit"},
-					"active_leases":           1,
-					"exclusive_active":        false,
-					"queued_waiters":          2,
+					"safe_budget_bytes":             16642998272,
+					"host_total_memory_bytes":       25769803776,
+					"pinned_bytes":                  1395864371,
+					"pinned_resident_bytes":         0,
+					"pinned_resident_basis":         "measured",
+					"pinned_active_models":          []string{},
+					"onnx_resident_bytes":           750000000,
+					"onnx_retrieval_resident_bytes": 750000000,
+					"loaded_llm_bytes":              0,
+					"active_multimodal_bytes":       11274289152,
+					"yielded_to_modality":           "image",
+					"yielded_models":                []string{"Qwen3.5-9B-MLX-4bit"},
+					"active_leases":                 1,
+					"exclusive_active":              false,
+					"queued_waiters":                2,
 				},
 			},
 		})
@@ -1002,6 +1004,9 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	}
 	if arbiter["pinned_resident_bytes"] != float64(0) || arbiter["pinned_resident_basis"] != "measured" {
 		t.Fatalf("expected projected pinned_resident_bytes=0 and pinned_resident_basis=measured, got %+v", arbiter)
+	}
+	if arbiter["onnx_retrieval_resident_bytes"] != float64(750000000) {
+		t.Fatalf("expected projected onnx_retrieval_resident_bytes=750000000, got %+v", arbiter)
 	}
 	image, ok := body["image"].(map[string]any)
 	if !ok || image["installed"] != true || image["active_model"] != "flux2-klein-4b" {

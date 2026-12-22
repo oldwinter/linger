@@ -8608,19 +8608,19 @@ func (e LocalMultimodalActionRequestTargetType) Valid() bool {
 
 // Defines values for LocalMultimodalArbiterStatusPinnedResidentBasis.
 const (
-	LocalMultimodalArbiterStatusPinnedResidentBasisEstimated   LocalMultimodalArbiterStatusPinnedResidentBasis = "estimated"
-	LocalMultimodalArbiterStatusPinnedResidentBasisMeasured    LocalMultimodalArbiterStatusPinnedResidentBasis = "measured"
-	LocalMultimodalArbiterStatusPinnedResidentBasisUnavailable LocalMultimodalArbiterStatusPinnedResidentBasis = "unavailable"
+	LocalMultimodalArbiterPinnedResidentBasisEstimated   LocalMultimodalArbiterStatusPinnedResidentBasis = "estimated"
+	LocalMultimodalArbiterPinnedResidentBasisMeasured    LocalMultimodalArbiterStatusPinnedResidentBasis = "measured"
+	LocalMultimodalArbiterPinnedResidentBasisUnavailable LocalMultimodalArbiterStatusPinnedResidentBasis = "unavailable"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalArbiterStatusPinnedResidentBasis enum.
 func (e LocalMultimodalArbiterStatusPinnedResidentBasis) Valid() bool {
 	switch e {
-	case LocalMultimodalArbiterStatusPinnedResidentBasisEstimated:
+	case LocalMultimodalArbiterPinnedResidentBasisEstimated:
 		return true
-	case LocalMultimodalArbiterStatusPinnedResidentBasisMeasured:
+	case LocalMultimodalArbiterPinnedResidentBasisMeasured:
 		return true
-	case LocalMultimodalArbiterStatusPinnedResidentBasisUnavailable:
+	case LocalMultimodalArbiterPinnedResidentBasisUnavailable:
 		return true
 	default:
 		return false
@@ -11392,19 +11392,19 @@ func (e PersonalWikiRelatedMode) Valid() bool {
 
 // Defines values for PersonalWikiSearchMatchSource.
 const (
-	PersonalWikiSearchMatchSourceHybrid   PersonalWikiSearchMatchSource = "hybrid"
-	PersonalWikiSearchMatchSourceLexical  PersonalWikiSearchMatchSource = "lexical"
-	PersonalWikiSearchMatchSourceSemantic PersonalWikiSearchMatchSource = "semantic"
+	Hybrid   PersonalWikiSearchMatchSource = "hybrid"
+	Lexical  PersonalWikiSearchMatchSource = "lexical"
+	Semantic PersonalWikiSearchMatchSource = "semantic"
 )
 
 // Valid indicates whether the value is a known member of the PersonalWikiSearchMatchSource enum.
 func (e PersonalWikiSearchMatchSource) Valid() bool {
 	switch e {
-	case PersonalWikiSearchMatchSourceHybrid:
+	case Hybrid:
 		return true
-	case PersonalWikiSearchMatchSourceLexical:
+	case Lexical:
 		return true
-	case PersonalWikiSearchMatchSourceSemantic:
+	case Semantic:
 		return true
 	default:
 		return false
@@ -11413,16 +11413,16 @@ func (e PersonalWikiSearchMatchSource) Valid() bool {
 
 // Defines values for PersonalWikiSearchMode.
 const (
-	Hybrid  PersonalWikiSearchMode = "hybrid"
-	Lexical PersonalWikiSearchMode = "lexical"
+	PersonalWikiSearchModeHybrid  PersonalWikiSearchMode = "hybrid"
+	PersonalWikiSearchModeLexical PersonalWikiSearchMode = "lexical"
 )
 
 // Valid indicates whether the value is a known member of the PersonalWikiSearchMode enum.
 func (e PersonalWikiSearchMode) Valid() bool {
 	switch e {
-	case Hybrid:
+	case PersonalWikiSearchModeHybrid:
 		return true
-	case Lexical:
+	case PersonalWikiSearchModeLexical:
 		return true
 	default:
 		return false
@@ -14188,16 +14188,19 @@ func (e SystemTelemetryEventSeverity) Valid() bool {
 
 // Defines values for SystemTelemetryMemoryPinnedRetrievalSource.
 const (
-	Estimated SystemTelemetryMemoryPinnedRetrievalSource = "estimated"
-	Measured  SystemTelemetryMemoryPinnedRetrievalSource = "measured"
+	SystemTelemetryMemoryPinnedRetrievalSourceEstimated   SystemTelemetryMemoryPinnedRetrievalSource = "estimated"
+	SystemTelemetryMemoryPinnedRetrievalSourceMeasured    SystemTelemetryMemoryPinnedRetrievalSource = "measured"
+	SystemTelemetryMemoryPinnedRetrievalSourceUnavailable SystemTelemetryMemoryPinnedRetrievalSource = "unavailable"
 )
 
 // Valid indicates whether the value is a known member of the SystemTelemetryMemoryPinnedRetrievalSource enum.
 func (e SystemTelemetryMemoryPinnedRetrievalSource) Valid() bool {
 	switch e {
-	case Estimated:
+	case SystemTelemetryMemoryPinnedRetrievalSourceEstimated:
 		return true
-	case Measured:
+	case SystemTelemetryMemoryPinnedRetrievalSourceMeasured:
+		return true
+	case SystemTelemetryMemoryPinnedRetrievalSourceUnavailable:
 		return true
 	default:
 		return false
@@ -28003,6 +28006,9 @@ type LocalMultimodalArbiterStatus struct {
 	OnnxActiveModels      *[]string `json:"onnx_active_models,omitempty"`
 	OnnxResidentBytes     *int64    `json:"onnx_resident_bytes,omitempty"`
 
+	// OnnxRetrievalResidentBytes Estimated resident bytes held specifically by active ONNX retrieval models (embedding and reranker) that are already reconciled into pinned_resident_bytes. Deduct once from onnx_resident_bytes to obtain non-retrieval ONNX memory (such as OCR) without double-counting.
+	OnnxRetrievalResidentBytes *int64 `json:"onnx_retrieval_resident_bytes,omitempty"`
+
 	// PinnedActiveModels Currently resident local retrieval model identifiers observed by the runtime.
 	PinnedActiveModels *[]string `json:"pinned_active_models,omitempty"`
 
@@ -34231,7 +34237,7 @@ type SystemTelemetryMemory struct {
 	// PinnedRetrievalBytes Live resident local retrieval models (embedding and reranker) memory in bytes when actually loaded; omitted when no retrieval model is resident.
 	PinnedRetrievalBytes *int64 `json:"pinned_retrieval_bytes,omitempty"`
 
-	// PinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry or estimated from an active runtime; absent on legacy daemons that reported static arbiter reserve).
+	// PinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
 	PinnedRetrievalSource      *SystemTelemetryMemoryPinnedRetrievalSource `json:"pinned_retrieval_source,omitempty"`
 	RecommendedWorkingSetBytes *int64                                      `json:"recommended_working_set_bytes,omitempty"`
 	SwapIoMbS                  *float32                                    `json:"swap_io_mb_s,omitempty"`
@@ -34250,7 +34256,7 @@ type SystemTelemetryMemory struct {
 	VramUsedBytes  *int64 `json:"vram_used_bytes,omitempty"`
 }
 
-// SystemTelemetryMemoryPinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry or estimated from an active runtime; absent on legacy daemons that reported static arbiter reserve).
+// SystemTelemetryMemoryPinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
 type SystemTelemetryMemoryPinnedRetrievalSource string
 
 // SystemTelemetryMemoryPressure defines model for SystemTelemetryMemoryPressure.

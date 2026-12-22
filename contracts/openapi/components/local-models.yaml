@@ -1598,6 +1598,10 @@ components:
             - measured
             - estimated
             - unavailable
+          x-enum-varnames:
+            - LocalMultimodalArbiterPinnedResidentBasisMeasured
+            - LocalMultimodalArbiterPinnedResidentBasisEstimated
+            - LocalMultimodalArbiterPinnedResidentBasisUnavailable
         pinned_active_models:
           description: Currently resident local retrieval model identifiers observed by the runtime.
           type: array
@@ -1617,6 +1621,11 @@ components:
           type: string
           maxLength: 32
         onnx_resident_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        onnx_retrieval_resident_bytes:
+          description: Estimated resident bytes held specifically by active ONNX retrieval models (embedding and reranker) that are already reconciled into pinned_resident_bytes. Deduct once from onnx_resident_bytes to obtain non-retrieval ONNX memory (such as OCR) without double-counting.
           type: integer
           format: int64
           minimum: 0

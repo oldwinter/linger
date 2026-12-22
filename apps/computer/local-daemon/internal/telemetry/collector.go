@@ -39,6 +39,7 @@ type CompanionMemorySample struct {
 	VoiceVRAMBytes        uint64
 	VoiceRAMBytes         uint64
 	OMLXRunning           bool
+	OMLXConfigured        bool
 }
 
 // VoiceFallbackState captures device fallback metadata from local Speech (STT)
@@ -396,11 +397,16 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 		companion = c.snapshotCompanionMemory()
 	}
 	var (
-		omlxRetrievalBytes  uint64
-		omlxRetrievalSource string
+		omlxRetrievalBytes       uint64
+		omlxRetrievalSource      string
+		omlxRetrievalUnavailable bool
 	)
-	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, omlxRetrievalBytes, omlxRetrievalSource = c.sampleInferenceWithRetrieval(ctx, library, trackerSummary, companion.OMLXRunning, now)
-	if omlxRetrievalBytes > 0 {
+	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable = c.sampleInferenceWithRetrieval(ctx, library, trackerSummary, companion.OMLXRunning, companion.OMLXConfigured, now)
+	if omlxRetrievalUnavailable {
+		if companion.PinnedRetrievalBytes == 0 {
+			companion.PinnedRetrievalSource = "unavailable"
+		}
+	} else if omlxRetrievalBytes > 0 {
 		if companion.PinnedRetrievalBytes == 0 {
 			companion.PinnedRetrievalBytes = omlxRetrievalBytes
 			companion.PinnedRetrievalSource = omlxRetrievalSource
@@ -882,6 +888,8 @@ func buildHardwareTelemetryWithCompanion(
 			if companion.PinnedRetrievalSource == "measured" || companion.PinnedRetrievalSource == "estimated" {
 				mem.PinnedRetrievalSource = companion.PinnedRetrievalSource
 			}
+		} else if companion.PinnedRetrievalSource == "unavailable" {
+			mem.PinnedRetrievalSource = "unavailable"
 		}
 		if multimodal > 0 {
 			v := multimodal
@@ -1000,7 +1008,7 @@ func (c *Collector) sampleInference(
 	tracker TrackerSummary,
 	now time.Time,
 ) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes uint64) {
-	inf, weightsBytes, kvBytes, computeBytes, _, _ = c.sampleInferenceWithRetrieval(ctx, library, tracker, false, now)
+	inf, weightsBytes, kvBytes, computeBytes, _, _, _ = c.sampleInferenceWithRetrieval(ctx, library, tracker, false, false, now)
 	return inf, weightsBytes, kvBytes, computeBytes
 }
 
@@ -1008,9 +1016,10 @@ func (c *Collector) sampleInferenceWithRetrieval(
 	ctx context.Context,
 	library *wire.LocalModelsSnapshot,
 	tracker TrackerSummary,
-	probeOMLXRetrieval bool,
+	omlxRunning bool,
+	omlxConfigured bool,
 	now time.Time,
-) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes uint64, omlxRetrievalSource string) {
+) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes uint64, omlxRetrievalSource string, omlxRetrievalUnavailable bool) {
 	inf = wire.SystemTelemetryInference{
 		TtftLiveMs:          tracker.TTFTLiveMs,
 		TtftP50Ms:           tracker.TTFTP50Ms,
@@ -1025,6 +1034,7 @@ func (c *Collector) sampleInferenceWithRetrieval(
 		inf.Requests = []wire.SystemTelemetryRequest{}
 	}
 	var engineSnap *engineTelemetrySnapshot
+	var scrapeFailed bool
 	hasLoadedOMLX := false
 	if library != nil && library.Available {
 		for _, model := range library.Models {
@@ -1034,24 +1044,39 @@ func (c *Collector) sampleInferenceWithRetrieval(
 			}
 		}
 	}
-	if (hasLoadedOMLX || probeOMLXRetrieval) && c.scrapeEngineTelemetry != nil {
+	probeOMLX := hasLoadedOMLX || omlxRunning || omlxConfigured
+	if probeOMLX && c.scrapeEngineTelemetry != nil {
 		scrapeCtx, cancel := context.WithTimeout(ctx, omlxScrapeTimeout)
 		if snap, err := c.scrapeEngineTelemetry(scrapeCtx); err == nil {
 			engineSnap = &snap
+		} else {
+			scrapeFailed = true
 		}
 		cancel()
 	}
-	if engineSnap != nil && engineSnap.OMLX != nil && engineSnap.OMLX.Running && engineSnap.OMLX.Healthy &&
-		engineSnap.OMLX.RetrievalTelemetryKnown && engineSnap.OMLX.LoadedRetrievalBytes > 0 {
-		omlxRetrievalBytes = engineSnap.OMLX.LoadedRetrievalBytes
-		if engineSnap.OMLX.LoadedRetrievalMeasured {
-			omlxRetrievalSource = "measured"
-		} else {
-			omlxRetrievalSource = "estimated"
+	if scrapeFailed {
+		omlxRetrievalUnavailable = true
+	} else if engineSnap != nil && engineSnap.OMLX != nil {
+		switch {
+		case engineSnap.OMLX.Running && engineSnap.OMLX.Healthy && engineSnap.OMLX.RetrievalTelemetryKnown:
+			if engineSnap.OMLX.LoadedRetrievalBytes > 0 {
+				omlxRetrievalBytes = engineSnap.OMLX.LoadedRetrievalBytes
+				if engineSnap.OMLX.LoadedRetrievalMeasured {
+					omlxRetrievalSource = "measured"
+				} else {
+					omlxRetrievalSource = "estimated"
+				}
+			}
+		case engineSnap.OMLX.Configured && !engineSnap.OMLX.Running && engineSnap.OMLX.Reason == "unreachable":
+			// Confirmed stopped (connection refused) -> 0 bytes, not unavailable.
+		default:
+			omlxRetrievalUnavailable = true
 		}
+	} else if omlxRunning {
+		omlxRetrievalUnavailable = true
 	}
 	if library == nil || !library.Available {
-		return inf, 0, 0, 0, omlxRetrievalBytes, omlxRetrievalSource
+		return inf, 0, 0, 0, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable
 	}
 
 	var aggPrefillTokS, aggDecodeTokS float64
@@ -1450,7 +1475,7 @@ func (c *Collector) sampleInferenceWithRetrieval(
 			inf.PrefixCacheHitRatePct = &hit
 		}
 	}
-	return inf, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes, omlxRetrievalSource
+	return inf, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes, omlxRetrievalSource, omlxRetrievalUnavailable
 }
 
 func llamaAuthTargetKey(modelID, baseURL string) string {

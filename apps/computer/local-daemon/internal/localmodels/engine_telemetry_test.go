@@ -718,5 +718,63 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 {
 			t.Fatalf("expected RetrievalTelemetryKnown=false on legacy /v1/models, got %+v", st)
 		}
+
+		// 5. Loaded retrieval model with no size fields -> unavailable (NOT measured 0 B),
+		// while retaining the known loaded model ID.
+		serveStatusEndpoint = true
+		statusBody = `{"models":[{"id":"e","model_type":"embedding","loaded":true}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 0 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unavailable retrieval telemetry when loaded model omits size, got %+v", st)
+		}
+		if len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "e" {
+			t.Fatalf("expected loaded model ID 'e' retained on missing size, got %+v", st.LoadedRetrievalModels)
+		}
+
+		// 6. Missing loaded field on /v1/models/status -> unavailable (NOT measured 0 B).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","memory_bytes":750000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if st.RetrievalTelemetryKnown || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected unavailable when loaded state field is missing, got %+v", st)
+		}
+
+		// 7. resident_estimated_size + memory_bytes -> prefers measured memory_bytes (750MB measured).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"resident_estimated_size":555000000,"memory_bytes":750000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 750_000_000 || !st.LoadedRetrievalMeasured {
+			t.Fatalf("expected measured 750MB over resident_estimated_size, got %+v", st)
+		}
+
+		// 8. Only resident_estimated_size -> preserves estimated provenance (NEVER measured).
+		statusBody = `{"models":[{"id":"qwen3-embedding-0.6b","model_type":"embedding","loaded":true,"resident_estimated_size":555000000}]}`
+		st, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !st.RetrievalTelemetryKnown || st.LoadedRetrievalBytes != 555_000_000 || st.LoadedRetrievalMeasured {
+			t.Fatalf("expected estimated 555MB (not measured), got %+v", st)
+		}
+	})
+
+	t.Run("health_timeout_is_not_treated_as_confirmed_stopped", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		st, _ := ProbeOMLXEngineTelemetry(ctx, OMLXConfig{BaseURL: srv.URL})
+		if st.Healthy || st.RetrievalTelemetryKnown || st.Reason != "timeout" || !st.Running {
+			t.Fatalf("expected timeout status (not confirmed stopped), got %+v", st)
+		}
 	})
 }

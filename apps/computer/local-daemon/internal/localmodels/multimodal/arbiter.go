@@ -302,25 +302,26 @@ func (l *Lease) Release() {
 
 // ArbiterStatus is a concurrency-safe diagnostic snapshot of MemoryArbiter state.
 type ArbiterStatus struct {
-	SafeBudgetBytes         uint64   `json:"safe_budget_bytes"`
-	HostTotalMemoryBytes    uint64   `json:"host_total_memory_bytes"`
-	PinnedBytes             uint64   `json:"pinned_bytes"`
-	PinnedResidentBytes     *uint64  `json:"pinned_resident_bytes,omitempty"`
-	PinnedResidentBasis     string   `json:"pinned_resident_basis,omitempty"`
-	PinnedActiveModels      []string `json:"pinned_active_models,omitempty"`
-	LoadedLLMBytes          uint64   `json:"loaded_llm_bytes"`
-	ActiveMultimodalBytes   uint64   `json:"active_multimodal_bytes"`
-	ActiveModality          string   `json:"active_modality,omitempty"`
-	ONNXResidentBytes       uint64   `json:"onnx_resident_bytes,omitempty"`
-	AudioResidentBytes      uint64   `json:"audio_resident_bytes,omitempty"`
-	ONNXActiveModels        []string `json:"onnx_active_models,omitempty"`
-	AudioActiveModels       []string `json:"audio_active_models,omitempty"`
-	ResidentMemoryEstimated bool     `json:"resident_memory_estimated,omitempty"`
-	YieldedToModality       string   `json:"yielded_to_modality,omitempty"`
-	YieldedModels           []string `json:"yielded_models,omitempty"`
-	ActiveLeases            int      `json:"active_leases"`
-	ExclusiveActive         bool     `json:"exclusive_active"`
-	QueuedWaiters           int      `json:"queued_waiters"`
+	SafeBudgetBytes            uint64   `json:"safe_budget_bytes"`
+	HostTotalMemoryBytes       uint64   `json:"host_total_memory_bytes"`
+	PinnedBytes                uint64   `json:"pinned_bytes"`
+	PinnedResidentBytes        *uint64  `json:"pinned_resident_bytes,omitempty"`
+	PinnedResidentBasis        string   `json:"pinned_resident_basis,omitempty"`
+	PinnedActiveModels         []string `json:"pinned_active_models,omitempty"`
+	LoadedLLMBytes             uint64   `json:"loaded_llm_bytes"`
+	ActiveMultimodalBytes      uint64   `json:"active_multimodal_bytes"`
+	ActiveModality             string   `json:"active_modality,omitempty"`
+	ONNXResidentBytes          uint64   `json:"onnx_resident_bytes,omitempty"`
+	ONNXRetrievalResidentBytes uint64   `json:"onnx_retrieval_resident_bytes,omitempty"`
+	AudioResidentBytes         uint64   `json:"audio_resident_bytes,omitempty"`
+	ONNXActiveModels           []string `json:"onnx_active_models,omitempty"`
+	AudioActiveModels          []string `json:"audio_active_models,omitempty"`
+	ResidentMemoryEstimated    bool     `json:"resident_memory_estimated,omitempty"`
+	YieldedToModality          string   `json:"yielded_to_modality,omitempty"`
+	YieldedModels              []string `json:"yielded_models,omitempty"`
+	ActiveLeases               int      `json:"active_leases"`
+	ExclusiveActive            bool     `json:"exclusive_active"`
+	QueuedWaiters              int      `json:"queued_waiters"`
 }
 
 type arbiterWaiter struct {

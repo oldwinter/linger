@@ -610,4 +610,296 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       false,
     );
   });
+
+  it("uses static reserve for capacity planning while keeping live usage honest (matches arbiter.go)", () => {
+    // 4.5 GiB chat + 10.5 GiB image under 15.5 GiB safe budget with 0 live resident
+    // retrieval: current usage is 4.5 GB, but arbiter.go still reserves 1.3 GiB so
+    // 1.3 + 4.5 + 10.5 > 15.5 -> Soft yield (not Coexist).
+    const view = mac24GbView({
+      id: "qwen3-8b-q4",
+      memoryGb: 4.5,
+      name: "Qwen3 8B",
+    });
+    const disabledStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: gb(4.5),
+        pinned_active_models: [],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+
+    const budget = computeUnifiedMultimodalBudget(view, disabledStatus);
+    expect(budget).not.toBeNull();
+    expect(budget?.pinnedBytes).toBe(0);
+    expect(budget?.activeModelBytes).toBe(gb(4.5));
+    expect(budget?.imagePresets[0].strategy).toBe("soft_yield");
+    expect(budget?.imagePresets[1].strategy).toBe("coexist");
+  });
+
+  it("reconciles ONNX-only retrieval + OCR and mixed oMLX + ONNX without double-counting and ignores speech-only legacy holders", () => {
+    const view = mac24GbView();
+    const onnxOcrBytes = 512 * 1024 ** 2;
+
+    // 1. ONNX-only embedding (750MB) + OCR (512MiB): Retrieval card is active estimated 750MB,
+    // ONNX segment keeps only 512MiB OCR, total active == 750MB + 512MiB.
+    const onnxOnlyStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        onnx_active_models: ["qwen3-embedding-0.6b-onnx", "pp-ocrv6-medium"],
+        onnx_resident_bytes: 750_000_000 + onnxOcrBytes,
+        onnx_retrieval_resident_bytes: 750_000_000,
+        pinned_active_models: ["qwen3-embedding-0.6b-onnx"],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "estimated",
+        pinned_resident_bytes: 750_000_000,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const onnxBudget = computeUnifiedMultimodalBudget(view, onnxOnlyStatus);
+    expect(onnxBudget?.retrievalFootprint.kind).toBe("estimated_resident");
+    expect(onnxBudget?.pinnedBytes).toBe(750_000_000);
+    expect(onnxBudget?.onnxResidentBytes).toBe(onnxOcrBytes);
+    expect(onnxBudget?.onnxActiveModels).toEqual(["pp-ocrv6-medium"]);
+    expect(onnxBudget?.activeModelBytes).toBe(750_000_000 + onnxOcrBytes);
+
+    // 2. Mixed oMLX reranker (645,864,371 B) + ONNX embedding (750,000,000 B) + OCR (512 MiB).
+    const mixedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        onnx_active_models: ["qwen3-embedding-0.6b-onnx", "pp-ocrv6-medium"],
+        onnx_resident_bytes: 750_000_000 + onnxOcrBytes,
+        onnx_retrieval_resident_bytes: 750_000_000,
+        pinned_active_models: [
+          "qwen3-embedding-0.6b-onnx",
+          "qwen3-reranker-0.6b",
+        ],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "estimated",
+        pinned_resident_bytes: 1_395_864_371,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const mixedBudget = computeUnifiedMultimodalBudget(view, mixedStatus);
+    expect(mixedBudget?.pinnedBytes).toBe(1_395_864_371);
+    expect(mixedBudget?.onnxResidentBytes).toBe(onnxOcrBytes);
+    expect(mixedBudget?.activeModelBytes).toBe(1_395_864_371 + onnxOcrBytes);
+
+    // 3. Speech-only 1 GiB component holder alongside 1 GiB audio_resident_bytes
+    // must NOT be double-counted as 2 GiB.
+    const speechView: LocalModelsView = {
+      ...mac24GbView(),
+      pools: [
+        {
+          ...memoryPool("unified", 17.8),
+          holders: [
+            {
+              bytes: gb(1),
+              id: "speech-whisper-v3",
+              kind: "component",
+              name: "Speech Whisper",
+            },
+          ],
+          used_bytes: gb(1),
+        },
+      ],
+    };
+    const speechAudioStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        audio_active_models: ["whisper-large-v3"],
+        audio_resident_bytes: gb(1),
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: 1_395_864_371,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const speechBudget = computeUnifiedMultimodalBudget(
+      speechView,
+      speechAudioStatus,
+    );
+    expect(speechBudget?.pinnedBytes).toBe(0);
+    expect(speechBudget?.audioResidentBytes).toBe(gb(1));
+    expect(speechBudget?.activeModelBytes).toBe(gb(1));
+
+    // 4. Runtime null pinned_resident_basis does not crash computeUnifiedMultimodalBudget.
+    const nullBasisStatus: LocalMultimodalStatusView = {
+      ...speechAudioStatus,
+      arbiter: {
+        ...speechAudioStatus.arbiter!,
+        pinned_resident_basis: null as unknown as "measured",
+      },
+    };
+    const safeNullBudget = computeUnifiedMultimodalBudget(
+      view,
+      nullBasisStatus,
+    );
+    expect(safeNullBudget?.retrievalFootprint.kind).toBe(
+      "telemetry_unavailable",
+    );
+  });
+
+  it("renders zero developer jargon in Simple Mode even with populated managed engines and models (en & zh-CN)", async () => {
+    const view = mac24GbView();
+    const populatedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: [],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "omlx",
+          installed: true,
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supports_service_control: true,
+          version: "0.8.5",
+        },
+        {
+          can_install: true,
+          can_uninstall: false,
+          id: "mflux",
+          installed: false,
+          modality: "image",
+          name: "mflux",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supports_service_control: false,
+        },
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "mlx-video",
+          installed: true,
+          modality: "video",
+          name: "mlx-video",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supports_service_control: false,
+          version: "0.1.0",
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "omlx",
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "none",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "absent",
+          supports_edit: false,
+        },
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "mflux",
+          estimated_disk_bytes: gb(4.3),
+          estimated_peak_bytes: gb(10.5),
+          id: "flux2-klein-4b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "image",
+          name: "FLUX.2 Klein 4B",
+          origin: "none",
+          quantization: "4-bit MLX",
+          repo_id: "mflux-community/flux2-klein-4b-mflux-q4",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "image_generation",
+          state: "absent",
+          supports_edit: true,
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    const { container, rerender } = render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={populatedStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const enText = container.textContent ?? "";
+    expect(enText).not.toContain("oMLX");
+    expect(enText).not.toContain("8-bit MLX");
+    expect(enText).not.toContain("4-bit MLX");
+    expect(containsSimpleModeJargon(enText)).toBe(false);
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={populatedStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const zhText = container.textContent ?? "";
+    expect(zhText).not.toContain("oMLX");
+    expect(zhText).not.toContain("8-bit MLX");
+    expect(zhText).not.toContain("4-bit MLX");
+    expect(containsSimpleModeJargon(zhText)).toBe(false);
+  });
 });

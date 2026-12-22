@@ -91,6 +91,8 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
   segmentPinnedReserved: "Pinned Retrieval (Reserve)",
   segmentPinnedReservedNote:
     "Arbiter budget reserve reported by an older Local Computer version — not live measured resident memory.",
+  segmentPinnedUnavailableNote:
+    "Retrieval memory telemetry is currently unavailable; static reserve is excluded from active memory usage.",
   segmentWeights: "Model Weights",
   segmentWeightsNote: "Resident GGUF/MLX tensor pages pinned for inference.",
   segmentKv: "KV Cache",

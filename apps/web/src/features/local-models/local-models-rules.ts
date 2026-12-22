@@ -1,5 +1,6 @@
 import { isInkling2MiniModelId } from "@linger/service-kit/featured-models";
 
+import { computePositiveMemoryDisplay } from "@/features/system-monitor/system-monitor-format";
 import type { Translate } from "@/i18n/language";
 
 import { isAcceleratedEngine, stripEngineSuffix } from "./local-model-engine";
@@ -724,12 +725,17 @@ export function placeName(
 }
 
 /**
- * Model and memory sizes always read in GB with at most one decimal, so a
- * small model and an empty pool compare at a glance with the rest: 0.6 GB and
- * 0 GB, not 614.4 MB and 0 B.
+ * Formats memory and model sizes consistently with System Monitor: sizes >= 0.1
+ * GiB display in GB with at most one decimal (e.g. 0.6 GB, 46 GB), zero displays
+ * as 0 GB, and positive footprints below 0.1 GiB (e.g. 32 MiB) display in MB so
+ * non-zero resident allocations never round down to 0 GB.
  */
 export function formatGigabytes(bytes: number, t: Translate) {
-  return t(m.gigabytes, { value: Math.round((bytes / 1024 ** 3) * 10) / 10 });
+  const display = computePositiveMemoryDisplay(bytes);
+  if (display.unit === "MB") {
+    return t(m.megabytes, { value: display.value });
+  }
+  return t(m.gigabytes, { value: Math.round(display.value * 10) / 10 });
 }
 
 export function poolFreeBytes(pool: LocalModelPool) {

@@ -5,6 +5,7 @@ import type {
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import {
+  isOnnxRetrievalModelId,
   PINNED_RETRIEVAL_RESERVE_BYTES,
   type PinnedRetrievalFootprint,
   resolvePinnedRetrievalFootprint,
@@ -225,27 +226,22 @@ export function computeUnifiedMultimodalBudget(
   const poolHolders = Array.isArray(unifiedPool?.holders)
     ? unifiedPool.holders
     : [];
-  const componentBytes = poolHolders
-    .filter((holder) => holder.kind === "component")
-    .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
 
   const retrievalFootprint = resolvePinnedRetrievalFootprint({
     defaultReserveBytes: PINNED_RETRIEVAL_BYTES,
-    includeOnnxRetrieval: false,
+    includeOnnxRetrieval: true,
     liveStatus,
-    poolComponentBytes: componentBytes,
+    poolHolders,
   });
   const retrievalActive =
     retrievalFootprint.kind === "measured_resident" ||
     retrievalFootprint.kind === "estimated_resident";
   const pinnedBytes = retrievalActive ? retrievalFootprint.residentBytes : 0;
   const plannedPinnedBytes = retrievalFootprint.reservedBytes;
-  // Keep scheduling conservative when residency telemetry is unavailable
-  // without fabricating active resident usage in the memory bar.
-  const planningPinnedBytes =
-    retrievalFootprint.kind === "telemetry_unavailable"
-      ? plannedPinnedBytes
-      : pinnedBytes;
+  // MemoryArbiter.admitWithSlot always reserves static pinned_bytes during
+  // coexistence/soft-yield admission even when live retrieval residency is 0;
+  // use static reserve for capacity planning while keeping live bytes for usage.
+  const planningPinnedBytes = Math.max(plannedPinnedBytes, pinnedBytes);
 
   const loadedModels = models.filter(
     (entry) => entry?.model?.state === "loaded",
@@ -275,14 +271,29 @@ export function computeUnifiedMultimodalBudget(
       ? []
       : loadedModels.map((entry) => entry.model.name);
 
-  const onnxResidentBytes = Math.max(0, liveArbiter?.onnx_resident_bytes ?? 0);
+  const rawOnnxResidentBytes = Math.max(
+    0,
+    liveArbiter?.onnx_resident_bytes ?? 0,
+  );
+  const onnxRetrievalOverlapBytes = Math.min(
+    rawOnnxResidentBytes,
+    Math.max(0, retrievalFootprint.onnxOverlapBytes),
+  );
+  const onnxResidentBytes = Math.max(
+    0,
+    rawOnnxResidentBytes - onnxRetrievalOverlapBytes,
+  );
   const rawAudioResidentBytes = Math.max(
     0,
     liveArbiter?.audio_resident_bytes ?? 0,
   );
-  const onnxActiveModels = Array.isArray(liveArbiter?.onnx_active_models)
+  const rawOnnxActiveModels = Array.isArray(liveArbiter?.onnx_active_models)
     ? liveArbiter.onnx_active_models
     : [];
+  const onnxActiveModels =
+    onnxRetrievalOverlapBytes > 0
+      ? rawOnnxActiveModels.filter((id) => !isOnnxRetrievalModelId(id))
+      : rawOnnxActiveModels;
   const audioActiveModels = Array.isArray(liveArbiter?.audio_active_models)
     ? liveArbiter.audio_active_models
     : [];

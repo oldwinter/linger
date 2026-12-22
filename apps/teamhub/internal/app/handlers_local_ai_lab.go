@@ -927,6 +927,10 @@ func projectLocalMultimodalStatusView(
 			v := localAiNonNegInt64(rawArbiter, "onnx_resident_bytes")
 			arb.OnnxResidentBytes = &v
 		}
+		if _, exists := rawArbiter["onnx_retrieval_resident_bytes"]; exists && rawArbiter["onnx_retrieval_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "onnx_retrieval_resident_bytes")
+			arb.OnnxRetrievalResidentBytes = &v
+		}
 		if _, exists := rawArbiter["audio_resident_bytes"]; exists && rawArbiter["audio_resident_bytes"] != nil {
 			v := localAiNonNegInt64(rawArbiter, "audio_resident_bytes")
 			arb.AudioResidentBytes = &v

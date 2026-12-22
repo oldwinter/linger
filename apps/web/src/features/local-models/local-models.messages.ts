@@ -78,6 +78,7 @@ export const localModelsMessages = defineMessages("localModels", {
 
   // Sizes, counts and progress.
   gigabytes: "{value} GB",
+  megabytes: "{value} MB",
   poolSystem: "System memory",
   poolUnified: "Unified memory",
   gpuIndex: "GPU {index}",
@@ -783,14 +784,20 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalGroupLlmStandby: "No local LLM loaded",
   multimodalGroupLlmHeadroom:
     "{headroom} headroom before safe ceiling; oMLX SSD KV speeds up reload after yield.",
+  multimodalGroupLlmHeadroomSimple:
+    "{headroom} headroom remaining before the safe memory limit.",
   multimodalGroupLlmOverNote:
     "Active memory exceeds the safe ceiling; unload unused models or rely on soft yield.",
   multimodalGroupImageTitle: "On-demand image",
   multimodalGroupImageNote:
     "mflux sidecar auto-unloads after 60 s idle; soft yield preserves oMLX SSD KV.",
+  multimodalGroupImageSimpleNote:
+    "Releases memory automatically after 60 s idle and pauses chat models briefly when needed.",
   multimodalGroupVideoTitle: "Exclusive video",
   multimodalGroupVideoNote:
     "Unloads active LLM during async clip render and returns Metal memory immediately on exit (14B blocked).",
+  multimodalGroupVideoSimpleNote:
+    "Temporarily pauses active chat models while generating a video clip and frees memory right after.",
   multimodalStrategyCoexist: "Coexist",
   multimodalStrategyCoexistEstimated: "Coexist (est.)",
   multimodalStrategyPartialMeasured: "Partially resident",
@@ -822,6 +829,12 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalGroupResidentSystemOneHint:
     "oMLX /v1/systemone reuses the active oMLX runtime with no separate weights.",
   multimodalEngineLabel: "{name} engine",
+  multimodalSimpleServiceRetrieval: "Memory search service",
+  multimodalSimpleServiceImage: "Image generation service",
+  multimodalSimpleServiceVideo: "Video generation service",
+  multimodalSimpleServiceDefault: "Local model service",
+  multimodalSimplePoolAssistLabel: "Document & assist runtime",
+  multimodalSimplePoolVoiceLabel: "Voice runtime",
   multimodalEngineInstalling: "Installing…",
   multimodalEngineUninstalling: "Uninstalling…",
   multimodalEngineInstalledManaged: "Installed (managed)",

@@ -576,5 +576,31 @@ describe("LocalAiTopologyPanel", () => {
       ),
     ).toBeVisible();
     onnxRender.unmount();
+
+    // 6. Mixed oMLX reranker (645,864,371 B measured) + ONNX embedding (750,000,000 B estimated)
+    // reconciles into combined ~1.3 GB estimated footprint matching Budget Card & Hardware Monitor.
+    const mixedRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: true, rerankEnabled: true },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          onnx_active_models: ["qwen3-embedding-0.6b-onnx"],
+          onnx_resident_bytes: 750_000_000,
+          pinned_active_models: ["qwen3-reranker-0.6b"],
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 645_864_371,
+        },
+      },
+    );
+    expect(
+      await mixedRender.findByText(
+        zhCN.localAiTopology.memoryFootprintEstimated.replace(
+          "{size}",
+          "1.3 GB",
+        ),
+      ),
+    ).toBeVisible();
+    mixedRender.unmount();
   });
 });

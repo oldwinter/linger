@@ -401,6 +401,17 @@ export function MemoryPoolPanel({
         workingSetTooltip={t(m.memoryWorkingSetTooltip)}
       />
 
+      {mode !== "discrete" &&
+      (memory.pinned_retrieval_bytes ?? 0) === 0 &&
+      memory.pinned_retrieval_source === "unavailable" ? (
+        <p
+          className="mt-2 text-xs text-muted-foreground"
+          data-pinned-retrieval-unavailable=""
+        >
+          {t(m.segmentPinnedUnavailableNote)}
+        </p>
+      ) : null}
+
       {isDiscrete && memory.system_ram_total_bytes > 0 ? (
         <HostSystemRamBar language={language} memory={memory} />
       ) : null}

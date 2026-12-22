@@ -9,6 +9,7 @@ import { cn } from "@/lib/cn";
 import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+import { formatSimpleModelName } from "./locmodel-ux-lingerx/simple-mode-copy";
 import type {
   LocalModelsView,
   LocalMultimodalActionRequest,
@@ -170,15 +171,33 @@ function targetActionKey(
   return `${targetType}:${targetId}`;
 }
 
+function simpleEngineLabel(
+  engineId: LocalMultimodalEngineView["id"],
+  t: Translate,
+): string {
+  switch (engineId) {
+    case "omlx":
+      return t(m.multimodalSimpleServiceRetrieval);
+    case "mflux":
+      return t(m.multimodalSimpleServiceImage);
+    case "mlx-video":
+      return t(m.multimodalSimpleServiceVideo);
+    default:
+      return t(m.multimodalSimpleServiceDefault);
+  }
+}
+
 function EngineControlBar({
   canMutate,
   engine,
+  isSimpleMode = false,
   onManageAction,
   pendingTargetKey,
   t,
 }: {
   canMutate: boolean;
   engine: LocalMultimodalEngineView;
+  isSimpleMode?: boolean;
   onManageAction?: (request: LocalMultimodalActionRequest) => void;
   pendingTargetKey?: string | null;
   t: Translate;
@@ -197,9 +216,11 @@ function EngineControlBar({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-medium text-foreground/90">
-            {t(m.multimodalEngineLabel, { name: engine.name })}
+            {isSimpleMode
+              ? simpleEngineLabel(engine.id, t)
+              : t(m.multimodalEngineLabel, { name: engine.name })}
           </span>
-          {engine.version ? (
+          {!isSimpleMode && engine.version ? (
             <span className="text-[10px] tabular-nums text-muted-foreground">
               v{engine.version}
             </span>
@@ -325,6 +346,7 @@ function EngineControlBar({
 
 function ModelControlRow({
   canMutate,
+  isSimpleMode = false,
   model,
   onManageAction,
   peakBytes,
@@ -333,6 +355,7 @@ function ModelControlRow({
   t,
 }: {
   canMutate: boolean;
+  isSimpleMode?: boolean;
   model: LocalMultimodalModelView;
   onManageAction?: (request: LocalMultimodalActionRequest) => void;
   peakBytes?: number;
@@ -408,7 +431,13 @@ function ModelControlRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="truncate font-medium text-foreground/90">
-              {model.name}
+              {isSimpleMode
+                ? formatSimpleModelName({
+                    id: model.id,
+                    name: model.name,
+                    quant: model.quantization,
+                  })
+                : model.name}
             </span>
             <StrategyPill
               className={statusPill.className}
@@ -422,8 +451,12 @@ function ModelControlRow({
             ) : null}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] tabular-nums text-muted-foreground">
-            <span>{model.quantization}</span>
-            <span aria-hidden>·</span>
+            {!isSimpleMode && model.quantization ? (
+              <>
+                <span>{model.quantization}</span>
+                <span aria-hidden>·</span>
+              </>
+            ) : null}
             <span>
               {t(m.multimodalDiskSize, {
                 size: formatGigabytes(displayDiskBytes, t),
@@ -962,6 +995,7 @@ export function MultimodalBudgetSection({
               <EngineControlBar
                 canMutate={canMutate}
                 engine={omlxEngine}
+                isSimpleMode={isSimpleMode}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -971,6 +1005,7 @@ export function MultimodalBudgetSection({
                   {budget.retrievalModels.map((model) => (
                     <ModelControlRow
                       canMutate={canMutate}
+                      isSimpleMode={isSimpleMode}
                       key={model.id}
                       model={model}
                       onManageAction={onManageAction}
@@ -1033,7 +1068,11 @@ export function MultimodalBudgetSection({
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
             {budget.overSafeCeiling
               ? t(m.multimodalGroupLlmOverNote)
-              : t(m.multimodalGroupLlmHeadroom, { headroom: headroomText })}
+              : isSimpleMode
+                ? t(m.multimodalGroupLlmHeadroomSimple, {
+                    headroom: headroomText,
+                  })
+                : t(m.multimodalGroupLlmHeadroom, { headroom: headroomText })}
           </p>
         </div>
 
@@ -1055,6 +1094,7 @@ export function MultimodalBudgetSection({
               <EngineControlBar
                 canMutate={canMutate}
                 engine={mfluxEngine}
+                isSimpleMode={isSimpleMode}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -1066,6 +1106,7 @@ export function MultimodalBudgetSection({
                     return (
                       <ModelControlRow
                         canMutate={canMutate}
+                        isSimpleMode={isSimpleMode}
                         key={preset.id}
                         model={managed}
                         onManageAction={onManageAction}
@@ -1100,7 +1141,9 @@ export function MultimodalBudgetSection({
               {!mfluxEngine.installed && hasAnyInstalledImageModel ? (
                 <p className="mt-1.5 text-[11px] text-(--app-status-warning-text)">
                   {t(m.multimodalEngineRequiredHint, {
-                    engine: mfluxEngine.name,
+                    engine: isSimpleMode
+                      ? simpleEngineLabel(mfluxEngine.id, t)
+                      : mfluxEngine.name,
                   })}
                 </p>
               ) : null}
@@ -1130,7 +1173,9 @@ export function MultimodalBudgetSection({
           )}
 
           <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-            {t(m.multimodalGroupImageNote)}
+            {isSimpleMode
+              ? t(m.multimodalGroupImageSimpleNote)
+              : t(m.multimodalGroupImageNote)}
           </p>
         </div>
 
@@ -1158,6 +1203,7 @@ export function MultimodalBudgetSection({
               <EngineControlBar
                 canMutate={canMutate}
                 engine={mlxVideoEngine}
+                isSimpleMode={isSimpleMode}
                 onManageAction={onManageAction}
                 pendingTargetKey={pendingTargetKey}
                 t={t}
@@ -1166,6 +1212,7 @@ export function MultimodalBudgetSection({
                 <ul className="mt-2 space-y-1.5">
                   <ModelControlRow
                     canMutate={canMutate}
+                    isSimpleMode={isSimpleMode}
                     model={videoModel}
                     onManageAction={onManageAction}
                     peakBytes={budget.videoPreset.peakBytes}
@@ -1188,7 +1235,9 @@ export function MultimodalBudgetSection({
               {!mlxVideoEngine.installed && videoModel?.installed ? (
                 <p className="mt-1.5 text-[11px] text-(--app-status-warning-text)">
                   {t(m.multimodalEngineRequiredHint, {
-                    engine: mlxVideoEngine.name,
+                    engine: isSimpleMode
+                      ? simpleEngineLabel(mlxVideoEngine.id, t)
+                      : mlxVideoEngine.name,
                   })}
                 </p>
               ) : null}
@@ -1207,7 +1256,9 @@ export function MultimodalBudgetSection({
           )}
 
           <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-            {t(m.multimodalGroupVideoNote)}
+            {isSimpleMode
+              ? t(m.multimodalGroupVideoSimpleNote)
+              : t(m.multimodalGroupVideoNote)}
           </p>
         </div>
       </div>
@@ -1247,7 +1298,10 @@ export function MultimodalBudgetSection({
                   className="size-1.5 rounded-full"
                   style={{ backgroundColor: "var(--telemetry-kv)" }}
                 />
-                {t(ch.poolOnnxLabel)}: {t(ch.poolStandbyZero)}
+                {isSimpleMode
+                  ? t(m.multimodalSimplePoolAssistLabel)
+                  : t(ch.poolOnnxLabel)}
+                : {t(ch.poolStandbyZero)}
               </span>
               <span
                 className="inline-flex items-center gap-1.5"
@@ -1258,7 +1312,10 @@ export function MultimodalBudgetSection({
                   className="size-1.5 rounded-full"
                   style={{ backgroundColor: "var(--telemetry-voice)" }}
                 />
-                {t(ch.poolAudioLabel)}: {t(ch.poolStandbyZero)}
+                {isSimpleMode
+                  ? t(m.multimodalSimplePoolVoiceLabel)
+                  : t(ch.poolAudioLabel)}
+                : {t(ch.poolStandbyZero)}
               </span>
             </div>
           ) : null}
@@ -1277,10 +1334,12 @@ export function MultimodalBudgetSection({
                     style={{ backgroundColor: "var(--telemetry-kv)" }}
                   />
                   <span className="truncate text-xs font-medium text-foreground">
-                    {t(ch.poolOnnxLabel)}
+                    {isSimpleMode
+                      ? t(m.multimodalSimplePoolAssistLabel)
+                      : t(ch.poolOnnxLabel)}
                   </span>
                 </div>
-                {budget.onnxActiveModels.length > 0 ? (
+                {!isSimpleMode && budget.onnxActiveModels.length > 0 ? (
                   <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
                     {t(ch.poolActiveModelsList, {
                       models: budget.onnxActiveModels.join(" · "),
@@ -1307,10 +1366,12 @@ export function MultimodalBudgetSection({
                     style={{ backgroundColor: "var(--telemetry-voice)" }}
                   />
                   <span className="truncate text-xs font-medium text-foreground">
-                    {t(ch.poolAudioLabel)}
+                    {isSimpleMode
+                      ? t(m.multimodalSimplePoolVoiceLabel)
+                      : t(ch.poolAudioLabel)}
                   </span>
                 </div>
-                {budget.audioActiveModels.length > 0 ? (
+                {!isSimpleMode && budget.audioActiveModels.length > 0 ? (
                   <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
                     {t(ch.poolActiveModelsList, {
                       models: budget.audioActiveModels.join(" · "),
