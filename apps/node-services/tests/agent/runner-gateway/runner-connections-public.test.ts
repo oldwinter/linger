@@ -2100,4 +2100,283 @@ describe("RunnerGateway local Computer reconnect wait", () => {
       gateway.close();
     }
   });
+
+  it("isolates per-runtime execution readiness on a connected Computer", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
+    try {
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "codex"),
+      ).toBe(false);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(false);
+
+      const [codexDiag, claudeDiag, piDiag] = runtimeDiagnostics({
+        ready: ["codex"],
+        authenticationRequired: ["claude"],
+      });
+      const peer = new RecordingPeer();
+      const connection = await gateway.acceptConnection(
+        authenticatedPrincipal(),
+        {
+          ...hello(),
+          runtimes: ["codex", "claude"],
+          runtime_diagnostics: [
+            codexDiag,
+            claudeDiag,
+            piDiag,
+            {
+              type: "antigravity",
+              status: "error",
+              protocol: "acp",
+              checked_at: "2026-07-29T00:00:00.000Z",
+              models: [],
+              error: {
+                code: "RUNTIME_DIAGNOSTIC_FAILED",
+                message: "Antigravity returned no selectable models",
+              },
+            },
+          ],
+        },
+        peer,
+      );
+
+      expect(gateway.isLocalComputerExecutionReady("runner-local")).toBe(true);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "codex"),
+      ).toBe(true);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(false);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "claude"),
+      ).toBe(false);
+      expect(gateway.isLocalRuntimeExecutionReady("runner-local", "pi")).toBe(
+        false,
+      );
+
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:15.000Z",
+        revision: 2,
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "antigravity"],
+        }),
+      });
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(true);
+
+      connection.disconnect();
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "codex"),
+      ).toBe(false);
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(false);
+    } finally {
+      gateway.close();
+    }
+  });
+
+  it("emits ready notifications on runner.runtime_diagnostics only after touch and placement refresh, and only on actual readiness gains", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
+    const registry = testRegistryOf(gateway);
+    const events: string[] = [];
+    const unsubscribe = gateway.subscribeLocalComputerReady((computerId) => {
+      events.push(`ready:${computerId}`);
+    });
+    const peer = new RecordingPeer();
+    const originalSend = peer.send.bind(peer);
+    peer.send = async (envelope) => {
+      if (envelope.type === "runtime.registration.snapshot") {
+        events.push("send:registration_snapshot");
+      } else if (envelope.type === "agent_runner.ensure") {
+        events.push(`send:ensure:${envelope.agent_id}`);
+      }
+      await originalSend(envelope);
+    };
+    const buildDiagnostics = (options: {
+      readonly antigravity: "ready" | "error";
+      readonly claude: "ready" | "authentication_required";
+      readonly piEmptyCatalog: boolean;
+      readonly checkedAt: string;
+    }): ReturnType<typeof runtimeDiagnostics> => {
+      const ready: Array<"codex" | "claude" | "pi" | "antigravity"> = ["codex"];
+      if (options.antigravity === "ready") ready.push("antigravity");
+      if (options.claude === "ready") ready.push("claude");
+      ready.push("pi");
+      const [codex, claude, pi, antigravity] = runtimeDiagnostics({
+        ready,
+        authenticationRequired:
+          options.claude === "authentication_required" ? ["claude"] : [],
+      });
+      return [
+        codex,
+        claude,
+        options.piEmptyCatalog
+          ? {
+              type: "pi",
+              status: "ready",
+              protocol: "rpc",
+              checked_at: options.checkedAt,
+              models: [],
+            }
+          : pi,
+        options.antigravity === "error"
+          ? {
+              type: "antigravity",
+              status: "error",
+              protocol: "acp",
+              checked_at: options.checkedAt,
+              models: [],
+              error: {
+                code: "RUNTIME_DIAGNOSTIC_FAILED",
+                message: "Antigravity returned no selectable models",
+              },
+            }
+          : antigravity,
+      ];
+    };
+    try {
+      // Place an Antigravity agent so refreshComputerPlacements sends agent_runner.ensure on recovery.
+      placeAgent(
+        gateway,
+        defaultAgentPlacement({
+          agentId: "agent-ag-observer",
+          runtime: { type: "antigravity" },
+        }),
+      );
+      const connection = await acceptReadyConnection(gateway, peer, {
+        ...hello(),
+        runtimes: ["codex", "claude", "pi"],
+        runtime_diagnostics: buildDiagnostics({
+          antigravity: "error",
+          claude: "authentication_required",
+          piEmptyCatalog: true,
+          checkedAt: "2026-07-29T00:00:00.000Z",
+        }),
+      });
+      // Reset events from initial connect so we observe only diagnostics updates.
+      events.length = 0;
+
+      const originalTouch = registry.touch.bind(registry);
+      let releaseTouch!: () => void;
+      let holdTouch = false;
+      vi.spyOn(registry, "touch").mockImplementation(
+        async (computerId, update) => {
+          events.push("touch:start");
+          if (holdTouch) {
+            await new Promise<void>((resolve) => {
+              releaseTouch = resolve;
+            });
+          }
+          const result = await originalTouch(computerId, update);
+          events.push("touch:end");
+          return result;
+        },
+      );
+
+      // 1. Recovery error -> ready must fire ready ONLY AFTER touch, registration snapshot,
+      //    and placement refresh (agent_runner.ensure).
+      holdTouch = true;
+      const recovering = connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:15.000Z",
+        revision: 2,
+        runtime_diagnostics: buildDiagnostics({
+          antigravity: "ready",
+          claude: "authentication_required",
+          piEmptyCatalog: true,
+          checkedAt: "2026-07-29T00:00:15.000Z",
+        }),
+      });
+      await vi.waitFor(() => expect(events).toEqual(["touch:start"]));
+      expect(events).not.toContain("ready:runner-local");
+      releaseTouch();
+      await recovering;
+      expect(events).toEqual([
+        "touch:start",
+        "touch:end",
+        "send:registration_snapshot",
+        "send:ensure:agent-ag-observer",
+        "ready:runner-local",
+      ]);
+
+      // 2. Degradation ready -> error must NOT spuriously trigger ready notification.
+      holdTouch = false;
+      events.length = 0;
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:30.000Z",
+        revision: 3,
+        runtime_diagnostics: buildDiagnostics({
+          antigravity: "error",
+          claude: "authentication_required",
+          piEmptyCatalog: true,
+          checkedAt: "2026-07-29T00:00:30.000Z",
+        }),
+      });
+      expect(events).toEqual([
+        "touch:start",
+        "touch:end",
+        "send:registration_snapshot",
+      ]);
+
+      // 3. Recovery authentication_required -> ready MUST trigger ready notification.
+      events.length = 0;
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:45.000Z",
+        revision: 4,
+        runtime_diagnostics: buildDiagnostics({
+          antigravity: "error",
+          claude: "ready",
+          piEmptyCatalog: true,
+          checkedAt: "2026-07-29T00:00:45.000Z",
+        }),
+      });
+      expect(events).toEqual([
+        "touch:start",
+        "touch:end",
+        "send:registration_snapshot",
+        "ready:runner-local",
+      ]);
+
+      // 4. Ready runtime populating catalog (0 models -> >0 models) MUST trigger ready notification.
+      events.length = 0;
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:01:00.000Z",
+        revision: 5,
+        runtime_diagnostics: buildDiagnostics({
+          antigravity: "error",
+          claude: "ready",
+          piEmptyCatalog: false,
+          checkedAt: "2026-07-29T00:01:00.000Z",
+        }),
+      });
+      expect(events).toEqual([
+        "touch:start",
+        "touch:end",
+        "send:registration_snapshot",
+        "ready:runner-local",
+      ]);
+
+      connection.disconnect();
+    } finally {
+      unsubscribe();
+      gateway.close();
+    }
+  });
 });

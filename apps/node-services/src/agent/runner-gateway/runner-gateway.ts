@@ -491,6 +491,16 @@ export class RunnerGateway
     return this.#connections.isLocalComputerExecutionReady(computerId);
   }
 
+  isLocalRuntimeExecutionReady(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): boolean {
+    return this.#connections.isLocalRuntimeExecutionReady(
+      computerId,
+      runtimeType,
+    );
+  }
+
   /** Admits Computers once this process has opened its epoch. */
   openConnections(): void {
     this.#connections.openConnections();

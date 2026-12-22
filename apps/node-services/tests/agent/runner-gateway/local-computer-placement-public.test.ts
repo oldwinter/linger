@@ -118,12 +118,21 @@ describe("RunnerGateway", () => {
     expect(() =>
       gateway.requireLocalPlacement(requirement, "codex-default"),
     ).toThrow(LocalComputerOfflineError);
-    expect(() =>
-      gateway.requireLocalPlacement(requirement, "codex-default"),
-    ).toThrow("Local Computer runtime is unavailable");
-    expect(() =>
-      gateway.requireLocalPlacement(requirement, "codex-default"),
-    ).toThrow(LocalRuntimeAdmissionUnavailableError);
+    let unavailableError: unknown;
+    try {
+      gateway.requireLocalPlacement(requirement, "codex-default");
+    } catch (error) {
+      unavailableError = error;
+    }
+    expect(unavailableError).toBeInstanceOf(
+      LocalRuntimeAdmissionUnavailableError,
+    );
+    expect(unavailableError).toMatchObject({
+      message:
+        'Local Computer runtime "codex" is unavailable (status: not_installed, RUNTIME_NOT_INSTALLED)',
+      diagnosticStatus: "not_installed",
+      diagnosticCode: "RUNTIME_NOT_INSTALLED",
+    });
     expect(() =>
       gateway.requireLocalPlacement(
         { ...requirement, runtimeType: "pi", ownerActorId: "actor-bob" },
@@ -152,6 +161,95 @@ describe("RunnerGateway", () => {
       gateway.requireLocalPlacement(requirement, "codex-default"),
     ).not.toThrow();
     connection.disconnect();
+  });
+
+  it("reports structured diagnostic status and code on requireLocalPlacement when a Runtime is in error or authentication_required", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
+    const [codexDiag, claudeDiag, piDiag] = runtimeDiagnostics({
+      ready: ["codex"],
+      authenticationRequired: ["claude"],
+    });
+    const connection = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      {
+        ...hello(),
+        runtimes: ["codex", "claude"],
+        runtime_diagnostics: [
+          codexDiag,
+          claudeDiag,
+          piDiag,
+          {
+            type: "antigravity",
+            status: "error",
+            protocol: "acp",
+            checked_at: "2026-07-29T00:00:00.000Z",
+            models: [],
+            error: {
+              code: "RUNTIME_DIAGNOSTIC_FAILED",
+              message: "Antigravity returned no selectable models",
+            },
+          },
+        ],
+        workspace_grants: [
+          {
+            grant_id: "grant-owner",
+            tenant_id: "tenant-acme",
+            label: "Linger managed workspace",
+            mode: "workspace-write",
+            scope: "owner",
+          },
+        ],
+      },
+      new RecordingPeer(),
+    );
+    try {
+      const baseRequirement = {
+        type: "local" as const,
+        assignmentRevision: 1,
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "runner-local",
+        workspaceGrantId: "grant-owner",
+      };
+
+      let agError: unknown;
+      try {
+        gateway.requireLocalPlacement(
+          { ...baseRequirement, runtimeType: "antigravity" },
+          "antigravity-default",
+        );
+      } catch (error) {
+        agError = error;
+      }
+      expect(agError).toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
+      expect(agError).toMatchObject({
+        message:
+          'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      });
+
+      expect(() =>
+        gateway.requireLocalPlacement(
+          { ...baseRequirement, runtimeType: "claude" },
+          "claude-default",
+        ),
+      ).toThrow(LocalRuntimeAuthenticationRequiredError);
+
+      // Owner authorization still runs before runtime diagnostics.
+      expect(() =>
+        gateway.requireLocalPlacement(
+          {
+            ...baseRequirement,
+            ownerActorId: "actor-bob",
+            runtimeType: "antigravity",
+          },
+          "antigravity-default",
+        ),
+      ).toThrow(LocalComputerPlacementError);
+    } finally {
+      connection.disconnect();
+    }
   });
 
   it("retains a stopped Computer as offline and purges it only on explicit removal", async () => {

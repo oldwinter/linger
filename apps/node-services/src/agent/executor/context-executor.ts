@@ -737,6 +737,11 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#preparation = { source, atMs: Date.now() };
   }
 
+  /** Clears a preparation marker when an already-active Context abandons preparation. */
+  clearPreparation(): void {
+    this.#preparation = null;
+  }
+
   /** Whether a configuration refresh may replace this instance now. */
   canRefreshConfiguration(): boolean {
     return (
@@ -2293,6 +2298,68 @@ export class ContextExecutor<TRuntimeSettings> {
         ? new ActivationCancelledError()
         : error;
     }
+  }
+
+  /**
+   * Finishes pending queued Runs (and settles or enqueues orphaned non-active
+   * steers first) when restore retries exhaust on a continuously unavailable
+   * Local Runtime, so TeamHub drops the Context from waiting-Run scans and
+   * surfaces the structured recoverable failure reason in the Room.
+   */
+  async failPendingRuns(failure: RuntimeExecutionFailure): Promise<void> {
+    if (this.#stopped || !this.#state) return;
+    const activationId = randomUUID();
+    const state = this.#state;
+    try {
+      await state.refreshWorkState?.();
+      if (state.takeMessageSteers && !this.activeRunId()) {
+        const groupedSteers = new Map<string, MessageSteer[]>();
+        for (const steer of state.takeMessageSteers()) {
+          let entries = groupedSteers.get(steer.groupId);
+          if (!entries) {
+            entries = [];
+            groupedSteers.set(steer.groupId, entries);
+          }
+          entries.push(steer);
+        }
+        for (const [groupId, steers] of groupedSteers) {
+          try {
+            const first = steers[0]!;
+            const isRuntimeResponse = steers.some(
+              (steer) => (steer.message.runtimeResponses?.length ?? 0) > 0,
+            );
+            if (isRuntimeResponse) {
+              const targetRunId = steers.find((steer) => steer.runId)?.runId;
+              if (targetRunId) {
+                await state.completeSteer(groupId, targetRunId, "uncertain");
+              }
+            } else {
+              const messages: NonEmptyReadonlyArray<Message> = [
+                first.message,
+                ...steers.slice(1).map((steer) => steer.message),
+              ];
+              await state.enqueueSteer(groupId, messages);
+            }
+          } catch (error) {
+            this.#log(
+              "warn",
+              "runtime.activation.pending_steer_settle_failed",
+              {
+                activationId,
+                groupId,
+                error,
+              },
+            );
+          }
+        }
+      }
+    } catch (error) {
+      this.#log("warn", "runtime.activation.pending_work_refresh_failed", {
+        activationId,
+        error,
+      });
+    }
+    await this.#failQueuedRuns(failure, activationId);
   }
 
   /**

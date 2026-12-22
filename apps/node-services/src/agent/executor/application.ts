@@ -32,7 +32,9 @@ import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-des
 import {
   LocalAgentRunnerReadinessError,
   LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
   isLocalComputerOfflineError,
+  type LocalRuntimeType,
 } from "../runner-gateway/local-computer-management.js";
 import type { LocalMcpRelayRegistrar } from "../runner-gateway/local-mcp-relay.js";
 import { mapLocalRuntimeHistory } from "../runner-gateway/local-runtime-history.js";
@@ -81,7 +83,9 @@ import {
 import {
   ProviderSessionInspectionError,
   type ProviderPresencePrepareOptions,
+  type RuntimeExecutionFailure,
 } from "./provider.js";
+import { classifiedRunFailure } from "./run-failure-classification.js";
 import {
   type AgentManager as AgentManagerContract,
   AgentManagerError,
@@ -227,21 +231,34 @@ export const supportsRoomContextPreparation = (
   runtime.placement.runtimeType === "codex" &&
   gateway?.supportsDurableCodexSession?.(runtime.placement.computerId) === true;
 
-/** True only while the Local Computer's runner can execute right now; never wakes it. */
+/** True only while the Local Computer's target Runtime can execute right now; never wakes it. */
 export const isLocalRuntimeExecutionReady = (
   runtime: Readonly<LocalRuntimeSettings>,
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalRuntimeExecutionReady"
   >,
-): boolean =>
-  gateway?.isLocalComputerExecutionReady(runtime.placement.computerId) === true;
+): boolean => {
+  if (!gateway) return false;
+  if (gateway.isLocalRuntimeExecutionReady) {
+    return (
+      gateway.isLocalRuntimeExecutionReady(
+        runtime.placement.computerId,
+        runtime.placement.runtimeType,
+      ) === true
+    );
+  }
+  return (
+    gateway.isLocalComputerExecutionReady(runtime.placement.computerId) === true
+  );
+};
 
 /**
  * Whether a presence hint may activate this Context without input now. Only
- * Meta Contexts qualify, and the Local Computer must be execution ready, so an
- * offline or sleeping Computer is never woken for a hint. Activation never
- * starts a Provider: every Runtime defers its session to the first run.start.
+ * Meta Contexts qualify, and the Local Computer's target Runtime must be
+ * execution ready, so an offline Computer or unavailable Runtime is never
+ * woken for a hint. Activation never starts a Provider: every Runtime defers
+ * its session to the first run.start.
  */
 export const allowsPresencePreparation = (
   target: {
@@ -250,7 +267,7 @@ export const allowsPresencePreparation = (
   },
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalRuntimeExecutionReady"
   >,
 ): boolean =>
   target.ref.kind === "meta" &&
@@ -274,6 +291,10 @@ export interface AgentManagerApplicationOptions {
   readonly contextHost: AgentContextHost;
   readonly runnerGateway?: LocalContextRuntimeGateway & {
     readonly isLocalComputerExecutionReady: (computerId: string) => boolean;
+    readonly isLocalRuntimeExecutionReady?: (
+      computerId: string,
+      runtimeType: LocalRuntimeType,
+    ) => boolean;
     readonly canReadDetachedHistory?: (
       computerId: string,
       runtimeType:
@@ -486,12 +507,53 @@ export const shouldSuspendContextRestoreFailure = (input: {
   );
 };
 
+const RUNTIME_ADMISSION_UNAVAILABLE_MAX_RETRY_ATTEMPTS = 5;
+
+const unwrapRuntimeAdmissionUnavailableError = (
+  error: unknown,
+): LocalRuntimeAdmissionUnavailableError | undefined => {
+  if (error instanceof LocalRuntimeAdmissionUnavailableError) {
+    return error;
+  }
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    let first: LocalRuntimeAdmissionUnavailableError | undefined;
+    for (const inner of error.errors) {
+      const candidate = unwrapRuntimeAdmissionUnavailableError(inner);
+      if (!candidate) return undefined;
+      first ??= candidate;
+    }
+    return first;
+  }
+  return undefined;
+};
+
 // Offline is a wait for a Computer, not a failed Provider retry budget.
 // Keep the active intent so ready events and restart recovery can resume pending work.
+// When the Computer is online but the target Runtime stays unavailable
+// (for example empty_catalog or not_installed), bound retries (~12.5m across
+// 30s+60s+120s+240s+300s) so persistent unavailability converges cleanly while
+// ready events still short-circuit the timer on earlier recovery.
 export const resolveContextRestoreMaxRetryAttempts = (input: {
   readonly error: unknown;
-}): number | undefined =>
-  isTransientMcpContextResolverFailure(input.error) ? 6 : undefined;
+}): number | undefined => {
+  if (isTransientMcpContextResolverFailure(input.error)) return 6;
+  if (unwrapRuntimeAdmissionUnavailableError(input.error) !== undefined) {
+    return RUNTIME_ADMISSION_UNAVAILABLE_MAX_RETRY_ATTEMPTS;
+  }
+  return undefined;
+};
+
+export const resolveContextRestoreExhaustedRunFailure = (input: {
+  readonly error: unknown;
+  readonly runtime: Readonly<LocalRuntimeSettings>;
+}): RuntimeExecutionFailure | undefined => {
+  const admissionError = unwrapRuntimeAdmissionUnavailableError(input.error);
+  if (!admissionError) return undefined;
+  return classifiedRunFailure(
+    admissionError,
+    input.runtime.placement.runtimeType,
+  );
+};
 
 const RECOVERABLE_RESTORE_IDENTITY_CODES = new Set([
   "identity_unavailable",
@@ -816,6 +878,7 @@ export const createAgentManagerApplication = (
       shouldSuspend: shouldSuspendContextRestoreFailure,
       maxRetryAttempts: resolveContextRestoreMaxRetryAttempts,
       retryDelayMs: resolveContextRestoreRetryDelayMs,
+      exhaustedRunFailure: resolveContextRestoreExhaustedRunFailure,
     },
     shouldActivateOnRestore: async ({ ref }) =>
       stateBackend.kind === "teamhub"
@@ -870,7 +933,9 @@ export const createAgentManagerApplication = (
   let unsubscribeLocalComputerReady =
     options.runnerGateway?.subscribeLocalComputerReady?.((computerId) => {
       agentManager.wakeDeferredContextRestores(
-        ({ runtime }) => runtime.placement.computerId === computerId,
+        ({ runtime }) =>
+          runtime.placement.computerId === computerId &&
+          isLocalRuntimeExecutionReady(runtime, options.runnerGateway),
       );
     });
   runWakes?.start();
@@ -913,9 +978,21 @@ export const createAgentManagerApplication = (
         admit: async (ref) => {
           const runtime = (await ghostStore.get(ref.agentId))?.runtime;
           if (!runtime || !gateway) return { status: "ineligible" };
-          return isLocalRuntimeExecutionReady(runtime, gateway)
-            ? { status: "eligible", computerId: runtime.placement.computerId }
-            : { status: "offline", computerId: runtime.placement.computerId };
+          if (isLocalRuntimeExecutionReady(runtime, gateway)) {
+            return {
+              status: "eligible",
+              computerId: runtime.placement.computerId,
+            };
+          }
+          return {
+            status: "offline",
+            computerId: runtime.placement.computerId,
+            reason: gateway.isLocalComputerExecutionReady(
+              runtime.placement.computerId,
+            )
+              ? "runtime_unavailable"
+              : "computer_offline",
+          };
         },
         isRecoverableFailure: (error) =>
           isRecoverableContextRestoreFailure({ error }),

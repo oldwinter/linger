@@ -21,10 +21,18 @@ export const RESTART_RESTORE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_RUNTIME_UNAVAILABLE_READY_WAKES = 16;
 const ZERO_DELAY_RUNTIME_UNAVAILABLE_MAX_RETRIES = 8;
 
+export type RestartRestoreParkReason =
+  | "computer_offline"
+  | "runtime_unavailable";
+
 export type RestartRestoreAdmission =
   | { readonly status: "eligible"; readonly computerId?: string }
   | { readonly status: "ineligible" }
-  | { readonly status: "offline"; readonly computerId: string };
+  | {
+      readonly status: "offline";
+      readonly computerId: string;
+      readonly reason?: RestartRestoreParkReason;
+    };
 
 export interface RestartRestoreDeps {
   /** Read-only TeamHub list of recently used Context keys, most recent first. */
@@ -61,7 +69,11 @@ export interface RestartRestoreDeps {
 
 type AttemptOutcome =
   | { readonly status: "restored" | "skipped" | "failed" | "ineligible" }
-  | { readonly status: "offline"; readonly computerId: string };
+  | {
+      readonly status: "offline";
+      readonly computerId: string;
+      readonly reason?: RestartRestoreParkReason;
+    };
 
 type WaitResult = "timeout" | "woken" | "stopped";
 
@@ -103,14 +115,19 @@ export const restoreRecentlyUsedContexts = async (
     skippedCount: 0,
     ineligibleCount: 0,
     offlineCount: 0,
+    runtimeUnavailableCount: 0,
     failedCount: 0,
   };
-  const count = (status: AttemptOutcome["status"]) => {
-    if (status === "restored") counts.restoredCount += 1;
-    else if (status === "failed") counts.failedCount += 1;
-    else if (status === "ineligible") counts.ineligibleCount += 1;
-    else if (status === "offline") counts.offlineCount += 1;
-    else counts.skippedCount += 1;
+  const count = (outcome: AttemptOutcome) => {
+    if (outcome.status === "restored") counts.restoredCount += 1;
+    else if (outcome.status === "failed") counts.failedCount += 1;
+    else if (outcome.status === "ineligible") counts.ineligibleCount += 1;
+    else if (outcome.status === "offline") {
+      counts.offlineCount += 1;
+      if (outcome.reason === "runtime_unavailable") {
+        counts.runtimeUnavailableCount += 1;
+      }
+    } else counts.skippedCount += 1;
   };
   const refs: Readonly<ExecutionContextRef>[] = [];
   for (const key of keys) {
@@ -419,6 +436,10 @@ export const restoreRecentlyUsedContexts = async (
             ineligibleCount: outcomes.filter((o) => o.status === "ineligible")
               .length,
             offlineCount: outcomes.filter((o) => o.status === "offline").length,
+            runtimeUnavailableCount: outcomes.filter(
+              (o) =>
+                o.status === "offline" && o.reason === "runtime_unavailable",
+            ).length,
             failedCount: outcomes.filter((o) => o.status === "failed").length,
             durationMs: performance.now() - deferredStartedAt,
           });
@@ -437,7 +458,7 @@ export const restoreRecentlyUsedContexts = async (
     await Promise.all(
       refs.map(async (ref) => {
         if (stopped || signal.aborted) return;
-        count(settle(ref, await attempt(ref)).status);
+        count(settle(ref, await attempt(ref)));
       }),
     );
   } finally {

@@ -6814,6 +6814,100 @@ describe("Execution Context restart restore", () => {
     expect(fake.received).toEqual([]);
     expect(fake.calls).not.toContain("presence");
   });
+
+  it("never clobbers an active-intended Context back to suspended or wipes deferred recovery when restart restore or presence preparation runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      const releaseIfIdle = vi.fn(async () => true);
+      Object.assign(contextStore, { releaseIfIdle });
+      const ref = roomMetaRef("restart-active-no-clobber");
+      await seedGhost(ghostStore, "agent-1");
+      await contextStore.ensure(ref, "active");
+      let shouldFail = true;
+      const recoverableError = new Error("runtime temporarily unavailable");
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        presencePreparation: { allows: () => true },
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.onActivate = async () => {
+            if (shouldFail) throw recoverableError;
+          };
+          return fake;
+        },
+        restoreRecovery: {
+          isRecoverable: ({ error }) => error === recoverableError,
+          retryDelayMs: 30_000,
+        },
+      });
+
+      // Restore schedules a deferred retry while targetResidency stays active.
+      await harness.manager.restore();
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+
+      const claim = () =>
+        contextStore.get(ref).then((record) => record ?? null);
+      // Both restart_restore and room_presence must skip without clobbering residency or clearing the deferred retry.
+      expect(
+        await harness.manager.restoreContextAfterRestart(
+          ref,
+          claim,
+          () => true,
+        ),
+      ).toEqual({ status: "skipped" });
+      harness.manager.prepareContextForPresence(ref, claim);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+      expect(releaseIfIdle).not.toHaveBeenCalled();
+
+      // The deferred retry must still be intact and recover cleanly on wake.
+      shouldFail = false;
+      expect(harness.manager.wakeDeferredContextRestores(() => true)).toBe(1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await harness.manager.getContextStatus(ref)).toBe("active");
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves active targetResidency when room presence preparation fails on a deferred active Context", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      const releaseIfIdle = vi.fn(async () => true);
+      Object.assign(contextStore, { releaseIfIdle });
+      const ref = roomMetaRef("presence-active-fail-no-suspend");
+      await seedGhost(ghostStore, "agent-1");
+      await contextStore.ensure(ref, "active");
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        presencePreparation: { allows: () => true },
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.startError = new Error("runtime unavailable");
+          return fake;
+        },
+      });
+
+      harness.manager.prepareContextForPresence(ref, () =>
+        contextStore.get(ref).then((record) => record ?? null),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+      expect(releaseIfIdle).not.toHaveBeenCalled();
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Execution Context Room presence preparation", () => {

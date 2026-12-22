@@ -54,6 +54,7 @@ import {
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
   type LocalRuntimeModelDefinition,
+  type LocalRuntimeType,
 } from "./local-computer-management.js";
 import { computerTargetRelease } from "./computer-release.js";
 import { runtimeRegistrationId } from "./local-computer-registry.js";
@@ -198,6 +199,20 @@ export class RunnerConnections {
 
   isLocalComputerExecutionReady(computerId: string): boolean {
     return isServingConnection(this.#connections.get(computerId));
+  }
+
+  isLocalRuntimeExecutionReady(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): boolean {
+    const connection = this.#connections.get(computerId);
+    return (
+      isServingConnection(connection) &&
+      connection.hello.runtimes.includes(runtimeType) &&
+      connection.hello.runtime_diagnostics.some(
+        ({ type, status }) => type === runtimeType && status === "ready",
+      )
+    );
   }
 
   /** Waits while a Computer that is expected to reconnect is not yet execution-ready. */
@@ -818,6 +833,7 @@ export class RunnerConnections {
       });
       connection.pendingDiagnosticsRefreshes =
         (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
+      let becameReady = false;
       try {
         connection.runtimeDiagnosticsRevision = envelope.revision;
         if (envelope.windows_git_bash !== undefined) {
@@ -846,6 +862,27 @@ export class RunnerConnections {
               connection.runnerId,
               envelope.agent_runners,
             );
+        }
+        const previousReadyModelCounts = new Map<LocalRuntimeType, number>();
+        for (const diagnostic of connection.hello.runtime_diagnostics) {
+          if (diagnostic.status === "ready") {
+            previousReadyModelCounts.set(
+              diagnostic.type,
+              diagnosticOfferedModelCount(diagnostic),
+            );
+          }
+        }
+        for (const diagnostic of envelope.runtime_diagnostics) {
+          if (diagnostic.status !== "ready") continue;
+          const previousCount = previousReadyModelCounts.get(diagnostic.type);
+          const nextCount = diagnosticOfferedModelCount(diagnostic);
+          if (
+            previousCount === undefined ||
+            (previousCount === 0 && nextCount > 0)
+          ) {
+            becameReady = true;
+            break;
+          }
         }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
         const addedActiveOperations: RunnerHello["active_operations"] = [];
@@ -888,13 +925,9 @@ export class RunnerConnections {
           }
           connection.hello.agent_runners = [...mergedByKey.values()];
         }
-        const previousRuntimes = connection.hello.runtimes;
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
-        if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
-          this.notifyLocalComputerReady(connection.runnerId);
-        }
         if (connection.postWelcomeDshSyncTimer) {
           // Cancel the barrier timeout synchronously once a valid post-welcome
           // diagnostics frame has been validated and merged, before the first
@@ -976,6 +1009,9 @@ export class RunnerConnections {
           connection.runnerId,
           connection.connectionEpoch,
         );
+        if (becameReady && isServingConnection(connection)) {
+          this.notifyLocalComputerReady(connection.runnerId);
+        }
       }
       return;
     }
@@ -1521,17 +1557,7 @@ export class RunnerConnections {
       throw new LocalComputerPlacementError();
     }
     // A transient new-Run diagnostic must never mask a revoked owner/grant.
-    if (!connection.hello.runtimes.includes(requirement.runtimeType)) {
-      throw new LocalRuntimeAdmissionUnavailableError();
-    }
-    const runtimeDiagnostic = connection.hello.runtime_diagnostics.find(
-      ({ type }) => type === requirement.runtimeType,
-    );
-    if (runtimeDiagnostic?.status === "authentication_required") {
-      throw new LocalRuntimeAuthenticationRequiredError(
-        requirement.runtimeType,
-      );
-    }
+    assertRuntimeDiagnosticReady(connection, requirement.runtimeType);
     const runtimeModels = this.owners
       .preparation()
       .runtimeModelsForComputer(requirement.computerId);
@@ -1808,6 +1834,47 @@ export const isServingConnection = (
   connection: ConnectedRunner | undefined,
 ): connection is ConnectedRunner =>
   connection?.connected === true && connection.operationReconciled;
+
+export const assertRuntimeDiagnosticReady = (
+  connection: ConnectedRunner,
+  runtimeType: LocalRuntimeType,
+): void => {
+  const runtimeDiagnostic = connection.hello.runtime_diagnostics.find(
+    ({ type }) => type === runtimeType,
+  );
+  if (runtimeDiagnostic?.status === "authentication_required") {
+    throw new LocalRuntimeAuthenticationRequiredError(runtimeType);
+  }
+  if (runtimeDiagnostic?.status !== "ready") {
+    const status = runtimeDiagnostic?.status ?? "missing";
+    const diagnosticCode = runtimeDiagnostic?.error?.code;
+    const reason = diagnosticCode ? `, ${diagnosticCode}` : "";
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer runtime "${runtimeType}" is unavailable (status: ${status}${reason})`,
+      {
+        diagnosticStatus: status,
+        ...(diagnosticCode ? { diagnosticCode } : {}),
+      },
+    );
+  }
+  if (!connection.hello.runtimes.includes(runtimeType)) {
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer does not support runtime "${runtimeType}"`,
+      {
+        diagnosticStatus: "unsupported",
+        diagnosticCode: "RUNTIME_UNSUPPORTED",
+      },
+    );
+  }
+};
+
+const diagnosticOfferedModelCount = (
+  diagnostic: RunnerHello["runtime_diagnostics"][number],
+): number => {
+  if (diagnostic.model_catalog_error) return 0;
+  if (diagnostic.models === undefined) return 1;
+  return diagnostic.models.length;
+};
 
 // TeamHub treats a connection observation as fresh for 60s.
 const LAST_SEEN_WRITE_INTERVAL_MS = 20_000;

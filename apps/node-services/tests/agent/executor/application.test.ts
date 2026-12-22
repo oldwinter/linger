@@ -6,8 +6,15 @@ import {
   allowsPresencePreparation,
   createAgentManagerApplication,
   createSessionRevisionTracker,
+  isLocalRuntimeExecutionReady,
+  resolveContextRestoreExhaustedRunFailure,
+  resolveContextRestoreMaxRetryAttempts,
   supportsRoomContextPreparation,
 } from "../../../src/agent/executor/application.js";
+import {
+  LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { createContextViewSessions } from "../../../src/agent/executor/activation.js";
 import { toWireRef } from "../../../src/agent/executor/context-store.js";
 import { ContextExecutor } from "../../../src/agent/executor/context-executor.js";
@@ -93,6 +100,90 @@ describe("Room preparation Runtime eligibility", () => {
     expect(allowsPresencePreparation({ ref: meta, runtime: claude })).toBe(
       false,
     );
+  });
+
+  it("prefers per-runtime readiness over computer-level readiness when available", () => {
+    const antigravity: LocalRuntimeSettings = {
+      ...local,
+      placement: { ...local.placement, runtimeType: "antigravity" },
+    };
+    const isLocalComputerExecutionReady = vi.fn(() => true);
+    const isLocalRuntimeExecutionReadyMock = vi.fn(
+      (_computerId: string, runtimeType: string) => runtimeType === "codex",
+    );
+    const gateway = {
+      isLocalComputerExecutionReady,
+      isLocalRuntimeExecutionReady: isLocalRuntimeExecutionReadyMock,
+    };
+
+    expect(isLocalRuntimeExecutionReady(local, gateway)).toBe(true);
+    expect(isLocalRuntimeExecutionReady(antigravity, gateway)).toBe(false);
+    expect(isLocalRuntimeExecutionReadyMock).toHaveBeenCalledWith(
+      "computer-ready",
+      "codex",
+    );
+    expect(isLocalRuntimeExecutionReadyMock).toHaveBeenCalledWith(
+      "computer-ready",
+      "antigravity",
+    );
+    expect(isLocalComputerExecutionReady).not.toHaveBeenCalled();
+
+    const meta = {
+      kind: "meta",
+      agentId: "agent-1",
+      roomId: "room-1",
+    } as const;
+    expect(
+      allowsPresencePreparation({ ref: meta, runtime: local }, gateway),
+    ).toBe(true);
+    expect(
+      allowsPresencePreparation({ ref: meta, runtime: antigravity }, gateway),
+    ).toBe(false);
+  });
+
+  it("bounds retries and classifies exhausted runs for LocalRuntimeAdmissionUnavailableError without bounding offline waits", () => {
+    const antigravity: LocalRuntimeSettings = {
+      ...local,
+      placement: { ...local.placement, runtimeType: "antigravity" },
+    };
+    const offline = new LocalComputerOfflineError();
+    const unavailable = new LocalRuntimeAdmissionUnavailableError(
+      'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+      {
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      },
+    );
+
+    expect(resolveContextRestoreMaxRetryAttempts({ error: offline })).toBe(
+      undefined,
+    );
+    expect(resolveContextRestoreMaxRetryAttempts({ error: unavailable })).toBe(
+      5,
+    );
+    expect(
+      resolveContextRestoreMaxRetryAttempts({
+        error: new AggregateError([unavailable]),
+      }),
+    ).toBe(5);
+
+    expect(
+      resolveContextRestoreExhaustedRunFailure({
+        error: offline,
+        runtime: antigravity,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveContextRestoreExhaustedRunFailure({
+        error: unavailable,
+        runtime: antigravity,
+      }),
+    ).toEqual({
+      code: "computer_unavailable",
+      runtime_type: "antigravity",
+      detail:
+        "stage=runtime_admission; code=runtime_not_ready; error=LocalRuntimeAdmissionUnavailableError; status=error; reason=RUNTIME_DIAGNOSTIC_FAILED",
+    });
   });
 
   it("tracks session revisions only for Meta Contexts with owner-checked cleanup", () => {
