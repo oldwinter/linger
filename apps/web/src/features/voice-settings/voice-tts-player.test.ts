@@ -605,4 +605,54 @@ describe("voice-tts-player", () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(revokeObjectURL).toHaveBeenCalledTimes(1);
   });
+
+  it("does not call global speechSynthesis.cancel() in stop() when idle or after system speech has already finished", async () => {
+    const cancel = vi.fn();
+    vi.stubGlobal("speechSynthesis", {
+      cancel,
+      getVoices: () => [
+        {
+          lang: "en-US",
+          localService: true,
+          name: "Samantha",
+          voiceURI: "Samantha",
+        },
+      ],
+      speak: vi.fn((utterance: { onend?: () => void }) => {
+        queueMicrotask(() => utterance.onend?.());
+      }),
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class FakeUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: unknown = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    const player = createVoiceTtsPlayer();
+    // Stopping before ever speaking must never cancel a competing speaker.
+    player.stop();
+    expect(cancel).not.toHaveBeenCalled();
+
+    await player.play({
+      engine: "system",
+      speed: 1,
+      text: "Dictation reply finishes naturally.",
+      volume: 100,
+    });
+    const cancelCountAfterFinish = cancel.mock.calls.length;
+
+    // Stopping after natural finish must not cancel a competing manual read-aloud.
+    player.stop();
+    expect(cancel.mock.calls.length).toBe(cancelCountAfterFinish);
+  });
 });

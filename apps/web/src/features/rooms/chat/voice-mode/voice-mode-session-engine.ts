@@ -6,8 +6,10 @@ import type { TeamHubMessagePage } from "@/features/teamhub/teamhub-types";
 import type { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import {
+  getReadAloudSnapshot,
   registerReadAloudExclusiveAudioHandler,
   stopReadAloud,
+  subscribeReadAloud,
 } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
 import {
@@ -156,6 +158,8 @@ export function runVoiceModeSession({
   let stopReplyWatcher: (() => void) | undefined;
   let systemTtsSeq = 0;
   let systemTtsMicPaused = false;
+  let manualReadAloudMicPaused = false;
+  let micMutedForSpeech = false;
   let systemTtsResumeTimer: ReturnType<typeof setTimeout> | undefined;
   let systemTtsPlayer:
     | ReturnType<
@@ -168,24 +172,34 @@ export function runVoiceModeSession({
       systemTtsResumeTimer = undefined;
     }
   };
+  const syncDictationSpeechMicMute = () => {
+    const shouldMuteForSpeech =
+      mode === "dictation" && (systemTtsMicPaused || manualReadAloudMicPaused);
+    if (shouldMuteForSpeech) {
+      clearSystemTtsResumeTimer();
+      if (!muted?.() && !micMutedForSpeech) {
+        micMutedForSpeech = true;
+        void controller.setMuted(true).catch(() => undefined);
+      }
+      return;
+    }
+    if (!micMutedForSpeech) return;
+    micMutedForSpeech = false;
+    if (entered() && !muted?.()) {
+      void controller.setMuted(false).catch(() => undefined);
+    }
+  };
   const releaseSystemTtsMic = () => {
     clearSystemTtsResumeTimer();
     if (!systemTtsMicPaused) return;
     systemTtsMicPaused = false;
-    if (entered() && !muted?.()) {
-      void controller.setMuted(false).catch(() => undefined);
-    }
+    syncDictationSpeechMicMute();
   };
   const cancelSystemReplySpeech = () => {
     systemTtsSeq += 1;
     systemTtsPlayer?.stop();
     releaseSystemTtsMic();
   };
-  const unregisterReadAloudExclusiveAudio =
-    registerReadAloudExclusiveAudioHandler(() => {
-      cancelSystemReplySpeech();
-      dictationConnection?.cancelReplySpeech?.("read_aloud");
-    });
   const speakSystemReply = (reply: {
     readonly text: string;
     readonly voice?: string;
@@ -203,8 +217,9 @@ export function runVoiceModeSession({
         // Browser speechSynthesis plays via OS audio outside Chromium's WebRTC
         // AEC graph. Temporarily mute the microphone while System speech speaks
         // so loudspeaker output is never re-transcribed as user speech.
-        if (!muted?.() && !systemTtsMicPaused) {
-          systemTtsMicPaused = true;
+        systemTtsMicPaused = true;
+        if (!muted?.() && !micMutedForSpeech) {
+          micMutedForSpeech = true;
           await controller.setMuted(true).catch(() => undefined);
         }
         if (seq !== systemTtsSeq || !entered() || soundOff()) {
@@ -434,6 +449,25 @@ export function runVoiceModeSession({
     prepareSend: (turn) => prepare(turn.text, turn.id, turn.continuationOf),
   });
   setController(controller);
+  // Hold dictation microphone mute across the entire handoff into manual
+  // single-reply read-aloud so loudspeaker output is never re-transcribed, and
+  // restore listening safely once manual read-aloud finishes or stops.
+  const unregisterReadAloudExclusiveAudio =
+    registerReadAloudExclusiveAudioHandler(() => {
+      if (mode === "dictation" && entered()) {
+        manualReadAloudMicPaused = true;
+        syncDictationSpeechMicMute();
+      }
+      cancelSystemReplySpeech();
+      dictationConnection?.cancelReplySpeech?.("read_aloud");
+    });
+  const unsubscribeReadAloud = subscribeReadAloud(() => {
+    const active = getReadAloudSnapshot().status !== "idle";
+    const nextMuted = mode === "dictation" && entered() && active;
+    if (nextMuted === manualReadAloudMicPaused) return;
+    manualReadAloudMicPaused = nextMuted;
+    syncDictationSpeechMicMute();
+  });
   const unsubscribe = controller.subscribe((next) => {
     onState(next);
     if (entered()) binding(roomId)?.onChange(present(next));
@@ -447,6 +481,8 @@ export function runVoiceModeSession({
   void controller.start();
   return () => {
     unregisterReadAloudExclusiveAudio();
+    unsubscribeReadAloud();
+    manualReadAloudMicPaused = false;
     stopReplyWatcher?.();
     stopReplyWatcher = undefined;
     cancelSystemReplySpeech();

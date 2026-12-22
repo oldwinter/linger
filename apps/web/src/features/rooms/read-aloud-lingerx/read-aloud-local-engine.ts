@@ -1,6 +1,9 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  localComputersQueryKey,
+  localComputersQueryOptions,
+} from "@/features/local-computer/local-computer-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -12,7 +15,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import {
   DEFAULT_VOICE_SETTINGS,
+  localTtsQueryKey,
   resolveSpeechComputer,
+  voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
 } from "@/features/voice-settings/voice-settings-queries";
 import { resolveSelectedTtsModel } from "@/features/voice-settings/voice-tts-copy";
@@ -95,6 +100,26 @@ function raceWithAbort<T>(
   });
 }
 
+async function fetchWithLocalAbort<T>(
+  queryClient: QueryClient | undefined,
+  queryKey: readonly unknown[],
+  runFetch: () => Promise<T>,
+  localSignal: AbortSignal,
+): Promise<T | undefined> {
+  if (localSignal.aborted) return undefined;
+  const onAbort = () => {
+    if (queryClient) {
+      void queryClient.cancelQueries({ exact: true, queryKey });
+    }
+  };
+  localSignal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await raceWithAbort(runFetch(), localSignal);
+  } finally {
+    localSignal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function readDesktopComputerId(
   signal: AbortSignal,
 ): Promise<string | undefined> {
@@ -161,51 +186,72 @@ function resolveLocalVoiceForLanguage(
 /**
  * Resolves whether an online read-aloud session should use a ready local TTS
  * model or degrade to system speech, honoring TanStack Query invalidation via
- * `fetchQuery` and propagating normalized `tts_volume` (preserving `0` mute)
- * across every path.
+ * `fetchQuery`, propagating normalized `tts_volume` (preserving `0` mute), and
+ * re-checking online state / aborting hanging queries before and during each
+ * resolution step so offline transitions never stall in `loading`.
  */
 export async function resolveOnlineReadAloudEngine(options: {
   readonly client: TeamHubClient;
   readonly fallbackVolume: number;
+  readonly isOffline: () => boolean;
   readonly isTokenCurrent: () => boolean;
   readonly language: SpeechLanguage;
+  readonly localSignal: AbortSignal;
   readonly queryClient?: QueryClient;
-  readonly signal: AbortSignal;
+  readonly sessionSignal: AbortSignal;
   readonly tenantId: string;
 }): Promise<LocalEngineResolution> {
   const {
     client,
     fallbackVolume,
+    isOffline,
     isTokenCurrent,
     language,
+    localSignal,
     queryClient,
-    signal,
+    sessionSignal,
     tenantId,
   } = options;
 
   let settings: TeamHubVoiceSettings = DEFAULT_VOICE_SETTINGS;
   let volume = fallbackVolume;
-  try {
-    const loaded = await raceWithAbort(
-      queryClient
-        ? queryClient.fetchQuery(voiceSettingsQueryOptions(client, tenantId))
-        : teamHubData(
-            client.api.GET("/v0/tenants/{tenantId}/voice-settings", {
-              params: { path: { tenantId } },
-              signal,
-            }),
-          ),
-      signal,
-    );
-    if (signal.aborted || !isTokenCurrent()) {
+
+  const checkBoundary = (): LocalEngineResolution | null => {
+    if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
+    if (localSignal.aborted || isOffline()) {
+      return { fallbackFromLocal: true, kind: "system", volume };
+    }
+    return null;
+  };
+
+  const beforeSettings = checkBoundary();
+  if (beforeSettings) return beforeSettings;
+
+  try {
+    const loaded = await fetchWithLocalAbort(
+      queryClient,
+      voiceSettingsQueryKey(tenantId),
+      () =>
+        queryClient
+          ? queryClient.fetchQuery(voiceSettingsQueryOptions(client, tenantId))
+          : teamHubData(
+              client.api.GET("/v0/tenants/{tenantId}/voice-settings", {
+                params: { path: { tenantId } },
+                signal: localSignal,
+              }),
+            ),
+      localSignal,
+    );
     if (loaded) {
       settings = loaded;
       volume = normalizeVoiceSettingsVolume(loaded.tts_volume);
     }
+    const afterSettings = checkBoundary();
+    if (afterSettings) return afterSettings;
   } catch {
-    if (signal.aborted || !isTokenCurrent()) {
+    if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
     return { fallbackFromLocal: true, kind: "system", volume };
@@ -215,29 +261,30 @@ export async function resolveOnlineReadAloudEngine(options: {
     return { fallbackFromLocal: false, kind: "system", volume };
   }
 
-  const desktopComputerId = await readDesktopComputerId(signal);
-  if (signal.aborted || !isTokenCurrent()) {
-    return { kind: "aborted" };
-  }
+  const desktopComputerId = await readDesktopComputerId(localSignal);
+  const afterDesktop = checkBoundary();
+  if (afterDesktop) return afterDesktop;
 
   let computersPage: TeamHubLocalComputerPage | undefined;
   try {
-    computersPage = await raceWithAbort(
-      queryClient
-        ? queryClient.fetchQuery(localComputersQueryOptions(client, tenantId))
-        : client.listTenantLocalComputers(tenantId),
-      signal,
+    computersPage = await fetchWithLocalAbort(
+      queryClient,
+      localComputersQueryKey(tenantId),
+      () =>
+        queryClient
+          ? queryClient.fetchQuery(localComputersQueryOptions(client, tenantId))
+          : client.listTenantLocalComputers(tenantId),
+      localSignal,
     );
   } catch {
-    if (signal.aborted || !isTokenCurrent()) {
+    if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
     return { fallbackFromLocal: true, kind: "system", volume };
   }
 
-  if (signal.aborted || !isTokenCurrent()) {
-    return { kind: "aborted" };
-  }
+  const afterComputers = checkBoundary();
+  if (afterComputers) return afterComputers;
 
   const computer = resolveSpeechComputer({
     computers: computersPage?.items ?? [],
@@ -251,34 +298,36 @@ export async function resolveOnlineReadAloudEngine(options: {
 
   let ttsView: TeamHubLocalTtsView | undefined;
   try {
-    ttsView = await raceWithAbort(
-      queryClient
-        ? queryClient.fetchQuery(
-            localTtsQueryOptions(client, tenantId, computer.computer_id),
-          )
-        : teamHubData(
-            client.api.GET(
-              "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
-              {
-                params: {
-                  path: { computerId: computer.computer_id, tenantId },
+    ttsView = await fetchWithLocalAbort(
+      queryClient,
+      localTtsQueryKey(tenantId, computer.computer_id),
+      () =>
+        queryClient
+          ? queryClient.fetchQuery(
+              localTtsQueryOptions(client, tenantId, computer.computer_id),
+            )
+          : teamHubData(
+              client.api.GET(
+                "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+                {
+                  params: {
+                    path: { computerId: computer.computer_id, tenantId },
+                  },
+                  signal: localSignal,
                 },
-                signal,
-              },
+              ),
             ),
-          ),
-      signal,
+      localSignal,
     );
   } catch {
-    if (signal.aborted || !isTokenCurrent()) {
+    if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
     return { fallbackFromLocal: true, kind: "system", volume };
   }
 
-  if (signal.aborted || !isTokenCurrent()) {
-    return { kind: "aborted" };
-  }
+  const afterModels = checkBoundary();
+  if (afterModels) return afterModels;
 
   if (!ttsView?.available || !Array.isArray(ttsView.models)) {
     return { fallbackFromLocal: true, kind: "system", volume };

@@ -1,6 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
+import {
+  pauseLoadedBotFmForExclusiveAudio,
+  subscribeBotFmClaimedExclusiveAudio,
+} from "@/features/bot-fm/exclusive-audio-bus";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import {
@@ -93,6 +97,14 @@ function ensureRateSubscription(): void {
     emitChange();
   });
 }
+
+// Stop active manual read-aloud synchronously whenever Bot FM or World Radio
+// starts or reclaims exclusive audio focus so both never overlap.
+subscribeBotFmClaimedExclusiveAudio(() => {
+  if (snapshot.status !== "idle") {
+    stopReadAloud();
+  }
+});
 
 function emitChange(): void {
   for (const listener of listeners) {
@@ -347,6 +359,7 @@ export function beginReadAloudSession(target: {
   const previousDriver = activeDriver;
   activeDriver = null;
   previousDriver?.stop();
+  pauseLoadedBotFmForExclusiveAudio();
   notifyExclusiveAudioClaimHandlers();
 
   const currentRate = readReadAloudRate();
@@ -416,6 +429,9 @@ export function setReadAloudInlineBarVisible(
 
 export function finishReadAloudSession(token: number): void {
   if (token !== sessionToken) return;
+  // Advance sessionToken on natural completion too so any late async callback
+  // bound to the finished token immediately observes it as stale.
+  sessionToken += 1;
   activeDriver = null;
   detachPageUnloadGuard();
   if (snapshot.status === "idle") return;

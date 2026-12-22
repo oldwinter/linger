@@ -18,7 +18,7 @@ const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const THEMATIC_BREAK = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
 const REFERENCE_LINK_DEF = /^\s{0,3}\[[^\]]+\]:\s+\S+/;
 const INDENTED_CODE_LINE = /^(?: {4}|\t| {0,3}\t)/;
-const INDENTED_LIST_LINE = /^(?: {4}|\t)\s*(?:[-*+]|\d+[.)])\s+/;
+const LIST_ITEM_MARKER = /^( {0,3}(?:[-*+]|\d{1,9}[.)]))( {1,4}|\t|$)/;
 const CITATION_MARKER = /\uE200cite\uE202[^\uE200\uE201]*\uE201/gu;
 const CJK_IDEOGRAPH = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/gu;
 const ASCII_LATIN = /[A-Za-z]/gu;
@@ -88,6 +88,7 @@ type ParsedSegment = CodeBlockSegment | TableSegment | TextSegment;
 interface OpenFence {
   readonly char: "`" | "~";
   readonly length: number;
+  readonly minContentIndent: number;
   readonly quoteDepth: number;
 }
 
@@ -304,12 +305,64 @@ function isClosingFence(line: string, fence: OpenFence): boolean {
   return marker[0] === fence.char && marker.length >= fence.length;
 }
 
+function leadingIndentWidth(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") width += 1;
+    else if (ch === "\t") width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+function stripLeadingIndent(line: string, maxColumns: number): string {
+  if (maxColumns <= 0) return line;
+  let width = 0;
+  let i = 0;
+  while (i < line.length && width < maxColumns) {
+    const ch = line[i];
+    if (ch === " ") {
+      width += 1;
+      i += 1;
+    } else if (ch === "\t") {
+      const step = 4 - (width % 4);
+      if (width + step > maxColumns) break;
+      width += step;
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(i);
+}
+
+function stripListItemMarker(line: string): {
+  readonly contentIndent: number;
+  readonly matched: boolean;
+  readonly rest: string;
+} {
+  const match = LIST_ITEM_MARKER.exec(line);
+  if (!match) {
+    return { contentIndent: 0, matched: false, rest: line };
+  }
+  const markerPart = match[1]!;
+  const sepPart = match[2] ?? "";
+  const rest = line.slice(match[0].length);
+  const contentIndent =
+    leadingIndentWidth(markerPart) +
+    markerPart.trimStart().length +
+    (sepPart === "\t" ? 4 : Math.max(1, sepPart.length));
+  return { contentIndent, matched: true, rest };
+}
+
 function parseMarkdownSegments(markdown: string): ParsedSegment[] {
   const source = markdown.split(/\r?\n/);
   const segments: ParsedSegment[] = [];
   let fence: OpenFence | null = null;
   let inIndentedCode = false;
   let canStartIndentedCode = true;
+  let listContentIndent = 0;
 
   for (let index = 0; index < source.length; index += 1) {
     const line = source[index]!;
@@ -321,13 +374,32 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
         fence = null;
         inIndentedCode = false;
         canStartIndentedCode = true;
+        listContentIndent = 0;
       } else {
-        if (isClosingFence(stripped.rest, fence)) {
+        const afterListIndent =
+          fence.minContentIndent > 0
+            ? stripLeadingIndent(stripped.rest, fence.minContentIndent)
+            : stripped.rest;
+        if (isClosingFence(afterListIndent, fence)) {
           fence = null;
           inIndentedCode = false;
           canStartIndentedCode = true;
+          continue;
         }
-        continue;
+        // In CommonMark, a non-blank line at shallower indent than a list
+        // container exits the list item (and any unclosed fence inside it).
+        if (
+          fence.minContentIndent > 0 &&
+          stripped.rest.trim().length > 0 &&
+          leadingIndentWidth(stripped.rest) < fence.minContentIndent
+        ) {
+          fence = null;
+          inIndentedCode = false;
+          canStartIndentedCode = true;
+          listContentIndent = 0;
+        } else {
+          continue;
+        }
       }
     }
 
@@ -340,11 +412,28 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
       continue;
     }
 
+    // Handle active list-item continuation indentation before top-level
+    // indented code checks so indented fences and nested lists inside a list
+    // container follow CommonMark container semantics.
+    let containerText = rest;
+    let currentListIndent = listContentIndent;
     if (
-      INDENTED_CODE_LINE.test(rest) &&
-      (inIndentedCode ||
-        (canStartIndentedCode && !INDENTED_LIST_LINE.test(rest)))
+      !inIndentedCode &&
+      listContentIndent > 0 &&
+      leadingIndentWidth(rest) >= listContentIndent
     ) {
+      containerText = stripLeadingIndent(rest, listContentIndent);
+    } else if (!INDENTED_CODE_LINE.test(rest)) {
+      currentListIndent = 0;
+    }
+
+    // Inside a non-list context, any >=4-space/tab indented block after a
+    // block boundary is an indented code block even if its text starts with
+    // `- `, `* `, or `1. `.
+    const isIndentedCodeCandidate =
+      inIndentedCode ||
+      (canStartIndentedCode && INDENTED_CODE_LINE.test(containerText));
+    if (isIndentedCodeCandidate && INDENTED_CODE_LINE.test(containerText)) {
       if (!inIndentedCode) {
         inIndentedCode = true;
         segments.push({ kind: "code_block" });
@@ -353,19 +442,45 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
     }
     inIndentedCode = false;
 
-    const opened = matchOpeningFence(rest);
+    const opened = matchOpeningFence(containerText);
     if (opened) {
       fence = {
         char: opened.char,
         length: opened.length,
+        minContentIndent: currentListIndent,
         quoteDepth,
       };
       canStartIndentedCode = true;
+      listContentIndent = currentListIndent;
       segments.push({ kind: "code_block" });
       continue;
     }
 
-    if (REFERENCE_LINK_DEF.test(rest)) {
+    // Unwrap list item marker(s) (e.g. `- ~~~js` or `1. ```ts`) and check for
+    // an immediate fenced code block inside the list item.
+    const listItem = stripListItemMarker(containerText);
+    if (listItem.matched) {
+      const nextListIndent = currentListIndent + listItem.contentIndent;
+      const openedInList = matchOpeningFence(listItem.rest);
+      if (openedInList) {
+        fence = {
+          char: openedInList.char,
+          length: openedInList.length,
+          minContentIndent: nextListIndent,
+          quoteDepth,
+        };
+        listContentIndent = nextListIndent;
+        canStartIndentedCode = true;
+        segments.push({ kind: "code_block" });
+        continue;
+      }
+      listContentIndent = nextListIndent;
+      containerText = listItem.rest;
+    } else {
+      listContentIndent = currentListIndent;
+    }
+
+    if (REFERENCE_LINK_DEF.test(containerText)) {
       canStartIndentedCode = true;
       continue;
     }
@@ -375,12 +490,12 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
         ? stripBlockquotePrefix(source[index + 1]!)
         : null;
     if (
-      rest.includes("|") &&
+      containerText.includes("|") &&
       nextStripped !== null &&
       nextStripped.depth === quoteDepth &&
       TABLE_DELIMITER.test(nextStripped.rest)
     ) {
-      const headerCells = parseTableRowCells(rest);
+      const headerCells = parseTableRowCells(containerText);
       index += 1; // Skip delimiter row.
       const bodyRows: string[][] = [];
       while (index + 1 < source.length) {
@@ -406,22 +521,20 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
       continue;
     }
 
-    if (rest.includes("|") && TABLE_DELIMITER.test(rest)) {
+    if (containerText.includes("|") && TABLE_DELIMITER.test(containerText)) {
       canStartIndentedCode = true;
       continue;
     }
 
-    if (THEMATIC_BREAK.test(rest)) {
+    if (THEMATIC_BREAK.test(containerText)) {
       canStartIndentedCode = true;
       continue;
     }
 
-    const isHeading = /^ {0,3}#{1,6}(?:\s+|$)/.test(rest);
-    const strippedBlockPrefix = rest
+    const isHeading = /^ {0,3}#{1,6}(?:\s+|$)/.test(containerText);
+    const strippedBlockPrefix = containerText
       .replace(/^ {0,3}(?:#{1,6}(?:\s+|$)|#{2,6}(?=[^\s#]))/, "")
       .replace(/\s+#+\s*$/, "")
-      .replace(/^(\s*)[-*+]\s+/, "$1")
-      .replace(/^(\s*)\d+[.)]\s+/, "$1")
       .replace(/^(\s*)\[[ xX]\](?:\s+|$)/, "$1");
 
     const plain = cleanInlineMarkdown(strippedBlockPrefix).trim();
@@ -491,16 +604,102 @@ function stripBareUrl(raw: string): string {
 }
 
 /**
- * Linear-time (O(n)) Markdown link and image stripper supporting nested image
- * links (`[![alt](img)](url)`) and balanced parentheses inside URLs
- * (`[text](https://example.com/a_(b))`) with zero regex backtracking risk.
+ * Linear-time (O(n)) CommonMark inline code-span protector. Replaces matched
+ * backtick runs with sentinel placeholders before link/emphasis parsing so
+ * links whose labels contain code (e.g. `` [`code`](rel/path) ``) strip the
+ * link destination cleanly while keeping code text verbatim.
  */
-function stripMarkdownLinksAndImages(input: string): string {
+function protectInlineCodeSpans(text: string): {
+  readonly codeSpans: string[];
+  readonly masked: string;
+} {
+  if (!text.includes("`")) {
+    return { codeSpans: [], masked: text };
+  }
+  const n = text.length;
+  const codeSpans: string[] = [];
+  const unmatchedLengths = new Set<number>();
+  let masked = "";
+  let i = 0;
+
+  while (i < n) {
+    if (text[i] !== "`") {
+      masked += text[i]!;
+      i += 1;
+      continue;
+    }
+    let openEnd = i;
+    while (openEnd < n && text[openEnd] === "`") {
+      openEnd += 1;
+    }
+    const tickLen = openEnd - i;
+
+    if (unmatchedLengths.has(tickLen)) {
+      masked += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+
+    let cursor = openEnd;
+    let foundStart = -1;
+    while (cursor < n) {
+      if (text[cursor] !== "`") {
+        cursor += 1;
+        continue;
+      }
+      let runEnd = cursor;
+      while (runEnd < n && text[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - cursor === tickLen) {
+        foundStart = cursor;
+        break;
+      }
+      cursor = runEnd;
+    }
+
+    if (foundStart === -1) {
+      unmatchedLengths.add(tickLen);
+      masked += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+
+    let inner = text.slice(openEnd, foundStart);
+    if (
+      inner.length >= 2 &&
+      inner.startsWith(" ") &&
+      inner.endsWith(" ") &&
+      /[^ ]/.test(inner)
+    ) {
+      inner = inner.slice(1, -1);
+    }
+    const id = codeSpans.push(inner) - 1;
+    masked += `\uE010${id}\uE011`;
+    i = foundStart + tickLen;
+  }
+
+  return { codeSpans, masked };
+}
+
+/**
+ * Strictly O(n) iterative Markdown link and image stripper using precomputed
+ * match tables and an explicit frame stack (zero regex backtracking and zero
+ * call-stack overflow risk). Supports nested image links (`[![alt](img)](url)`),
+ * inline code inside link labels, angle-bracketed destinations, and balanced
+ * parentheses inside URLs (`[text](https://example.com/a_(b))`).
+ */
+function stripMarkdownLinksAndImages(
+  input: string,
+  restoreCode: (value: string) => string,
+): string {
   const n = input.length;
   if (!input.includes("[")) return input;
 
   const bracketClose = new Int32Array(n).fill(-1);
   const parenClose = new Int32Array(n).fill(-1);
+  const nextGt = new Int32Array(n).fill(-1);
+  const nextRparen = new Int32Array(n).fill(-1);
   const bracketStack: number[] = [];
   const parenStack: number[] = [];
 
@@ -521,16 +720,22 @@ function stripMarkdownLinksAndImages(input: string): string {
     }
   }
 
+  let lastGt = -1;
+  let lastRparen = -1;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    if (input[i] === ">") lastGt = i;
+    if (input[i] === ")") lastRparen = i;
+    nextGt[i] = lastGt;
+    nextRparen[i] = lastRparen;
+  }
+
   const findDestinationEnd = (openParen: number, limit: number): number => {
-    if (openParen + 1 < limit && input[openParen + 1] === "<") {
-      const closeAngle = input.indexOf(">", openParen + 2);
+    if (openParen + 2 < limit && input[openParen + 1] === "<") {
+      const closeAngle = nextGt[openParen + 2]!;
       if (closeAngle !== -1 && closeAngle + 1 < limit) {
-        let cursor = closeAngle + 1;
-        while (cursor < limit && input[cursor] !== ")") {
-          cursor += 1;
-        }
-        if (cursor < limit && input[cursor] === ")") {
-          return cursor;
+        const closeParen = nextRparen[closeAngle + 1]!;
+        if (closeParen !== -1 && closeParen < limit) {
+          return closeParen;
         }
       }
     }
@@ -538,77 +743,118 @@ function stripMarkdownLinksAndImages(input: string): string {
     return matched !== -1 && matched < limit ? matched : -1;
   };
 
-  const renderRange = (start: number, end: number): string => {
-    let out = "";
-    let i = start;
-    while (i < end) {
-      const isImage = input[i] === "!" && i + 1 < end && input[i + 1] === "[";
-      const openBracket = isImage ? i + 1 : input[i] === "[" ? i : -1;
-      if (openBracket !== -1) {
-        const closeBracket = bracketClose[openBracket]!;
-        if (closeBracket !== -1 && closeBracket < end) {
-          const after = closeBracket + 1;
-          if (after < end && input[after] === "(") {
-            const closeParen = findDestinationEnd(after, end);
-            if (closeParen !== -1) {
-              const label = renderRange(openBracket + 1, closeBracket);
-              out += isImage ? cleanImageAlt(label) : label;
-              i = closeParen + 1;
-              continue;
-            }
-          } else if (after < end && input[after] === "[") {
-            const closeRef = bracketClose[after]!;
-            if (closeRef !== -1 && closeRef < end) {
-              const label = renderRange(openBracket + 1, closeBracket);
-              out += isImage ? cleanImageAlt(label) : label;
-              i = closeRef + 1;
-              continue;
-            }
+  interface RenderFrame {
+    readonly end: number;
+    i: number;
+    readonly isImage: boolean;
+    out: string;
+  }
+
+  const frames: RenderFrame[] = [{ end: n, i: 0, isImage: false, out: "" }];
+
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1]!;
+    if (frame.i >= frame.end) {
+      frames.pop();
+      const finished = frame.isImage
+        ? cleanImageAlt(restoreCode(frame.out))
+        : frame.out;
+      if (frames.length === 0) {
+        return finished;
+      }
+      frames[frames.length - 1]!.out += finished;
+      continue;
+    }
+
+    const i = frame.i;
+    const isImage =
+      input[i] === "!" && i + 1 < frame.end && input[i + 1] === "[";
+    const openBracket = isImage ? i + 1 : input[i] === "[" ? i : -1;
+    if (openBracket !== -1) {
+      const closeBracket = bracketClose[openBracket]!;
+      if (closeBracket !== -1 && closeBracket < frame.end) {
+        const after = closeBracket + 1;
+        if (after < frame.end && input[after] === "(") {
+          const closeParen = findDestinationEnd(after, frame.end);
+          if (closeParen !== -1) {
+            frame.i = closeParen + 1;
+            frames.push({
+              end: closeBracket,
+              i: openBracket + 1,
+              isImage,
+              out: "",
+            });
+            continue;
+          }
+        } else if (after < frame.end && input[after] === "[") {
+          const closeRef = bracketClose[after]!;
+          if (closeRef !== -1 && closeRef < frame.end) {
+            frame.i = closeRef + 1;
+            frames.push({
+              end: closeBracket,
+              i: openBracket + 1,
+              isImage,
+              out: "",
+            });
+            continue;
           }
         }
       }
-      out += input[i]!;
-      i += 1;
     }
-    return out;
-  };
+    frame.out += input[i]!;
+    frame.i += 1;
+  }
 
-  return renderRange(0, n);
+  return "";
 }
 
 function cleanInlineMarkdown(text: string): string {
-  // Split around inline code spans so backtick contents stay verbatim without
-  // backtick characters while surrounding prose loses Markdown decorators.
-  return text
-    .split(/(`+)([^`]+?)\1/)
-    .map((part, index) => {
-      if (index % 3 === 1) return "";
-      if (index % 3 === 2) return part;
-      const escaped: string[] = [];
-      let next = part.replace(
-        /\\([!-/:-@[-`{-~])/g,
-        (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
-      );
-
-      // Links and images (including nested image links and URLs with parens).
-      next = stripMarkdownLinksAndImages(next)
-        // Autolinks, HTML tags, and bare URLs: discard raw URL/tag noise.
-        .replace(/<(?:https?|mailto):[^>\s]+>/gi, " ")
-        .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, " ")
-        .replace(BARE_URL_RE, stripBareUrl);
-
-      next = next
-        .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
-        .replace(/\*(\S(?:.*?\S)?)\*/g, "$1")
-        .replace(
-          /(^|[^\p{L}\p{N}_])(___|__|_)(\S(?:.*?\S)?)\2(?![\p{L}\p{N}_])/gu,
-          "$1$3",
+  // 1. Protect inline code spans first so links wrapping code (e.g.
+  //    `[`code`](rel/path)`) parse as complete Markdown links while code text
+  //    remains verbatim without backticks or emphasis corruption.
+  const { codeSpans, masked } = protectInlineCodeSpans(text);
+  const restoreCode = (value: string) =>
+    codeSpans.length > 0
+      ? value.replace(
+          /\uE010(\d+)\uE011/g,
+          (_, at: string) => codeSpans[Number(at)]!,
         )
-        .replace(/\uE000(\d+)\uE001/g, (_, at: string) => escaped[Number(at)]!);
+      : value;
 
-      return next;
-    })
-    .join("")
+  // 2. Protect backslash-escaped ASCII punctuation outside code spans.
+  const escaped: string[] = [];
+  let next = masked.replace(
+    /\\([!-/:-@[-`{-~])/g,
+    (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
+  );
+
+  // 3. Strip links and images (including nested image links, code-in-link
+  //    labels, and URLs containing balanced parentheses).
+  next = stripMarkdownLinksAndImages(next, restoreCode)
+    // Autolinks, HTML tags, and bare URLs: discard raw URL/tag noise.
+    .replace(/<(?:https?|mailto):[^>\s]+>/gi, " ")
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, " ")
+    .replace(BARE_URL_RE, stripBareUrl);
+
+  // 4. Strip emphasis / strikethrough markers outside protected spans.
+  next = next
+    .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(/\*(\S(?:.*?\S)?)\*/g, "$1")
+    .replace(
+      /(^|[^\p{L}\p{N}_])(___|__|_)(\S(?:.*?\S)?)\2(?![\p{L}\p{N}_])/gu,
+      "$1$3",
+    );
+
+  // 5. Restore escaped characters and verbatim inline code text.
+  if (escaped.length > 0) {
+    next = next.replace(
+      /\uE000(\d+)\uE001/g,
+      (_, at: string) => escaped[Number(at)]!,
+    );
+  }
+  next = restoreCode(next);
+
+  return next
     .replace(/\s+/gu, " ")
     .replace(/\s+([\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f])/gu, "$1");
 }

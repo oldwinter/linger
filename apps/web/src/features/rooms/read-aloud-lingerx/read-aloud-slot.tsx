@@ -56,7 +56,7 @@ export function resolveReadableAssistantText({
     return openingGreeting.trim().length > 0 ? openingGreeting : "";
   }
 
-  if (Array.isArray(message.segments) && message.segments.length > 0) {
+  if (Array.isArray(message.segments)) {
     const safeSegments = message.segments.filter(Boolean);
     const blocks = messageBodyBlocks(safeSegments);
     const textParts: string[] = [];

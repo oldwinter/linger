@@ -46,6 +46,7 @@ import {
 import {
   beginReadAloudSession,
   getReadAloudSnapshot,
+  isReadAloudTokenCurrent,
   pauseReadAloud,
   registerReadAloudExclusiveAudioHandler,
   resetReadAloudStoreForTest,
@@ -1602,7 +1603,7 @@ describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", ()
         readAloudMessages.unavailableToast.source,
       );
 
-      // 2. Empty getVoices() list -> conservatively speak via utterance.lang only.
+      // 2. Empty getVoices() list -> strictly refuse to call speak() and show toast (P1-A).
       clearToasts();
       const emptyVoiceSpeech = installFakeSpeechSynthesis([]);
       const tokenEmpty = beginReadAloudSession({
@@ -1611,19 +1612,68 @@ describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", ()
         roomId: "room-a",
         tenantId: "tenant-a",
       });
-      const runEmpty = runReadAloudSession(tokenEmpty, {
+      await runReadAloudSession(tokenEmpty, {
         client,
         messageId: "msg-empty-voices",
         queryClient: new QueryClient(),
-        rawText: "Conservative fallback with empty voice list.",
+        rawText: "Must not speak when no localService=true voice exists.",
         roomId: "room-a",
         tenantId: "tenant-a",
       });
-      await waitFor(() => expect(emptyVoiceSpeech.spoken).toHaveLength(1));
-      expect(emptyVoiceSpeech.spoken[0]!.voice).toBeNull();
-      expect(emptyVoiceSpeech.spoken[0]!.lang).toBe("en-US");
-      emptyVoiceSpeech.spoken[0]!.onend?.();
-      await runEmpty;
+      expect(emptyVoiceSpeech.speak).not.toHaveBeenCalled();
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot()[0]?.message).toBe(
+        readAloudMessages.unavailableToast.source,
+      );
+
+      // 2b. Assigning utterance.voice throws -> strictly refuse to call speak() and show toast (P1-A).
+      clearToasts();
+      const throwingVoiceSpeech = installFakeSpeechSynthesis([
+        makeFakeVoice({
+          lang: "en-US",
+          localService: true,
+          name: "Samantha",
+        }),
+      ]);
+      vi.stubGlobal(
+        "SpeechSynthesisUtterance",
+        class ThrowingVoiceUtterance {
+          lang = "";
+          onend: (() => void) | null = null;
+          onerror: ((event: { error?: string }) => void) | null = null;
+          rate = 1;
+          text: string;
+          volume = 1;
+          constructor(text: string) {
+            this.text = text;
+          }
+          get voice(): SpeechSynthesisVoice | null {
+            return null;
+          }
+          set voice(_next: SpeechSynthesisVoice | null) {
+            throw new TypeError("Invalid voice object");
+          }
+        },
+      );
+      const tokenThrowVoice = beginReadAloudSession({
+        messageId: "msg-throw-voice",
+        previewText: "Throw voice bind",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await runReadAloudSession(tokenThrowVoice, {
+        client,
+        messageId: "msg-throw-voice",
+        queryClient: new QueryClient(),
+        rawText: "Must not speak when binding local voice throws.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      expect(throwingVoiceSpeech.speak).not.toHaveBeenCalled();
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot()[0]?.message).toBe(
+        readAloudMessages.unavailableToast.source,
+      );
 
       // 3. Remote Web origin disconnects after first two chunks -> never fires 3rd POST
       // and speaks ONLY remaining unplayed text via offline local system voice.
@@ -2179,39 +2229,358 @@ describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", ()
     stopReadAloud();
   });
 
-  it("P2-1: coordinates audio exclusivity with dictation reply handlers and skips pausing Bot FM if session stopped before import settled", async () => {
+  it("P2-1 & P2-C: coordinates audio exclusivity with dictation and Bot FM / World Radio (online, offline, bidirectional, and natural finish token invalidation)", async () => {
+    botFmStore.resetBotFmForTest();
     const cancelDictationSpy = vi.fn();
     const unregister =
       registerReadAloudExclusiveAudioHandler(cancelDictationSpy);
 
-    beginReadAloudSession({
-      messageId: "msg-excl",
-      previewText: "Exclusive",
-      roomId: "room-a",
-      tenantId: "tenant-a",
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
     });
-    expect(cancelDictationSpy).toHaveBeenCalledTimes(1);
-    unregister();
-    stopReadAloud();
+    const speech = installFakeSpeechSynthesis([enVoice]);
 
-    // If a session is stopped immediately before Bot FM import resolves,
-    // pauseBotFmForExclusiveAudio must not fire on the stale token.
-    const pauseBotFmSpy = vi.spyOn(botFmStore, "pauseBotFmForExclusiveAudio");
+    // Register a loaded World Radio bridge to test synchronous pause even while offline.
+    const pauseRadioSpy = vi.fn(() => true);
+    const unregisterRadio = botFmStore.registerWorldRadioAudioBridge({
+      handleActivitySignal: async () => false,
+      isActiveSession: () => true,
+      isPlaying: () => true,
+      pauseForExclusiveAudio: pauseRadioSpy,
+      resetSession: () => undefined,
+      setMuted: () => undefined,
+    });
+
+    const originalLocation = window.location;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      const token = beginReadAloudSession({
+        messageId: "msg-excl-offline",
+        previewText: "Exclusive offline",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      expect(cancelDictationSpy).toHaveBeenCalledTimes(1);
+      expect(pauseRadioSpy).toHaveBeenCalledTimes(1);
+
+      const run = runReadAloudSession(token, {
+        messageId: "msg-excl-offline",
+        rawText: "Short offline read aloud session.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+
+      // Natural completion invalidates sessionToken so late async callbacks see it as stale.
+      speech.spoken[0]!.onend?.();
+      await run;
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(isReadAloudTokenCurrent(token)).toBe(false);
+
+      // Bidirectional audio focus: starting/claiming World Radio stops active Read Aloud.
+      const token2 = beginReadAloudSession({
+        messageId: "msg-radio-reclaim",
+        previewText: "Radio reclaim",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run2 = runReadAloudSession(token2, {
+        messageId: "msg-radio-reclaim",
+        rawText: "Playing until World Radio claims focus.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(speech.spoken).toHaveLength(2));
+      expect(getReadAloudSnapshot().status).toBe("playing");
+
+      botFmStore.claimExclusiveAudioFocusForWorldRadio();
+      await run2;
+      expect(getReadAloudSnapshot().status).toBe("idle");
+    } finally {
+      unregister();
+      unregisterRadio();
+      botFmStore.resetBotFmForTest();
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+});
+
+describe("Round 2 blind-review regressions (P1-B, P1-C, P2-A, P2-B, P2-D)", () => {
+  it("P1-B: stops issuing device/model GETs when network drops during pending settings GET and aborts hanging model GET on offline event", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+    const originalLocation = window.location;
+    let online = true;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockImplementation(() => online);
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      // 1. Offline happens while voice-settings GET is pending -> never calls devices/models GET.
+      let resolveSettings!: (value: {
+        data: TeamHubVoiceSettings;
+        response: Response;
+      }) => void;
+      const { apiGet, client, listTenantLocalComputers } = makeMockClient({});
+      apiGet.mockImplementation((path: string) => {
+        if (path === "/v0/tenants/{tenantId}/voice-settings") {
+          return new Promise((resolve) => {
+            resolveSettings = resolve;
+          });
+        }
+        return Promise.resolve({
+          data: {},
+          response: new Response(null, { status: 200 }),
+        });
+      });
+
+      const token1 = beginReadAloudSession({
+        messageId: "msg-offline-during-settings",
+        previewText: "Offline settings",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run1 = runReadAloudSession(token1, {
+        client,
+        messageId: "msg-offline-during-settings",
+        queryClient: new QueryClient(),
+        rawText: "Degrade immediately when offline mid-settings.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(resolveSettings).toBeDefined());
+
+      // Flip offline before settings GET resolves (without firing offline event).
+      online = false;
+      resolveSettings({
+        data: {
+          keep_loaded_seconds: 900,
+          language: "auto",
+          local_computer_id: "comp-1",
+          silence_timeout_seconds: 0,
+          speech_provider: "local",
+          tts_auto_read_reply: false,
+          tts_coexist_policy: "yield_to_llm",
+          tts_engine: "local",
+          tts_model_id: "kokoro-v1.1-zh",
+          tts_show_read_button: true,
+          tts_speed: 1,
+          tts_voice: "af_heart",
+          tts_volume: 40,
+          use_gpu: true,
+        },
+        response: new Response(null, { status: 200 }),
+      });
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(listTenantLocalComputers).not.toHaveBeenCalled();
+      expect(
+        apiGet.mock.calls.some(
+          ([path]) =>
+            path ===
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+        ),
+      ).toBe(false);
+      expect(speech.spoken[0]!.volume).toBeCloseTo(0.4, 5);
+      stopReadAloud();
+      await run1;
+
+      // 2. Model GET hangs indefinitely when browser goes offline -> offline event
+      // immediately aborts resolution and plays via offline system voice without hanging.
+      online = true;
+      speech.spoken.length = 0;
+      let modelGetStarted = false;
+      const { apiGet: apiGet2, client: client2 } = makeMockClient({});
+      apiGet2.mockImplementation((path: string) => {
+        if (path === "/v0/tenants/{tenantId}/voice-settings") {
+          return Promise.resolve({
+            data: {
+              keep_loaded_seconds: 900,
+              language: "auto",
+              local_computer_id: "comp-1",
+              silence_timeout_seconds: 0,
+              speech_provider: "local",
+              tts_auto_read_reply: false,
+              tts_coexist_policy: "yield_to_llm",
+              tts_engine: "local",
+              tts_model_id: "kokoro-v1.1-zh",
+              tts_show_read_button: true,
+              tts_speed: 1,
+              tts_voice: "af_heart",
+              tts_volume: 80,
+              use_gpu: true,
+            },
+            response: new Response(null, { status: 200 }),
+          });
+        }
+        if (
+          path ===
+          "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts"
+        ) {
+          modelGetStarted = true;
+          return new Promise(() => undefined);
+        }
+        return Promise.resolve({
+          data: {},
+          response: new Response(null, { status: 200 }),
+        });
+      });
+
+      const token2 = beginReadAloudSession({
+        messageId: "msg-hanging-model-get",
+        previewText: "Hanging model GET",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run2 = runReadAloudSession(token2, {
+        client: client2,
+        messageId: "msg-hanging-model-get",
+        queryClient: new QueryClient(),
+        rawText: "Must never hang in loading when offline fires mid-model GET.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      await waitFor(() => expect(modelGetStarted).toBe(true));
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        fallbackFromLocal: true,
+        status: "playing",
+      });
+      expect(speech.spoken[0]!.volume).toBeCloseTo(0.8, 5);
+      stopReadAloud();
+      await run2;
+    } finally {
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("P1-C & P2-B: handles 4-space indented '- arg' code blocks, list-item fenced blocks '- ~~~js', and inline code inside link labels in linear time", () => {
+    // 1. 4-space indented `- arg` outside a list container is an indented code block.
+    const indentedFlag = cleanMarkdownForReadAloud(
+      [
+        "Run command:",
+        "",
+        "    - arg",
+        "    echo hidden",
+        "",
+        "Finished.",
+      ].join("\n"),
+    );
+    expect(indentedFlag.hasCodeBlock).toBe(true);
+    expect(indentedFlag.text).toBe(
+      "Run command: Code block omitted. Finished.",
+    );
+    expect(indentedFlag.text).not.toContain("arg");
+    expect(indentedFlag.text).not.toContain("echo hidden");
+
+    // 2. List-item fenced code block (`- ~~~js` and `1. ```ts`) omits code and keeps trailing prose.
+    const listFence = cleanMarkdownForReadAloud(
+      ["- ~~~js", "  const hidden = 42;", "  ~~~", "Done."].join("\n"),
+    );
+    expect(listFence.hasCodeBlock).toBe(true);
+    expect(listFence.text).toBe("Code block omitted. Done.");
+    expect(listFence.text).not.toContain("hidden");
+
+    const orderedListFence = cleanMarkdownForReadAloud(
+      ["1. ```ts", "   const alsoHidden = true;", "   ```", "All set."].join(
+        "\n",
+      ),
+    );
+    expect(orderedListFence.hasCodeBlock).toBe(true);
+    expect(orderedListFence.text).toBe("Code block omitted. All set.");
+    expect(orderedListFence.text).not.toContain("alsoHidden");
+
+    // 3. Inline code inside link labels strips relative paths and keeps code text verbatim.
+    const codeInLink = cleanMarkdownForReadAloud(
+      "Inspect [`readAloud`](src/read-aloud.ts) and [![`badge`](https://img.example.com/a_(1).png)](https://example.com/b_(2)).",
+    );
+    expect(codeInLink.text).toBe("Inspect readAloud and badge.");
+    expect(codeInLink.text).not.toContain("src/read-aloud.ts");
+    expect(codeInLink.text).not.toContain("https://");
+
+    // 4. Adversarial unmatched brackets & backticks stay fast (strictly O(n)).
+    const adversarial = `${"[".repeat(2000)}${"`".repeat(100)} text`;
+    const cleanedAdversarial = cleanMarkdownForReadAloud(adversarial);
+    expect(cleanedAdversarial.text).toContain("text");
+  });
+
+  it("P2-A: matches target language before ranking voice quality so Chinese text never picks an English voice over a local Chinese voice", async () => {
+    const legacyZhVoice = makeFakeVoice({
+      lang: "zh-CN",
+      localService: true,
+      name: "Tingting",
+      voiceURI: "com.apple.speech.synthesis.voice.tingting",
+    });
+    const enhancedEnVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha (Enhanced)",
+      voiceURI: "com.apple.voice.enhanced.en-US.Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enhancedEnVoice, legacyZhVoice]);
+    const { client } = makeMockClient({ computers: [] });
+
     const token = beginReadAloudSession({
-      messageId: "msg-stale-radio",
-      previewText: "Stale radio",
+      messageId: "msg-zh-lang-first",
+      previewText: "Chinese language priority",
       roomId: "room-a",
       tenantId: "tenant-a",
     });
-    const runPromise = runReadAloudSession(token, {
-      messageId: "msg-stale-radio",
-      rawText: "Quickly stopped before radio pause.",
+    const run = runReadAloudSession(token, {
+      client,
+      messageId: "msg-zh-lang-first",
+      queryClient: new QueryClient(),
+      rawText:
+        "\u8fd9\u662f\u4e00\u6bb5\u4e2d\u6587\u56de\u590d\uff0c\u5e94\u4f18\u5148\u5339\u914d\u672c\u673a\u4e2d\u6587\u97f3\u8272\u3002",
       roomId: "room-a",
       tenantId: "tenant-a",
     });
+
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(speech.spoken[0]!.voice).toBe(legacyZhVoice);
     stopReadAloud();
-    await runPromise;
-    await Promise.resolve();
-    expect(pauseBotFmSpy).not.toHaveBeenCalled();
+    await run;
+  });
+
+  it("P2-D: treats explicit empty segments: [] as unreadable to match MessageRow rendering", () => {
+    const emptySegmentsMsg = makeMessage({
+      id: "msg-empty-segments",
+      raw_message: "Hidden raw message not present in segments",
+      segments: [],
+    });
+    expect(resolveReadableAssistantText({ message: emptySegmentsMsg })).toBe(
+      "",
+    );
+    expect(canReadAloudMessage(emptySegmentsMsg, false)).toBe(false);
   });
 });

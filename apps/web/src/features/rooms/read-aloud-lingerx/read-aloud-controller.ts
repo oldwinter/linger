@@ -81,7 +81,8 @@ type ChunkWaitOutcome =
   | "external_cancel"
   | "pause"
   | "rate"
-  | "stop";
+  | "stop"
+  | "voice_unavailable";
 
 type LocalEngineModule = typeof import("./read-aloud-local-engine");
 type SessionRunner = (
@@ -144,6 +145,19 @@ function isSystemSpeechAvailable(): boolean {
     typeof window.speechSynthesis.cancel === "function" &&
     typeof SpeechSynthesisUtterance !== "undefined"
   );
+}
+
+function bindVerifiedLocalVoice(
+  utterance: SpeechSynthesisUtterance,
+  voice: SpeechSynthesisVoice,
+): boolean {
+  try {
+    utterance.voice = voice;
+    utterance.lang = voice.lang;
+    return utterance.voice === voice;
+  } catch {
+    return false;
+  }
 }
 
 /** Idempotent cancellation guard for `window.speechSynthesis`. */
@@ -212,18 +226,16 @@ function systemVoiceQualityRank(voice: SpeechSynthesisVoice): number {
 }
 
 /**
- * Selects a strictly on-device (`localService === true`) OS voice matching the
- * reply's primary language. Never chooses a remote/cloud voice (`localService === false`).
+ * Selects a strictly on-device (`localService === true`) OS voice by matching
+ * the reply's target language FIRST and ranking voice quality within that
+ * language pool, falling back to other on-device voices only when no on-device
+ * voice exists for the target language.
  */
 function selectOnDeviceSystemVoice(
   localVoices: readonly SpeechSynthesisVoice[],
   preferredLanguages: readonly string[],
 ): SpeechSynthesisVoice | undefined {
   if (localVoices.length === 0) return undefined;
-  const modern = localVoices.filter(
-    (voice) => !isLowPrioritySystemVoice(voice),
-  );
-  const pool = modern.length > 0 ? modern : [...localVoices];
 
   const preferred = preferredLanguages.map((lang) => ({
     full: normalizedLangTag(lang),
@@ -246,10 +258,17 @@ function selectOnDeviceSystemVoice(
     return best;
   };
 
-  const langMatched = pool.filter((voice) =>
+  // 1. Match target language first across ALL on-device voices.
+  const langMatched = localVoices.filter((voice) =>
     Number.isFinite(langRank(voice.lang)),
   );
-  const candidates = langMatched.length > 0 ? langMatched : pool;
+  const languagePool = langMatched.length > 0 ? langMatched : [...localVoices];
+
+  // 2. Within the matched language pool, prefer modern non-novelty voices.
+  const modernInLang = languagePool.filter(
+    (voice) => !isLowPrioritySystemVoice(voice),
+  );
+  const candidates = modernInLang.length > 0 ? modernInLang : languagePool;
 
   return [...candidates].sort((left, right) => {
     const leftLang = langRank(left.lang);
@@ -536,18 +555,6 @@ export async function runReadAloudSession(
   // synchronously before registration completed.
   paused = getReadAloudSnapshot().status === "paused";
 
-  // Pause background Bot FM / World Radio when online, re-checking sessionToken
-  // before pausing so a stopped session never pauses freshly resumed radio.
-  if (!isOfflineRemoteBrowser()) {
-    void import("@/features/bot-fm/store")
-      .then(({ pauseBotFmForExclusiveAudio }) => {
-        if (!signal.aborted && isReadAloudTokenCurrent(token)) {
-          pauseBotFmForExclusiveAudio();
-        }
-      })
-      .catch(() => undefined);
-  }
-
   const startLocalChunkPrefetch = (
     localEngine: LocalEngineModule,
     target: LocalTtsTarget,
@@ -695,28 +702,48 @@ export async function runReadAloudSession(
     const rawVoices = await loadSystemVoices(synth, signal);
     if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
 
-    // Strictly accept only on-device offline voices (`localService === true`)
-    // whenever the browser reports a non-empty voice list. Never send reply
-    // text to remote/cloud browser TTS voices (`localService === false`).
-    let matchedVoice: SpeechSynthesisVoice | undefined;
-    if (rawVoices.length > 0) {
-      const localVoices = rawVoices.filter(
-        (voice) => voice.localService === true,
+    // Strictly require a verified on-device offline voice (`localService === true`).
+    // Never invoke `speechSynthesis.speak()` with an empty voice list or an
+    // unbound/remote voice.
+    const localVoices = rawVoices.filter(
+      (voice) => voice.localService === true,
+    );
+    const preferredLanguages = preferredLanguagesForSpeech(cleaned.language);
+    const matchedVoice = selectOnDeviceSystemVoice(
+      localVoices,
+      preferredLanguages,
+    );
+    if (!matchedVoice) {
+      finishReadAloudSession(token);
+      showToast({
+        message: translate(m.unavailableToast),
+        tone: "neutral",
+      });
+      return;
+    }
+
+    // Verify that the host allows binding our selected on-device voice before
+    // claiming speechSynthesis or speaking any chunk.
+    let canBindVoice: boolean;
+    try {
+      canBindVoice = bindVerifiedLocalVoice(
+        new SpeechSynthesisUtterance(""),
+        matchedVoice,
       );
-      if (localVoices.length === 0) {
-        finishReadAloudSession(token);
-        showToast({
-          message: translate(m.unavailableToast),
-          tone: "neutral",
-        });
-        return;
-      }
-      const preferredLanguages = preferredLanguagesForSpeech(cleaned.language);
-      matchedVoice = selectOnDeviceSystemVoice(localVoices, preferredLanguages);
+    } catch {
+      canBindVoice = false;
+    }
+    if (!canBindVoice) {
+      finishReadAloudSession(token);
+      showToast({
+        message: translate(m.unavailableToast),
+        tone: "neutral",
+      });
+      return;
     }
 
     // Clear any stale non-read-aloud browser speech only once we are confirmed
-    // current and ready to claim system speech.
+    // current and ready to claim system speech with a verified local voice.
     if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
     safeCancelSystemSpeech();
 
@@ -772,15 +799,9 @@ export async function runReadAloudSession(
 
         utterance.rate = currentRate;
         utterance.volume = normalizedVolume;
-        if (matchedVoice) {
-          try {
-            utterance.voice = matchedVoice;
-          } catch {
-            // Keep utterance.lang fallback if a host rejects a synthetic voice descriptor.
-          }
-          utterance.lang = matchedVoice.lang;
-        } else {
-          utterance.lang = cleaned.language === "zh" ? "zh-CN" : "en-US";
+        if (!bindVerifiedLocalVoice(utterance, matchedVoice)) {
+          finish("voice_unavailable");
+          return;
         }
 
         utterance.onend = () => {
@@ -811,6 +832,16 @@ export async function runReadAloudSession(
       });
 
       if (outcome === "stop") return;
+      if (outcome === "voice_unavailable") {
+        if (!signal.aborted && isReadAloudTokenCurrent(token)) {
+          finishReadAloudSession(token);
+          showToast({
+            message: translate(m.unavailableToast),
+            tone: "neutral",
+          });
+        }
+        return;
+      }
       if (outcome === "external_cancel") {
         // External OS/browser speech interruption: silently settle back to idle
         // without continuing remaining chunks or flashing an error toast.
@@ -842,6 +873,19 @@ export async function runReadAloudSession(
     let localEngine: LocalEngineModule | null = null;
     let resolution: LocalEngineResolution;
 
+    const attachOfflineWatcher = () => {
+      if (detachOfflineListener || typeof window === "undefined") return;
+      const onBrowserOffline = () => {
+        if (isOfflineRemoteBrowser()) {
+          abortLocalEngine();
+        }
+      };
+      window.addEventListener("offline", onBrowserOffline);
+      detachOfflineListener = () => {
+        window.removeEventListener("offline", onBrowserOffline);
+      };
+    };
+
     if (!request.client || isOfflineRemoteBrowser()) {
       resolution = {
         fallbackFromLocal: true,
@@ -849,6 +893,9 @@ export async function runReadAloudSession(
         volume: fallbackVolume,
       };
     } else {
+      // Watch for mid-resolution offline transitions before issuing any remote
+      // GET or chunk import so hanging network calls immediately degrade.
+      attachOfflineWatcher();
       try {
         localEngine = await import("./read-aloud-local-engine");
       } catch {
@@ -859,7 +906,11 @@ export async function runReadAloudSession(
       if (signal.aborted || !isReadAloudTokenCurrent(token)) {
         return;
       }
-      if (!localEngine || isOfflineRemoteBrowser()) {
+      if (
+        !localEngine ||
+        localAbortController.signal.aborted ||
+        isOfflineRemoteBrowser()
+      ) {
         resolution = {
           fallbackFromLocal: true,
           kind: "system",
@@ -869,10 +920,12 @@ export async function runReadAloudSession(
         resolution = await localEngine.resolveOnlineReadAloudEngine({
           client: request.client,
           fallbackVolume,
+          isOffline: isOfflineRemoteBrowser,
           isTokenCurrent: () => isReadAloudTokenCurrent(token),
           language: cleaned.language,
+          localSignal: localAbortController.signal,
           queryClient: request.queryClient,
-          signal,
+          sessionSignal: signal,
           tenantId: request.tenantId,
         });
       }
@@ -887,6 +940,7 @@ export async function runReadAloudSession(
     }
 
     if (resolution.kind === "system" || !localEngine) {
+      detachOfflineWatcher();
       const volume =
         resolution.kind === "system" ? resolution.volume : fallbackVolume;
       const fallbackFromLocal =
@@ -906,22 +960,13 @@ export async function runReadAloudSession(
       return;
     }
 
-    if (isOfflineRemoteBrowser()) {
+    if (localAbortController.signal.aborted || isOfflineRemoteBrowser()) {
+      detachOfflineWatcher();
       await playSystemSpeechQueue(cleaned.text, true, target.volume);
       return;
     }
 
-    if (typeof window !== "undefined") {
-      const onBrowserOffline = () => {
-        if (isOfflineRemoteBrowser()) {
-          abortLocalEngine();
-        }
-      };
-      window.addEventListener("offline", onBrowserOffline);
-      detachOfflineListener = () => {
-        window.removeEventListener("offline", onBrowserOffline);
-      };
-    }
+    attachOfflineWatcher();
 
     const degradeRemainingToSystem = async (fromIndex: number) => {
       detachOfflineWatcher();

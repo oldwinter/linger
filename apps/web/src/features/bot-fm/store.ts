@@ -5,6 +5,10 @@ import type {
   BotFmEarconKind,
   BotFmEngineStatus,
 } from "./audio-engine";
+import {
+  notifyBotFmClaimedExclusiveAudio,
+  registerBotFmExclusiveAudioPauser,
+} from "./exclusive-audio-bus";
 
 export type { BotFmEarconKind };
 
@@ -213,6 +217,7 @@ function emit() {
 }
 
 function notifyExclusiveAudioPause(): void {
+  notifyBotFmClaimedExclusiveAudio();
   for (const listener of exclusiveAudioPauseListeners) {
     try {
       listener();
@@ -756,5 +761,8 @@ export function resetBotFmForTest(): void {
   worldRadioBridge = null;
   worldRadioPlaying = false;
   state = INITIAL_STATE;
+  registerBotFmExclusiveAudioPauser(pauseBotFmForExclusiveAudio);
   emit();
 }
+
+registerBotFmExclusiveAudioPauser(pauseBotFmForExclusiveAudio);
