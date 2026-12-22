@@ -44,6 +44,7 @@ import {
 } from "../../live-center-rows";
 import {
   needsYouInboxQueryKey,
+  normalizeNeedsYouInbox,
   type SnoozePresetId,
 } from "../../use-needs-you-inbox";
 import {
@@ -75,6 +76,7 @@ import {
 
 const ACTION_HOME_DEFAULT_LIMIT = 20;
 const ACTION_HOME_MAX_LIMIT = 50;
+const NEEDS_YOU_INBOX_LIMIT = 100;
 
 function isActionHomeFeedPossiblyTruncated(
   feed: ActionHomeFeedResponse | undefined,
@@ -94,11 +96,10 @@ function isActionHomeFeedPossiblyTruncated(
 function readInlineTrackingRevision(
   item: TeamHubNeedsYouTrackingItem,
 ): number | undefined {
-  const maybeRevision = (item as { revision?: unknown }).revision;
-  return typeof maybeRevision === "number" &&
-    Number.isFinite(maybeRevision) &&
-    maybeRevision >= 1
-    ? maybeRevision
+  return typeof item.revision === "number" &&
+    Number.isSafeInteger(item.revision) &&
+    item.revision >= 1
+    ? item.revision
     : undefined;
 }
 
@@ -117,6 +118,7 @@ function maxDefinedNumber(
 export interface TrackingPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
+  readonly dictationRoomId?: string;
   readonly item: TeamHubNeedsYouTrackingItem;
   readonly itemKey: string;
   readonly nowMs: number;
@@ -146,6 +148,7 @@ type TrackingErrorState =
 export function TrackingPopoverView({
   activeRoomId,
   currentActorId,
+  dictationRoomId,
   item,
   itemKey,
   nowMs,
@@ -191,9 +194,13 @@ export function TrackingPopoverView({
     setActionErrorState(null);
   }, [item.id]);
 
-  const actionHomeQuery = useQuery(
-    actionHomeFeedQueryOptions(client, tenantId),
-  );
+  const inlineRevision = readInlineTrackingRevision(item);
+  const hasServerInlineRevision = inlineRevision !== undefined;
+
+  const actionHomeQuery = useQuery({
+    ...actionHomeFeedQueryOptions(client, tenantId),
+    enabled: !hasServerInlineRevision,
+  });
   const actionHomeData = actionHomeQuery.data;
   const matchingDefaultItem = actionHomeData?.items.find(
     (entry) => entry.tracking_item?.tracking_item_id === item.id,
@@ -203,11 +210,12 @@ export function TrackingPopoverView({
     ACTION_HOME_DEFAULT_LIMIT,
   );
 
-  // Escalate to the maximum 50-item Action Home window when this follow-up
-  // falls outside the default 20-item slice so Mark done / Move to tomorrow
-  // either resolve its real revision or cleanly exhaust the 50-item window
-  // once (including when snoozed) instead of looping on GET [20, 50].
+  // Legacy fallback only: when an older TeamHub server omits `revision` on
+  // `due_tracking_items`, escalate to the 50-item Action Home window so
+  // Mark done / Move to tomorrow resolve the real revision or cleanly exhaust
+  // the 50-item window once instead of looping on GET [20, 50].
   const needsExpandedActionHome = Boolean(
+    !hasServerInlineRevision &&
     !persistedGuard.confirmedGone &&
     !matchingDefaultItem &&
     Boolean(actionHomeData) &&
@@ -243,7 +251,6 @@ export function TrackingPopoverView({
     (entry) => entry.tracking_item?.tracking_item_id === item.id,
   );
   const matchingActionHomeItem = matchingDefaultItem ?? matchingExpandedItem;
-  const inlineRevision = readInlineTrackingRevision(item);
   const feedRevision = maxDefinedNumber(
     matchingDefaultItem?.tracking_item?.revision,
     matchingExpandedItem?.tracking_item?.revision,
@@ -332,7 +339,7 @@ export function TrackingPopoverView({
   const revisionLoading =
     resolvedRevision === undefined &&
     !isItemUnavailable &&
-    (actionHomeQuery.isPending ||
+    ((!hasServerInlineRevision && actionHomeQuery.isPending) ||
       (needsExpandedActionHome && expandedActionHomeQuery.isPending));
 
   // TeamHub's public Action Home endpoint caps `limit` at 50 while the Needs
@@ -439,6 +446,46 @@ export function TrackingPopoverView({
         : t(m.trackingKindTodo);
 
   /**
+   * Refetches the full 100-item Needs You inbox to obtain an authoritative
+   * inline `revision` when the server supports `due_tracking_items[].revision`
+   * (covering items #51–#100 and snoozed items without Action Home's 50-cap).
+   */
+  async function fetchAuthoritativeInboxTrackingItem(): Promise<
+    | { readonly error: unknown; readonly kind: "error" }
+    | { readonly kind: "gone" }
+    | { readonly kind: "legacy_no_revision" }
+    | { readonly kind: "revision"; readonly revision: number }
+    | { readonly kind: "window_exhausted" }
+  > {
+    try {
+      const raw = await teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
+          params: {
+            path: { tenantId },
+            query: { include_snoozed: true, limit: NEEDS_YOU_INBOX_LIMIT },
+          },
+        }),
+      );
+      const normalized = normalizeNeedsYouInbox(raw);
+      queryClient.setQueryData(needsYouInboxQueryKey(tenantId), normalized);
+      const items = normalized.due_tracking_items ?? [];
+      const match = items.find((entry) => entry.id === item.id);
+      if (!match) {
+        return items.length < NEEDS_YOU_INBOX_LIMIT
+          ? { kind: "gone" }
+          : { kind: "window_exhausted" };
+      }
+      const freshRev = readInlineTrackingRevision(match);
+      if (freshRev === undefined) {
+        return { kind: "legacy_no_revision" };
+      }
+      return { kind: "revision", revision: freshRev };
+    } catch (error) {
+      return { error, kind: "error" };
+    }
+  }
+
+  /**
    * Refetches Action Home to obtain an authoritative revision, escalating from
    * limit=20 to limit=50 whenever the item is absent from a truncated 20-item
    * slice. Strictly returns `{ kind: "error" }` on HTTP failure instead of
@@ -513,78 +560,136 @@ export function TrackingPopoverView({
     try {
       let revision = resolvedRevision;
       if (revision === undefined) {
-        const refreshed = await fetchAuthoritativeActionHome();
-        const postRefreshGuard = getTrackingItemGuardState(tenantId, item.id);
-        if (postRefreshGuard.confirmedGone) {
-          if (mountedRef.current) {
-            setConflictRevision(null);
-            setActionErrorState({
-              kind: "message",
-              text: t(pm.trackingItemGoneHint),
-            });
+        let useActionHomeFallback = !hasServerInlineRevision;
+        if (hasServerInlineRevision) {
+          const inboxRefreshed = await fetchAuthoritativeInboxTrackingItem();
+          const postRefreshGuard = getTrackingItemGuardState(tenantId, item.id);
+          if (postRefreshGuard.confirmedGone) {
+            if (mountedRef.current) {
+              setConflictRevision(null);
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingItemGoneHint),
+              });
+            }
+            return;
           }
-          return;
-        }
-        if (!mountedRef.current) return;
-        if (refreshed.kind === "error") {
-          setActionErrorState({
-            kind: "message",
-            text:
-              postRefreshGuard.rejectedRevisionFloor !== null
-                ? t(pm.trackingRefreshFailedHint)
-                : t(pm.trackingRevisionMissingHint),
-          });
-          return;
-        }
-        const freshMatch = refreshed.feed.items.find(
-          (entry) => entry.tracking_item?.tracking_item_id === item.id,
-        );
-        const freshRev = freshMatch?.tracking_item?.revision;
-        const freshFloor = postRefreshGuard.rejectedRevisionFloor;
-        if (
-          typeof freshRev === "number" &&
-          (freshFloor === null || freshRev > freshFloor)
-        ) {
-          revision = freshRev;
-          clearTrackingItemWindowExhausted(tenantId, item.id, freshRev);
-          advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
-        } else if (typeof freshRev === "number") {
-          setActionErrorState({
-            kind: "message",
-            text: t(pm.trackingRefreshFailedHint),
-          });
-          return;
-        } else {
-          if (
-            !isActionHomeFeedPossiblyTruncated(
-              refreshed.feed,
-              refreshed.limit,
-            ) &&
-            !item.snoozed &&
-            presentInInbox !== true
-          ) {
+          if (!mountedRef.current) return;
+          if (inboxRefreshed.kind === "legacy_no_revision") {
+            useActionHomeFallback = true;
+          } else if (inboxRefreshed.kind === "revision") {
+            const freshFloor = postRefreshGuard.rejectedRevisionFloor;
+            if (freshFloor === null || inboxRefreshed.revision > freshFloor) {
+              revision = inboxRefreshed.revision;
+              clearTrackingItemWindowExhausted(tenantId, item.id, revision);
+              advanceTrackingItemRevisionFloor(tenantId, item.id, revision);
+            } else {
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingRefreshFailedHint),
+              });
+              return;
+            }
+          } else if (inboxRefreshed.kind === "gone") {
             setFeedLatchedGone(true);
             setConflictRevision(null);
             setActionErrorState({
               kind: "message",
               text: t(pm.trackingItemGoneHint),
             });
-          } else if (
-            refreshed.limit >= ACTION_HOME_MAX_LIMIT ||
-            presentInInbox === true ||
-            item.snoozed
-          ) {
+            return;
+          } else if (inboxRefreshed.kind === "window_exhausted") {
             markTrackingItemWindowExhausted(tenantId, item.id);
             setWindowLookupExhausted(true);
             setActionErrorState(null);
+            return;
           } else {
             setActionErrorState({
               kind: "message",
-              text: t(pm.trackingRevisionMissingHint),
+              text:
+                postRefreshGuard.rejectedRevisionFloor !== null
+                  ? t(pm.trackingRefreshFailedHint)
+                  : t(pm.trackingRevisionMissingHint),
             });
+            return;
           }
-          return;
         }
+
+        if (revision === undefined && useActionHomeFallback) {
+          const refreshed = await fetchAuthoritativeActionHome();
+          const postRefreshGuard = getTrackingItemGuardState(tenantId, item.id);
+          if (postRefreshGuard.confirmedGone) {
+            if (mountedRef.current) {
+              setConflictRevision(null);
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingItemGoneHint),
+              });
+            }
+            return;
+          }
+          if (!mountedRef.current) return;
+          if (refreshed.kind === "error") {
+            setActionErrorState({
+              kind: "message",
+              text:
+                postRefreshGuard.rejectedRevisionFloor !== null
+                  ? t(pm.trackingRefreshFailedHint)
+                  : t(pm.trackingRevisionMissingHint),
+            });
+            return;
+          }
+          const freshMatch = refreshed.feed.items.find(
+            (entry) => entry.tracking_item?.tracking_item_id === item.id,
+          );
+          const freshRev = freshMatch?.tracking_item?.revision;
+          const freshFloor = postRefreshGuard.rejectedRevisionFloor;
+          if (
+            typeof freshRev === "number" &&
+            (freshFloor === null || freshRev > freshFloor)
+          ) {
+            revision = freshRev;
+            clearTrackingItemWindowExhausted(tenantId, item.id, freshRev);
+            advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
+          } else if (typeof freshRev === "number") {
+            setActionErrorState({
+              kind: "message",
+              text: t(pm.trackingRefreshFailedHint),
+            });
+            return;
+          } else {
+            if (
+              !isActionHomeFeedPossiblyTruncated(
+                refreshed.feed,
+                refreshed.limit,
+              ) &&
+              !item.snoozed &&
+              presentInInbox !== true
+            ) {
+              setFeedLatchedGone(true);
+              setConflictRevision(null);
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingItemGoneHint),
+              });
+            } else if (
+              refreshed.limit >= ACTION_HOME_MAX_LIMIT ||
+              presentInInbox === true ||
+              item.snoozed
+            ) {
+              markTrackingItemWindowExhausted(tenantId, item.id);
+              setWindowLookupExhausted(true);
+              setActionErrorState(null);
+            } else {
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingRevisionMissingHint),
+              });
+            }
+            return;
+          }
+        }
+        if (revision === undefined) return;
       }
 
       // Final synchronous guard check immediately before POST /act so a
@@ -689,6 +794,69 @@ export function TrackingPopoverView({
         recordTrackingItemRejectedRevision(tenantId, item.id, rejectedRev);
         if (mountedRef.current) {
           setConflictRevision(null);
+        }
+        if (hasServerInlineRevision) {
+          const inboxRefreshed = await fetchAuthoritativeInboxTrackingItem();
+          void queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
+          });
+          const latestGuard = getTrackingItemGuardState(tenantId, item.id);
+          if (latestGuard.confirmedGone) {
+            if (mountedRef.current) {
+              setConflictRevision(null);
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingItemGoneHint),
+              });
+            }
+            return;
+          }
+          if (inboxRefreshed.kind !== "legacy_no_revision") {
+            const effectiveFloor = Math.max(
+              rejectedRev,
+              latestGuard.rejectedRevisionFloor ?? 0,
+            );
+            if (
+              inboxRefreshed.kind === "revision" &&
+              inboxRefreshed.revision > effectiveFloor
+            ) {
+              clearTrackingItemWindowExhausted(
+                tenantId,
+                item.id,
+                inboxRefreshed.revision,
+              );
+              advanceTrackingItemRevisionFloor(
+                tenantId,
+                item.id,
+                inboxRefreshed.revision,
+              );
+              if (mountedRef.current) {
+                setConflictRevision(inboxRefreshed.revision);
+                setActionErrorState({
+                  kind: "message",
+                  text: t(pm.trackingConflictRefreshedHint),
+                });
+              }
+            } else if (!mountedRef.current) {
+              return;
+            } else if (inboxRefreshed.kind === "gone") {
+              setFeedLatchedGone(true);
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingItemGoneHint),
+              });
+            } else if (inboxRefreshed.kind === "window_exhausted") {
+              markTrackingItemWindowExhausted(tenantId, item.id);
+              setWindowLookupExhausted(true);
+              setActionErrorState(null);
+            } else {
+              setActionErrorState({
+                kind: "message",
+                text: t(pm.trackingRefreshFailedHint),
+              });
+            }
+            return;
+          }
         }
         const refreshed = await fetchAuthoritativeActionHome();
         void queryClient.invalidateQueries({
@@ -1022,6 +1190,11 @@ export function TrackingPopoverView({
             isItemUnavailable ? undefined : resolvedRoomTarget.roomId
           }
           canSendToRoom={!isItemUnavailable}
+          dictationRoomId={
+            isItemUnavailable
+              ? undefined
+              : (dictationRoomId ?? resolvedRoomTarget.roomId)
+          }
           disabled={isItemUnavailable}
           helperHint={
             isItemUnavailable
@@ -1042,6 +1215,7 @@ export function TrackingPopoverView({
           targetRoomId={
             isItemUnavailable ? undefined : resolvedRoomTarget.roomId
           }
+          tenantId={tenantId}
         />
       ) : null}
     </div>

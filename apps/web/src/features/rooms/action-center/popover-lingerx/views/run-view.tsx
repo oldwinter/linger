@@ -40,6 +40,7 @@ import {
 export interface RunningTaskPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
+  readonly dictationRoomId?: string;
   readonly itemKey: string;
   readonly now: number;
   readonly onJumpToRoom: (roomId: string, messageId?: string) => void;
@@ -53,6 +54,7 @@ export interface RunningTaskPopoverViewProps {
 export function RunningTaskPopoverView({
   activeRoomId,
   currentActorId,
+  dictationRoomId,
   itemKey,
   now,
   onJumpToRoom,
@@ -289,6 +291,7 @@ export function RunningTaskPopoverView({
       <ActivityPopoverComposer
         attachmentRoomId={workRoomId}
         canSendToRoom={Boolean(workRoomId)}
+        dictationRoomId={dictationRoomId ?? workRoomId}
         disabled={!workRoomId}
         helperHint={composerHint}
         itemKey={itemKey}
@@ -301,6 +304,7 @@ export function RunningTaskPopoverView({
               : t(pm.runningTaskRoomUnavailable)
         }
         targetRoomId={workRoomId}
+        tenantId={tenantId}
       />
     </div>
   );
@@ -309,6 +313,7 @@ export function RunningTaskPopoverView({
 export interface ActiveRoomPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
+  readonly dictationRoomId?: string;
   readonly isRunning?: boolean;
   readonly itemKey: string;
   readonly now: number;
@@ -322,6 +327,7 @@ export interface ActiveRoomPopoverViewProps {
 export function ActiveRoomPopoverView({
   activeRoomId,
   currentActorId,
+  dictationRoomId,
   isRunning = true,
   itemKey,
   now,
@@ -442,6 +448,7 @@ export function ActiveRoomPopoverView({
       <ActivityPopoverComposer
         attachmentRoomId={room.id}
         canSendToRoom
+        dictationRoomId={dictationRoomId ?? room.id}
         helperHint={t(pm.composerReplyToChatHint, { target: name })}
         itemKey={itemKey}
         onSubmit={handleSubmit}
@@ -452,6 +459,7 @@ export function ActiveRoomPopoverView({
         }
         showDeliveryModeToggle={isRunning}
         targetRoomId={room.id}
+        tenantId={tenantId}
       />
     </div>
   );

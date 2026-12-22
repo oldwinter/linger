@@ -145,6 +145,13 @@ func createComment(ctx context.Context, command commentActorCommand, key string,
 	}); err != nil {
 		return Result[Comment]{}, err
 	}
+	item, err := loadCommentWorkItem(ctx, command.queries, command.item.ID)
+	if err != nil {
+		return Result[Comment]{}, err
+	}
+	if err := appendChangedEvents(ctx, command.queries, item, command.actor.ID); err != nil {
+		return Result[Comment]{}, err
+	}
 	comment, err := loadComment(ctx, command.queries, record)
 	if err != nil {
 		return Result[Comment]{}, err
@@ -261,6 +268,14 @@ func replaceCommentReferences(ctx context.Context, tx pgx.Tx, queries *store.Que
 		}
 	}
 	return nil
+}
+
+func loadCommentWorkItem(ctx context.Context, queries *store.Queries, workItemID string) (Item, error) {
+	refreshed, err := queries.GetTypedCardWorkItem(ctx, workItemID)
+	if err != nil {
+		return Item{}, err
+	}
+	return LoadItem(ctx, queries, refreshed)
 }
 
 func recomputeCommentReferenceAgentAccess(ctx context.Context, command commentActorCommand, actors map[string]store.Actor) error {

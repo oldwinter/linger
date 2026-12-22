@@ -89,12 +89,16 @@ import {
 } from "../use-popover-room-messages";
 
 const DESCRIPTION_COLLAPSE_THRESHOLD = 420;
-const WORK_ITEM_TIMELINE_POLL_MS = 8_000;
+// Work Item comment mutations now emit real-time TeamHub SSE `work_item.changed`
+// (and `room` / `work-items` invalidation hints), so keep only a low-frequency
+// disconnect-safety fallback poll.
+const WORK_ITEM_TIMELINE_FALLBACK_POLL_MS = 60_000;
 
 export interface WorkItemPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
   readonly decisions: readonly TeamHubNeedsYouDecisionItem[];
+  readonly dictationRoomId?: string;
   readonly fallbackItem?: TeamHubWorkItem;
   readonly itemKey: string;
   readonly nowMs: number;
@@ -140,6 +144,7 @@ export function WorkItemPopoverView({
   activeRoomId,
   currentActorId,
   decisions,
+  dictationRoomId,
   fallbackItem,
   itemKey,
   nowMs,
@@ -202,7 +207,7 @@ export function WorkItemPopoverView({
 
   const timelineQuery = useQuery({
     ...tenantWorkItemTimelineQueryOptions(client, tenantId, workItemId),
-    refetchInterval: WORK_ITEM_TIMELINE_POLL_MS,
+    refetchInterval: WORK_ITEM_TIMELINE_FALLBACK_POLL_MS,
     refetchIntervalInBackground: false,
   });
 
@@ -1086,6 +1091,7 @@ export function WorkItemPopoverView({
       <ActivityPopoverComposer
         attachmentRoomId={wakeRoomId}
         canSendToRoom={Boolean(wakeRoomId)}
+        dictationRoomId={dictationRoomId ?? wakeRoomId}
         helperHint={
           isRunningManagedTask
             ? wakeRoomId
@@ -1102,6 +1108,7 @@ export function WorkItemPopoverView({
         placeholderNoteOnly={t(pm.composerPlaceholderNote)}
         showNoteOnlyToggle
         targetRoomId={wakeRoomId}
+        tenantId={tenantId}
       />
     </div>
   );

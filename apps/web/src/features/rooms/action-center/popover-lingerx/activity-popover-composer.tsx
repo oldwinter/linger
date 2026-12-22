@@ -59,6 +59,14 @@ import {
 } from "./activity-popover-drafts";
 import { formatPopoverError } from "./activity-popover-types";
 import { activityPopoverMessages as pm } from "./activity-popover.messages";
+import {
+  PopoverDictationMicButton,
+  PopoverDictationStatusStrip,
+} from "./popover-dictation-bar";
+import {
+  appendDictationText,
+  usePopoverDictation,
+} from "./use-popover-dictation";
 
 export interface ActivityPopoverFinalRequestPayload {
   readonly attachmentIds?: readonly string[];
@@ -85,6 +93,7 @@ export interface ActivityPopoverComposerSubmitPayload {
 export interface ActivityPopoverComposerProps {
   readonly attachmentRoomId?: string;
   readonly canSendToRoom?: boolean;
+  readonly dictationRoomId?: string;
   readonly disabled?: boolean;
   readonly helperHint?: string;
   readonly itemKey: string;
@@ -99,6 +108,7 @@ export interface ActivityPopoverComposerProps {
   readonly showNoteOnlyToggle?: boolean;
   readonly submitLabel?: string;
   readonly targetRoomId?: string;
+  readonly tenantId?: string;
 }
 
 function computeLiveComposerState(params: {
@@ -248,6 +258,7 @@ function computeLiveComposerState(params: {
 export function ActivityPopoverComposer({
   attachmentRoomId,
   canSendToRoom = true,
+  dictationRoomId,
   disabled = false,
   helperHint,
   itemKey,
@@ -260,6 +271,7 @@ export function ActivityPopoverComposer({
   showNoteOnlyToggle = false,
   submitLabel,
   targetRoomId,
+  tenantId,
 }: ActivityPopoverComposerProps) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
@@ -404,6 +416,28 @@ export function ActivityPopoverComposer({
     targetConflictActive,
   } = viewState;
 
+  const resolvedDictationRoomId =
+    dictationRoomId ?? targetRoomId ?? attachmentRoomId;
+  const dictationContextKey = `${itemKey}::${effectiveNoteOnly ? "note" : "chat"}`;
+  const dictationDisabled = disabled || submitting || targetConflictActive;
+
+  const dictation = usePopoverDictation({
+    contextKey: dictationContextKey,
+    disabled: dictationDisabled,
+    isSimpleMode,
+    onAppendText: (spoken) => {
+      const live = readLive();
+      if (live.submitting || disabled || live.state.targetConflictActive) {
+        return;
+      }
+      const nextText = appendDictationText(live.draft.text, spoken);
+      if (nextText === live.draft.text) return;
+      handleTextChange(nextText);
+    },
+    roomId: resolvedDictationRoomId,
+    tenantId,
+  });
+
   // Backfill origin room metadata for any attachment staged before room
   // tracking (e.g. seeded tests) only while the target has not drifted.
   useEffect(() => {
@@ -545,6 +579,9 @@ export function ActivityPopoverComposer({
   const handleTextChange = (nextText: string) => {
     const live = readLive();
     if (live.submitting) return;
+    if (dictation.errorMessage) {
+      dictation.clearError();
+    }
     const nextHasContent = nextText.trim().length > 0 || live.files.length > 0;
     const nextLockedTarget = !nextHasContent
       ? undefined
@@ -581,6 +618,9 @@ export function ActivityPopoverComposer({
   const handleToggleNoteOnly = () => {
     const live = readLive();
     if (live.submitting || disabled || !canSendToRoom) return;
+    if (dictation.active) {
+      dictation.cancel();
+    }
     const nextNoteOnly = !live.state.effectiveNoteOnly;
     const liveHasContent =
       live.draft.text.trim().length > 0 || live.files.length > 0;
@@ -610,6 +650,9 @@ export function ActivityPopoverComposer({
     const live = readLive();
     const target = live.state.resolvedDefaultRoomId;
     if (live.submitting || !target) return;
+    if (dictation.active) {
+      dictation.cancel();
+    }
     // Always cancel & purge attachments staged for another room before switching
     // the draft target so stale upload IDs can never cross rooms.
     if (live.files.length > 0) {
@@ -638,6 +681,9 @@ export function ActivityPopoverComposer({
   const handleConfirmSaveAsNote = () => {
     const live = readLive();
     if (live.submitting) return;
+    if (dictation.active) {
+      dictation.cancel();
+    }
     // Preserve `originLockedRoomId` even when switching to Note only so
     // toggling back off later still enforces explicit retarget confirmation.
     setActivityPopoverDraft(itemKey, {
@@ -710,6 +756,7 @@ export function ActivityPopoverComposer({
 
   async function handleFormSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
+    if (dictation.active) return;
     const live = readLive();
     if (!live.state.canSubmit) return;
     if (!beginActivityPopoverSubmit(itemKey)) return;
@@ -1043,7 +1090,9 @@ export function ActivityPopoverComposer({
         </p>
       ) : null}
 
-      <div className="flex items-end gap-2 rounded-xl border border-border bg-background px-2.5 py-2 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+      <PopoverDictationStatusStrip dictation={dictation} />
+
+      <div className="flex items-end gap-1.5 rounded-xl border border-border bg-background px-2.5 py-2 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring sm:gap-2">
         {attachmentEnabled ||
         (submitting &&
           !effectiveNoteOnly &&
@@ -1111,6 +1160,11 @@ export function ActivityPopoverComposer({
           value={draft.text}
         />
 
+        <PopoverDictationMicButton
+          dictation={dictation}
+          disabled={dictationDisabled}
+        />
+
         <button
           aria-label={
             submitLabel ?? t(pm.composerSendHint, { shortcut: sendShortcut })
@@ -1118,7 +1172,7 @@ export function ActivityPopoverComposer({
           className="inline-flex size-7.5 shrink-0 items-center justify-center rounded-lg bg-foreground text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
           data-testid="activity-popover-send"
           data-voice-risk="never"
-          disabled={!canSubmit}
+          disabled={!canSubmit || dictation.active}
           title={
             submitLabel ?? t(pm.composerSendHint, { shortcut: sendShortcut })
           }

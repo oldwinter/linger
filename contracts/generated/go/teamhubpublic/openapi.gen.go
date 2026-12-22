@@ -29129,7 +29129,10 @@ type NeedsYouInboxTrackingItem struct {
 	Id      Id                            `json:"id"`
 	Kind    NeedsYouInboxTrackingItemKind `json:"kind"`
 	Overdue bool                          `json:"overdue"`
-	Snoozed bool                          `json:"snoozed"`
+
+	// Revision Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+	Revision *int64 `json:"revision,omitempty"`
+	Snoozed  bool   `json:"snoozed"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`

@@ -30,6 +30,7 @@ export interface ActivityPopoverShellProps {
 interface PopoverGeometry {
   readonly layoutMode: ActivityPopoverLayoutMode;
   readonly left: number;
+  readonly portalHost: HTMLElement | null;
   readonly sidebarRight: number;
   readonly topChromeHeight: number;
   readonly topOffset: number;
@@ -102,10 +103,17 @@ function measureTopChromeHeight(): number {
   return 40;
 }
 
+function resolvePortalHost(anchorEl: HTMLElement | null): HTMLElement | null {
+  if (!anchorEl) return null;
+  const enclosingDialog = anchorEl.closest<HTMLElement>("dialog[open]");
+  return enclosingDialog?.isConnected ? enclosingDialog : null;
+}
+
 function computeGeometry(
   anchorEl: HTMLElement | null,
   panelMode: "sidebar" | "overlay",
 ): PopoverGeometry {
+  const portalHost = resolvePortalHost(anchorEl);
   const viewportWidth =
     typeof window !== "undefined" && window.innerWidth > 0
       ? window.innerWidth
@@ -115,6 +123,7 @@ function computeGeometry(
     return {
       layoutMode: "mobile",
       left: 0,
+      portalHost,
       sidebarRight: 0,
       topChromeHeight: 0,
       topOffset: 0,
@@ -144,6 +153,7 @@ function computeGeometry(
     return {
       layoutMode: "anchored",
       left: measuredRight + ANCHOR_GAP_PX,
+      portalHost,
       sidebarRight: measuredRight,
       topChromeHeight,
       topOffset,
@@ -156,6 +166,7 @@ function computeGeometry(
   return {
     layoutMode: "centered",
     left: 0,
+    portalHost,
     sidebarRight: 0,
     topChromeHeight,
     topOffset: topChromeHeight + 12,
@@ -179,6 +190,7 @@ function hasOpenNestedOverlay(panel: HTMLElement | null): boolean {
     getOpenModalDialogs().some(
       (modal) =>
         modal !== panel &&
+        !(panel !== null && modal.contains(panel)) &&
         (modal.tagName === "DIALOG" ||
           (panel !== null &&
             Boolean(
@@ -506,6 +518,6 @@ export function ActivityPopoverShell({
         </div>
       </section>
     </>,
-    document.body,
+    geometry.portalHost?.isConnected ? geometry.portalHost : document.body,
   );
 }

@@ -47,6 +47,7 @@ import {
 export interface AttentionPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
+  readonly dictationRoomId?: string;
   readonly dismissing?: boolean;
   readonly failed: boolean;
   readonly failedRun?: TenantFailedRoomRun;
@@ -69,6 +70,7 @@ export interface AttentionPopoverViewProps {
 export function AttentionPopoverView({
   activeRoomId,
   currentActorId,
+  dictationRoomId,
   dismissing = false,
   failed,
   failedRun,
@@ -381,6 +383,7 @@ export function AttentionPopoverView({
       <ActivityPopoverComposer
         attachmentRoomId={resolvedRoomId}
         canSendToRoom={Boolean(resolvedRoomId)}
+        dictationRoomId={dictationRoomId ?? resolvedRoomId}
         disabled={!resolvedRoomId}
         helperHint={
           resolvedRoomId
@@ -395,6 +398,7 @@ export function AttentionPopoverView({
             : (unavailableMessage ?? t(pm.attentionThreadUnavailable))
         }
         targetRoomId={resolvedRoomId}
+        tenantId={tenantId}
       />
     </div>
   );
