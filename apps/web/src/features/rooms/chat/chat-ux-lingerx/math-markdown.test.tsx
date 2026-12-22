@@ -99,6 +99,38 @@ describe("math-detection CommonMark sentinel", () => {
       containsMathSyntax("| `a | $x$ | b` |\n| --- | --- | --- |", "human"),
     ).toBe(false);
   });
+
+  it("detects adjacent display blocks and list-scoped display blocks without losing the second block", () => {
+    expect(containsMathSyntax("$$\nx\n$$\n$$\ny\n$$")).toBe(true);
+    expect(containsMathSyntax("$$\nx\n$$\nsee `$?`\n$$\ny\n$$")).toBe(true);
+    expect(
+      containsMathSyntax("- $$\n  a\n  $$\n\nResult\n$$\nb\n\nc\n$$"),
+    ).toBe(true);
+  });
+
+  it('does not detect quoted shell "$-" as math closing "$HOME"', () => {
+    expect(containsMathSyntax('echo "$HOME" && echo "$-"')).toBe(false);
+    expect(containsMathSyntax('$$x$$\n   echo "$HOME" && echo "$-"')).toBe(
+      true,
+    );
+  });
+
+  it("scales linearly when scanning repeated display math blocks", () => {
+    const measure = (n: number): number => {
+      const input = "$$\nx\n$$\n\n".repeat(n);
+      const start = performance.now();
+      expect(containsMathSyntax(input)).toBe(true);
+      return performance.now() - start;
+    };
+    measure(100);
+    measure(1250);
+    const t1250 = measure(1250);
+    const t2500 = measure(2500);
+    const t5000 = measure(5000);
+    expect(t5000).toBeLessThan(2500);
+    expect(t5000).toBeLessThan(t1250 * 8 + 750);
+    expect(t5000).toBeLessThan(t2500 * 4 + 750);
+  });
 });
 
 describe("MessageMarkdown offline lazy KaTeX rendering", () => {
@@ -1289,5 +1321,87 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(container.querySelector(".evil-injected")).toBeNull();
     expect(container.innerHTML).not.toMatch(/\bhref\s*=/iu);
     expect(container.innerHTML).not.toContain("onerror");
+  });
+
+  it("renders both adjacent display blocks and both blocks separated by inline code (Round-11 P1-1)", async () => {
+    for (const [body, expectedTex] of [
+      ["$$\nx\n$$\n$$\ny\n$$", ["x", "y"]],
+      ["$$\nx\n$$\nsee `$?`\n$$\ny\n$$", ["x", "y"]],
+    ] as const) {
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(2),
+      );
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(expectedTex);
+      if (body.includes("`$?`")) {
+        expect(container.querySelector("code")?.textContent).toBe("$?");
+      }
+      unmount();
+    }
+  });
+
+  it("scopes list-item display math to its container and still renders the following root display block (Round-11 P1-2)", async () => {
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"- $$\n  a\n  $$\n\nResult\n$$\nb\n\nc\n$$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(2),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    const texValues = Array.from(
+      container.querySelectorAll(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      ),
+    ).map((el) => el.textContent ?? "");
+    expect(texValues[0]).toBe("a");
+    expect(texValues[1]).toContain("b");
+    expect(texValues[1]).toContain("c");
+    expect(container).toHaveTextContent("Result");
+  });
+
+  it('never lets quoted shell "$-" close "$HOME" while preserving real "$x$" math (Round-11 P2)', async () => {
+    const flow = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'$$x$$\n   echo "$HOME" && echo "$-"'}
+      />,
+    );
+    await waitFor(() =>
+      expect(flow.container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(flow.container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(flow.container.querySelector(".katex-error")).toBeNull();
+    expect(flow.container).toHaveTextContent('echo "$HOME" && echo "$-"');
+    flow.unmount();
+
+    const plain = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'$x$ and echo "$HOME" && echo "$-"'}
+      />,
+    );
+    await waitFor(() =>
+      expect(plain.container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(plain.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      plain.container.querySelector(
+        '.katex annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    expect(plain.container).toHaveTextContent('echo "$HOME" && echo "$-"');
+    plain.unmount();
   });
 });
