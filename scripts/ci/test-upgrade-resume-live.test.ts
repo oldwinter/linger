@@ -34,6 +34,7 @@ import {
 } from "./test-upgrade-resume-live.mjs";
 import {
   buildLiveDaemonEnv,
+  selectRoomRepliesByActor,
   validatePhase1LiveReplies,
   validatePhase1LiveReply,
   validatePhase2LiveReplies,
@@ -341,6 +342,11 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
           'daemon stderr: {\\"password\\":\\"escapedStackPass77\\",\\"api_key\\":\\"escapedApiKey88\\"}',
         envLines:
           "OPENAI_API_KEY=rawOpenAiKey123 GEMINI_API_KEY='rawGeminiKey456' LINGER_GATEWAY_TOKEN=rawLingerTok789",
+        // Round 4 P1-5: double-quoted env assignments + stringified JSON OPENAI_API_KEY in runner_stderr_tail.
+        quotedEnvAssignments:
+          'OPENAI_API_KEY="doubleQuotedOpenAiSecret" GEMINI_API_KEY="doubleQuotedGeminiSecret" ANTHROPIC_API_KEY=\'singleQuotedAnthropicSecret\' OPENAI_API_KEY=bareOpenAiSecret',
+        runner_stderr_tail:
+          'child failed with env {"OPENAI_API_KEY":"stderrJsonOpenAiVal","GEMINI_API_KEY":"stderrJsonGeminiVal","ANTHROPIC_API_KEY":"stderrJsonAnthropicVal"} and OPENAI_API_KEY="stderrDoubleQuotedOpenAi"',
         thrown: errWithJsonPass,
       },
       homeAlias,
@@ -388,27 +394,67 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       "rawOpenAiKey123",
       "rawGeminiKey456",
       "rawLingerTok789",
+      "doubleQuotedOpenAiSecret",
+      "doubleQuotedGeminiSecret",
+      "singleQuotedAnthropicSecret",
+      "bareOpenAiSecret",
+      "stderrJsonOpenAiVal",
+      "stderrJsonGeminiVal",
+      "stderrJsonAnthropicVal",
+      "stderrDoubleQuotedOpenAi",
     ]) {
       expect(deepJson).not.toContain(leakedValue);
     }
 
-    // Verify sanitizeText directly scrubs stringified JSON and env assignments.
+    // Verify sanitizeText + serializeSanitizedReport handle double-quoted,
+    // single-quoted, and bare env assignments WITHOUT false-positive rejection.
     expect(
       sanitizeText(
-        '{"access_token":"rawAcc"} OPENAI_API_KEY=rawKey',
+        "OPENAI_API_KEY=\"secretDouble\" GEMINI_API_KEY='secretSingle' ANTHROPIC_API_KEY=secretBare",
         homeAlias,
         "",
       ),
-    ).toBe('{"access_token":"<redacted>"} OPENAI_API_KEY=<redacted>');
+    ).toBe(
+      "OPENAI_API_KEY=\"<redacted>\" GEMINI_API_KEY='<redacted>' ANTHROPIC_API_KEY=<redacted>",
+    );
+    expect(() =>
+      serializeSanitizedReport(
+        {
+          runner_stderr_tail:
+            'OPENAI_API_KEY="secretDouble" GEMINI_API_KEY=\'secretSingle\' OPENAI_API_KEY=secretBare {"OPENAI_API_KEY":"jsonSecret"}',
+        },
+        homeAlias,
+        "/tmp/linger-live-123",
+      ),
+    ).not.toThrow();
+
+    // Verify sanitizeText directly scrubs stringified JSON and env assignments.
+    expect(
+      sanitizeText(
+        '{"access_token":"rawAcc","OPENAI_API_KEY":"rawJsonOpenAi"} OPENAI_API_KEY=rawKey',
+        homeAlias,
+        "",
+      ),
+    ).toBe(
+      '{"access_token":"<redacted>","OPENAI_API_KEY":"<redacted>"} OPENAI_API_KEY=<redacted>',
+    );
 
     // Secondary scan MUST catch EVERY unredacted form if it bypassed sanitizeReport.
     for (const rawUnsanitizedPayload of [
       JSON.stringify({ nested: { refresh_token: "raw-refresh-123" } }),
       JSON.stringify({ raw: '{"access_token":"raw-stringified-access"}' }),
       JSON.stringify({
+        runner_stderr_tail: '{"OPENAI_API_KEY":"raw-stderr-json-openai"}',
+      }),
+      JSON.stringify({
+        runner_stderr_tail: '{"GEMINI_API_KEY":"raw-stderr-json-gemini"}',
+      }),
+      JSON.stringify({
         err: { stack: 'Error: {"password":"raw-stack-password"}\n at foo' },
       }),
       JSON.stringify({ stderr: "OPENAI_API_KEY=raw-openai-env-value" }),
+      JSON.stringify({ stderr: 'OPENAI_API_KEY="raw-double-quoted-openai"' }),
+      JSON.stringify({ stderr: "OPENAI_API_KEY='raw-single-quoted-openai'" }),
       JSON.stringify({ stderr: "GEMINI_API_KEY=raw-gemini-env-value" }),
       JSON.stringify({ stderr: "Authorization: Bearer raw-header-tok" }),
       JSON.stringify({ stderr: "api_key=raw-generic-api-key" }),
@@ -768,6 +814,98 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       expect(p2ExtraRoom.memoryVerified).toBe(false);
       expect(p2ExtraRoom.legacyFileVerified).toBe(false);
     }
+
+    // Round 4 P1-3: author_actor_id on real TeamHub messages is agent.actorId
+    // (DISTINCT from agent.agentId / agent_management_id). Verify [1, 1] passes
+    // via actorId, agentId does NOT falsely match, and [2, 1]/[1, 2]/0 fail!
+    const syntheticAgent = {
+      agentId: "agent_mgmt_019d_distinct",
+      actorId: "actor_agent_019d_distinct",
+    };
+    const humanActorId = "actor_owner_019d";
+    const roomAfterP1 = [
+      { id: "msg-h1", author_actor_id: humanActorId, body: "human turn 1" },
+      {
+        id: "msg-p1-1",
+        author_actor_id: syntheticAgent.actorId,
+        body: validP1,
+      },
+    ];
+    expect(
+      selectRoomRepliesByActor(roomAfterP1, syntheticAgent.agentId),
+    ).toEqual([]);
+    const selectedP1 = selectRoomRepliesByActor(
+      roomAfterP1,
+      syntheticAgent.actorId,
+    );
+    expect(selectedP1).toEqual([{ id: "msg-p1-1", body: validP1 }]);
+    expect(
+      validatePhase1LiveReplies({
+        runReplyIds: ["msg-p1-1"],
+        runReplyBodies: [validP1],
+        roomAgentReplies: selectedP1,
+        phase1Token,
+      }),
+    ).toEqual({ ok: true, tokenVerified: true });
+
+    const p1Ids = new Set(selectedP1.map((m) => m.id));
+    const roomAfterP2 = [
+      ...roomAfterP1,
+      { id: "msg-h2", author_actor_id: humanActorId, body: "human turn 2" },
+      {
+        id: "msg-p2-1",
+        author_actor_id: syntheticAgent.actorId,
+        body: validP2,
+      },
+    ];
+    const selectedP2 = selectRoomRepliesByActor(
+      roomAfterP2,
+      syntheticAgent.actorId,
+      p1Ids,
+    );
+    expect(selectedP2).toEqual([{ id: "msg-p2-1", body: validP2 }]);
+    expect(
+      selectRoomRepliesByActor(roomAfterP2, syntheticAgent.actorId),
+    ).toHaveLength(2);
+    expect(
+      validatePhase2LiveReplies({
+        runReplyIds: ["msg-p2-1"],
+        runReplyBodies: [validP2],
+        roomAgentReplies: selectedP2,
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      }),
+    ).toEqual({
+      ok: true,
+      ackVerified: true,
+      memoryVerified: true,
+      legacyFileVerified: true,
+    });
+
+    // [1, 2] with actorId: extra agent message in Room during Phase 2 MUST fail.
+    const roomAfterP2Extra = [
+      ...roomAfterP2,
+      {
+        id: "msg-p2-2",
+        author_actor_id: syntheticAgent.actorId,
+        body: "ERROR: trailing failure",
+      },
+    ];
+    expect(
+      validatePhase2LiveReplies({
+        runReplyIds: ["msg-p2-1"],
+        runReplyBodies: [validP2],
+        roomAgentReplies: selectRoomRepliesByActor(
+          roomAfterP2Extra,
+          syntheticAgent.actorId,
+          p1Ids,
+        ),
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      }).ok,
+    ).toBe(false);
 
     // 0-reply cases must also fail closed in both phases.
     expect(

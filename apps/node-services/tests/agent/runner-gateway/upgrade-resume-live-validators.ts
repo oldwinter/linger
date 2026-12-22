@@ -166,6 +166,29 @@ export interface LiveRoomReplySnapshot {
   readonly body: string;
 }
 
+export interface LiveRoomMessageSnapshot {
+  readonly id: string;
+  readonly author_actor_id: string;
+  readonly body: string;
+}
+
+/**
+ * Filters persisted TeamHub Room messages authored by the agent's `actorId`
+ * (NOT `agentId` / `agent_management_id`, which differs from `author_actor_id`
+ * in real TeamHub records).
+ */
+export const selectRoomRepliesByActor = (
+  messages: readonly LiveRoomMessageSnapshot[],
+  actorId: string,
+  excludeIds?: ReadonlySet<string>,
+): readonly LiveRoomReplySnapshot[] =>
+  messages
+    .filter(
+      (m) =>
+        m.author_actor_id === actorId && (!excludeIds || !excludeIds.has(m.id)),
+    )
+    .map((m) => ({ id: m.id, body: m.body }));
+
 /**
  * Strictly validates that Phase 1 produced EXACTLY 1 persisted run reply and
  * EXACTLY 1 agent message in the Room, and that this single reply matches the

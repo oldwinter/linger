@@ -320,130 +320,151 @@ const buildDaemonAndCliInto = async (
   return { daemon, cli };
 };
 
+const resolveP0DaemonBinaries = async (
+  env: NodeJS.ProcessEnv,
+): Promise<PrebuiltP0Binaries> => {
+  // Pass RAW untrimmed env values so trailing control characters (e.g. LF/CR)
+  // are rejected before any whitespace normalization (Round 4 P2).
+  const rawPrebuiltDaemon = env.LINGER_P0_DAEMON_BINARY ?? "";
+  const rawPrebuiltCli = env.LINGER_P0_TEAMHUB_CLI_DIR ?? "";
+  if (rawPrebuiltDaemon !== "" || rawPrebuiltCli !== "") {
+    if (rawPrebuiltDaemon === "" || rawPrebuiltCli === "") {
+      throw new Error(
+        "Both LINGER_P0_DAEMON_BINARY and LINGER_P0_TEAMHUB_CLI_DIR must be set together",
+      );
+    }
+    const [daemon, cli] = await Promise.all([
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "linger-computer-daemon",
+        rawPath: rawPrebuiltDaemon,
+        kind: "executable",
+        sourceRoots: daemonSourceRoots(),
+      }),
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_TEAMHUB_CLI_DIR",
+        label: "teamhub-cli",
+        rawPath: rawPrebuiltCli,
+        kind: "cli-dir",
+        sourceRoots: teamHubCliSourceRoots(),
+      }),
+    ]);
+    return { daemon, cli };
+  }
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "linger-p0-e2e-build-"));
+  ownedBuildRoots.add(root);
+  const built = await buildDaemonAndCliInto(root);
+  return { ...built, ownedBuildRoot: root };
+};
+
 /**
  * Resolves prebuilt `linger-computer-daemon` (`-tags=linger_daemon_fixture`)
  * and `teamhub-cli` artifacts for P0 real-process E2E suites.
  */
-export const ensureP0DaemonBinaries = (): Promise<PrebuiltP0Binaries> =>
-  (cachedDaemon ??= (async () => {
-    const prebuiltDaemon = (process.env.LINGER_P0_DAEMON_BINARY ?? "").trim();
-    const prebuiltCli = (process.env.LINGER_P0_TEAMHUB_CLI_DIR ?? "").trim();
-    if (prebuiltDaemon || prebuiltCli) {
-      if (!prebuiltDaemon || !prebuiltCli) {
-        throw new Error(
-          "Both LINGER_P0_DAEMON_BINARY and LINGER_P0_TEAMHUB_CLI_DIR must be set together",
-        );
-      }
-      const [daemon, cli] = await Promise.all([
-        validatePrebuiltP0Artifact({
-          envVar: "LINGER_P0_DAEMON_BINARY",
-          label: "linger-computer-daemon",
-          rawPath: prebuiltDaemon,
-          kind: "executable",
-          sourceRoots: daemonSourceRoots(),
-        }),
-        validatePrebuiltP0Artifact({
-          envVar: "LINGER_P0_TEAMHUB_CLI_DIR",
-          label: "teamhub-cli",
-          rawPath: prebuiltCli,
-          kind: "cli-dir",
-          sourceRoots: teamHubCliSourceRoots(),
-        }),
-      ]);
-      return { daemon, cli };
-    }
+export const ensureP0DaemonBinaries = (
+  env?: NodeJS.ProcessEnv,
+): Promise<PrebuiltP0Binaries> =>
+  env
+    ? resolveP0DaemonBinaries(env)
+    : (cachedDaemon ??= resolveP0DaemonBinaries(process.env));
 
-    const root = await mkdtemp(path.join(os.tmpdir(), "linger-p0-e2e-build-"));
-    ownedBuildRoots.add(root);
-    const built = await buildDaemonAndCliInto(root);
-    return { ...built, ownedBuildRoot: root };
-  })());
+const resolveP0FullStackBinaries = async (
+  env: NodeJS.ProcessEnv,
+  useEnvOverride: boolean,
+): Promise<PrebuiltP0FullStackBinaries> => {
+  const daemonAndCli = useEnvOverride
+    ? await resolveP0DaemonBinaries(env)
+    : await ensureP0DaemonBinaries();
+  const rawPrebuiltTeamhub = env.LINGER_P0_TEAMHUB_BINARY ?? "";
+  const rawPrebuiltMigrate = env.LINGER_P0_TEAMHUB_MIGRATE_BINARY ?? "";
+  const rawPrebuiltAccount = env.LINGER_P0_TEAMHUB_ACCOUNT_BINARY ?? "";
+
+  if (
+    rawPrebuiltTeamhub !== "" ||
+    rawPrebuiltMigrate !== "" ||
+    rawPrebuiltAccount !== ""
+  ) {
+    if (
+      rawPrebuiltTeamhub === "" ||
+      rawPrebuiltMigrate === "" ||
+      rawPrebuiltAccount === ""
+    ) {
+      throw new Error(
+        "LINGER_P0_TEAMHUB_BINARY, LINGER_P0_TEAMHUB_MIGRATE_BINARY, and LINGER_P0_TEAMHUB_ACCOUNT_BINARY must be set together",
+      );
+    }
+    const roots = teamHubSourceRoots();
+    const [teamhub, migrate, account] = await Promise.all([
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_TEAMHUB_BINARY",
+        label: "teamhub",
+        rawPath: rawPrebuiltTeamhub,
+        kind: "executable",
+        sourceRoots: roots,
+      }),
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_TEAMHUB_MIGRATE_BINARY",
+        label: "teamhub-migrate",
+        rawPath: rawPrebuiltMigrate,
+        kind: "executable",
+        sourceRoots: roots,
+      }),
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_TEAMHUB_ACCOUNT_BINARY",
+        label: "teamhub-account",
+        rawPath: rawPrebuiltAccount,
+        kind: "executable",
+        sourceRoots: roots,
+      }),
+    ]);
+    return { ...daemonAndCli, teamhub, migrate, account };
+  }
+
+  const root = await mkdtemp(
+    path.join(os.tmpdir(), "linger-p0-teamhub-build-"),
+  );
+  ownedBuildRoots.add(root);
+  const teamhub = path.join(root, "teamhub");
+  const migrate = path.join(root, "teamhub-migrate");
+  const account = path.join(root, "teamhub-account");
+  const teamHubDir = path.resolve(process.cwd(), "../teamhub");
+  const goEnv = cleanGoEnv();
+
+  const results = await Promise.allSettled([
+    execFileAsync(
+      "go",
+      ["build", "-trimpath", "-o", teamhub, "./cmd/teamhub"],
+      { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
+    ),
+    execFileAsync(
+      "go",
+      ["build", "-trimpath", "-o", migrate, "./cmd/migrate"],
+      { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
+    ),
+    execFileAsync(
+      "go",
+      ["build", "-trimpath", "-o", account, "./cmd/account"],
+      { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
+    ),
+  ]);
+  const failed = results.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (failed) throw failed.reason;
+  return { ...daemonAndCli, teamhub, migrate, account };
+};
 
 /**
  * Resolves prebuilt `linger-computer-daemon`, `teamhub-cli`, `teamhub`,
  * `migrate`, and `account` binaries for full-stack real-TeamHub E2E suites.
  */
-export const ensureP0FullStackBinaries =
-  (): Promise<PrebuiltP0FullStackBinaries> =>
-    (cachedFullStack ??= (async () => {
-      const daemonAndCli = await ensureP0DaemonBinaries();
-      const prebuiltTeamhub = (
-        process.env.LINGER_P0_TEAMHUB_BINARY ?? ""
-      ).trim();
-      const prebuiltMigrate = (
-        process.env.LINGER_P0_TEAMHUB_MIGRATE_BINARY ?? ""
-      ).trim();
-      const prebuiltAccount = (
-        process.env.LINGER_P0_TEAMHUB_ACCOUNT_BINARY ?? ""
-      ).trim();
-
-      if (prebuiltTeamhub || prebuiltMigrate || prebuiltAccount) {
-        if (!prebuiltTeamhub || !prebuiltMigrate || !prebuiltAccount) {
-          throw new Error(
-            "LINGER_P0_TEAMHUB_BINARY, LINGER_P0_TEAMHUB_MIGRATE_BINARY, and LINGER_P0_TEAMHUB_ACCOUNT_BINARY must be set together",
-          );
-        }
-        const roots = teamHubSourceRoots();
-        const [teamhub, migrate, account] = await Promise.all([
-          validatePrebuiltP0Artifact({
-            envVar: "LINGER_P0_TEAMHUB_BINARY",
-            label: "teamhub",
-            rawPath: prebuiltTeamhub,
-            kind: "executable",
-            sourceRoots: roots,
-          }),
-          validatePrebuiltP0Artifact({
-            envVar: "LINGER_P0_TEAMHUB_MIGRATE_BINARY",
-            label: "teamhub-migrate",
-            rawPath: prebuiltMigrate,
-            kind: "executable",
-            sourceRoots: roots,
-          }),
-          validatePrebuiltP0Artifact({
-            envVar: "LINGER_P0_TEAMHUB_ACCOUNT_BINARY",
-            label: "teamhub-account",
-            rawPath: prebuiltAccount,
-            kind: "executable",
-            sourceRoots: roots,
-          }),
-        ]);
-        return { ...daemonAndCli, teamhub, migrate, account };
-      }
-
-      const root = await mkdtemp(
-        path.join(os.tmpdir(), "linger-p0-teamhub-build-"),
-      );
-      ownedBuildRoots.add(root);
-      const teamhub = path.join(root, "teamhub");
-      const migrate = path.join(root, "teamhub-migrate");
-      const account = path.join(root, "teamhub-account");
-      const teamHubDir = path.resolve(process.cwd(), "../teamhub");
-      const goEnv = cleanGoEnv();
-
-      const results = await Promise.allSettled([
-        execFileAsync(
-          "go",
-          ["build", "-trimpath", "-o", teamhub, "./cmd/teamhub"],
-          { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
-        ),
-        execFileAsync(
-          "go",
-          ["build", "-trimpath", "-o", migrate, "./cmd/migrate"],
-          { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
-        ),
-        execFileAsync(
-          "go",
-          ["build", "-trimpath", "-o", account, "./cmd/account"],
-          { cwd: teamHubDir, env: goEnv, timeout: 240_000 },
-        ),
-      ]);
-      const failed = results.find(
-        (result): result is PromiseRejectedResult =>
-          result.status === "rejected",
-      );
-      if (failed) throw failed.reason;
-      return { ...daemonAndCli, teamhub, migrate, account };
-    })());
+export const ensureP0FullStackBinaries = (
+  env?: NodeJS.ProcessEnv,
+): Promise<PrebuiltP0FullStackBinaries> =>
+  env
+    ? resolveP0FullStackBinaries(env, true)
+    : (cachedFullStack ??= resolveP0FullStackBinaries(process.env, false));
 
 export const cleanupP0DaemonBuild = async (): Promise<void> => {
   await Promise.allSettled([

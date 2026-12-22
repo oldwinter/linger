@@ -28,6 +28,7 @@ import {
 } from "./real-teamhub-e2e-harness.js";
 import {
   buildLiveDaemonEnv,
+  selectRoomRepliesByActor,
   validatePhase1LiveReplies,
   validatePhase2LiveReplies,
   type LiveRuntimeType,
@@ -568,8 +569,9 @@ const runLiveUpgradeForRuntime = async (
       throw new Error(`Phase 1 turn failed: ${term1Str}`);
     }
     const roomMessagesAfterPhase1 = await stack.listRoomMessagesViaApi(roomId);
-    const phase1AgentReplies = roomMessagesAfterPhase1.filter(
-      (m) => m.author_actor_id === agent.agentId,
+    const phase1AgentReplies = selectRoomRepliesByActor(
+      roomMessagesAfterPhase1,
+      agent.actorId,
     );
     const phase1RunReplyBodies = await Promise.all(
       res1.replyMessageIds.map((id) =>
@@ -582,10 +584,7 @@ const runLiveUpgradeForRuntime = async (
     const phase1Check = validatePhase1LiveReplies({
       runReplyIds: res1.replyMessageIds,
       runReplyBodies: phase1RunReplyBodies,
-      roomAgentReplies: phase1AgentReplies.map((m) => ({
-        id: m.id,
-        body: m.body,
-      })),
+      roomAgentReplies: phase1AgentReplies,
       phase1Token,
     });
     phase1TokenVerified = phase1Check.tokenVerified;
@@ -679,9 +678,10 @@ const runLiveUpgradeForRuntime = async (
     }
 
     const persistedMessages = await stack.listRoomMessagesViaApi(roomId);
-    const phase2AgentReplies = persistedMessages.filter(
-      (m) =>
-        m.author_actor_id === agent.agentId && !phase1AgentReplyIds.has(m.id),
+    const phase2AgentReplies = selectRoomRepliesByActor(
+      persistedMessages,
+      agent.actorId,
+      phase1AgentReplyIds,
     );
     const phase2RunReplyBodies = await Promise.all(
       res2.replyMessageIds.map((id) =>
@@ -694,10 +694,7 @@ const runLiveUpgradeForRuntime = async (
     const phase2Check = validatePhase2LiveReplies({
       runReplyIds: res2.replyMessageIds,
       runReplyBodies: phase2RunReplyBodies,
-      roomAgentReplies: phase2AgentReplies.map((m) => ({
-        id: m.id,
-        body: m.body,
-      })),
+      roomAgentReplies: phase2AgentReplies,
       phase2AckToken,
       phase1Token,
       legacyFileToken,
@@ -714,8 +711,9 @@ const runLiveUpgradeForRuntime = async (
       (await readFile(legacyNotePath, "utf8").catch(() => "")).trim() ===
       legacyFileToken;
 
-    const totalAgentReplies = persistedMessages.filter(
-      (m) => m.author_actor_id === agent.agentId,
+    const totalAgentReplies = selectRoomRepliesByActor(
+      persistedMessages,
+      agent.actorId,
     );
     const bothRepliesPersisted =
       res1.replyMessageIds.length === 1 &&

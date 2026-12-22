@@ -15,6 +15,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   daemonSourceRoots,
+  ensureP0DaemonBinaries,
+  ensureP0FullStackBinaries,
   teamHubCliSourceRoots,
   teamHubSourceRoots,
   validatePrebuiltP0Artifact,
@@ -314,5 +316,74 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
     expect(
       cliRoots.some((p) => p.endsWith("contracts/generated/typescript")),
     ).toBe(true);
+  });
+
+  it("rejects trailing LF control characters across all 5 prebuilt env vars through ensureP0DaemonBinaries/ensureP0FullStackBinaries (Round 4 P2)", async () => {
+    const dir = makeTempDir("linger-prebuilt-entry-lf-");
+    const daemonBin = path.join(dir, "linger-computer-daemon");
+    const cliDir = path.join(dir, "teamhub-cli");
+    const teamhubBin = path.join(dir, "teamhub");
+    const migrateBin = path.join(dir, "teamhub-migrate");
+    const accountBin = path.join(dir, "teamhub-account");
+    mkdirSync(cliDir, { recursive: true });
+
+    const futureTime = new Date(Date.now() + 60_000);
+    for (const file of [daemonBin, teamhubBin, migrateBin, accountBin]) {
+      writeFileSync(file, "#!/bin/sh\nexit 0\n");
+      chmodSync(file, 0o755);
+      utimesSync(file, futureTime, futureTime);
+    }
+    const cliEntry = path.join(cliDir, "teamhub.js");
+    writeFileSync(cliEntry, "// fresh cli\n");
+    utimesSync(cliEntry, futureTime, futureTime);
+    utimesSync(cliDir, futureTime, futureTime);
+
+    const validEnv: NodeJS.ProcessEnv = {
+      LINGER_P0_DAEMON_BINARY: daemonBin,
+      LINGER_P0_TEAMHUB_CLI_DIR: cliDir,
+      LINGER_P0_TEAMHUB_BINARY: teamhubBin,
+      LINGER_P0_TEAMHUB_MIGRATE_BINARY: migrateBin,
+      LINGER_P0_TEAMHUB_ACCOUNT_BINARY: accountBin,
+    };
+
+    // Baseline: clean fresh paths pass both entrypoints.
+    await expect(ensureP0DaemonBinaries(validEnv)).resolves.toMatchObject({
+      daemon: expect.stringContaining("linger-computer-daemon"),
+      cli: expect.stringContaining("teamhub-cli"),
+    });
+    await expect(ensureP0FullStackBinaries(validEnv)).resolves.toMatchObject({
+      daemon: expect.stringContaining("linger-computer-daemon"),
+      cli: expect.stringContaining("teamhub-cli"),
+      teamhub: expect.stringContaining("teamhub"),
+      migrate: expect.stringContaining("teamhub-migrate"),
+      account: expect.stringContaining("teamhub-account"),
+    });
+
+    // All 5 env vars with a trailing LF MUST be rejected before any trim().
+    for (const envVar of [
+      "LINGER_P0_DAEMON_BINARY",
+      "LINGER_P0_TEAMHUB_CLI_DIR",
+      "LINGER_P0_TEAMHUB_BINARY",
+      "LINGER_P0_TEAMHUB_MIGRATE_BINARY",
+      "LINGER_P0_TEAMHUB_ACCOUNT_BINARY",
+    ] as const) {
+      const envWithLf: NodeJS.ProcessEnv = {
+        ...validEnv,
+        [envVar]: `${validEnv[envVar]}\n`,
+      };
+      await expect(
+        ensureP0FullStackBinaries(envWithLf),
+        `Expected ensureP0FullStackBinaries to reject trailing LF in ${envVar}`,
+      ).rejects.toThrow(/control characters/i);
+      if (
+        envVar === "LINGER_P0_DAEMON_BINARY" ||
+        envVar === "LINGER_P0_TEAMHUB_CLI_DIR"
+      ) {
+        await expect(
+          ensureP0DaemonBinaries(envWithLf),
+          `Expected ensureP0DaemonBinaries to reject trailing LF in ${envVar}`,
+        ).rejects.toThrow(/control characters/i);
+      }
+    }
   });
 });

@@ -296,6 +296,12 @@ function collectPathAliases(rawPath) {
 const SENSITIVE_FIELD_NAMES_PATTERN =
   "refresh_?token|access_?token|id_?token|session_?token|oauth_?token|auth_?token|gateway_?token|runner_?token|bearer_?token|csrf_?token|token|password|passwd|passphrase|secret|client_?secret|api_?secret|signing_?secret|api_?key|apikey|private_?key|access_?key|secret_?key|authorization|set-?cookie|cookie";
 
+// Unified sensitive key pattern covering both base secret names AND prefixed
+// env/config keys (OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY,
+// LINGER_*_TOKEN/KEY/SECRET/PASSWORD, *_API_KEY, *_TOKEN, *_SECRET, *_PASSWORD,
+// camelCase equivalents), while never matching safe telemetry keys (*_verified, *_present).
+const SENSITIVE_JSON_KEY_PATTERN = `(?:${SENSITIVE_FIELD_NAMES_PATTERN}|[A-Za-z0-9_-]*(?:[_-](?:api_?key|apikey|access_?token|refresh_?token|id_?token|auth_?token|session_?token|oauth_?token|bearer_?token|gateway_?token|runner_?token|token|secret|password|passwd|passphrase|private_?key|access_?key|secret_?key)|ApiKey|AccessToken|RefreshToken|IdToken|AuthToken|SessionToken|ClientSecret|PrivateKey|SecretKey|Password|Passwd))`;
+
 const ENV_SECRET_ASSIGNMENT_NAME_PATTERN =
   "(?:OPENAI_API_KEY|GEMINI_API_KEY|ANTHROPIC_API_KEY|LINGER_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)|[A-Z][A-Z0-9_]*(?:_API_KEY|_APIKEY|_ACCESS_TOKEN|_REFRESH_TOKEN|_ID_TOKEN|_AUTH_TOKEN|_SESSION_TOKEN|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_PRIVATE_KEY))";
 
@@ -318,35 +324,43 @@ export function isSensitiveObjectKey(rawKey) {
 }
 
 const ESCAPED_JSON_SECRET_RE = new RegExp(
-  `(\\\\+"(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\\\+"\\s*:\\s*\\\\+")(?!<redacted)(?:[^"\\\\]|\\\\(?!"))*(\\\\+")`,
+  `(\\\\+"(?:${SENSITIVE_JSON_KEY_PATTERN})\\\\+"\\s*:\\s*\\\\+")(?!<redacted)(?:[^"\\\\]|\\\\(?!"))*(\\\\+")`,
   "gi",
 );
 const DOUBLE_QUOTED_JSON_SECRET_RE = new RegExp(
-  `("(?:${SENSITIVE_FIELD_NAMES_PATTERN})"\\s*:\\s*")(?!<redacted)(?:\\\\.|[^"\\\\])*(")`,
+  `("(?:${SENSITIVE_JSON_KEY_PATTERN})"\\s*:\\s*")(?!<redacted)(?:\\\\.|[^"\\\\])*(")`,
   "gi",
 );
 const SINGLE_QUOTED_JSON_SECRET_RE = new RegExp(
-  `('(?:${SENSITIVE_FIELD_NAMES_PATTERN})'\\s*:\\s*')(?!<redacted)(?:\\\\.|[^'\\\\])*(')`,
+  `('(?:${SENSITIVE_JSON_KEY_PATTERN})'\\s*:\\s*')(?!<redacted)(?:\\\\.|[^'\\\\])*(')`,
   "gi",
 );
 const UNQUOTED_JSON_VALUE_SECRET_RE = new RegExp(
-  `((?:\\\\*["'])(?:${SENSITIVE_FIELD_NAMES_PATTERN})(?:\\\\*["'])\\s*:\\s*)(?!\\\\*["']|<redacted|null\\b|true\\b|false\\b)([^\\s,}\\]]+)`,
+  `((?:\\\\*["'])(?:${SENSITIVE_JSON_KEY_PATTERN})(?:\\\\*["'])\\s*:\\s*)(?!\\\\*["']|<redacted|null\\b|true\\b|false\\b)([^\\s,}\\]]+)`,
   "gi",
+);
+const ESCAPED_QUOTED_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(\\\\+")(?!<redacted)(?:[^"\\\\]|\\\\(?!"))*\\2`,
+  "g",
 );
 const QUOTED_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
   `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(["'])(?!<redacted)(?:\\\\.|[^"'\\\\])*\\2`,
   "g",
 );
 const UNQUOTED_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
-  `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(?!["']|<redacted)([^\\s"',;}\\])\`]+)`,
+  `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(?!\\\\*["']|<redacted)([^\\s"',;}\\])\`\\\\]+)`,
   "g",
 );
+const ESCAPED_QUOTED_KV_SECRET_RE = new RegExp(
+  `(\\b(?:${SENSITIVE_JSON_KEY_PATTERN})\\b\\s*[:=]\\s*)(\\\\+")(?!<redacted)(?:[^"\\\\]|\\\\(?!"))*\\2`,
+  "gi",
+);
 const QUOTED_KV_SECRET_RE = new RegExp(
-  `(\\b(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\b\\s*[:=]\\s*)(["'])(?!<redacted)(?:\\\\.|[^"'\\\\])*\\2`,
+  `(\\b(?:${SENSITIVE_JSON_KEY_PATTERN})\\b\\s*[:=]\\s*)(["'])(?!<redacted)(?:\\\\.|[^"'\\\\])*\\2`,
   "gi",
 );
 const GENERIC_KV_SECRET_RE = new RegExp(
-  `(\\b(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\b\\s*[:=]\\s*["']?)(?!<redacted)([^\\s"',;}\\])\`]+)`,
+  `(\\b(?:${SENSITIVE_JSON_KEY_PATTERN})\\b\\s*[:=]\\s*)(?!\\\\*["']|<redacted)([^\\s"',;}\\])\`\\\\]+)`,
   "gi",
 );
 
@@ -417,8 +431,13 @@ export function sanitizeText(value, homeDir = os.homedir(), tmpRoot = "") {
   out = out.replace(DOUBLE_QUOTED_JSON_SECRET_RE, "$1<redacted>$2");
   out = out.replace(SINGLE_QUOTED_JSON_SECRET_RE, "$1<redacted>$2");
   out = out.replace(UNQUOTED_JSON_VALUE_SECRET_RE, "$1<redacted>");
+  out = out.replace(
+    ESCAPED_QUOTED_ENV_SECRET_ASSIGNMENT_RE,
+    "$1$2<redacted>$2",
+  );
   out = out.replace(QUOTED_ENV_SECRET_ASSIGNMENT_RE, "$1$2<redacted>$2");
   out = out.replace(UNQUOTED_ENV_SECRET_ASSIGNMENT_RE, "$1<redacted>");
+  out = out.replace(ESCAPED_QUOTED_KV_SECRET_RE, "$1$2<redacted>$2");
   out = out.replace(QUOTED_KV_SECRET_RE, "$1$2<redacted>$2");
   out = out.replace(GENERIC_KV_SECRET_RE, "$1<redacted>");
   return out;
@@ -507,34 +526,34 @@ const RESIDUAL_SECRET_PATTERNS = [
   {
     label: "unredacted sensitive JSON field",
     pattern: new RegExp(
-      `"(?:${SENSITIVE_FIELD_NAMES_PATTERN})"\\s*:(?!\\s*(?:"<redacted(?:-[a-z-]+)?>"|null\\b))`,
+      `"(?:${SENSITIVE_JSON_KEY_PATTERN})"\\s*:(?!\\s*(?:"<redacted(?:-[a-z-]+)?>"|null\\b))`,
       "i",
     ),
   },
   {
     label: "unredacted stringified JSON secret",
     pattern: new RegExp(
-      `\\\\+"(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\\\+"\\s*:(?!\\s*(?:\\\\+"<redacted|<redacted|null\\b|true\\b|false\\b))`,
+      `\\\\+"(?:${SENSITIVE_JSON_KEY_PATTERN})\\\\+"\\s*:(?!\\s*(?:\\\\+"<redacted|<redacted|null\\b|true\\b|false\\b))`,
       "i",
     ),
   },
   {
     label: "unredacted single-quoted secret",
     pattern: new RegExp(
-      `'(?:${SENSITIVE_FIELD_NAMES_PATTERN})'\\s*:(?!\\s*'<redacted)`,
+      `'(?:${SENSITIVE_JSON_KEY_PATTERN})'\\s*:(?!\\s*'<redacted)`,
       "i",
     ),
   },
   {
     label: "unredacted env secret assignment",
     pattern: new RegExp(
-      `\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=(?!\\s*["']?<redacted)\\s*["']?[^\\s"',;}\\])\`]+`,
+      `\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=(?!\\s*(?:\\\\*["'])?<redacted)(?!\\s*(?:\\\\*["']){2}(?:\\s|$|[,;}\\])]))\\s*(?:\\\\*["'])?[^\\s"',;}\\])\`\\\\]+`,
     ),
   },
   {
     label: "unredacted key=value secret",
     pattern: new RegExp(
-      `\\b(?:refresh_?token|access_?token|id_?token|session_?token|oauth_?token|auth_?token|api_?key|apikey|client_?secret|password|passwd|private_?key)\\s*=(?!\\s*["']?<redacted)\\s*["']?[^\\s"',;}\\])\`]+`,
+      `\\b(?:${SENSITIVE_JSON_KEY_PATTERN})\\s*=(?!\\s*(?:\\\\*["'])?<redacted)(?!\\s*(?:\\\\*["']){2}(?:\\s|$|[,;}\\])]))\\s*(?:\\\\*["'])?[^\\s"',;}\\])\`\\\\]+`,
       "i",
     ),
   },
