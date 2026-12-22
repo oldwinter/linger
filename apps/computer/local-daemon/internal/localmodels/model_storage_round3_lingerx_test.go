@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -125,45 +126,68 @@ func TestTrashDeleteSurfacesPendingForUnreadableJSONRecord(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows Trash fails closed before prune; POSIX layout test")
 	}
-	trashHomeForTest(t)
-	fake := newFakeTool(t)
-	pathA := filepath.Join(modelsDirOf(fake), "model-a.gguf")
-	writeModelFile(t, pathA, "weights-a")
-	files := []map[string]any{
-		{"path": pathA, "role": "weights", "size_bytes": 9, "present": true},
-	}
-	fake.write("status.json", status(storageEntryWithFiles(t, fake, files)))
-	recordDir := filepath.Join(fake.tool.StateDirectory, "library", "models")
-	if err := os.MkdirAll(recordDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(recordDir, "broken.json"), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	indexDoc := map[string]any{
-		"schema": "localmodels.runtime-index/v1",
-		"models": []any{map[string]any{"id": storageTestModel}},
-	}
-	encoded, err := json.Marshal(indexDoc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fake.tool.StateDirectory, "runtime-index.json"), encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	library := newLibrary(t, fake, &recorder{}, time.Second)
-	library.Refresh(context.Background())
-	result, err := library.TrashDeleteModel(context.Background(), storageTestModel, false)
-	if err != nil {
-		t.Fatalf("TrashDeleteModel: %v", err)
-	}
-	if !result.Trashed {
-		t.Fatalf("result = %+v, want trashed", result)
-	}
-	if result.Warning != "files_moved_record_cleanup_pending" {
-		t.Fatalf("warning = %q, want pending for unreadable JSON record", result.Warning)
-	}
-	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
-		t.Fatalf("weights must be in Trash (err=%v)", err)
+	for _, tc := range []struct {
+		name        string
+		brokenJSON  bool
+		wantWarning string
+	}{
+		{name: "control without broken JSON", brokenJSON: false, wantWarning: ""},
+		{name: "broken JSON surfaces pending", brokenJSON: true, wantWarning: "files_moved_record_cleanup_pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trashHomeForTest(t)
+			fake := newFakeTool(t)
+			pathA := filepath.Join(modelsDirOf(fake), "model-a.gguf")
+			writeModelFile(t, pathA, "weights-a")
+			files := []map[string]any{
+				{"path": pathA, "role": "weights", "size_bytes": 9, "present": true},
+			}
+			fake.write("status.json", status(storageEntryWithFiles(t, fake, files)))
+			recordDir := filepath.Join(fake.tool.StateDirectory, "library", "models")
+			if err := os.MkdirAll(recordDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.brokenJSON {
+				if err := os.WriteFile(filepath.Join(recordDir, "broken.json"), []byte("{not json"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			indexDoc := map[string]any{
+				"schema": "localmodels.runtime-index/v1",
+				"models": []any{map[string]any{"id": storageTestModel}},
+			}
+			encoded, err := json.Marshal(indexDoc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(fake.tool.StateDirectory, "runtime-index.json"), encoded, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			library := newLibrary(t, fake, &recorder{}, time.Second)
+			library.Refresh(context.Background())
+			// Post-delete refresh must report the model absent (real
+			// deletion outcome), so any warning can only come from prune.
+			fake.write("status.json", statusAfterAbsent())
+			result, err := library.TrashDeleteModel(context.Background(), storageTestModel, false)
+			if err != nil {
+				t.Fatalf("TrashDeleteModel: %v", err)
+			}
+			if !result.Trashed {
+				t.Fatalf("result = %+v, want trashed", result)
+			}
+			if result.Warning != tc.wantWarning {
+				t.Fatalf("warning = %q, want %q", result.Warning, tc.wantWarning)
+			}
+			rawIndex, err := os.ReadFile(filepath.Join(fake.tool.StateDirectory, "runtime-index.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawIndex), storageTestModel) {
+				t.Fatalf("runtime index must be cleared of the model: %s", rawIndex)
+			}
+			if _, err := os.Stat(pathA); !os.IsNotExist(err) {
+				t.Fatalf("weights must be in Trash (err=%v)", err)
+			}
+		})
 	}
 }

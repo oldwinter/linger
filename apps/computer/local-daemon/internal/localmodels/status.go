@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -250,7 +252,7 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 				model.State = compat
 			}
 		}
-		model.Storage = sanitizeStorage(entry.Storage, model.State)
+		model.Storage = sanitizeStorage(entry.Storage, model.State, model.ID)
 		model.EngineUpdate = sanitizeEngineUpdate(entry.InstalledEngine, entry.TargetEngine, entry.EngineUpdate, model.State)
 		applyCatalogMeta(&model, entry)
 		sanitizeModel(&model)
@@ -297,7 +299,36 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 	return snapshot, specs, nil
 }
 
-func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage {
+// malformedInventoryModels records models whose raw storage inventory
+// contained a present=true entry that sanitizeStorage had to trim, clean,
+// clip, or drop. Such normalization loses the information needed to prove
+// Trash targets, so Trash/delete refuses fail-closed for those models
+// until a clean inventory arrives.
+var (
+	malformedInventoryMu     sync.Mutex
+	malformedInventoryModels = map[string]bool{}
+)
+
+func recordInventoryMalformed(modelID string, malformed bool) {
+	if strings.TrimSpace(modelID) == "" {
+		return
+	}
+	malformedInventoryMu.Lock()
+	defer malformedInventoryMu.Unlock()
+	if malformed {
+		malformedInventoryModels[modelID] = true
+	} else {
+		delete(malformedInventoryModels, modelID)
+	}
+}
+
+func inventoryMalformed(modelID string) bool {
+	malformedInventoryMu.Lock()
+	defer malformedInventoryMu.Unlock()
+	return malformedInventoryModels[modelID]
+}
+
+func sanitizeStorage(raw json.RawMessage, state string, modelID string) *wire.LocalModelStorage {
 	if state == "absent" || len(raw) == 0 {
 		return nil
 	}
@@ -322,6 +353,19 @@ func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage 
 	if err := json.Unmarshal(trimmed, &parsed); err != nil {
 		return nil
 	}
+	// Detect malformed present entries on the RAW paths before any
+	// trimming/cleaning/clipping below loses the evidence.
+	malformed := len(parsed.Files) > 256
+	for _, entry := range parsed.Files {
+		if !entry.Present {
+			continue
+		}
+		trimmedPath := strings.TrimSpace(entry.Path)
+		if trimmedPath == "" || entry.Path != trimmedPath || entry.Path != filepath.Clean(entry.Path) || utf8.RuneCountInString(trimmedPath) > 4096 {
+			malformed = true
+		}
+	}
+	recordInventoryMalformed(modelID, malformed)
 	dir := clip(strings.TrimSpace(parsed.Dir), 4096)
 	primaryPath := clip(strings.TrimSpace(parsed.PrimaryPath), 4096)
 	if dir == "" || primaryPath == "" || len(parsed.Files) == 0 {
