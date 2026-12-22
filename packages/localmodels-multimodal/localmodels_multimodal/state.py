@@ -74,6 +74,10 @@ class RuntimePaths:
     def hardware_accel_file(self) -> Path:
         return self.multimodal_state_root / "hardware_accel.json"
 
+    @property
+    def custom_models_file(self) -> Path:
+        return self.multimodal_state_root / "custom-models.json"
+
     def resolved_home(self) -> Path:
         if self.home_dir is not None:
             return self.home_dir
@@ -328,13 +332,39 @@ def atomic_swap_directory(
                 os.kill(os.getpid(), sig_to_raise)
 
 
-def atomic_write_json(path: Path, payload: Dict[str, Any], trusted_root: Optional[Path] = None) -> None:
+def atomic_write_json(
+    path: Path,
+    payload: Dict[str, Any],
+    trusted_root: Optional[Path] = None,
+    *,
+    compact: bool = False,
+    ensure_ascii: bool = True,
+    max_bytes: Optional[int] = None,
+) -> None:
     if trusted_root is not None:
         assert_no_symlink_in_tree(path, trusted_root)
     elif path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"refusing to write JSON through symlink: {path}")
+    if compact:
+        encoded = json.dumps(
+            payload,
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=ensure_ascii,
+        )
+    else:
+        encoded = json.dumps(
+            payload,
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=ensure_ascii,
+        )
+    data = encoded.encode("utf-8") + b"\n"
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(
+            f"JSON payload exceeds maximum size ({len(data)} > {max_bytes} bytes): {path.name}"
+        )
     ensure_private_dir(path.parent, trusted_root=trusted_root)
-    data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -361,12 +391,13 @@ def read_json_bounded(
     trusted_root: Optional[Path] = None,
     *,
     raise_on_io_error: bool = False,
+    raise_on_corrupt: bool = False,
 ) -> Optional[Dict[str, Any]]:
     if trusted_root is not None:
         try:
             assert_no_symlink_in_tree(path, trusted_root)
         except ValueError:
-            if raise_on_io_error:
+            if raise_on_io_error or raise_on_corrupt:
                 raise
             return None
         except OSError:
@@ -382,10 +413,18 @@ def read_json_bounded(
             raise
         return None
     if stat.S_ISLNK(st.st_mode):
-        if raise_on_io_error:
+        if raise_on_io_error or raise_on_corrupt:
             raise ValueError(f"refusing to read symlinked JSON file: {path}")
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+    if not stat.S_ISREG(st.st_mode):
+        if raise_on_corrupt:
+            raise ValueError(f"state JSON path is not a regular file: {path}")
+        return None
+    if st.st_size > max_bytes:
+        if raise_on_corrupt:
+            raise ValueError(
+                f"JSON file exceeds maximum readable size ({st.st_size} > {max_bytes} bytes): {path}"
+            )
         return None
     try:
         raw = path.read_bytes()
@@ -396,12 +435,22 @@ def read_json_bounded(
             raise
         return None
     if len(raw) > max_bytes:
+        if raise_on_corrupt:
+            raise ValueError(
+                f"JSON file exceeds maximum readable size ({len(raw)} > {max_bytes} bytes): {path}"
+            )
         return None
     try:
         parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if raise_on_corrupt:
+            raise ValueError(f"corrupted JSON state file {path.name}: {exc}") from exc
         return None
+    if not isinstance(parsed, dict):
+        if raise_on_corrupt:
+            raise ValueError(f"invalid JSON state root in {path.name}: expected object")
+        return None
+    return parsed
 
 
 def directory_size_bytes(path: Path) -> int:
@@ -678,40 +727,69 @@ def clear_job_record(paths: RuntimePaths, target_type: str, target_id: str) -> N
         pass
 
 
+_IN_PROCESS_LOCKS_GUARD = threading.Lock()
+_IN_PROCESS_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _in_process_lock_for(path: Path) -> threading.Lock:
+    key = os.path.abspath(str(path))
+    with _IN_PROCESS_LOCKS_GUARD:
+        lock = _IN_PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _IN_PROCESS_LOCKS[key] = lock
+        return lock
+
+
 class TargetLock:
-    """Non-blocking per-target file lock preventing concurrent mutations."""
+    """Non-blocking per-target lock preventing concurrent mutations across threads and processes."""
 
     def __init__(self, paths: RuntimePaths, target_type: str, target_id: str) -> None:
         self._state_dir = paths.state_dir
         self._path = paths.lock_file(target_type, target_id)
         self._fd: Optional[int] = None
+        self._thread_lock: Optional[threading.Lock] = None
 
     def acquire(self) -> bool:
         ensure_private_dir(self._path.parent, trusted_root=self._state_dir)
         assert_no_symlink_in_tree(self._path, self._state_dir)
-        fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, PRIVATE_FILE_MODE)
+        tlock = _in_process_lock_for(self._path)
+        if not tlock.acquire(blocking=False):
+            return False
+        try:
+            fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, PRIVATE_FILE_MODE)
+        except Exception:
+            tlock.release()
+            raise
         if fcntl is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 os.close(fd)
+                tlock.release()
                 return False
         self._fd = fd
+        self._thread_lock = tlock
         return True
 
     def release(self) -> None:
-        if self._fd is None:
-            return
-        try:
-            if fcntl is not None:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(self._fd)
-        except OSError:
-            pass
-        self._fd = None
+        if self._fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if self._thread_lock is not None:
+            try:
+                self._thread_lock.release()
+            except RuntimeError:
+                pass
+            self._thread_lock = None
 
     def __enter__(self) -> "TargetLock":
         if not self.acquire():

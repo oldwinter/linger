@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1716,6 +1717,40 @@ func TestDecodeSidecarRuntimePayloadForwardCompatStates(t *testing.T) {
 			_, outcome, err := decodeSidecarRuntimePayload([]byte(raw))
 			if outcome != sidecarHTTPFallback || err == nil {
 				t.Fatalf("raw=%s: got (outcome=%v, err=%v), want sidecarHTTPFallback", raw, outcome, err)
+			}
+		}
+	})
+
+	t.Run("vad_detector_preserved_for_allowlisted_values_and_invalid_dropped", func(t *testing.T) {
+		cases := []struct {
+			input string
+			want  string
+		}{
+			{input: "silero", want: "silero"},
+			{input: "rms_fallback", want: "rms_fallback"},
+			{input: "unknown", want: "unknown"},
+			{input: "SILERO", want: "silero"},
+			{input: "bogus_detector", want: ""},
+		}
+		for _, tc := range cases {
+			raw := []byte(fmt.Sprintf(`{
+				"running": true,
+				"state": "loaded",
+				"active_model": "sensevoice-small",
+				"requested_device": "gpu",
+				"keep_loaded_seconds": 900,
+				"vad_detector": %q
+			}`, tc.input))
+			rt, outcome, err := decodeSidecarRuntimePayload(raw)
+			if err != nil || outcome != sidecarHTTPOK {
+				t.Fatalf("input=%q: decodeSidecarRuntimePayload = (%+v, %v, %v)", tc.input, rt, outcome, err)
+			}
+			wireRT, _, _ := mapSpeechRuntimeFromPayload(&rt)
+			if wireRT == nil {
+				t.Fatalf("input=%q: mapSpeechRuntimeFromPayload returned nil", tc.input)
+			}
+			if wireRT.VadDetector != tc.want {
+				t.Fatalf("input=%q: wireRT.VadDetector = %q, want %q", tc.input, wireRT.VadDetector, tc.want)
 			}
 		}
 	})

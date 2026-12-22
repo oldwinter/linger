@@ -191,6 +191,7 @@ type LocalAiController struct {
 	meshLoopInterval      time.Duration
 	classifierTimeout     time.Duration
 	now                   func() time.Time
+	opIdem                daemonOpIdempotencyCache
 }
 
 // NewLocalAiController initializes a LocalAiController with volatile in-memory
@@ -1450,17 +1451,56 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.OCR(ctx, rawPayload)
+	case "local_custom_models_list":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ListCustomModels(ctx)
+	case "local_custom_models_probe":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ProbeCustomModel(ctx, rawPayload)
+	case "local_custom_models_install":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		var meta multimodal.CustomModelInstallRequest
+		_ = json.Unmarshal(rawPayload, &meta)
+		opID := strings.TrimSpace(meta.OperationID)
+		meta.OperationID = ""
+		return c.opIdem.Execute(ctx, "local_custom_models_install", opID, meta, func() (map[string]any, error) {
+			return svc.InstallCustomModel(ctx, rawPayload)
+		})
+	case "local_custom_models_remove":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		var meta multimodal.CustomModelRemoveRequest
+		_ = json.Unmarshal(rawPayload, &meta)
+		opID := strings.TrimSpace(meta.OperationID)
+		meta.OperationID = ""
+		return c.opIdem.Execute(ctx, "local_custom_models_remove", opID, meta, func() (map[string]any, error) {
+			return svc.RemoveCustomModel(ctx, rawPayload)
+		})
 	case "hardware_accel_get":
 		return c.hardwareAccelGet(), nil
 	case "hardware_accel_set":
 		var req struct {
-			Enabled *bool `json:"enabled"`
-			Seq     int64 `json:"seq,omitempty"`
+			Enabled     *bool  `json:"enabled"`
+			Seq         int64  `json:"seq,omitempty"`
+			OperationID string `json:"operation_id,omitempty"`
 		}
 		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.Enabled == nil {
 			return nil, errors.New("invalid hardware_accel_set payload")
 		}
-		return c.hardwareAccelSet(*req.Enabled, req.Seq)
+		semantic := struct {
+			Enabled bool  `json:"enabled"`
+			Seq     int64 `json:"seq,omitempty"`
+		}{Enabled: *req.Enabled, Seq: req.Seq}
+		return c.opIdem.Execute(ctx, "hardware_accel_set", req.OperationID, semantic, func() (map[string]any, error) {
+			return c.hardwareAccelSet(*req.Enabled, req.Seq)
+		})
 	case "dsh_settings_get":
 		return c.dshSettingsGet()
 	case "dsh_settings_set":

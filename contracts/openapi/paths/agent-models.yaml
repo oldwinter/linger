@@ -681,3 +681,367 @@ magpieRestore:
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+accel:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentModelsAccel
+    summary: Read hardware acceleration settings and active GPU provider on the owned Local Computer.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Hardware acceleration status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsAccelResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer hardware acceleration query timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  put:
+    tags: [Agent Business API]
+    operationId: setAgentModelsAccel
+    summary: Enable or disable GPU hardware acceleration on the owned Local Computer.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsAccelSetRequest"
+    responses:
+      "200":
+        description: Updated hardware acceleration status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsAccelResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer hardware acceleration update timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+multimodalList:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentMultimodalModels
+    summary: List managed multimodal engines, built-in models, and live ONNX/Audio resident memory.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Multimodal engines and built-in model inventory.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMultimodalListResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer multimodal inventory query timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+multimodalInstall:
+  post:
+    tags: [Agent Business API]
+    operationId: installAgentMultimodalModel
+    summary: Request Sponsor confirmation to install a managed multimodal engine or built-in model.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMultimodalTargetRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+multimodalRemove:
+  post:
+    tags: [Agent Business API]
+    operationId: removeAgentMultimodalModel
+    summary: Request Sponsor confirmation to remove an installed multimodal engine or built-in model.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsMultimodalTargetRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+customList:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentCustomModels
+    summary: List registered custom local models on the owned Local Computer.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Registered custom local models.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomListResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer custom model list request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+customProbe:
+  post:
+    tags: [Agent Business API]
+    operationId: probeAgentCustomModel
+    summary: Probe a remote HuggingFace or ModelScope repository before installing.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 20000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomProbeRequest"
+    responses:
+      "200":
+        description: Detected repository format, suggested engine, disk size, and memory fit.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomProbeResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Remote custom model repository probe timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+customInstall:
+  post:
+    tags: [Agent Business API]
+    operationId: installAgentCustomModel
+    summary: Request Sponsor confirmation to install a remote custom model repository.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomInstallRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+customImport:
+  post:
+    tags: [Agent Business API]
+    operationId: importAgentCustomModel
+    summary: Import an existing local weights directory in non-destructive read-only reference mode.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomImportRequest"
+    responses:
+      "200":
+        description: Imported local custom model entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomImportResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local directory custom model import timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+customRemove:
+  post:
+    tags: [Agent Business API]
+    operationId: removeAgentCustomModel
+    summary: Request Sponsor confirmation to remove or unregister a custom local model.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-models.yaml#/components/schemas/AgentModelsCustomRemoveRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

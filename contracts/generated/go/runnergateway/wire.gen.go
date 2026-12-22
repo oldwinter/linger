@@ -3410,6 +3410,7 @@ type LocalSpeechRuntime struct {
 	KeepLoadedSeconds    int64   `json:"keep_loaded_seconds"`
 	IdleRemainingSeconds *uint64 `json:"idle_remaining_seconds,omitempty"`
 	ActiveSessions       uint64  `json:"active_sessions"`
+	VadDetector          string  `json:"vad_detector,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalSpeechRuntime.

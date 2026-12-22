@@ -177,6 +177,7 @@ type ONNXAdapter struct {
 	activeProvider  string
 	runningAccel    bool
 	hasRunningAccel bool
+	loadedModels    map[string]bool
 	inFlight        int
 	idleTimer       *time.Timer
 	stopWg          sync.WaitGroup
@@ -541,6 +542,43 @@ func onnxModelDirName(modelID string) string {
 	}
 }
 
+// ResidentMemory returns the real estimated resident RAM used by currently
+// loaded ONNX models when the loopback onnx_server.py worker is alive, or 0
+// when unloaded/idle. Never spawns Python or fakes non-zero numbers.
+func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
+	if a == nil {
+		return 0, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cmd == nil || a.serverURL == "" {
+		return 0, nil
+	}
+	var total uint64
+	active := make([]string, 0, len(a.loadedModels))
+	for modelID, loaded := range a.loadedModels {
+		if !loaded {
+			continue
+		}
+		active = append(active, modelID)
+		switch modelID {
+		case ONNXModelEmbeddingID:
+			total += 750_000_000
+		case ONNXModelRerankerID:
+			total += 645_864_371
+		case ONNXModelOCRID:
+			total += 512 << 20
+		default:
+			total += 256 << 20
+		}
+	}
+	slices.Sort(active)
+	if len(active) == 0 {
+		return 0, nil
+	}
+	return total, active
+}
+
 // Status returns a live summary of ONNX Runtime, installed models, active EP,
 // and retrieval proxy availability without spawning Python.
 func (a *ONNXAdapter) Status() ONNXStatus {
@@ -788,11 +826,15 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 	if result.Lines == nil {
 		result.Lines = []OCRLine{}
 	}
-	if strings.TrimSpace(result.Provider) != "" {
-		a.mu.Lock()
-		a.activeProvider = strings.TrimSpace(result.Provider)
-		a.mu.Unlock()
+	a.mu.Lock()
+	if a.loadedModels == nil {
+		a.loadedModels = make(map[string]bool)
 	}
+	a.loadedModels[ONNXModelOCRID] = true
+	if strings.TrimSpace(result.Provider) != "" {
+		a.activeProvider = strings.TrimSpace(result.Provider)
+	}
+	a.mu.Unlock()
 	return result, nil
 }
 
@@ -935,11 +977,15 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			var providerProbe struct {
 				Provider string `json:"provider"`
 			}
-			if json.Unmarshal(respBody, &providerProbe) == nil && strings.TrimSpace(providerProbe.Provider) != "" {
-				a.mu.Lock()
-				a.activeProvider = strings.TrimSpace(providerProbe.Provider)
-				a.mu.Unlock()
+			a.mu.Lock()
+			if a.loadedModels == nil {
+				a.loadedModels = make(map[string]bool)
 			}
+			a.loadedModels[requiredModelID] = true
+			if json.Unmarshal(respBody, &providerProbe) == nil && strings.TrimSpace(providerProbe.Provider) != "" {
+				a.activeProvider = strings.TrimSpace(providerProbe.Provider)
+			}
+			a.mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1069,6 +1115,7 @@ func (a *ONNXAdapter) clearServerLocked() {
 	a.serverToken = ""
 	a.activeProvider = ""
 	a.hasRunningAccel = false
+	a.loadedModels = nil
 }
 
 func (a *ONNXAdapter) resolveVenvPython() (string, bool) {

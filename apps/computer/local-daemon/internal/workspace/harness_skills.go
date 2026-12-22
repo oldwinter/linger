@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -103,34 +104,47 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	allowedCanonicalRoots := make([]string, 0, len(specs))
 	for _, spec := range specs {
-		if resolved, err := filepath.EvalSymlinks(spec.dir); err == nil {
-			allowedCanonicalRoots = append(allowedCanonicalRoots, filepath.Clean(resolved))
+		resolved, err := filepath.EvalSymlinks(spec.dir)
+		if err != nil {
+			if isPermissionError(err) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			continue
 		}
+		allowedCanonicalRoots = append(allowedCanonicalRoots, filepath.Clean(resolved))
 	}
 	var result []HarnessSkill
 	seen := map[string]bool{}
+	scannedEntries := 0
 	scan := func(root, source string) error {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
+		if exceeded {
+			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if len(result) >= 256 {
-				return errors.New("Harness Skill catalog exceeds 256 entries")
-			}
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
 			entryInfo, lstatErr := os.Lstat(entryPath)
-			if lstatErr != nil || entryInfo.Mode()&os.ModeIrregular != 0 {
+			if lstatErr != nil {
+				if isPermissionError(lstatErr) {
+					return ErrSkillDirectoryUnreadable
+				}
+				continue
+			}
+			if entryInfo.Mode()&os.ModeIrregular != 0 {
 				continue
 			}
 			canonicalDir, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
 				continue
 			}
 			canonicalDir = filepath.Clean(canonicalDir)
@@ -138,10 +152,19 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				continue
 			}
 			dirInfo, err := os.Stat(canonicalDir)
-			if err != nil || !dirInfo.IsDir() {
+			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
 				continue
 			}
-			raw, ok := readConfinedSkillManifest(canonicalDir)
+			if !dirInfo.IsDir() {
+				continue
+			}
+			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
+			if permErr != nil {
+				return ErrSkillDirectoryUnreadable
+			}
 			if !ok {
 				continue
 			}
@@ -152,6 +175,9 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
 			if seen[canonicalManifest] {
 				continue
+			}
+			if len(result) >= 256 {
+				return errors.New("Harness Skill catalog exceeds 256 entries")
 			}
 			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
@@ -179,35 +205,47 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 		if err != nil {
 			continue
 		}
-		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		if rel != "." && rel != ".." && !filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
 }
 
-func readConfinedSkillManifest(canonicalDir string) ([]byte, bool) {
+func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
 	dirRoot, err := os.OpenRoot(canonicalDir)
 	if err != nil {
-		return nil, false
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	defer dirRoot.Close()
 	info, err := dirRoot.Lstat("SKILL.md")
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
-		return nil, false
-	}
-	file, err := dirRoot.Open("SKILL.md")
 	if err != nil {
-		return nil, false
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return nil, false, nil
+	}
+	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags, 0)
+	if err != nil {
+		if isPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	defer file.Close()
 	statInfo, err := file.Stat()
-	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 {
-		return nil, false
+	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
+		return nil, false, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
 	if err != nil || len(raw) > 64*1024 {
-		return nil, false
+		return nil, false, nil
 	}
-	return raw, true
+	return raw, true, nil
 }

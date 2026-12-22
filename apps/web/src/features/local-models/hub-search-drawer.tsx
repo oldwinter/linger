@@ -1,17 +1,20 @@
 import {
   ArrowUpRight01Icon,
+  CheckmarkCircle02Icon,
   ComputerTerminal01Icon,
+  Download01Icon,
   RefreshIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
-import { type FormEvent, lazy, Suspense, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type FormEvent, lazy, Suspense, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAirgap } from "@/features/airgap/airgap-context";
 import { systemTelemetryQueryOptions } from "@/features/system-monitor/system-monitor-queries";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
@@ -27,15 +30,70 @@ import { localModelsMessages as m } from "./local-models.messages";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import {
   localModelsHubSearchQueryOptions,
+  localMultimodalStatusQueryKey,
   type HubSearchFitGrade,
   type HubSearchResult,
   type LocalModelsView,
   type LocalMultimodalStatusView,
 } from "./local-models-queries";
 import { formatGigabytes } from "./local-models-rules";
+import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
+import {
+  installLocalCustomModel,
+  localCustomModelsQueryKey,
+  localCustomModelsQueryOptions,
+  type LocalCustomModelCategory,
+  type LocalCustomModelView,
+} from "./multi-angle/custom-models-queries";
 
 type HubSource = "all" | "huggingface" | "modelscope";
-type HubFormat = "auto" | "mlx" | "gguf";
+type HubFormat = "auto" | "mlx" | "gguf" | "onnx" | "all";
+type HubModalityPill =
+  | "all"
+  | "llm"
+  | "vlm"
+  | "embedding"
+  | "reranker"
+  | "asr"
+  | "tts"
+  | "ocr"
+  | "image"
+  | "video";
+
+function matchCustomEntryForHubItem(
+  models: readonly LocalCustomModelView[],
+  item: HubSearchResult,
+): LocalCustomModelView | undefined {
+  const targetRepo = item.repo_id.trim().toLowerCase();
+  return models.find((entry) => {
+    if (entry.origin !== "remote") return false;
+    if ((entry.repo_id ?? "").trim().toLowerCase() !== targetRepo) return false;
+    if (entry.source && entry.source !== "auto" && entry.source !== item.hub) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function mapHubModalityToCategory(
+  modality: string | null | undefined,
+  activePill: HubModalityPill,
+): LocalCustomModelCategory {
+  switch ((modality ?? "").toLowerCase()) {
+    case "llm":
+    case "vlm":
+    case "embedding":
+    case "reranker":
+    case "asr":
+    case "tts":
+    case "ocr":
+    case "image":
+    case "video":
+      return (modality ?? "other").toLowerCase() as LocalCustomModelCategory;
+    default:
+      return activePill === "all" ? "other" : activePill;
+  }
+}
 
 const QUICK_QUERIES = ["Qwen3", "Llama 3.3", "Gemma 3", "DeepSeek"] as const;
 
@@ -134,22 +192,79 @@ export function HubSearchDrawer({
   tenantId,
 }: HubSearchDrawerProps) {
   const { language, t } = useTranslation();
+  const queryClient = useQueryClient();
+  const airgap = useAirgap();
   const [draftQuery, setDraftQuery] = useState("Qwen3");
   const [submittedQuery, setSubmittedQuery] = useState("Qwen3");
   const [hub, setHub] = useState<HubSource>("all");
   const [format, setFormat] = useState<HubFormat>("auto");
+  const [modality, setModality] = useState<HubModalityPill>("all");
+  const [installingRepoKey, setInstallingRepoKey] = useState<string | null>(
+    null,
+  );
+  const [installError, setInstallError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setInstallingRepoKey(null);
+    setInstallError(null);
+  }, [computerId, tenantId]);
 
   const searchQuery = useQuery({
     ...localModelsHubSearchQueryOptions(client, tenantId, computerId, {
       query: submittedQuery,
       hub,
       format,
+      modality,
       limit: 20,
     }),
     enabled: open && Boolean(tenantId && computerId),
   });
 
+  const customModelsQuery = useQuery({
+    ...localCustomModelsQueryOptions(client, tenantId, computerId),
+    enabled: open && Boolean(tenantId && computerId),
+  });
+  const liveCustomModels = customModelsQuery.data?.models ?? [];
+
   if (!open) return null;
+
+  async function handleOneClickInstall(item: HubSearchResult) {
+    const repoKey = `${item.hub}:${item.repo_id}`;
+    if (airgap.enabled || installingRepoKey !== null) return;
+    setInstallingRepoKey(repoKey);
+    setInstallError(null);
+    try {
+      const resp = await installLocalCustomModel(client, tenantId, computerId, {
+        mode: "remote",
+        repo_id: item.repo_id,
+        source: item.hub === "modelscope" ? "modelscope" : "huggingface",
+        category: mapHubModalityToCategory(item.modality, modality),
+        name: item.title || undefined,
+      });
+      if (Array.isArray(resp.models)) {
+        queryClient.setQueryData(
+          localCustomModelsQueryKey(tenantId, computerId),
+          {
+            computer_id: computerId,
+            online: true,
+            models: resp.models,
+          },
+        );
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: localCustomModelsQueryKey(tenantId, computerId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+        }),
+      ]);
+    } catch (error) {
+      setInstallError(formatHubSearchError(error, t));
+    } finally {
+      setInstallingRepoKey(null);
+    }
+  }
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -195,6 +310,24 @@ export function HubSearchDrawer({
     { id: "auto", label: t(m.hubSearchFormatAuto) },
     { id: "mlx", label: t(m.hubSearchFormatMlx) },
     { id: "gguf", label: t(m.hubSearchFormatGguf) },
+    { id: "onnx", label: t(ch.hubFormatOnnx) },
+    { id: "all", label: t(ch.hubFormatAll) },
+  ];
+
+  const modalityOptions: readonly {
+    readonly id: HubModalityPill;
+    readonly label: string;
+  }[] = [
+    { id: "all", label: t(ch.hubModalityAll) },
+    { id: "llm", label: t(ch.hubModalityLlm) },
+    { id: "vlm", label: t(ch.hubModalityVlm) },
+    { id: "embedding", label: t(ch.hubModalityEmbedding) },
+    { id: "reranker", label: t(ch.hubModalityReranker) },
+    { id: "asr", label: t(ch.hubModalityAsr) },
+    { id: "tts", label: t(ch.hubModalityTts) },
+    { id: "ocr", label: t(ch.hubModalityOcr) },
+    { id: "image", label: t(ch.hubModalityImage) },
+    { id: "video", label: t(ch.hubModalityVideo) },
   ];
 
   return (
@@ -309,7 +442,45 @@ export function HubSearchDrawer({
               ))}
             </div>
           </div>
+
+          {/* Multi-Modality Filter Capsules */}
+          <div
+            aria-label={t(ch.hubModalityLabel)}
+            className="flex flex-wrap items-center gap-1.5"
+            data-hub-modality-tabs=""
+            role="group"
+          >
+            {modalityOptions.map((opt) => (
+              <button
+                aria-pressed={modality === opt.id}
+                className={cn(
+                  "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                  modality === opt.id
+                    ? "border-foreground/30 bg-foreground text-background"
+                    : "border-border/70 bg-muted/35 text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+                data-hub-modality={opt.id}
+                key={opt.id}
+                onClick={() => setModality(opt.id)}
+                type="button"
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </form>
+
+        {airgap.enabled ? (
+          <div data-hub-airgap-notice="">
+            <FormFeedback tone="warning">
+              {t(ch.hubAirgapInstallHint)}
+            </FormFeedback>
+          </div>
+        ) : null}
+
+        {installError ? (
+          <FormFeedback tone="danger">{installError}</FormFeedback>
+        ) : null}
 
         {/* Host HubSearchMemoryBudget Strip */}
         {budget ? (
@@ -461,6 +632,24 @@ export function HubSearchDrawer({
                         <span className="font-mono uppercase text-[10px]">
                           {item.format}
                         </span>
+                        {item.suggested_engine ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                            {t(ch.hubResultSuggestedEngine, {
+                              engine: item.suggested_engine,
+                            })}
+                          </span>
+                        ) : null}
+                        {item.estimated_disk_bytes != null &&
+                        item.estimated_disk_bytes > 0 ? (
+                          <span>
+                            {t(ch.hubResultDiskSize, {
+                              size: formatGigabytes(
+                                item.estimated_disk_bytes,
+                                t,
+                              ),
+                            })}
+                          </span>
+                        ) : null}
                         <span>
                           {t(m.hubSearchDownloads, {
                             count: formatCompactCount(item.downloads, language),
@@ -477,17 +666,73 @@ export function HubSearchDrawer({
                       </div>
                     </div>
 
-                    {href ? (
-                      <a
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        href={href}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                      >
-                        <span>{t(m.hubSearchOpenCard)}</span>
-                        <Icon icon={ArrowUpRight01Icon} size={12} />
-                      </a>
-                    ) : null}
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {(() => {
+                        const repoKey = `${item.hub}:${item.repo_id}`;
+                        const isInstalling = installingRepoKey === repoKey;
+                        const liveEntry = matchCustomEntryForHubItem(
+                          liveCustomModels,
+                          item,
+                        );
+                        const liveInstalled = liveEntry?.state === "installed";
+                        const liveDownloading =
+                          liveEntry?.state === "downloading";
+                        const liveActive = liveInstalled || liveDownloading;
+                        return (
+                          <Button
+                            data-hub-install-repo={item.repo_id}
+                            data-hub-install-state={
+                              liveInstalled
+                                ? "installed"
+                                : liveDownloading
+                                  ? "downloading"
+                                  : isInstalling
+                                    ? "starting"
+                                    : "available"
+                            }
+                            disabled={
+                              airgap.enabled ||
+                              liveActive ||
+                              installingRepoKey !== null
+                            }
+                            loading={isInstalling || liveDownloading}
+                            onClick={() => void handleOneClickInstall(item)}
+                            size="compact"
+                            tone={liveActive ? "secondary" : "primary"}
+                            type="button"
+                          >
+                            <Icon
+                              icon={
+                                liveInstalled
+                                  ? CheckmarkCircle02Icon
+                                  : Download01Icon
+                              }
+                              size={12}
+                            />
+                            <span>
+                              {liveInstalled
+                                ? t(ch.hubInstalledReady)
+                                : liveDownloading
+                                  ? t(ch.hubDownloading)
+                                  : isInstalling
+                                    ? t(ch.hubInstalling)
+                                    : t(ch.hubOneClickInstall)}
+                            </span>
+                          </Button>
+                        );
+                      })()}
+                      {href ? (
+                        <a
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          href={href}
+                          rel="noopener noreferrer"
+                          target="_blank"
+                        >
+                          <span>{t(m.hubSearchOpenCard)}</span>
+                          <Icon icon={ArrowUpRight01Icon} size={12} />
+                        </a>
+                      ) : null}
+                    </div>
                   </div>
                 </li>
               );

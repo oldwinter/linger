@@ -8,6 +8,7 @@ import {
   macView,
   modelView,
 } from "@/features/local-models/local-models-test-support";
+import { roomRoutinesQueryKey } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
@@ -158,5 +159,37 @@ describe("Chat actions", () => {
       saved.instruction,
     );
     expect(create).toHaveBeenCalledOnce();
+  });
+
+  it("does not throw when the room routines cache holds a non-paged payload while disabled", () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Simulate a legacy or foreign writer leaving a raw array under the shared key.
+    queryClient.setQueryData(roomRoutinesQueryKey("t", "room"), []);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MeetingRoutine
+            accountId="account"
+            roomId="room"
+            roomName="Another Me"
+            tenantId="t"
+            agent={{
+              id: "agent",
+              kind: "agent",
+              display_name: "Linger",
+              tenant_id: "t",
+            }}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Set as an Automation" }),
+    ).toBeVisible();
   });
 });

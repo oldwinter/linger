@@ -1983,6 +1983,24 @@ paths:
     $ref: "../paths/agent-models.yaml#/magpieTakeover"
   /api/agent/v1/models/magpie/restore:
     $ref: "../paths/agent-models.yaml#/magpieRestore"
+  /api/agent/v1/models/accel:
+    $ref: "../paths/agent-models.yaml#/accel"
+  /api/agent/v1/models/multimodal:
+    $ref: "../paths/agent-models.yaml#/multimodalList"
+  /api/agent/v1/models/multimodal/install:
+    $ref: "../paths/agent-models.yaml#/multimodalInstall"
+  /api/agent/v1/models/multimodal/remove:
+    $ref: "../paths/agent-models.yaml#/multimodalRemove"
+  /api/agent/v1/models/custom:
+    $ref: "../paths/agent-models.yaml#/customList"
+  /api/agent/v1/models/custom/probe:
+    $ref: "../paths/agent-models.yaml#/customProbe"
+  /api/agent/v1/models/custom/install:
+    $ref: "../paths/agent-models.yaml#/customInstall"
+  /api/agent/v1/models/custom/import:
+    $ref: "../paths/agent-models.yaml#/customImport"
+  /api/agent/v1/models/custom/remove:
+    $ref: "../paths/agent-models.yaml#/customRemove"
   /api/agent/v1/system/status:
     $ref: "../paths/agent-system.yaml#/status"
   /api/agent/v1/local-arena/guard:

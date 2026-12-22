@@ -14,6 +14,7 @@ import signal
 import socket
 import ssl
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -436,9 +437,14 @@ def _safe_urlopen(
 class _TransferTracker:
     """Tracks actual received bytes per real connected host for networkactivity accounting."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_delta: Optional[Callable[[str, int], None]] = None,
+    ) -> None:
         self._bytes_by_host: Dict[str, int] = {}
         self._order: List[str] = []
+        self._on_delta = on_delta
 
     def record(self, host: str, num_bytes: int) -> None:
         clean = host.strip().lower().strip("[]")
@@ -448,7 +454,10 @@ class _TransferTracker:
             self._bytes_by_host[clean] = 0
             self._order.append(clean)
         if num_bytes > 0:
-            self._bytes_by_host[clean] += int(num_bytes)
+            added = int(num_bytes)
+            self._bytes_by_host[clean] += added
+            if self._on_delta is not None:
+                self._on_delta(clean, added)
 
     def add_bytes(self, host: str, num_bytes: int) -> None:
         self.record(host, num_bytes)
@@ -517,10 +526,24 @@ def ordered_endpoints(
     explicit_endpoint: Optional[str] = None,
     *,
     include_modelscope: bool = False,
+    source_override: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
     if explicit_endpoint and explicit_endpoint.strip():
         return [_validate_hf_endpoint(explicit_endpoint.strip(), allow_loopback=True)]
+    norm_source = (source_override or "").strip().lower()
     norm = region.strip().lower()
+    if norm_source == "modelscope":
+        return [("https://modelscope.cn", "modelscope")]
+    if norm_source == "huggingface":
+        if norm == "cn":
+            return [
+                ("https://hf-mirror.com", "hf-mirror"),
+                ("https://huggingface.co", "huggingface"),
+            ]
+        return [
+            ("https://huggingface.co", "huggingface"),
+            ("https://hf-mirror.com", "hf-mirror"),
+        ]
     if norm == "modelscope":
         return [
             ("https://modelscope.cn", "modelscope"),
@@ -1609,7 +1632,10 @@ def download_model(
     region: Optional[str] = None,
     hf_endpoint: Optional[str] = None,
     spec_override: Optional[ModelSpec] = None,
+    source_override: Optional[str] = None,
     job_id: Optional[str] = None,
+    model_lock_held: bool = False,
+    before_swap: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
     if spec is None:
@@ -1626,13 +1652,15 @@ def download_model(
     except ValueError as exc:
         raise MultimodalError("INVALID_JOB_ID", str(exc)) from exc
 
-    lock = TargetLock(paths, "model", spec.id)
-    try:
-        acquired = lock.acquire()
-    except ValueError as exc:
-        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
-    if not acquired:
-        raise MultimodalError("JOB_RUNNING", f"Model {spec.name} already has an active operation.")
+    lock: Optional[TargetLock] = None
+    if not model_lock_held:
+        lock = TargetLock(paths, "model", spec.id)
+        try:
+            acquired = lock.acquire()
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+        if not acquired:
+            raise MultimodalError("JOB_RUNNING", f"Model {spec.name} already has an active operation.")
 
     job_id = resolved_job_id
     started_at = utc_now_iso()
@@ -1646,7 +1674,8 @@ def download_model(
         assert_no_symlink_in_tree(staging_dir, trusted_root)
         recover_interrupted_swap(final_dir, trusted_root, spec.dir_name)
     except ValueError as exc:
-        lock.release()
+        if lock is not None:
+            lock.release()
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
     artifacts = spec.effective_artifacts()
@@ -1656,6 +1685,7 @@ def download_model(
         resolved_region,
         explicit_endpoint=hf_endpoint,
         include_modelscope=has_modelscope,
+        source_override=source_override,
     )
 
     tracker = _TransferTracker()
@@ -1748,7 +1778,10 @@ def download_model(
         cancelled = True
         raise KeyboardInterrupt("cancelled")
 
-    prev_term = signal.signal(signal.SIGTERM, handle_term)
+    prev_term: Any = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        prev_term = signal.signal(signal.SIGTERM, handle_term)
     try:
         record_progress("resolve", 0, spec.estimated_disk_bytes, endpoints[0][1], force=True)
 
@@ -1951,6 +1984,9 @@ def download_model(
         if not _manifest_covers_artifacts(staging_dir, spec, manifest_payload, trusted_root, verify_hashes=True):
             raise MultimodalError("DOWNLOAD_FAILED", "Staged model manifest failed completeness verification.")
 
+        if before_swap is not None:
+            before_swap()
+
         entered_swap = True
         atomic_swap_directory(
             staging_dir,
@@ -2039,8 +2075,10 @@ def download_model(
         )
         raise MultimodalError("DOWNLOAD_FAILED", str(exc), transfers=transfers) from exc
     finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        lock.release()
+        if on_main_thread and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if lock is not None:
+            lock.release()
 
 
 def remove_model(
@@ -2088,8 +2126,10 @@ def cancel_model(
     model_id: str,
     paths: RuntimePaths,
     platform_info: Dict[str, Any],
+    *,
+    spec_override: Optional[ModelSpec] = None,
 ) -> Dict[str, Any]:
-    spec = MODELS_BY_ID.get(model_id)
+    spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
     if spec is None:
         raise MultimodalError("MODEL_UNKNOWN", f"Unknown model: {model_id}")
 

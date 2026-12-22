@@ -1196,6 +1196,87 @@ func (e AgentMessageTreeResourceStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentModelsCustomCategory.
+const (
+	AgentModelsCustomCategoryAsr       AgentModelsCustomCategory = "asr"
+	AgentModelsCustomCategoryEmbedding AgentModelsCustomCategory = "embedding"
+	AgentModelsCustomCategoryImage     AgentModelsCustomCategory = "image"
+	AgentModelsCustomCategoryLlm       AgentModelsCustomCategory = "llm"
+	AgentModelsCustomCategoryOcr       AgentModelsCustomCategory = "ocr"
+	AgentModelsCustomCategoryOther     AgentModelsCustomCategory = "other"
+	AgentModelsCustomCategoryReranker  AgentModelsCustomCategory = "reranker"
+	AgentModelsCustomCategoryTts       AgentModelsCustomCategory = "tts"
+	AgentModelsCustomCategoryVideo     AgentModelsCustomCategory = "video"
+	AgentModelsCustomCategoryVlm       AgentModelsCustomCategory = "vlm"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsCustomCategory enum.
+func (e AgentModelsCustomCategory) Valid() bool {
+	switch e {
+	case AgentModelsCustomCategoryAsr:
+		return true
+	case AgentModelsCustomCategoryEmbedding:
+		return true
+	case AgentModelsCustomCategoryImage:
+		return true
+	case AgentModelsCustomCategoryLlm:
+		return true
+	case AgentModelsCustomCategoryOcr:
+		return true
+	case AgentModelsCustomCategoryOther:
+		return true
+	case AgentModelsCustomCategoryReranker:
+		return true
+	case AgentModelsCustomCategoryTts:
+		return true
+	case AgentModelsCustomCategoryVideo:
+		return true
+	case AgentModelsCustomCategoryVlm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsCustomItemOrigin.
+const (
+	AgentModelsCustomOriginLocalImport AgentModelsCustomItemOrigin = "local_import"
+	AgentModelsCustomOriginRemote      AgentModelsCustomItemOrigin = "remote"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsCustomItemOrigin enum.
+func (e AgentModelsCustomItemOrigin) Valid() bool {
+	switch e {
+	case AgentModelsCustomOriginLocalImport:
+		return true
+	case AgentModelsCustomOriginRemote:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsCustomSource.
+const (
+	AgentModelsCustomSourceAuto        AgentModelsCustomSource = "auto"
+	AgentModelsCustomSourceHuggingface AgentModelsCustomSource = "huggingface"
+	AgentModelsCustomSourceModelscope  AgentModelsCustomSource = "modelscope"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsCustomSource enum.
+func (e AgentModelsCustomSource) Valid() bool {
+	switch e {
+	case AgentModelsCustomSourceAuto:
+		return true
+	case AgentModelsCustomSourceHuggingface:
+		return true
+	case AgentModelsCustomSourceModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentModelsKitChannel.
 const (
 	AgentModelsKitChannelBeta   AgentModelsKitChannel = "beta"
@@ -1277,6 +1358,42 @@ func (e AgentModelsMirrorPreference) Valid() bool {
 	case AgentModelsMirrorPreferenceCn:
 		return true
 	case AgentModelsMirrorPreferenceGlobal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsMultimodalItemKind.
+const (
+	AgentModelsMultimodalItemKindEngine AgentModelsMultimodalItemKind = "engine"
+	AgentModelsMultimodalItemKindModel  AgentModelsMultimodalItemKind = "model"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsMultimodalItemKind enum.
+func (e AgentModelsMultimodalItemKind) Valid() bool {
+	switch e {
+	case AgentModelsMultimodalItemKindEngine:
+		return true
+	case AgentModelsMultimodalItemKindModel:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentModelsMultimodalTargetRequestTargetType.
+const (
+	AgentModelsMultimodalTargetEngine AgentModelsMultimodalTargetRequestTargetType = "engine"
+	AgentModelsMultimodalTargetModel  AgentModelsMultimodalTargetRequestTargetType = "model"
+)
+
+// Valid indicates whether the value is a known member of the AgentModelsMultimodalTargetRequestTargetType enum.
+func (e AgentModelsMultimodalTargetRequestTargetType) Valid() bool {
+	switch e {
+	case AgentModelsMultimodalTargetEngine:
+		return true
+	case AgentModelsMultimodalTargetModel:
 		return true
 	default:
 		return false
@@ -8508,6 +8625,24 @@ type AgentMessageTreeResource struct {
 // AgentMessageTreeResourceStatus defines model for AgentMessageTreeResource.Status.
 type AgentMessageTreeResourceStatus string
 
+// AgentModelsAccelResponse defines model for AgentModelsAccelResponse.
+type AgentModelsAccelResponse struct {
+	AvailableProviders *[]string `json:"available_providers,omitempty"`
+	ComputerId         string    `json:"computer_id"`
+	DetectedBackend    string    `json:"detected_backend"`
+	DeviceLabel        string    `json:"device_label"`
+	EffectiveBackend   string    `json:"effective_backend"`
+	Enabled            bool      `json:"enabled"`
+	Online             bool      `json:"online"`
+	VoiceUseGpuSynced  *bool     `json:"voice_use_gpu_synced,omitempty"`
+}
+
+// AgentModelsAccelSetRequest defines model for AgentModelsAccelSetRequest.
+type AgentModelsAccelSetRequest struct {
+	Enabled     bool    `json:"enabled"`
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
 // AgentModelsActionAppliedResponse defines model for AgentModelsActionAppliedResponse.
 type AgentModelsActionAppliedResponse struct {
 	Action     string `json:"action"`
@@ -8558,6 +8693,95 @@ type AgentModelsConfirmActionRequest struct {
 	OperationId *string `json:"operation_id,omitempty"`
 	Reason      *string `json:"reason,omitempty"`
 }
+
+// AgentModelsCustomCategory defines model for AgentModelsCustomCategory.
+type AgentModelsCustomCategory string
+
+// AgentModelsCustomImportRequest defines model for AgentModelsCustomImportRequest.
+type AgentModelsCustomImportRequest struct {
+	Category    *AgentModelsCustomCategory `json:"category,omitempty"`
+	LocalPath   string                     `json:"local_path"`
+	ModelId     *string                    `json:"model_id,omitempty"`
+	Name        *string                    `json:"name,omitempty"`
+	OperationId *string                    `json:"operation_id,omitempty"`
+}
+
+// AgentModelsCustomImportResponse defines model for AgentModelsCustomImportResponse.
+type AgentModelsCustomImportResponse struct {
+	Accepted   bool                  `json:"accepted"`
+	ComputerId string                `json:"computer_id"`
+	Model      AgentModelsCustomItem `json:"model"`
+}
+
+// AgentModelsCustomInstallRequest defines model for AgentModelsCustomInstallRequest.
+type AgentModelsCustomInstallRequest struct {
+	Category    *AgentModelsCustomCategory `json:"category,omitempty"`
+	ModelId     *string                    `json:"model_id,omitempty"`
+	Name        *string                    `json:"name,omitempty"`
+	OperationId *string                    `json:"operation_id,omitempty"`
+	Reason      *string                    `json:"reason,omitempty"`
+	RepoId      string                     `json:"repo_id"`
+	Source      *AgentModelsCustomSource   `json:"source,omitempty"`
+}
+
+// AgentModelsCustomItem defines model for AgentModelsCustomItem.
+type AgentModelsCustomItem struct {
+	Category             string                      `json:"category"`
+	DeletesFilesOnRemove *bool                       `json:"deletes_files_on_remove,omitempty"`
+	DiskBytes            int64                       `json:"disk_bytes"`
+	Engine               string                      `json:"engine"`
+	Format               string                      `json:"format"`
+	Id                   string                      `json:"id"`
+	Installed            bool                        `json:"installed"`
+	LocalPath            *string                     `json:"local_path,omitempty"`
+	Name                 string                      `json:"name"`
+	Origin               AgentModelsCustomItemOrigin `json:"origin"`
+	RepoId               *string                     `json:"repo_id,omitempty"`
+	State                string                      `json:"state"`
+}
+
+// AgentModelsCustomItemOrigin defines model for AgentModelsCustomItem.Origin.
+type AgentModelsCustomItemOrigin string
+
+// AgentModelsCustomListResponse defines model for AgentModelsCustomListResponse.
+type AgentModelsCustomListResponse struct {
+	ComputerId string                  `json:"computer_id"`
+	Models     []AgentModelsCustomItem `json:"models"`
+	Online     bool                    `json:"online"`
+}
+
+// AgentModelsCustomProbeRequest defines model for AgentModelsCustomProbeRequest.
+type AgentModelsCustomProbeRequest struct {
+	RepoId string                   `json:"repo_id"`
+	Source *AgentModelsCustomSource `json:"source,omitempty"`
+}
+
+// AgentModelsCustomProbeResponse defines model for AgentModelsCustomProbeResponse.
+type AgentModelsCustomProbeResponse struct {
+	ComputerId         string  `json:"computer_id"`
+	DetectedFormat     string  `json:"detected_format"`
+	EstimatedDiskBytes int64   `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes *int64  `json:"estimated_peak_bytes,omitempty"`
+	FileCount          int     `json:"file_count"`
+	Fit                *string `json:"fit,omitempty"`
+	HasWeights         bool    `json:"has_weights"`
+	RepoId             string  `json:"repo_id"`
+	Source             string  `json:"source"`
+	SuggestedCategory  string  `json:"suggested_category"`
+	SuggestedEngine    string  `json:"suggested_engine"`
+	SuggestedId        string  `json:"suggested_id"`
+	SuggestedName      *string `json:"suggested_name,omitempty"`
+}
+
+// AgentModelsCustomRemoveRequest defines model for AgentModelsCustomRemoveRequest.
+type AgentModelsCustomRemoveRequest struct {
+	ModelId     string  `json:"model_id"`
+	OperationId *string `json:"operation_id,omitempty"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+// AgentModelsCustomSource defines model for AgentModelsCustomSource.
+type AgentModelsCustomSource string
 
 // AgentModelsKitApplyRequest defines model for AgentModelsKitApplyRequest.
 type AgentModelsKitApplyRequest struct {
@@ -8700,12 +8924,50 @@ type AgentModelsMirrorSetRequest struct {
 	Preference  AgentModelsMirrorPreference `json:"preference"`
 }
 
+// AgentModelsMultimodalItem defines model for AgentModelsMultimodalItem.
+type AgentModelsMultimodalItem struct {
+	DiskBytes *int64                        `json:"disk_bytes,omitempty"`
+	Engine    *string                       `json:"engine,omitempty"`
+	Id        string                        `json:"id"`
+	Installed bool                          `json:"installed"`
+	Kind      AgentModelsMultimodalItemKind `json:"kind"`
+	Modality  string                        `json:"modality"`
+	Name      string                        `json:"name"`
+	State     string                        `json:"state"`
+	Supported *bool                         `json:"supported,omitempty"`
+}
+
+// AgentModelsMultimodalItemKind defines model for AgentModelsMultimodalItem.Kind.
+type AgentModelsMultimodalItemKind string
+
+// AgentModelsMultimodalListResponse defines model for AgentModelsMultimodalListResponse.
+type AgentModelsMultimodalListResponse struct {
+	AudioResidentBytes *int64                      `json:"audio_resident_bytes,omitempty"`
+	Available          bool                        `json:"available"`
+	ComputerId         string                      `json:"computer_id"`
+	Engines            []AgentModelsMultimodalItem `json:"engines"`
+	Models             []AgentModelsMultimodalItem `json:"models"`
+	Online             bool                        `json:"online"`
+	OnnxResidentBytes  *int64                      `json:"onnx_resident_bytes,omitempty"`
+}
+
 // AgentModelsMultimodalSummary defines model for AgentModelsMultimodalSummary.
 type AgentModelsMultimodalSummary struct {
 	ExclusiveActive bool `json:"exclusive_active"`
 	ImageReady      bool `json:"image_ready"`
 	VideoReady      bool `json:"video_ready"`
 }
+
+// AgentModelsMultimodalTargetRequest defines model for AgentModelsMultimodalTargetRequest.
+type AgentModelsMultimodalTargetRequest struct {
+	OperationId *string                                       `json:"operation_id,omitempty"`
+	Reason      *string                                       `json:"reason,omitempty"`
+	TargetId    string                                        `json:"target_id"`
+	TargetType  *AgentModelsMultimodalTargetRequestTargetType `json:"target_type,omitempty"`
+}
+
+// AgentModelsMultimodalTargetRequestTargetType defines model for AgentModelsMultimodalTargetRequest.TargetType.
+type AgentModelsMultimodalTargetRequestTargetType string
 
 // AgentModelsRefreshRequest defines model for AgentModelsRefreshRequest.
 type AgentModelsRefreshRequest struct {
@@ -14873,6 +15135,9 @@ type SearchAgentHistoryMessagesJSONRequestBody = AgentMessageSearchRequest
 // UnpinAgentMessageJSONRequestBody defines body for UnpinAgentMessage for application/json ContentType.
 type UnpinAgentMessageJSONRequestBody = AgentMessagePinMutationRequest
 
+// SetAgentModelsAccelJSONRequestBody defines body for SetAgentModelsAccel for application/json ContentType.
+type SetAgentModelsAccelJSONRequestBody = AgentModelsAccelSetRequest
+
 // ListAgentByokModelsJSONRequestBody defines body for ListAgentByokModels for application/json ContentType.
 type ListAgentByokModelsJSONRequestBody = AgentModelsByokListRequest
 
@@ -14881,6 +15146,18 @@ type TestAgentByokModelSourceJSONRequestBody = AgentModelsByokTestRequest
 
 // CancelAgentModelJobJSONRequestBody defines body for CancelAgentModelJob for application/json ContentType.
 type CancelAgentModelJobJSONRequestBody = AgentModelsSimpleActionRequest
+
+// ImportAgentCustomModelJSONRequestBody defines body for ImportAgentCustomModel for application/json ContentType.
+type ImportAgentCustomModelJSONRequestBody = AgentModelsCustomImportRequest
+
+// InstallAgentCustomModelJSONRequestBody defines body for InstallAgentCustomModel for application/json ContentType.
+type InstallAgentCustomModelJSONRequestBody = AgentModelsCustomInstallRequest
+
+// ProbeAgentCustomModelJSONRequestBody defines body for ProbeAgentCustomModel for application/json ContentType.
+type ProbeAgentCustomModelJSONRequestBody = AgentModelsCustomProbeRequest
+
+// RemoveAgentCustomModelJSONRequestBody defines body for RemoveAgentCustomModel for application/json ContentType.
+type RemoveAgentCustomModelJSONRequestBody = AgentModelsCustomRemoveRequest
 
 // DownloadAgentModelJSONRequestBody defines body for DownloadAgentModel for application/json ContentType.
 type DownloadAgentModelJSONRequestBody = AgentModelsConfirmActionRequest
@@ -14902,6 +15179,12 @@ type SetAgentModelsMirrorJSONRequestBody = AgentModelsMirrorSetRequest
 
 // RedetectAgentModelsMirrorJSONRequestBody defines body for RedetectAgentModelsMirror for application/json ContentType.
 type RedetectAgentModelsMirrorJSONRequestBody = AgentModelsMirrorRedetectRequest
+
+// InstallAgentMultimodalModelJSONRequestBody defines body for InstallAgentMultimodalModel for application/json ContentType.
+type InstallAgentMultimodalModelJSONRequestBody = AgentModelsMultimodalTargetRequest
+
+// RemoveAgentMultimodalModelJSONRequestBody defines body for RemoveAgentMultimodalModel for application/json ContentType.
+type RemoveAgentMultimodalModelJSONRequestBody = AgentModelsMultimodalTargetRequest
 
 // RefreshAgentModelsJSONRequestBody defines body for RefreshAgentModels for application/json ContentType.
 type RefreshAgentModelsJSONRequestBody = AgentModelsRefreshRequest

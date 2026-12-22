@@ -40,6 +40,29 @@ virtual_surfaces:
     notes:
       Desktop quick-note shortcut window and shell preferences live strictly in Electron
       main-process IPC.
+  - id: local_models.custom_import
+    domain: models
+    status: mapped
+    tier: B
+    mapped_cli:
+      - models
+      - custom
+      - import
+    server_action: models_custom_import
+    notes: Explicit action-level parity entry for mode=local_import on POST
+      /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom.
+  - id: local_models.multimodal_remove
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - multimodal
+      - remove
+    server_action: models_multimodal_remove
+    notes:
+      Explicit action-level parity entry for remove/uninstall actions on POST
+      /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions.
 operations:
   - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/attach
@@ -2678,16 +2701,74 @@ operations:
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel
     operation_id: getLocalComputerHardwareAccel
     domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Interactive hardware acceleration status card in Settings > Models; CLI flag lands in Phase 4.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - models
+      - accel
+      - get
+    server_action: models_accel_get
+    notes: Read GPU hardware acceleration status and active provider on the owned Local Computer.
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel
     operation_id: setLocalComputerHardwareAccel
     domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Interactive hardware acceleration switch in Settings > Models synced with VoiceSettings.use_gpu.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - models
+      - accel
+      - set
+    server_action: models_accel_set
+    notes: Toggle GPU hardware acceleration on the owned Local Computer synced with VoiceSettings.use_gpu.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom
+    operation_id: listLocalComputerCustomModels
+    domain: models
+    status: mapped
+    tier: A
+    mapped_cli:
+      - models
+      - custom
+      - list
+    server_action: models_custom_list
+    notes: List remotely installed custom models and read-only locally imported weight directories.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/probe
+    operation_id: probeLocalComputerCustomModel
+    domain: models
+    status: mapped
+    tier: A
+    mapped_cli:
+      - models
+      - custom
+      - probe
+    server_action: models_custom_probe
+    notes: Probe a HuggingFace or ModelScope repository for weight format, engine, disk size, and host fit.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom
+    operation_id: installLocalComputerCustomModel
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - custom
+      - install
+    server_action: models_custom_install
+    notes: Install a remote custom model (Sponsor confirmation) or import a local weights folder via models custom import.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/{modelId}
+    operation_id: removeLocalComputerCustomModel
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - custom
+      - remove
+    server_action: models_custom_remove
+    notes: Remove a managed custom model or non-destructively unregister a locally imported directory.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings
     operation_id: getLocalComputerDshSettings
@@ -2752,11 +2833,10 @@ operations:
     tier: A
     mapped_cli:
       - models
-      - status
-    server_action: models_status
-    notes:
-      Folded into models status summary; local image/video generation reuses image-gen/video-gen
-      --provider local.
+      - multimodal
+      - list
+    server_action: models_multimodal_list
+    notes: List managed multimodal engines, built-in models, and live ONNX/Audio resident memory.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions
     operation_id: actOnLocalComputerMultimodal
@@ -2765,11 +2845,12 @@ operations:
     tier: C
     mapped_cli:
       - models
-      - download
-    server_action: models_download
+      - multimodal
+      - install
+    server_action: models_multimodal_install
     notes:
-      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video, onnx-runtime) and weights
-      from the Models management surface.
+      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio)
+      and built-in weights from the Models management surface.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr
     operation_id: runLocalComputerOcr

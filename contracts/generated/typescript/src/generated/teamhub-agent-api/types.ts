@@ -2954,6 +2954,160 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/models/accel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read hardware acceleration settings and active GPU provider on the owned Local Computer. */
+    get: operations["getAgentModelsAccel"];
+    /** Enable or disable GPU hardware acceleration on the owned Local Computer. */
+    put: operations["setAgentModelsAccel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/multimodal": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List managed multimodal engines, built-in models, and live ONNX/Audio resident memory. */
+    get: operations["listAgentMultimodalModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/multimodal/install": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to install a managed multimodal engine or built-in model. */
+    post: operations["installAgentMultimodalModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/multimodal/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to remove an installed multimodal engine or built-in model. */
+    post: operations["removeAgentMultimodalModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/custom": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List registered custom local models on the owned Local Computer. */
+    get: operations["listAgentCustomModels"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/custom/probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Probe a remote HuggingFace or ModelScope repository before installing. */
+    post: operations["probeAgentCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/custom/install": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to install a remote custom model repository. */
+    post: operations["installAgentCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/custom/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Import an existing local weights directory in non-destructive read-only reference mode. */
+    post: operations["importAgentCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/models/custom/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to remove or unregister a custom local model. */
+    post: operations["removeAgentCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/system/status": {
     parameters: {
       query?: never;
@@ -8525,6 +8679,133 @@ export interface components {
       operation_id?: string;
     };
     AgentModelsMagpieRestoreRequest: {
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsAccelResponse: {
+      computer_id: string;
+      online: boolean;
+      enabled: boolean;
+      detected_backend: string;
+      effective_backend: string;
+      device_label: string;
+      available_providers?: string[];
+      voice_use_gpu_synced?: boolean;
+    };
+    AgentModelsAccelSetRequest: {
+      enabled: boolean;
+      operation_id?: string;
+    };
+    AgentModelsMultimodalItem: {
+      id: string;
+      name: string;
+      /** @enum {string} */
+      kind: "engine" | "model";
+      engine?: string;
+      modality: string;
+      state: string;
+      installed: boolean;
+      supported?: boolean;
+      /** Format: int64 */
+      disk_bytes?: number;
+    };
+    AgentModelsMultimodalListResponse: {
+      computer_id: string;
+      online: boolean;
+      available: boolean;
+      /** Format: int64 */
+      onnx_resident_bytes?: number;
+      /** Format: int64 */
+      audio_resident_bytes?: number;
+      engines: components["schemas"]["AgentModelsMultimodalItem"][];
+      models: components["schemas"]["AgentModelsMultimodalItem"][];
+    };
+    AgentModelsMultimodalTargetRequest: {
+      target_id: string;
+      /** @enum {string} */
+      target_type?: "engine" | "model";
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsCustomItem: {
+      id: string;
+      name: string;
+      /** @enum {string} */
+      origin: "remote" | "local_import";
+      category: string;
+      format: string;
+      engine: string;
+      repo_id?: string;
+      local_path?: string;
+      state: string;
+      installed: boolean;
+      /** Format: int64 */
+      disk_bytes: number;
+      deletes_files_on_remove?: boolean;
+    };
+    AgentModelsCustomListResponse: {
+      computer_id: string;
+      online: boolean;
+      models: components["schemas"]["AgentModelsCustomItem"][];
+    };
+    /** @enum {string} */
+    AgentModelsCustomSource: "huggingface" | "modelscope" | "auto";
+    AgentModelsCustomProbeRequest: {
+      repo_id: string;
+      source?: components["schemas"]["AgentModelsCustomSource"];
+    };
+    AgentModelsCustomProbeResponse: {
+      computer_id: string;
+      repo_id: string;
+      source: string;
+      suggested_id: string;
+      suggested_name?: string;
+      detected_format: string;
+      suggested_category: string;
+      suggested_engine: string;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes?: number;
+      file_count: number;
+      has_weights: boolean;
+      fit?: string;
+    };
+    /** @enum {string} */
+    AgentModelsCustomCategory:
+      | "llm"
+      | "vlm"
+      | "embedding"
+      | "reranker"
+      | "asr"
+      | "tts"
+      | "ocr"
+      | "image"
+      | "video"
+      | "other";
+    AgentModelsCustomInstallRequest: {
+      repo_id: string;
+      source?: components["schemas"]["AgentModelsCustomSource"];
+      category?: components["schemas"]["AgentModelsCustomCategory"];
+      name?: string;
+      model_id?: string;
+      reason?: string;
+      operation_id?: string;
+    };
+    AgentModelsCustomImportRequest: {
+      local_path: string;
+      category?: components["schemas"]["AgentModelsCustomCategory"];
+      name?: string;
+      model_id?: string;
+      operation_id?: string;
+    };
+    AgentModelsCustomImportResponse: {
+      computer_id: string;
+      accepted: boolean;
+      model: components["schemas"]["AgentModelsCustomItem"];
+    };
+    AgentModelsCustomRemoveRequest: {
+      model_id: string;
       reason?: string;
       operation_id?: string;
     };
@@ -16199,6 +16480,352 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentModelsAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Hardware acceleration status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsAccelResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer hardware acceleration query timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentModelsAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsAccelSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated hardware acceleration status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsAccelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer hardware acceleration update timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMultimodalModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Multimodal engines and built-in model inventory. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsMultimodalListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer multimodal inventory query timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  installAgentMultimodalModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMultimodalTargetRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentMultimodalModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsMultimodalTargetRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentCustomModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Registered custom local models. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsCustomListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer custom model list request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  probeAgentCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsCustomProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Detected repository format, suggested engine, disk size, and memory fit. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsCustomProbeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Remote custom model repository probe timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  installAgentCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsCustomInstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  importAgentCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsCustomImportRequest"];
+      };
+    };
+    responses: {
+      /** @description Imported local custom model entry. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentModelsCustomImportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local directory custom model import timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentModelsCustomRemoveRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

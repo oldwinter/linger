@@ -11,6 +11,7 @@ import {
   selectArtifactRenderer,
 } from "./artifact-renderer-policy";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { fileTransferMessages } from "@/features/teamhub/teamhub-file-transfer.messages";
 import { translate } from "@/i18n/language";
 import {
   artifactPreviewCache,
@@ -33,6 +34,7 @@ export interface LoadedArtifactPreview {
   expiresAt?: string;
   sourceSizeBytes?: number;
   textContent?: string;
+  utf8Valid?: boolean;
   version: TeamHubDocumentVersion;
 }
 
@@ -190,6 +192,38 @@ export function prefetchArtifactPreview({
     .catch(() => undefined);
 }
 
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Uint8Array(await new Response(blob).arrayBuffer());
+}
+
+/**
+ * Decodes text strictly as UTF-8 while preserving an explicit UTF-8 BOM
+ * (`\uFEFF`) and original CRLF/LF line endings. Falls back to non-fatal
+ * decoding for read-only display and flags `utf8Valid: false` when invalid
+ * UTF-8 bytes are encountered so editors degrade to read-only safely.
+ */
+async function decodePreviewTextBlob(
+  blob: Blob,
+): Promise<{ readonly textContent: string; readonly utf8Valid: boolean }> {
+  const bytes = await readBlobBytes(blob);
+  try {
+    const strictDecoder = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    });
+    return { textContent: strictDecoder.decode(bytes), utf8Valid: true };
+  } catch {
+    const fallbackDecoder = new TextDecoder("utf-8", {
+      fatal: false,
+      ignoreBOM: true,
+    });
+    return { textContent: fallbackDecoder.decode(bytes), utf8Valid: false };
+  }
+}
+
 async function downloadPreviewContent(
   client: TeamHubClient,
   version: TeamHubDocumentVersion,
@@ -209,9 +243,13 @@ async function downloadPreviewContent(
       );
   transferSignal.throwIfAborted();
   const usesText = ["markdown", "mermaid", "text"].includes(kind);
+  const decoded = usesText
+    ? await decodePreviewTextBlob(verified.blob)
+    : undefined;
   return {
     ...verified,
-    textContent: usesText ? await verified.blob.text() : undefined,
+    textContent: decoded?.textContent,
+    utf8Valid: decoded?.utf8Valid,
     readingPosition: {},
   };
 }
@@ -322,9 +360,21 @@ async function loadAuthorizedArtifactPreview({
     expiresAt: previewSession?.expires_at,
     sourceSizeBytes: content.blob.size,
     textContent: content.textContent,
+    utf8Valid: content.utf8Valid,
     readingPosition: content.readingPosition,
     version,
   };
+}
+
+/**
+ * Refreshes only the signed preview session URL/expiry for an already loaded
+ * version without re-downloading or unmounting an active draft editor.
+ */
+export async function refreshArtifactPreviewSession(
+  client: TeamHubClient,
+  versionId: string,
+) {
+  return createPreviewSession(client, versionId);
 }
 
 function assertDocumentVersionScope(
@@ -349,4 +399,33 @@ function createPreviewSession(client: TeamHubClient, versionId: string) {
       { params: { path: { documentVersionId: versionId } } },
     ),
   );
+}
+
+/**
+ * Formats a preview load failure for display without exposing raw low-level
+ * English JS exceptions (`Failed to fetch`, `ECONNRESET`, etc.). Preserves
+ * structured `TeamHubError` messages and known localized integrity/policy
+ * messages, falling back to the localized `fallback` string for all others.
+ */
+export function formatSafePreviewLoadError(
+  loadError: unknown,
+  fallback: string,
+): string {
+  if (loadError instanceof TeamHubError && loadError.message) {
+    return loadError.message;
+  }
+  if (loadError instanceof Error) {
+    const knownLocalizedMessages = new Set([
+      translate(fileTransferMessages.sizeMismatch),
+      translate(filePreviewErrorMessages.versionNotInDocument),
+      translate(filePreviewErrorMessages.noUsableMediaType),
+      translate(filePreviewErrorMessages.mediaTypeChanged),
+      translate(filePreviewErrorMessages.noUsableDigest),
+      translate(filePreviewErrorMessages.digestMismatch),
+    ]);
+    if (knownLocalizedMessages.has(loadError.message)) {
+      return loadError.message;
+    }
+  }
+  return fallback;
 }

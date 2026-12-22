@@ -69,6 +69,7 @@ interface VirtualSurface {
   readonly tier?: "A" | "B" | "C";
   readonly planned_cli?: string;
   readonly mapped_cli?: readonly string[];
+  readonly server_action?: string;
   readonly exemption_reason?: string;
   readonly notes: string;
 }
@@ -241,6 +242,52 @@ function auditActionPolicyParity(input: {
       if (mustConfirmCard && !policy.requiresConfirmationCard) {
         violations.push(
           `${op.method} ${op.path} (${commandKey}): tier ${String(op.tier)} / manifest approval "${manifestEntry.approval}" requires Go actionPolicyTable["${op.server_action}"] to set RequiresConfirmationCard: true`,
+        );
+      }
+    }
+  }
+
+  for (const surface of input.registry.virtual_surfaces) {
+    if (surface.status !== "mapped") continue;
+    const commandKey = surface.mapped_cli?.join(" ") ?? "";
+    const manifestEntry = input.manifestByCommand.get(commandKey);
+    if (!manifestEntry) continue;
+
+    const isLegacyDirectBearer =
+      LEGACY_DIRECT_BEARER_TIER_B_COMMANDS.has(commandKey);
+    const isLegacyConfirm = input.legacyConfirmCommands.has(commandKey);
+    const requiresServerAction =
+      (surface.tier === "B" ||
+        surface.tier === "C" ||
+        manifestEntry.approval === "confirm") &&
+      !isLegacyDirectBearer &&
+      !isLegacyConfirm;
+
+    if (requiresServerAction && !surface.server_action) {
+      violations.push(
+        `virtual_surface:${surface.id} (${commandKey}): non-legacy tier ${String(surface.tier)} / approval "${manifestEntry.approval}" mapped surface must declare server_action`,
+      );
+      continue;
+    }
+
+    if (
+      surface.server_action &&
+      !input.goPolicyTable.has(surface.server_action)
+    ) {
+      violations.push(
+        `virtual_surface:${surface.id} (${commandKey}): server_action "${surface.server_action}" missing from Go actionPolicyTable`,
+      );
+      continue;
+    }
+
+    if (surface.server_action) {
+      const policy = input.goPolicyTable.get(surface.server_action)!;
+      const mustConfirmCard =
+        (manifestEntry.approval === "confirm" && !isLegacyConfirm) ||
+        (surface.tier === "C" && policy.tier !== "ActionTierLegacy");
+      if (mustConfirmCard && !policy.requiresConfirmationCard) {
+        violations.push(
+          `virtual_surface:${surface.id} (${commandKey}): tier ${String(surface.tier)} / manifest approval "${manifestEntry.approval}" requires Go actionPolicyTable["${surface.server_action}"] to set RequiresConfirmationCard: true`,
         );
       }
     }
@@ -911,6 +958,18 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       status: "exempt",
       exemption_reason: "desktop_ipc_only",
     });
+    expect(virtualById.get("local_models.custom_import")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["models", "custom", "import"],
+      server_action: "models_custom_import",
+    });
+    expect(virtualById.get("local_models.multimodal_remove")).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["models", "multimodal", "remove"],
+      server_action: "models_multimodal_remove",
+    });
 
     // SSE telemetry stream must remain exempt while single-shot snapshot is mapped.
     expect(
@@ -959,6 +1018,31 @@ describe("UI-CLI Sidecar Parity Gate", () => {
         expect(
           manifestEntry?.approval,
           `Non-legacy Tier C command "${commandKey}" must never resolve to "allow" in command-manifest.ts`,
+        ).not.toBe("allow");
+      }
+    }
+
+    for (const surface of registry.virtual_surfaces) {
+      if (surface.status !== "mapped") continue;
+      const commandKey = surface.mapped_cli!.join(" ");
+      const manifestEntry = manifestByCommand.get(commandKey);
+      expect(
+        manifestEntry,
+        `virtual_surface:${surface.id} maps to unknown CLI command "${commandKey}"`,
+      ).toBeDefined();
+      if (surface.tier === "A") {
+        expect(
+          manifestEntry?.approval,
+          `Tier A virtual surface "${commandKey}" must resolve to "allow"`,
+        ).toBe("allow");
+      }
+      if (
+        surface.tier === "C" &&
+        !legacyConfirmExitZeroCommands.has(commandKey)
+      ) {
+        expect(
+          manifestEntry?.approval,
+          `Non-legacy Tier C virtual surface "${commandKey}" must never resolve to "allow"`,
         ).not.toBe("allow");
       }
     }

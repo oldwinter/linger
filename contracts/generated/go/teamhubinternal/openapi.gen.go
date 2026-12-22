@@ -2600,6 +2600,27 @@ func (e LocalSpeechRequestedDevice) Valid() bool {
 	}
 }
 
+// Defines values for LocalSpeechRuntimeVadDetector.
+const (
+	LocalSpeechVadDetectorRmsFallback LocalSpeechRuntimeVadDetector = "rms_fallback"
+	LocalSpeechVadDetectorSilero      LocalSpeechRuntimeVadDetector = "silero"
+	LocalSpeechVadDetectorUnknown     LocalSpeechRuntimeVadDetector = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalSpeechRuntimeVadDetector enum.
+func (e LocalSpeechRuntimeVadDetector) Valid() bool {
+	switch e {
+	case LocalSpeechVadDetectorRmsFallback:
+		return true
+	case LocalSpeechVadDetectorSilero:
+		return true
+	case LocalSpeechVadDetectorUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSpeechRuntimeState.
 const (
 	LocalSpeechRuntimeStateError   LocalSpeechRuntimeState = "error"
@@ -6817,8 +6838,14 @@ type LocalSpeechRuntime struct {
 	RequestedDevice      LocalSpeechRequestedDevice `json:"requested_device"`
 	Running              bool                       `json:"running"`
 	State                LocalSpeechRuntimeState    `json:"state"`
-	VramUsedBytes        int64                      `json:"vram_used_bytes"`
+
+	// VadDetector Active voice activity detector reported by the live voice runtime when detected.
+	VadDetector   *LocalSpeechRuntimeVadDetector `json:"vad_detector,omitempty"`
+	VramUsedBytes int64                          `json:"vram_used_bytes"`
 }
+
+// LocalSpeechRuntimeVadDetector Active voice activity detector reported by the live voice runtime when detected.
+type LocalSpeechRuntimeVadDetector string
 
 // LocalSpeechRuntimeState defines model for LocalSpeechRuntimeState.
 type LocalSpeechRuntimeState string

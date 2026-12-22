@@ -254,9 +254,19 @@ func (a *App) searchLocalModelsHub(c *gin.Context) {
 		format = "auto"
 	}
 	switch format {
-	case "auto", "compatible", "gguf", "mlx", "omlx", "all":
+	case "auto", "compatible", "gguf", "mlx", "omlx", "onnx", "sherpa-onnx", "all":
 	default:
-		a.writeError(c, http.StatusBadRequest, "HUB_SEARCH_INVALID", "format must be auto, compatible, gguf, mlx, omlx, or all.")
+		a.writeError(c, http.StatusBadRequest, "HUB_SEARCH_INVALID", "format must be auto, compatible, gguf, mlx, omlx, onnx, sherpa-onnx, or all.")
+		return
+	}
+	modality := strings.ToLower(strings.TrimSpace(c.Query("modality")))
+	if modality == "" {
+		modality = "all"
+	}
+	switch modality {
+	case "all", "llm", "vlm", "embedding", "reranker", "asr", "tts", "ocr", "image", "video":
+	default:
+		a.writeError(c, http.StatusBadRequest, "HUB_SEARCH_INVALID", "modality must be all, llm, vlm, embedding, reranker, asr, tts, ocr, image, or video.")
 		return
 	}
 	limit := 20
@@ -271,33 +281,34 @@ func (a *App) searchLocalModelsHub(c *gin.Context) {
 
 	if !online {
 		c.Header("Cache-Control", "no-store")
-		c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, false, true, query, hub, format))
+		c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, false, true, query, hub, format, modality))
 		return
 	}
 
 	raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "local_models_hub_search", map[string]any{
-		"query":  query,
-		"hub":    hub,
-		"format": format,
-		"limit":  limit,
+		"query":    query,
+		"hub":      hub,
+		"format":   format,
+		"modality": modality,
+		"limit":    limit,
 	})
 	if err != nil {
 		var upErr *localGatewayUpstreamError
 		if errors.As(err, &upErr) && isUnsupportedLocalGatewayDaemonError(upErr) {
 			c.Header("Cache-Control", "no-store")
-			c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, true, false, query, hub, format))
+			c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, true, false, query, hub, format, modality))
 			return
 		}
 		if errors.As(err, &upErr) && upErr.Code == "LOCAL_COMPUTER_OFFLINE" {
 			c.Header("Cache-Control", "no-store")
-			c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, false, true, query, hub, format))
+			c.JSON(http.StatusOK, emptyHubSearchResponse(computer.ComputerID, false, true, query, hub, format, modality))
 			return
 		}
 		a.writeLocalGatewayError(c, err)
 		return
 	}
 
-	resp := projectLocalModelsHubSearchResponse(computer.ComputerID, query, hub, format, raw)
+	resp := projectLocalModelsHubSearchResponse(computer.ComputerID, query, hub, format, modality, raw)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, resp)
 }
@@ -333,7 +344,8 @@ func projectLocalBenchmarkRunStatus(computerID string, online, supported bool, r
 	return out
 }
 
-func emptyHubSearchResponse(computerID string, online, supported bool, query, hub, format string) httpapi.LocalModelsHubSearchResponse {
+func emptyHubSearchResponse(computerID string, online, supported bool, query, hub, format, modality string) httpapi.LocalModelsHubSearchResponse {
+	modVal := httpapi.LocalModelsHubSearchResponseModality(modality)
 	return httpapi.LocalModelsHubSearchResponse{
 		ComputerId:       computerID,
 		Online:           online,
@@ -341,6 +353,7 @@ func emptyHubSearchResponse(computerID string, online, supported bool, query, hu
 		Query:            query,
 		Hub:              httpapi.LocalModelsHubSearchResponseHub(hub),
 		Format:           httpapi.LocalModelsHubSearchResponseFormat(format),
+		Modality:         &modVal,
 		Platform:         "",
 		Arch:             "",
 		SupportedFormats: []string{},
@@ -349,8 +362,8 @@ func emptyHubSearchResponse(computerID string, online, supported bool, query, hu
 	}
 }
 
-func projectLocalModelsHubSearchResponse(computerID, query, hub, format string, raw map[string]any) httpapi.LocalModelsHubSearchResponse {
-	out := emptyHubSearchResponse(computerID, true, true, query, hub, format)
+func projectLocalModelsHubSearchResponse(computerID, query, hub, format, modality string, raw map[string]any) httpapi.LocalModelsHubSearchResponse {
+	out := emptyHubSearchResponse(computerID, true, true, query, hub, format, modality)
 	if raw == nil {
 		return out
 	}
@@ -363,6 +376,10 @@ func projectLocalModelsHubSearchResponse(computerID, query, hub, format string, 
 		}
 		if converted.Format == "" {
 			converted.Format = httpapi.LocalModelsHubSearchResponseFormat(format)
+		}
+		if converted.Modality == nil || *converted.Modality == "" {
+			modVal := httpapi.LocalModelsHubSearchResponseModality(modality)
+			converted.Modality = &modVal
 		}
 		if converted.SupportedFormats == nil {
 			converted.SupportedFormats = []string{}

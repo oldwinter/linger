@@ -6,6 +6,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
   LocalModelsView,
@@ -577,6 +578,8 @@ export function MultimodalBudgetSection({
   const pinnedText = formatGigabytes(budget.pinnedBytes, t);
   const retrievalEstText = formatGigabytes(budget.retrievalEstimatedBytes, t);
   const llmText = formatGigabytes(budget.loadedLlmBytes, t);
+  const onnxText = formatGigabytes(budget.onnxResidentBytes, t);
+  const audioText = formatGigabytes(budget.audioResidentBytes, t);
   const activeBurstText = formatGigabytes(budget.activeMultimodalBytes, t);
   const reserveText = formatGigabytes(budget.hostReserveBytes, t);
   const headroomText = formatGigabytes(budget.headroomBytes, t);
@@ -728,6 +731,28 @@ export function MultimodalBudgetSection({
                   title={t(m.multimodalLegendLlm, { size: llmText })}
                 />
               ) : null}
+              {budget.onnxPercent > 0 ? (
+                <span
+                  className="relative z-10 h-full shrink-0 border-r border-card"
+                  data-multimodal-bar-segment="onnx"
+                  style={{
+                    backgroundColor: "var(--telemetry-kv)",
+                    width: `${budget.onnxPercent}%`,
+                  }}
+                  title={t(ch.poolLegendOnnx, { size: onnxText })}
+                />
+              ) : null}
+              {budget.audioPercent > 0 ? (
+                <span
+                  className="relative z-10 h-full shrink-0 border-r border-card"
+                  data-multimodal-bar-segment="audio"
+                  style={{
+                    backgroundColor: "var(--telemetry-voice)",
+                    width: `${budget.audioPercent}%`,
+                  }}
+                  title={t(ch.poolLegendAudio, { size: audioText })}
+                />
+              ) : null}
               {budget.multimodalPercent > 0 ? (
                 <span
                   className="relative z-10 h-full shrink-0 border-r border-card bg-primary"
@@ -764,6 +789,32 @@ export function MultimodalBudgetSection({
               />
               {t(m.multimodalLegendLlm, { size: llmText })}
             </span>
+            {budget.onnxResidentBytes > 0 ? (
+              <span
+                className="inline-flex items-center gap-1.5"
+                data-multimodal-legend="onnx"
+              >
+                <span
+                  aria-hidden
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: "var(--telemetry-kv)" }}
+                />
+                {t(ch.poolLegendOnnx, { size: onnxText })}
+              </span>
+            ) : null}
+            {budget.audioResidentBytes > 0 ? (
+              <span
+                className="inline-flex items-center gap-1.5"
+                data-multimodal-legend="audio"
+              >
+                <span
+                  aria-hidden
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: "var(--telemetry-voice)" }}
+                />
+                {t(ch.poolLegendAudio, { size: audioText })}
+              </span>
+            ) : null}
             {budget.activeMultimodalBytes > 0 ? (
               <span className="inline-flex items-center gap-1.5">
                 <span
@@ -1061,6 +1112,122 @@ export function MultimodalBudgetSection({
             {t(m.multimodalGroupVideoNote)}
           </p>
         </div>
+      </div>
+
+      {/* ONNX & Audio Runtime Memory Pool Breakdown (honest live resident footprint) */}
+      <div
+        className="mt-3 rounded-xl border border-border/70 bg-muted/20 px-3 py-2.5"
+        data-multimodal-pool-breakdown={
+          budget.onnxResidentBytes > 0 || budget.audioResidentBytes > 0
+            ? "active"
+            : "standby"
+        }
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-foreground">
+              {t(ch.poolBreakdownTitle)}
+            </span>
+            {budget.residentMemoryEstimated &&
+            (budget.onnxResidentBytes > 0 || budget.audioResidentBytes > 0) ? (
+              <span
+                className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                data-pool-estimated-badge=""
+              >
+                {t(ch.poolEstimatedBadge)}
+              </span>
+            ) : null}
+          </div>
+          {budget.onnxResidentBytes === 0 && budget.audioResidentBytes === 0 ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+              <span
+                className="inline-flex items-center gap-1.5"
+                data-pool-segment="onnx"
+              >
+                <span
+                  aria-hidden
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: "var(--telemetry-kv)" }}
+                />
+                {t(ch.poolOnnxLabel)}: {t(ch.poolStandbyZero)}
+              </span>
+              <span
+                className="inline-flex items-center gap-1.5"
+                data-pool-segment="audio"
+              >
+                <span
+                  aria-hidden
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: "var(--telemetry-voice)" }}
+                />
+                {t(ch.poolAudioLabel)}: {t(ch.poolStandbyZero)}
+              </span>
+            </div>
+          ) : null}
+        </div>
+        {budget.onnxResidentBytes > 0 || budget.audioResidentBytes > 0 ? (
+          <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+            <div
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/80 px-2.5 py-2"
+              data-pool-segment="onnx"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: "var(--telemetry-kv)" }}
+                  />
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {t(ch.poolOnnxLabel)}
+                  </span>
+                </div>
+                {budget.onnxActiveModels.length > 0 ? (
+                  <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                    {t(ch.poolActiveModelsList, {
+                      models: budget.onnxActiveModels.join(" · "),
+                    })}
+                  </p>
+                ) : null}
+              </div>
+              <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-foreground">
+                {budget.onnxResidentBytes > 0
+                  ? onnxText
+                  : t(ch.poolStandbyZero)}
+              </span>
+            </div>
+
+            <div
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/80 px-2.5 py-2"
+              data-pool-segment="audio"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: "var(--telemetry-voice)" }}
+                  />
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {t(ch.poolAudioLabel)}
+                  </span>
+                </div>
+                {budget.audioActiveModels.length > 0 ? (
+                  <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                    {t(ch.poolActiveModelsList, {
+                      models: budget.audioActiveModels.join(" · "),
+                    })}
+                  </p>
+                ) : null}
+              </div>
+              <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-foreground">
+                {budget.audioResidentBytes > 0
+                  ? audioText
+                  : t(ch.poolStandbyZero)}
+              </span>
+            </div>
+          </div>
+        ) : null}
       </div>
     </section>
   );

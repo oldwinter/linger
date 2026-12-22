@@ -221,10 +221,31 @@ export interface LocalModelActionInput {
 }
 
 /** Asks the Computer to start an action; the outcome arrives as a new snapshot. */
+export type HubSearchModality =
+  | "all"
+  | "llm"
+  | "vlm"
+  | "embedding"
+  | "reranker"
+  | "asr"
+  | "tts"
+  | "ocr"
+  | "image"
+  | "video";
+
 export interface LocalModelsHubSearchQueryInput {
   readonly query: string;
   readonly hub: "all" | "huggingface" | "modelscope";
-  readonly format: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+  readonly format:
+    | "auto"
+    | "compatible"
+    | "gguf"
+    | "mlx"
+    | "omlx"
+    | "onnx"
+    | "sherpa-onnx"
+    | "all";
+  readonly modality?: HubSearchModality;
   readonly limit?: number;
 }
 
@@ -238,6 +259,7 @@ export function localModelsHubSearchQueryKey(
     "hub-search",
     input.hub,
     input.format,
+    input.modality ?? "all",
     input.query,
     input.limit ?? 20,
   ] as const;
@@ -259,6 +281,9 @@ export function localModelsHubSearchQueryOptions(
               q: input.query,
               hub: input.hub,
               format: input.format,
+              ...(input.modality && input.modality !== "all"
+                ? { modality: input.modality }
+                : {}),
               limit: input.limit ?? 20,
             },
           },
