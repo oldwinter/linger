@@ -475,7 +475,9 @@ export function deriveRoomReplyTelemetryObservations(
     const rawRecords =
       runtimePresentationEventsByRunStatusId[runStatus.id] ?? [];
     const persistedTarget = persistedTargetByRunId.get(runStatus.run_id);
-    if (rawRecords.length === 0 && !persistedTarget) continue;
+    const isRunTerminal =
+      runStatus.status === "completed" || runStatus.status === "aborted";
+    if (rawRecords.length === 0 && !persistedTarget && !isRunTerminal) continue;
 
     const sortedRecords = sortRecordsByOrdinal(rawRecords);
 
@@ -721,7 +723,8 @@ export function deriveRoomReplyTelemetryObservations(
     const persistedBaselineOnly =
       persistedTarget !== undefined &&
       rawRecords.length === 0 &&
-      usageTelemetry === undefined;
+      usageTelemetry === undefined &&
+      !isRunTerminal;
 
     if (
       entry ||
@@ -729,6 +732,7 @@ export function deriveRoomReplyTelemetryObservations(
       hasTargetUpdate ||
       parkedTargetMessageId !== undefined ||
       persistedTarget !== undefined ||
+      isRunTerminal ||
       supersededByOtherRoom ||
       targetMarkedContinuing ||
       effectiveOutputOrdinal !== undefined
@@ -764,6 +768,7 @@ export function deriveRoomReplyTelemetryObservations(
           ? { persistedBaselineTelemetry: persistedTarget.telemetry }
           : {}),
         ...(persistedBaselineOnly ? { persistedBaselineOnly: true } : {}),
+        ...(isRunTerminal ? { runFinal: true } : {}),
         ...(supersededByOtherRoom ? { supersededByOtherRoom: true } : {}),
         ...(targetMarkedContinuing ? { targetMarkedContinuing: true } : {}),
         ...(entry !== undefined ? { entry } : {}),

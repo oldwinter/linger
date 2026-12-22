@@ -28,6 +28,7 @@ export interface RunTelemetryBinding {
   readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
   readonly usageOrdinal?: bigint;
+  readonly runFinal?: boolean;
 }
 
 export interface RoomRunTelemetryObservation {
@@ -44,6 +45,7 @@ export interface RoomRunTelemetryObservation {
   readonly usageTelemetry?: TeamHubMessageReplyTelemetry;
   readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
   readonly persistedBaselineOnly?: boolean;
+  readonly runFinal?: boolean;
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
   readonly entry?: LiveReplyTelemetryEntry;
@@ -183,6 +185,7 @@ function sameRunBinding(
     a.supersededByOtherRoom === b.supersededByOtherRoom &&
     a.targetMarkedContinuing === b.targetMarkedContinuing &&
     a.usageOrdinal === b.usageOrdinal &&
+    a.runFinal === b.runFinal &&
     sameTelemetry(a.persistedBaselineTelemetry, b.persistedBaselineTelemetry) &&
     sameTelemetry(a.liveUsageTelemetry, b.liveUsageTelemetry) &&
     sameTelemetry(a.latestTelemetry, b.latestTelemetry)
@@ -693,6 +696,7 @@ interface ResolvedRunUsage {
   readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
   readonly usageOrdinal?: bigint;
+  readonly runFinal?: boolean;
 }
 
 function applyPersistedUsageFloor(
@@ -738,6 +742,7 @@ function resolveRunUsage(
   incomingTelemetry: TeamHubMessageReplyTelemetry | undefined,
   incomingUsageOrdinal: bigint | undefined,
   persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry,
+  incomingRunFinal?: boolean,
 ): ResolvedRunUsage {
   const existingPersistedBaseline = hasRenderableReplyTelemetry(
     existing?.persistedBaselineTelemetry,
@@ -764,7 +769,8 @@ function resolveRunUsage(
     incomingUsageOrdinal !== undefined &&
     incomingUsageOrdinal < nextUsageOrdinal
   ) {
-    // Strictly older live event ordinal — ignore completely on the live axis.
+    // Strictly older live event ordinal — ignore completely on the live axis
+    // while still allowing independent `incomingRunFinal` to latch below.
   } else if (hasRenderableReplyTelemetry(incomingTelemetry)) {
     if (!nextLiveUsage) {
       nextLiveUsage = incomingTelemetry;
@@ -807,10 +813,21 @@ function resolveRunUsage(
     nextUsageOrdinal = incomingUsageOrdinal;
   }
 
-  const latestTelemetry = applyPersistedUsageFloor(
+  const nextRunFinal = Boolean(
+    existing?.runFinal ||
+    incomingRunFinal ||
+    nextPersistedBaseline?.final ||
+    nextLiveUsage?.final,
+  );
+
+  const baseLatest = applyPersistedUsageFloor(
     nextPersistedBaseline,
     nextLiveUsage,
   );
+  const latestTelemetry =
+    baseLatest && nextRunFinal && !baseLatest.final
+      ? { ...baseLatest, final: true }
+      : baseLatest;
 
   return {
     ...(nextPersistedBaseline !== undefined
@@ -823,6 +840,7 @@ function resolveRunUsage(
     ...(nextUsageOrdinal !== undefined
       ? { usageOrdinal: nextUsageOrdinal }
       : {}),
+    ...(nextRunFinal ? { runFinal: true } : {}),
   };
 }
 
@@ -961,6 +979,7 @@ function applyRunObservationUnlocked(
     incomingUsage,
     incomingUsageOrdinal,
     obs.persistedBaselineTelemetry,
+    obs.runFinal,
   );
 
   const nextBinding: RunTelemetryBinding = {
@@ -1002,6 +1021,7 @@ function applyRunObservationUnlocked(
     ...(nextUsage.usageOrdinal !== undefined
       ? { usageOrdinal: nextUsage.usageOrdinal }
       : {}),
+    ...(nextUsage.runFinal ? { runFinal: true } : {}),
   };
 
   if (
@@ -1213,6 +1233,61 @@ export function useMessageReplyTelemetry(
   const getSnapshot = useCallback(
     () => liveTelemetryByMessageId.get(messageId)?.telemetry,
     [messageId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+}
+
+export function getRunTargetReplyTelemetry(
+  roomId: string,
+  messageId: string,
+  persistedRunId: string | undefined,
+  persistedTelemetry: TeamHubMessageReplyTelemetry | undefined,
+): TeamHubMessageReplyTelemetry | undefined {
+  if (!persistedRunId) return undefined;
+  const binding = runBindingByKey.get(runBindingKey(roomId, persistedRunId));
+  if (
+    !binding ||
+    binding.targetMessageId !== messageId ||
+    !binding.latestTelemetry ||
+    sameTelemetry(binding.latestTelemetry, persistedTelemetry)
+  ) {
+    return undefined;
+  }
+  return binding.latestTelemetry;
+}
+
+/**
+ * Subscribes a persisted target message to its Run binding's merged telemetry
+ * floor so off-page target switches (even when `runStatuses=[]`) or terminal
+ * `runFinal` latches immediately surface the merged baseline snapshot with
+ * zero re-renders on normal historical rows whose snapshot already matches.
+ */
+export function useRunTargetReplyTelemetry(
+  roomId: string,
+  messageId: string,
+  persistedRunId: string | undefined,
+  persistedTelemetry: TeamHubMessageReplyTelemetry | undefined,
+): TeamHubMessageReplyTelemetry | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!persistedRunId) return noopSubscribe();
+      return subscribeKeyed(
+        listenersByRunKey,
+        runBindingKey(roomId, persistedRunId),
+        listener,
+      );
+    },
+    [persistedRunId, roomId],
+  );
+  const getSnapshot = useCallback(
+    () =>
+      getRunTargetReplyTelemetry(
+        roomId,
+        messageId,
+        persistedRunId,
+        persistedTelemetry,
+      ),
+    [messageId, persistedRunId, persistedTelemetry, roomId],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }

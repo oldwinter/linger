@@ -3123,6 +3123,164 @@ describe("reply-telemetry-lingerx", () => {
       expect(footers[0]?.textContent).toContain("210 tok");
       expect(footers[0]?.textContent).not.toContain("300 tok");
       expect(footers[0]?.textContent).not.toContain("100 tok");
+      expect(screen.queryByTestId("reply-telemetry-updating")).toBeNull();
+    });
+
+    // Step 3: Even when a Run reaches `completed` with zero usage.updated events
+    // on a separate non-final persisted message, `runFinal` latches and clears
+    // Updating… immediately.
+    view.unmount();
+    purgeMessageReplyTelemetry();
+
+    const nonFinalPersistedOnly = makeMessage({
+      created_at: "2026-12-21T10:00:05.000Z",
+      id: "msg-r7-no-usage-final",
+      raw_message: "Persisted non-final reply with no usage events.",
+      reply_telemetry: {
+        duration_ms: 2100,
+        engine: "llama.cpp",
+        final: false,
+        granularity: "delta",
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r7-no-usage-final",
+        step_count: 1,
+        total_tokens: 210,
+      },
+      room_seq: 12,
+    });
+    const activeNoUsage = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-r7-no-usage",
+      run_id: "run-r7-no-usage-final",
+      status: "active",
+    });
+    const completedNoUsage = makeRunStatus({
+      id: "run-status-r7-no-usage",
+      run_id: "run-r7-no-usage-final",
+      status: "completed",
+    });
+
+    const viewNoUsage = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[nonFinalPersistedOnly]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[nonFinalPersistedOnly]}
+          roomId="room-1"
+          runStatuses={[activeNoUsage]}
+          runtimePresentationEventsByRunStatusId={{}}
+        />
+        <MessageReplyTelemetrySlot message={nonFinalPersistedOnly} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("reply-telemetry-footer").textContent,
+      ).toContain("210 tok");
+      expect(screen.getByTestId("reply-telemetry-updating")).toBeTruthy();
+    });
+
+    viewNoUsage.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[nonFinalPersistedOnly]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[nonFinalPersistedOnly]}
+          roomId="room-1"
+          runStatuses={[completedNoUsage]}
+          runtimePresentationEventsByRunStatusId={{}}
+        />
+        <MessageReplyTelemetrySlot message={nonFinalPersistedOnly} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("reply-telemetry-footer").textContent,
+      ).toContain("210 tok");
+      expect(screen.queryByTestId("reply-telemetry-updating")).toBeNull();
+    });
+  });
+
+  it("displays merged 210 tok Run baseline on persisted B=100 (2 steps) even when runStatuses is empty after persisted A=210 (no step_count) leaves page", async () => {
+    const persistedA = makeMessage({
+      created_at: "2026-12-21T10:00:02.000Z",
+      id: "msg-r7-empty-rs-a",
+      raw_message: "Persisted fallback A=210 without step_count.",
+      reply_telemetry: {
+        duration_ms: 2400,
+        engine: "llama.cpp",
+        final: true,
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r7-empty-rs-baseline",
+        total_tokens: 210,
+      },
+      room_seq: 10,
+    });
+    const persistedB = makeMessage({
+      created_at: "2026-12-21T10:00:06.000Z",
+      id: "msg-r7-empty-rs-b",
+      raw_message: "Persisted B=100 (2 steps) after A scrolls off-page.",
+      reply_telemetry: {
+        duration_ms: 1900,
+        engine: "llama.cpp",
+        final: true,
+        granularity: "delta",
+        input_tokens: 70,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 30,
+        run_id: "run-r7-empty-rs-baseline",
+        step_count: 2,
+        total_tokens: 100,
+      },
+      room_seq: 11,
+    });
+
+    // Pass 1: runStatuses=[] — only ReplyTelemetryPersistedBaselineSync mounts with A=210.
+    const view = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedA]}
+          roomId="room-1"
+        />
+        <MessageReplyTelemetrySlot message={persistedA} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("reply-telemetry-footer").textContent,
+      ).toContain("210 tok");
+    });
+
+    // Pass 2: Still runStatuses=[] — A leaves the page and persisted B=100 loads.
+    // MessageReplyTelemetrySlot must subscribe to the Run baseline and display 210 tok.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedB]}
+          roomId="room-1"
+        />
+        <MessageReplyTelemetrySlot message={persistedB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const text = screen.getByTestId("reply-telemetry-footer").textContent;
+      expect(text).toContain("210 tok");
+      expect(text).not.toContain("100 tok");
     });
   });
 });

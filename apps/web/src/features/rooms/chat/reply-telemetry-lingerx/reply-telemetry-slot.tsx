@@ -10,6 +10,7 @@ import {
   hasRenderableReplyTelemetry,
   mergeReplyTelemetry,
   useMessageReplyTelemetry,
+  useRunTargetReplyTelemetry,
   useRunTelemetrySuperseded,
 } from "./reply-telemetry-store";
 
@@ -31,6 +32,12 @@ export const MessageReplyTelemetrySlot = memo(
     readonly message: TeamHubMessage;
   }) {
     const liveTelemetry = useMessageReplyTelemetry(message.id);
+    const runBoundTelemetry = useRunTargetReplyTelemetry(
+      message.room_id,
+      message.id,
+      message.reply_telemetry?.run_id,
+      message.reply_telemetry,
+    );
     const supersededByRun = useRunTelemetrySuperseded(
       message.room_id,
       message.id,
@@ -46,7 +53,8 @@ export const MessageReplyTelemetrySlot = memo(
     const effectivePersisted = supersededByRun
       ? undefined
       : message.reply_telemetry;
-    const telemetry = mergeReplyTelemetry(effectivePersisted, liveTelemetry);
+    const effectiveLive = mergeReplyTelemetry(runBoundTelemetry, liveTelemetry);
+    const telemetry = mergeReplyTelemetry(effectivePersisted, effectiveLive);
     if (
       !hasRenderableReplyTelemetry(telemetry) ||
       !shouldShowReplyTelemetry(telemetry, visibility)

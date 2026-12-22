@@ -575,6 +575,42 @@ func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *tes
 		t.Fatalf("new daemon last-only occupancy entry leaked tokens: %+v", gotModernLastOnly)
 	}
 
+	// Structured provider check must NOT exempt ACP/unknown runtimes by local
+	// model prefix (e.g. opencode/unknown/dsh paired with omlx/qwen3): pure
+	// 8192 occupancy is hidden and cross-op 8192 + 100/50 yields 150 (never 8342).
+	for _, provider := range []string{"opencode", "unknown", "dsh"} {
+		pureRow := store.ListMessageReplyTelemetryRow{
+			MessageID:     "msg_acp_localmodel_pure_" + provider,
+			RunID:         "run_acp_localmodel_pure_" + provider,
+			RunStatus:     "succeeded",
+			RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
+			RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
+			RunUsage: []byte(`{
+				"op-1":[{"provider":"` + provider + `","model":"omlx/qwen3","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}]
+			}`),
+		}
+		gotPure := projectMessageReplyTelemetry(pureRow)
+		if gotPure == nil || gotPure.TotalTokens != nil || gotPure.InputTokens != nil {
+			t.Fatalf("provider=%s model=omlx/qwen3 pure occupancy leaked 8192: %+v", provider, gotPure)
+		}
+
+		mixedRow := store.ListMessageReplyTelemetryRow{
+			MessageID:     "msg_acp_localmodel_mixed_" + provider,
+			RunID:         "run_acp_localmodel_mixed_" + provider,
+			RunStatus:     "succeeded",
+			RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
+			RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
+			RunUsage: []byte(`{
+				"op-1":[{"provider":"` + provider + `","model":"omlx/qwen3","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}],
+				"op-2":[{"provider":"` + provider + `","model":"omlx/qwen3","input":100,"cache_read":0,"cache_write":0,"output":50,"last":{"input":100,"cache_read":0,"cache_write":0,"output":50}}]
+			}`),
+		}
+		gotMixed := projectMessageReplyTelemetry(mixedRow)
+		if gotMixed == nil || gotMixed.TotalTokens == nil || *gotMixed.TotalTokens != 150 {
+			t.Fatalf("provider=%s model=omlx/qwen3 cross-op mixed fallback = %+v, want 150 (never 8342)", provider, gotMixed)
+		}
+	}
+
 	// Empty shell with zero usage, no usage.updated, and no timestamps returns nil.
 	emptyRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_empty",

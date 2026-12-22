@@ -545,15 +545,17 @@ type replyTelemetryRunUsageSummary struct {
 	provider   string
 }
 
-func isAmbiguousACPFallbackProvider(provider, model string) bool {
-	if inferReplyTelemetryEngine(model) != "" {
-		return false
-	}
+// isKnownNativeFallbackProvider reports whether a persisted RunUsage entry's
+// structured `provider` field identifies a non-ACP native provider that never
+// stores context_used window occupancy as input-only usage. Model-name prefixes
+// are intentionally NOT exempted because ACP runtimes (e.g. opencode / unknown)
+// can route to local omlx/qwen3 models.
+func isKnownNativeFallbackProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "openai", "anthropic", "pi":
-		return false
-	default:
+	case "openai", "anthropic", "pi", "llama.cpp", "polystrata", "omlx", "mlx":
 		return true
+	default:
+		return false
 	}
 }
 
@@ -594,7 +596,7 @@ func summarizeRunUsageForReplyTelemetry(raw []byte) *replyTelemetryRunUsageSumma
 			cacheWrite := max(entry.CacheWrite, 0)
 			outTok := max(entry.Output, 0)
 			isUsedOnly := inTok > 0 && outTok == 0 && cacheRead == 0 && cacheWrite == 0
-			if isUsedOnly && isAmbiguousACPFallbackProvider(entry.Provider, entry.Model) {
+			if isUsedOnly && !isKnownNativeFallbackProvider(entry.Provider) {
 				continue
 			}
 			out.input = saturatingAddInt64(out.input, inTok)
