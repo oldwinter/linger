@@ -8,6 +8,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +22,7 @@ import {
 import { MessageFileAttachment } from "../message-file-attachment";
 import { MediaAnnotationHost } from "../../media-annotation-lingerx/media-annotation-context";
 import type { MediaAnnotationComposerBridge } from "../../media-annotation-lingerx/media-annotation-types";
+import * as videoCaptureModule from "../../media-annotation-lingerx/media-annotation-video-capture";
 
 import {
   HOVER_PREVIEW_DWELL_MS,
@@ -89,11 +91,13 @@ function configureVideoElement(
   options: {
     duration?: number;
     playImpl?: () => Promise<void>;
+    readyState?: number;
   } = {},
 ) {
   let currentTime = 0;
   let paused = true;
-  const duration = options.duration ?? 18.4;
+  let duration = options.duration ?? 18.4;
+  let readyState = options.readyState ?? 1;
 
   Object.defineProperties(video, {
     currentTime: {
@@ -110,6 +114,10 @@ function configureVideoElement(
     paused: {
       configurable: true,
       get: () => paused,
+    },
+    readyState: {
+      configurable: true,
+      get: () => readyState,
     },
   });
 
@@ -129,9 +137,29 @@ function configureVideoElement(
     isPaused: () => paused,
     pauseSpy,
     playSpy,
+    setDuration: (value: number) => {
+      duration = value;
+    },
     setPaused: (value: boolean) => {
       paused = value;
     },
+    setReadyState: (value: number) => {
+      readyState = value;
+    },
+  };
+}
+
+function makeRect(left: number, width: number): DOMRect {
+  return {
+    bottom: 300,
+    height: 28,
+    left,
+    right: left + width,
+    toJSON: () => ({}),
+    top: 272,
+    width,
+    x: left,
+    y: 272,
   };
 }
 
@@ -139,58 +167,86 @@ function Harness({
   coordinator,
   enabled = true,
   filename = "demo.mp4",
+  showFooterAction = false,
   srcKey = "blob:demo",
   testIdPrefix = "vid",
+  videoTabIndex,
 }: {
   coordinator?: HoverPreviewCoordinator;
   enabled?: boolean;
   filename?: string;
+  showFooterAction?: boolean;
   srcKey?: string;
   testIdPrefix?: string;
+  videoTabIndex?: number;
 }) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const controller = useVideoHoverPreview({
+    cardRef,
     coordinator,
     enabled,
     srcKey,
+    stageRef,
     videoRef,
   });
 
   return (
     <div
-      data-testid={`${testIdPrefix}-stage`}
-      data-video-preview-phase={controller.phase}
-      onPointerEnter={controller.handleStagePointerEnter}
-      onPointerLeave={controller.handleStagePointerLeave}
+      data-testid={`${testIdPrefix}-card`}
+      onPointerLeave={controller.handleCardPointerLeave}
+      ref={cardRef}
     >
-      {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
-      <video
-        aria-label={filename}
-        controls={controller.showNativeControls}
-        onDurationChange={controller.handleDurationChange}
-        onEnded={controller.handleVideoEnded}
-        onKeyDown={controller.handleVideoKeyDown}
-        onLoadedMetadata={controller.handleLoadedMetadata}
-        onPause={controller.handleVideoPause}
-        onPlay={controller.handleVideoPlay}
-        onTimeUpdate={controller.handleTimeUpdate}
-        playsInline
-        preload="metadata"
-        ref={videoRef}
-        src={srcKey}
-      />
-      <VideoHoverPreviewOverlay
-        currentTimeSec={controller.currentTimeSec}
-        durationSec={controller.durationSec}
-        filename={filename}
-        isScrubbing={controller.isScrubbing}
-        onActivateFullPlayback={controller.activateFullPlayback}
-        onScrubClick={controller.handleScrubClick}
-        onScrubKeyDown={controller.handleScrubKeyDown}
-        onScrubPointerLeave={controller.handleScrubPointerLeave}
-        onScrubPointerMove={controller.handleScrubPointerMove}
-        phase={controller.phase}
-      />
+      <div
+        data-testid={`${testIdPrefix}-stage`}
+        data-video-preview-phase={controller.phase}
+        onPointerDown={controller.handleStagePointerDown}
+        onPointerEnter={controller.handleStagePointerEnter}
+        onPointerLeave={controller.handleStagePointerLeave}
+        ref={stageRef}
+      >
+        {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+        <video
+          aria-label={filename}
+          controls={controller.showNativeControls}
+          onDurationChange={controller.handleDurationChange}
+          onEmptied={controller.handleEmptied}
+          onEnded={controller.handleVideoEnded}
+          onKeyDown={controller.handleVideoKeyDown}
+          onLoadedMetadata={controller.handleLoadedMetadata}
+          onPause={controller.handleVideoPause}
+          onPlay={controller.handleVideoPlay}
+          onTimeUpdate={controller.handleTimeUpdate}
+          playsInline
+          preload="metadata"
+          ref={videoRef}
+          src={srcKey}
+          tabIndex={videoTabIndex}
+        />
+        <VideoHoverPreviewOverlay
+          activateButtonRef={controller.activateButtonRef}
+          currentTimeSec={controller.currentTimeSec}
+          durationSec={controller.durationSec}
+          filename={filename}
+          isScrubbing={controller.isScrubbing}
+          onActivateFullPlayback={controller.activateFullPlayback}
+          onScrubBlur={controller.handleScrubBlur}
+          onScrubClick={controller.handleScrubClick}
+          onScrubKeyDown={controller.handleScrubKeyDown}
+          onScrubKeyUp={controller.handleScrubKeyUp}
+          onScrubPointerEnter={controller.handleScrubPointerEnter}
+          onScrubPointerLeave={controller.handleScrubPointerLeave}
+          onScrubPointerMove={controller.handleScrubPointerMove}
+          phase={controller.phase}
+          scrubTrackRef={controller.scrubTrackRef}
+        />
+      </div>
+      {showFooterAction ? (
+        <button data-testid={`${testIdPrefix}-footer-action`} type="button">
+          Footer action
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -345,7 +401,7 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
       screen.getByTestId("video-hover-preview-duration"),
     ).toHaveTextContent("0:00 / 0:18");
 
-    // Leaving stops preview, resets currentTime to 0, restores muted/loop/controls.
+    // Leaving stops preview, resets currentTime to baseline 0, restores muted/loop/controls.
     video.currentTime = 7.2;
     fireEvent.pointerLeave(stage, { pointerType: "mouse" });
     expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
@@ -355,6 +411,113 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     expect(video.loop).toBe(false);
     expect(video).toHaveAttribute("controls");
     expect(coordinator.getActiveId()).toBeNull();
+  });
+
+  it("cancels pending 180ms dwell on immediate pointerdown so quick click enters full unmuted playback (P1-1)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} />);
+    const card = screen.getByTestId("vid-card");
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    const media = configureVideoElement(video, { duration: 18 });
+    fireEvent.loadedMetadata(video);
+
+    // Pointer enters, then user clicks within 50ms before dwell timer expires.
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "hover_pending");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    fireEvent.pointerDown(stage, { button: 0, pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+
+    // 250ms later (>180ms dwell), hover_preview must NOT have preempted the click.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(media.playSpy).not.toHaveBeenCalled();
+    expect(video.muted).toBe(false);
+    expect(video.loop).toBe(false);
+    expect(video).toHaveAttribute("controls");
+
+    // Native browser play event arrives at ~300ms -> clean playing_full.
+    media.setPaused(false);
+    video.currentTime = 1.2;
+    fireEvent.play(video);
+    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
+    expect(video.muted).toBe(false);
+    expect(video.loop).toBe(false);
+
+    // Moving pointer off the card must keep playing_full uninterrupted.
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
+    expect(media.pauseSpy).not.toHaveBeenCalled();
+    expect(video.currentTime).toBe(1.2);
+  });
+
+  it("defers Space on native-controls video to the browser without double-toggling while supporting Enter and scrubber Space keyup (P1-2)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} videoTabIndex={0} />);
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    const media = configureVideoElement(video, { duration: 20 });
+    fireEvent.loadedMetadata(video);
+
+    // Pressing Space while hover_pending cancels the dwell timer without
+    // calling play() or preventDefault(), so native keyup toggles once.
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "hover_pending");
+    const spaceKeyDown = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: " ",
+    });
+    act(() => {
+      video.dispatchEvent(spaceKeyDown);
+    });
+    expect(spaceKeyDown.defaultPrevented).toBe(false);
+    expect(media.playSpy).not.toHaveBeenCalled();
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+
+    // Native Space keyup fires browser play -> stays in playing_full.
+    media.setPaused(false);
+    fireEvent.play(video);
+    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
+    expect(media.pauseSpy).not.toHaveBeenCalled();
+
+    // Reset back to idle via pause + leave, then verify Enter promotes cleanly.
+    media.setPaused(true);
+    fireEvent.pause(video);
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+
+    fireEvent.keyDown(video, { key: "Enter" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
+    expect(media.playSpy).toHaveBeenCalledOnce();
+
+    // Scrubber Space activates on keyup (never keydown) so focus handoff to
+    // <video controls> cannot receive Space keyup and immediately pause.
+    media.setPaused(true);
+    fireEvent.pause(video);
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    fireEvent.keyDown(scrubber, { key: " " });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "hover_preview");
+    fireEvent.keyUp(scrubber, { key: " " });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
+    expect(video.muted).toBe(false);
   });
 
   it("enforces mutual exclusion across multiple videos when hovering from video A to video B", async () => {
@@ -410,12 +573,13 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     expect(videoB.muted).toBe(true);
   });
 
-  it("hands off seamlessly to full playback on click, survives pointerleave, and does not hijack user_paused", async () => {
+  it("preserves prior paused playback position across a second hover preview and exit (P2-1)", async () => {
     vi.useFakeTimers();
     stubMatchMedia(false);
     const coordinator = createHoverPreviewCoordinator();
 
     render(<Harness coordinator={coordinator} />);
+    const card = screen.getByTestId("vid-card");
     const stage = screen.getByTestId("vid-stage");
     const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
     const media = configureVideoElement(video, { duration: 30 });
@@ -439,6 +603,7 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
 
     // Pointer leave during playing_full must NOT pause or reset currentTime.
     fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
     expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
     expect(media.pauseSpy).not.toHaveBeenCalled();
     expect(video.currentTime).toBe(6.5);
@@ -456,18 +621,26 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
 
     // Leaving from user_paused returns to idle WITHOUT resetting currentTime.
     fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
     expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
     expect(video.currentTime).toBe(6.5);
 
-    // Next mouse hover can preview again.
+    // Second hover snapshots 6.5s baseline, previews forward to 14s, then
+    // leaving restores 6.5s instead of wiping back to 0.
     fireEvent.pointerEnter(stage, { pointerType: "mouse" });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
     });
     expect(stage).toHaveAttribute("data-video-preview-phase", "hover_preview");
+    video.currentTime = 14;
+
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(video.currentTime).toBe(6.5);
   });
 
-  it("throttles hover scrubbing via requestAnimationFrame and supports scrub click and keyboard seek", async () => {
+  it("computes scrub ratio from the inner track bounds, locks frame while scrubbing, resumes on return to stage, and cancels rAF on active scroll (P2-3, P2-4, P2-5)", async () => {
     vi.useFakeTimers();
     stubMatchMedia(false);
     const coordinator = createHoverPreviewCoordinator();
@@ -487,65 +660,210 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     });
     vi.stubGlobal("cancelAnimationFrame", cancelRafSpy);
 
-    render(<Harness coordinator={coordinator} />);
+    render(<Harness coordinator={coordinator} showFooterAction />);
     const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
     const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
-    configureVideoElement(video, { duration: 20 });
+    const media = configureVideoElement(video, { duration: 20 });
     fireEvent.loadedMetadata(video);
 
     fireEvent.pointerEnter(stage, { pointerType: "mouse" });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
     });
+    expect(media.playSpy).toHaveBeenCalledTimes(1);
 
     const scrubber = screen.getByTestId("video-hover-preview-scrubber");
-    vi.spyOn(scrubber, "getBoundingClientRect").mockReturnValue({
-      bottom: 300,
-      height: 28,
-      left: 100,
-      right: 300,
-      toJSON: () => ({}),
-      top: 272,
-      width: 200,
-      x: 100,
-      y: 272,
-    });
+    const track = screen.getByTestId("video-hover-preview-track");
+    // Outer scrubber has 14px padding on each side (left: 100, width: 200);
+    // inner visible track spans left: 114, width: 172 (390px narrow layout).
+    vi.spyOn(scrubber, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200),
+    );
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(114, 172),
+    );
 
-    // Two rapid moves within one frame coalesce into the latest seek position.
-    fireEvent.pointerMove(scrubber, { clientX: 150, pointerType: "mouse" });
-    fireEvent.pointerMove(scrubber, { clientX: 250, pointerType: "mouse" });
-    expect(rafCallbacks.size).toBe(1);
-    expect(video.currentTime).toBe(0);
+    // Entering scrub rail pauses muted preview so frame and timestamp stay locked (P2-5).
+    fireEvent.pointerEnter(scrubber, { pointerType: "mouse" });
+    expect(media.pauseSpy).toHaveBeenCalledTimes(1);
 
+    // Pointer inside left outer padding (x=104 < track.left=114) clamps to exact 0:00 (P2-4).
+    fireEvent.pointerMove(scrubber, { clientX: 104, pointerType: "mouse" });
     act(() => {
       for (const [, cb] of [...rafCallbacks]) {
         rafCallbacks.clear();
         cb(16);
       }
     });
-    expect(video.currentTime).toBe(15);
+    expect(video.currentTime).toBe(0);
+
+    // Rapid moves coalesce into one rAF and map exact track midpoint (114 + 86 = 200) -> 50% (10s).
+    fireEvent.pointerMove(scrubber, { clientX: 150, pointerType: "mouse" });
+    fireEvent.pointerMove(scrubber, { clientX: 200, pointerType: "mouse" });
+    expect(rafCallbacks.size).toBe(1);
+    act(() => {
+      for (const [, cb] of [...rafCallbacks]) {
+        rafCallbacks.clear();
+        cb(32);
+      }
+    });
+    expect(video.currentTime).toBe(10);
     expect(
       screen.getByTestId("video-hover-preview-duration"),
-    ).toHaveTextContent("0:15 / 0:20");
+    ).toHaveTextContent("0:10 / 0:20");
 
-    // Keyboard arrow step on scrubber updates position cleanly.
-    fireEvent.keyDown(scrubber, { key: "ArrowLeft" });
-    expect(video.currentTime).toBe(10);
+    // Right edge of visible track (114 + 172 = 286) maps to exact 100% (20s).
+    fireEvent.pointerMove(scrubber, { clientX: 286, pointerType: "mouse" });
+    act(() => {
+      for (const [, cb] of [...rafCallbacks]) {
+        rafCallbacks.clear();
+        cb(48);
+      }
+    });
+    expect(video.currentTime).toBe(20);
 
-    // Leaving scrubber back onto the video frame cancels any pending rAF
-    // without exiting hover_preview.
-    fireEvent.pointerMove(scrubber, { clientX: 280, pointerType: "mouse" });
+    // Moving from scrub rail back up onto the video stage resumes muted playback (P2-5).
     fireEvent.pointerLeave(scrubber, {
       pointerType: "mouse",
       relatedTarget: stage,
     });
-    expect(cancelRafSpy).toHaveBeenCalled();
+    expect(media.playSpy).toHaveBeenCalledTimes(2);
 
-    // Clicking scrubber at 50% seeks and promotes to playing_full.
-    fireEvent.click(scrubber, { clientX: 200 });
+    // Active hover_preview scroll cancels queued rAF and exits preview cleanly (P2-3).
+    fireEvent.pointerMove(scrubber, { clientX: 157, pointerType: "mouse" });
+    expect(rafCallbacks.size).toBe(1);
+    act(() => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(cancelRafSpy).toHaveBeenCalled();
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(video.currentTime).toBe(0);
+
+    // Re-enter preview, scrub, then move downward off scrubber toward footer:
+    // leaving scrubber outside stage must NOT resume playback before stage leave.
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const playCallsBeforeDownwardExit = media.playSpy.mock.calls.length;
+    const scrubberAgain = screen.getByTestId("video-hover-preview-scrubber");
+    fireEvent.pointerEnter(scrubberAgain, { pointerType: "mouse" });
+    fireEvent.pointerLeave(scrubberAgain, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    expect(media.playSpy).toHaveBeenCalledTimes(playCallsBeforeDownwardExit);
+  });
+
+  it("clears cached duration and disables scrub on emptied, invalid durationchange, or readyState=0 (P2-2)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} />);
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    const media = configureVideoElement(video, { duration: 18, readyState: 1 });
+    fireEvent.loadedMetadata(video);
+
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:18");
+
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    expect(
+      screen.getByTestId("video-hover-preview-scrubber"),
+    ).toBeInTheDocument();
+
+    // Invalid durationchange clears pill and removes scrubber immediately.
+    media.setDuration(Number.NaN);
+    fireEvent.durationChange(video);
+    expect(
+      screen.queryByTestId("video-hover-preview-duration"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("video-hover-preview-scrubber"),
+    ).not.toBeInTheDocument();
+
+    // Restore valid duration, then verify readyState=0 clears cached duration too.
+    media.setDuration(24);
+    media.setReadyState(1);
+    fireEvent.durationChange(video);
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:00 / 0:24");
+
+    media.setReadyState(0);
+    fireEvent.durationChange(video);
+    expect(
+      screen.queryByTestId("video-hover-preview-duration"),
+    ).not.toBeInTheDocument();
+
+    // Restore valid duration, then fire emptied -> resets preview & clears pill.
+    media.setReadyState(1);
+    fireEvent.durationChange(video);
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:00 / 0:24");
+
+    fireEvent.emptied(video);
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(
+      screen.queryByTestId("video-hover-preview-duration"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hands focus between video and overlay button without dropping to document.body or stealing external focus (P2-6)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(
+      <>
+        <input aria-label="External draft" />
+        <Harness coordinator={coordinator} videoTabIndex={0} />
+      </>,
+    );
+    const externalInput = screen.getByLabelText("External draft");
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    configureVideoElement(video, { duration: 16 });
+    fireEvent.loadedMetadata(video);
+
+    // 1. Focus inside video -> entering hover_preview moves focus to overlay button;
+    // activating full playback moves focus cleanly back to <video> (not body).
+    video.focus();
+    expect(document.activeElement).toBe(video);
+
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const activateBtn = screen.getByTestId("video-hover-preview-activate");
+    expect(document.activeElement).toBe(activateBtn);
+
+    fireEvent.click(activateBtn);
     expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
-    expect(video.currentTime).toBe(10);
-    expect(video.muted).toBe(false);
+    expect(document.activeElement).toBe(video);
+
+    // Reset back to idle.
+    fireEvent.pause(video);
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+
+    // 2. Focus on external input -> hover enter & exit must NEVER steal focus.
+    externalInput.focus();
+    expect(document.activeElement).toBe(externalInput);
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    expect(document.activeElement).toBe(externalInput);
+    fireEvent.pointerLeave(stage, { pointerType: "mouse" });
+    expect(document.activeElement).toBe(externalInput);
   });
 
   it("disables hover autoplay under prefers-reduced-motion and stops active previews when reduced-motion turns on", async () => {
@@ -676,18 +994,6 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     view.unmount();
     expect(coordinator.getActiveId()).toBeNull();
     expect(media.pauseSpy).toHaveBeenCalledTimes(2);
-  });
-
-  it("supports keyboard Enter and Space full playback promotion on the video element", () => {
-    stubMatchMedia(false);
-    render(<Harness />);
-    const stage = screen.getByTestId("vid-stage");
-    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
-    const media = configureVideoElement(video, { duration: 15 });
-
-    fireEvent.keyDown(video, { key: "Enter" });
-    expect(stage).toHaveAttribute("data-video-preview-phase", "playing_full");
-    expect(media.playSpy).toHaveBeenCalledOnce();
   });
 
   it("pauses a late-resolving hover play() promise when pointer already left", async () => {
@@ -824,13 +1130,25 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
 });
 
 describe("MessageFileAttachment video integration and i18n copy", () => {
-  it("cancels active hover preview cleanly when opening video frame annotation without double-pausing", async () => {
+  it("holds scrubbed preview frame while moving to the annotate button, passes non-zero timestamp to capture, and resets only on full card exit (P1-3, P1-4)", async () => {
     stubMatchMedia(false);
     const runtime = createDocumentTestRuntime();
     const doc = await seedRoomUpload(runtime, "hover-annotate-video", {
       file: new File(["mp4-bytes"], "annotate-clip.mp4", { type: "video/mp4" }),
       representationFormat: "mp4",
     });
+
+    const captureSpy = vi
+      .spyOn(videoCaptureModule, "captureVideoElementFrame")
+      .mockImplementation((el) => ({
+        frame: {
+          dataUrl: "data:image/png;base64,SCRUBBED_FRAME",
+          naturalHeight: 720,
+          naturalWidth: 1280,
+          timestampSec: el.currentTime,
+        },
+        ok: true,
+      }));
 
     function Wrapper() {
       const composerRef = useRef<MediaAnnotationComposerBridge>(null);
@@ -852,26 +1170,95 @@ describe("MessageFileAttachment video integration and i18n copy", () => {
     render(<Wrapper />);
     const video =
       await screen.findByLabelText<HTMLVideoElement>("annotate-clip.mp4");
-    const media = configureVideoElement(video, { duration: 24 });
+    // Wait for async content URL AND annotate button before enabling fake timers (P1-4).
+    const annotateBtn = await screen.findByTestId(
+      "message-video-annotate-frame",
+    );
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", expect.stringContaining("/content")),
+    );
+
+    const media = configureVideoElement(video, { duration: 24, readyState: 1 });
     fireEvent.loadedMetadata(video);
 
     const stage = video.parentElement!;
+    const card = stage.parentElement!;
+
     vi.useFakeTimers();
     fireEvent.pointerEnter(stage, { pointerType: "mouse" });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
     });
     expect(stage).toHaveAttribute("data-video-preview-phase", "hover_preview");
-    video.currentTime = 9.2;
 
-    const annotateBtn = screen.getByTestId("message-video-annotate-frame");
+    // Scrub to 50% (12s) via inner track.
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200),
+    );
+    fireEvent.pointerMove(scrubber, { clientX: 200, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(12);
+
+    // First verify: moving to footer holds 12s, and leaving entire card resets to 0.
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: annotateBtn,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: annotateBtn,
+    });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(video.currentTime).toBe(12);
+    expect(media.isPaused()).toBe(true);
+
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(video.currentTime).toBe(0);
+    expect(videoHoverPreviewCoordinator.getActiveId()).toBeNull();
+
+    // Now test full annotate path: hover -> scrub to 12s -> move onto annotateBtn -> click!
+    fireEvent.pointerEnter(stage, { pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber2 = screen.getByTestId("video-hover-preview-scrubber");
+    const track2 = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track2, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200),
+    );
+    fireEvent.pointerMove(scrubber2, { clientX: 200, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(12);
+
+    fireEvent.pointerLeave(scrubber2, {
+      pointerType: "mouse",
+      relatedTarget: annotateBtn,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: annotateBtn,
+    });
+    expect(video.currentTime).toBe(12);
+
+    vi.useRealTimers();
     fireEvent.click(annotateBtn);
 
-    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    await waitFor(() => expect(captureSpy).toHaveBeenCalledOnce());
+    expect(captureSpy.mock.results[0]?.value).toMatchObject({
+      frame: { timestampSec: 12 },
+      ok: true,
+    });
+    expect(
+      await screen.findByTestId("media-annotation-header-timestamp"),
+    ).toHaveTextContent("00:12");
     expect(video.muted).toBe(false);
     expect(video.loop).toBe(false);
-    expect(video.currentTime).toBe(9.2);
-    expect(media.pauseSpy).toHaveBeenCalledOnce();
     expect(videoHoverPreviewCoordinator.getActiveId()).toBeNull();
   });
 

@@ -213,13 +213,17 @@ function MessageVideo({
   const { client } = useTeamHubRuntime();
   const t = useT();
   const mediaAnnotation = useOptionalMediaAnnotationHost();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [annotateError, setAnnotateError] = useState(false);
   const hoverPreview = useVideoHoverPreview({
+    cardRef,
     enabled: Boolean(url) && !failed,
     srcKey: url,
+    stageRef,
     videoRef,
   });
 
@@ -300,12 +304,18 @@ function MessageVideo({
 
   if (failed) return fallback;
   return (
-    <div className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black">
+    <div
+      className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black"
+      onPointerLeave={hoverPreview.handleCardPointerLeave}
+      ref={cardRef}
+    >
       <div
         className="relative"
         data-video-preview-phase={hoverPreview.phase}
+        onPointerDown={hoverPreview.handleStagePointerDown}
         onPointerEnter={hoverPreview.handleStagePointerEnter}
         onPointerLeave={hoverPreview.handleStagePointerLeave}
+        ref={stageRef}
       >
         {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
         <video
@@ -313,6 +323,7 @@ function MessageVideo({
           className="block h-auto max-h-[360px] max-w-full"
           controls={hoverPreview.showNativeControls}
           onDurationChange={hoverPreview.handleDurationChange}
+          onEmptied={hoverPreview.handleEmptied}
           onEnded={hoverPreview.handleVideoEnded}
           onError={() => setFailed(true)}
           onKeyDown={hoverPreview.handleVideoKeyDown}
@@ -326,16 +337,21 @@ function MessageVideo({
           src={url}
         />
         <VideoHoverPreviewOverlay
+          activateButtonRef={hoverPreview.activateButtonRef}
           currentTimeSec={hoverPreview.currentTimeSec}
           durationSec={hoverPreview.durationSec}
           filename={filename}
           isScrubbing={hoverPreview.isScrubbing}
           onActivateFullPlayback={hoverPreview.activateFullPlayback}
+          onScrubBlur={hoverPreview.handleScrubBlur}
           onScrubClick={hoverPreview.handleScrubClick}
           onScrubKeyDown={hoverPreview.handleScrubKeyDown}
+          onScrubKeyUp={hoverPreview.handleScrubKeyUp}
+          onScrubPointerEnter={hoverPreview.handleScrubPointerEnter}
           onScrubPointerLeave={hoverPreview.handleScrubPointerLeave}
           onScrubPointerMove={hoverPreview.handleScrubPointerMove}
           phase={hoverPreview.phase}
+          scrubTrackRef={hoverPreview.scrubTrackRef}
         />
       </div>
       {mediaAnnotation?.canAnnotate && url ? (

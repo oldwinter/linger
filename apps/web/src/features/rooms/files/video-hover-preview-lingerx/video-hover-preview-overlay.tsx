@@ -1,5 +1,5 @@
 import { VolumeMute01Icon } from "@hugeicons/core-free-icons";
-import type { KeyboardEvent, MouseEvent, PointerEvent } from "react";
+import type { KeyboardEvent, MouseEvent, PointerEvent, RefObject } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -13,16 +13,21 @@ import {
 import { videoHoverPreviewMessages as m } from "./video-hover-preview.messages";
 
 export interface VideoHoverPreviewOverlayProps {
+  readonly activateButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly currentTimeSec: number;
   readonly durationSec: number | null;
   readonly filename: string;
   readonly isScrubbing: boolean;
   readonly onActivateFullPlayback: () => void;
+  readonly onScrubBlur?: () => void;
   readonly onScrubClick: (event: MouseEvent<HTMLDivElement>) => void;
   readonly onScrubKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
-  readonly onScrubPointerLeave: () => void;
+  readonly onScrubKeyUp?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  readonly onScrubPointerEnter?: (event: PointerEvent<HTMLDivElement>) => void;
+  readonly onScrubPointerLeave: (event: PointerEvent<HTMLDivElement>) => void;
   readonly onScrubPointerMove: (event: PointerEvent<HTMLDivElement>) => void;
   readonly phase: VideoHoverPreviewPhase;
+  readonly scrubTrackRef?: RefObject<HTMLDivElement | null>;
 }
 
 /**
@@ -33,16 +38,21 @@ export interface VideoHoverPreviewOverlayProps {
  * - Full playback / user paused: hidden so native controls own the surface.
  */
 export function VideoHoverPreviewOverlay({
+  activateButtonRef,
   currentTimeSec,
   durationSec,
   filename,
   isScrubbing,
   onActivateFullPlayback,
+  onScrubBlur,
   onScrubClick,
   onScrubKeyDown,
+  onScrubKeyUp,
+  onScrubPointerEnter,
   onScrubPointerLeave,
   onScrubPointerMove,
   phase,
+  scrubTrackRef,
 }: VideoHoverPreviewOverlayProps) {
   const t = useT();
 
@@ -70,6 +80,7 @@ export function VideoHoverPreviewOverlay({
           className="absolute inset-0 z-10 cursor-pointer bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           data-testid="video-hover-preview-activate"
           onClick={onActivateFullPlayback}
+          ref={activateButtonRef}
           type="button"
         />
       ) : null}
@@ -127,15 +138,22 @@ export function VideoHoverPreviewOverlay({
           className="group/scrub absolute inset-x-0 bottom-0 z-20 flex cursor-ew-resize items-end px-2.5 pt-4 pb-2.5 focus-visible:outline-none"
           data-scrubbing={isScrubbing ? "true" : "false"}
           data-testid="video-hover-preview-scrubber"
+          onBlur={onScrubBlur}
           onClick={onScrubClick}
           onKeyDown={onScrubKeyDown}
+          onKeyUp={onScrubKeyUp}
+          onPointerEnter={onScrubPointerEnter}
           onPointerLeave={onScrubPointerLeave}
           onPointerMove={onScrubPointerMove}
           role="slider"
           tabIndex={0}
         >
           <div className="relative flex w-full items-center rounded-full border border-border/60 bg-popover/80 p-1 shadow-sm backdrop-blur-md group-focus-visible/scrub:ring-2 group-focus-visible/scrub:ring-ring">
-            <div className="relative h-1 w-full overflow-hidden rounded-full bg-muted transition-[height] duration-150 motion-reduce:transition-none group-hover/scrub:h-1.5 group-data-[scrubbing=true]/scrub:h-1.5">
+            <div
+              className="relative h-1 w-full overflow-hidden rounded-full bg-muted transition-[height] duration-150 motion-reduce:transition-none group-hover/scrub:h-1.5 group-data-[scrubbing=true]/scrub:h-1.5"
+              data-testid="video-hover-preview-track"
+              ref={scrubTrackRef}
+            >
               <div
                 className="h-full rounded-full bg-primary transition-none"
                 data-testid="video-hover-preview-progress-fill"
