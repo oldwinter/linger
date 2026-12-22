@@ -1343,6 +1343,146 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     }
   });
 
+  it("redacts quoted scheme tokens, nested JSON.stringify escaped quotes, and preserves conflicting HTTP statuses after URL tokens in zh-CN and English", async () => {
+    const nestedStringified = JSON.stringify({
+      outer: JSON.stringify({ token: 'demo"Only929xAVX' }),
+    });
+    const r7Routines: TeamHubRoutine[] = [
+      {
+        id: "rt-r7-auth-quoted-scheme",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Quoted Auth Scheme Guard",
+        instruction: "Check quoted scheme token redaction",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:30:00Z",
+        last_fire_detail: 'Authorization: Token "demoOnly929xAVX"',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:30:00Z",
+      },
+      {
+        id: "rt-r7-bearer-quoted-scheme",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Quoted Bearer Scheme Guard",
+        instruction: "Check quoted bearer token redaction",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:31:00Z",
+        last_fire_detail: 'token: Bearer "abc123"',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:31:00Z",
+      },
+      {
+        id: "rt-r7-nested-json",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Nested JSON Escape Guard",
+        instruction: "Check nested JSON.stringify escape depth",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:32:00Z",
+        last_fire_detail: nestedStringified,
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:32:00Z",
+      },
+      {
+        id: "rt-r7-url-conflict-503",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "URL Token Conflict 503 Guard",
+        instruction: "Check URL token does not eat following HTTP 503",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:33:00Z",
+        last_fire_detail:
+          "https://example.invalid/feed?token=qa-reader-demo HTTP 503 error: bad credentials",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:33:00Z",
+      },
+      {
+        id: "rt-r7-url-conflict-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "URL Token Conflict 401 Guard",
+        instruction: "Check URL token does not eat following HTTP 401",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:34:00Z",
+        last_fire_detail:
+          "https://example.invalid/feed?token=qa-reader-demo HTTP 401 error, outbound_circuit_open",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:34:00Z",
+      },
+    ];
+
+    for (const lang of ["zh-CN", "en"] as const) {
+      await setLanguage(lang);
+      const view = renderGlobalAutomationsPage(r7Routines);
+
+      await screen.findByTestId(
+        "global-routine-missing-source-rt-r7-auth-quoted-scheme",
+      );
+
+      for (const [id, forbidden] of [
+        ["rt-r7-auth-quoted-scheme", "demoOnly929xAVX"],
+        ["rt-r7-bearer-quoted-scheme", "abc123"],
+        ["rt-r7-nested-json", "Only929xAVX"],
+        ["rt-r7-nested-json", "demo"],
+        ["rt-r7-url-conflict-503", "qa-reader-demo"],
+        ["rt-r7-url-conflict-401", "qa-reader-demo"],
+      ] as const) {
+        const toggle = screen.getByTestId(
+          `global-routine-missing-source-toggle-${id}`,
+        );
+        if (toggle.getAttribute("aria-expanded") !== "true") {
+          fireEvent.click(toggle);
+        }
+        const detail = screen.getByTestId(
+          `global-routine-missing-source-detail-${id}`,
+        );
+        expect(detail.textContent).toContain("[REDACTED]");
+        expect(detail.textContent).not.toContain(forbidden);
+      }
+
+      for (const conflictId of [
+        "rt-r7-url-conflict-503",
+        "rt-r7-url-conflict-401",
+      ] as const) {
+        const alert = screen.getByTestId(
+          `global-routine-missing-source-${conflictId}`,
+        );
+        expect(alert).toHaveAttribute("data-diagnostic-kind", "unknown");
+        if (lang === "zh-CN") {
+          expect(alert.textContent).toContain(zhDiag.categoryUnknown);
+          expect(alert.textContent).not.toContain(zhDiag.summaryAuthGeneric);
+          expect(alert.textContent).not.toContain(
+            zhDiag.summaryTransientGeneric,
+          );
+        } else {
+          expect(alert.textContent).toContain("Source read failed");
+          expect(alert.textContent).not.toContain("Authorization failed");
+          expect(alert.textContent).not.toContain(
+            "Service temporarily unavailable",
+          );
+        }
+      }
+
+      view.unmount();
+    }
+  });
+
   it("skips sanitization on collapsed healthy rows and parses missing-source diagnostics only once per row", async () => {
     const parseSpy = vi.spyOn(
       diagnosticModel,

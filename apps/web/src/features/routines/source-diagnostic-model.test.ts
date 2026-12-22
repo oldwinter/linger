@@ -84,6 +84,7 @@ describe("source-diagnostic-model", () => {
       "HTTP 503 Service Unavailable (no API key required)",
       "HTTP 503 Service Unavailable (no credentials were rejected)",
       "HTTP 503 Service Unavailable from https://example.invalid/feed?token=qa-unauthorized-demo",
+      '{"token":"demo\\\\","status":"HTTP 503"}',
       "context deadline exceeded",
       "gateway timeout",
       "timeout",
@@ -149,6 +150,11 @@ describe("source-diagnostic-model", () => {
       '{"token":"qa-unauthorized-demo',
       "token: Token qa-unauthorized-demo",
       "token: Bearer qa-timeout-demo",
+      // Codex Round 7 counter-examples: single-pass span masking preserves conflicting HTTP statuses.
+      "https://example.invalid/feed?token=qa-reader-demo HTTP 503 error: bad credentials",
+      "https://example.invalid/feed?token=qa-reader-demo HTTP 401 error, outbound_circuit_open",
+      'Authorization: Token "demoOnly929xAVX"',
+      'token: Bearer "abc123"',
       "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
@@ -315,6 +321,58 @@ describe("source-diagnostic-model", () => {
           "Invalid JSON from https://example.invalid/feed?token=qa-unauthorized-demo",
         ),
       ).toBe("Invalid JSON from https://example.invalid/feed?token=[REDACTED]");
+      // Codex Round 7: optional auth scheme before quoted value, nested JSON.stringify
+      // backslash depths, trailing literal backslashes before closing quote, and idempotency.
+      expect(
+        sanitizeSourceDiagnosticDetail(
+          'Authorization: Token "demoOnly929xAVX"',
+        ),
+      ).toBe('Authorization: Token "[REDACTED]"');
+      expect(sanitizeSourceDiagnosticDetail('token: Bearer "abc123"')).toBe(
+        'token: Bearer "[REDACTED]"',
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail('Authorization: Token "demoOnly929xAVX'),
+      ).toBe('Authorization: Token "[REDACTED]');
+      const nestedJson = JSON.stringify({
+        outer: JSON.stringify({ token: 'demo"Only929xAVX' }),
+      });
+      const sanitizedNested = sanitizeSourceDiagnosticDetail(nestedJson);
+      expect(sanitizedNested).toBe(
+        '{"outer":"{\\"token\\":\\"[REDACTED]\\"}"}',
+      );
+      expect(sanitizedNested).not.toContain("demo");
+      expect(sanitizedNested).not.toContain("Only929xAVX");
+      const nestedTrailingBs = JSON.stringify({
+        outer: JSON.stringify({ token: "demo\\", status: "ok" }),
+      });
+      expect(sanitizeSourceDiagnosticDetail(nestedTrailingBs)).toBe(
+        '{"outer":"{\\"token\\":\\"[REDACTED]\\",\\"status\\":\\"ok\\"}"}',
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail(
+          '{"token":"demo\\\\","status":"HTTP 503"}',
+        ),
+      ).toBe('{"token":"[REDACTED]","status":"HTTP 503"}');
+      expect(
+        sanitizeSourceDiagnosticDetail(
+          "https://example.invalid/feed?token=qa-reader-demo HTTP 503 error: bad credentials",
+        ),
+      ).toBe(
+        "https://example.invalid/feed?token=[REDACTED] HTTP 503 error: bad credentials",
+      );
+      // Redaction is strictly idempotent on already-redacted placeholders (no `]]` artifacts).
+      for (const alreadyRedacted of [
+        "Authorization: Bearer [REDACTED]",
+        'Authorization: Token "[REDACTED]"',
+        "https://example.invalid/feed?token=[REDACTED]",
+        "token: [REDACTED]",
+        '{"token":"[REDACTED]"}',
+      ]) {
+        expect(sanitizeSourceDiagnosticDetail(alreadyRedacted)).toBe(
+          alreadyRedacted,
+        );
+      }
     });
 
     it("preserves non-secret diagnostic prose, HTTP statuses after token:, and lowercase token predicates", () => {
@@ -495,6 +553,26 @@ describe("source-diagnostic-model", () => {
         kind: "unknown",
         sourceName: "GitHub",
         sanitizedDetail: 'source "GitHub" failed: {"token":"[REDACTED]',
+      });
+
+      const urlConflict503Creds = parseAutomationSourceDiagnostic(
+        "https://example.invalid/feed?token=qa-reader-demo HTTP 503 error: bad credentials",
+      );
+      expect(urlConflict503Creds).toEqual({
+        kind: "unknown",
+        sourceName: null,
+        sanitizedDetail:
+          "https://example.invalid/feed?token=[REDACTED] HTTP 503 error: bad credentials",
+      });
+
+      const urlConflict401Circuit = parseAutomationSourceDiagnostic(
+        "https://example.invalid/feed?token=qa-reader-demo HTTP 401 error, outbound_circuit_open",
+      );
+      expect(urlConflict401Circuit).toEqual({
+        kind: "unknown",
+        sourceName: null,
+        sanitizedDetail:
+          "https://example.invalid/feed?token=[REDACTED] HTTP 401 error, outbound_circuit_open",
       });
     });
 

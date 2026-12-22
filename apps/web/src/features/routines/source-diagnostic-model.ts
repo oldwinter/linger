@@ -67,11 +67,15 @@ const URL_QUERY_SENSITIVE_PARAM_RE =
   /([?&](?:(?:access|refresh|id|auth|session)[_-]?token|token|(?:x[_-])?api[_-]?key|apikey|(?:client|webhook|signing)[_-]?secret|(?:secret|private)[_-]?key|secret|password|passwd|auth|code|key|sig|signature|jwt)=)(?:\[REDACTED\]|([^\s&#,;'"}\])]+))/giu;
 const SECRET_FIELD_KEY_BODY =
   "(?:(?:access|refresh|id|auth|session)[_-]?token|token|(?:x[_-])?api[_-]?key|apikey|x[_-]auth[_-]token|(?:client|webhook|signing)[_-]?secret|(?:secret|private)[_-]?key|secret|password|passwd|(?:proxy[_-])?authorization|(?:set[_-])?cookie)";
+const UNQUOTED_KV_KEY_BODY =
+  "(?:(?:access|refresh|id|auth|session)[_-]?token|api[_-]?key|apikey|(?:client|webhook|signing)[_-]?secret|(?:secret|private)[_-]?key|password|passwd|token|secret)";
+const AUTH_SCHEME_NAMES = "Bearer|Token|Basic|Digest|ApiKey|API-Key|Bot|OAuth";
+const AUTH_SCHEME_WORD_RE = new RegExp(`^(?:${AUTH_SCHEME_NAMES})$`, "iu");
+const QUOTED_VALUE_FOLLOW_RE = /^[ \t]+\\{0,7}["']/u;
 const QUOTED_SECRET_KEY_PREFIX_RE = new RegExp(
-  `(?:(\\\\?)(["'])${SECRET_FIELD_KEY_BODY}\\1\\2|\\b${SECRET_FIELD_KEY_BODY}\\b)[ \\t\\r\\n]*[:=][ \\t\\r\\n]*(\\\\?)(["'])`,
+  `(?:(\\\\{0,7})(["'])${SECRET_FIELD_KEY_BODY}\\1\\2|\\b${SECRET_FIELD_KEY_BODY}\\b)[ \\t\\r\\n]*[:=][ \\t\\r\\n]*(?:(?:${AUTH_SCHEME_NAMES})[ \\t]+)?(\\\\{0,7})(["'])`,
   "giu",
 );
-const AUTH_SCHEME_NAMES = "Bearer|Token|Basic|Digest|ApiKey|API-Key|Bot|OAuth";
 const AUTH_HEADER_SECRET_RE = new RegExp(
   `\\b((?:Proxy-)?Authorization)([ \\t]*[:=][ \\t]*)(?:(${AUTH_SCHEME_NAMES})[ \\t]+)?(?:\\[REDACTED\\]|([^\\s,;'"}\\])]+))`,
   "giu",
@@ -81,18 +85,17 @@ const OTHER_HEADER_SECRET_RE = new RegExp(
   "giu",
 );
 const QUERY_ASSIGNMENT_SECRET_RE = new RegExp(
-  `\\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd|token|secret)([ \\t]*=[ \\t]*)(?:(${AUTH_SCHEME_NAMES})[ \\t]+)?(?:\\[REDACTED\\]|([^\\s&,;'"}\\])]+))`,
+  `\\b(${UNQUOTED_KV_KEY_BODY})([ \\t]*=[ \\t]*)(?:(${AUTH_SCHEME_NAMES})[ \\t]+)?(?:\\[REDACTED\\]|([^\\s&,;'"}\\])]+))`,
   "giu",
 );
 const COLON_SECRET_RE = new RegExp(
-  `\\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|webhook_secret|signing_secret|secret_key|private_key|session_token|auth_token|password|passwd|token|secret)([ \\t]*:[ \\t]*)(?:(${AUTH_SCHEME_NAMES})[ \\t]+)?(?:\\[REDACTED\\]|([^\\s,;'"}\\])]+))`,
+  `\\b(${UNQUOTED_KV_KEY_BODY})([ \\t]*:[ \\t]*)(?:(${AUTH_SCHEME_NAMES})[ \\t]+)?(?:\\[REDACTED\\]|([^\\s,;'"}\\])]+))`,
   "giu",
 );
 const COLON_HTTP_STATUS_FOLLOW_RE = /^HTTP(?:\/\d(?:\.\d)?)?[ \t]+\d{3}\b/iu;
 const BEARER_BASIC_TOKEN_RE =
   /\b(Bearer|Basic)[ \t]+(?:\[REDACTED\]|([^\s,;'"}\])]+))/giu;
-const STANDALONE_TOKEN_VALUE_RE =
-  /\b(token)[ \t]+(?:\[REDACTED\]|([A-Za-z0-9._~+/=-]+))/giu;
+const STANDALONE_TOKEN_VALUE_RE = /\b(token)[ \t]+([A-Za-z0-9._~+/=-]+)/giu;
 
 const NON_SECRET_STATUS_WORDS = new Set([
   "denied",
@@ -292,31 +295,35 @@ function indexOfAsciiIgnoreCase(
   return -1;
 }
 
+type RedactReplacement = typeof REDACTED_SECRET | typeof REDACTED_PATH;
+
+interface SensitiveSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: RedactReplacement;
+  readonly maskForClassification: boolean;
+}
+
 /**
- * Redacts full, tail-truncated, and head-truncated PEM private key blocks in
- * guaranteed O(n) linear time without nested regex quantifiers or Unicode
- * case-folding index drift.
+ * Collects spans covering full, tail-truncated, and head-truncated PEM private
+ * key blocks directly on immutable `input` in guaranteed O(n) linear time
+ * without nested regex quantifiers or Unicode case-folding index drift.
  */
-function redactPemPrivateKeys(input: string): string {
-  let intermediate = input;
+function collectPemSpans(input: string, out: SensitiveSpan[]): void {
+  const beginSpans: Array<{ readonly start: number; readonly end: number }> =
+    [];
 
   if (indexOfAsciiIgnoreCase(input, PEM_BEGIN_PREFIX) !== -1) {
-    const chunks: string[] = [];
     let cursor = 0;
     while (cursor < input.length) {
       const beginIdx = indexOfAsciiIgnoreCase(input, PEM_BEGIN_PREFIX, cursor);
-      if (beginIdx === -1) {
-        chunks.push(input.slice(cursor));
-        break;
-      }
+      if (beginIdx === -1) break;
       const headerWindow = input.slice(beginIdx, beginIdx + 80);
       const beginMatch = PEM_PRIVATE_KEY_HEADER_RE.exec(headerWindow);
       if (!beginMatch) {
-        chunks.push(input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length));
         cursor = beginIdx + PEM_BEGIN_PREFIX.length;
         continue;
       }
-      chunks.push(input.slice(cursor, beginIdx), REDACTED_SECRET);
       const afterHeader = beginIdx + beginMatch[0].length;
       let searchPos = afterHeader;
       let endAfter = -1;
@@ -331,32 +338,76 @@ function redactPemPrivateKeys(input: string): string {
         }
         searchPos = endIdx + PEM_END_PREFIX.length;
       }
-      if (endAfter === -1) {
-        break;
-      }
+      const spanEnd = endAfter === -1 ? input.length : endAfter;
+      beginSpans.push({ start: beginIdx, end: spanEnd });
+      out.push({
+        start: beginIdx,
+        end: spanEnd,
+        replacement: REDACTED_SECRET,
+        maskForClassification: true,
+      });
+      if (endAfter === -1) break;
       cursor = endAfter;
     }
-    intermediate = chunks.join("");
   }
 
-  if (indexOfAsciiIgnoreCase(intermediate, PEM_END_PREFIX) === -1) {
-    return intermediate;
+  if (indexOfAsciiIgnoreCase(input, PEM_END_PREFIX) === -1) {
+    return;
   }
 
-  const lines = intermediate.split("\n");
-  const keep: string[] = [];
+  // Head-truncated PEM blocks: scan lines with exact UTF-16 offsets, skipping
+  // any line already covered by a BEGIN..END span.
+  const lines: Array<{
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+    readonly covered: boolean;
+  }> = [];
+  let lineStart = 0;
+  let beginSpanIdx = 0;
+  while (lineStart <= input.length) {
+    const nlIdx = input.indexOf("\n", lineStart);
+    const lineEnd = nlIdx === -1 ? input.length : nlIdx;
+    while (
+      beginSpanIdx < beginSpans.length &&
+      beginSpans[beginSpanIdx]!.end <= lineStart
+    ) {
+      beginSpanIdx += 1;
+    }
+    const covered =
+      beginSpanIdx < beginSpans.length &&
+      beginSpans[beginSpanIdx]!.start < lineEnd &&
+      beginSpans[beginSpanIdx]!.end > lineStart;
+    lines.push({
+      start: lineStart,
+      end: lineEnd,
+      text: input.slice(lineStart, lineEnd),
+      covered,
+    });
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
+  }
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (PEM_END_LINE_RE.test(line)) {
-      while (keep.length > 0 && PEM_BASE64_LINE_RE.test(keep.at(-1)!)) {
-        keep.pop();
-      }
-      keep.push(REDACTED_SECRET);
-    } else {
-      keep.push(line);
+    if (line.covered || !PEM_END_LINE_RE.test(line.text)) continue;
+    let blockStart = line.start;
+    let j = i - 1;
+    while (
+      j >= 0 &&
+      !lines[j]!.covered &&
+      PEM_BASE64_LINE_RE.test(lines[j]!.text)
+    ) {
+      blockStart = lines[j]!.start;
+      j -= 1;
     }
+    out.push({
+      start: blockStart,
+      end: line.end,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
   }
-  return keep.join("\n");
 }
 
 function isHorizontalSpace(ch: string | undefined): boolean {
@@ -588,396 +639,445 @@ function deriveStructuredSourceName(
 }
 
 /**
- * Redacts or masks quoted credential values (JSON `"key": "val"`, single-quoted
- * `'key': 'val'`, unquoted `key: "val"` / `key="val"`, and JSON-escaped
- * `\"key\":\"val\"`) in guaranteed O(n) linear time. Supports arbitrary
- * whitespace/newlines around `:`/`=`, escaped quotes (`\"` / `\'`), and
- * tail-truncated strings without a closing quote (e.g. 500-char TeamHub caps).
+ * Collects quoted credential value spans (JSON `"key": "val"`, single-quoted
+ * `'key': 'val'`, unquoted `key: [Scheme] "val"` / `key=[Scheme] "val"`, and
+ * nested `JSON.stringify` escaped quotes `\"key\":\"...\"` / `\\\"key\\\":\\\"...\\\"`)
+ * directly on immutable `input` in guaranteed O(n) linear time. Uses exact
+ * preceding-backslash depth tracking so escaped inner quotes (`\"`, `\\\"`),
+ * trailing literal backslashes (`\\"`), newlines after `:`/`=`, and 500-char
+ * tail-truncated strings without a closing quote are all handled cleanly.
  */
-function replaceQuotedSecretFields(input: string, replacement: string): string {
+function collectQuotedSecretSpans(input: string, out: SensitiveSpan[]): void {
   QUOTED_SECRET_KEY_PREFIX_RE.lastIndex = 0;
-  const chunks: string[] = [];
   let cursor = 0;
 
   while (cursor < input.length) {
     QUOTED_SECRET_KEY_PREFIX_RE.lastIndex = cursor;
     const match = QUOTED_SECRET_KEY_PREFIX_RE.exec(input);
-    if (!match) {
-      chunks.push(input.slice(cursor));
-      break;
-    }
+    if (!match) break;
 
     const valStart = match.index + match[0].length;
-    const escapedOpen = match[3] === "\\";
+    const openQuoteIdx = valStart - 1;
     const openQuote = match[4]!;
 
+    // Count exact contiguous backslashes immediately before the opening quote.
+    let openBackslashes = 0;
+    let bsIdx = openQuoteIdx - 1;
+    while (bsIdx >= 0 && input[bsIdx] === "\\") {
+      openBackslashes += 1;
+      bsIdx -= 1;
+    }
+
+    const isPowerOfTwoMinusOne =
+      ((openBackslashes + 1) & openBackslashes) === 0;
+    const mod = 2 * (openBackslashes + 1);
+
     let idx = valStart;
-    let closed = false;
-    let closeLen = 0;
+    let consecutiveBackslashes = 0;
+    let valEnd = input.length;
+    let nextCursor = input.length;
 
     while (idx < input.length) {
       const ch = input[idx]!;
-      if (escapedOpen) {
-        if (ch === "\\" && input[idx + 1] === openQuote) {
-          closed = true;
-          closeLen = 2;
-          break;
-        }
-        if (ch === openQuote) {
-          closed = true;
-          closeLen = 1;
-          break;
-        }
-        if (ch === "\\") {
-          idx += idx + 1 < input.length ? 2 : 1;
-          continue;
-        }
+      if (ch === "\\") {
+        consecutiveBackslashes += 1;
         idx += 1;
         continue;
       }
-
-      if (ch === "\\") {
-        idx += idx + 1 < input.length ? 2 : 1;
+      if (ch === openQuote) {
+        const bs = consecutiveBackslashes;
+        const isClosing = isPowerOfTwoMinusOne
+          ? bs >= openBackslashes && bs % mod === openBackslashes
+          : bs === openBackslashes;
+        if (isClosing) {
+          valEnd = idx - openBackslashes;
+          nextCursor = idx + 1;
+          break;
+        }
+        if (bs < openBackslashes) {
+          // Outer enclosing string terminated early.
+          valEnd = idx - bs;
+          nextCursor = idx + 1;
+          break;
+        }
+        // Deeper escaped quote (`bs > openBackslashes`): keep scanning.
+        consecutiveBackslashes = 0;
+        idx += 1;
         continue;
       }
-      if (ch === openQuote) {
-        closed = true;
-        closeLen = 1;
-        break;
-      }
+      consecutiveBackslashes = 0;
       idx += 1;
     }
 
-    if (idx === valStart) {
-      const nextCursor = closed ? idx + closeLen : input.length;
-      chunks.push(input.slice(cursor, nextCursor));
-      cursor = nextCursor;
-      continue;
+    if (valEnd > valStart) {
+      out.push({
+        start: valStart,
+        end: valEnd,
+        replacement: REDACTED_SECRET,
+        maskForClassification: true,
+      });
     }
+    cursor = nextCursor;
+  }
+}
 
-    chunks.push(input.slice(cursor, valStart), replacement);
-    if (closed) {
-      chunks.push(input.slice(idx, idx + closeLen));
-      cursor = idx + closeLen;
-    } else {
-      cursor = input.length;
+function isDelegatedToQuotedCollector(
+  input: string,
+  bareVal: string,
+  valEnd: number,
+): boolean {
+  // Escaped opening quote (`\"...\"`) immediately following `:`/`=` or scheme.
+  if (
+    /^\\+$/u.test(bareVal) &&
+    (input[valEnd] === '"' || input[valEnd] === "'")
+  ) {
+    return true;
+  }
+  // Auth scheme prefix immediately followed by whitespace + opening quote
+  // (`Authorization: Token "demoOnly..."` / `token: Bearer "abc123"`).
+  if (
+    AUTH_SCHEME_WORD_RE.test(bareVal) &&
+    QUOTED_VALUE_FOLLOW_RE.test(input.slice(valEnd, valEnd + 16))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Single-pass collector over immutable `input`: gathers all sensitive spans
+ * (PEM blocks, local paths, URL credentials/query params, known token prefixes,
+ * quoted/JSON/nested-escaped values, headers, key-value pairs, and standalone
+ * Bearer/Basic/token values) without mutating `input`, eliminating multi-pass
+ * re-matching corruption.
+ */
+function collectSensitiveSpans(input: string): SensitiveSpan[] {
+  const spans: SensitiveSpan[] = [];
+
+  collectPemSpans(input, spans);
+
+  for (const pattern of HOST_PATH_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (let m = pattern.exec(input); m !== null; m = pattern.exec(input)) {
+      spans.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        replacement: REDACTED_PATH,
+        maskForClassification: false,
+      });
+    }
+  }
+  HOME_RELATIVE_PATH_RE.lastIndex = 0;
+  for (
+    let m = HOME_RELATIVE_PATH_RE.exec(input);
+    m !== null;
+    m = HOME_RELATIVE_PATH_RE.exec(input)
+  ) {
+    spans.push({
+      start: m.index + m[1]!.length,
+      end: m.index + m[0].length,
+      replacement: REDACTED_PATH,
+      maskForClassification: false,
+    });
+  }
+  WINDOWS_UNC_PATH_RE.lastIndex = 0;
+  for (
+    let m = WINDOWS_UNC_PATH_RE.exec(input);
+    m !== null;
+    m = WINDOWS_UNC_PATH_RE.exec(input)
+  ) {
+    spans.push({
+      start: m.index + m[1]!.length,
+      end: m.index + m[0].length,
+      replacement: REDACTED_PATH,
+      maskForClassification: false,
+    });
+  }
+
+  URL_USERINFO_RE.lastIndex = 0;
+  for (
+    let m = URL_USERINFO_RE.exec(input);
+    m !== null;
+    m = URL_USERINFO_RE.exec(input)
+  ) {
+    const start = m.index + m[1]!.length;
+    spans.push({
+      start,
+      end: start + m[2]!.length,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  URL_QUERY_SENSITIVE_PARAM_RE.lastIndex = 0;
+  for (
+    let m = URL_QUERY_SENSITIVE_PARAM_RE.exec(input);
+    m !== null;
+    m = URL_QUERY_SENSITIVE_PARAM_RE.exec(input)
+  ) {
+    const value = m[2];
+    if (!value) continue;
+    const start = m.index + m[1]!.length;
+    spans.push({
+      start,
+      end: start + value.length,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  for (const pattern of SECRET_TOKEN_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (let m = pattern.exec(input); m !== null; m = pattern.exec(input)) {
+      spans.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        replacement: REDACTED_SECRET,
+        maskForClassification: true,
+      });
     }
   }
 
+  collectQuotedSecretSpans(input, spans);
+
+  // Explicit Authorization / Proxy-Authorization headers accept zero redaction
+  // exemptions; lowercase status words like `Authorization: expired` stay
+  // unmasked for classification only.
+  AUTH_HEADER_SECRET_RE.lastIndex = 0;
+  for (
+    let m = AUTH_HEADER_SECRET_RE.exec(input);
+    m !== null;
+    m = AUTH_HEADER_SECRET_RE.exec(input)
+  ) {
+    const scheme = m[3];
+    const bareVal = m[4];
+    if (!bareVal) continue;
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - bareVal.length;
+    if (isDelegatedToQuotedCollector(input, bareVal, valEnd)) continue;
+    const isLowerStatus =
+      !scheme &&
+      bareVal === bareVal.toLowerCase() &&
+      NON_SECRET_STATUS_WORDS.has(bareVal);
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: !isLowerStatus,
+    });
+  }
+
+  OTHER_HEADER_SECRET_RE.lastIndex = 0;
+  for (
+    let m = OTHER_HEADER_SECRET_RE.exec(input);
+    m !== null;
+    m = OTHER_HEADER_SECRET_RE.exec(input)
+  ) {
+    const scheme = m[3];
+    const bareVal = m[4];
+    if (!bareVal) continue;
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - bareVal.length;
+    if (isDelegatedToQuotedCollector(input, bareVal, valEnd)) continue;
+    if (
+      !scheme &&
+      bareVal === bareVal.toLowerCase() &&
+      NON_SECRET_STATUS_WORDS.has(bareVal)
+    ) {
+      continue;
+    }
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  QUERY_ASSIGNMENT_SECRET_RE.lastIndex = 0;
+  for (
+    let m = QUERY_ASSIGNMENT_SECRET_RE.exec(input);
+    m !== null;
+    m = QUERY_ASSIGNMENT_SECRET_RE.exec(input)
+  ) {
+    const scheme = m[3];
+    const bareVal = m[4];
+    if (!bareVal) continue;
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - bareVal.length;
+    if (isDelegatedToQuotedCollector(input, bareVal, valEnd)) continue;
+    const isLowerStatus =
+      !scheme &&
+      bareVal === bareVal.toLowerCase() &&
+      NON_SECRET_STATUS_WORDS.has(bareVal);
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: !isLowerStatus,
+    });
+  }
+
+  COLON_SECRET_RE.lastIndex = 0;
+  for (
+    let m = COLON_SECRET_RE.exec(input);
+    m !== null;
+    m = COLON_SECRET_RE.exec(input)
+  ) {
+    const scheme = m[3];
+    const bareVal = m[4];
+    if (!bareVal) continue;
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - bareVal.length;
+    if (isDelegatedToQuotedCollector(input, bareVal, valEnd)) continue;
+    if (!scheme) {
+      if (
+        COLON_HTTP_STATUS_FOLLOW_RE.test(input.slice(valStart, valStart + 20))
+      ) {
+        continue;
+      }
+      if (
+        bareVal === bareVal.toLowerCase() &&
+        NON_SECRET_STATUS_WORDS.has(bareVal)
+      ) {
+        continue;
+      }
+      if (bareVal.length < 3) continue;
+    }
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  BEARER_BASIC_TOKEN_RE.lastIndex = 0;
+  for (
+    let m = BEARER_BASIC_TOKEN_RE.exec(input);
+    m !== null;
+    m = BEARER_BASIC_TOKEN_RE.exec(input)
+  ) {
+    const value = m[2];
+    if (!value) continue;
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - value.length;
+    if (isDelegatedToQuotedCollector(input, value, valEnd)) continue;
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  STANDALONE_TOKEN_VALUE_RE.lastIndex = 0;
+  for (
+    let m = STANDALONE_TOKEN_VALUE_RE.exec(input);
+    m !== null;
+    m = STANDALONE_TOKEN_VALUE_RE.exec(input)
+  ) {
+    const scheme = m[1]!;
+    const value = m[2]!;
+    if (!/[A-Za-z0-9]/u.test(value)) continue;
+    if (scheme === "token") {
+      const base = value.endsWith(".") ? value.slice(0, -1) : value;
+      if (/^[a-z]+$/u.test(base) && LOWERCASE_TOKEN_PROSE_WORDS.has(base)) {
+        continue;
+      }
+    }
+    const valEnd = m.index + m[0].length;
+    const valStart = valEnd - value.length;
+    spans.push({
+      start: valStart,
+      end: valEnd,
+      replacement: REDACTED_SECRET,
+      maskForClassification: true,
+    });
+  }
+
+  return spans;
+}
+
+function mergeSensitiveSpans(spans: readonly SensitiveSpan[]): SensitiveSpan[] {
+  if (spans.length <= 1) return [...spans];
+  const sorted = [...spans].sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: SensitiveSpan[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const next = sorted[i]!;
+    const prev = merged.at(-1)!;
+    if (
+      next.start < prev.end ||
+      (next.start === prev.end && next.replacement === prev.replacement)
+    ) {
+      merged[merged.length - 1] = {
+        start: prev.start,
+        end: Math.max(prev.end, next.end),
+        replacement:
+          prev.replacement === REDACTED_SECRET ||
+          next.replacement === REDACTED_SECRET
+            ? REDACTED_SECRET
+            : prev.replacement,
+        maskForClassification:
+          prev.maskForClassification || next.maskForClassification,
+      };
+    } else {
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+function materializeSpans(
+  input: string,
+  spans: readonly SensitiveSpan[],
+  getReplacement: (span: SensitiveSpan) => string,
+): string {
+  if (spans.length === 0) return input;
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      chunks.push(input.slice(cursor, span.start));
+    }
+    chunks.push(getReplacement(span));
+    cursor = span.end;
+  }
+  if (cursor < input.length) {
+    chunks.push(input.slice(cursor));
+  }
   return chunks.join("");
 }
 
 /**
- * Masks explicit credential and URL query parameter value spans with plain
- * spaces (never bracketed `[REDACTED]`) before classification so secret or
- * query-param payloads such as `?token=qa-unauthorized-demo` cannot pollute
- * failure classification, while genuine diagnostic status words and HTTP
- * statuses remain intact.
- */
-function maskCredentialValuesForClassification(input: string): string {
-  let masked = input.replace(URL_USERINFO_RE, "$1 @");
-  masked = masked.replace(
-    URL_QUERY_SENSITIVE_PARAM_RE,
-    (match, prefix: string, value: string | undefined) =>
-      value ? `${prefix} ` : match,
-  );
-  for (const pattern of SECRET_TOKEN_PATTERNS) {
-    masked = masked.replace(pattern, " ");
-  }
-
-  masked = replaceQuotedSecretFields(masked, " ");
-
-  masked = masked.replace(
-    AUTH_HEADER_SECRET_RE,
-    (
-      match,
-      header: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (scheme) {
-        return `${header}${sep}${scheme}  `;
-      }
-      if (
-        !bareVal ||
-        (bareVal === bareVal.toLowerCase() &&
-          NON_SECRET_STATUS_WORDS.has(bareVal))
-      ) {
-        return match;
-      }
-      return `${header}${sep} `;
-    },
-  );
-
-  masked = masked.replace(
-    OTHER_HEADER_SECRET_RE,
-    (
-      match,
-      header: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (scheme) {
-        return `${header}${sep}${scheme}  `;
-      }
-      if (
-        !bareVal ||
-        (bareVal === bareVal.toLowerCase() &&
-          NON_SECRET_STATUS_WORDS.has(bareVal))
-      ) {
-        return match;
-      }
-      return `${header}${sep} `;
-    },
-  );
-
-  masked = masked.replace(
-    QUERY_ASSIGNMENT_SECRET_RE,
-    (
-      match,
-      key: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (scheme) {
-        return `${key}${sep}${scheme}  `;
-      }
-      if (
-        !bareVal ||
-        (bareVal === bareVal.toLowerCase() &&
-          NON_SECRET_STATUS_WORDS.has(bareVal))
-      ) {
-        return match;
-      }
-      return `${key}${sep} `;
-    },
-  );
-
-  masked = masked.replace(
-    COLON_SECRET_RE,
-    (
-      match,
-      key: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-      offset: number,
-      fullString: string,
-    ) => {
-      if (scheme) {
-        return `${key}${sep}${scheme}  `;
-      }
-      const candidate = (bareVal ?? "").trim();
-      if (!candidate) {
-        return match;
-      }
-      const valueStart = offset + key.length + sep.length;
-      if (
-        COLON_HTTP_STATUS_FOLLOW_RE.test(
-          fullString.slice(valueStart, valueStart + 20),
-        )
-      ) {
-        return match;
-      }
-      if (
-        candidate === candidate.toLowerCase() &&
-        NON_SECRET_STATUS_WORDS.has(candidate)
-      ) {
-        return match;
-      }
-      if (candidate.length < 3) {
-        return match;
-      }
-      return `${key}${sep} `;
-    },
-  );
-
-  masked = masked.replace(
-    BEARER_BASIC_TOKEN_RE,
-    (match, scheme: string, value: string | undefined) =>
-      value ? `${scheme}  ` : match,
-  );
-
-  masked = masked.replace(
-    STANDALONE_TOKEN_VALUE_RE,
-    (match, scheme: string, value: string | undefined) => {
-      if (!value || !/[A-Za-z0-9]/u.test(value)) {
-        return match;
-      }
-      if (scheme === "token") {
-        const base = value.endsWith(".") ? value.slice(0, -1) : value;
-        if (/^[a-z]+$/u.test(base) && LOWERCASE_TOKEN_PROSE_WORDS.has(base)) {
-          return match;
-        }
-      }
-      return `${scheme}  `;
-    },
-  );
-
-  return masked;
-}
-
-/**
  * Redacts credentials, tokens, PEM private keys, webhook secret paths, and
- * local filesystem paths from raw diagnostic strings before UI presentation.
+ * local filesystem paths from raw diagnostic strings before UI presentation
+ * using single-pass immutable span collection.
  */
 export function sanitizeSourceDiagnosticDetail(
   raw: string | null | undefined,
 ): string {
   if (typeof raw !== "string" || !raw) return "";
-  let cleaned = redactPemPrivateKeys(stripControlChars(raw));
-
-  for (const pattern of HOST_PATH_PATTERNS) {
-    cleaned = cleaned.replace(pattern, REDACTED_PATH);
-  }
-  cleaned = cleaned.replace(HOME_RELATIVE_PATH_RE, `$1${REDACTED_PATH}`);
-  cleaned = cleaned.replace(WINDOWS_UNC_PATH_RE, `$1${REDACTED_PATH}`);
-  cleaned = cleaned.replace(URL_USERINFO_RE, `$1${REDACTED_SECRET}@`);
-  cleaned = cleaned.replace(
-    URL_QUERY_SENSITIVE_PARAM_RE,
-    (match, prefix: string, value: string | undefined) =>
-      value ? `${prefix}${REDACTED_SECRET}` : match,
-  );
-
-  for (const pattern of SECRET_TOKEN_PATTERNS) {
-    cleaned = cleaned.replace(pattern, REDACTED_SECRET);
-  }
-
-  // Linearly scrub quoted credential values first (handling escaped quotes,
-  // newlines after `:`/`=`, and tail-truncated values without a closing quote).
-  cleaned = replaceQuotedSecretFields(cleaned, REDACTED_SECRET);
-
-  // Explicit Authorization / Proxy-Authorization headers accept zero exemptions.
-  cleaned = cleaned.replace(
-    AUTH_HEADER_SECRET_RE,
-    (_match, header: string, sep: string, scheme: string | undefined) => {
-      if (scheme) {
-        return `${header}${sep}${scheme} ${REDACTED_SECRET}`;
-      }
-      return `${header}${sep}${REDACTED_SECRET}`;
-    },
-  );
-
-  cleaned = cleaned.replace(
-    OTHER_HEADER_SECRET_RE,
-    (
-      match,
-      header: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (scheme) {
-        return `${header}${sep}${scheme} ${REDACTED_SECRET}`;
-      }
-      if (
-        !bareVal ||
-        (bareVal === bareVal.toLowerCase() &&
-          NON_SECRET_STATUS_WORDS.has(bareVal))
-      ) {
-        return match;
-      }
-      return `${header}${sep}${REDACTED_SECRET}`;
-    },
-  );
-
-  cleaned = cleaned.replace(
-    QUERY_ASSIGNMENT_SECRET_RE,
-    (
-      match,
-      key: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (scheme) {
-        return `${key}${sep}${scheme} ${REDACTED_SECRET}`;
-      }
-      if (!bareVal) {
-        return match;
-      }
-      return `${key}${sep}${REDACTED_SECRET}`;
-    },
-  );
-
-  cleaned = cleaned.replace(
-    COLON_SECRET_RE,
-    (
-      match,
-      key: string,
-      sep: string,
-      scheme: string | undefined,
-      bareVal: string | undefined,
-      offset: number,
-      fullString: string,
-    ) => {
-      if (scheme) {
-        return `${key}${sep}${scheme} ${REDACTED_SECRET}`;
-      }
-      const candidate = (bareVal ?? "").trim();
-      if (!candidate) {
-        return match;
-      }
-      const valueStart = offset + key.length + sep.length;
-      if (
-        COLON_HTTP_STATUS_FOLLOW_RE.test(
-          fullString.slice(valueStart, valueStart + 20),
-        )
-      ) {
-        return match;
-      }
-      if (
-        candidate === candidate.toLowerCase() &&
-        NON_SECRET_STATUS_WORDS.has(candidate)
-      ) {
-        return match;
-      }
-      if (candidate.length < 3) {
-        return match;
-      }
-      return `${key}${sep}${REDACTED_SECRET}`;
-    },
-  );
-
-  cleaned = cleaned.replace(
-    BEARER_BASIC_TOKEN_RE,
-    (match, scheme: string, value: string | undefined) =>
-      value ? `${scheme} ${REDACTED_SECRET}` : match,
-  );
-
-  cleaned = cleaned.replace(
-    STANDALONE_TOKEN_VALUE_RE,
-    (match, scheme: string, value: string | undefined) => {
-      if (!value || !/[A-Za-z0-9]/u.test(value)) {
-        return match;
-      }
-      if (scheme === "token") {
-        const base = value.endsWith(".") ? value.slice(0, -1) : value;
-        if (/^[a-z]+$/u.test(base) && LOWERCASE_TOKEN_PROSE_WORDS.has(base)) {
-          return match;
-        }
-      }
-      return `${scheme} ${REDACTED_SECRET}`;
-    },
-  );
-
-  return cleaned.trim();
+  const clean = stripControlChars(raw);
+  const spans = mergeSensitiveSpans(collectSensitiveSpans(clean));
+  return materializeSpans(clean, spans, (span) => span.replacement).trim();
 }
 
 /**
  * Classifies the diagnostic reason strictly from explicit structured signals.
- * Explicit credential and URL query-parameter value spans are masked with
- * spaces upfront, negated clauses are stripped linearly, numeric status codes
+ * Explicit credential and URL query-parameter value spans are collected once on
+ * the immutable input and materialized as spaces (never `[REDACTED]` and never
+ * re-matched), negated clauses are stripped linearly, numeric status codes
  * enforce strict decimal/thousands boundaries, and conflicting or insufficient
  * signals fall back honestly to `"unknown"`.
  */
 export function classifySourceDiagnosticReason(
   reason: string,
 ): AutomationSourceDiagnosticKind {
-  const masked = maskCredentialValuesForClassification(reason);
+  const maskSpans = mergeSensitiveSpans(
+    collectSensitiveSpans(reason).filter((span) => span.maskForClassification),
+  );
+  const masked = materializeSpans(reason, maskSpans, () => " ");
   const normalized = masked.trim().replace(/[ \t]+/gu, " ");
   if (!normalized) return "unknown";
 
