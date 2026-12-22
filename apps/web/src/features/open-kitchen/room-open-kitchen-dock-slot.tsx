@@ -115,12 +115,7 @@ export function RoomOpenKitchenDockSlot({
     >
       {showHumanTakeoverBanner ? (
         <Suspense fallback={null}>
-          <LazyCuaHumanTakeoverBanner
-            roomId={roomId}
-            sessionId={
-              hasStrictMatchedRoomSession ? session?.sessionId : undefined
-            }
-          />
+          <LazyCuaHumanTakeoverBanner roomId={roomId} />
         </Suspense>
       ) : null}
       {session ? (

@@ -1109,4 +1109,94 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
     expect(errBanner).toBeVisible();
     expect(toggle).toBeChecked();
   });
+
+  it("routes room banner controls via cua:human-takeover even when an adjacent browser card exists in the same room (R4-P2-01)", async () => {
+    await setLanguage("zh-CN");
+    const mock = installMockOpenKitchenBridge();
+    render(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+
+    // Room A has BOTH an active browser PiP card ("browser") AND a manual desktop pause ("p-desktop").
+    act(() => {
+      mock.emitRaw({
+        daemonInstanceId: "inst-r5",
+        stateSeq: 12,
+        available: true,
+        packInstalled: true,
+        airgapEnabled: false,
+        activeSessionId: "browser",
+        sessions: [
+          {
+            sessionId: "browser",
+            roomId: "A",
+            state: "browsing",
+            frameSeq: 1,
+            canTakeOver: true,
+            interactive: false,
+            isolated: true,
+            updatedAt: "2026-12-22T09:00:00Z",
+          },
+        ],
+        humanTakeover: {
+          daemonInstanceId: "inst-r5",
+          stateSeq: 12,
+          paused: true,
+          pauseId: "p-browser",
+          status: "paused_countdown",
+          manualHold: false,
+          remainingMs: 2500,
+          resumeDelayMs: 3000,
+          activeOperations: 2,
+          activeRoomIds: ["A"],
+          pausedRoomIds: ["A"],
+          roomPauseIds: { A: "p-desktop" },
+          roomStates: {
+            A: {
+              status: "paused_manual",
+              paused: true,
+              manualHold: true,
+              pauseId: "p-desktop",
+              remainingMs: 0,
+              activeOperations: 2,
+            },
+          },
+          updatedAt: "2026-12-22T09:00:00Z",
+        },
+        updatedAt: "2026-12-22T09:00:00Z",
+      });
+    });
+
+    const banner = await screen.findByTestId("cua-human-takeover-banner");
+    expect(banner).toHaveAttribute("data-pause-id", "p-desktop");
+    expect(banner).toHaveAttribute("data-state", "paused_manual");
+
+    fireEvent.click(screen.getByTestId("cua-human-takeover-resume-btn"));
+    await waitFor(() => expect(mock.sentInputs).toHaveLength(1));
+    expect(mock.sentInputs[0]).toEqual({
+      sessionId: "cua:human-takeover",
+      input: {
+        type: "human_takeover_control",
+        action: "resume_now",
+        pauseId: "p-desktop",
+        roomId: "A",
+        scope: "room",
+      },
+    });
+
+    fireEvent.click(screen.getByTestId("cua-human-takeover-stop-btn"));
+    await waitFor(() => expect(mock.sentInputs).toHaveLength(2));
+    expect(mock.sentInputs[1]).toEqual({
+      sessionId: "cua:human-takeover",
+      input: {
+        type: "human_takeover_control",
+        action: "stop_control",
+        pauseId: "p-desktop",
+        roomId: "A",
+        scope: "room",
+      },
+    });
+  });
 });

@@ -124,9 +124,11 @@ function sendControlAction(
   action: "resume_now" | "keep_control" | "stop_control",
   options?: CuaHumanTakeoverControlOptions,
 ): Promise<OpenKitchenActionResult> {
-  const sessionId = options?.sessionId || CUA_HUMAN_TAKEOVER_SESSION_ID;
   const scope = options?.scope ?? (options?.roomId ? "room" : "device");
-  return sendOpenKitchenTakeoverInput(sessionId, {
+  // Room- and device-level human-takeover controls ALWAYS route through the
+  // reserved takeover handle so an adjacent browser card's sessionId can never
+  // narrow room pause/fault targets away from desktop tasks in the same room.
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
     type: "human_takeover_control",
     action,
     ...(options?.pauseId ? { pauseId: options.pauseId } : {}),

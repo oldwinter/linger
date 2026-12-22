@@ -1658,24 +1658,26 @@ func (c *HumanTakeoverController) validateControlTargetLocked(
 		return nil, ErrInvalidControlTarget
 	}
 
+	// Build the COMPLETE unstopped candidate set for this room or device FIRST.
+	// Never pre-filter scope=="room" by session_id before validating room pause
+	// state or computing the room's fault_stop_token: room pause IDs and room
+	// fault tokens are issued over the full room lease set, so shrinking the
+	// set by an adjacent card's session_id would both accept stale tokens when
+	// a new lease joins the room and reject valid room stops/resumes.
 	candidates := make([]*activeOpLease, 0, len(c.leasesByToken))
 	for _, lease := range c.leasesByToken {
 		if lease.stopped {
 			continue
 		}
-		if scope == "room" {
-			if lease.meta.RoomID != roomID {
-				continue
-			}
-			if sessionID != "" && sessionID != "cua:human-takeover" && lease.opID != sessionID && lease.meta.RunRef != sessionID {
-				continue
-			}
+		if scope == "room" && lease.meta.RoomID != roomID {
+			continue
 		}
 		candidates = append(candidates, lease)
 	}
 	if scope == "room" && len(candidates) == 0 {
 		return nil, ErrControlScopeMismatch
 	}
+	_ = sessionID
 
 	if action == "stop_control" {
 		if pauseID != "" {
@@ -2240,6 +2242,9 @@ func (c *HumanTakeoverController) RequiresFreshObservationForLease(leaseToken ui
 //   - "desktop:<pid>:<wid>" is satisfied ONLY by exact "desktop:<pid>:<wid>".
 //   - "desktop:pid:<pid>" is satisfied ONLY by "desktop:pid:<pid>" or a
 //     concrete observed window "desktop:<pid>:<wid>" of that SAME pid.
+//   - "desktop:launch" (untargeted launch_app by bundle_id/name) is satisfied
+//     ONLY after the current lease completes a valid post-resume desktop or
+//     window observation ("desktop:*"), never before re-observing.
 //   - "desktop:screen" (untargeted move_cursor) is satisfied ONLY by a real
 //     full-screen image observation ("desktop:screen").
 //   - "desktop:full" (untargeted run_script) is NEVER unlocked by single-window
@@ -2252,6 +2257,14 @@ func isTargetObservedLocked(obs map[string]uint64, targetKey string, reqRev uint
 	}
 	if obs[targetKey] >= reqRev {
 		return true
+	}
+	if targetKey == "desktop:launch" {
+		for k, v := range obs {
+			if strings.HasPrefix(k, "desktop:") && v >= reqRev {
+				return true
+			}
+		}
+		return false
 	}
 	if pidStr, ok := strings.CutPrefix(targetKey, "desktop:pid:"); ok && pidStr != "" {
 		prefix := "desktop:" + pidStr + ":"
@@ -2393,32 +2406,53 @@ func IsValidFreshObservationResult(raw json.RawMessage) bool {
 	return false
 }
 
-func extractJSONPositiveInt(m map[string]any, keys ...string) int64 {
+// extractJSONPositiveIntStrict scans EVERY supported alias key in m and
+// requires all populated aliases to agree on the same positive integer value.
+// If two aliases disagree (e.g. {"window_id": 77, "windowId": 88}), conflict
+// is returned true so callers fail closed.
+func extractJSONPositiveIntStrict(m map[string]any, keys ...string) (int64, bool) {
+	var found int64
 	for _, k := range keys {
 		raw, ok := m[k]
 		if !ok || raw == nil {
 			continue
 		}
+		var n int64
+		var valid bool
 		switch v := raw.(type) {
 		case float64:
-			if v > 0 {
-				return int64(v)
+			if v > 0 && math.Trunc(v) == v {
+				n, valid = int64(v), true
 			}
 		case int64:
 			if v > 0 {
-				return v
+				n, valid = v, true
 			}
 		case int:
 			if v > 0 {
-				return int64(v)
+				n, valid = int64(v), true
 			}
 		case json.Number:
-			if n, err := v.Int64(); err == nil && n > 0 {
-				return n
+			if parsed, err := v.Int64(); err == nil && parsed > 0 {
+				n, valid = parsed, true
+			}
+		case string:
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && parsed > 0 {
+				n, valid = parsed, true
 			}
 		}
+		if !valid {
+			if found > 0 {
+				return 0, true
+			}
+			continue
+		}
+		if found > 0 && found != n {
+			return 0, true
+		}
+		found = n
 	}
-	return 0
+	return found, false
 }
 
 // stripQuotedText removes double-quoted string literals (honoring backslash
@@ -2541,8 +2575,9 @@ func ResolveDesktopActionTargetKeys(method string, args json.RawMessage) []strin
 
 // ResolveDesktopActionTargetKey computes the strict freshness target key for a
 // mutating desktop action from its arguments. Untargeted actions map to
-// "desktop:screen" (move_cursor) or "desktop:full" so observing a single window
-// can never authorize them.
+// "desktop:screen" (move_cursor), "desktop:launch" (launch_app), or
+// "desktop:full" (run_script, etc.) so observing a single window can never
+// authorize untargeted scripts or cross-window inputs.
 func ResolveDesktopActionTargetKey(method string, args json.RawMessage) string {
 	var m map[string]any
 	if json.Unmarshal(args, &m) == nil {
@@ -2550,6 +2585,9 @@ func ResolveDesktopActionTargetKey(method string, args json.RawMessage) string {
 	}
 	if method == "move_cursor" {
 		return "desktop:screen"
+	}
+	if method == "launch_app" {
+		return "desktop:launch"
 	}
 	return "desktop:full"
 }
@@ -2561,15 +2599,23 @@ func ResolveDesktopActionTargetKeyFromMap(method string, m map[string]any) strin
 		return "desktop:full"
 	}
 	if m != nil {
-		pid := extractJSONPositiveInt(m, "pid")
-		wid := extractJSONPositiveInt(m, "window_id", "windowId")
+		pid, pidConflict := extractJSONPositiveIntStrict(m, "pid", "app_pid", "appPid")
+		wid, widConflict := extractJSONPositiveIntStrict(m, "window_id", "windowId")
+		if pidConflict || widConflict {
+			return "desktop:full"
+		}
 		if method == "run_script" {
 			if sub, ok := m["args"].(map[string]any); ok {
+				subPID, subPIDConflict := extractJSONPositiveIntStrict(sub, "pid", "app_pid", "appPid")
+				subWID, subWIDConflict := extractJSONPositiveIntStrict(sub, "window_id", "windowId")
+				if subPIDConflict || subWIDConflict {
+					return "desktop:full"
+				}
 				if pid == 0 {
-					pid = extractJSONPositiveInt(sub, "pid")
+					pid = subPID
 				}
 				if wid == 0 {
-					wid = extractJSONPositiveInt(sub, "window_id", "windowId")
+					wid = subWID
 				}
 			}
 		}
@@ -2582,6 +2628,9 @@ func ResolveDesktopActionTargetKeyFromMap(method string, m map[string]any) strin
 	}
 	if method == "move_cursor" {
 		return "desktop:screen"
+	}
+	if method == "launch_app" {
+		return "desktop:launch"
 	}
 	return "desktop:full"
 }
@@ -2626,13 +2675,21 @@ func ResolveDesktopObservedTargetKeys(method string, args, result json.RawMessag
 		var argMap map[string]any
 		var argPID, argWID int64
 		if json.Unmarshal(args, &argMap) == nil {
-			argPID = extractJSONPositiveInt(argMap, "pid")
-			argWID = extractJSONPositiveInt(argMap, "window_id", "windowId")
+			var argPIDConflict, argWIDConflict bool
+			argPID, argPIDConflict = extractJSONPositiveIntStrict(argMap, "pid", "app_pid", "appPid")
+			argWID, argWIDConflict = extractJSONPositiveIntStrict(argMap, "window_id", "windowId")
+			if argPIDConflict || argWIDConflict {
+				return nil
+			}
 		}
 		var resPID, resWID int64
 		if res.Structured != nil {
-			resPID = extractJSONPositiveInt(res.Structured, "pid")
-			resWID = extractJSONPositiveInt(res.Structured, "window_id", "windowId")
+			var resPIDConflict, resWIDConflict bool
+			resPID, resPIDConflict = extractJSONPositiveIntStrict(res.Structured, "pid", "app_pid", "appPid")
+			resWID, resWIDConflict = extractJSONPositiveIntStrict(res.Structured, "window_id", "windowId")
+			if resPIDConflict || resWIDConflict {
+				return nil
+			}
 		}
 		// Scan EVERY text content block and require ALL trusted sources
 		// (structuredContent and leading header lines) to agree — never stop
@@ -2686,8 +2743,11 @@ func ResolveDesktopObservedTargetKeys(method string, args, result json.RawMessag
 					if !ok {
 						continue
 					}
-					p := extractJSONPositiveInt(winMap, "pid")
-					w := extractJSONPositiveInt(winMap, "window_id", "windowId")
+					p, pConflict := extractJSONPositiveIntStrict(winMap, "pid", "app_pid", "appPid")
+					w, wConflict := extractJSONPositiveIntStrict(winMap, "window_id", "windowId")
+					if pConflict || wConflict {
+						return nil
+					}
 					if p > 0 && w > 0 {
 						addKey(fmt.Sprintf("desktop:%d:%d", p, w))
 					}

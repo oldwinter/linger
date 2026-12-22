@@ -106,6 +106,7 @@ const (
 type openKitchenSessionRecord struct {
 	sessionID       string
 	op              *operation
+	leaseToken      uint64
 	agentID         string
 	roomID          string
 	runRef          string
@@ -400,22 +401,31 @@ func (h *openKitchenHub) ensureSessionLocked(op *operation) *openKitchenSessionR
 	id := sessionIDForOp(op)
 	isolated := op.getUserChrome() == nil
 	nb := op.getNativeBrowser()
+	opToken := op.humanTakeoverLeaseToken()
 	rec := h.sessions[id]
-	if rec == nil {
+	isReplacementOp := rec != nil && (rec.op != op || (opToken != 0 && rec.leaseToken != 0 && rec.leaseToken != opToken))
+	if rec == nil || isReplacementOp {
+		// Allocate a brand-new session record whenever a distinct operation or
+		// lease generation reuses the same sessionID so stoppedByUser, blockers,
+		// and prior takeover state from a retired generation NEVER leak onto the
+		// replacement operation.
 		rec = &openKitchenSessionRecord{
-			sessionID: id,
-			op:        op,
-			agentID:   op.spec.AgentID,
-			roomID:    op.spec.ScopeID,
-			runRef:    op.spec.ExecutionRunRef,
-			taskID:    op.spec.TaskID,
-			state:     OpenKitchenStateBrowsing,
-			isolated:  isolated,
-			updatedAt: h.now(),
+			sessionID:  id,
+			op:         op,
+			leaseToken: opToken,
+			agentID:    op.spec.AgentID,
+			roomID:     op.spec.ScopeID,
+			runRef:     op.spec.ExecutionRunRef,
+			taskID:     op.spec.TaskID,
+			state:      OpenKitchenStateBrowsing,
+			isolated:   isolated,
+			updatedAt:  h.now(),
 		}
 		h.sessions[id] = rec
 	} else {
-		rec.op = op
+		if rec.leaseToken == 0 && opToken != 0 {
+			rec.leaseToken = opToken
+		}
 		rec.isolated = isolated
 		if op.spec.ScopeID != "" {
 			rec.roomID = op.spec.ScopeID
@@ -654,7 +664,7 @@ func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args js
 			rec.domain = domain
 		}
 	}
-	if rec.state != OpenKitchenStateNeedsTakeover && rec.state != OpenKitchenStateUserTakingOver {
+	if rec.state != OpenKitchenStateNeedsTakeover && rec.state != OpenKitchenStateUserTakingOver && !rec.stoppedByUser {
 		rec.state = OpenKitchenStateBrowsing
 	}
 	rec.stepKind = stepKind

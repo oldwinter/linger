@@ -2,7 +2,73 @@
 
 package uiruntime
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestRoundFiveCgoStartTimeoutNeverEntersRunLoop(t *testing.T) {
+	releaseLateStart := make(chan struct{})
+	var runLoopEntered atomic.Bool
+	m := &darwinCGEventTapMonitor{
+		startTimeout: 40 * time.Millisecond,
+		startTapFn: func(_ uintptr) bool {
+			<-releaseLateStart
+			return true
+		},
+		runLoopFn: func() {
+			runLoopEntered.Store(true)
+		},
+	}
+
+	ev, err := m.StartWithHealth(func(InputSignal) {}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ev.Health != MonitorHealthUnavailable || ev.Reason != "tap_start_timeout" {
+		t.Fatalf("expected tap_start_timeout, got %+v", ev)
+	}
+	m.mu.Lock()
+	running := m.running
+	hasCtx := m.ctx != nil
+	m.mu.Unlock()
+	if running || hasCtx {
+		t.Fatalf("expected stopped state after timeout: running=%v hasCtx=%v", running, hasCtx)
+	}
+
+	// Release the slow start AFTER timeout+Stop; the retired goroutine MUST
+	// destroy resources and exit WITHOUT ever calling CFRunLoopRun.
+	close(releaseLateStart)
+	time.Sleep(60 * time.Millisecond)
+	if runLoopEntered.Load() {
+		t.Fatal("late tap start entered CFRunLoopRun after 2s timeout + Stop")
+	}
+
+	// Subsequent fresh generation starts cleanly without interference from the retired start.
+	stopFresh := make(chan struct{})
+	freshEntered := make(chan struct{})
+	m.startTimeout = 500 * time.Millisecond
+	m.startTapFn = func(_ uintptr) bool {
+		return true
+	}
+	m.runLoopFn = func() {
+		m.mu.Lock()
+		h := m.handle
+		m.mu.Unlock()
+		notifyDarwinHealthForTest(h, 1)
+		close(freshEntered)
+		<-stopFresh
+	}
+	ev2, err2 := m.StartWithHealth(func(InputSignal) {}, nil)
+	if err2 != nil || ev2.Health != MonitorHealthActive {
+		close(stopFresh)
+		t.Fatalf("expected fresh generation active, got %+v err=%v", ev2, err2)
+	}
+	<-freshEntered
+	close(stopFresh)
+	m.Stop()
+}
 
 func TestRoundThreeCgoFatalTapDisabledClearsRunningAndAllowsFreshGeneration(t *testing.T) {
 	m := &darwinCGEventTapMonitor{

@@ -1395,9 +1395,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		*batch.escalated = true
 	}
 	if err == nil && prevFrontPID > 0 && !activatedForeground && !foregroundInput(name, arguments) {
-		if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart()) {
+		if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preCallHTRev) {
 			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-				c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, int(targetPID), htLeaseToken, htOpID, preCallHTRev)
 			}
 		}
 	}
@@ -1482,7 +1482,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		// unless the human paused, stopped, or advanced this lease's revision.
 		if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preCallHTRev) {
 			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-				c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, int(targetPID), htLeaseToken, htOpID, preCallHTRev)
 			}
 		}
 	}
@@ -4093,6 +4093,16 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			}
 		}
 	}
+	var batchFocusOpID string
+	var batchFocusLeaseToken uint64
+	var batchFocusPreRev uint64
+	if ht := c.humanTakeover(); ht != nil {
+		if c.op != nil {
+			batchFocusOpID = c.op.humanTakeoverOpID()
+			batchFocusLeaseToken = c.op.humanTakeoverLeaseToken()
+		}
+		batchFocusPreRev = ht.LeaseRevision(batchFocusLeaseToken, batchFocusOpID)
+	}
 	batchPrevFrontPID := 0
 	if allBackground && batchTargetPID > 0 {
 		if front, frontErr := frontmostPID(ctx); frontErr == nil && front > 0 {
@@ -4114,7 +4124,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	if batchFocusManaged {
 		defer func() {
 			if batchDispatched && !batchEscalated {
-				c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
+				c.restoreFocusIfStolenWithLeaseRev(ctx, batchPrevFrontPID, batchTargetPID, batchFocusLeaseToken, batchFocusOpID, batchFocusPreRev)
 			}
 		}()
 	}
@@ -4310,7 +4320,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		return nil, fmt.Errorf("Steps 1-%d completed; journal cleanup failed: %w", total, finErr)
 	}
 	if batchFocusManaged && batchDispatched && !batchEscalated {
-		c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
+		c.restoreFocusIfStolenWithLeaseRev(ctx, batchPrevFrontPID, batchTargetPID, batchFocusLeaseToken, batchFocusOpID, batchFocusPreRev)
 	}
 	if runtime.GOOS == "darwin" && params.Read == nil && target != nil {
 		// Every input call ends with a read, as Codex's REPL ends a script
@@ -7986,7 +7996,7 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 			}
 			if runtime.GOOS == "darwin" && prevFrontPID > 0 {
 				if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preLaunchRev) {
-					c.restoreFocusIfStolen(ctx, prevFrontPID, pid)
+					c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, pid, htLeaseToken, htOpID, preLaunchRev)
 				}
 			}
 			displayWindows := windows
@@ -8044,7 +8054,7 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 		}
 		if runtime.GOOS == "darwin" && pidErr == nil && prevFrontPID > 0 {
 			if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preLaunchRev) {
-				c.restoreFocusIfStolen(ctx, prevFrontPID, pid)
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, pid, htLeaseToken, htOpID, preLaunchRev)
 			}
 		}
 		if err := sleepContext(ctx, 150*time.Millisecond); err != nil {
@@ -8327,23 +8337,37 @@ func (c *cuaSession) restoreFocusIfStolen(ctx context.Context, prevFrontPID, tar
 	c.restoreFocusIfStolenForOS(ctx, runtime.GOOS, prevFrontPID, targetPID)
 }
 
+func (c *cuaSession) restoreFocusIfStolenWithLeaseRev(ctx context.Context, prevFrontPID, targetPID int, leaseToken uint64, opID string, expectedRev uint64) {
+	c.restoreFocusIfStolenForLeaseOS(ctx, runtime.GOOS, prevFrontPID, targetPID, leaseToken, opID, expectedRev, true)
+}
+
 func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string, prevFrontPID, targetPID int) {
+	var opID string
+	var leaseToken uint64
+	if c.op != nil {
+		opID = c.op.humanTakeoverOpID()
+		leaseToken = c.op.humanTakeoverLeaseToken()
+	}
+	c.restoreFocusIfStolenForLeaseOS(ctx, goos, prevFrontPID, targetPID, leaseToken, opID, 0, false)
+}
+
+func (c *cuaSession) restoreFocusIfStolenForLeaseOS(ctx context.Context, goos string, prevFrontPID, targetPID int, leaseToken uint64, opID string, expectedRev uint64, hasExpectedRev bool) {
 	if goos != "darwin" || prevFrontPID <= 0 || targetPID <= 0 || prevFrontPID == targetPID {
 		return
 	}
 	ht := c.humanTakeover()
-	var opID string
-	var leaseToken uint64
-	var preRev uint64
+	preRev := expectedRev
 	if ht != nil {
-		if c.op != nil {
-			opID = c.op.humanTakeoverOpID()
-			leaseToken = c.op.humanTakeoverLeaseToken()
-		}
 		if ht.IsPausedForLease(leaseToken, opID) || ht.IsStoppedForLease(leaseToken, opID) || ht.IsMonitorPendingStart() {
 			return
 		}
-		preRev = ht.LeaseRevision(leaseToken, opID)
+		if hasExpectedRev {
+			if ht.LeaseRevision(leaseToken, opID) != expectedRev {
+				return
+			}
+		} else {
+			preRev = ht.LeaseRevision(leaseToken, opID)
+		}
 	}
 	c.mu.Lock()
 	leased := c.leased
@@ -8359,8 +8383,8 @@ func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string,
 		return
 	}
 	// Leaf check AFTER frontmostPID query and immediately BEFORE activateAppPID
-	// so human takeover — including a fast KeepControl + ResumeNow cycle that
-	// advances this lease's revision during the query — never gets overridden
+	// so human takeover — including a fast KeepControl + ResumeNow cycle after
+	// input dispatch or during the frontmostPID query — never gets overridden
 	// by a stale focus restoration.
 	if ht != nil && (ht.IsPausedForLease(leaseToken, opID) || ht.IsStoppedForLease(leaseToken, opID) || ht.IsMonitorPendingStart() || ht.LeaseRevision(leaseToken, opID) != preRev) {
 		return

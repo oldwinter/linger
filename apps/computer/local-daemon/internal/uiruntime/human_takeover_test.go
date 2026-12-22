@@ -1801,3 +1801,254 @@ func TestRoundFourSingleRoomMultiplePausedLeasesAlignedModeAndPauseID(t *testing
 		t.Fatalf("expected next snapshot to surface lease 2 countdown with its own pauseID, got %+v", nextRS)
 	}
 }
+
+func TestRoundFiveStructuredAliasConflictAndAgreement(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		raw       string
+		wantMut   int32
+		wantValue string
+	}{
+		{
+			name:      "sameWindowAliasesAllowed",
+			raw:       `{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{"pid":500,"window_id":77,"windowId":77}}`,
+			wantMut:   1,
+			wantValue: "sent",
+		},
+		{
+			name:      "snakeCaseWindowAliasOnlyAllowed",
+			raw:       `{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{"pid":500,"window_id":77}}`,
+			wantMut:   1,
+			wantValue: "sent",
+		},
+		{
+			name:      "camelCaseWindowAliasOnlyAllowed",
+			raw:       `{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{"pid":500,"windowId":77}}`,
+			wantMut:   1,
+			wantValue: "sent",
+		},
+		{
+			name:      "conflictingWindowAliasesRejected",
+			raw:       `{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{"pid":500,"window_id":77,"windowId":88}}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+		{
+			name:      "conflictingPidAliasesRejected",
+			raw:       `{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{"pid":500,"app_pid":501,"window_id":77}}`,
+			wantMut:   0,
+			wantValue: "COMPUTER_STALE_SNAPSHOT",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+			defer h.Close()
+			var sent atomic.Int32
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method == "click" {
+					sent.Add(1)
+				}
+				return json.RawMessage(tc.raw), nil
+			}, Limits{})
+			r.opts.HumanTakeover = h
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "alias-" + tc.name, RoomID: "A"}
+			execute(t, r, "return 1")
+			h.KeepControl()
+			h.ResumeNow()
+
+			res := execute(t, r, `try{await ui.computer.get_window_state({pid:500,window_id:77});await ui.computer.click({pid:500,window_id:77,x:10,y:10});return "sent"}catch(e){return String(e&&e.message||e)}`)
+			if sent.Load() != tc.wantMut {
+				t.Fatalf("%s: mutations=%d, want %d (value=%s)", tc.name, sent.Load(), tc.wantMut, res.Value)
+			}
+			if !strings.Contains(string(res.Value), tc.wantValue) {
+				t.Fatalf("%s: value=%s, want substring %q", tc.name, res.Value, tc.wantValue)
+			}
+		})
+	}
+}
+
+func TestRoundFiveRoomControlFullLeaseSetNotShrunkBySessionID(t *testing.T) {
+	t.Parallel()
+
+	// 1) Room grows from [browser] -> [browser, desktop]: old token MUST be
+	//    rejected (409) BOTH with and without session_id="browser", stopping NOTHING.
+	t.Run("grow", func(t *testing.T) {
+		t.Parallel()
+		h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{degraded: true}, CountdownTickInterval: -1})
+		defer h.Close()
+		_, relBrowser := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "browser"})
+		defer relBrowser()
+		snap1 := h.Snapshot()
+		tok1 := snap1.RoomStates["A"].FaultStopToken
+
+		_, relDesktop := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"})
+		defer relDesktop()
+		snap2 := h.Snapshot()
+		tok2 := snap2.RoomStates["A"].FaultStopToken
+		if tok1 == "" || tok2 == "" || tok1 == tok2 {
+			t.Fatalf("expected room fault token to change on grow: tok1=%q tok2=%q", tok1, tok2)
+		}
+
+		for _, sid := range []string{"browser", ""} {
+			if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+				Scope:             "room",
+				RoomID:            "A",
+				SessionID:         sid,
+				FaultStopReason:   "listener_unavailable",
+				FaultStopToken:    tok1,
+				MonitorGeneration: snap1.MonitorGeneration,
+			}); !errors.Is(err, ErrStalePauseID) {
+				t.Fatalf("grow stale token (session=%q): expected ErrStalePauseID, got %v", sid, err)
+			}
+		}
+		if h.IsStoppedFor("browser") || h.IsStoppedFor("desktop") {
+			t.Fatalf("stale grow stop must not stop any lease: browser=%v desktop=%v", h.IsStoppedFor("browser"), h.IsStoppedFor("desktop"))
+		}
+
+		// Current token stops BOTH active room A leases atomically even if session_id="browser" is passed.
+		if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+			Scope:             "room",
+			RoomID:            "A",
+			SessionID:         "browser",
+			FaultStopReason:   "listener_unavailable",
+			FaultStopToken:    tok2,
+			MonitorGeneration: snap2.MonitorGeneration,
+		}); err != nil {
+			t.Fatalf("expected valid full-room fault token to succeed, got %v", err)
+		}
+		if !h.IsStoppedFor("browser") || !h.IsStoppedFor("desktop") {
+			t.Fatalf("expected both browser and desktop stopped, got browser=%v desktop=%v", h.IsStoppedFor("browser"), h.IsStoppedFor("desktop"))
+		}
+	})
+
+	// 2) Room shrinks from [browser, desktop] -> [browser]: old two-lease token
+	//    MUST be rejected (409), while current token stops remaining [browser].
+	t.Run("shrink", func(t *testing.T) {
+		t.Parallel()
+		h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{degraded: true}, CountdownTickInterval: -1})
+		defer h.Close()
+		_, relBrowser := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "browser"})
+		defer relBrowser()
+		_, relDesktop := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"})
+		snapTwo := h.Snapshot()
+		tokTwo := snapTwo.RoomStates["A"].FaultStopToken
+
+		relDesktop()
+		snapOne := h.Snapshot()
+		tokOne := snapOne.RoomStates["A"].FaultStopToken
+		if tokTwo == tokOne {
+			t.Fatalf("expected room fault token to rotate on shrink: %q", tokOne)
+		}
+		if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+			Scope:             "room",
+			RoomID:            "A",
+			SessionID:         "browser",
+			FaultStopReason:   "listener_unavailable",
+			FaultStopToken:    tokTwo,
+			MonitorGeneration: snapTwo.MonitorGeneration,
+		}); !errors.Is(err, ErrStalePauseID) {
+			t.Fatalf("shrink stale token expected ErrStalePauseID, got %v", err)
+		}
+		if h.IsStoppedFor("browser") {
+			t.Fatal("stale shrink token must not stop browser")
+		}
+		if _, err := h.StopControlWithStrictTarget(HumanTakeoverControlTarget{
+			Scope:             "room",
+			RoomID:            "A",
+			FaultStopReason:   "listener_unavailable",
+			FaultStopToken:    tokOne,
+			MonitorGeneration: snapOne.MonitorGeneration,
+		}); err != nil {
+			t.Fatalf("expected current single-lease token to succeed, got %v", err)
+		}
+		if !h.IsStoppedFor("browser") {
+			t.Fatal("expected browser stopped by current token")
+		}
+	})
+
+	// 3) Stacked pause: desktop manual p1 + browser countdown p2. Even when
+	//    SessionID="browser" is passed, controlling p1 targets desktop cleanly!
+	t.Run("stackedPauseWithAdjacentSessionID", func(t *testing.T) {
+		t.Parallel()
+		h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+		defer h.Close()
+		desk, relDesk := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"})
+		defer relDesk()
+		p1 := h.KeepControl()
+		br, relBr := h.AcquireOperationLease(HumanTakeoverOperation{RoomID: "A", OperationID: "browser"})
+		defer relBr()
+		h.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+
+		if _, err := h.ResumeNowWithStrictTarget(HumanTakeoverControlTarget{
+			Scope:     "room",
+			RoomID:    "A",
+			SessionID: "browser",
+			PauseID:   p1.PauseID,
+		}); err != nil {
+			t.Fatalf("expected resume p1 to succeed even with adjacent session_id, got %v", err)
+		}
+		if h.IsPausedForLease(desk.LeaseToken, desk.OperationID) {
+			t.Fatal("expected desktop lease p1 to be resumed")
+		}
+		if !h.IsPausedForLease(br.LeaseToken, br.OperationID) {
+			t.Fatal("expected browser lease p2 to remain paused")
+		}
+	})
+}
+
+func TestRoundFiveLaunchAppPostResumeReobservationPath(t *testing.T) {
+	t.Parallel()
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+	defer h.Close()
+
+	var launchSent atomic.Int32
+	var scriptSent atomic.Int32
+	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Method {
+		case "launch_app":
+			launchSent.Add(1)
+		case "run_script":
+			scriptSent.Add(1)
+		}
+		return json.RawMessage(`{"content":[{"type":"text","text":"pid=42 window_id=7 snapshot_id=s2\n[1] AXButton"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"structuredContent":{"pid":42,"window_id":7,"tree":"[1] AXButton","windows":[{"pid":42,"window_id":7}]}}`), nil
+	}, Limits{})
+	r.opts.HumanTakeover = h
+	r.opts.Operation = HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"}
+
+	launch := `try{await ui.computer.launch_app({bundle_id:"com.example.Demo"});return "sent"}catch(e){return String(e.message)}`
+	// 1) Before pause -> succeeds.
+	if res := execute(t, r, launch); !strings.Contains(string(res.Value), "sent") || launchSent.Load() != 1 {
+		t.Fatalf("initial launch_app failed: value=%s sent=%d", res.Value, launchSent.Load())
+	}
+
+	// 2) After pause+resume WITHOUT re-observation -> MUST still be blocked!
+	launchSent.Store(0)
+	h.KeepControl()
+	h.ResumeNow()
+	if res := execute(t, r, launch); !strings.Contains(string(res.Value), "COMPUTER_STALE_SNAPSHOT") || launchSent.Load() != 0 {
+		t.Fatalf("unobserved post-resume launch_app must be blocked: value=%s sent=%d", res.Value, launchSent.Load())
+	}
+
+	// 3) After valid get_window_state -> launch_app succeeds, while untargeted
+	//    run_script remains strictly blocked!
+	resWin := execute(t, r, `await ui.computer.get_window_state({pid:42,window_id:7});`+launch)
+	if !strings.Contains(string(resWin.Value), "sent") || launchSent.Load() != 1 {
+		t.Fatalf("launch_app after get_window_state should succeed: value=%s sent=%d", resWin.Value, launchSent.Load())
+	}
+	resScript := execute(t, r, `await ui.computer.get_window_state({pid:42,window_id:7});try{await ui.computer.run_script({script:"return 1"});return "sent"}catch(e){return String(e.message)}`)
+	if !strings.Contains(string(resScript.Value), "COMPUTER_STALE_SNAPSHOT") || scriptSent.Load() != 0 {
+		t.Fatalf("untargeted run_script must stay blocked after single-window observe: value=%s sent=%d", resScript.Value, scriptSent.Load())
+	}
+
+	// 4) After another pause+resume and valid get_desktop_state -> launch_app succeeds!
+	launchSent.Store(0)
+	h.KeepControl()
+	h.ResumeNow()
+	resDesk := execute(t, r, `await ui.computer.get_desktop_state({});`+launch)
+	if !strings.Contains(string(resDesk.Value), "sent") || launchSent.Load() != 1 {
+		t.Fatalf("launch_app after get_desktop_state should succeed: value=%s sent=%d", resDesk.Value, launchSent.Load())
+	}
+}

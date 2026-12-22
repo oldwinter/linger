@@ -51,7 +51,6 @@ export function CuaHumanTakeoverBanner({
   onResumeNow,
   onStopControl,
   roomId,
-  sessionId,
   stateOverride,
 }: CuaHumanTakeoverBannerProps) {
   const t = useT();
@@ -135,7 +134,6 @@ export function CuaHumanTakeoverBanner({
         }
       : {}),
     ...(roomId ? { roomId } : {}),
-    ...(sessionId ? { sessionId } : {}),
     scope: roomId ? ("room" as const) : ("device" as const),
   };
 

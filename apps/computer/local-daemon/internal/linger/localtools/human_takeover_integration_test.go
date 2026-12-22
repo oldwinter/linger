@@ -1664,3 +1664,270 @@ func TestRoundFourDelayedFaultStopHTTPBothRoutesRejectOldOrMissingToken(t *testi
 		})
 	}
 }
+
+type r5PostWriteTrigger struct {
+	io.WriteCloser
+	after func()
+}
+
+func (w r5PostWriteTrigger) Write(data []byte) (int, error) {
+	n, err := w.WriteCloser.Write(data)
+	if err == nil && strings.Contains(string(data), `"name":"scroll"`) {
+		w.after()
+	}
+	return n, err
+}
+
+func TestRoundFiveFocusRestoreAfterSendRespectsPreActionLeaseRevision(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin focus restoration test")
+	}
+	for _, batch := range []bool{false, true} {
+		for _, mode := range []string{"baseline", "hold", "quick"} {
+			t.Run(fmt.Sprintf("batch=%v/%s", batch, mode), func(t *testing.T) {
+				s := cuaFixtureSession(t, "window-view", t.TempDir()+"/calls.jsonl")
+				defer func() { _ = s.drain() }()
+				h := newTestHumanTakeoverManager(t).humanTakeover
+				s.op.manager.humanTakeover = h
+				s.op.spec.ScopeID = "A"
+				s.op.ensureHumanTakeoverActive()
+				defer s.op.releaseHumanTakeover()
+
+				origFront, origActivate := frontmostPID, activateAppPID
+				t.Cleanup(func() { frontmostPID, activateAppPID = origFront, origActivate })
+
+				var wrote, restored atomic.Int32
+				frontmostPID = func(context.Context) (int, error) {
+					if wrote.Load() > 0 && restored.Load() == 0 {
+						return 42, nil
+					}
+					return 999, nil
+				}
+				activateAppPID = func(_ context.Context, pid int) {
+					if pid == 999 {
+						restored.Add(1)
+					}
+				}
+				s.client.stdin = r5PostWriteTrigger{
+					WriteCloser: s.client.stdin,
+					after: func() {
+						if wrote.Add(1) == 1 && mode != "baseline" {
+							h.KeepControl()
+							if mode == "quick" {
+								h.ResumeNow()
+							}
+						}
+					},
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
+				defer cancel()
+				if batch {
+					_, _ = s.call(ctx, "run_actions", json.RawMessage(`{"actions":[{"tool":"scroll","pid":42,"window_id":7,"direction":"down"}]}`))
+				} else {
+					_, _ = s.call(ctx, "scroll", json.RawMessage(`{"pid":42,"window_id":7,"direction":"down"}`))
+				}
+
+				if wrote.Load() != 1 {
+					t.Fatalf("expected 1 scroll write, got %d", wrote.Load())
+				}
+				wantFocus := int32(0)
+				if mode == "baseline" {
+					wantFocus = 1
+				}
+				if got := restored.Load(); got != wantFocus {
+					t.Fatalf("batch=%v mode=%s: focusCalls=%d, want %d", batch, mode, got, wantFocus)
+				}
+			})
+		}
+	}
+}
+
+func TestRoundFiveOpenKitchenReplacementSessionClearsStoppedByUserAndSupportsTakeoverResume(t *testing.T) {
+	m := &Manager{}
+	m.openKitchen = newOpenKitchenHub(m)
+	defer m.openKitchen.Close()
+
+	var frozen uiruntime.HumanTakeoverStopEvent
+	h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor:             noopTestMonitor{},
+		OnStopControlTarget: func(ev uiruntime.HumanTakeoverStopEvent) { frozen = ev },
+	})
+	defer h.Close()
+	m.humanTakeover = h
+	m.operations = map[*operation]bool{}
+	hub := m.openKitchen
+
+	firstPaused := make(chan string, 1)
+	releaseTeardown := make(chan struct{})
+	var pauseOnce sync.Once
+	makeOp := func(id string) *operation {
+		op := &operation{manager: m, label: id, openKitchenGate: newPauseGate(10 * time.Second)}
+		t.Cleanup(op.openKitchenGate.Close)
+		op.identity.OperationID = id
+		op.spec.ScopeID = "A"
+		op.ensureHumanTakeoverActive()
+		t.Cleanup(op.releaseHumanTakeover)
+		m.mu.Lock()
+		m.operations[op] = true
+		m.mu.Unlock()
+		hub.RecordStepStart(op, "browser_snapshot", json.RawMessage(`{}`))
+		return op
+	}
+	for _, id := range []string{"x", "y"} {
+		op := makeOp(id)
+		opID := id
+		op.cancel = func() {
+			if op.openKitchenStopped.Load() {
+				pauseOnce.Do(func() {
+					firstPaused <- opID
+					<-releaseTeardown
+				})
+			}
+		}
+	}
+
+	p := h.KeepControl()
+	if _, err := h.StopControlWithStrictTarget(uiruntime.HumanTakeoverControlTarget{Scope: "room", RoomID: "A", PauseID: p.PauseID}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		m.handleHumanTakeoverStopTarget(frozen)
+		close(done)
+	}()
+
+	var replaceID string
+	select {
+	case stoppedFirst := <-firstPaused:
+		if stoppedFirst == "x" {
+			replaceID = "y"
+		} else {
+			replaceID = "x"
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseTeardown)
+		t.Fatal("first teardown cancel not reached")
+	}
+
+	replacementOp := makeOp(replaceID)
+	replacementCtx, replacementCancel := context.WithCancel(t.Context())
+	defer replacementCancel()
+	replacementOp.cancel = replacementCancel
+
+	close(releaseTeardown)
+	<-done
+
+	if replacementCtx.Err() != nil {
+		t.Fatalf("replacement context cancelled: %v", replacementCtx.Err())
+	}
+	hub.mu.Lock()
+	rec := hub.sessions[replaceID]
+	staleStopped := rec == nil || rec.stoppedByUser
+	hub.mu.Unlock()
+	if staleStopped {
+		t.Fatalf("replacement session %q inherited stoppedByUser=true from retired session record", replaceID)
+	}
+
+	if _, err := hub.StartTakeover(t.Context(), replaceID); err != nil {
+		t.Fatalf("StartTakeover on replacement session failed: %v", err)
+	}
+	if !replacementOp.openKitchenGate.IsPaused() {
+		t.Fatal("expected replacement gate paused during StartTakeover")
+	}
+	if _, err := hub.ResumeTakeover(t.Context(), replaceID); err != nil {
+		t.Fatalf("ResumeTakeover on replacement session failed: %v", err)
+	}
+	if replacementOp.openKitchenGate.IsPaused() {
+		t.Fatal("expected replacement gate unpaused after ResumeTakeover")
+	}
+}
+
+func TestRoundFiveRoomControlWithAdjacentBrowserSessionCardHTTP(t *testing.T) {
+	// 1) Stacked desktop manual (p1) + browser countdown (p2) with active browser
+	//    Open Kitchen card: resuming and stopping p1 MUST return 200 and affect
+	//    ONLY desktop, even if an older caller sends session_id="browser".
+	t.Run("stackedResumeAndStop", func(t *testing.T) {
+		for _, action := range []string{"resume_now", "stop_control"} {
+			m := &Manager{}
+			m.openKitchen = newOpenKitchenHub(m)
+			defer m.openKitchen.Close()
+			h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+				Monitor:               noopTestMonitor{},
+				CountdownTickInterval: -1,
+				OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+			})
+			m.humanTakeover = h
+			defer h.Close()
+
+			_, relDesk := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"})
+			defer relDesk()
+			p1 := h.KeepControl()
+
+			brOp := &operation{manager: m, label: "browser"}
+			brOp.spec.ScopeID = "A"
+			brOp.identity.OperationID = "browser"
+			brOp.ensureHumanTakeoverActive()
+			defer brOp.releaseHumanTakeover()
+			m.openKitchen.RecordStepStart(brOp, "browser_snapshot", json.RawMessage(`{}`))
+			h.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+
+			w := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"scope":"room","room_id":"A","session_id":"browser","action":%q,"pause_id":%q}`, action, p1.PauseID)
+			m.OpenKitchenHTTPHandler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/control", strings.NewReader(body)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s with adjacent browser card expected 200, got %d body=%s", action, w.Code, w.Body.String())
+			}
+			if !h.IsPausedFor("browser") || h.IsStoppedFor("browser") {
+				t.Fatalf("%s must leave browser p2 paused and unstopped: paused=%v stopped=%v", action, h.IsPausedFor("browser"), h.IsStoppedFor("browser"))
+			}
+			if action == "resume_now" && h.IsPausedFor("desktop") {
+				t.Fatal("expected desktop p1 resumed")
+			}
+			if action == "stop_control" && !h.IsStoppedFor("desktop") {
+				t.Fatal("expected desktop p1 stopped")
+			}
+		}
+	})
+
+	// 2) Fault grow ([browser] -> [browser, desktop]): old token with session_id="browser"
+	//    MUST return 409; current token MUST return 200 and stop BOTH.
+	t.Run("faultGrowAndCurrentToken", func(t *testing.T) {
+		m := &Manager{}
+		m.openKitchen = newOpenKitchenHub(m)
+		defer m.openKitchen.Close()
+		h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+			Monitor:               r4UnavailableMonitor{},
+			CountdownTickInterval: -1,
+			OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+		})
+		m.humanTakeover = h
+		defer h.Close()
+
+		brOp := &operation{manager: m, label: "browser"}
+		brOp.spec.ScopeID = "A"
+		brOp.identity.OperationID = "browser"
+		brOp.ensureHumanTakeoverActive()
+		defer brOp.releaseHumanTakeover()
+		m.openKitchen.RecordStepStart(brOp, "browser_snapshot", json.RawMessage(`{}`))
+		oldSnap := h.Snapshot()
+
+		_, relDesk := h.AcquireOperationLease(uiruntime.HumanTakeoverOperation{RoomID: "A", OperationID: "desktop"})
+		defer relDesk()
+		curSnap := h.Snapshot()
+
+		wStale := httptest.NewRecorder()
+		staleBody := fmt.Sprintf(`{"scope":"room","room_id":"A","session_id":"browser","action":"stop_control","reason":"listener_unavailable","fault_stop_token":%q,"monitor_generation":%d}`, oldSnap.RoomStates["A"].FaultStopToken, oldSnap.MonitorGeneration)
+		m.OpenKitchenHTTPHandler().ServeHTTP(wStale, httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/control", strings.NewReader(staleBody)))
+		if wStale.Code != http.StatusConflict || h.IsStoppedFor("browser") || h.IsStoppedFor("desktop") {
+			t.Fatalf("stale grow token expected 409 & zero stops, got code=%d browser=%v desktop=%v", wStale.Code, h.IsStoppedFor("browser"), h.IsStoppedFor("desktop"))
+		}
+
+		wCur := httptest.NewRecorder()
+		curBody := fmt.Sprintf(`{"scope":"room","room_id":"A","action":"stop_control","reason":"listener_unavailable","fault_stop_token":%q,"monitor_generation":%d}`, curSnap.RoomStates["A"].FaultStopToken, curSnap.MonitorGeneration)
+		m.OpenKitchenHTTPHandler().ServeHTTP(wCur, httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/control", strings.NewReader(curBody)))
+		if wCur.Code != http.StatusOK || !h.IsStoppedFor("browser") || !h.IsStoppedFor("desktop") {
+			t.Fatalf("current full-room token expected 200 & both stopped, got code=%d browser=%v desktop=%v", wCur.Code, h.IsStoppedFor("browser"), h.IsStoppedFor("desktop"))
+		}
+	})
+}
