@@ -80,12 +80,13 @@ const mountedMessageHosts = new Map<string, Set<string>>();
 const mountedRoomDocks = new Map<string, Set<string>>();
 
 // Competing speech producers (such as Voice Mode dictation auto-read) register
-// here so starting manual read-aloud cancels them synchronously and can await
-// hardware microphone mute confirmation before producing sound.
+// here so starting manual read-aloud cancels them synchronously and awaits
+// confirmed hardware microphone mute readiness before producing sound.
 export type ReadAloudExclusiveAudioHandler = () => Promise<void> | void;
+export type ReadAloudExclusiveAudioReadyState = "aborted" | "failed" | "ready";
 const exclusiveAudioClaimHandlers = new Set<ReadAloudExclusiveAudioHandler>();
 let exclusiveAudioReadyToken = 0;
-let exclusiveAudioReadyPromise: Promise<void> | null = null;
+let exclusiveAudioReadyPromise: Promise<boolean> | null = null;
 
 // Keep persisted rate in sync when changed in another tab or cleared in Settings.
 let rateSubscriptionBound = false;
@@ -116,48 +117,82 @@ function emitChange(): void {
 }
 
 function notifyExclusiveAudioClaimHandlers(token: number): void {
-  const pending: Promise<void>[] = [];
+  const pending: Promise<boolean>[] = [];
+  let syncFailed = false;
   for (const handler of [...exclusiveAudioClaimHandlers]) {
     try {
       const result = handler();
       if (result && typeof (result as PromiseLike<void>).then === "function") {
-        pending.push(Promise.resolve(result).catch(() => undefined));
+        pending.push(
+          Promise.resolve(result).then(
+            () => true,
+            () => false,
+          ),
+        );
       }
     } catch {
-      // Keep audio focus handoff resilient if a subscriber throws.
+      syncFailed = true;
     }
   }
   exclusiveAudioReadyToken = token;
-  exclusiveAudioReadyPromise =
-    pending.length > 0 ? Promise.all(pending).then(() => undefined) : null;
+  if (syncFailed) {
+    for (const item of pending) {
+      void item.catch(() => false);
+    }
+    exclusiveAudioReadyPromise = Promise.resolve(false);
+  } else if (pending.length > 0) {
+    exclusiveAudioReadyPromise = Promise.all(pending).then((results) =>
+      results.every(Boolean),
+    );
+  } else {
+    exclusiveAudioReadyPromise = null;
+  }
 }
 
 /**
  * Waits until any active competing audio producer (such as Voice Mode dictation
  * muting its physical microphone) has confirmed exclusive audio readiness for
- * `token`, returning immediately when no async barrier was registered.
+ * `token`. Returns `"ready"` immediately when no async barrier was registered,
+ * `"aborted"` if the session was superseded/aborted, and `"failed"` if any
+ * required readiness barrier rejected (fail-closed — callers must not play).
  */
 export function waitForReadAloudExclusiveAudioReady(
   token: number,
   signal?: AbortSignal,
-): Promise<void> {
-  if (
-    token !== sessionToken ||
-    token !== exclusiveAudioReadyToken ||
-    !exclusiveAudioReadyPromise
-  ) {
-    return Promise.resolve();
+): Promise<ReadAloudExclusiveAudioReadyState> {
+  if (token !== sessionToken || signal?.aborted) {
+    return Promise.resolve("aborted");
   }
-  if (signal?.aborted) return Promise.resolve();
+  if (token !== exclusiveAudioReadyToken || !exclusiveAudioReadyPromise) {
+    return Promise.resolve("ready");
+  }
   const barrier = exclusiveAudioReadyPromise;
-  if (!signal) return barrier;
-  return new Promise<void>((resolve) => {
-    const onAbort = () => resolve();
-    signal.addEventListener("abort", onAbort, { once: true });
-    void barrier.finally(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    });
+  return new Promise<ReadAloudExclusiveAudioReadyState>((resolve) => {
+    let settled = false;
+    const finish = (outcome: ReadAloudExclusiveAudioReadyState) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => finish("aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void barrier.then(
+      (ok) => {
+        if (signal?.aborted || token !== sessionToken) {
+          finish("aborted");
+        } else {
+          finish(ok ? "ready" : "failed");
+        }
+      },
+      () => {
+        if (signal?.aborted || token !== sessionToken) {
+          finish("aborted");
+        } else {
+          finish("failed");
+        }
+      },
+    );
   });
 }
 
@@ -474,6 +509,7 @@ export function finishReadAloudSession(token: number): void {
   // bound to the finished token immediately observes it as stale.
   sessionToken += 1;
   activeDriver = null;
+  exclusiveAudioReadyPromise = null;
   detachPageUnloadGuard();
   if (snapshot.status === "idle") return;
   snapshot = makeIdleSnapshot(snapshot.rate);
@@ -488,6 +524,7 @@ export function stopReadAloud(): void {
   sessionToken += 1;
   const previousDriver = activeDriver;
   activeDriver = null;
+  exclusiveAudioReadyPromise = null;
   detachPageUnloadGuard();
   previousDriver?.stop();
 

@@ -2958,3 +2958,271 @@ describe("Round 3 blind-review regressions (P1-1, P1-2, P1-3, P2-1)", () => {
     expect(elapsedMs).toBeLessThan(200);
   });
 });
+
+describe("Round 4 blind-review regressions (P1-1, P1-2)", () => {
+  it("P1-1: never writes stale isolated GET responses back into shared React Query cache and adopts fresher shared settings", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const tenantId = "tenant-r4-cache";
+    const roomId = "room-r4-cache";
+    const startedAt = new Date().toISOString();
+
+    const staleSettings: TeamHubVoiceSettings = {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      local_computer_id: "comp-1",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "local",
+      tts_model_id: "kokoro-v1.1-zh",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_voice: "af_heart",
+      tts_volume: 100,
+      use_gpu: true,
+    };
+    const newerMutedSettings: TeamHubVoiceSettings = {
+      ...staleSettings,
+      tts_engine: "system",
+      tts_volume: 0,
+    };
+
+    let resolveManualGet!: (value: {
+      data: TeamHubVoiceSettings;
+      response: Response;
+    }) => void;
+    let getCount = 0;
+    const { apiGet, client } = makeMockClient({});
+    apiGet.mockImplementation((path: string) => {
+      if (path === "/v0/tenants/{tenantId}/voice-settings") {
+        getCount += 1;
+        if (getCount === 1) {
+          // Call #1: manual read-aloud isolated GET hangs with stale volume 100.
+          return new Promise((resolve) => {
+            resolveManualGet = resolve;
+          });
+        }
+        // Call #2+: shared query / watcher returns newer muted system settings (volume 0).
+        return Promise.resolve({
+          data: newerMutedSettings,
+          response: new Response(null, { status: 200 }),
+        });
+      }
+      return Promise.resolve({
+        data: {},
+        response: new Response(null, { status: 200 }),
+      });
+    });
+
+    let unsubObserver: (() => void) | undefined;
+    let stopWatcher: (() => void) | undefined;
+
+    try {
+      // 1. Manual read-aloud starts first and hangs on its isolated settings GET.
+      const token = beginReadAloudSession({
+        messageId: "msg-r4-stale-writeback",
+        previewText: "Stale writeback guard",
+        roomId,
+        tenantId,
+      });
+      const manualRun = runReadAloudSession(token, {
+        client,
+        messageId: "msg-r4-stale-writeback",
+        queryClient,
+        rawText: "Manual read aloud must never poison shared settings.",
+        roomId,
+        tenantId,
+      });
+
+      await waitFor(() => expect(resolveManualGet).toBeDefined());
+
+      // 2. While manual GET is in flight, shared observer fetches newer muted
+      // system settings (volume 0) into the shared React Query cache.
+      const observer = new QueryObserver(
+        queryClient,
+        voiceSettingsQueryOptions(client, tenantId),
+      );
+      unsubObserver = observer.subscribe(() => undefined);
+      await waitFor(() => {
+        expect(observer.getCurrentResult().status).toBe("success");
+        expect(observer.getCurrentResult().data?.tts_volume).toBe(0);
+      });
+
+      const receivedReplies: DictationReplySpeechRequest[] = [];
+      queryClient.setQueryData(roomMessagesQueryKey(tenantId, roomId), {
+        pageParams: [undefined],
+        pages: [{ items: [] }],
+      });
+      stopWatcher = watchDictationRoomReplies({
+        client,
+        isActive: () => true,
+        onReply: (reply) => receivedReplies.push(reply),
+        queryClient,
+        roomId,
+        startedAt,
+        tenantId,
+      });
+
+      // 3. Now the stale manual GET resolves with volume 100 / engine local.
+      resolveManualGet({
+        data: staleSettings,
+        response: new Response(null, { status: 200 }),
+      });
+
+      // Manual session adopts the newer shared settings (system / volume 0).
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(speech.spoken[0]!.volume).toBe(0);
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        fallbackFromLocal: false,
+        status: "playing",
+      });
+
+      // Shared QueryClient cache & observer remain untouched at muted volume 0.
+      const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
+        voiceSettingsQueryOptions(client, tenantId).queryKey,
+      );
+      expect(cached?.tts_engine).toBe("system");
+      expect(cached?.tts_volume).toBe(0);
+      expect(observer.getCurrentResult().data?.tts_volume).toBe(0);
+
+      // 4. Subsequent dictation reply still sees system / volume 0 (never poisoned to 1).
+      queryClient.setQueryData(roomMessagesQueryKey(tenantId, roomId), {
+        pageParams: [undefined],
+        pages: [
+          {
+            items: [
+              makeMessage({
+                created_at: new Date(Date.now() + 5_000).toISOString(),
+                id: "msg-r4-dictation-after",
+                raw_message: "Dictation should still honor muted volume 0.",
+                room_id: roomId,
+                segments: [
+                  {
+                    content: "Dictation should still honor muted volume 0.",
+                    type: "text",
+                  },
+                ],
+                tenant_id: tenantId,
+              }),
+            ],
+          },
+        ],
+      });
+
+      await waitFor(() => expect(receivedReplies).toHaveLength(1));
+      expect(receivedReplies[0]).toMatchObject({
+        engine: "system",
+        volume: 0,
+      });
+
+      stopReadAloud();
+      await manualRun;
+    } finally {
+      stopWatcher?.();
+      unsubObserver?.();
+    }
+  });
+
+  it("P1-2: preserves CommonMark container stacks on paragraph lazy continuation lines inside lists and blockquotes", () => {
+    // 1. List item + lazy continuation + indented fenced code + trailing list prose
+    const lazyListFence = cleanMarkdownForReadAloud(
+      [
+        "- List",
+        "continuation",
+        "    ~~~js",
+        "    echo hidden",
+        "    ~~~",
+        "    Done",
+      ].join("\n"),
+    );
+    expect(lazyListFence.hasCodeBlock).toBe(true);
+    expect(lazyListFence.text).toBe(
+      "List continuation Code block omitted. Done",
+    );
+    expect(lazyListFence.text).not.toContain("echo hidden");
+
+    // 2. List item + lazy continuation + blank line + 6-space indented code + 4-space prose
+    const lazyListIndented = cleanMarkdownForReadAloud(
+      ["- List", "continuation", "", "      echo hidden", "    Done"].join(
+        "\n",
+      ),
+    );
+    expect(lazyListIndented.hasCodeBlock).toBe(true);
+    expect(lazyListIndented.text).toBe(
+      "List continuation Code block omitted. Done",
+    );
+    expect(lazyListIndented.text).not.toContain("echo hidden");
+
+    // 3. Blockquote + lazy continuation + quoted fenced code + trailing quoted prose
+    const lazyQuoteFence = cleanMarkdownForReadAloud(
+      ["> Quote", "lazy", "> ```ts", "> hidden", "> ```", "> After"].join("\n"),
+    );
+    expect(lazyQuoteFence.hasCodeBlock).toBe(true);
+    expect(lazyQuoteFence.text).toBe("Quote lazy Code block omitted. After");
+    expect(lazyQuoteFence.text).not.toContain("hidden");
+
+    // 4. Blockquote + lazy continuation + blank line closes blockquote before top-level indented code
+    const lazyQuoteBlankCode = cleanMarkdownForReadAloud(
+      ["> Quote", "lazy", "", "    topIndentedCode", "After"].join("\n"),
+    );
+    expect(lazyQuoteBlankCode.hasCodeBlock).toBe(true);
+    expect(lazyQuoteBlankCode.text).toBe(
+      "Quote lazy Code block omitted. After",
+    );
+    expect(lazyQuoteBlankCode.text).not.toContain("topIndentedCode");
+
+    // 5. Nested list + lazy continuation + blank + deep relative indented code + inner prose
+    const nestedListLazy = cleanMarkdownForReadAloud(
+      [
+        "- Outer",
+        "  - Inner",
+        "lazy",
+        "",
+        "        echo hidden",
+        "      Done",
+      ].join("\n"),
+    );
+    expect(nestedListLazy.hasCodeBlock).toBe(true);
+    expect(nestedListLazy.text).toBe(
+      "Outer Inner lazy Code block omitted. Done",
+    );
+    expect(nestedListLazy.text).not.toContain("echo hidden");
+
+    // 6. List + nested blockquote + lazy continuation + quoted fence + quoted trailing prose
+    const listQuoteLazy = cleanMarkdownForReadAloud(
+      [
+        "- List",
+        "  > Quote",
+        "lazy",
+        "  > ~~~js",
+        "  > hidden",
+        "  > ~~~",
+        "  > After",
+      ].join("\n"),
+    );
+    expect(listQuoteLazy.hasCodeBlock).toBe(true);
+    expect(listQuoteLazy.text).toBe(
+      "List Quote lazy Code block omitted. After",
+    );
+    expect(listQuoteLazy.text).not.toContain("hidden");
+
+    // 7. ATX heading interrupts list paragraph so subsequent 4-space indent is top-level code
+    const interruptedByHeading = cleanMarkdownForReadAloud(
+      ["- List", "# Heading", "    echo hidden"].join("\n"),
+    );
+    expect(interruptedByHeading.hasCodeBlock).toBe(true);
+    expect(interruptedByHeading.text).toBe("List Heading. Code block omitted.");
+    expect(interruptedByHeading.text).not.toContain("echo hidden");
+  });
+});

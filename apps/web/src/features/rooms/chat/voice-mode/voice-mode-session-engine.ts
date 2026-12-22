@@ -160,9 +160,13 @@ export function runVoiceModeSession({
   let dictationConnection: VoiceModeConnection | undefined;
   let stopReplyWatcher: (() => void) | undefined;
   let systemTtsSeq = 0;
-  let systemTtsMicPaused = false;
-  let manualReadAloudMicPaused = false;
-  let appliedHardwareMuted: boolean | undefined;
+  // Independent lease-token registry for playback-driven microphone muting so
+  // overlapping auto-replies and manual read-aloud handoffs can only release
+  // their own lease and never prematurely unmute a newer active speaker.
+  const activePlaybackMuteTokens = new Set<symbol>();
+  const activeAutoReplyMuteTokens = new Set<symbol>();
+  let manualReadAloudMuteToken: symbol | null = null;
+  let appliedHardwareMuted = false;
   let hardwareMuteChain: Promise<void> = Promise.resolve();
   let systemTtsResumeTimer: ReturnType<typeof setTimeout> | undefined;
   let systemTtsPlayer:
@@ -177,7 +181,7 @@ export function runVoiceModeSession({
     }
   };
   const isPlaybackMuteActive = () =>
-    mode === "dictation" && (systemTtsMicPaused || manualReadAloudMicPaused);
+    mode === "dictation" && activePlaybackMuteTokens.size > 0;
   const desiredHardwareMuted = () =>
     Boolean(muted?.()) || isPlaybackMuteActive();
   // Single serialized promise chain reconciling `userMuted || playbackMuted`
@@ -196,16 +200,45 @@ export function runVoiceModeSession({
     hardwareMuteChain = run.catch(() => undefined);
     return run;
   };
-  const releaseSystemTtsMic = () => {
-    clearSystemTtsResumeTimer();
-    if (!systemTtsMicPaused) return;
-    systemTtsMicPaused = false;
+  const releasePlaybackMuteToken = (token: symbol) => {
+    const removedAuto = activeAutoReplyMuteTokens.delete(token);
+    const removedPlayback = activePlaybackMuteTokens.delete(token);
+    if (!removedAuto && !removedPlayback) return;
     void syncHardwareMute().catch(() => undefined);
+  };
+  const releaseAllAutoReplyMuteTokens = () => {
+    clearSystemTtsResumeTimer();
+    if (activeAutoReplyMuteTokens.size === 0) return;
+    for (const token of activeAutoReplyMuteTokens) {
+      activePlaybackMuteTokens.delete(token);
+    }
+    activeAutoReplyMuteTokens.clear();
+    void syncHardwareMute().catch(() => undefined);
+  };
+  const acquirePlaybackMute = async (
+    token: symbol,
+    options?: { readonly autoReply?: boolean },
+  ): Promise<void> => {
+    if (options?.autoReply) {
+      activeAutoReplyMuteTokens.add(token);
+    }
+    activePlaybackMuteTokens.add(token);
+    try {
+      await syncHardwareMute();
+    } catch (error) {
+      activeAutoReplyMuteTokens.delete(token);
+      activePlaybackMuteTokens.delete(token);
+      if (manualReadAloudMuteToken === token) {
+        manualReadAloudMuteToken = null;
+      }
+      void syncHardwareMute().catch(() => undefined);
+      throw error;
+    }
   };
   const cancelSystemReplySpeech = () => {
     systemTtsSeq += 1;
     systemTtsPlayer?.stop();
-    releaseSystemTtsMic();
+    releaseAllAutoReplyMuteTokens();
   };
   const speakSystemReply = (reply: {
     readonly text: string;
@@ -215,19 +248,41 @@ export function runVoiceModeSession({
   }) => {
     const seq = ++systemTtsSeq;
     clearSystemTtsResumeTimer();
+    if (!entered() || soundOff() || !reply.text.trim()) {
+      releaseAllAutoReplyMuteTokens();
+      return;
+    }
+    // Allocate this attempt's own mute lease synchronously BEFORE retiring any
+    // superseded auto-reply tokens so `activePlaybackMuteTokens` never drops to
+    // zero between overlapping replies.
+    const muteToken = Symbol("auto_reply");
+    const supersededAutoTokens = [...activeAutoReplyMuteTokens];
+    const muteReady = acquirePlaybackMute(muteToken, { autoReply: true });
+    for (const oldToken of supersededAutoTokens) {
+      activeAutoReplyMuteTokens.delete(oldToken);
+      activePlaybackMuteTokens.delete(oldToken);
+    }
+    // Prevent unhandled rejection if the outer chain aborts before awaiting.
+    void muteReady.catch(() => undefined);
+
     void import("@/features/voice-settings/voice-tts-player")
       .then(async ({ createVoiceTtsPlayer, stripMarkdownForTts }) => {
-        if (seq !== systemTtsSeq || !entered() || soundOff()) return;
+        if (seq !== systemTtsSeq || !entered() || soundOff()) {
+          releasePlaybackMuteToken(muteToken);
+          return;
+        }
         const spoken = stripMarkdownForTts(reply.text);
-        if (!spoken) return;
+        if (!spoken) {
+          releasePlaybackMuteToken(muteToken);
+          return;
+        }
         systemTtsPlayer ??= createVoiceTtsPlayer();
         // Browser speechSynthesis plays via OS audio outside Chromium's WebRTC
-        // AEC graph. Temporarily mute the microphone while System speech speaks
+        // AEC graph. Require confirmed hardware microphone mute before speaking
         // so loudspeaker output is never re-transcribed as user speech.
-        systemTtsMicPaused = true;
-        await syncHardwareMute().catch(() => undefined);
+        await muteReady;
         if (seq !== systemTtsSeq || !entered() || soundOff()) {
-          releaseSystemTtsMic();
+          releasePlaybackMuteToken(muteToken);
           return;
         }
         try {
@@ -239,17 +294,21 @@ export function runVoiceModeSession({
             volume: Math.round((reply.volume ?? 1) * 100),
           });
         } finally {
-          if (seq === systemTtsSeq && systemTtsMicPaused) {
+          if (seq === systemTtsSeq && activePlaybackMuteTokens.has(muteToken)) {
             // Brief tail guard so room reverberation clears before unmuting.
             systemTtsResumeTimer = setTimeout(() => {
               systemTtsResumeTimer = undefined;
-              if (seq === systemTtsSeq) releaseSystemTtsMic();
+              if (seq === systemTtsSeq) {
+                releasePlaybackMuteToken(muteToken);
+              }
             }, 300);
+          } else {
+            releasePlaybackMuteToken(muteToken);
           }
         }
       })
       .catch(() => {
-        if (seq === systemTtsSeq) releaseSystemTtsMic();
+        releasePlaybackMuteToken(muteToken);
       });
   };
   const ensureReplyWatcher = () => {
@@ -454,16 +513,21 @@ export function runVoiceModeSession({
   });
   setController(controller);
   onSyncHardwareMute?.(syncHardwareMute);
-  // Hold dictation microphone mute across the entire handoff into manual
-  // single-reply read-aloud and return the serialized hardware-mute promise so
-  // read-aloud waits for physical microphone mute confirmation before speaking.
+  // Hold a dedicated dictation microphone mute lease across manual read-aloud
+  // and return the serialized hardware-mute promise (propagating rejection so
+  // read-aloud fails closed if hardware mute fails instead of speaking unmuted).
   const unregisterReadAloudExclusiveAudio =
     registerReadAloudExclusiveAudioHandler(() => {
       let ready: Promise<void> | undefined;
       if (mode === "dictation" && entered()) {
         clearSystemTtsResumeTimer();
-        manualReadAloudMicPaused = true;
-        ready = syncHardwareMute();
+        const previousManualToken = manualReadAloudMuteToken;
+        const nextManualToken = Symbol("manual_read_aloud");
+        manualReadAloudMuteToken = nextManualToken;
+        ready = acquirePlaybackMute(nextManualToken);
+        if (previousManualToken) {
+          activePlaybackMuteTokens.delete(previousManualToken);
+        }
       }
       cancelSystemReplySpeech();
       dictationConnection?.cancelReplySpeech?.("read_aloud");
@@ -471,11 +535,11 @@ export function runVoiceModeSession({
     });
   const unsubscribeReadAloud = subscribeReadAloud(() => {
     const active = getReadAloudSnapshot().status !== "idle";
-    const nextMuted = mode === "dictation" && entered() && active;
-    if (nextMuted === manualReadAloudMicPaused) return;
-    if (nextMuted) clearSystemTtsResumeTimer();
-    manualReadAloudMicPaused = nextMuted;
-    void syncHardwareMute().catch(() => undefined);
+    const shouldHold = mode === "dictation" && entered() && active;
+    if (shouldHold || !manualReadAloudMuteToken) return;
+    const token = manualReadAloudMuteToken;
+    manualReadAloudMuteToken = null;
+    releasePlaybackMuteToken(token);
   });
   const unsubscribe = controller.subscribe((next) => {
     onState(next);
@@ -492,7 +556,9 @@ export function runVoiceModeSession({
     unregisterReadAloudExclusiveAudio();
     unsubscribeReadAloud();
     onSyncHardwareMute?.(undefined);
-    manualReadAloudMicPaused = false;
+    manualReadAloudMuteToken = null;
+    activePlaybackMuteTokens.clear();
+    activeAutoReplyMuteTokens.clear();
     stopReplyWatcher?.();
     stopReplyWatcher = undefined;
     cancelSystemReplySpeech();

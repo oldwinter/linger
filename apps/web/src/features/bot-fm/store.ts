@@ -444,6 +444,7 @@ export function resetBotFmSession(): void {
  */
 export function pauseBotFmForExclusiveAudio(): boolean {
   cancelPreviewSuspend();
+  sessionGen += 1;
   djDropGen += 1;
   const pausedRadio = worldRadioBridge?.pauseForExclusiveAudio() ?? false;
   const wasEnabled = state.enabled;

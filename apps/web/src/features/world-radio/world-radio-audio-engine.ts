@@ -40,6 +40,7 @@ export interface WorldRadioAudioEngine {
   playDetentClick(): void;
   playCalmChime(): void;
   playVoiceDrop(audioBase64: string, duckFactor?: number): Promise<boolean>;
+  cancelVoiceDrop?(): void;
   getSpectrum4(): readonly [number, number, number, number];
   getRecentBufferFillRatio(): number;
   captureRecentWavBase64(
@@ -199,9 +200,34 @@ export function createWorldRadioAudioEngine(
   let duckFactor = 0.2;
   let isDucked = false;
   let activeStreamGen = 0;
+  let activeVoiceDropGen = 0;
+  let activeVoiceDropSource: AudioBufferSourceNode | null = null;
+  let cancelActiveVoiceDropWait: (() => void) | null = null;
   let activeStreamTimer: ReturnType<typeof setTimeout> | null = null;
   let cancelPendingAttach: (() => void) | null = null;
   let htmlDuckTimer: ReturnType<typeof setInterval> | null = null;
+
+  function cancelVoiceDrops(): void {
+    activeVoiceDropGen += 1;
+    const cancelWait = cancelActiveVoiceDropWait;
+    cancelActiveVoiceDropWait = null;
+    const src = activeVoiceDropSource;
+    activeVoiceDropSource = null;
+    if (src) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // Already stopped.
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
+    cancelWait?.();
+  }
 
   function setStatus(next: WorldRadioAudioEngineStatus): void {
     if (status === next) return;
@@ -568,6 +594,7 @@ export function createWorldRadioAudioEngine(
 
     pause() {
       activeStreamGen += 1;
+      cancelVoiceDrops();
       clearPendingAttach();
       clearStreamTimer();
       if (audioEl) {
@@ -612,6 +639,7 @@ export function createWorldRadioAudioEngine(
 
     stop() {
       activeStreamGen += 1;
+      cancelVoiceDrops();
       ringBuffer.clear();
       teardownAudioElement();
       isDucked = false;
@@ -636,6 +664,7 @@ export function createWorldRadioAudioEngine(
 
     suspendSync() {
       activeStreamGen += 1;
+      cancelVoiceDrops();
       clearPendingAttach();
       clearStreamTimer();
       clearHtmlDuckTimer();
@@ -773,7 +802,7 @@ export function createWorldRadioAudioEngine(
     },
 
     playCalmChime() {
-      if (muted) return;
+      if (muted || status !== "playing") return;
       const audioCtx = ensureContext();
       if (!audioCtx || !sfxBusGain) return;
       if (audioCtx.state === "suspended") {
@@ -805,10 +834,22 @@ export function createWorldRadioAudioEngine(
       }
     },
 
+    cancelVoiceDrop() {
+      cancelVoiceDrops();
+    },
+
     async playVoiceDrop(audioBase64, factorOverride) {
-      if (!audioBase64.trim() || muted) return false;
+      if (!audioBase64.trim() || muted || status !== "playing") return false;
+      const myStreamGen = activeStreamGen;
+      const myDropGen = ++activeVoiceDropGen;
       const audioCtx = ensureContext();
       if (!audioCtx || !voiceBusGain) return false;
+      const isStillLive = () =>
+        myStreamGen === activeStreamGen &&
+        myDropGen === activeVoiceDropGen &&
+        status === "playing" &&
+        !muted;
+      if (!isStillLive()) return false;
       if (audioCtx.state === "suspended") {
         try {
           await audioCtx.resume();
@@ -816,6 +857,7 @@ export function createWorldRadioAudioEngine(
           return false;
         }
       }
+      if (!isStillLive()) return false;
       let decoded: AudioBuffer;
       try {
         decoded = await audioCtx.decodeAudioData(
@@ -824,17 +866,26 @@ export function createWorldRadioAudioEngine(
       } catch {
         return false;
       }
+      if (!isStillLive()) return false;
 
       this.duck(factorOverride ?? duckFactor);
       const source = audioCtx.createBufferSource();
       source.buffer = decoded;
       source.connect(voiceBusGain);
+      activeVoiceDropSource = source;
 
       return await new Promise<boolean>((resolve) => {
         let settled = false;
         const finish = (ok: boolean) => {
           if (settled) return;
           settled = true;
+          clearTimeout(timer);
+          if (cancelActiveVoiceDropWait === abortWait) {
+            cancelActiveVoiceDropWait = null;
+          }
+          if (activeVoiceDropSource === source) {
+            activeVoiceDropSource = null;
+          }
           source.onended = null;
           try {
             source.disconnect();
@@ -844,19 +895,19 @@ export function createWorldRadioAudioEngine(
           this.unduck();
           resolve(ok);
         };
+        const abortWait = () => finish(false);
+        cancelActiveVoiceDropWait = abortWait;
         const fallbackMs = Math.max(
           500,
           Math.ceil((decoded.duration || 2) * 1000) + 300,
         );
         const timer = setTimeout(() => finish(true), fallbackMs);
         source.onended = () => {
-          clearTimeout(timer);
           finish(true);
         };
         try {
           source.start();
         } catch {
-          clearTimeout(timer);
           finish(false);
         }
       });

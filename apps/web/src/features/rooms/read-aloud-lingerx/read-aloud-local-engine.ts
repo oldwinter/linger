@@ -105,10 +105,11 @@ function raceWithAbort<T>(
  * Reads a non-invalidated fresh cache hit from React Query when available, or
  * issues an isolated direct client fetch bound exclusively to `localSignal`.
  *
- * Crucially, this NEVER calls `queryClient.cancelQueries` on shared keys and
- * never joins/cancels another consumer's in-flight query (such as Voice Mode's
- * dictation reply watcher), while still populating the shared cache when no
- * other fetch is currently in progress.
+ * Crucially, this NEVER calls `queryClient.cancelQueries` and NEVER writes back
+ * into the shared React Query cache (`setQueryData`) — eliminating both shared
+ * observer cancellation and stale-response cache poisoning. If the shared cache
+ * receives a newer authoritative value while the isolated fetch is in flight,
+ * this call adopts that fresher shared value instead of returning stale data.
  */
 async function readOrFetchIsolated<T>(options: {
   readonly fetchExclusive: (signal: AbortSignal) => Promise<T>;
@@ -121,27 +122,44 @@ async function readOrFetchIsolated<T>(options: {
     options;
   if (localSignal.aborted) return undefined;
 
-  if (queryClient && staleTimeMs > 0) {
-    const state = queryClient.getQueryState<T>(queryKey);
+  const initialState = queryClient?.getQueryState<T>(queryKey);
+  if (
+    staleTimeMs > 0 &&
+    initialState &&
+    initialState.status === "success" &&
+    initialState.data !== undefined &&
+    !initialState.isInvalidated &&
+    Date.now() - initialState.dataUpdatedAt < staleTimeMs
+  ) {
+    return initialState.data;
+  }
+
+  const startedAt = Date.now();
+  const initialUpdateCount = initialState?.dataUpdateCount ?? 0;
+  const initialUpdatedAt = initialState?.dataUpdatedAt ?? 0;
+  const initialData = initialState?.data;
+
+  const fetched = await raceWithAbort(fetchExclusive(localSignal), localSignal);
+  if (fetched === undefined || localSignal.aborted) {
+    return undefined;
+  }
+
+  if (queryClient) {
+    const latestState = queryClient.getQueryState<T>(queryKey);
     if (
-      state &&
-      state.status === "success" &&
-      state.data !== undefined &&
-      !state.isInvalidated &&
-      Date.now() - state.dataUpdatedAt < staleTimeMs
+      latestState &&
+      latestState.status === "success" &&
+      latestState.data !== undefined &&
+      !latestState.isInvalidated &&
+      (latestState.dataUpdateCount > initialUpdateCount ||
+        latestState.dataUpdatedAt > initialUpdatedAt ||
+        (latestState.data !== initialData &&
+          latestState.dataUpdatedAt >= startedAt))
     ) {
-      return state.data;
+      return latestState.data;
     }
   }
 
-  const fetched = await raceWithAbort(fetchExclusive(localSignal), localSignal);
-  if (fetched !== undefined && queryClient && !localSignal.aborted) {
-    const state = queryClient.getQueryState<T>(queryKey);
-    // Avoid overwriting or perturbing an already in-flight shared query.
-    if (!state || state.fetchStatus !== "fetching") {
-      queryClient.setQueryData<T>(queryKey, fetched);
-    }
-  }
   return fetched;
 }
 

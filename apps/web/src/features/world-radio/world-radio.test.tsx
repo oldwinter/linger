@@ -29,6 +29,7 @@ import {
   getReadAloudSnapshot,
   resetReadAloudStoreForTest,
   stopReadAloud,
+  updateReadAloudSession,
 } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -60,6 +61,7 @@ import {
   numericIsoToAlpha2,
 } from "./geo-math";
 import {
+  applyWorldRadioAiTunePrompt,
   filterWorldRadioStations,
   getWorldRadioState,
   importWorldRadioPlaylistText,
@@ -79,6 +81,7 @@ import {
 import type { WorldRadioDesktopCommand, WorldRadioPowerEvent } from "./types";
 import {
   VolatilePcmRingBuffer,
+  createWorldRadioAudioEngine,
   type WorldRadioAudioEngine,
   type WorldRadioAudioEngineStatus,
 } from "./world-radio-audio-engine";
@@ -853,6 +856,249 @@ describe("World Radio Phases 1-3", () => {
     } finally {
       stopReadAloud();
       resetReadAloudStoreForTest();
+    }
+  });
+
+  it("invalidates in-flight aiTuneGen when manual read-aloud starts while applyWorldRadioAiTunePrompt awaits getBridge()", async () => {
+    resetReadAloudStoreForTest();
+    const mockEngine = createMockAudioEngine(true);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+
+    let resolveBridge!: (bridge: {
+      airGapped: boolean;
+      baseUrl: string;
+      token: string;
+    }) => void;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: () =>
+          new Promise((resolve) => {
+            resolveBridge = resolve;
+          }),
+        syncState: () => undefined,
+        notifyBreakRecall: () => undefined,
+        onPowerEvent: () => () => undefined,
+        onCommand: () => () => undefined,
+      },
+    };
+
+    try {
+      const aiTunePromise = applyWorldRadioAiTunePrompt("Tokyo jazz");
+      await vi.waitFor(() => expect(resolveBridge).toBeDefined());
+
+      // Manual read-aloud starts and reaches playing while AI tune is waiting on getBridge().
+      const token = beginReadAloudSession({
+        messageId: "msg-ai-tune-race",
+        previewText: "Manual read aloud wins over AI tune",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      updateReadAloudSession(token, {
+        engine: "system",
+        status: "playing",
+      });
+
+      // Now getBridge() resolves; superseded AI tune must NOT tune or kill read-aloud.
+      resolveBridge({
+        airGapped: false,
+        baseUrl: "http://127.0.0.1:4319",
+        token: "tok-ai-race",
+      });
+
+      const tuned = await aiTunePromise;
+      expect(tuned).toBe(false);
+      expect(mockEngine.calls.playStream).toHaveLength(0);
+      expect(getWorldRadioState().playbackStatus).not.toBe("playing");
+      expect(getWorldRadioState().aiTuneBusy).toBe(false);
+      expect(getReadAloudSnapshot()).toMatchObject({
+        messageId: "msg-ai-tune-race",
+        status: "playing",
+      });
+    } finally {
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+    }
+  });
+
+  it("blocks late needs_you DJ voice drop from calling AudioContext.resume() or source.start() after yielding focus to manual read-aloud", async () => {
+    resetReadAloudStoreForTest();
+
+    const ctxResumeSpy = vi.fn(async () => {
+      mockAudioCtx.state = "running";
+    });
+    const ctxSuspendSpy = vi.fn(async () => {
+      mockAudioCtx.state = "suspended";
+    });
+    const sourceStartSpy = vi.fn();
+    const mockGain = () => ({
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      gain: {
+        cancelScheduledValues: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+        setValueAtTime: vi.fn(),
+        value: 1,
+      },
+    });
+    const mockAudioCtx = {
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        onended: null as (() => void) | null,
+        start: sourceStartSpy,
+        stop: vi.fn(),
+      })),
+      createGain: vi.fn(mockGain),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => ({ duration: 1.5 })),
+      destination: {},
+      resume: ctxResumeSpy,
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: ctxSuspendSpy,
+      close: vi.fn(async () => {
+        mockAudioCtx.state = "closed";
+      }),
+    };
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    let realEngine!: WorldRadioAudioEngine;
+    setWorldRadioAudioEngineFactoryForTest(() => {
+      realEngine = createWorldRadioAudioEngine({
+        onStatusChange: () => undefined,
+      });
+      return realEngine;
+    });
+
+    let resolveDjFetch!: (res: Response) => void;
+    setWorldRadioFetchForTest((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/v1/voice-companion/dj/speak")) {
+        return new Promise<Response>((resolve) => {
+          resolveDjFetch = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: false }), { status: 404 }),
+      );
+    });
+
+    try {
+      // 1. World Radio tunes and plays using the real WebAudio engine.
+      const started = await tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!, {
+        playStatic: false,
+      });
+      expect(started).toBe(true);
+      expect(getWorldRadioState().playbackStatus).toBe("playing");
+
+      // 2. A needs_you DJ whisper request goes in flight while radio is playing.
+      const whisperPromise = dispatchBotFmActivityEvent({
+        kind: "needs_you",
+        summary: "Agent needs your decision",
+      });
+      await vi.waitFor(() => expect(resolveDjFetch).toBeDefined());
+
+      // 3. Manual read-aloud claims exclusive audio focus -> World Radio suspends.
+      const token = beginReadAloudSession({
+        messageId: "msg-dj-drop-race",
+        previewText: "Manual read aloud owns audio",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      updateReadAloudSession(token, {
+        engine: "system",
+        status: "playing",
+      });
+      expect(getWorldRadioState().playbackStatus).toBe("paused");
+      expect(ctxSuspendSpy).toHaveBeenCalled();
+
+      // Reset spies after suspension to assert zero post-yield AudioContext resumes or starts.
+      ctxResumeSpy.mockClear();
+      sourceStartSpy.mockClear();
+
+      // 4. Late DJ response resolves with valid base64 audio after focus was yielded.
+      resolveDjFetch(
+        new Response(
+          JSON.stringify({
+            audio_base64: btoa("RIFF0000WAVE"),
+            ok: true,
+          }),
+          {
+            headers: { "content-type": "application/json" },
+            status: 200,
+          },
+        ),
+      );
+      await whisperPromise;
+
+      expect(ctxResumeSpy).not.toHaveBeenCalled();
+      expect(sourceStartSpy).not.toHaveBeenCalled();
+      expect(getWorldRadioState().playbackStatus).toBe("paused");
+      expect(getReadAloudSnapshot()).toMatchObject({
+        messageId: "msg-dj-drop-race",
+        status: "playing",
+      });
+
+      // 5. Defense in depth: even calling playVoiceDrop directly on the suspended
+      // real engine refuses to resume AudioContext or start any source node.
+      const directResult = await realEngine.playVoiceDrop(btoa("RIFF0000WAVE"));
+      expect(directResult).toBe(false);
+      expect(ctxResumeSpy).not.toHaveBeenCalled();
+      expect(sourceStartSpy).not.toHaveBeenCalled();
+    } finally {
+      setWorldRadioFetchForTest(null);
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
     }
   });
 });

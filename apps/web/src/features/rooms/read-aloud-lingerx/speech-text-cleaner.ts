@@ -16,6 +16,8 @@ export interface CleanedReadAloudText {
 
 const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const THEMATIC_BREAK = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
+const COMMONMARK_THEMATIC_BREAK = /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const ATX_HEADING_PREFIX = /^#{1,6}(?:[ \t]|$)/;
 const REFERENCE_LINK_DEF = /^\s{0,3}\[[^\]]+\]:\s+\S+/;
 const LIST_MARKER_PREFIX = /^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/;
 const CITATION_MARKER = /\uE200cite\uE202[^\uE200\uE201]*\uE201/gu;
@@ -418,6 +420,25 @@ function isClosingFence(line: string, col: number, fence: OpenFence): boolean {
 }
 
 /**
+ * Returns true if an unmatched line starting at `col` begins a CommonMark
+ * block construct that interrupts an open paragraph (preventing lazy
+ * continuation across unmatched blockquote/list containers).
+ *
+ * Indented code blocks (`indent >= 4`) NEVER interrupt a paragraph.
+ */
+function startsInterruptingBlock(line: string, col: number): boolean {
+  const indent = peekIndent(line, col);
+  if (indent >= 4) return false;
+  const afterIndent = consumeIndent(line, col, indent).rest;
+  if (afterIndent.startsWith(">")) return true;
+  if (matchOpeningFence(line, col) !== null) return true;
+  if (COMMONMARK_THEMATIC_BREAK.test(afterIndent)) return true;
+  if (ATX_HEADING_PREFIX.test(afterIndent)) return true;
+  if (LIST_MARKER_PREFIX.test(afterIndent)) return true;
+  return false;
+}
+
+/**
  * CommonMark block-container stack parser handling arbitrarily nested
  * blockquotes and ordered/unordered lists, first-line >=5-space list-item
  * indented code blocks (`-     echo hidden`), relative continuation indented
@@ -471,7 +492,24 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
       inParagraph = false;
     }
 
-    // 3. Close any unmatched containers.
+    // 3. CommonMark lazy paragraph continuation across unmatched containers:
+    //    when an open paragraph sees a non-interrupting text line (including
+    //    indent >= 4, which cannot interrupt a paragraph), keep the enclosing
+    //    blockquote/list container stack intact so subsequent indented fences
+    //    and post-blank indented code blocks keep their list-relative indent.
+    if (
+      inParagraph &&
+      matched < containers.length &&
+      !startsInterruptingBlock(rest, col)
+    ) {
+      const plain = cleanInlineMarkdown(rest).trim();
+      if (plain) {
+        segments.push({ kind: "text", text: plain });
+      }
+      continue;
+    }
+
+    // 4. Close any unmatched containers.
     let closedList = false;
     if (matched < containers.length) {
       for (let i = matched; i < containers.length; i += 1) {

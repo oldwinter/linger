@@ -181,7 +181,11 @@ let breakCountdownTimer: ReturnType<typeof setTimeout> | null = null;
 let tuneGen = 0;
 let pendingTuneStarts = 0;
 let aiTuneGen = 0;
+let pendingAiTuneCount = 0;
 let aiTuneAbort: AbortController | null = null;
+let voiceDropGen = 0;
+let voiceDropAbort: AbortController | null = null;
+let focusYielded = false;
 let recentStationIds: string[] = [];
 let desktopUnsubscribes: (() => void)[] = [];
 let openStageCommandHandler: ((breakMinutes?: number) => void) | undefined;
@@ -247,6 +251,22 @@ function getEngine(): WorldRadioAudioEngine {
   return audioEngine;
 }
 
+function invalidatePendingAudioWork(options: {
+  readonly yieldFocus: boolean;
+}): void {
+  if (options.yieldFocus) {
+    focusYielded = true;
+  }
+  tuneGen += 1;
+  aiTuneGen += 1;
+  voiceDropGen += 1;
+  aiTuneAbort?.abort();
+  aiTuneAbort = null;
+  voiceDropAbort?.abort();
+  voiceDropAbort = null;
+  audioEngine?.cancelVoiceDrop?.();
+}
+
 function ensureBotFmBridgeRegistered(): void {
   if (botFmBridgeRegistered) return;
   botFmBridgeRegistered = true;
@@ -258,11 +278,19 @@ function ensureBotFmBridgeRegistered(): void {
       const activeOrStarting =
         state.playbackStatus === "playing" ||
         state.playbackStatus === "buffering" ||
-        pendingTuneStarts > 0;
-      // Always invalidate tuneGen so any in-flight async startup (such as
-      // awaiting resolveDaemonBridge() or catalog loading) cannot start audio
-      // after exclusive audio focus was yielded.
-      tuneGen += 1;
+        pendingTuneStarts > 0 ||
+        pendingAiTuneCount > 0 ||
+        state.whisperActive;
+      // Invalidate ALL async audio generations (tuning, AI tuning, and DJ
+      // whispers/voice drops) and mark focus yielded so no late bridge, AI
+      // tune, or DJ callback can resume AudioContext or reclaim focus.
+      invalidatePendingAudioWork({ yieldFocus: true });
+      if (state.aiTuneBusy || state.whisperActive) {
+        setState({
+          ...(state.aiTuneBusy ? { aiTuneBusy: false } : {}),
+          ...(state.whisperActive ? { whisperActive: false } : {}),
+        });
+      }
       if (!activeOrStarting) {
         return false;
       }
@@ -506,7 +534,9 @@ async function maybeFetchWeatherForStation(
 async function handleWorldRadioAgentWhisper(
   signal: BotFmActivitySignal,
 ): Promise<boolean> {
-  if (state.playbackStatus !== "playing" || state.muted) return false;
+  if (focusYielded || state.playbackStatus !== "playing" || state.muted) {
+    return false;
+  }
   const botFm = getBotFmState();
   const isPriority =
     signal.kind === "needs_you" ||
@@ -514,45 +544,84 @@ async function handleWorldRadioAgentWhisper(
     signal.kind === "done";
   if (!isPriority && botFm.djMode !== "all_key_events") return false;
 
+  const myDropGen = ++voiceDropGen;
+  const myTuneGen = tuneGen;
+  voiceDropAbort?.abort();
+  const dropAbort = new AbortController();
+  voiceDropAbort = dropAbort;
+
+  const isDropCurrent = () =>
+    myDropGen === voiceDropGen &&
+    myTuneGen === tuneGen &&
+    !focusYielded &&
+    !dropAbort.signal.aborted &&
+    state.playbackStatus === "playing" &&
+    !state.muted;
+
   const engine = getEngine();
   setState({ whisperActive: true, lastWhisperText: signal.summary });
 
   try {
     let audioBase64: string | undefined;
     const bridge = await resolveDaemonBridge();
+    if (!isDropCurrent()) return false;
     if (bridge && state.daemonHasLocalTts && botFm.djMode !== "off") {
-      const whisper = await requestWorldRadioTtsWhisper(bridge, {
-        text: signal.summary,
-        language: signal.locale ?? getLanguage(),
-        speed: 1.0,
-      });
+      const whisper = await requestWorldRadioTtsWhisper(
+        bridge,
+        {
+          text: signal.summary,
+          language: signal.locale ?? getLanguage(),
+          speed: 1.0,
+        },
+        dropAbort.signal,
+      );
+      if (!isDropCurrent()) return false;
       audioBase64 = whisper?.audio_base64;
     }
 
     if (!audioBase64 && botFm.djMode !== "off") {
-      const dj = await requestBotFmDjWhisper({
-        event_kind: signal.kind,
-        summary: signal.summary,
-        actor_name: signal.actorName,
-        room_name: signal.roomName,
-        locale: signal.locale ?? getLanguage(),
-      });
+      const dj = await requestBotFmDjWhisper(
+        {
+          event_kind: signal.kind,
+          summary: signal.summary,
+          actor_name: signal.actorName,
+          room_name: signal.roomName,
+          locale: signal.locale ?? getLanguage(),
+        },
+        dropAbort.signal,
+      );
+      if (!isDropCurrent()) return false;
       if (!dj?.skipped_reason) {
         audioBase64 = dj?.audio_base64;
       }
     }
 
+    if (!isDropCurrent()) return false;
     if (audioBase64) {
-      await engine.playVoiceDrop(audioBase64, state.duckFactor);
+      return await engine.playVoiceDrop(audioBase64, state.duckFactor);
     } else if (botFm.earconsEnabled) {
       engine.duck(state.duckFactor);
       engine.playCalmChime();
-      await new Promise<void>((resolve) => setTimeout(resolve, 900));
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          dropAbort.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, 900);
+        dropAbort.signal.addEventListener("abort", onAbort, { once: true });
+      });
       engine.unduck();
+      return isDropCurrent();
     }
     return true;
   } finally {
-    setState({ whisperActive: false });
+    if (voiceDropAbort === dropAbort) voiceDropAbort = null;
+    if (myDropGen === voiceDropGen && state.whisperActive) {
+      setState({ whisperActive: false });
+    }
   }
 }
 
@@ -723,6 +792,7 @@ export async function tuneWorldRadioStation(
   },
 ): Promise<boolean> {
   ensureBotFmBridgeRegistered();
+  focusYielded = false;
   claimExclusiveAudioFocusForWorldRadio();
   const myGen = ++tuneGen;
   pendingTuneStarts += 1;
@@ -730,7 +800,7 @@ export async function tuneWorldRadioStation(
   try {
     // Air-gapped / offline graceful switch to local zero-network ambient soundscape.
     const bridge = await resolveDaemonBridge();
-    if (myGen !== tuneGen) return false;
+    if (myGen !== tuneGen || focusYielded) return false;
     if (state.airGapped || isOfflineBrowser()) {
       clearStreamObservers();
       audioEngine?.suspendSync();
@@ -904,11 +974,12 @@ export async function roamNextWorldRadioStation(options?: {
   readonly playStatic?: boolean;
 }): Promise<boolean> {
   ensureBotFmBridgeRegistered();
+  focusYielded = false;
   const myGen = ++tuneGen;
   pendingTuneStarts += 1;
   try {
     await ensureWorldRadioCatalogLoaded();
-    if (myGen !== tuneGen) return false;
+    if (myGen !== tuneGen || focusYielded) return false;
     const pool = filterWorldRadioStations(state);
     if (pool.length === 0) {
       setState({ errorCode: "no_matching_stations" });
@@ -931,11 +1002,12 @@ export async function tuneNearestStationToCoords(
   lon: number,
 ): Promise<boolean> {
   ensureBotFmBridgeRegistered();
+  focusYielded = false;
   const myGen = ++tuneGen;
   pendingTuneStarts += 1;
   try {
     await ensureWorldRadioCatalogLoaded();
-    if (myGen !== tuneGen) return false;
+    if (myGen !== tuneGen || focusYielded) return false;
     const pool = filterWorldRadioStations(state);
     const nearest =
       findNearestStation(pool, lat, lon) ??
@@ -949,14 +1021,21 @@ export async function tuneNearestStationToCoords(
 
 export function pauseWorldRadioSync(): void {
   tuneGen += 1;
+  voiceDropGen += 1;
+  voiceDropAbort?.abort();
+  voiceDropAbort = null;
   clearStreamObservers();
   clearTimers();
+  audioEngine?.cancelVoiceDrop?.();
   audioEngine?.suspendSync();
   notifyWorldRadioPlaybackActive(false, {
     hasSession: state.hasActiveSession,
   });
-  if (state.playbackStatus !== "off") {
-    setState({ playbackStatus: "paused" });
+  if (state.playbackStatus !== "off" || state.whisperActive) {
+    setState({
+      ...(state.playbackStatus !== "off" ? { playbackStatus: "paused" } : {}),
+      ...(state.whisperActive ? { whisperActive: false } : {}),
+    });
   }
   syncMediaSession();
   syncDesktopState();
@@ -989,11 +1068,12 @@ export async function toggleWorldRadioPlayback(): Promise<void> {
       disableBotFm();
       setState({ playbackStatus: "paused" });
     } else {
+      focusYielded = false;
       const myGen = ++tuneGen;
       pendingTuneStarts += 1;
       try {
         await enableBotFm();
-        if (myGen !== tuneGen) return;
+        if (myGen !== tuneGen || focusYielded) return;
         setState({ playbackStatus: "playing", hasActiveSession: true });
       } finally {
         pendingTuneStarts = Math.max(0, pendingTuneStarts - 1);
@@ -1011,11 +1091,12 @@ export async function toggleWorldRadioPlayback(): Promise<void> {
     return;
   }
 
+  focusYielded = false;
   const myGen = ++tuneGen;
   pendingTuneStarts += 1;
   try {
     await ensureWorldRadioCatalogLoaded();
-    if (myGen !== tuneGen) return;
+    if (myGen !== tuneGen || focusYielded) return;
     const target =
       state.currentStation ?? filterWorldRadioStations(state)[0] ?? null;
     if (!target) {
@@ -1041,11 +1122,12 @@ export async function setWorldRadioSourceMode(
   if (mode === "local-ambient") {
     pauseWorldRadioSync();
     if (wasPlaying) {
+      focusYielded = false;
       const myGen = ++tuneGen;
       pendingTuneStarts += 1;
       try {
         await enableBotFm();
-        if (myGen !== tuneGen) return;
+        if (myGen !== tuneGen || focusYielded) return;
         setState({ playbackStatus: "playing", hasActiveSession: true });
       } finally {
         pendingTuneStarts = Math.max(0, pendingTuneStarts - 1);
@@ -1054,11 +1136,12 @@ export async function setWorldRadioSourceMode(
   } else {
     if (getBotFmState().enabled) disableBotFm();
     if (wasPlaying) {
+      focusYielded = false;
       const myGen = ++tuneGen;
       pendingTuneStarts += 1;
       try {
         await ensureWorldRadioCatalogLoaded();
-        if (myGen !== tuneGen) return;
+        if (myGen !== tuneGen || focusYielded) return;
         const target =
           state.currentStation ?? filterWorldRadioStations(state)[0] ?? null;
         if (target) {
@@ -1206,22 +1289,31 @@ export function importWorldRadioPlaylistText(rawText: string): number {
 export async function applyWorldRadioAiTunePrompt(
   prompt: string,
 ): Promise<boolean> {
+  ensureBotFmBridgeRegistered();
   if (state.aiTuneBusy) return false;
   const trimmed = prompt.trim();
   if (!trimmed) {
     clearWorldRadioAiTune();
     return false;
   }
+  focusYielded = false;
   const myGen = ++aiTuneGen;
+  const myTuneGen = tuneGen;
+  pendingAiTuneCount += 1;
   aiTuneAbort?.abort();
   const controller = new AbortController();
   aiTuneAbort = controller;
   setState({ aiTunePrompt: trimmed, aiTuneBusy: true });
-  await ensureWorldRadioCatalogLoaded();
-  if (myGen !== aiTuneGen) return false;
+  const isStillCurrent = () =>
+    myGen === aiTuneGen &&
+    myTuneGen === tuneGen &&
+    !focusYielded &&
+    !controller.signal.aborted;
   try {
+    await ensureWorldRadioCatalogLoaded();
+    if (!isStillCurrent()) return false;
     const bridge = await resolveDaemonBridge();
-    if (myGen !== aiTuneGen) return false;
+    if (!isStillCurrent()) return false;
     const result = await runAiTuneQuery(
       bridge,
       trimmed,
@@ -1230,7 +1322,7 @@ export async function applyWorldRadioAiTunePrompt(
       controller.signal,
       getLanguage(),
     );
-    if (myGen !== aiTuneGen) return false;
+    if (!isStillCurrent()) return false;
     const filterIsEmpty = isAiTuneFilterEmpty(result.filter);
     const matched = filterWorldRadioStations({
       ...state,
@@ -1258,12 +1350,17 @@ export async function applyWorldRadioAiTunePrompt(
     const pickPool =
       cityOrNamePreferred.length > 0 ? cityOrNamePreferred : matched;
     const pick = pickNextStationFromPool(pickPool, new Set()) ?? pickPool[0]!;
+    if (!isStillCurrent()) return false;
     return await tuneWorldRadioStation(pick, { playStatic: true });
   } catch {
     if (myGen === aiTuneGen) setState({ aiTuneBusy: false });
     return false;
   } finally {
+    pendingAiTuneCount = Math.max(0, pendingAiTuneCount - 1);
     if (aiTuneAbort === controller) aiTuneAbort = null;
+    if (myGen === aiTuneGen && state.aiTuneBusy) {
+      setState({ aiTuneBusy: false });
+    }
   }
 }
 
@@ -1495,11 +1592,10 @@ export function readWorldRadioBufferFillRatio(): number {
 }
 
 export function resetWorldRadioSession(): void {
-  tuneGen += 1;
+  invalidatePendingAudioWork({ yieldFocus: false });
+  focusYielded = false;
   pendingTuneStarts = 0;
-  aiTuneGen += 1;
-  aiTuneAbort?.abort();
-  aiTuneAbort = null;
+  pendingAiTuneCount = 0;
   clearStreamObservers();
   clearTimers();
   detachDeviceChangeListener();

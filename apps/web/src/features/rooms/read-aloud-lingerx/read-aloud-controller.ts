@@ -781,9 +781,28 @@ export async function runReadAloudSession(
 
     // Wait until any competing audio producer (e.g. Voice Mode dictation muting
     // its physical microphone) has confirmed exclusive audio readiness before
-    // claiming speechSynthesis or producing sound.
-    await waitForReadAloudExclusiveAudioReady(token, signal);
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
+    // claiming speechSynthesis or producing sound. Fail closed if hardware mute
+    // fails so speech never plays into a live microphone.
+    const exclusiveReady = await waitForReadAloudExclusiveAudioReady(
+      token,
+      signal,
+    );
+    if (
+      exclusiveReady === "aborted" ||
+      signal.aborted ||
+      !isReadAloudTokenCurrent(token)
+    ) {
+      return;
+    }
+    if (exclusiveReady === "failed") {
+      disposeOwnResources({ allowSystemCancel: false });
+      finishReadAloudSession(token);
+      showToast({
+        message: translate(m.playbackFailedToast),
+        tone: "neutral",
+      });
+      return;
+    }
 
     // Clear any stale non-read-aloud browser speech only once we are confirmed
     // current and ready to claim system speech with a verified local voice.
@@ -1073,6 +1092,30 @@ export async function runReadAloudSession(
         return;
       }
 
+      // Ensure competing Voice Mode dictation microphone mute is confirmed
+      // before starting local audio playback or prefetching further chunks.
+      // Fail closed (never fall back to system speech) if hardware mute fails.
+      const exclusiveReady = await waitForReadAloudExclusiveAudioReady(
+        token,
+        signal,
+      );
+      if (
+        exclusiveReady === "aborted" ||
+        signal.aborted ||
+        !isReadAloudTokenCurrent(token)
+      ) {
+        return;
+      }
+      if (exclusiveReady === "failed") {
+        disposeOwnResources({ allowSystemCancel: false });
+        finishReadAloudSession(token);
+        showToast({
+          message: translate(m.playbackFailedToast),
+          tone: "neutral",
+        });
+        return;
+      }
+
       // Only prefetch the next chunk when still online; if the remote browser
       // dropped offline mid-playback, skip future POSTs and finish playing the
       // already-downloaded chunk before handing off remaining text offline.
@@ -1090,11 +1133,6 @@ export async function runReadAloudSession(
         await waitWhilePaused();
         if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
       }
-
-      // Ensure competing Voice Mode dictation microphone mute is confirmed
-      // before starting local audio playback.
-      await waitForReadAloudExclusiveAudioReady(token, signal);
-      if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
 
       updateReadAloudSession(token, {
         chunkIndex: i,
