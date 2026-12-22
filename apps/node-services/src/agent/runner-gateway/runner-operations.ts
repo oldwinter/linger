@@ -600,7 +600,9 @@ export class RunnerOperations {
             // from runner.hello until runner.welcome confirms dsh_runtime, and
             // replays retained DSH events (including offline completions) before
             // its post-welcome diagnostics sync barrier. Defer host_restart
-            // classification and reconnectCommands until that sync (or timeout).
+            // classification and reconnectCommands until that barrier arrives
+            // (if waiting times out, the connection disconnects cleanly so
+            // retained events stay queued for replay).
             (connection.deferredDshReconcileOperations ??= new Set()).add(
               operation.start.operation_id,
             );
@@ -690,8 +692,10 @@ export class RunnerOperations {
   }
 
   /**
-   * Reconciles DSH Operations deferred during initial `runner.hello` until the
-   * post-welcome `dsh_runtime` diagnostics sync frame (or its timeout).
+   * Reconciles DSH Operations deferred during initial `runner.hello` once the
+   * explicit post-welcome `dsh_runtime` diagnostics sync barrier arrives (on
+   * timeout, the connection disconnects cleanly without retiring deferred
+   * operations so retained Daemon events remain queued for replay).
    */
   async completeDeferredDshReconciliation(
     connection: ConnectedRunner,

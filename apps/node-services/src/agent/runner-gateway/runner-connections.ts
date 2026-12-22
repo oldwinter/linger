@@ -894,6 +894,15 @@ export class RunnerConnections {
         if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
           this.notifyLocalComputerReady(connection.runnerId);
         }
+        if (connection.postWelcomeDshSyncTimer) {
+          // Cancel the barrier timeout synchronously once a valid post-welcome
+          // diagnostics frame has been validated and merged, before the first
+          // await (touch), so a slow TeamHub write cannot spuriously trigger a
+          // 1012 disconnect while awaitingPostWelcomeDshSync stays set until
+          // refreshComputerPlacements finishes deferred reconciliation.
+          clearTimeout(connection.postWelcomeDshSyncTimer);
+          delete connection.postWelcomeDshSyncTimer;
+        }
         await this.context.computerRegistry?.touch(connection.runnerId, {
           status: "online",
           // The Gateway's clock, as for heartbeats: TeamHub ignores a write
@@ -941,10 +950,6 @@ export class RunnerConnections {
           );
         if (connection.awaitingPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = false;
-          if (connection.postWelcomeDshSyncTimer) {
-            clearTimeout(connection.postWelcomeDshSyncTimer);
-            delete connection.postWelcomeDshSyncTimer;
-          }
           await this.owners
             .operations()
             .completeDeferredDshReconciliation(
