@@ -59,6 +59,32 @@ import {
   ResetDefaultsActionButton,
 } from "./reset-defaults-action";
 
+async function openInlineQuantOptions(
+  select: HTMLElement,
+): Promise<HTMLElement[]> {
+  if (select.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(select);
+  }
+  const listbox = await screen.findByRole("listbox");
+  return within(listbox).getAllByRole("option");
+}
+
+async function chooseInlineQuantOption(
+  select: HTMLElement,
+  pattern: RegExp,
+): Promise<void> {
+  const options = await openInlineQuantOptions(select);
+  const target = options.find((option) =>
+    pattern.test(option.textContent ?? ""),
+  );
+  if (!target) {
+    throw new Error(
+      `Inline quant option matching ${pattern} not found in: ${options.map((o) => o.textContent).join(" | ")}`,
+    );
+  }
+  fireEvent.click(target);
+}
+
 const tenantId = "tenant-northstar";
 const viewPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models";
@@ -517,9 +543,17 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       );
       const select = screen.getByLabelText("Choose version for Qwen3 14B");
       expect(select.textContent ?? "").toContain("Balanced");
-      expect(select.textContent ?? "").toContain("Light");
       expect(select.textContent ?? "").toContain("Fits");
-      expect(select.textContent ?? "").not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+      const simpleOptions = await openInlineQuantOptions(select);
+      const simpleOptionsText = simpleOptions
+        .map((option) => option.textContent ?? "")
+        .join(" | ");
+      expect(simpleOptionsText).toContain("Balanced");
+      expect(simpleOptionsText).toContain("Light");
+      expect(simpleOptionsText).toContain("Fits");
+      expect(simpleOptionsText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+      // Close popup before rendering next Select.
+      fireEvent.click(select);
 
       // Expert mode multi-engine options surface engine disambiguator + fit status.
       const multiEngineView = labView({
@@ -553,7 +587,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         ],
       });
       const dualEntries = modelEntries(multiEngineView);
-      const expertSelectRender = render(
+      render(
         <InlineQuantSelector
           modelName="Dual Eng"
           onSelectVariant={() => {}}
@@ -562,10 +596,17 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           view={multiEngineView}
         />,
       );
-      const expertText = expertSelectRender.container.textContent ?? "";
+      const expertSelect = screen.getByLabelText(
+        "Select quantization variant for Dual Eng",
+      );
+      const expertOptions = await openInlineQuantOptions(expertSelect);
+      const expertText = expertOptions
+        .map((option) => option.textContent ?? "")
+        .join(" | ");
       expect(expertText).toContain("oMLX");
       expect(expertText).toContain("Fits");
       expect(expertText).toContain("Tight");
+      fireEvent.click(expertSelect);
 
       // Verify Simple Mode messages in both en and zh-CN against FORBIDDEN_SIMPLE_JARGON_RE.
       const simpleKeys = [
@@ -734,7 +775,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       const select = await screen.findByLabelText(
         "Select quantization variant for Qwen3 14B",
       );
-      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q4_K_M");
       expect(
         screen.queryByLabelText(
           "Select quantization variant for Huge Vision 72B",
@@ -742,8 +783,8 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       ).toBeNull();
 
       // User selects unfit Q8_0 BEFORE enabling Fits my computer.
-      fireEvent.change(select, { target: { value: "qwen3-14b:Q8_0" } });
-      expect(select).toHaveValue("qwen3-14b:Q8_0");
+      await chooseInlineQuantOption(select, /Q8_0/u);
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q8_0");
 
       // Turn ON Fits my computer: Q8_0 is immediately pruned from options and active selection falls back to fitting Q4_K_M!
       const fitsChip = screen.getByRole("button", {
@@ -752,16 +793,17 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       fireEvent.click(fitsChip);
       expect(fitsChip).toHaveAttribute("aria-pressed", "true");
       expect(screen.queryByText("Huge Vision 72B")).toBeNull();
-      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
-      const optionValues = Array.from(
-        select.querySelectorAll("option"),
-        (option) => option.value,
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q4_K_M");
+      const optionTexts = (await openInlineQuantOptions(select)).map(
+        (option) => option.textContent ?? "",
       );
-      expect(optionValues).toEqual(["qwen3-14b:Q4_K_M", "qwen3-14b:IQ3_S"]);
-      expect(optionValues).not.toContain("qwen3-14b:Q8_0");
+      expect(optionTexts).toHaveLength(2);
+      expect(optionTexts.join(" | ")).toContain("Q4_K_M");
+      expect(optionTexts.join(" | ")).toContain("IQ3_S");
+      expect(optionTexts.join(" | ")).not.toContain("Q8_0");
 
       // Switch to fitting IQ3_S and download -> must dispatch IQ3_S, never Q8_0.
-      fireEvent.change(select, { target: { value: "qwen3-14b:IQ3_S" } });
+      await chooseInlineQuantOption(select, /IQ3_S/u);
       const row = select.closest("article")!;
       fireEvent.click(within(row).getByRole("button", { name: /Download/u }));
 
@@ -1384,8 +1426,8 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       const select = await screen.findByLabelText(
         "Select quantization variant for Qwen3 14B",
       );
-      fireEvent.change(select, { target: { value: "qwen3-14b:Q5_K_M" } });
-      expect(select).toHaveValue("qwen3-14b:Q5_K_M");
+      await chooseInlineQuantOption(select, /Q5_K_M/u);
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q5_K_M");
 
       // Snapshot v2 drops Q5_K_M -> selection immediately pruned from state.
       queryClient.setQueryData(
@@ -1393,7 +1435,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         labView({ models: [q4, q3], observed_at: "2026-12-22T01:05:00Z" }),
       );
       await waitFor(() => {
-        expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+        expect(select).toHaveAttribute("value", "qwen3-14b:Q4_K_M");
       });
 
       // Snapshot v3 re-adds Q5_K_M -> expired selection MUST NOT resurrect!
@@ -1401,12 +1443,13 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         localModelsQueryKey(tenantId, viewV1.computer.computer_id),
         labView({ models: [q4, q5, q3], observed_at: "2026-12-22T01:10:00Z" }),
       );
-      await waitFor(() => {
-        expect(
-          Array.from(select.querySelectorAll("option"), (o) => o.value),
-        ).toContain("qwen3-14b:Q5_K_M");
+      await waitFor(async () => {
+        const opts = await openInlineQuantOptions(select);
+        expect(opts.map((o) => o.textContent ?? "").join(" | ")).toContain(
+          "Q5_K_M",
+        );
       });
-      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q4_K_M");
     });
 
     it("intercepts failed unfit Q8 reload/retry/force actions when Fits my computer is active", async () => {
@@ -1785,7 +1828,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       const select = screen.getByLabelText(
         "Select quantization variant for Qwen3 14B",
       );
-      fireEvent.change(select, { target: { value: "qwen3-14b:Q8_0" } });
+      await chooseInlineQuantOption(select, /Q8_0/u);
       const row = select.closest("article")!;
       fireEvent.click(within(row).getByRole("button", { name: /Start/u }));
 
@@ -1925,7 +1968,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       const select = screen.getByLabelText(
         "Select quantization variant for Qwen3 14B",
       );
-      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q4_K_M");
       expect(
         document.querySelector('[data-variant-row="qwen3-14b:Q4_K_M"]'),
       ).toHaveAttribute("data-variant-selected", "true");
@@ -1936,13 +1979,13 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           '[data-variant-select-button="qwen3-14b:Q5_K_M"]',
         )!,
       );
-      expect(select).toHaveValue("qwen3-14b:Q5_K_M");
+      expect(select).toHaveAttribute("value", "qwen3-14b:Q5_K_M");
       expect(
         document.querySelector('[data-variant-row="qwen3-14b:Q5_K_M"]'),
       ).toHaveAttribute("data-variant-selected", "true");
 
       // Switch inline dropdown to IQ3_S -> updates VariantComparisonTable highlight!
-      fireEvent.change(select, { target: { value: "qwen3-14b:IQ3_S" } });
+      await chooseInlineQuantOption(select, /IQ3_S/u);
       expect(
         document.querySelector('[data-variant-row="qwen3-14b:IQ3_S"]'),
       ).toHaveAttribute("data-variant-selected", "true");

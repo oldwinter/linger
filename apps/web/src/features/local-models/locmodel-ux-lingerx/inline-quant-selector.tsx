@@ -1,7 +1,4 @@
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
-import type { MouseEvent } from "react";
-
-import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -46,10 +43,6 @@ export type QuantTier =
   | "balanced"
   | "high_quality"
   | "near_lossless";
-
-function stopPropagation(event: MouseEvent) {
-  event.stopPropagation();
-}
 
 /**
  * Resolves a human-friendly quality tier from structured quantization metadata
@@ -186,39 +179,34 @@ export function InlineQuantSelector({
   const showEngine = !isSimpleMode && distinctEngines.size > 1;
 
   return (
-    <div className="relative inline-flex max-w-full min-w-0 shrink items-center">
-      <select
+    <div
+      className="relative inline-flex max-w-full min-w-0 shrink items-center"
+      data-inline-quant-select=""
+    >
+      <Select
+        align="right"
         aria-label={t(
           isSimpleMode ? ux.inlineQuantAriaSimple : ux.inlineQuantAria,
           { name: modelName },
         )}
         className={cn(
-          "h-7 max-w-[min(15rem,calc(100vw-11.5rem))] appearance-none truncate rounded-lg border border-border/80 bg-muted/40 pl-2 pr-6 text-[11px] font-medium tabular-nums text-foreground transition-colors duration-150",
-          !isSimpleMode && "font-mono",
-          "hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-55 motion-reduce:transition-none",
+          "h-7 max-w-[min(15rem,calc(100vw-11.5rem))] border border-border/80 bg-muted/40 pl-2 pr-2 text-[11px] font-medium tabular-nums text-foreground hover:border-border-hover hover:bg-muted/70",
+          isSimpleMode ? "font-sans" : "font-mono",
         )}
-        data-inline-quant-select=""
         disabled={disabled}
-        onChange={(event) => onSelectVariant(event.target.value)}
-        onClick={stopPropagation}
-        onMouseDown={stopPropagation}
+        onValueChange={onSelectVariant}
         value={selectedId}
+        variant="subtle"
       >
         {variants.map((variant) => (
-          <option key={variant.model.id} value={variant.model.id}>
+          <SelectItem key={variant.model.id} value={variant.model.id}>
             {formatInlineQuantOptionLabel(variant, isSimpleMode, t, {
               showEngine,
               view,
             })}
-          </option>
+          </SelectItem>
         ))}
-      </select>
-      <Icon
-        aria-hidden
-        className="pointer-events-none absolute right-1.5 text-muted-foreground"
-        icon={ArrowDown01Icon}
-        size={12}
-      />
+      </Select>
     </div>
   );
 }

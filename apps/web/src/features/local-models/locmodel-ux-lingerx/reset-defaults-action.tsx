@@ -172,7 +172,7 @@ export function ResetDefaultsActionButton({
     <Button
       className={className}
       data-reset-defaults-button=""
-      data-voice-risk="never"
+      data-voice-risk="confirm"
       disabled={disabled || mutation.isPending}
       loading={mutation.isPending}
       onClick={() => mutation.mutate()}

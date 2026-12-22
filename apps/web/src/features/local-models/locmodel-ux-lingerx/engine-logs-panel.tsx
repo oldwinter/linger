@@ -277,6 +277,7 @@ export function EngineLogsPanel({
           <Button
             aria-label={t(ux.logsCloseButton)}
             data-engine-logs-close=""
+            data-voice-close=""
             onClick={onClose}
             size="compactIcon"
             title={t(ux.logsCloseButton)}
