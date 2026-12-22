@@ -3,11 +3,12 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { createRef } from "react";
+import { createRef, type ReactNode } from "react";
 import {
   createMemoryRouter,
   Link,
@@ -16,14 +17,23 @@ import {
 } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { useRoomChatNavigation } from "@/features/rooms/chat/use-room-chat-navigation";
 import { DocumentVersionPreview } from "@/features/rooms/documents/document-version-preview";
+import { UnifiedDocumentBody } from "@/features/rooms/documents/unified-document-body";
+import type { UnifiedDocumentPageModel } from "@/features/rooms/documents/use-unified-document-page-model";
 import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
 import { ArtifactPreviewSurface } from "@/features/rooms/files/artifact-preview-surface";
+import {
+  RoomChromeProvider,
+  type RoomOutletContext,
+} from "@/features/rooms/room-connectivity";
+import { documentQueryKey } from "@/features/rooms/room-queries";
 import { ConnectedFilePanelTab } from "@/features/rooms/task-sidebar/adapters/file-panel-tab";
 import { openPanelTab } from "@/features/rooms/task-sidebar/panel-tab-store";
 import { selectMountedTaskTabs } from "@/features/rooms/task-sidebar/task-keep-alive";
 import { TaskSidebar } from "@/features/rooms/task-sidebar/task-sidebar";
 import { digestBlobSha256 } from "@/features/teamhub/sha256-digest";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubDocument,
@@ -35,7 +45,10 @@ import {
   seedRoomUpload,
 } from "@/test/document-scenarios";
 
-import { markdownDirtyGuardRegistry } from "../dirty-guard-registry";
+import {
+  markdownDirtyGuardRegistry,
+  PanelTabGuardProvider,
+} from "../dirty-guard-registry";
 import {
   MarkdownPreviewEditor,
   type MarkdownEditorLeaveGuard,
@@ -897,5 +910,983 @@ describe("Codex Round 1 regressions (P1-1 through P1-12 and P2-1, P2-2)", () => 
       await Promise.resolve();
     });
     expect(proceed).not.toHaveBeenCalled();
+  });
+});
+
+describe("Codex Round 2 regressions (all 11 P1 + 4 P2 findings)", () => {
+  it("P1-1a: consecutive A -> B -> C router navigation still prompts on B -> C after discarding A", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/doc-a",
+          element: (
+            <div>
+              <Link data-testid="nav-to-b" to="/doc-b">
+                Go B
+              </Link>
+              <MarkdownPreviewEditor
+                ariaLabel="a.md"
+                initialMarkdown={"- [ ] Task A"}
+                onSave={async () => undefined}
+                resetKey="route-doc-a"
+              />
+            </div>
+          ),
+        },
+        {
+          path: "/doc-b",
+          element: (
+            <div>
+              <Link data-testid="nav-to-c" to="/doc-c">
+                Go C
+              </Link>
+              <MarkdownPreviewEditor
+                ariaLabel="b.md"
+                initialMarkdown={"- [ ] Task B"}
+                onSave={async () => undefined}
+                resetKey="route-doc-b"
+              />
+            </div>
+          ),
+        },
+        {
+          path: "/doc-c",
+          element: <div data-testid="arrived-c">Arrived C</div>,
+        },
+      ],
+      { initialEntries: ["/doc-a"] },
+    );
+
+    render(<RouterProvider router={router} />);
+
+    // Edit A -> navigate to B -> confirm Discard -> lands on B.
+    fireEvent.click(screen.getByTestId("md-task-checkbox"));
+    fireEvent.click(screen.getByTestId("nav-to-b"));
+    const dialogA = await screen.findByRole("dialog");
+    fireEvent.click(within(dialogA).getByTestId("md-unsaved-discard"));
+    expect(await screen.findByTestId("nav-to-c")).toBeVisible();
+
+    // Edit B -> navigate to C -> MUST STILL BLOCK and prompt (no leaked bypass flag).
+    fireEvent.click(screen.getByTestId("md-task-checkbox"));
+    fireEvent.click(screen.getByTestId("nav-to-c"));
+    const dialogB = await screen.findByRole("dialog");
+    expect(dialogB).toBeVisible();
+    expect(screen.queryByTestId("arrived-c")).toBeNull();
+
+    // Discarding B now allows reaching C.
+    fireEvent.click(within(dialogB).getByTestId("md-unsaved-discard"));
+    expect(await screen.findByTestId("arrived-c")).toBeVisible();
+  });
+
+  it("P1-1b: reopening the same dirty document from chat card or file list preserves tab open mode and cached query", async () => {
+    const runtime = createDocumentTestRuntime();
+    const doc = await seedRoomUpload(
+      runtime,
+      "reopen-dirty-doc",
+      {
+        file: new File(["# Shared Doc\n\nInitial"], "shared.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+
+    const scope = {
+      accountId: "acc-r2",
+      roomId: "room-r2",
+      tenantId: doc.tenant_id,
+      temporary: {},
+    };
+    const openedFromChat = openPanelTab(scope, {
+      documentId: doc.id,
+      kind: "file",
+      previewCurrentVersion: true,
+      title: doc.title,
+    });
+    const tabId = `file:${doc.id}`;
+    expect(openedFromChat.tabs[tabId]?.previewCurrentVersion).toBe(true);
+
+    // Mark the tab dirty in the unified registry (as mounted MarkdownPreviewEditor does).
+    const unregister = markdownDirtyGuardRegistry.register({
+      id: "dirty-reopen-editor",
+      documentId: doc.id,
+      tabId,
+      isDirty: () => true,
+      requestLeave: () => undefined,
+    });
+    try {
+      // 1. Reopening from file list (no previewCurrentVersion) must NOT flip mount mode.
+      const reopenedFromList = openPanelTab(scope, {
+        documentId: doc.id,
+        kind: "file",
+        title: doc.title,
+      });
+      expect(reopenedFromList.tabs[tabId]?.previewCurrentVersion).toBe(true);
+
+      // 2. Reopening from chat card must NOT remove the cached React Query detail.
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(documentQueryKey(doc.tenant_id, doc.id), doc);
+      const removeQueriesSpy = vi.spyOn(queryClient, "removeQueries");
+      const openTabMock = vi.fn();
+      const chromeValue = {
+        openPanelTab: openTabMock,
+      } as unknown as RoomOutletContext;
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <RoomChromeProvider value={chromeValue}>
+              {children}
+            </RoomChromeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      );
+
+      const { result } = renderHook(
+        () => useRoomChatNavigation(runtime.client, doc.tenant_id, "room-r2"),
+        { wrapper },
+      );
+
+      await act(async () => {
+        await result.current.openMessageFile({
+          type: "file",
+          document_id: doc.id,
+          document_version_id: doc.current_version!.id,
+          filename: doc.title,
+          content: doc.title,
+        });
+      });
+
+      expect(removeQueriesSpy).not.toHaveBeenCalled();
+      expect(
+        queryClient.getQueryData(documentQueryKey(doc.tenant_id, doc.id)),
+      ).toEqual(doc);
+      expect(openTabMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          documentId: doc.id,
+          kind: "file",
+        }),
+      );
+    } finally {
+      unregister();
+    }
+  });
+
+  it("P1-1/9: unblurred property key rename and pending tag draft count as dirty, guard leaving, block clean sync overwrite, and reset on discard", async () => {
+    const onDirtyChange = vi.fn();
+    const leaveGuardRef = createRef<MarkdownEditorLeaveGuard | null>();
+    const initial = "---\nauthor: Alice\ntags:\n  - alpha\n---\n\nBody text";
+
+    const view = render(
+      <PanelTabGuardProvider value="file:doc-pending-prop">
+        <MarkdownPreviewEditor
+          ariaLabel="pending.md"
+          documentId="doc-pending-prop"
+          initialMarkdown={initial}
+          leaveGuardRef={leaveGuardRef}
+          onDirtyChange={onDirtyChange}
+          onSave={async () => undefined}
+          resetKey="doc-pending-prop"
+        />
+      </PanelTabGuardProvider>,
+    );
+
+    expect(screen.queryByTestId("md-editor-unsaved")).toBeNull();
+
+    // Type an unblurred tag draft -> must immediately mark dirty & guard leave.
+    const tagInput = screen.getByTestId("md-prop-tag-input-tags");
+    fireEvent.change(tagInput, { target: { value: "unblurred-tag" } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(markdownDirtyGuardRegistry.isTabDirty("file:doc-pending-prop")).toBe(
+      true,
+    );
+    expect(leaveGuardRef.current?.hasUnsavedChanges()).toBe(true);
+
+    // External initialMarkdown prop refresh must NOT silently clobber while pending.
+    view.rerender(
+      <PanelTabGuardProvider value="file:doc-pending-prop">
+        <MarkdownPreviewEditor
+          ariaLabel="pending.md"
+          documentId="doc-pending-prop"
+          initialMarkdown={
+            "---\nauthor: Remote\ntags:\n  - alpha\n---\n\nRemote"
+          }
+          leaveGuardRef={leaveGuardRef}
+          onDirtyChange={onDirtyChange}
+          onSave={async () => undefined}
+          resetKey="doc-pending-prop"
+        />
+      </PanelTabGuardProvider>,
+    );
+    expect(screen.getByTestId("md-prop-tag-input-tags")).toHaveValue(
+      "unblurred-tag",
+    );
+    expect(screen.getByTestId("md-prop-text-author")).toHaveValue("Alice");
+
+    // Requesting leave while unblurred tag input is present must open the dialog.
+    const proceed = vi.fn();
+    act(() => {
+      leaveGuardRef.current?.requestLeave(proceed);
+    });
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByTestId("md-unsaved-continue"));
+    expect(proceed).not.toHaveBeenCalled();
+
+    // Clicking Discard clears the unblurred tag input and dirty state.
+    fireEvent.click(screen.getByTestId("md-editor-discard"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("md-editor-unsaved")).toBeNull();
+    });
+    expect(screen.getByTestId("md-prop-tag-input-tags")).toHaveValue("");
+
+    // Now test unblurred key rename alone also counts as dirty.
+    const keyInput = screen.getByTestId("md-prop-key-author");
+    fireEvent.change(keyInput, { target: { value: "maintainer" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+    });
+    expect(leaveGuardRef.current?.hasUnsavedChanges()).toBe(true);
+  });
+
+  it("P1-2a & P2-4: clean-started background refresh failure after user starts typing preserves dirty draft with localized inline error banner across all hosts", async () => {
+    // 1. DocumentVersionPreview: v1 loads -> v2 fetch starts while clean -> user types -> v2 fails with raw English error.
+    const runtime = createDocumentTestRuntime();
+    const docV1 = await seedRoomUpload(
+      runtime,
+      "dirty-fail-doc",
+      {
+        file: new File(["# Title\n\nOriginal"], "notes.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const v2 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-dirty-fail-2",
+      2,
+      "# Title\n\nRemote v2",
+    );
+    const docV2: TeamHubDocument = { ...docV1, current_version: v2 };
+
+    let rejectV2!: (error: Error) => void;
+    const downloadSpy = vi.spyOn(runtime.client, "downloadDocumentVersion");
+    const docView = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview client={runtime.client} document={docV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    // Next download (for v2) hangs while user starts typing.
+    downloadSpy.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectV2 = reject;
+        }),
+    );
+
+    docView.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview client={runtime.client} document={docV2} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+
+    // User edits while v2 fetch is in flight -> now dirty!
+    await waitFor(() => expect(rejectV2).toBeTypeOf("function"));
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Draft typed during v2 fetch" },
+    });
+    expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+
+    // v2 fetch fails with raw JS exception -> editor MUST stay mounted with draft & localized banner!
+    await act(async () => {
+      rejectV2(new Error("ECONNRESET raw socket error"));
+      await Promise.resolve();
+    });
+
+    const refreshBanner = await screen.findByTestId("md-preview-refresh-error");
+    expect(refreshBanner).toBeVisible();
+    expect(refreshBanner).not.toHaveTextContent("ECONNRESET");
+    expect(screen.getByTestId("md-preview-editor")).toBeVisible();
+    expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+      "Draft typed during v2 fetch",
+    );
+    docView.unmount();
+
+    // 2. ArtifactPreviewSurface: same clean-started fetch failure after user starts typing.
+    const surfaceDocV1 = await seedRoomUpload(
+      runtime,
+      "dirty-fail-surface",
+      {
+        file: new File(["# Surface\n\nStart"], "surface.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const sv2 = await seedNextMarkdownVersion(
+      runtime,
+      surfaceDocV1,
+      "ver-surface-fail-2",
+      2,
+      "# Surface\n\nRemote v2",
+    );
+    const surfaceDocV2: TeamHubDocument = {
+      ...surfaceDocV1,
+      current_version: sv2,
+    };
+    let rejectSurfaceV2!: (error: Error) => void;
+
+    const surfaceView = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface document={surfaceDocV1} node={surfaceDocV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    downloadSpy.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSurfaceV2 = reject;
+        }),
+    );
+
+    surfaceView.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface document={surfaceDocV2} node={surfaceDocV2} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(rejectSurfaceV2).toBeTypeOf("function"));
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Surface draft kept safe" },
+    });
+
+    await act(async () => {
+      rejectSurfaceV2(new Error("socket hang up"));
+      await Promise.resolve();
+    });
+
+    const surfaceBanner = await screen.findByTestId("md-preview-refresh-error");
+    expect(surfaceBanner).toBeVisible();
+    expect(surfaceBanner).not.toHaveTextContent("socket hang up");
+    expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+      "Surface draft kept safe",
+    );
+    surfaceView.unmount();
+
+    // 3. ConnectedFilePanelTab: query error while editor is dirty keeps FilePanelTab mounted with draft.
+    const tabDoc = await seedRoomUpload(
+      runtime,
+      "dirty-panel-tab-err",
+      {
+        file: new File(["# Panel Tab\n\nBody"], "panel.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const panelTabId = `file:${tabDoc.id}`;
+    const panelView = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <PanelTabGuardProvider value={panelTabId}>
+              <ConnectedFilePanelTab
+                documentId={tabDoc.id}
+                previewCurrentVersion
+                tenantId={tabDoc.tenant_id}
+              />
+            </PanelTabGuardProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Panel draft survives refetch error" },
+    });
+    expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+
+    // Force the next document GET to fail and refetch.
+    runtime.server.on("GET", "/v0/documents/{documentId}", () => {
+      throw new Error("gateway timeout");
+    });
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: documentQueryKey(tabDoc.tenant_id, tabDoc.id),
+      });
+    });
+
+    expect(
+      await screen.findByTestId("file-panel-dirty-error-banner"),
+    ).toBeVisible();
+    expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+      "Panel draft survives refetch error",
+    );
+    panelView.unmount();
+
+    // 4. UnifiedDocumentBody: model.error while dirty keeps DocumentVersionPreview mounted with inline banner.
+    const unifiedDoc = await seedRoomUpload(
+      runtime,
+      "dirty-unified-body-err",
+      {
+        file: new File(["# Unified\n\nKeep me"], "unified.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const makeModel = (error: string | null): UnifiedDocumentPageModel =>
+      ({
+        actor: undefined,
+        canRetryLoad: true,
+        client: runtime.client,
+        currentVersion: unifiedDoc.current_version,
+        document: error ? undefined : unifiedDoc,
+        documentActionError: null,
+        documentId: unifiedDoc.id,
+        error,
+        exportError: null,
+        retryLoad: vi.fn(),
+        session: null,
+        tenantId: unifiedDoc.tenant_id,
+      }) as unknown as UnifiedDocumentPageModel;
+
+    const wikiLinks = {
+      error: null,
+      openLink: vi.fn(),
+      pending: false,
+    } as unknown as Parameters<typeof UnifiedDocumentBody>[0]["wikiLinks"];
+    const contentRef = createRef<HTMLDivElement | null>();
+
+    const unifiedView = render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={unifiedDoc.title}
+              model={makeModel(null)}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Unified draft intact" },
+    });
+    expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+
+    // Trigger model.error even with model.document becoming undefined.
+    unifiedView.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={unifiedDoc.title}
+              model={makeModel("Temporary load error")}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByTestId("unified-document-dirty-error-banner"),
+    ).toBeVisible();
+    expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+      "Unified draft intact",
+    );
+    unifiedView.unmount();
+
+    // 5. P2-4: clean preview load failure does not leak raw low-level English exception strings.
+    const cleanErrDoc = await seedRoomUpload(
+      runtime,
+      "clean-localized-error",
+      {
+        file: new File(["# Clean"], "clean.md", { type: "text/markdown" }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    downloadSpy.mockRejectedValueOnce(new Error("ECONNRESET raw socket error"));
+    const cleanErrView = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={cleanErrDoc}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).not.toHaveTextContent("ECONNRESET");
+    expect(alert).toHaveTextContent("Document preview could not be loaded.");
+    cleanErrView.unmount();
+  });
+
+  it("P1-3 & P1-5: late v2 save response never clears known v3 conflict banner, and 409 overwrite save preserves remote renamed filename", async () => {
+    const runtime = createDocumentTestRuntime();
+    const docV1 = await seedRoomUpload(
+      runtime,
+      "out-of-order-save-and-rename",
+      {
+        file: new File(["# Spec\n\nOriginal v1"], "old-spec.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const v2 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-ooo-2",
+      2,
+      "# Spec\n\nSaved v2",
+      "old-spec.md",
+    );
+    const v3 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-ooo-3",
+      3,
+      "# Spec\n\nRemote v3",
+      "renamed-remote-spec.md",
+    );
+    const docV3: TeamHubDocument = {
+      ...docV1,
+      title: "renamed-remote-spec.md",
+      current_version: v3,
+    };
+
+    // Part A (P1-3): Late v2 save response arrives AFTER v3 conflict banner is already shown.
+    let resolveLateV2!: (ver: TeamHubDocumentVersion) => void;
+    const onVersionSaved = vi.fn();
+    const uploadSpy = vi.spyOn(runtime.client, "uploadDocumentVersion");
+    uploadSpy.mockImplementationOnce(
+      () =>
+        new Promise<TeamHubDocumentVersion>((resolve) => {
+          resolveLateV2 = resolve;
+        }),
+    );
+
+    const view = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={docV1}
+            onVersionSaved={onVersionSaved}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "My edited draft" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+
+    // Remote v3 arrives while v2 save HTTP response is still in flight.
+    view.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={docV3}
+            onVersionSaved={onVersionSaved}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Now the stale v2 save response finally resolves -> MUST NOT clear v3 banner or notify v2!
+    await act(async () => {
+      resolveLateV2(v2);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("md-editor-remote-conflict")).toBeVisible();
+    expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+    expect(onVersionSaved).not.toHaveBeenCalled();
+    view.unmount();
+
+    // Part B (P1-5): 409 probe discovers remote rename + new version; overwrite save uploads the NEW filename!
+    const renamedDocV1 = await seedRoomUpload(
+      runtime,
+      "conflict-rename-probe",
+      {
+        file: new File(["# Plan\n\nBody v1"], "old-plan.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const remoteRenamedV2 = await seedNextMarkdownVersion(
+      runtime,
+      renamedDocV1,
+      "ver-probe-renamed-2",
+      2,
+      "# Plan\n\nRemote v2",
+      "quarterly-plan-renamed.md",
+    );
+    const remoteRenamedDoc: TeamHubDocument = {
+      ...renamedDocV1,
+      title: "quarterly-plan-renamed.md",
+      current_version: remoteRenamedV2,
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}",
+      () => remoteRenamedDoc,
+    );
+
+    const capturedFilenames: string[] = [];
+    const capturedExpectedVersions: (string | undefined)[] = [];
+    uploadSpy.mockReset();
+    uploadSpy.mockImplementationOnce(async () => {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      });
+    });
+    uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+      capturedFilenames.push(payload.file.name);
+      capturedExpectedVersions.push(payload.expectedCurrentVersionId);
+      return seedNextMarkdownVersion(
+        runtime,
+        remoteRenamedDoc,
+        "ver-probe-renamed-3",
+        3,
+        await payload.file.text(),
+        payload.file.name,
+      );
+    });
+
+    const surfaceView = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface document={renamedDocV1} node={renamedDocV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Overwrite keeping remote rename" },
+    });
+
+    // First save hits 409 -> probes remote doc (renamed to quarterly-plan-renamed.md).
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // User clicks "Overwrite & save" -> MUST upload with the remotely renamed filename!
+    fireEvent.click(screen.getByTestId("md-conflict-overwrite"));
+    await waitFor(() => expect(capturedFilenames).toHaveLength(1));
+    expect(capturedExpectedVersions[0]).toBe(remoteRenamedV2.id);
+    expect(capturedFilenames[0]).toBe("quarterly-plan-renamed.md");
+    surfaceView.unmount();
+
+    // Part C (P1-3): Out-of-order 409 conflict probes (slow probe returns v2 AFTER fast v3 already landed) never downgrade v3 to v2.
+    const probeDocV1 = await seedRoomUpload(
+      runtime,
+      "ooo-409-probe",
+      {
+        file: new File(["# Probe\n\nBody v1"], "probe.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const probeV2 = await seedNextMarkdownVersion(
+      runtime,
+      probeDocV1,
+      "ver-probe-ooo-2",
+      2,
+      "# Probe\n\nRemote v2",
+    );
+    const probeV3 = await seedNextMarkdownVersion(
+      runtime,
+      probeDocV1,
+      "ver-probe-ooo-3",
+      3,
+      "# Probe\n\nRemote v3",
+    );
+    const probeDocV2: TeamHubDocument = {
+      ...probeDocV1,
+      current_version: probeV2,
+    };
+    const probeDocV3: TeamHubDocument = {
+      ...probeDocV1,
+      current_version: probeV3,
+    };
+
+    let resolveSlowProbe!: (doc: TeamHubDocument) => void;
+    let probeCallCount = 0;
+    runtime.server.on("GET", "/v0/documents/{documentId}", () => {
+      probeCallCount += 1;
+      if (probeCallCount === 1) {
+        return new Promise<TeamHubDocument>((resolve) => {
+          resolveSlowProbe = resolve;
+        });
+      }
+      return probeDocV3;
+    });
+
+    uploadSpy.mockReset();
+    uploadSpy.mockRejectedValue(
+      new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      }),
+    );
+
+    const probeView = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={probeDocV1}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Draft during dual 409 probes" },
+    });
+
+    // Save #1 -> 409 -> fires slow Probe #1 (will return v2 later).
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(resolveSlowProbe).toBeTypeOf("function"));
+
+    // Save #2 -> 409 -> fires fast Probe #2 (immediately returns v3).
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Now slow Probe #1 resolves with stale v2 -> MUST be ignored; v3 stays active!
+    await act(async () => {
+      resolveSlowProbe(probeDocV2);
+      await Promise.resolve();
+    });
+
+    // Clicking Adopt Latest must adopt v3, NOT stale v2!
+    fireEvent.click(screen.getByTestId("md-conflict-adopt"));
+    expect(await screen.findByText("Remote v3")).toBeVisible();
+    probeView.unmount();
+  });
+
+  it("P1-2b: when clipboard API is unavailable or fails, never reports fake copy success and shows manual copy textarea", async () => {
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      const view = render(
+        <MarkdownPreviewEditor
+          ariaLabel="conflict-copy.md"
+          initialMarkdown={"# Notes\n\nOriginal"}
+          onSave={async () => undefined}
+          remoteConflict={{
+            latestMarkdown: "# Notes\n\nRemote newer",
+            latestVersionId: "ver-2",
+            latestVersionNumber: 2,
+            onAdoptLatest: vi.fn(),
+            onOverwriteSave: vi.fn().mockResolvedValue(undefined),
+          }}
+          resetKey="clipboard-fallback-doc"
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+      fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+        target: { value: "Precious unique draft" },
+      });
+
+      const copyBtn = screen.getByTestId("md-conflict-copy");
+      fireEvent.click(copyBtn);
+
+      const manualBox = await screen.findByTestId("md-conflict-manual-copy");
+      expect(manualBox).toBeVisible();
+      expect(copyBtn).not.toHaveTextContent("Draft copied");
+      expect(
+        screen.getByTestId("md-conflict-manual-copy-textarea"),
+      ).toHaveValue("# Notes\n\nPrecious unique draft");
+
+      // Closing manual copy box hides it cleanly.
+      fireEvent.click(screen.getByTestId("md-conflict-manual-copy-close"));
+      expect(screen.queryByTestId("md-conflict-manual-copy")).toBeNull();
+
+      // Also verify rejecting clipboard.writeText shows manual fallback instead of fake success.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: vi
+            .fn()
+            .mockRejectedValue(new Error("Clipboard permission denied")),
+        },
+      });
+      fireEvent.click(copyBtn);
+      expect(
+        await screen.findByTestId("md-conflict-manual-copy"),
+      ).toBeVisible();
+      expect(copyBtn).not.toHaveTextContent("Draft copied");
+      view.unmount();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it("P1-6/10, P1-10, P2-1, P2-2: CRLF Enter keeps focus, table unpaired backtick preserves right cell, clearing only paragraph keeps focus, and focus-blur no-op stays clean", async () => {
+    // 1. P1-6/10: CRLF frontmatter + single-line body without trailing newline + Enter.
+    const crlfSnapshots: string[] = [];
+    const crlfView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="crlf.md"
+        initialMarkdown={"---\r\ntitle: CRLF\r\n---\r\n\r\nSingle line"}
+        onSave={async (next) => {
+          crlfSnapshots.push(next);
+        }}
+        resetKey="crlf-enter-doc"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    const crlfInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(crlfInput, { target: { value: "Single line\n" } });
+    // Textarea must stay mounted (exact same DOM node, never unmounted by LF vs CRLF mismatch).
+    expect(screen.getByTestId("md-inline-block-input")).toBe(crlfInput);
+    expect(crlfInput).toHaveValue("Single line\n");
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(crlfSnapshots).toHaveLength(1));
+    expect(crlfSnapshots[0]).toBe(
+      "---\r\ntitle: CRLF\r\n---\r\n\r\nSingle line\r\n",
+    );
+    crlfView.unmount();
+
+    // 2. P1-10: Table cell keystroke-by-keystroke unpaired backtick never overwrites right cell.
+    const tableSnapshots: string[] = [];
+    const tableView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="table-backtick.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| Alpha | `Beta` |"}
+        onSave={async (next) => {
+          tableSnapshots.push(next);
+        }}
+        resetKey="table-backtick-doc"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const cellInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(cellInput, { target: { value: "Alpha`" } });
+    fireEvent.change(cellInput, { target: { value: "Alpha`x" } });
+    fireEvent.change(cellInput, { target: { value: "Alpha`x`" } });
+    fireEvent.blur(cellInput);
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(tableSnapshots).toHaveLength(1));
+    expect(tableSnapshots[0]).toContain("| Alpha`x` | `Beta` |");
+    tableView.unmount();
+
+    // 3. P2-1: Clearing the ONLY paragraph keeps the textarea mounted & focused.
+    const clearView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="single-para.md"
+        initialMarkdown="Only paragraph"
+        onSave={async () => undefined}
+        resetKey="single-para-doc"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    const onlyInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(onlyInput, { target: { value: "" } });
+    expect(screen.getByTestId("md-inline-block-input")).toBe(onlyInput);
+    expect(onlyInput).toHaveValue("");
+    expect(screen.queryByTestId("md-preview-empty-trigger")).toBeNull();
+    clearView.unmount();
+
+    // 4. P2-2: Focus then blur without edits on `# Heading ###` and `|A|B|` leaves editor clean & untouched.
+    const noopView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="blur-noop.md"
+        initialMarkdown={"# Heading ###\n\n|A|B|\n|---|---|\n|1|2|"}
+        onSave={async () => undefined}
+        resetKey="blur-noop-doc"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("md-preview-block-h1"));
+    fireEvent.blur(screen.getByTestId("md-inline-block-input"));
+    expect(screen.queryByTestId("md-editor-unsaved")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    fireEvent.blur(screen.getByTestId("md-inline-block-input"));
+    expect(screen.queryByTestId("md-editor-unsaved")).toBeNull();
+
+    // Switch to Source view to verify raw syntax stayed byte-for-byte intact.
+    fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+    expect(screen.getByTestId("md-source-textarea")).toHaveValue(
+      "# Heading ###\n\n|A|B|\n|---|---|\n|1|2|",
+    );
+    noopView.unmount();
   });
 });

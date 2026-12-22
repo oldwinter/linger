@@ -11,6 +11,7 @@ import {
   selectArtifactRenderer,
 } from "./artifact-renderer-policy";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { fileTransferMessages } from "@/features/teamhub/teamhub-file-transfer.messages";
 import { translate } from "@/i18n/language";
 import {
   artifactPreviewCache,
@@ -398,4 +399,33 @@ function createPreviewSession(client: TeamHubClient, versionId: string) {
       { params: { path: { documentVersionId: versionId } } },
     ),
   );
+}
+
+/**
+ * Formats a preview load failure for display without exposing raw low-level
+ * English JS exceptions (`Failed to fetch`, `ECONNRESET`, etc.). Preserves
+ * structured `TeamHubError` messages and known localized integrity/policy
+ * messages, falling back to the localized `fallback` string for all others.
+ */
+export function formatSafePreviewLoadError(
+  loadError: unknown,
+  fallback: string,
+): string {
+  if (loadError instanceof TeamHubError && loadError.message) {
+    return loadError.message;
+  }
+  if (loadError instanceof Error) {
+    const knownLocalizedMessages = new Set([
+      translate(fileTransferMessages.sizeMismatch),
+      translate(filePreviewErrorMessages.versionNotInDocument),
+      translate(filePreviewErrorMessages.noUsableMediaType),
+      translate(filePreviewErrorMessages.mediaTypeChanged),
+      translate(filePreviewErrorMessages.noUsableDigest),
+      translate(filePreviewErrorMessages.digestMismatch),
+    ]);
+    if (knownLocalizedMessages.has(loadError.message)) {
+      return loadError.message;
+    }
+  }
+  return fallback;
 }

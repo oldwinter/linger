@@ -193,8 +193,37 @@ function isTableSeparatorLine(line: string): boolean {
 }
 
 /**
+ * Finds the index immediately past a matching closing backtick run of exact
+ * length `tickLen` starting at `startIndex`, or `-1` if the backtick run is
+ * unpaired on this line.
+ */
+function findMatchingBacktickSpanEnd(
+  source: string,
+  startIndex: number,
+  tickLen: number,
+): number {
+  let i = startIndex + tickLen;
+  while (i < source.length) {
+    if (source[i] === "`") {
+      let runEnd = i;
+      while (runEnd < source.length && source[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - i === tickLen) {
+        return runEnd;
+      }
+      i = runEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
  * Splits a Markdown table row into cells while respecting escaped pipes `\|`
- * and pipes inside inline code spans `` `a|b` ``.
+ * and pipes inside paired inline code spans `` `a|b` ``. Unpaired backticks
+ * are treated as literal characters so they never swallow sibling cells.
  */
 export function splitMarkdownTableRow(line: string): string[] {
   const trimmed = line.trim();
@@ -208,21 +237,34 @@ export function splitMarkdownTableRow(line: string): string[] {
 
   const cells: string[] = [];
   let current = "";
-  let inCode = false;
 
   for (let i = 0; i < withoutOuterEnd.length; i += 1) {
     const ch = withoutOuterEnd[i]!;
-    if (ch === "\\" && !inCode && withoutOuterEnd[i + 1] === "|") {
+    if (ch === "\\" && withoutOuterEnd[i + 1] === "|") {
       current += "|";
       i += 1;
       continue;
     }
     if (ch === "`") {
-      inCode = !inCode;
-      current += ch;
+      let runEnd = i;
+      while (
+        runEnd < withoutOuterEnd.length &&
+        withoutOuterEnd[runEnd] === "`"
+      ) {
+        runEnd += 1;
+      }
+      const tickLen = runEnd - i;
+      const spanEnd = findMatchingBacktickSpanEnd(withoutOuterEnd, i, tickLen);
+      if (spanEnd !== -1) {
+        current += withoutOuterEnd.slice(i, spanEnd);
+        i = spanEnd - 1;
+        continue;
+      }
+      current += withoutOuterEnd.slice(i, runEnd);
+      i = runEnd - 1;
       continue;
     }
-    if (ch === "|" && !inCode) {
+    if (ch === "|") {
       cells.push(current.trim());
       current = "";
       continue;
@@ -525,15 +567,16 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
 
 /**
  * Surgically replaces lines `[startLine, endLine)` inside the Markdown body
- * while preserving every other line and the original line-ending style.
+ * while preserving every other line and the document's line-ending style.
  */
 export function replaceBodyLineRange(
   body: string,
   startLine: number,
   endLine: number,
   replacementLines: readonly string[],
+  preferredLineEnding?: "\n" | "\r\n",
 ): string {
-  const eol = detectLineEnding(body);
+  const eol = preferredLineEnding ?? detectLineEnding(body);
   const lines = body.length === 0 ? [] : body.split(/\r?\n/u);
   const safeStart = Math.max(0, Math.min(startLine, lines.length));
   const safeEnd = Math.max(safeStart, Math.min(endLine, lines.length));
@@ -552,8 +595,9 @@ export function replaceBodyLineRange(
 export function toggleTaskCheckboxAtLine(
   body: string,
   lineIndex: number,
+  preferredLineEnding?: "\n" | "\r\n",
 ): string {
-  const eol = detectLineEnding(body);
+  const eol = preferredLineEnding ?? detectLineEnding(body);
   const lines = body.split(/\r?\n/u);
   const target = lines[lineIndex];
   if (target === undefined) return body;
@@ -572,8 +616,9 @@ export function updateListItemTextAtLine(
   body: string,
   lineIndex: number,
   nextText: string,
+  preferredLineEnding?: "\n" | "\r\n",
 ): string {
-  const eol = detectLineEnding(body);
+  const eol = preferredLineEnding ?? detectLineEnding(body);
   const lines = body.split(/\r?\n/u);
   const target = lines[lineIndex];
   if (target === undefined) return body;
@@ -600,27 +645,75 @@ export function updateListItemTextAtLine(
 }
 
 /**
- * Escapes raw pipe characters outside inline code spans when saving a table cell.
+ * Escapes raw pipe characters outside paired inline code spans when saving a
+ * table cell. Unpaired backticks never suppress pipe escaping.
  */
 function escapeTableCell(value: string, trim: boolean): string {
   const singleLine = value.replace(/\r?\n/gu, " ");
   const cleaned = trim ? singleLine.trim() : singleLine;
   let result = "";
-  let inCode = false;
   for (let i = 0; i < cleaned.length; i += 1) {
     const ch = cleaned[i]!;
     if (ch === "`") {
-      inCode = !inCode;
-      result += ch;
+      let runEnd = i;
+      while (runEnd < cleaned.length && cleaned[runEnd] === "`") {
+        runEnd += 1;
+      }
+      const tickLen = runEnd - i;
+      const spanEnd = findMatchingBacktickSpanEnd(cleaned, i, tickLen);
+      if (spanEnd !== -1) {
+        result += cleaned.slice(i, spanEnd);
+        i = spanEnd - 1;
+        continue;
+      }
+      result += cleaned.slice(i, runEnd);
+      i = runEnd - 1;
       continue;
     }
-    if (ch === "|" && !inCode) {
+    if (ch === "|") {
       result += "\\|";
       continue;
     }
     result += ch;
   }
   return result;
+}
+
+/**
+ * Rebuilds a specific table row line from its session-anchored initial cell
+ * array, replacing only `colIndex` without re-splitting the mutated row so
+ * intermediate unpaired backticks can never merge or overwrite sibling cells.
+ */
+export function replaceTableRowCells(
+  body: string,
+  targetLineIndex: number,
+  initialCells: readonly string[],
+  colIndex: number,
+  nextValue: string,
+  hasLeadingPipe: boolean,
+  hasTrailingPipe: boolean,
+  options?: {
+    readonly trim?: boolean;
+    readonly lineEnding?: "\n" | "\r\n";
+  },
+): string {
+  const trim = options?.trim ?? true;
+  const eol = options?.lineEnding ?? detectLineEnding(body);
+  const lines = body.split(/\r?\n/u);
+  if (lines[targetLineIndex] === undefined) return body;
+
+  const cells = [...initialCells];
+  while (cells.length <= colIndex) {
+    cells.push("");
+  }
+  cells[colIndex] = nextValue;
+
+  const joined = cells
+    .map((cell, idx) => escapeTableCell(cell, idx === colIndex ? trim : true))
+    .join(" | ");
+  lines[targetLineIndex] =
+    `${hasLeadingPipe ? "| " : ""}${joined}${hasTrailingPipe ? " |" : ""}`;
+  return lines.join(eol);
 }
 
 /**
@@ -633,12 +726,13 @@ export function updateMarkdownTableCell(
   rowIndex: number,
   colIndex: number,
   nextValue: string,
-  options?: { readonly trim?: boolean },
+  options?: {
+    readonly trim?: boolean;
+    readonly lineEnding?: "\n" | "\r\n";
+  },
 ): string {
-  const trim = options?.trim ?? true;
   const targetLineIndex =
     rowIndex < 0 ? block.startLine : block.startLine + 2 + rowIndex;
-  const eol = detectLineEnding(body);
   const lines = body.split(/\r?\n/u);
   const existingLine = lines[targetLineIndex];
   if (existingLine === undefined) return body;
@@ -648,16 +742,19 @@ export function updateMarkdownTableCell(
   while (cells.length < totalCols) {
     cells.push("");
   }
-  cells[colIndex] = nextValue;
 
   const hasLeadingPipe = existingLine.trimStart().startsWith("|");
   const hasTrailingPipe = existingLine.trimEnd().endsWith("|");
-  const joined = cells
-    .map((cell, idx) => escapeTableCell(cell, idx === colIndex ? trim : true))
-    .join(" | ");
-  lines[targetLineIndex] =
-    `${hasLeadingPipe ? "| " : ""}${joined}${hasTrailingPipe ? " |" : ""}`;
-  return lines.join(eol);
+  return replaceTableRowCells(
+    body,
+    targetLineIndex,
+    cells,
+    colIndex,
+    nextValue,
+    hasLeadingPipe,
+    hasTrailingPipe,
+    options,
+  );
 }
 
 /**
@@ -667,13 +764,20 @@ export function updateHeadingBlockText(
   body: string,
   block: MarkdownHeadingBlock,
   nextText: string,
-  options?: { readonly trim?: boolean },
+  options?: {
+    readonly trim?: boolean;
+    readonly lineEnding?: "\n" | "\r\n";
+  },
 ): string {
   const singleLine = nextText.replace(/\r?\n/gu, " ");
   const cleaned = options?.trim === false ? singleLine : singleLine.trim();
-  return replaceBodyLineRange(body, block.startLine, block.endLine, [
-    `${block.prefix}${cleaned}`,
-  ]);
+  return replaceBodyLineRange(
+    body,
+    block.startLine,
+    block.endLine,
+    [`${block.prefix}${cleaned}`],
+    options?.lineEnding,
+  );
 }
 
 /**
@@ -683,11 +787,18 @@ export function updateBlockquoteBlockText(
   body: string,
   block: MarkdownBlockquoteBlock,
   nextText: string,
+  preferredLineEnding?: "\n" | "\r\n",
 ): string {
   const nextLines = nextText
     .split(/\r?\n/u)
     .map((line) => (line.length > 0 ? `> ${line}` : ">"));
-  return replaceBodyLineRange(body, block.startLine, block.endLine, nextLines);
+  return replaceBodyLineRange(
+    body,
+    block.startLine,
+    block.endLine,
+    nextLines,
+    preferredLineEnding,
+  );
 }
 
 /**
@@ -699,21 +810,27 @@ export function updateFencedCodeBlock(
   body: string,
   block: MarkdownFencedCodeBlock,
   nextCode: string,
+  preferredLineEnding?: "\n" | "\r\n",
 ): string {
   const openLine = block.rawLines[0] ?? `${block.fence}${block.language}`;
   const codeLines = nextCode.length === 0 ? [] : nextCode.split(/\r?\n/u);
   if (block.closed) {
     const closeLine = block.rawLines[block.rawLines.length - 1] ?? block.fence;
-    return replaceBodyLineRange(body, block.startLine, block.endLine, [
-      openLine,
-      ...codeLines,
-      closeLine,
-    ]);
+    return replaceBodyLineRange(
+      body,
+      block.startLine,
+      block.endLine,
+      [openLine, ...codeLines, closeLine],
+      preferredLineEnding,
+    );
   }
-  return replaceBodyLineRange(body, block.startLine, block.endLine, [
-    openLine,
-    ...codeLines,
-  ]);
+  return replaceBodyLineRange(
+    body,
+    block.startLine,
+    block.endLine,
+    [openLine, ...codeLines],
+    preferredLineEnding,
+  );
 }
 
 /**

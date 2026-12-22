@@ -351,4 +351,156 @@ describe("frontmatter-codec lossless round-trip and safety", () => {
       "safe value",
     );
   });
+
+  it("Round 2 P1-7: preserves indented comments following inline flow lists (tags: [a]) when adding tags", () => {
+    const doc = [
+      "---",
+      "tags: [a]",
+      "  # keep this indented comment",
+      "title: Demo",
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+
+    const parsed = parseFrontmatterDocument(doc);
+    expect(parsed.status).toBe("editable");
+    const tagsEntry = parsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "tags",
+    );
+    expect(tagsEntry?.kind).toBe("property");
+    expect(tagsEntry?.kind === "property" && tagsEntry.value).toEqual(["a"]);
+
+    const updated = updateFrontmatterPropertyValue(doc, tagsEntry!.id, [
+      "a",
+      "b",
+    ]);
+    expect(updated).toBe(
+      [
+        "---",
+        "tags: [a, b]",
+        "  # keep this indented comment",
+        "title: Demo",
+        "---",
+        "",
+        "Body",
+      ].join("\n"),
+    );
+
+    // Blank line followed by indented comment after inline flow list also stays preserved.
+    const withBlankComment = [
+      "---",
+      "tags: [a]",
+      "",
+      "  # comment after blank line",
+      "title: Demo",
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+    const parsedBlank = parseFrontmatterDocument(withBlankComment);
+    const blankTags = parsedBlank.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "tags",
+    )!;
+    const updatedBlank = updateFrontmatterPropertyValue(
+      withBlankComment,
+      blankTags.id,
+      ["a", "b"],
+    );
+    expect(updatedBlank).toContain(
+      "tags: [a, b]\n\n  # comment after blank line\ntitle: Demo",
+    );
+  });
+
+  it("Round 2 P1-7/8: classifies anchored keys (&k title: A) as complex read-only, blocks duplicate canonical keys, and rejects reserved merge key <<", () => {
+    const anchoredDoc = [
+      "---",
+      "&k title: A",
+      "ref: *k",
+      "author: Alice",
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+
+    const parsed = parseFrontmatterDocument(anchoredDoc);
+    expect(parsed.status).toBe("partial-complex");
+
+    const titleEntry = parsed.entries.find(
+      (entry) => entry.kind === "complex" && entry.key === "title",
+    );
+    expect(titleEntry?.kind).toBe("complex");
+    expect(titleEntry?.kind === "complex" && titleEntry.rawLines).toEqual([
+      "&k title: A",
+    ]);
+
+    // Adding duplicate `title` (or uppercase `TITLE`) must be blocked.
+    expect(addFrontmatterProperty(anchoredDoc, "title", "text", "Dup")).toBe(
+      anchoredDoc,
+    );
+    expect(addFrontmatterProperty(anchoredDoc, "TITLE", "text", "Dup")).toBe(
+      anchoredDoc,
+    );
+
+    // Renaming another property to `title` must be blocked.
+    const authorEntry = parsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "author",
+    )!;
+    expect(
+      renameFrontmatterProperty(anchoredDoc, authorEntry.id, "title"),
+    ).toBe(anchoredDoc);
+
+    // Renaming the anchored complex key itself is a no-op so `&k` stays intact.
+    expect(
+      renameFrontmatterProperty(anchoredDoc, titleEntry!.id, "subject"),
+    ).toBe(anchoredDoc);
+
+    // Reserved YAML merge key `<<` is explicitly rejected.
+    expect(isValidPropertyKey("<<")).toBe(false);
+    expect(addFrontmatterProperty(anchoredDoc, "<<", "text", "*base")).toBe(
+      anchoredDoc,
+    );
+  });
+
+  it("Round 2 P2-3 & P1-6/10: preserves whitespace before colon on key rename and normalizes CRLF body updates", () => {
+    const spacedDoc = [
+      "---",
+      "title   : Hello",
+      '"author"  : Alice',
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+    const parsed = parseFrontmatterDocument(spacedDoc);
+    const titleEntry = parsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "title",
+    )!;
+    const authorEntry = parsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "author",
+    )!;
+
+    const renamedTitle = renameFrontmatterProperty(
+      spacedDoc,
+      titleEntry.id,
+      "subject",
+    );
+    expect(renamedTitle).toContain("subject   : Hello");
+
+    const renamedAuthor = renameFrontmatterProperty(
+      renamedTitle,
+      authorEntry.id,
+      "owner",
+    );
+    expect(renamedAuthor).toContain("owner  : Alice");
+
+    // CRLF frontmatter + single-line body receiving LF newline normalizes to CRLF.
+    const crlfDoc = "---\r\ntitle: CRLF\r\n---\r\n\r\nSingle line";
+    const updatedBody = replaceFrontmatterBody(
+      crlfDoc,
+      "\nSingle line\nSecond",
+    );
+    expect(updatedBody).toBe(
+      "---\r\ntitle: CRLF\r\n---\r\n\r\nSingle line\r\nSecond",
+    );
+  });
 });

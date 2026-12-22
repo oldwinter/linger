@@ -5,6 +5,7 @@
     "booleanNo": "否",
     "booleanYes": "是",
     "cancel": "取消",
+    "closeManualCopy": "关闭",
     "collapseProperties": "收起属性",
     "complexPropertyNotice": "复杂属性请切换源码编辑",
     "confirmAddProperty": "添加",
@@ -27,6 +28,7 @@
     "invalidLinkUrlError": "请输入安全的链接地址（支持 https://、http://、mailto: 或相对路径）。",
     "linkUrlPlaceholder": "输入链接地址，如 https://…",
     "malformedPropertiesNotice": "复杂属性请切换源码编辑，原内容已完整保留。",
+    "manualCopyNotice": "当前环境无法自动写入剪贴板，请先全选并手动复制下方草稿备份。",
     "modeGroupAria": "文档视图切换",
     "modePreview": "阅读编辑",
     "modeSource": "源码",
@@ -69,6 +71,8 @@
     "unsavedDialogTitle": "有未保存的修改"
   },
   "markdownPreviewGuard": {
-    "invalidEncodingReadOnly": "此文件包含无法安全按文本编辑的编码内容，已以只读模式打开以保护原文件。"
+    "backgroundRefreshFailed": "无法刷新最新版本预览，你的未保存草稿已安全保留。",
+    "invalidEncodingReadOnly": "此文件包含无法安全按文本编辑的编码内容，已以只读模式打开以保护原文件。",
+    "retryRefresh": "重试"
   }
 }

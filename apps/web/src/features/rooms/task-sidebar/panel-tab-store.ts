@@ -94,6 +94,15 @@ export function openPanelTab(
   if (existing) {
     const requestedSubTab =
       input.kind === "agentInfo" ? input.agentInfoTab : undefined;
+    // Never rewrite the mount mode (`versionId` / `previewCurrentVersion`) of
+    // an open file tab that holds an unsaved draft; focus the live editor
+    // instance instead so reopening from chat cards or the file list cannot
+    // unmount the draft.
+    const preserveDirtyFileMode =
+      input.kind === "file" &&
+      (markdownDirtyGuardRegistry.isTabDirty(id) ||
+        (input.documentId !== undefined &&
+          markdownDirtyGuardRegistry.hasDirtyDocument(input.documentId)));
     state.tabs[id] = {
       ...existing,
       agentInfoTab:
@@ -140,10 +149,16 @@ export function openPanelTab(
       title: input.title || existing.title,
       versionId:
         input.kind === "file"
-          ? input.versionId
+          ? preserveDirtyFileMode
+            ? existing.versionId
+            : input.versionId
           : (input.versionId ?? existing.versionId),
       previewCurrentVersion:
-        input.kind === "file" ? input.previewCurrentVersion : undefined,
+        input.kind === "file"
+          ? preserveDirtyFileMode
+            ? existing.previewCurrentVersion
+            : input.previewCurrentVersion
+          : undefined,
       lastActivatedAt: now,
     };
   } else {

@@ -57,6 +57,9 @@ export const markdownPreviewEditorMessages = defineMessages(
     remoteUpdateCopyDraft: "Copy draft",
     remoteUpdateCopied: "Draft copied",
     remoteUpdateAdoptLatest: "Discard & load latest",
+    manualCopyNotice:
+      "Automatic clipboard copy is unavailable here. Select and copy your draft below before discarding.",
+    closeManualCopy: "Close",
     formatToolbarAria: "Text formatting",
     formatBold: "Bold",
     formatItalic: "Italic",

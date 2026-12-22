@@ -13,6 +13,7 @@ import {
   ToggleOnIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -62,6 +63,7 @@ interface MarkdownPreviewPropertiesProps {
   readonly onRenameProperty: (entryId: string, nextKey: string) => void;
   readonly onSwitchToSource: () => void;
   readonly parsed: ParsedFrontmatterDocument;
+  readonly resetNonce?: number;
 }
 
 /**
@@ -79,6 +81,7 @@ export function MarkdownPreviewProperties({
   onRenameProperty,
   onSwitchToSource,
   parsed,
+  resetNonce = 0,
 }: MarkdownPreviewPropertiesProps) {
   const t = useT();
   const [expanded, setExpanded] = useState(true);
@@ -86,10 +89,24 @@ export function MarkdownPreviewProperties({
   const [newKey, setNewKey] = useState("");
   const [newType, setNewType] = useState<FrontmatterPropertyType>("text");
   const [addError, setAddError] = useState<string | null>(null);
+  const [prevResetNonce, setPrevResetNonce] = useState(resetNonce);
   const rowFlushersRef = useRef(new Map<string, PropertyRowFlusher>());
   const pendingRowIdsRef = useRef(new Set<string>());
+  const onPendingInputChangeRef = useRef(onPendingInputChange);
 
-  function reportRowPending(rowId: string, pending: boolean) {
+  useLayoutEffect(() => {
+    onPendingInputChangeRef.current = onPendingInputChange;
+  }, [onPendingInputChange]);
+
+  if (resetNonce !== prevResetNonce) {
+    setPrevResetNonce(resetNonce);
+    setAdding(false);
+    setNewKey("");
+    setNewType("text");
+    setAddError(null);
+  }
+
+  const reportRowPending = useCallback((rowId: string, pending: boolean) => {
     const set = pendingRowIdsRef.current;
     const prevSize = set.size;
     if (pending) {
@@ -98,9 +115,9 @@ export function MarkdownPreviewProperties({
       set.delete(rowId);
     }
     if (prevSize > 0 !== set.size > 0) {
-      onPendingInputChange?.(set.size > 0);
+      onPendingInputChangeRef.current?.(set.size > 0);
     }
-  }
+  }, []);
 
   useEffect(() => {
     if (!flushPendingRef) return;
@@ -287,6 +304,7 @@ export function MarkdownPreviewProperties({
                   onDelete={onDeleteProperty}
                   onPendingChange={reportRowPending}
                   onRename={onRenameProperty}
+                  resetNonce={resetNonce}
                   rowFlushersRef={rowFlushersRef}
                 />
               ),
@@ -341,6 +359,7 @@ function EditablePropertyRow({
   onDelete,
   onPendingChange,
   onRename,
+  resetNonce,
   rowFlushersRef,
 }: {
   readonly entry: FrontmatterPropertyEntry;
@@ -357,11 +376,13 @@ function EditablePropertyRow({
   readonly onDelete: (entryId: string) => void;
   readonly onPendingChange: (rowId: string, pending: boolean) => void;
   readonly onRename: (entryId: string, nextKey: string) => void;
+  readonly resetNonce: number;
   readonly rowFlushersRef: MutableRefObject<Map<string, PropertyRowFlusher>>;
 }) {
   const t = useT();
   const [keyDraft, setKeyDraft] = useState(entry.key);
   const [prevPropKey, setPrevPropKey] = useState(entry.key);
+  const [prevResetNonce, setPrevResetNonce] = useState(resetNonce);
   const [tagDraft, setTagDraft] = useState("");
   const keyDraftRef = useRef(keyDraft);
   const tagDraftRef = useRef(tagDraft);
@@ -375,9 +396,13 @@ function EditablePropertyRow({
     existingKeysRef.current = existingKeys;
   }, [entry, existingKeys, keyDraft, tagDraft]);
 
-  if (entry.key !== prevPropKey) {
+  if (entry.key !== prevPropKey || resetNonce !== prevResetNonce) {
     setPrevPropKey(entry.key);
+    setPrevResetNonce(resetNonce);
     setKeyDraft(entry.key);
+    if (resetNonce !== prevResetNonce) {
+      setTagDraft("");
+    }
   }
 
   const hasLocalPending =
@@ -415,22 +440,26 @@ function EditablePropertyRow({
       }
 
       const pendingKey = keyDraftRef.current.trim();
-      if (
-        pendingKey &&
-        pendingKey !== latestEntry.key &&
-        isValidPropertyKey(pendingKey) &&
-        (canonicalPropertyKey(pendingKey) ===
-          canonicalPropertyKey(latestEntry.key) ||
-          !existingKeysRef.current.has(canonicalPropertyKey(pendingKey)))
-      ) {
-        next = renameFrontmatterProperty(next, latestEntry.id, pendingKey);
+      if (pendingKey && pendingKey !== latestEntry.key) {
+        if (
+          isValidPropertyKey(pendingKey) &&
+          (canonicalPropertyKey(pendingKey) ===
+            canonicalPropertyKey(latestEntry.key) ||
+            !existingKeysRef.current.has(canonicalPropertyKey(pendingKey)))
+        ) {
+          next = renameFrontmatterProperty(next, latestEntry.id, pendingKey);
+        } else {
+          keyDraftRef.current = latestEntry.key;
+          setKeyDraft(latestEntry.key);
+        }
       }
+      onPendingChange(id, false);
       return next;
     });
     return () => {
       map.delete(id);
     };
-  }, [entry.id, rowFlushersRef]);
+  }, [entry.id, onPendingChange, rowFlushersRef]);
 
   function commitKeyRename() {
     const trimmed = keyDraft.trim();

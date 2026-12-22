@@ -103,6 +103,8 @@ export function isValidIsoDate(value: string): boolean {
 export function isValidPropertyKey(key: string): boolean {
   const trimmed = key.trim();
   if (!trimmed || trimmed.length > 120) return false;
+  // Reject YAML merge key `<<` so users cannot accidentally create merge keys.
+  if (trimmed === "<<") return false;
   // eslint-disable-next-line no-control-regex -- reject control chars and newlines in YAML keys
   if (/[\r\n\t:\u0000-\u001f\u007f]/u.test(trimmed)) return false;
   if (trimmed.startsWith("#") || trimmed.startsWith("-")) return false;
@@ -245,20 +247,88 @@ function parseQuotedScalar(raw: string): {
 interface ParsedMappingLine {
   readonly key: string;
   readonly rawKey: string;
+  readonly keyEndIndex: number;
   readonly colonIndex: number;
   readonly afterColon: string;
+  readonly hasKeyNodeProperty: boolean;
 }
 
 /**
  * Parses a top-level YAML mapping line, supporting double-quoted,
- * single-quoted, and plain unquoted keys while preserving the exact `rawKey`
- * span and colon index for lossless surgical edits.
+ * single-quoted, plain unquoted keys, and leading YAML key node properties
+ * (`&anchor`, `!tag`, `*alias`) while preserving exact `keyEndIndex` and
+ * `colonIndex` spans for lossless surgical edits.
  */
 function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
   if (!line || /^[ \t]/u.test(line) || line.startsWith("#")) return null;
 
-  if (line.startsWith('"')) {
-    let i = 1;
+  let offset = 0;
+  let hasKeyNodeProperty = false;
+
+  // Strip any leading YAML node properties on the key (`&anchor`, `!tag`) so
+  // anchored keys like `&k title: A` decode to canonical key `"title"` for
+  // duplicate detection and are flagged complex/read-only to protect aliases.
+  while (
+    offset < line.length &&
+    (line[offset] === "&" || line[offset] === "!")
+  ) {
+    let end = offset + 1;
+    while (end < line.length && !/[ \t]/u.test(line[end]!)) {
+      if (
+        line[end] === ":" &&
+        (line[end + 1] === undefined || /[ \t]/u.test(line[end + 1]!))
+      ) {
+        break;
+      }
+      end += 1;
+    }
+    if (end === offset + 1) return null;
+    hasKeyNodeProperty = true;
+    // Handle standalone anchored empty key (`&k: value`).
+    if (line[end] === ":") {
+      const afterColonRaw = line.slice(end + 1);
+      if (afterColonRaw.length > 0 && !/^[ \t]/u.test(afterColonRaw)) {
+        return null;
+      }
+      const rawToken = line.slice(0, end);
+      return {
+        key: rawToken,
+        rawKey: rawToken,
+        keyEndIndex: end,
+        colonIndex: end,
+        afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+        hasKeyNodeProperty: true,
+      };
+    }
+    let next = end;
+    while (next < line.length && /[ \t]/u.test(line[next]!)) {
+      next += 1;
+    }
+    if (next === end || next >= line.length) return null;
+    if (line[next] === ":") {
+      const afterColonRaw = line.slice(next + 1);
+      if (afterColonRaw.length > 0 && !/^[ \t]/u.test(afterColonRaw)) {
+        return null;
+      }
+      const rawToken = line.slice(0, end);
+      return {
+        key: rawToken,
+        rawKey: rawToken,
+        keyEndIndex: end,
+        colonIndex: next,
+        afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+        hasKeyNodeProperty: true,
+      };
+    }
+    offset = next;
+  }
+
+  if (line[offset] === "*") {
+    hasKeyNodeProperty = true;
+  }
+
+  if (line[offset] === '"') {
+    let i = offset + 1;
     let closedAt = -1;
     while (i < line.length) {
       const ch = line[i]!;
@@ -274,8 +344,9 @@ function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
       i += 1;
     }
     if (closedAt === -1) return null;
-    const rawKeyToken = line.slice(0, closedAt + 1);
-    let restStart = closedAt + 1;
+    const keyEndIndex = closedAt + 1;
+    const rawKeyToken = line.slice(offset, keyEndIndex);
+    let restStart = keyEndIndex;
     while (restStart < line.length && /[ \t]/u.test(line[restStart]!)) {
       restStart += 1;
     }
@@ -289,14 +360,16 @@ function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
     if (!parsed.ok || parsed.value.length === 0) return null;
     return {
       key: parsed.value,
-      rawKey: rawKeyToken,
+      rawKey: line.slice(0, keyEndIndex),
+      keyEndIndex,
       colonIndex,
       afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+      hasKeyNodeProperty,
     };
   }
 
-  if (line.startsWith("'")) {
-    let i = 1;
+  if (line[offset] === "'") {
+    let i = offset + 1;
     let closedAt = -1;
     while (i < line.length) {
       const ch = line[i]!;
@@ -311,8 +384,9 @@ function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
       i += 1;
     }
     if (closedAt === -1) return null;
-    const rawKeyToken = line.slice(0, closedAt + 1);
-    let restStart = closedAt + 1;
+    const keyEndIndex = closedAt + 1;
+    const rawKeyToken = line.slice(offset, keyEndIndex);
+    let restStart = keyEndIndex;
     while (restStart < line.length && /[ \t]/u.test(line[restStart]!)) {
       restStart += 1;
     }
@@ -326,16 +400,18 @@ function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
     if (!parsed.ok || parsed.value.length === 0) return null;
     return {
       key: parsed.value,
-      rawKey: rawKeyToken,
+      rawKey: line.slice(0, keyEndIndex),
+      keyEndIndex,
       colonIndex,
       afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+      hasKeyNodeProperty,
     };
   }
 
   // Plain unquoted key: scan for `:` followed by whitespace or EOL.
   // An unquoted ` #` before `:` starts a YAML comment, making the line invalid.
   let colonIndex = -1;
-  for (let i = 0; i < line.length; i += 1) {
+  for (let i = offset; i < line.length; i += 1) {
     const ch = line[i]!;
     if (ch === "#" && i > 0 && /[ \t]/u.test(line[i - 1]!)) {
       return null;
@@ -349,15 +425,18 @@ function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
       return null;
     }
   }
-  if (colonIndex <= 0) return null;
-  const rawKey = line.slice(0, colonIndex).trimEnd();
-  if (!rawKey) return null;
+  if (colonIndex <= offset) return null;
+  const plainKey = line.slice(offset, colonIndex).trimEnd();
+  if (!plainKey) return null;
+  const keyEndIndex = offset + plainKey.length;
   const afterColon = line.slice(colonIndex + 1).replace(/^[ \t]+/u, "");
   return {
-    key: rawKey,
-    rawKey,
+    key: plainKey,
+    rawKey: line.slice(0, keyEndIndex),
+    keyEndIndex,
     colonIndex,
     afterColon,
+    hasKeyNodeProperty,
   };
 }
 
@@ -622,12 +701,42 @@ export function parseFrontmatterDocument(
 
     // Collect any continuation block lines belonging to this key (indented
     // lines, or 0-indent Obsidian sequence items `- ...` when value is empty).
+    // For non-block-scalar inline values (such as `tags: [a]`), leave trailing
+    // indented `#` comment lines outside `childLines` so they stay preserved
+    // as standalone trivia entries instead of being dropped when edited.
+    const isBlockScalar = BLOCK_SCALAR_RE.test(trimmedValue);
+    const hasTrailingNonCommentContinuation = (fromIndex: number): boolean => {
+      let scan = fromIndex;
+      while (scan < fmLines.length) {
+        const candidate = fmLines[scan]!;
+        if (candidate.trim() === "") {
+          scan += 1;
+          continue;
+        }
+        if (/^[ \t]/u.test(candidate)) {
+          if (candidate.trimStart().startsWith("#")) {
+            scan += 1;
+            continue;
+          }
+          return true;
+        }
+        return false;
+      }
+      return false;
+    };
+
     const startIndex = index;
     index += 1;
     const childLines: string[] = [];
     while (index < fmLines.length) {
       const next = fmLines[index]!;
       if (next.trim() === "") {
+        if (trimmedValue !== "" && !isBlockScalar) {
+          if (!hasTrailingNonCommentContinuation(index + 1)) break;
+          childLines.push(next);
+          index += 1;
+          continue;
+        }
         // Look ahead to see if another indented/list line belongs to this block.
         let lookahead = index + 1;
         while (
@@ -647,6 +756,14 @@ export function parseFrontmatterDocument(
         continue;
       }
       if (/^[ \t]/u.test(next)) {
+        if (
+          trimmedValue !== "" &&
+          !isBlockScalar &&
+          next.trimStart().startsWith("#") &&
+          !hasTrailingNonCommentContinuation(index + 1)
+        ) {
+          break;
+        }
         childLines.push(next);
         index += 1;
         continue;
@@ -677,8 +794,13 @@ export function parseFrontmatterDocument(
       };
     }
 
-    // YAML merge keys / anchors / aliases / explicit tags -> safe complex row.
-    if (key === "<<" || YAML_ANCHOR_ALIAS_OR_TAG_RE.test(trimmedValue)) {
+    // YAML anchored/tagged/aliased keys, merge keys, or anchored/aliased/tagged
+    // values -> safe complex read-only row (canonical key still deduplicates).
+    if (
+      mapping.hasKeyNodeProperty ||
+      key === "<<" ||
+      YAML_ANCHOR_ALIAS_OR_TAG_RE.test(trimmedValue)
+    ) {
       hasComplex = true;
       entries.push({
         kind: "complex",
@@ -693,7 +815,7 @@ export function parseFrontmatterDocument(
     }
 
     // Multiline block scalars (`|`, `>`, `|-`, `>-`).
-    if (BLOCK_SCALAR_RE.test(trimmedValue)) {
+    if (isBlockScalar) {
       hasComplex = true;
       entries.push({
         kind: "complex",
@@ -738,6 +860,19 @@ export function parseFrontmatterDocument(
 
     // Inline flow list `[a, b, c]`.
     if (trimmedValue.startsWith("[")) {
+      if (childLines.length > 0) {
+        hasComplex = true;
+        entries.push({
+          kind: "complex",
+          id: makeId("complex"),
+          key,
+          rawKey,
+          summary: summarizeComplexLines(entryRawLines),
+          rawLines: entryRawLines,
+          reason: "unsupported-syntax",
+        });
+        continue;
+      }
       const flow = parseFlowList(trimmedValue);
       if (flow.kind === "malformed") {
         return {
@@ -1333,7 +1468,7 @@ export function renameFrontmatterProperty(
       const firstLine = entry.rawLines[0]!;
       const mapping = parseFrontmatterMappingLine(firstLine);
       if (mapping) {
-        const nextFirstLine = `${formattedKey}${firstLine.slice(mapping.colonIndex)}`;
+        const nextFirstLine = `${formattedKey}${firstLine.slice(mapping.keyEndIndex)}`;
         return {
           ...entry,
           key: trimmedKey,
@@ -1417,8 +1552,12 @@ export function replaceFrontmatterBody(
   nextBody: string,
 ): string {
   const parsed = parseFrontmatterDocument(markdown);
+  const normalizedBody =
+    parsed.lineEnding === "\r\n"
+      ? nextBody.replace(/\r?\n/gu, "\r\n")
+      : nextBody.replace(/\r\n/gu, "\n");
   if (parsed.status === "none") {
-    return `${parsed.hasBom ? "\uFEFF" : ""}${nextBody}`;
+    return `${parsed.hasBom ? "\uFEFF" : ""}${normalizedBody}`;
   }
   if (parsed.status === "malformed") {
     if (!parsed.trailingBodySeparator && !parsed.body) {
@@ -1426,11 +1565,11 @@ export function replaceFrontmatterBody(
     }
     return serializeFrontmatterDocument({
       ...parsed,
-      body: nextBody,
+      body: normalizedBody,
     });
   }
   return serializeFrontmatterDocument({
     ...parsed,
-    body: nextBody,
+    body: normalizedBody,
   });
 }

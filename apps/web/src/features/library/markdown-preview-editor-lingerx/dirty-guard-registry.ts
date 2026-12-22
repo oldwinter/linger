@@ -2,6 +2,7 @@ import { createContext, useContext, useSyncExternalStore } from "react";
 
 export interface MarkdownDirtyGuardRegistration {
   readonly id: string;
+  readonly documentId?: string;
   readonly tabId?: string;
   readonly isDirty: () => boolean;
   readonly requestLeave: (proceed: () => void, cancel?: () => void) => void;
@@ -22,6 +23,7 @@ export function usePanelTabGuardId(): string | undefined {
 
 interface RegistryEntry {
   readonly id: string;
+  readonly documentId?: string;
   readonly tabId?: string;
   isDirty: boolean;
   readonly guard: MarkdownDirtyGuardRegistration;
@@ -32,12 +34,21 @@ const listeners = new Set<() => void>();
 const tabActivators = new Set<(tabId: string) => void>();
 
 let dirtyTabIdsSnapshot: ReadonlySet<string> = new Set();
+let dirtyDocumentIdsSnapshot: ReadonlySet<string> = new Set();
 let hasAnyDirtySnapshot = false;
 let routerBlockerLeaderId: string | null = null;
-let allowNextNavigationFlag = false;
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
 
 function rebuildSnapshots() {
   const nextDirtyTabs = new Set<string>();
+  const nextDirtyDocs = new Set<string>();
   let anyDirty = false;
   let firstId: string | null = null;
 
@@ -46,20 +57,15 @@ function rebuildSnapshots() {
     if (entry.isDirty) {
       anyDirty = true;
       if (entry.tabId) nextDirtyTabs.add(entry.tabId);
+      if (entry.documentId) nextDirtyDocs.add(entry.documentId);
     }
   }
 
-  let tabsChanged = nextDirtyTabs.size !== dirtyTabIdsSnapshot.size;
-  if (!tabsChanged) {
-    for (const id of nextDirtyTabs) {
-      if (!dirtyTabIdsSnapshot.has(id)) {
-        tabsChanged = true;
-        break;
-      }
-    }
-  }
-  if (tabsChanged) {
+  if (!setsEqual(nextDirtyTabs, dirtyTabIdsSnapshot)) {
     dirtyTabIdsSnapshot = nextDirtyTabs;
+  }
+  if (!setsEqual(nextDirtyDocs, dirtyDocumentIdsSnapshot)) {
+    dirtyDocumentIdsSnapshot = nextDirtyDocs;
   }
   hasAnyDirtySnapshot = anyDirty;
   routerBlockerLeaderId = firstId;
@@ -89,6 +95,7 @@ export const markdownDirtyGuardRegistry = {
   register(registration: MarkdownDirtyGuardRegistration): () => void {
     entries.set(registration.id, {
       id: registration.id,
+      documentId: registration.documentId,
       tabId: registration.tabId,
       isDirty: registration.isDirty(),
       guard: registration,
@@ -119,22 +126,24 @@ export const markdownDirtyGuardRegistry = {
     return dirtyTabIdsSnapshot;
   },
 
+  getDirtyDocumentIds(): ReadonlySet<string> {
+    return dirtyDocumentIdsSnapshot;
+  },
+
+  isTabDirty(tabId: string): boolean {
+    return dirtyTabIdsSnapshot.has(tabId);
+  },
+
+  hasDirtyDocument(documentId: string): boolean {
+    return dirtyDocumentIdsSnapshot.has(documentId);
+  },
+
   hasAnyDirty(): boolean {
     return hasAnyDirtySnapshot;
   },
 
   getRouterBlockerLeaderId(): string | null {
     return routerBlockerLeaderId;
-  },
-
-  allowNextNavigation(): void {
-    allowNextNavigationFlag = true;
-  },
-
-  consumeAllowedNavigation(): boolean {
-    if (!allowNextNavigationFlag) return false;
-    allowNextNavigationFlag = false;
-    return true;
   },
 
   getDirtyGuards(filterTabIds?: ReadonlySet<string>): RegistryEntry[] {
@@ -217,6 +226,14 @@ export function useDirtySidebarTabIds(): ReadonlySet<string> {
     subscribe,
     () => markdownDirtyGuardRegistry.getDirtyTabIds(),
     () => markdownDirtyGuardRegistry.getDirtyTabIds(),
+  );
+}
+
+export function useDirtyDocumentIds(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    subscribe,
+    () => markdownDirtyGuardRegistry.getDirtyDocumentIds(),
+    () => markdownDirtyGuardRegistry.getDirtyDocumentIds(),
   );
 }
 

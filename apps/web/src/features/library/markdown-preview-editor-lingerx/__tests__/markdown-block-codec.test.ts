@@ -8,7 +8,10 @@ import {
   isSafeLinkHref,
   parseInlineTokens,
   parseMarkdownBlocks,
+  replaceBodyLineRange,
+  replaceTableRowCells,
   resolveSafeMarkdownImageUrl,
+  splitMarkdownTableRow,
   toggleTaskCheckboxAtLine,
   toTextareaSourceValue,
   updateBlockquoteBlockText,
@@ -333,5 +336,59 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
       "javascript:alert(1)",
     );
     expect(unchanged.text).toBe("click here");
+  });
+
+  it("Round 2 P1-6/10: honors explicit CRLF preferredLineEnding on single-line body edits", () => {
+    const singleLineBody = "Single line";
+    const withNewline = replaceBodyLineRange(
+      singleLineBody,
+      0,
+      1,
+      ["Single line", "Second line"],
+      "\r\n",
+    );
+    expect(withNewline).toBe("Single line\r\nSecond line");
+  });
+
+  it("Round 2 P1-10: handles unpaired backticks in table cells without merging or overwriting sibling cells", () => {
+    const initialRow = "| alpha | `beta` |";
+    const initialCells = splitMarkdownTableRow(initialRow);
+    expect(initialCells).toEqual(["alpha", "`beta`"]);
+
+    const body = ["| Col1 | Col2 |", "| --- | --- |", initialRow].join("\n");
+    const step1 = replaceTableRowCells(
+      body,
+      2,
+      initialCells,
+      0,
+      "alpha`",
+      true,
+      true,
+      { trim: false },
+    );
+    expect(step1.split("\n")[2]).toBe("| alpha` | `beta` |");
+
+    const step2 = replaceTableRowCells(
+      step1,
+      2,
+      initialCells,
+      0,
+      "alpha`x",
+      true,
+      true,
+      { trim: false },
+    );
+    expect(step2.split("\n")[2]).toBe("| alpha`x | `beta` |");
+
+    // Unpaired backtick in splitMarkdownTableRow does not swallow sibling cell.
+    expect(splitMarkdownTableRow("| alpha` | beta |")).toEqual([
+      "alpha`",
+      "beta",
+    ]);
+    // Paired inline code span containing a pipe stays inside a single cell.
+    expect(splitMarkdownTableRow("| `a|b` | beta |")).toEqual([
+      "`a|b`",
+      "beta",
+    ]);
   });
 });

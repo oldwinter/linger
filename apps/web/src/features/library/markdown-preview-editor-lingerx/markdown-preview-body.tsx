@@ -26,13 +26,14 @@ import {
   parseInlineTokens,
   parseMarkdownBlocks,
   replaceBodyLineRange,
+  replaceTableRowCells,
   resolveSafeMarkdownImageUrl,
   resolveSafeMarkdownLinkHref,
+  splitMarkdownTableRow,
   toggleTaskCheckboxAtLine,
   updateFencedCodeBlock,
   updateHeadingBlockText,
   updateListItemTextAtLine,
-  updateMarkdownTableCell,
   type InlineFormatKind,
   type InlineToken,
   type MarkdownBlock,
@@ -52,12 +53,14 @@ type ActiveEditSession =
       readonly kind: "empty-root";
       readonly sessionId: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "heading";
       readonly sessionId: number;
       readonly block: MarkdownHeadingBlock;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "paragraph";
@@ -65,6 +68,7 @@ type ActiveEditSession =
       readonly startLine: number;
       readonly endLine: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "blockquote";
@@ -72,6 +76,7 @@ type ActiveEditSession =
       readonly startLine: number;
       readonly endLine: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "callout";
@@ -79,6 +84,7 @@ type ActiveEditSession =
       readonly startLine: number;
       readonly endLine: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "fenced-code";
@@ -87,6 +93,7 @@ type ActiveEditSession =
       readonly startLine: number;
       readonly endLine: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "list-item";
@@ -94,6 +101,7 @@ type ActiveEditSession =
       readonly blockId: string;
       readonly lineIndex: number;
       readonly draftValue: string;
+      readonly modified: boolean;
     }
   | {
       readonly kind: "table-cell";
@@ -101,7 +109,12 @@ type ActiveEditSession =
       readonly block: MarkdownTableBlock;
       readonly rowIndex: number;
       readonly colIndex: number;
+      readonly targetLineIndex: number;
+      readonly initialRowCells: readonly string[];
+      readonly hasLeadingPipe: boolean;
+      readonly hasTrailingPipe: boolean;
       readonly draftValue: string;
+      readonly modified: boolean;
     };
 
 interface MarkdownPreviewBodyProps {
@@ -110,6 +123,7 @@ interface MarkdownPreviewBodyProps {
   readonly flushPendingRef?: MutableRefObject<
     ((currentBody: string) => string) | null
   >;
+  readonly lineEnding?: "\n" | "\r\n";
   readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
 }
 
@@ -124,6 +138,7 @@ export function MarkdownPreviewBody({
   assetBaseUrl,
   body,
   flushPendingRef,
+  lineEnding = "\n",
   onChangeBody,
 }: MarkdownPreviewBodyProps) {
   const t = useT();
@@ -147,7 +162,11 @@ export function MarkdownPreviewBody({
 
   // Detect external body updates (Undo, Redo, Discard, Adopt latest, doc switch)
   // and release any stale inline session so restored text renders immediately.
-  if (body !== lastCommittedBody) {
+  // Normalize CRLF vs LF before comparing so pressing Enter on a single-line
+  // body after CRLF frontmatter never triggers a spurious session unmount.
+  if (
+    body.replace(/\r\n/gu, "\n") !== lastCommittedBody.replace(/\r\n/gu, "\n")
+  ) {
     setLastCommittedBody(body);
     if (activeSession !== null) {
       setActiveSession(null);
@@ -165,32 +184,35 @@ export function MarkdownPreviewBody({
     [onChangeBody],
   );
 
-  // Normalize any trailing spaces in an active heading or table cell right
-  // before save or blur without interrupting live typing.
+  // Normalize any trailing spaces in an edited heading or table cell right
+  // before save or blur without interrupting live typing or mutating untouched
+  // blocks on focus-then-blur no-ops.
   const normalizeActiveSessionBody = useCallback(
     (currentBody: string, session: ActiveEditSession | null): string => {
-      if (!session) return currentBody;
+      if (!session || !session.modified) return currentBody;
       if (session.kind === "heading") {
         return updateHeadingBlockText(
           currentBody,
           session.block,
           session.draftValue,
-          { trim: true },
+          { lineEnding, trim: true },
         );
       }
       if (session.kind === "table-cell") {
-        return updateMarkdownTableCell(
+        return replaceTableRowCells(
           currentBody,
-          session.block,
-          session.rowIndex,
+          session.targetLineIndex,
+          session.initialRowCells,
           session.colIndex,
           session.draftValue,
-          { trim: true },
+          session.hasLeadingPipe,
+          session.hasTrailingPipe,
+          { lineEnding, trim: true },
         );
       }
       return currentBody;
     },
-    [],
+    [lineEnding],
   );
 
   useEffect(() => {
@@ -213,6 +235,7 @@ export function MarkdownPreviewBody({
       kind: "empty-root",
       sessionId: nextSessionIdRef.current++,
       draftValue: bodyRef.current,
+      modified: false,
     });
   }
 
@@ -225,6 +248,7 @@ export function MarkdownPreviewBody({
           sessionId,
           block,
           draftValue: block.text,
+          modified: false,
         });
         return;
       case "paragraph":
@@ -234,6 +258,7 @@ export function MarkdownPreviewBody({
           startLine: block.startLine,
           endLine: block.endLine,
           draftValue: block.text,
+          modified: false,
         });
         return;
       case "blockquote":
@@ -243,6 +268,7 @@ export function MarkdownPreviewBody({
           startLine: block.startLine,
           endLine: block.endLine,
           draftValue: block.text,
+          modified: false,
         });
         return;
       case "callout":
@@ -252,6 +278,7 @@ export function MarkdownPreviewBody({
           startLine: block.startLine,
           endLine: block.endLine,
           draftValue: block.rawLines.join("\n"),
+          modified: false,
         });
         return;
       case "fenced-code":
@@ -262,6 +289,7 @@ export function MarkdownPreviewBody({
           startLine: block.startLine,
           endLine: block.endLine,
           draftValue: block.code,
+          modified: false,
         });
         return;
       default:
@@ -280,6 +308,7 @@ export function MarkdownPreviewBody({
       blockId,
       lineIndex,
       draftValue: initialText,
+      modified: false,
     });
   }
 
@@ -289,13 +318,31 @@ export function MarkdownPreviewBody({
     colIndex: number,
     initialText: string,
   ) {
+    const targetLineIndex =
+      rowIndex < 0 ? block.startLine : block.startLine + 2 + rowIndex;
+    const rawLines = bodyRef.current.split(/\r?\n/u);
+    const existingLine = rawLines[targetLineIndex] ?? "";
+    const parsedCells = splitMarkdownTableRow(existingLine);
+    const totalCols = Math.max(
+      block.headers.length,
+      parsedCells.length,
+      colIndex + 1,
+    );
+    while (parsedCells.length < totalCols) {
+      parsedCells.push("");
+    }
     openSession({
       kind: "table-cell",
       sessionId: nextSessionIdRef.current++,
       block,
       rowIndex,
       colIndex,
+      targetLineIndex,
+      initialRowCells: parsedCells,
+      hasLeadingPipe: existingLine.trimStart().startsWith("|"),
+      hasTrailingPipe: existingLine.trimEnd().endsWith("|"),
       draftValue: initialText,
+      modified: false,
     });
   }
 
@@ -325,19 +372,32 @@ export function MarkdownPreviewBody({
 
   function applyDraftToSession(nextValue: string, coalesceKey?: string) {
     const session = activeSessionRef.current;
-    if (!session) return;
+    if (!session || nextValue === session.draftValue) return;
     const currentBody = bodyRef.current;
 
     switch (session.kind) {
       case "empty-root": {
-        setActiveSession({ ...session, draftValue: nextValue });
-        commitBody(nextValue, coalesceKey);
+        const formatted =
+          lineEnding === "\r\n"
+            ? nextValue.replace(/\r?\n/gu, "\r\n")
+            : nextValue.replace(/\r\n/gu, "\n");
+        setActiveSession({
+          ...session,
+          draftValue: nextValue,
+          modified: true,
+        });
+        commitBody(formatted, coalesceKey);
         return;
       }
       case "heading": {
-        setActiveSession({ ...session, draftValue: nextValue });
+        setActiveSession({
+          ...session,
+          draftValue: nextValue,
+          modified: true,
+        });
         commitBody(
           updateHeadingBlockText(currentBody, session.block, nextValue, {
+            lineEnding,
             trim: false,
           }),
           coalesceKey,
@@ -351,6 +411,7 @@ export function MarkdownPreviewBody({
           ...session,
           endLine: nextEndLine,
           draftValue: nextValue,
+          modified: true,
         });
         commitBody(
           replaceBodyLineRange(
@@ -358,6 +419,7 @@ export function MarkdownPreviewBody({
             session.startLine,
             session.endLine,
             replacementLines,
+            lineEnding,
           ),
           coalesceKey,
         );
@@ -372,6 +434,7 @@ export function MarkdownPreviewBody({
           ...session,
           endLine: nextEndLine,
           draftValue: nextValue,
+          modified: true,
         });
         commitBody(
           replaceBodyLineRange(
@@ -379,6 +442,7 @@ export function MarkdownPreviewBody({
             session.startLine,
             session.endLine,
             quoteLines,
+            lineEnding,
           ),
           coalesceKey,
         );
@@ -391,6 +455,7 @@ export function MarkdownPreviewBody({
           ...session,
           endLine: nextEndLine,
           draftValue: nextValue,
+          modified: true,
         });
         commitBody(
           replaceBodyLineRange(
@@ -398,6 +463,7 @@ export function MarkdownPreviewBody({
             session.startLine,
             session.endLine,
             rawLines,
+            lineEnding,
           ),
           coalesceKey,
         );
@@ -419,33 +485,50 @@ export function MarkdownPreviewBody({
             endLine: session.endLine,
           },
           nextValue,
+          lineEnding,
         );
         setActiveSession({
           ...session,
           endLine: nextEndLine,
           draftValue: nextValue,
+          modified: true,
         });
         commitBody(updatedBody, coalesceKey);
         return;
       }
       case "list-item": {
-        setActiveSession({ ...session, draftValue: nextValue });
+        setActiveSession({
+          ...session,
+          draftValue: nextValue,
+          modified: true,
+        });
         commitBody(
-          updateListItemTextAtLine(currentBody, session.lineIndex, nextValue),
+          updateListItemTextAtLine(
+            currentBody,
+            session.lineIndex,
+            nextValue,
+            lineEnding,
+          ),
           coalesceKey,
         );
         return;
       }
       case "table-cell": {
-        setActiveSession({ ...session, draftValue: nextValue });
+        setActiveSession({
+          ...session,
+          draftValue: nextValue,
+          modified: true,
+        });
         commitBody(
-          updateMarkdownTableCell(
+          replaceTableRowCells(
             currentBody,
-            session.block,
-            session.rowIndex,
+            session.targetLineIndex,
+            session.initialRowCells,
             session.colIndex,
             nextValue,
-            { trim: false },
+            session.hasLeadingPipe,
+            session.hasTrailingPipe,
+            { lineEnding, trim: false },
           ),
           coalesceKey,
         );
@@ -558,29 +641,10 @@ export function MarkdownPreviewBody({
 
   const visibleBlocks = blocks.filter((block) => block.kind !== "blank");
 
-  if (visibleBlocks.length === 0) {
-    return (
-      <div
-        aria-label={t(m.previewCanvasAria)}
-        className="min-h-[240px]"
-        data-testid="md-preview-body"
-      >
-        <button
-          className="block w-full rounded-md px-1 py-2 text-left text-[15px] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          data-testid="md-preview-empty-trigger"
-          onClick={startEmptyEdit}
-          type="button"
-        >
-          {t(m.emptyDocumentPlaceholder)}
-        </button>
-      </div>
-    );
-  }
-
   // When a block-level session (heading/paragraph/blockquote/callout/code) is
   // active, render it once at its pinned line range `[startLine, endLine)` so
-  // inserting blank lines or Markdown prefixes inside it never causes React to
-  // unmount or steal focus mid-keystroke.
+  // inserting blank lines, clearing the only paragraph, or typing Markdown
+  // prefixes never causes React to unmount or steal focus mid-keystroke.
   const pinnedRange =
     activeSession &&
     (activeSession.kind === "heading" ||
@@ -599,6 +663,25 @@ export function MarkdownPreviewBody({
               : activeSession.endLine,
         }
       : null;
+
+  if (visibleBlocks.length === 0 && !pinnedRange) {
+    return (
+      <div
+        aria-label={t(m.previewCanvasAria)}
+        className="min-h-[240px]"
+        data-testid="md-preview-body"
+      >
+        <button
+          className="block w-full rounded-md px-1 py-2 text-left text-[15px] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="md-preview-empty-trigger"
+          onClick={startEmptyEdit}
+          type="button"
+        >
+          {t(m.emptyDocumentPlaceholder)}
+        </button>
+      </div>
+    );
+  }
 
   const renderedItems: ReactNode[] = [];
   let activeEditorInserted = false;
@@ -793,6 +876,7 @@ export function MarkdownPreviewBody({
         body={body}
         hasSelection={hasSelection}
         key={block.id}
+        lineEnding={lineEnding}
         linkPromptOpen={linkPromptOpen}
         onApplyDraft={applyDraftToSession}
         onApplyFormat={handleApplyFormatToActive}
@@ -831,6 +915,7 @@ function MarkdownBlockView({
   block,
   body,
   hasSelection,
+  lineEnding,
   linkPromptOpen,
   onApplyDraft,
   onApplyFormat,
@@ -850,6 +935,7 @@ function MarkdownBlockView({
   readonly block: MarkdownBlock;
   readonly body: string;
   readonly hasSelection: boolean;
+  readonly lineEnding: "\n" | "\r\n";
   readonly linkPromptOpen: boolean;
   readonly onApplyDraft: (nextValue: string, coalesceKey?: string) => void;
   readonly onApplyFormat: (kind: InlineFormatKind, linkUrl?: string) => void;
@@ -908,6 +994,7 @@ function MarkdownBlockView({
           block={block}
           body={body}
           hasSelection={hasSelection}
+          lineEnding={lineEnding}
           linkPromptOpen={linkPromptOpen}
           onApplyDraft={onApplyDraft}
           onApplyFormat={onApplyFormat}
@@ -1079,6 +1166,7 @@ function ListBlockView({
   block,
   body,
   hasSelection,
+  lineEnding,
   linkPromptOpen,
   onApplyDraft,
   onApplyFormat,
@@ -1096,6 +1184,7 @@ function ListBlockView({
   readonly block: MarkdownListBlock;
   readonly body: string;
   readonly hasSelection: boolean;
+  readonly lineEnding: "\n" | "\r\n";
   readonly linkPromptOpen: boolean;
   readonly onApplyDraft: (nextValue: string, coalesceKey?: string) => void;
   readonly onApplyFormat: (kind: InlineFormatKind, linkUrl?: string) => void;
@@ -1145,7 +1234,9 @@ function ListBlockView({
                 }`}
                 data-testid="md-task-checkbox"
                 onClick={() =>
-                  onCommitBody(toggleTaskCheckboxAtLine(body, item.lineIndex))
+                  onCommitBody(
+                    toggleTaskCheckboxAtLine(body, item.lineIndex, lineEnding),
+                  )
                 }
                 role="checkbox"
                 type="button"
