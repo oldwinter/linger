@@ -1404,4 +1404,128 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(plain.container).toHaveTextContent('echo "$HOME" && echo "$-"');
     plain.unmount();
   });
+
+  it("keeps list-like arithmetic lines inside an open display block from stealing its indented closer (Round-12 P1-1)", async () => {
+    const { container, unmount } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"$$\nx\n- y\n  $$\nResult\n$$\nz\n$$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(2),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    const texValues = Array.from(
+      container.querySelectorAll(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      ),
+    ).map((el) => el.textContent ?? "");
+    expect(texValues[0]).toContain("x");
+    expect(texValues[0]).toContain("- y");
+    expect(texValues[1]).toBe("z");
+    expect(container).toHaveTextContent("Result");
+    unmount();
+
+    const listFirst = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"- $$\n  a\n  $$\n\nResult\n$$\nb\n\nc\n$$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        listFirst.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(2),
+    );
+    expect(listFirst.container.querySelector(".katex-error")).toBeNull();
+    listFirst.unmount();
+  });
+
+  it("shares one list-then-blockquote container identity between opener and continuation fences (Round-12 P1-2)", async () => {
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"- > $$\n  > a\n  > $$\n  > $$\n  > b\n  > $$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(2),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(
+      Array.from(
+        container.querySelectorAll(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        ),
+      ).map((el) => el.textContent),
+    ).toEqual(["a", "b"]);
+  });
+
+  it("does not let a rejected closer taint the next independent opener (Round-12 P2)", async () => {
+    const { container, unmount } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"$$\nsee `$?`\n$$\n$$\nx\n$$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(
+      container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    expect(container.querySelector("code")?.textContent).toBe("$?");
+    unmount();
+
+    for (const body of [
+      ["$$", "see `$?`", "$$", "Result", "$$", "x", "$$"].join("\n"),
+      [
+        "$$",
+        "see `$?`",
+        "",
+        "Result",
+        "$$",
+        "x",
+        "$$",
+        "Next",
+        "$$",
+        "y",
+        "$$",
+      ].join("\n"),
+      [
+        "$$",
+        "## Sample",
+        "~~~",
+        "$?",
+        "~~~",
+        "$$",
+        "## Result",
+        "$$",
+        "x",
+        "$$",
+      ].join("\n"),
+    ]) {
+      const preserved = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(
+          preserved.container.querySelectorAll(".katex-display").length,
+        ).toBeGreaterThanOrEqual(1),
+      );
+      expect(preserved.container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          preserved.container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toContain("x");
+      preserved.unmount();
+    }
+  });
 });

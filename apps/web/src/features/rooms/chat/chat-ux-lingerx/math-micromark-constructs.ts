@@ -165,11 +165,21 @@ function isRemainingBlank(line: string, cursor: LineCursor): boolean {
  * is subtracted from trailing container spaces so optional line-level indent
  * is never conflated with an enclosing list item's required container width.
  */
+interface BlockquoteSpaceRecord {
+  readonly qIndex: number;
+  readonly spaces: number;
+}
+
+interface OpeningContainerPrefix {
+  readonly blockquoteSpaces: readonly BlockquoteSpaceRecord[];
+  readonly frames: readonly ContainerFrame[];
+}
+
 function parseOpeningContainerPrefix(
   source: string,
   openStartOffset: number,
   initialSize: number,
-): readonly ContainerFrame[] {
+): OpeningContainerPrefix {
   let lineStart = openStartOffset;
   while (
     lineStart > 0 &&
@@ -181,6 +191,7 @@ function parseOpeningContainerPrefix(
   const prefix = source.slice(lineStart, openStartOffset);
   const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
   const frames: ContainerFrame[] = [];
+  const blockquoteSpaces: BlockquoteSpaceRecord[] = [];
 
   while (cursor.idx < prefix.length || cursor.virtualSpaces > 0) {
     const frameStartCol = cursor.col;
@@ -212,6 +223,7 @@ function parseOpeningContainerPrefix(
         cursor.col += 1;
         cursor.virtualSpaces = width - 1;
       }
+      blockquoteSpaces.push({ qIndex: frames.length, spaces });
       frames.push({ kind: "blockquote" });
       continue;
     }
@@ -234,7 +246,7 @@ function parseOpeningContainerPrefix(
     break;
   }
 
-  return frames;
+  return { blockquoteSpaces, frames };
 }
 
 function matchContainerFrames(
@@ -715,6 +727,7 @@ function computeSegmentMatchPlan(
   let lastNonCodeBlankOffset = -1;
   let lastNonCodeBlockBreakOffset = -1;
   let extraFrames: ContainerFrame[] = [];
+  let pendingParentFence: FenceLineEntry | null = null;
 
   for (
     let lineIndex = segment.startLineIndex;
@@ -753,7 +766,15 @@ function computeSegmentMatchPlan(
       effectiveCursorBase = snapshotCursor(partial.cursor);
     }
 
-    if (!isRemainingBlank(line, effectiveCursorBase)) {
+    // While a parent-container `$$` opener is pending its matching closer,
+    // arithmetic lines such as `- y` are math content, not a new child list
+    // container that could steal the parent closing fence (0..3 indent).
+    // A real child container opened before any parent opener (Round-11
+    // P1-2, `- $$` first) is unaffected because pending is still null then.
+    if (
+      pendingParentFence === null &&
+      !isRemainingBlank(line, effectiveCursorBase)
+    ) {
       openChildContainers(
         line,
         effectiveCursorBase,
@@ -847,6 +868,30 @@ function computeSegmentMatchPlan(
             nonSpaceBefore,
             startOffset: effectiveContentOffset,
           });
+          const fenceEntry = fences[fences.length - 1]!;
+          if (pendingParentFence === null) {
+            pendingParentFence = fenceEntry;
+          } else if (
+            !fenceEntry.hasMeta &&
+            fenceEntry.dollarCount >= pendingParentFence.dollarCount
+          ) {
+            const pending: FenceLineEntry = pendingParentFence;
+            const pairHasNonSpace: boolean =
+              fenceEntry.nonSpaceBefore - pending.nonSpaceAfter > 0;
+            const pairHasBlockBreak: boolean =
+              fenceEntry.blockBreakBefore - pending.blockBreakAfter > 0;
+            const pairIntersectsProtected: boolean = rangeIntersectsRanges(
+              pending.startOffset,
+              fenceEntry.lineEnd,
+              protectedRanges,
+            );
+            pendingParentFence =
+              pairHasNonSpace && !pairIntersectsProtected && !pairHasBlockBreak
+                ? null
+                : fenceEntry;
+          } else {
+            pendingParentFence = fenceEntry;
+          }
         }
       }
     }
@@ -1018,7 +1063,11 @@ function computeSegmentMatchPlan(
     for (let flag = 0; flag <= 1; flag += 1) {
       const effectiveKind = flag === 1 ? taintKindFromPrev[i]! : 0;
       const skipNextFlag =
-        taintKindForOpener[i] !== 0 && nextCloseIdx[i] === i + 1 ? 1 : 0;
+        effectiveKind === 0 &&
+        taintKindForOpener[i] !== 0 &&
+        nextCloseIdx[i] === i + 1
+          ? 1
+          : 0;
       let bestCount = dpCount[(i + 1) * dpStride + skipNextFlag]!;
       let bestTainted = dpTainted[(i + 1) * dpStride + skipNextFlag]!;
       let bestBlanks = dpBlanks[(i + 1) * dpStride + skipNextFlag]!;
@@ -1067,12 +1116,29 @@ function computeSegmentMatchPlan(
         rejectedOpenOffsets.add(fences[idx]!.startOffset);
       }
       incomingFlag =
-        taintKindForOpener[idx] !== 0 && nextCloseIdx[idx] === idx + 1 ? 1 : 0;
+        effectiveKind === 0 &&
+        taintKindForOpener[idx] !== 0 &&
+        nextCloseIdx[idx] === idx + 1
+          ? 1
+          : 0;
       idx += 1;
     }
   }
 
   return { matchedOpenToClose, rejectedOpenOffsets };
+}
+
+function segmentStartsWithListOpenerForFrames(
+  context: MathPlanContext,
+  frames: readonly ContainerFrame[],
+  openLineStart: number,
+): boolean {
+  const built = buildSegmentsForFrames(context, frames);
+  const segmentIndex = built.segmentIndexByLineStart.get(openLineStart);
+  return (
+    segmentIndex !== undefined &&
+    built.segments[segmentIndex]!.startsWithListOpener
+  );
 }
 
 /**
@@ -1091,12 +1157,109 @@ function resolveMatchedClosingMathFence(
 ): number | null {
   if (!source) return -1;
   void protectedRanges;
-  const frames = parseOpeningContainerPrefix(
+  const parsedPrefix = parseOpeningContainerPrefix(
     source,
     openStartOffset,
     initialSize,
   );
   const openLineStart = findLineBounds(source, openStartOffset).lineStart;
+  let frames: readonly ContainerFrame[] = parsedPrefix.frames;
+
+  // Round-12 P1-2: on continuation lines such as `  > $$` inside
+  // `- > $$`, the 2 leading spaces are the active list width before `>`,
+  // not optional blockquote indent. Reuse that width only when the
+  // augmented `[list, quote]` segment is established by a real list
+  // opener line in this document, so plain `  > $$` blockquotes at the
+  // root keep their `[quote]` identity.
+  if (parsedPrefix.blockquoteSpaces.length > 0) {
+    const parsedFrames = parsedPrefix.frames;
+    const insertByQIndex = new Map<number, number>();
+    for (const record of parsedPrefix.blockquoteSpaces) {
+      if (record.spaces >= 1 && record.spaces <= 3) {
+        insertByQIndex.set(record.qIndex, record.spaces);
+      }
+    }
+    const buildInsertCandidate = (onlyQIndex?: number): ContainerFrame[] => {
+      const candidate: ContainerFrame[] = [];
+      parsedFrames.forEach((frame, frameIndex) => {
+        const spaces = insertByQIndex.get(frameIndex);
+        if (
+          spaces !== undefined &&
+          (onlyQIndex === undefined || onlyQIndex === frameIndex)
+        ) {
+          candidate.push({ indent: spaces, kind: "list" });
+        }
+        candidate.push(frame);
+      });
+      return candidate;
+    };
+    let accepted: readonly ContainerFrame[] | null = null;
+    if (insertByQIndex.size > 0) {
+      const allCandidate = buildInsertCandidate();
+      if (
+        segmentStartsWithListOpenerForFrames(
+          context,
+          allCandidate,
+          openLineStart,
+        )
+      ) {
+        accepted = allCandidate;
+      } else {
+        for (const qIndex of insertByQIndex.keys()) {
+          const singleCandidate = buildInsertCandidate(qIndex);
+          if (
+            segmentStartsWithListOpenerForFrames(
+              context,
+              singleCandidate,
+              openLineStart,
+            )
+          ) {
+            accepted = singleCandidate;
+            break;
+          }
+        }
+      }
+    }
+    if (
+      accepted === null &&
+      !segmentStartsWithListOpenerForFrames(
+        context,
+        parsedFrames,
+        openLineStart,
+      )
+    ) {
+      for (const record of parsedPrefix.blockquoteSpaces) {
+        if (accepted !== null || record.spaces < 4) continue;
+        const listIndex = record.qIndex - 1;
+        const existing = parsedFrames[listIndex];
+        if (!existing || existing.kind !== "list") continue;
+        for (const width of [
+          record.spaces,
+          record.spaces - 1,
+          record.spaces - 2,
+        ]) {
+          if (width <= 0 || width === existing.indent) continue;
+          const candidate = parsedFrames.map((frame, frameIndex) =>
+            frameIndex === listIndex
+              ? { indent: width, kind: "list" as const }
+              : frame,
+          );
+          if (
+            segmentStartsWithListOpenerForFrames(
+              context,
+              candidate,
+              openLineStart,
+            )
+          ) {
+            accepted = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (accepted !== null) frames = accepted;
+  }
+
   const built = buildSegmentsForFrames(context, frames);
   const segmentIndex = built.segmentIndexByLineStart.get(openLineStart);
   let segment: ContainerSegment;
