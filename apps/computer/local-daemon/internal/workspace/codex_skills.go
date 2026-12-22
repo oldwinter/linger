@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,8 @@ const (
 	maxCodexSkillWalkDepth   = 8
 	skillDirReadBatchSize    = 256
 	maxCodexConfigBytes      = 4 * 1024 * 1024
+	maxStandaloneYAMLDepth   = 128
+	maxStandaloneYAMLNodes   = 4096
 
 	codexSourcePriorityUser   = 1
 	codexSourcePriorityCodex  = 2
@@ -260,7 +263,7 @@ func parseCodexSkillFrontmatterBlock(block, fallbackDirName string) (meta skillF
 	if !ok {
 		return skillFrontmatter{}, false, false
 	}
-	lines := strings.Split(block, "\n")
+	lines := splitYAMLLines(block)
 
 	var (
 		nameNode        *yaml.Node
@@ -466,7 +469,349 @@ func isValidStandaloneYAMLValue(scalar string) bool {
 		return false
 	}
 	var extra yaml.Node
-	return errors.Is(dec.Decode(&extra), io.EOF)
+	if !errors.Is(dec.Decode(&extra), io.EOF) {
+		return false
+	}
+	validator := standaloneYAMLValidator{
+		lines:  splitYAMLLines(scalar),
+		active: make(map[*yaml.Node]bool),
+	}
+	_, ok := validator.canonicalKey(&doc, 0)
+	return ok
+}
+
+type standaloneYAMLValidator struct {
+	lines   []string
+	visited int
+	active  map[*yaml.Node]bool
+}
+
+func (v *standaloneYAMLValidator) canonicalKey(node *yaml.Node, depth int) (string, bool) {
+	if node == nil || depth > maxStandaloneYAMLDepth {
+		return "", false
+	}
+	v.visited++
+	if v.visited > maxStandaloneYAMLNodes {
+		return "", false
+	}
+	switch node.Kind {
+	case yaml.AliasNode:
+		if node.Alias == nil || v.active[node.Alias] {
+			return "", false
+		}
+		v.active[node.Alias] = true
+		key, ok := v.canonicalKey(node.Alias, depth+1)
+		delete(v.active, node.Alias)
+		return key, ok
+	case yaml.DocumentNode:
+		if len(node.Content) != 1 {
+			return "", false
+		}
+		return v.canonicalKey(node.Content[0], depth+1)
+	case yaml.ScalarNode:
+		return v.canonicalScalarKey(node)
+	case yaml.SequenceNode:
+		parts := make([]string, 0, len(node.Content))
+		for _, child := range node.Content {
+			part, ok := v.canonicalKey(child, depth+1)
+			if !ok {
+				return "", false
+			}
+			parts = append(parts, encodeCanonicalLen(part))
+		}
+		seqKey := "seq:[" + strings.Join(parts, ",") + "]"
+		return v.wrapNodeTag(node, seqKey), true
+	case yaml.MappingNode:
+		if len(node.Content)%2 != 0 {
+			return "", false
+		}
+		seenKeys := make(map[string]struct{}, len(node.Content)/2)
+		entries := make([]string, 0, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k, ok := v.canonicalKey(node.Content[i], depth+1)
+			if !ok {
+				return "", false
+			}
+			if _, dup := seenKeys[k]; dup {
+				return "", false
+			}
+			seenKeys[k] = struct{}{}
+			val, ok := v.canonicalKey(node.Content[i+1], depth+1)
+			if !ok {
+				return "", false
+			}
+			entries = append(entries, encodeCanonicalLen(k)+encodeCanonicalLen(val))
+		}
+		sort.Strings(entries)
+		mapKey := "map:{" + strings.Join(entries, ",") + "}"
+		return v.wrapNodeTag(node, mapKey), true
+	default:
+		return "", false
+	}
+}
+
+func (v *standaloneYAMLValidator) wrapNodeTag(node *yaml.Node, inner string) string {
+	if node.Style&yaml.TaggedStyle != 0 {
+		return wrapCanonicalTag(node.ShortTag(), inner)
+	}
+	if hasYAMLNonSpecificBangTag(node, v.lines) {
+		return wrapCanonicalTag("!", inner)
+	}
+	return inner
+}
+
+func (v *standaloneYAMLValidator) canonicalScalarKey(node *yaml.Node) (string, bool) {
+	if node.Style&yaml.TaggedStyle != 0 {
+		tag := node.ShortTag()
+		switch tag {
+		case "!!null":
+			if !isYAMLPlainNullLiteral(node.Value) {
+				return "", false
+			}
+			return "null", true
+		case "!!bool":
+			b, ok := parseYAML12Bool(node.Value)
+			if !ok {
+				return "", false
+			}
+			return canonicalBoolKey(b), true
+		case "!!int":
+			return parseYAML12IntCanonical(node.Value)
+		case "!!float":
+			return parseYAML12FloatCanonical(node.Value)
+		case "!!str":
+			return canonicalStringKey(node.Value), true
+		default:
+			return wrapCanonicalTag(tag, canonicalUntaggedScalarKey(node)), true
+		}
+	}
+	if hasYAMLNonSpecificBangTag(node, v.lines) {
+		return wrapCanonicalTag("!", canonicalStringKey(node.Value)), true
+	}
+	return canonicalUntaggedScalarKey(node), true
+}
+
+func canonicalUntaggedScalarKey(node *yaml.Node) string {
+	if isQuotedOrBlockScalarStyle(node.Style) {
+		return canonicalStringKey(node.Value)
+	}
+	if node.Value == "" || isYAMLPlainNullLiteral(node.Value) {
+		return "null"
+	}
+	if b, ok := parseYAML12Bool(node.Value); ok {
+		return canonicalBoolKey(b)
+	}
+	if intKey, ok := parseYAML12IntCanonical(node.Value); ok {
+		return intKey
+	}
+	if isPlainYAML12FloatCandidate(node.Value) {
+		if floatKey, ok := parseYAML12FloatCanonical(node.Value); ok {
+			return floatKey
+		}
+	}
+	return canonicalStringKey(node.Value)
+}
+
+func isPlainYAML12FloatCandidate(s string) bool {
+	return strings.ContainsAny(s, ".eE")
+}
+
+func encodeCanonicalLen(s string) string {
+	return strconv.Itoa(len(s)) + ":" + s
+}
+
+func canonicalStringKey(s string) string {
+	return "str:" + encodeCanonicalLen(s)
+}
+
+func canonicalBoolKey(b bool) string {
+	if b {
+		return "bool:true"
+	}
+	return "bool:false"
+}
+
+func wrapCanonicalTag(tag, inner string) string {
+	return "tag:" + encodeCanonicalLen(tag) + ":" + inner
+}
+
+func parseYAML12Bool(s string) (bool, bool) {
+	switch s {
+	case "true", "True", "TRUE":
+		return true, true
+	case "false", "False", "FALSE":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseYAML12IntCanonical(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	neg := false
+	rest := s
+	switch rest[0] {
+	case '+':
+		rest = rest[1:]
+	case '-':
+		neg = true
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return "", false
+	}
+	base := 10
+	digits := rest
+	switch {
+	case strings.HasPrefix(rest, "0x"):
+		base = 16
+		digits = rest[2:]
+	case strings.HasPrefix(rest, "0o"):
+		base = 8
+		digits = rest[2:]
+	case strings.HasPrefix(rest, "0b"):
+		base = 2
+		digits = rest[2:]
+	default:
+		if len(rest) > 1 && rest[0] == '0' {
+			return "", false
+		}
+	}
+	if digits == "" {
+		return "", false
+	}
+	for i := 0; i < len(digits); i++ {
+		if !isASCIIBaseDigit(digits[i], base) {
+			return "", false
+		}
+	}
+	u, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return "", false
+	}
+	if neg {
+		if u == 0 {
+			return "int:pos:0", true
+		}
+		const maxNegAbs = uint64(1) << 63
+		if u > maxNegAbs {
+			return "", false
+		}
+		if u == maxNegAbs {
+			return "int:neg:-9223372036854775808", true
+		}
+		return "int:neg:" + strconv.FormatInt(-int64(u), 10), true
+	}
+	return "int:pos:" + strconv.FormatUint(u, 10), true
+}
+
+func isASCIIBaseDigit(ch byte, base int) bool {
+	switch base {
+	case 2:
+		return ch == '0' || ch == '1'
+	case 8:
+		return ch >= '0' && ch <= '7'
+	case 10:
+		return ch >= '0' && ch <= '9'
+	case 16:
+		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+	default:
+		return false
+	}
+}
+
+func parseYAML12FloatCanonical(s string) (string, bool) {
+	switch s {
+	case ".inf", "+.inf", ".Inf", "+.Inf", ".INF", "+.INF":
+		return "float:+inf", true
+	case "-.inf", "-.Inf", "-.INF":
+		return "float:-inf", true
+	case ".nan", ".NaN", ".NAN":
+		return "float:nan", true
+	}
+	if !isStrictASCIIDecimalFloat(s) {
+		return "", false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", false
+	}
+	if f == 0 {
+		return "float:0", true
+	}
+	return "float:" + strconv.FormatUint(math.Float64bits(f), 16), true
+}
+
+func isStrictASCIIDecimalFloat(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	hasInt := i > intStart
+	hasFrac := false
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		hasFrac = i > fracStart
+	}
+	if !hasInt && !hasFrac {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+// splitYAMLLines splits YAML text into 0-indexed lines matching gopkg.in/yaml.v3's
+// lexical line-break accounting (CRLF as a single break, LF, bare CR, NEL
+// U+0085, LS U+2028, and PS U+2029) while preserving all empty lines so
+// yaml.Node (Line, Column) coordinates map accurately to source slices.
+func splitYAMLLines(s string) []string {
+	var lines []string
+	start := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch r {
+		case '\r':
+			lines = append(lines, s[start:i])
+			i += size
+			if i < len(s) && s[i] == '\n' {
+				i++
+			}
+			start = i
+		case '\n', '\u0085', '\u2028', '\u2029':
+			lines = append(lines, s[start:i])
+			i += size
+			start = i
+		default:
+			i += size
+		}
+	}
+	lines = append(lines, s[start:])
+	return lines
 }
 
 // stripUnquotedYAMLComment strips an inline YAML comment from an unquoted plain
@@ -525,7 +870,7 @@ func isYAMLPlainNullLiteral(value string) bool {
 // or comment lines such as `ref: &a\n  # one\n  # two\n  ! null`), which
 // gopkg.in/yaml.v3 drops into Tag == "!!null" with Style == 0.
 func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
-	if node == nil || node.Value == "" || node.Line <= 0 || node.Column <= 0 || node.Line > len(lines) {
+	if node == nil || node.Line <= 0 || node.Column <= 0 || node.Line > len(lines) {
 		return false
 	}
 	lineIdx := node.Line - 1
@@ -534,11 +879,15 @@ func hasYAMLNonSpecificBangTag(node *yaml.Node, lines []string) bool {
 	if colIdx < 0 || colIdx >= len(runes) {
 		return false
 	}
+	allowNextLine := node.Kind != yaml.ScalarNode || node.Value != ""
 	rest := stripUnquotedYAMLComment(string(runes[colIdx:]))
 	seenAnchor := false
 	for {
 		rest = strings.TrimLeft(rest, " \t")
 		if rest == "" {
+			if !allowNextLine {
+				return false
+			}
 			lineIdx++
 			if lineIdx >= len(lines) {
 				return false
@@ -590,7 +939,7 @@ func classifyCodexScalarNode(node *yaml.Node, lines []string) (value string, isN
 		return node.Value, false, true
 	}
 	if node.ShortTag() == "!!null" {
-		if node.Style&yaml.TaggedStyle == 0 && hasYAMLNonSpecificBangTag(node, lines) {
+		if node.Style&yaml.TaggedStyle == 0 && node.Value != "" && hasYAMLNonSpecificBangTag(node, lines) {
 			return node.Value, false, true
 		}
 		if node.Style&yaml.TaggedStyle == 0 && node.Value == "" {

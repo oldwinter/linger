@@ -4702,6 +4702,76 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			wantName:    "[a] [b]",
 			wantDesc:    "[*undef]",
 		},
+		{
+			name:        "non_specific_bang_tag_with_bare_cr_line_breaks",
+			raw:         []byte("---\nref: &a\r  # one\r  # two\r  ! null\nref2: &b\r\r  # one\r  ! ~\nname: *a\ndescription: *b\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "~",
+		},
+		{
+			name:        "non_specific_bang_tag_with_nel_ls_ps_line_breaks",
+			raw:         []byte("---\nfoo: bar\u0085ref: &a\u2028  # one\u2029  # two\u0085  ! null\nname: *a\ndescription: ok\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "null",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "tagged_literal_block_duplicate_flow_map_rewritten_with_single_quotes",
+			raw:         []byte("---\nname: !!str |-\n  tool: {foo, foo}\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '{foo, foo}'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "anchored_folded_block_invalid_int_tag_rewritten_with_single_quotes",
+			raw:         []byte("---\nname: &a >-\n  tool: [!!int hi]\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '[!!int hi]'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "tagged_literal_block_valid_int_tag_preserved_unquoted",
+			raw:         []byte("---\nname: !!str |-\n  tool: [!!int 42]\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: [!!int 42]",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "multiline_double_quoted_duplicate_flow_map_single_quoted",
+			raw:         []byte("---\nname: \"foo\n  tool: {foo, foo}\n  bar\"\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "foo tool: '{foo, foo}' bar",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "flow_duplicate_keys_and_invalid_explicit_tags_repaired_as_scalars",
+			raw:         []byte("---\nname: {null, ~}\ndescription: [!!bool maybe]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{null, ~}",
+			wantDesc:    "[!!bool maybe]",
+		},
+		{
+			name:        "flow_nested_map_order_dup_and_invalid_float_tag_repaired",
+			raw:         []byte("---\nname: {{a, b}, {b, a}}\ndescription: [!!float nope]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{{a, b}, {b, a}}",
+			wantDesc:    "[!!float nope]",
+		},
+		{
+			name:        "flow_alias_dup_and_invalid_null_tag_repaired",
+			raw:         []byte("---\nname: {&k a, *k}\ndescription: [!!null invalid]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{&k a, *k}",
+			wantDesc:    "[!!null invalid]",
+		},
+		{
+			name:        "flow_self_alias_cycle_and_hex_int_dup_repaired",
+			raw:         []byte("---\nname: {16, 0x10}\ndescription: [&a [*a]]\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{16, 0x10}",
+			wantDesc:    "[&a [*a]]",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -5010,6 +5080,31 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 		{
 			name:        "comment_pipe_before_indented_mapping_sets_block_state_rejected",
 			raw:         []byte("---\n# note: |\n  name: ok\n  description: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "multiline_single_quoted_duplicate_flow_map_rejected",
+			raw:         []byte("---\nname: 'foo\n  tool: {foo, foo}\n  bar'\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "flow_valid_explicit_int_tag_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: [!!int 42]\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "flow_valid_explicit_bool_tag_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: [!!bool true]\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "flow_valid_explicit_float_tag_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: [!!float 1.5]\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "flow_valid_unique_map_int_and_str_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {1, \"1\"}\n---\n"),
 			fallbackDir: "other-dir",
 		},
 	}
@@ -7023,6 +7118,328 @@ func TestCodexSkillRound13RepairAlignmentAndMultilineBangTag(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+// Round 14 P1-1, P1-2, P2: End-to-end and real Codex CLI 0.179.0 regression
+// tests for YAML lexical line-break node indexing (CR / NEL / LS / PS) and
+// bounded serde_yaml::Value flow-candidate validation (duplicate keys, explicit
+// scalar tags, alias cycles, and recursion/node limits).
+func TestCodexSkillRound14YAMLLineBreaksAndStandaloneFlowValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("standalone_flow_validator_bounds_alias_bomb_and_deep_nesting", func(t *testing.T) {
+		t.Parallel()
+
+		// Exponential alias expansion bomb (2^14 = 16384 leaves > 4096 cap).
+		bomb := "[&a [1,1],&b [*a,*a],&c [*b,*b],&d [*c,*c],&e [*d,*d],&f [*e,*e],&g [*f,*f],&h [*g,*g],&i [*h,*h],&j [*i,*i],&k [*j,*j],&l [*k,*k],&m [*l,*l],&n [*m,*m]]"
+		if isValidStandaloneYAMLValue(bomb) {
+			t.Fatal("isValidStandaloneYAMLValue accepted exponential alias bomb exceeding node cap")
+		}
+		deep := strings.Repeat("[", maxStandaloneYAMLDepth+5) + strings.Repeat("]", maxStandaloneYAMLDepth+5)
+		if isValidStandaloneYAMLValue(deep) {
+			t.Fatal("isValidStandaloneYAMLValue accepted flow sequence exceeding depth cap")
+		}
+		if isValidStandaloneYAMLValue("[&a [*a]]") {
+			t.Fatal("isValidStandaloneYAMLValue accepted self-referential alias cycle")
+		}
+	})
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	// P1-1: Anchored `! null` and `! ~` separated by bare CR, NEL, LS, or PS
+	// line breaks (including empty lines) resolve as literal "null"/"~" and
+	// stay disabled 0 -> 0 -> ... -> 0 across both sources and real Codex CLI.
+	for _, tc := range []struct {
+		label  string
+		name   string
+		stages []struct {
+			stage    string
+			manifest []byte
+		}
+	}{
+		{
+			label: "bang_null_yaml_line_breaks",
+			name:  "null",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{stage: "str_null_initial", manifest: []byte("---\nname: !!str null\ndescription: ok\n---\nBody\n")},
+				{stage: "bare_cr_comments", manifest: []byte("---\nref: &a\r  # one\r  # two\r  ! null\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "bare_cr_empty_lines", manifest: []byte("---\nfoo: bar\rref: &a\r\r  # one\r\r  ! null\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "nel_line_breaks", manifest: []byte("---\nfoo: bar\u0085ref: &a\u0085  # one\u0085  # two\u0085  ! null\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "ls_line_breaks", manifest: []byte("---\nfoo: bar\u2028ref: &a\u2028  # one\u2028  # two\u2028  ! null\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "ps_line_breaks", manifest: []byte("---\nfoo: bar\u2029ref: &a\u2029  # one\u2029  # two\u2029  ! null\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "str_null_restored", manifest: []byte("---\nname: !!str null\ndescription: ok\n---\nBody\n")},
+			},
+		},
+		{
+			label: "bang_tilde_yaml_line_breaks",
+			name:  "~",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{stage: "bang_tilde_initial", manifest: []byte("---\nname: ! ~\ndescription: ok\n---\nBody\n")},
+				{stage: "bare_cr_tilde", manifest: []byte("---\nref: &a\r  # one\r  # two\r  ! ~\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "nel_ls_ps_tilde", manifest: []byte("---\nfoo: bar\u0085ref: &a\u2028  # one\u2029  ! ~\nname: *a\ndescription: ok\n---\nBody\n")},
+				{stage: "bang_tilde_restored", manifest: []byte("---\nname: ! ~\ndescription: ok\n---\nBody\n")},
+			},
+		},
+	} {
+		for _, src := range sources {
+			t.Run("P1_1/"+tc.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				rulePrefix := "codex:"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					rulePrefix = "user:"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "other-dir")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %q\nenabled = false\n", rulePrefix+tc.name)
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				for _, st := range tc.stages {
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), st.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", st.stage, err)
+					}
+					if len(discovered) != 1 || discovered[0].Name != tc.name || discovered[0].Enabled {
+						t.Fatalf("stage %s DiscoverCodexSkills = %+v, want disabled %q", st.stage, discovered, tc.name)
+					}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", st.stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 0", st.stage, sum.LinkCount)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						for _, s := range cliSkills {
+							if s.Enabled {
+								t.Fatalf("stage %s real Codex CLI leaked %q as enabled: %+v", st.stage, tc.name, s)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+
+	// P1-2: Duplicate flow-map keys (`{foo, foo}`) and invalid explicit scalar
+	// tags (`[!!int hi]`) trigger single-quote rewriting inside tagged/anchored
+	// block scalars during retry while valid explicit tags (`[!!int 42]`) stay
+	// unquoted, staying disabled 0 -> 0 -> 0 under exact CLI source names.
+	for _, flowCase := range []struct {
+		label    string
+		wantName string
+		stages   []struct {
+			stage    string
+			manifest []byte
+		}
+	}{
+		{
+			label:    "tagged_block_duplicate_flow_map",
+			wantName: "tool: '{foo, foo}'",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{stage: "literal_initial", manifest: []byte("---\nname: \"tool: '{foo, foo}'\"\ndescription: ok\n---\nBody\n")},
+				{stage: "tagged_block_retry", manifest: []byte("---\nname: !!str |-\n  tool: {foo, foo}\ndescription: {a: b}\n---\nBody\n")},
+				{stage: "literal_restored", manifest: []byte("---\nname: \"tool: '{foo, foo}'\"\ndescription: ok\n---\nBody\n")},
+			},
+		},
+		{
+			label:    "anchored_block_invalid_int_tag",
+			wantName: "tool: '[!!int hi]'",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{stage: "literal_initial", manifest: []byte("---\nname: \"tool: '[!!int hi]'\"\ndescription: ok\n---\nBody\n")},
+				{stage: "anchored_block_retry", manifest: []byte("---\nname: &a >-\n  tool: [!!int hi]\ndescription: {a: b}\n---\nBody\n")},
+				{stage: "literal_restored", manifest: []byte("---\nname: \"tool: '[!!int hi]'\"\ndescription: ok\n---\nBody\n")},
+			},
+		},
+		{
+			label:    "tagged_block_valid_int_tag_unquoted",
+			wantName: "tool: [!!int 42]",
+			stages: []struct {
+				stage    string
+				manifest []byte
+			}{
+				{stage: "literal_initial", manifest: []byte("---\nname: \"tool: [!!int 42]\"\ndescription: ok\n---\nBody\n")},
+				{stage: "tagged_block_retry", manifest: []byte("---\nname: !!str |-\n  tool: [!!int 42]\ndescription: {a: b}\n---\nBody\n")},
+				{stage: "literal_restored", manifest: []byte("---\nname: \"tool: [!!int 42]\"\ndescription: ok\n---\nBody\n")},
+			},
+		},
+	} {
+		for _, src := range sources {
+			t.Run("P1_2/"+flowCase.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				rulePrefix := "codex:"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					rulePrefix = "user:"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "flow-block-skill")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %s\nenabled = false\n", tomlString(rulePrefix+flowCase.wantName))
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				for _, st := range flowCase.stages {
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), st.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", st.stage, err)
+					}
+					if len(discovered) != 1 || discovered[0].Name != flowCase.wantName || discovered[0].Enabled {
+						t.Fatalf("stage %s DiscoverCodexSkills = %+v, want disabled %q", st.stage, discovered, flowCase.wantName)
+					}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", st.stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 0", st.stage, sum.LinkCount)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						for _, s := range cliSkills {
+							if s.Enabled {
+								t.Fatalf("stage %s real Codex CLI leaked %q as enabled: %+v", st.stage, flowCase.wantName, s)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+
+	// P2: Single-quoted multiline `name: 'foo\n  tool: {foo, foo}\n  bar'` with
+	// `description: {a: b}` placed ahead of 256 `zz-valid-001..256` skills must
+	// be rejected (never displacing `zz-valid-256`) across 256 -> 256 -> 256 in
+	// both sources and real Codex CLI 0.179.0.
+	for _, src := range sources {
+		t.Run("P2/squote_dup_flow_map_never_displaces_zz_valid_256/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			wantNames := make(map[string]bool, maxCodexSkillCatalogEntries)
+			for i := 1; i <= maxCodexSkillCatalogEntries; i++ {
+				name := fmt.Sprintf("zz-valid-%03d", i)
+				wantNames[name] = true
+				writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion skill")
+			}
+
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+			badDir := filepath.Join(skillsRoot, "aaa-squote-dup-flow")
+			badManifest := []byte("---\nname: 'foo\n  tool: {foo, foo}\n  bar'\ndescription: {a: b}\n---\nBody\n")
+
+			assertExact256 := func(stage string) {
+				t.Helper()
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+				}
+				if len(discovered) != maxCodexSkillCatalogEntries {
+					t.Fatalf("stage %s DiscoverCodexSkills len = %d, want %d", stage, len(discovered), maxCodexSkillCatalogEntries)
+				}
+				gotGo := make(map[string]bool, len(discovered))
+				for _, sk := range discovered {
+					if !wantNames[sk.Name] || !sk.Enabled {
+						t.Fatalf("stage %s DiscoverCodexSkills unexpected skill: %+v", stage, sk)
+					}
+					gotGo[sk.Name] = true
+				}
+				if len(gotGo) != maxCodexSkillCatalogEntries {
+					t.Fatalf("stage %s DiscoverCodexSkills distinct names = %d, want %d", stage, len(gotGo), maxCodexSkillCatalogEntries)
+				}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != maxCodexSkillCatalogEntries {
+					t.Fatalf("stage %s projected LinkCount = %d, want %d", stage, sum.LinkCount, maxCodexSkillCatalogEntries)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					gotCLI := make(map[string]bool, maxCodexSkillCatalogEntries)
+					for _, s := range cliSkills {
+						if !s.Enabled {
+							continue
+						}
+						if !wantNames[s.Name] {
+							t.Fatalf("stage %s real Codex CLI enabled unexpected skill: %+v", stage, s)
+						}
+						gotCLI[s.Name] = true
+					}
+					if len(gotCLI) != maxCodexSkillCatalogEntries {
+						t.Fatalf("stage %s real Codex CLI enabled = %d (zz-valid-256=%v), want %d", stage, len(gotCLI), gotCLI["zz-valid-256"], maxCodexSkillCatalogEntries)
+					}
+				}
+			}
+
+			assertExact256("baseline_256")
+
+			if err := os.MkdirAll(badDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(badDir, "SKILL.md"), badManifest, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			assertExact256("with_invalid_squote_dup_flow")
+
+			if err := os.RemoveAll(badDir); err != nil {
+				t.Fatal(err)
+			}
+			assertExact256("after_removing_invalid_squote_dup_flow")
 		})
 	}
 }
