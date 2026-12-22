@@ -139,7 +139,6 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
-import { restoreComposerFocusIfSafe } from "./chat-ux-lingerx/composer-focus-guard";
 import { ComposerResizeHandle } from "./chat-ux-lingerx/composer-resize-handle";
 import { useComposerResize } from "./chat-ux-lingerx/use-composer-resize";
 
@@ -557,8 +556,10 @@ function useMessageComposer(
     if (draft.submitting || !restoreFocusAfterSendRef.current) return;
     restoreFocusAfterSendRef.current = false;
     if (chatComposer && !disabled && !voice.voiceMode.entered && !submitLabel) {
-      restoreComposerFocusIfSafe(draft.textareaRef.current, {
-        reason: "post_send",
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "post_send",
+        });
       });
     }
   }, [
@@ -592,8 +593,10 @@ function useMessageComposer(
       !voice.voiceMode.entered &&
       !submitLabel
     ) {
-      restoreComposerFocusIfSafe(draft.textareaRef.current, {
-        reason: "reply_finished",
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "reply_finished",
+        });
       });
     }
   }, [

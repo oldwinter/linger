@@ -81,6 +81,10 @@ import {
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
+const StreamingScrollToggle = lazy(async () => ({
+  default: (await import("./chat-ux-lingerx/streaming-scroll-toggle"))
+    .StreamingScrollToggle,
+}));
 const LazyRoomArchivedBanner = lazy(async () => ({
   default: (await import("../room-archived-banner")).RoomArchivedBanner,
 }));
@@ -88,7 +92,6 @@ import { QueuedMessagesBar } from "./queued-messages-bar";
 import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
-import { StreamingScrollToggle } from "./chat-ux-lingerx/streaming-scroll-toggle";
 import { composerMessages } from "./composer.messages";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
@@ -1251,7 +1254,11 @@ export function RoomChatComposerSection({
                 tenantId={tenantId}
               />
             </Suspense>
-            {!initialChat && !room.channel ? <StreamingScrollToggle /> : null}
+            {!initialChat && !room.channel ? (
+              <Suspense fallback={null}>
+                <StreamingScrollToggle />
+              </Suspense>
+            ) : null}
           </div>
         }
         onVoiceModePresentation={updateVoiceLiveDraft}
