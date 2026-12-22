@@ -44,6 +44,7 @@ describe("math-detection CommonMark sentinel", () => {
     "Intro\n$$\nno close\n\n```sh\necho $HOME\n```",
     "- Type ``echo\n$$ && echo $$``",
     "$$ see `$?` $$",
+    "$$\nsee `$?`\n$$",
     "1. Type `foo\n2. `echo $x$`",
     "Price $5 and $10, check `$?`",
     "Price $5 and $10, check ``echo $HOME``",
@@ -101,6 +102,7 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       "> Type ``echo\n> $$\n> ok``",
       "> Type ``echo\n> $$\n> ok``\n\n```sh\necho $HOME\n```",
       "$$ see `$?` $$",
+      "$$\nsee `$?`\n$$",
       "1. Type `foo\n2. `echo $x$`",
       "Price $5 and $10, check `$?`",
       "foo$bar$",
@@ -309,6 +311,66 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(quoteCode).toContain("echo");
     expect(quoteCode).toContain("$$");
     expect(quoteCode).toContain("ok");
+
+    const preCode = container.querySelector("pre code");
+    expect(preCode?.textContent?.trim()).toBe("echo $HOME");
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(copyBtn).not.toBeNull();
+    fireEvent.click(copyBtn!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo $HOME"));
+  });
+
+  it("prevents an unclosed $$ from pairing with a later valid $$ block across protected blockquote/fenced code and keeps $$\\nsee `$?`\\n$$ literal", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "Intro",
+          "$$",
+          "no close",
+          "",
+          "> Type ``echo",
+          "> $$",
+          "> ok``",
+          "",
+          "```sh",
+          "echo $HOME",
+          "```",
+          "",
+          "$$",
+          "see `$?`",
+          "$$",
+          "",
+          "$$",
+          "x",
+          "$$",
+        ].join("\n")}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+
+    const quoteCode =
+      container.querySelector("blockquote code")?.textContent ?? "";
+    expect(quoteCode).toContain("echo");
+    expect(quoteCode).toContain("$$");
+    expect(quoteCode).toContain("ok");
+
+    const allInlineCodes = Array.from(container.querySelectorAll("code")).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(allInlineCodes).toContain("$?");
 
     const preCode = container.querySelector("pre code");
     expect(preCode?.textContent?.trim()).toBe("echo $HOME");

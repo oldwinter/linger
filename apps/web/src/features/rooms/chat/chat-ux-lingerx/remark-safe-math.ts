@@ -23,6 +23,7 @@ interface HastElementNode {
 
 export interface RemarkSafeMathOptions {
   readonly protectedCodeRanges?: readonly SourceRange[];
+  readonly source?: string;
 }
 
 const FENCED_MATH_CODE_CLASS_PLACEHOLDER = "__lingerx_fenced_math_code__";
@@ -50,6 +51,7 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
 
     const safeExt = safeMathMicromarkExtension({
       current: options?.protectedCodeRanges ?? EMPTY_RANGES,
+      source: options?.source ?? "",
     });
     for (let i = beforeCount; i < extensions.length; i += 1) {
       const ext = extensions[i];

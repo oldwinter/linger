@@ -113,6 +113,7 @@ function createBaseParser(authorKind: MarkdownAuthorKind) {
 
 const activeProtectedRangesRef: ProtectedCodeRangesRef = {
   current: EMPTY_RANGES,
+  source: "",
 };
 
 const plainParsers = {
@@ -201,6 +202,7 @@ export function containsMathSyntax(
   }
   const protectedRanges = extractProtectedCodeRanges(markdown, authorKind);
   activeProtectedRangesRef.current = protectedRanges;
+  activeProtectedRangesRef.source = markdown;
   try {
     const tree = sentinelParsers[authorKind].parse(
       markdown,
@@ -208,5 +210,6 @@ export function containsMathSyntax(
     return treeContainsMathNode(tree);
   } finally {
     activeProtectedRangesRef.current = EMPTY_RANGES;
+    activeProtectedRangesRef.source = "";
   }
 }

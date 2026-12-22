@@ -104,7 +104,10 @@ export function MathMarkdownRenderer({
       markdown,
       authorKind,
     );
-    return [...remarkPlugins, [remarkSafeMath, { protectedCodeRanges }]];
+    return [
+      ...remarkPlugins,
+      [remarkSafeMath, { protectedCodeRanges, source: markdown }],
+    ];
   }, [authorKind, markdown, remarkPlugins]);
   const mergedRehypePlugins = useMemo(
     () => [
