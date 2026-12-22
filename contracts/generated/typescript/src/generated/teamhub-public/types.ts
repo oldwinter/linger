@@ -18325,6 +18325,11 @@ export interface components {
       due_at: components["schemas"]["Timestamp"];
       due_text?: string;
       source_ref: string;
+      /**
+       * Format: int64
+       * @description Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+       */
+      revision?: number;
       overdue: boolean;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];

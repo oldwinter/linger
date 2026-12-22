@@ -88,22 +88,7 @@ func (a *App) getNeedsYouInbox(c *gin.Context) {
 			Snoozed:        entry.Snoozed,
 		})
 	}
-	trackingItems := make([]httpapi.NeedsYouInboxTrackingItem, 0, len(inbox.DueTrackingItems))
-	for _, entry := range inbox.DueTrackingItems {
-		trackingItems = append(trackingItems, httpapi.NeedsYouInboxTrackingItem{
-			Id:           entry.ID,
-			Kind:         httpapi.NeedsYouInboxTrackingItemKind(entry.Kind),
-			Content:      entry.Content,
-			DueAt:        entry.DueAt,
-			DueText:      entry.DueText,
-			SourceRef:    entry.SourceRef,
-			Overdue:      entry.Overdue,
-			CreatedAt:    entry.CreatedAt,
-			UpdatedAt:    entry.UpdatedAt,
-			SnoozedUntil: entry.SnoozedUntil,
-			Snoozed:      entry.Snoozed,
-		})
-	}
+	trackingItems := needsYouInboxTrackingItems(inbox.DueTrackingItems)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, httpapi.NeedsYouInboxResponse{
 		GeneratedAt: inbox.GeneratedAt,
@@ -191,4 +176,29 @@ func optionalNonEmptyString(value string) *string {
 	}
 	v := value
 	return &v
+}
+
+func needsYouInboxTrackingItems(entries []needsyouinbox.TrackingItemEntry) []httpapi.NeedsYouInboxTrackingItem {
+	trackingItems := make([]httpapi.NeedsYouInboxTrackingItem, 0, len(entries))
+	for _, entry := range entries {
+		rev := entry.Revision
+		if rev < 1 {
+			rev = 1
+		}
+		trackingItems = append(trackingItems, httpapi.NeedsYouInboxTrackingItem{
+			Id:           entry.ID,
+			Kind:         httpapi.NeedsYouInboxTrackingItemKind(entry.Kind),
+			Content:      entry.Content,
+			DueAt:        entry.DueAt,
+			DueText:      entry.DueText,
+			SourceRef:    entry.SourceRef,
+			Revision:     &rev,
+			Overdue:      entry.Overdue,
+			CreatedAt:    entry.CreatedAt,
+			UpdatedAt:    entry.UpdatedAt,
+			SnoozedUntil: entry.SnoozedUntil,
+			Snoozed:      entry.Snoozed,
+		})
+	}
+	return trackingItems
 }

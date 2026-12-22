@@ -174,3 +174,43 @@ func TestAppendChangedRoomEventSkipsDeletingDirectRoomGracefully(t *testing.T) {
 		t.Fatalf("appended rooms=%v want %v", db.appendedRoomIDs, wantAppended)
 	}
 }
+
+func TestAppendChangedEventsHandlesOriginRoomAndRoomlessItems(t *testing.T) {
+	t.Run("with origin room emits room event and room attention", func(t *testing.T) {
+		db := &fakeRoomEventDB{}
+		origin := "room_origin"
+		err := appendChangedEvents(context.Background(), store.New(db), Item{
+			ID:           "wi_comment_origin",
+			TenantID:     "tenant_a",
+			OriginRoomID: &origin,
+			Version:      4,
+		}, "actor_alice")
+		if err != nil {
+			t.Fatalf("appendChangedEvents(origin) failed: %v", err)
+		}
+		if !slices.Equal(db.appendedRoomIDs, []string{"room_origin"}) {
+			t.Fatalf("appended rooms=%v want [room_origin]", db.appendedRoomIDs)
+		}
+		if !slices.Equal(db.invalidatedRooms, []string{"room_origin"}) {
+			t.Fatalf("invalidated rooms=%v want [room_origin]", db.invalidatedRooms)
+		}
+	})
+
+	t.Run("without origin room emits tenant work-items invalidation", func(t *testing.T) {
+		db := &fakeRoomEventDB{}
+		err := appendChangedEvents(context.Background(), store.New(db), Item{
+			ID:       "wi_comment_roomless",
+			TenantID: "tenant_a",
+			Version:  2,
+		}, "actor_alice")
+		if err != nil {
+			t.Fatalf("appendChangedEvents(roomless) failed: %v", err)
+		}
+		if len(db.appendedRoomIDs) != 0 {
+			t.Fatalf("expected zero room events for roomless item, got %v", db.appendedRoomIDs)
+		}
+		if !slices.Equal(db.invalidatedRooms, []string{"tenant_a"}) {
+			t.Fatalf("invalidated resources=%v want [tenant_a]", db.invalidatedRooms)
+		}
+	})
+}

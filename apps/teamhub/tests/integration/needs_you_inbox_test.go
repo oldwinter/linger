@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -65,6 +66,17 @@ type needsYouInboxTestResponse struct {
 		Snoozed        bool    `json:"snoozed"`
 		SnoozedUntil   *string `json:"snoozed_until"`
 	} `json:"herdr_terminals"`
+	DueTrackingItems []struct {
+		ID           string  `json:"id"`
+		Kind         string  `json:"kind"`
+		Content      string  `json:"content"`
+		DueAt        string  `json:"due_at"`
+		SourceRef    string  `json:"source_ref"`
+		Revision     *int64  `json:"revision"`
+		Overdue      bool    `json:"overdue"`
+		Snoozed      bool    `json:"snoozed"`
+		SnoozedUntil *string `json:"snoozed_until"`
+	} `json:"due_tracking_items"`
 }
 
 func TestWorkItemWaitingStateExternalLinksAndNeedsYouInbox(t *testing.T) {
@@ -624,5 +636,88 @@ func TestNeedsYouInboxPerHumanWorkItemSnoozeAndPreLimitFiltering(t *testing.T) {
 	decode(t, body, &aliceInbox)
 	if len(aliceInbox.HerdrTerminals) != 0 {
 		t.Fatalf("expected snoozed slash terminal hidden, got %+v", aliceInbox.HerdrTerminals)
+	}
+}
+
+func TestNeedsYouInboxDueTrackingItemsExposeRevisionBeyond50Cap(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, _, _ := newAgentCLIIdentity(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := 1; i <= 100; i++ {
+		id := fmt.Sprintf("ti_%032x", i)
+		dueAt := now.Add(-time.Duration(101-i) * time.Minute)
+		rev := int64(i + 2)
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO memory_index.tracking_items (
+				id, tenant_id, owner_actor_id, kind, status, content, due_at,
+				source_ref, source_date, source_timezone, revision, created_at, updated_at
+			) VALUES ($1, $2, 'actor_acme_alice', 'todo', 'open', $3, $4, '/library/wiki', $5, 'UTC', $6, $7, $7)
+		`, id, acmeTenant, fmt.Sprintf("Due follow-up #%03d", i), dueAt, now.Format("2006-01-02"), rev, dueAt); err != nil {
+			t.Fatalf("seed tracking item %d: %v", i, err)
+		}
+	}
+
+	// Fetch all 100 due tracking items via the Needs You inbox endpoint.
+	status, _, body := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/inbox/needs-you?include_snoozed=true&limit=100", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("getNeedsYouInbox status=%d body=%s", status, body)
+	}
+	var inbox needsYouInboxTestResponse
+	decode(t, body, &inbox)
+	if len(inbox.DueTrackingItems) != 100 {
+		t.Fatalf("len(due_tracking_items) = %d, want 100", len(inbox.DueTrackingItems))
+	}
+	for idx := 50; idx < 100; idx++ {
+		entry := inbox.DueTrackingItems[idx]
+		wantID := fmt.Sprintf("ti_%032x", idx+1)
+		wantRev := int64(idx + 3)
+		if entry.ID != wantID || entry.Revision == nil || *entry.Revision != wantRev {
+			t.Fatalf("due_tracking_items[%d] = (id=%q rev=%v), want (%q, %d)", idx, entry.ID, entry.Revision, wantID, wantRev)
+		}
+	}
+
+	// Item #75 (beyond Action Home's 50-item cap) can reject a stale revision (409)
+	// and complete directly using the authoritative revision returned by Needs You inbox.
+	item75 := inbox.DueTrackingItems[74]
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/action-home/tracking-items/"+item75.ID+"/act", map[string]any{
+		"action":            "complete",
+		"expected_revision": *item75.Revision - 1,
+	}, "")
+	if status != http.StatusConflict {
+		t.Fatalf("stale revision complete status=%d want 409 body=%s", status, body)
+	}
+
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/action-home/tracking-items/"+item75.ID+"/act", map[string]any{
+		"action":            "complete",
+		"expected_revision": *item75.Revision,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("complete item #75 with inbox revision status=%d body=%s", status, body)
+	}
+	var actResp struct {
+		TrackingItemID string `json:"tracking_item_id"`
+		Status         string `json:"status"`
+		Revision       int64  `json:"revision"`
+	}
+	decode(t, body, &actResp)
+	if actResp.TrackingItemID != item75.ID || actResp.Status != "done" || actResp.Revision != *item75.Revision+1 {
+		t.Fatalf("unexpected complete response for item #75: %+v", actResp)
+	}
+
+	// Item #88 (also beyond 50-item cap) can reschedule directly using its inbox revision.
+	item88 := inbox.DueTrackingItems[87]
+	tomorrow := now.Add(24 * time.Hour).Format(time.RFC3339)
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/action-home/tracking-items/"+item88.ID+"/act", map[string]any{
+		"action":            "reschedule",
+		"due_at":            tomorrow,
+		"expected_revision": *item88.Revision,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("reschedule item #88 with inbox revision status=%d body=%s", status, body)
+	}
+	decode(t, body, &actResp)
+	if actResp.TrackingItemID != item88.ID || actResp.Status != "open" || actResp.Revision != *item88.Revision+1 {
+		t.Fatalf("unexpected reschedule response for item #88: %+v", actResp)
 	}
 }

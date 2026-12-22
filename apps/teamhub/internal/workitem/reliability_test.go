@@ -250,3 +250,55 @@ func TestMutatingWorkItemHandlersEnforceLockDeliveryScopeOrdering(t *testing.T) 
 		}
 	}
 }
+
+func TestCommentMutationsEmitChangedEventsAfterLockDeliveryScope(t *testing.T) {
+	commentHandlers := map[string][]string{
+		"comments.go":         {"createComment"},
+		"comment_commands.go": {"updateComment", "deleteComment"},
+	}
+
+	fset := token.NewFileSet()
+	for filename, funcs := range commentHandlers {
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
+		}
+		decls := map[string]*ast.FuncDecl{}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				decls[fn.Name.Name] = fn
+			}
+		}
+		for _, fnName := range funcs {
+			fn, ok := decls[fnName]
+			if !ok {
+				t.Fatalf("%s missing expected handler %s", filename, fnName)
+			}
+			var lockPos, changedEventPos token.Pos
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if fun, ok := call.Fun.(*ast.Ident); ok {
+					if fun.Name == "lockDeliveryScope" && lockPos == token.NoPos {
+						lockPos = call.Pos()
+					}
+					if fun.Name == "appendChangedEvents" && changedEventPos == token.NoPos {
+						changedEventPos = call.Pos()
+					}
+				}
+				return true
+			})
+			if lockPos == token.NoPos {
+				t.Errorf("%s:%s does not call lockDeliveryScope", filename, fnName)
+			}
+			if changedEventPos == token.NoPos {
+				t.Errorf("%s:%s does not call appendChangedEvents", filename, fnName)
+			}
+			if lockPos != token.NoPos && changedEventPos != token.NoPos && lockPos > changedEventPos {
+				t.Errorf("%s:%s calls appendChangedEvents before lockDeliveryScope", filename, fnName)
+			}
+		}
+	}
+}

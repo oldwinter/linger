@@ -45,6 +45,26 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   deliveryModeSteer: "Steer now",
   deliveryModeTooltip:
     "Choose whether this message waits in queue or steers the running assistant now.",
+  dictationCancel: "Cancel dictation",
+  dictationClearNotice: "Clear voice notice",
+  dictationConnecting: "Connecting mic…",
+  dictationFailedSimple: "Voice input could not finish. Please try again.",
+  dictationMicBusy: "Microphone is currently in use by another voice session.",
+  dictationOffline: "Voice input is unavailable while offline.",
+  dictationPartialErrorNotice:
+    "Voice input ended with an error. Captured text was kept—please review before sending.",
+  dictationPartialTimeoutNotice:
+    "Transcription timed out. Unconfirmed text was inserted—please review before sending.",
+  dictationPermissionDenied:
+    "Microphone access is not allowed. Enable microphone permission in browser settings.",
+  dictationRecording: "Recording…",
+  dictationSpeechModelLoading: "Preparing speech recognition…",
+  dictationStart: "Voice input",
+  dictationStop: "Stop and insert",
+  dictationStopShort: "Done",
+  dictationTranscribing: "Transcribing…",
+  dictationUnavailable:
+    "Voice input is not enabled yet. Set up speech input in Voice settings.",
   dismissAction: "Dismiss",
   draftBadge: "Draft",
   draftSaveAsNoteInstead: "Save as note instead",
