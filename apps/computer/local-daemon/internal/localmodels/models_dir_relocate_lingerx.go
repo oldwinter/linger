@@ -715,7 +715,9 @@ func unlinkManifestVerified(path string, rec copiedFileRecord, useDestIdentity b
 	if manifestMatches(isolated, rec, useDestIdentity) && os.Remove(isolated) == nil {
 		return true, ""
 	}
-	if err := os.Rename(isolated, path); err == nil {
+	// Atomic no-replace restore: never overwrite a file that appeared at
+	// the original path while hashing; keep the isolated copy intact.
+	if err := restoreIsolatedNoReplace(isolated, path); err == nil {
 		return false, path
 	}
 	return false, isolated

@@ -293,7 +293,11 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		handler := NewModelStorageHTTPHandler(ModelStorageOptions{Library: library})
 		rec := httptest.NewRecorder()
 		body := strings.NewReader(`{"model_id":"` + storageTestModel + `","permanent":true}`)
+		started := time.Now()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/trash-delete", body))
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("504 response took %v; it must be written immediately, not after a synchronous refresh", elapsed)
+		}
 		if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "DELETE_OUTCOME_UNCONFIRMED") {
 			t.Fatalf("HTTP = %d %s, want 504 DELETE_OUTCOME_UNCONFIRMED", rec.Code, rec.Body.String())
 		}

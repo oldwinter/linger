@@ -352,8 +352,10 @@ func physicalFileKey(cleaned string, info os.FileInfo) string {
 }
 
 type freedCandidate struct {
-	path string
-	size uint64
+	path       string
+	size       uint64
+	nlink      uint32
+	nlinkKnown bool
 }
 
 // permanentFreedCandidates lists the model's exclusive present files on
@@ -382,17 +384,22 @@ func permanentFreedCandidates(storage *wire.LocalModelStorage) []freedCandidate 
 			continue
 		}
 		seen[key] = true
-		candidates = append(candidates, freedCandidate{path: cleaned, size: uint64(info.Size())})
+		nlink, known := fileLinkCount(info)
+		candidates = append(candidates, freedCandidate{path: cleaned, size: uint64(info.Size()), nlink: nlink, nlinkKnown: known})
 	}
 	return candidates
 }
 
-// verifiedFreedBytes credits only candidates confirmed gone after the
-// permanent-delete action. Anything still present (or unverifiable) earns
-// no reclaimed-space claim.
+// verifiedFreedBytes credits only candidates proven to be the last hard
+// link (nlink == 1 where the OS exposes it) and confirmed gone after the
+// permanent-delete action. Retained shared links and unverifiable counts
+// earn no reclaimed-space claim.
 func verifiedFreedBytes(candidates []freedCandidate) uint64 {
 	var total uint64
 	for _, candidate := range candidates {
+		if !candidate.nlinkKnown || candidate.nlink != 1 {
+			continue
+		}
 		if _, err := os.Lstat(candidate.path); os.IsNotExist(err) {
 			total += candidate.size
 		}
@@ -602,7 +609,9 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		candidates := permanentFreedCandidates(row.Storage)
 		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(trashDeleteActTimeout))
 		if !answered {
-			l.Refresh(ctx)
+			// Answer 504 immediately; refresh asynchronously so the model
+			// list converges without delaying the unconfirmed response.
+			go l.Refresh(context.Background())
 			return result, ErrDeleteOutcomeUnconfirmed
 		}
 		if refusal != nil {
@@ -745,14 +754,11 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 			return nil, fmt.Errorf("%w: model files are shared with other models; refusing Trash delete", ErrModelStorageUnknown)
 		}
 	}
-	weightsProved := false
-	for _, file := range storage.Files {
-		if file.Present && !file.Shared && file.Role == "weights" {
-			weightsProved = true
-		}
-	}
-	if !weightsProved {
-		return nil, fmt.Errorf("%w: no exclusive primary weights file is proven; refusing Trash delete", ErrModelStorageUnknown)
+	// Require the canonical primary weights file itself: a live, regular,
+	// exclusive inventory entry whose path matches PrimaryPath (compared
+	// both lexically and canonically inside the models directory).
+	if err := verifyPrimaryWeights(storage, canonModels); err != nil {
+		return nil, err
 	}
 
 	var targets []string
@@ -827,6 +833,44 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 		return nil, ErrModelStorageUnknown
 	}
 	return targets, nil
+}
+
+// verifyPrimaryWeights proves the canonical PrimaryPath is a live regular
+// exclusive weights entry inside the canonical models directory.
+func verifyPrimaryWeights(storage *wire.LocalModelStorage, canonModels string) error {
+	primary := strings.TrimSpace(storage.PrimaryPath)
+	if primary == "" || !filepath.IsAbs(primary) {
+		return fmt.Errorf("%w: model has no canonical primary weights path; refusing Trash delete", ErrModelStorageUnknown)
+	}
+	cleanPrimary := filepath.Clean(primary)
+	info, err := os.Lstat(cleanPrimary)
+	if err != nil {
+		return fmt.Errorf("%w: primary weights file is missing on disk; refusing Trash delete", ErrModelStorageUnknown)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ErrModelTrashPathRejected
+	}
+	resolved, err := filepath.EvalSymlinks(cleanPrimary)
+	if err != nil {
+		return ErrModelTrashPathRejected
+	}
+	if resolved == canonModels || !pathWithinRoot(filepath.Clean(resolved), canonModels) {
+		return ErrModelTrashPathRejected
+	}
+	canonPrimary := filepath.Clean(resolved)
+	for _, file := range storage.Files {
+		if !file.Present || file.Role != "weights" {
+			continue
+		}
+		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+		if cleaned == cleanPrimary || canonicalExistingPath(cleaned) == canonPrimary {
+			if file.Shared {
+				return fmt.Errorf("%w: primary weights file is shared; refusing Trash delete", ErrModelStorageUnknown)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: no exclusive primary weights entry matches the canonical path; refusing Trash delete", ErrModelStorageUnknown)
 }
 
 func validateInBase(p, canonBase string) (string, error) {
@@ -931,17 +975,29 @@ func (l *Library) pruneModelDiskRecords(modelID string) error {
 		}
 		path := filepath.Join(modelsDir, entry.Name())
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil {
+			if !os.IsNotExist(err) {
+				failures = append(failures, fmt.Errorf("stat per-model record %s: %w", entry.Name(), err))
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			failures = append(failures, fmt.Errorf("per-model record %s is not a regular file", entry.Name()))
 			continue
 		}
 		raw, err := readBounded(path, maxDeployRecordBytes)
 		if err != nil {
+			failures = append(failures, fmt.Errorf("read per-model record %s: %w", entry.Name(), err))
 			continue
 		}
 		var doc struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(raw, &doc) != nil || strings.TrimSpace(doc.ID) != modelID {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			failures = append(failures, fmt.Errorf("decode per-model record %s: %w", entry.Name(), err))
+			continue
+		}
+		if strings.TrimSpace(doc.ID) != modelID {
 			continue
 		}
 		if err := os.Remove(path); err != nil {

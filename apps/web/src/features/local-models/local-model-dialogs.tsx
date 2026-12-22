@@ -391,7 +391,7 @@ export function RemoveModelDialog({
             ? withAgents(
                 t(
                   permanent
-                    ? ux.removePermanentDescription
+                    ? ux.removePermanentDescriptionUpTo
                     : ux.removeTrashDescription,
                   { size: permanent ? (permanentSize ?? size) : size },
                 ),
@@ -442,7 +442,7 @@ export function RemoveModelDialog({
               />
               <span>
                 {permanentSize !== null
-                  ? t(ux.removePermanentCheckbox, { size: permanentSize })
+                  ? t(ux.removePermanentCheckboxUpTo, { size: permanentSize })
                   : t(ux.removePermanentCheckboxPlain)}
               </span>
             </label>

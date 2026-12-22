@@ -326,6 +326,50 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
     ).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("promises at most the stored bytes for permanent deletion", () => {
+    const { entry, view } = idleEntry();
+    entry.model = {
+      ...entry.model,
+      storage: {
+        dedicated_dir: false,
+        dir: "/models/qwen",
+        disk_bytes: gb(4),
+        files: [],
+        files_present: true,
+        primary_path: "/models/qwen/model.gguf",
+      },
+    };
+    const api = fakeStorageApi({
+      ok: true,
+      data: {
+        modelId: entry.model.id,
+        permanent: false,
+        trashed: true,
+        freedBytes: 0,
+      },
+    });
+    render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        isLocalDesktop
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    const label =
+      screen.getByTestId("remove-model-permanent").closest("label")
+        ?.textContent ?? "";
+    expect(label).toContain("free up to");
+    expect(label).not.toContain("to free 4");
+    fireEvent.click(screen.getByTestId("remove-model-permanent"));
+    expect(
+      screen.getByRole("dialog", { name: /Remove Qwen3 4B/ }).textContent ?? "",
+    ).toContain("frees up to");
+  });
 });
 
 describe("ModelStorageRelocateShortcut local identity gate", () => {

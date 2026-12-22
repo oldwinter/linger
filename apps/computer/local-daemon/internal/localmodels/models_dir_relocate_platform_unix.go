@@ -32,3 +32,27 @@ func fileIdentityOf(info os.FileInfo) (dev, ino uint64) {
 	ino, _ = strconv.ParseUint(fmt.Sprint(stat.Ino), 10, 64)
 	return dev, ino
 }
+
+// restoreIsolatedNoReplace atomically restores isolated to orig without ever
+// replacing an existing orig: it hard-links isolated at orig (failing with
+// EEXIST when orig is taken) and then removes the isolated name.
+func restoreIsolatedNoReplace(isolated, orig string) error {
+	if err := os.Link(isolated, orig); err != nil {
+		return err
+	}
+	return os.Remove(isolated)
+}
+
+// fileLinkCount returns the hard link count for info where the OS exposes
+// it; ok is false when unknown (conservative: never credit reclamation).
+func fileLinkCount(info os.FileInfo) (uint32, bool) {
+	stat, okStat := info.Sys().(*syscall.Stat_t)
+	if !okStat {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(fmt.Sprint(stat.Nlink), 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(n), true
+}

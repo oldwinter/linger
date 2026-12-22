@@ -184,6 +184,14 @@ function mapRelocationStatus(raw: unknown): LocalModelRelocationStatus {
  * (`/v1/local-models/logs`) and one-click tuning default reset
  * (`/v1/local-models/reset-defaults`) over the owner-only Daemon control.sock.
  */
+function isIndeterminateTransportError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const kind = (error as { readonly kind?: unknown }).kind;
+  return (
+    kind === "timeout" || kind === "aborted" || kind === "connection_reset"
+  );
+}
+
 export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   readonly #requestDaemon: DaemonControlRequester;
   readonly #daemonLogPath: string;
@@ -397,6 +405,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
     map: (data: Record<string, unknown>) => T,
     fallbackCode: string,
     timeoutMs = 120_000,
+    unconfirmedOnIndeterminate = false,
   ): Promise<LocalModelStorageResult<T>> {
     try {
       const res = await this.#requestDaemon(method, route, body, {
@@ -423,6 +432,14 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
             : "Local model storage request failed.",
       };
     } catch (error) {
+      if (unconfirmedOnIndeterminate && isIndeterminateTransportError(error)) {
+        return {
+          ok: false,
+          code: "DELETE_OUTCOME_UNCONFIRMED",
+          message:
+            "The delete outcome is unconfirmed. Verify the model state before retrying.",
+        };
+      }
       return {
         ok: false,
         code: "DAEMON_UNAVAILABLE",
@@ -533,8 +550,10 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       "TRASH_DELETE_FAILED",
       // Exceeds the daemon's 3-minute permanent-delete deadline so an
       // unconfirmed outcome surfaces as DELETE_OUTCOME_UNCONFIRMED (504)
-      // instead of a generic transport timeout.
+      // instead of a generic transport timeout; if the transport still
+      // times out indeterminately, map it to the same unconfirmed code.
       210_000,
+      true,
     );
   }
 

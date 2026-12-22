@@ -91,13 +91,13 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   removeMoveToTrash: "Move to Trash",
   removeOutcomeUnconfirmedNotice:
     "We could not confirm whether this model was deleted. Check the model list before retrying.",
-  removePermanentCheckbox:
-    "Permanently delete to free {size} immediately (skip Trash)",
   removePermanentCheckboxPlain: "Permanently delete immediately (skip Trash)",
-  removePermanentDescription:
-    "Permanently deletes its files and frees {size} of disk right away. This cannot be undone.",
+  removePermanentCheckboxUpTo:
+    "Permanently delete to free up to {size} immediately (skip Trash)",
   removePermanentDescriptionPlain:
     "Permanently deletes its files right away. This cannot be undone.",
+  removePermanentDescriptionUpTo:
+    "Permanently deletes its files and frees up to {size} of disk right away. This cannot be undone.",
   removePermanentlyDeletedToast: "Deleted permanently. Freed {size}.",
   removePermanentlyDeletedToastPlain: "Deleted permanently.",
   removeTrashDescription:

@@ -105,6 +105,28 @@ describe("model storage bridge (trash + relocate)", () => {
     });
   });
 
+  it("maps indeterminate trash-delete transport timeouts to DELETE_OUTCOME_UNCONFIRMED", async () => {
+    const timeoutError = Object.assign(new Error("control request timed out"), {
+      kind: "timeout",
+    });
+    const requestDaemon = vi.fn().mockRejectedValue(timeoutError);
+    const bridge = new LocalModelsUxBridge({
+      requestDaemon: requestDaemon as never,
+      userDataDir: "/tmp",
+    });
+    const res = await bridge.trashDeleteModel({
+      modelId: "qwen3-4b:Q4_K_M",
+      permanent: true,
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      code: "DELETE_OUTCOME_UNCONFIRMED",
+    });
+    // Non-delete calls keep the generic unavailable mapping.
+    const storageRes = await bridge.getModelStorage();
+    expect(storageRes).toMatchObject({ ok: false, code: "DAEMON_UNAVAILABLE" });
+  });
+
   it("forwards relocate + cancel and returns the native picker path", async () => {
     const { bridge, requestDaemon } = bridgeWith(
       {
