@@ -91,6 +91,14 @@ const NON_SECRET_STATUS_WORDS = new Set([
   "[redacted]",
 ]);
 
+const NON_SECRET_TOKEN_PREDICATE_WORDS = new Set([
+  "attached",
+  "available",
+  "configured",
+  "provided",
+  "supplied",
+]);
+
 const EXTRA_SOURCE_NAMES: Readonly<Record<string, string>> = {
   calendar: "Calendar",
   feishu: "Feishu",
@@ -110,13 +118,17 @@ const NEGATION_LEAD_RE =
 
 // Idiomatic positive missing/unauthenticated error phrases ("no healthy upstream",
 // "No valid token", "not logged in") describe real failures rather than negating
-// an error; exempt them from negation stripping and classify them directly so
-// conflicting follow-up statuses (e.g. "No valid token: HTTP 503") still resolve
+// an error; exempt them from negation stripping and classify them directly only
+// when followed by an explicit phrase boundary or missing-credential predicate so
+// prose like "(no API key required)" or "No credentials were rejected" stays
+// negated, while conflicting pairs ("No valid token: HTTP 503") still resolve
 // honestly to "unknown".
-const POSITIVE_NO_ERROR_LOOKAHEAD =
-  "(?! (?:error|errors|failure|failures|issue|issues|problem|problems|warning|warnings|exception|exceptions)\\b)";
-const POSITIVE_NO_AUTH_PHRASE = `(?:valid (?:(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-])?(?:tokens?|credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))|(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-]tokens?|(?:oauth |auth(?:entication)? )?credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))\\b${POSITIVE_NO_ERROR_LOOKAHEAD}`;
-const POSITIVE_NO_TRANSIENT_PHRASE = `(?:(?:healthy|available) (?:upstreams?|backends?|hosts?|servers?|endpoints?)|(?:upstreams?|backends?) available|route to host|such host)\\b${POSITIVE_NO_ERROR_LOOKAHEAD}`;
+const PHRASE_END_LOOKAHEAD =
+  "(?=$|[:;,.\\)\\]\\r\\n\\u2014]|-(?=$|[\\s-])| [[(\\-\\u2014])";
+const POSITIVE_NO_AUTH_TAIL = `(?: (?:(?:found|provided|supplied|configured|available|present|set|given|attached)(?=$|[:;,.\\)\\]\\r\\n\\u2014]|-(?=$|[\\s-])| [[(\\-\\u2014]| (?:in|for|on|at)\\b)|in (?:the )?request${PHRASE_END_LOOKAHEAD})|${PHRASE_END_LOOKAHEAD})`;
+const POSITIVE_NO_TRANSIENT_TAIL = `(?: (?:available|found)${PHRASE_END_LOOKAHEAD}|${PHRASE_END_LOOKAHEAD})`;
+const POSITIVE_NO_AUTH_PHRASE = `(?:valid (?:(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-])?(?:tokens?|credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))|(?:oauth|access|refresh|auth(?:entication)?|bearer)[ _-]tokens?|(?:oauth |auth(?:entication)? )?credentials?|api[ _-]keys?|authorization (?:header|tokens?|credentials?))\\b${POSITIVE_NO_AUTH_TAIL}`;
+const POSITIVE_NO_TRANSIENT_PHRASE = `(?:(?:healthy|available) (?:upstreams?|backends?|hosts?|servers?|endpoints?)|(?:upstreams?|backends?) available|route to host|such host)\\b${POSITIVE_NO_TRANSIENT_TAIL}`;
 const POSITIVE_NOT_AUTH_PHRASE =
   "(?:authorized|authenticated|logged in|signed in)\\b";
 
@@ -334,7 +346,7 @@ function stripNegatedClauses(normalized: string): string {
     if (word === "no") {
       if (
         POSITIVE_NO_FOLLOW_RE.test(
-          withoutNonPrefix.slice(matchEnd, matchEnd + 64),
+          withoutNonPrefix.slice(matchEnd, matchEnd + 72),
         )
       ) {
         chunks.push(withoutNonPrefix.slice(cursor, matchEnd));
@@ -545,7 +557,18 @@ export function sanitizeSourceDiagnosticDetail(
 
   cleaned = cleaned.replace(
     SCHEME_AUTH_TOKEN_RE,
-    (_match, scheme: string) => `${scheme} ${REDACTED_SECRET}`,
+    (match, scheme: string, value: string) => {
+      if (scheme.toLowerCase() === "token") {
+        const lowerValue = value.toLowerCase();
+        if (
+          NON_SECRET_STATUS_WORDS.has(lowerValue) ||
+          NON_SECRET_TOKEN_PREDICATE_WORDS.has(lowerValue)
+        ) {
+          return match;
+        }
+      }
+      return `${scheme} ${REDACTED_SECRET}`;
+    },
   );
 
   cleaned = cleaned.replace(

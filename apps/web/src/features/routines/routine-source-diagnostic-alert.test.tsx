@@ -687,6 +687,52 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-22T01:59:00Z",
       },
+      {
+        id: "rt-public-feed-no-key-required",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Public Feed JSON Check",
+        instruction: "Read public JSON feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:00:00Z",
+        last_fire_detail:
+          'source "Public Feed" failed: Invalid JSON from public endpoint (no API key required)',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:00:00Z",
+      },
+      {
+        id: "rt-no-creds-rejected",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Credentials Rejected Check",
+        instruction: "Inspect auth probe",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:01:00Z",
+        last_fire_detail: "No credentials were rejected",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:01:00Z",
+      },
+      {
+        id: "rt-503-no-key-required",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Public Feed 503 Watch",
+        instruction: "Read public status feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:02:00Z",
+        last_fire_detail: "HTTP 503 Service Unavailable (no API key required)",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:02:00Z",
+      },
     ]);
 
     const countAlert = await screen.findByTestId(
@@ -859,6 +905,128 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     );
     expect(noValidToken503Alert.textContent).not.toContain(
       zhDiag.summaryTransientGeneric,
+    );
+
+    const publicFeedNoKeyAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-public-feed-no-key-required",
+    );
+    expect(publicFeedNoKeyAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(publicFeedNoKeyAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(publicFeedNoKeyAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "Public Feed"),
+    );
+    expect(publicFeedNoKeyAlert.textContent).not.toContain(zhDiag.categoryAuth);
+
+    const noCredsRejectedAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-no-creds-rejected",
+    );
+    expect(noCredsRejectedAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(noCredsRejectedAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(noCredsRejectedAlert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+
+    const transientNoKeyRequiredAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-503-no-key-required",
+    );
+    expect(transientNoKeyRequiredAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(transientNoKeyRequiredAlert.textContent).toContain(
+      zhDiag.categoryTransient,
+    );
+    expect(transientNoKeyRequiredAlert.textContent).toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+  });
+
+  it("renders English UI regression assertions for no-API-key-required and no-credentials-were-rejected prose", async () => {
+    await setLanguage("en");
+    renderGlobalAutomationsPage([
+      {
+        id: "rt-en-public-feed-no-key-required",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Public Feed JSON Check",
+        instruction: "Read public JSON feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:00:00Z",
+        last_fire_detail:
+          'source "Public Feed" failed: Invalid JSON from public endpoint (no API key required)',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:00:00Z",
+      },
+      {
+        id: "rt-en-no-creds-rejected",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "No Credentials Rejected Check",
+        instruction: "Inspect auth probe",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:01:00Z",
+        last_fire_detail: "No credentials were rejected",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:01:00Z",
+      },
+      {
+        id: "rt-en-503-no-key-required",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Public Feed 503 Watch",
+        instruction: "Read public status feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:02:00Z",
+        last_fire_detail: "HTTP 503 Service Unavailable (no API key required)",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:02:00Z",
+      },
+    ]);
+
+    const publicFeedAlert = await screen.findByTestId(
+      "global-routine-missing-source-rt-en-public-feed-no-key-required",
+    );
+    expect(publicFeedAlert).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(publicFeedAlert.textContent).toContain("Source read failed");
+    expect(publicFeedAlert.textContent).toContain("Source: Public Feed");
+    expect(publicFeedAlert.textContent).not.toContain("Authorization failed");
+
+    const noCredsRejectedAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-en-no-creds-rejected",
+    );
+    expect(noCredsRejectedAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(noCredsRejectedAlert.textContent).toContain("Source read failed");
+    expect(noCredsRejectedAlert.textContent).not.toContain(
+      "Authorization failed",
+    );
+
+    const transientAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-en-503-no-key-required",
+    );
+    expect(transientAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(transientAlert.textContent).toContain(
+      "Service temporarily unavailable",
     );
   });
 

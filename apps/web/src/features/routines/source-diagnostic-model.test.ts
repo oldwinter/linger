@@ -37,11 +37,18 @@ describe("source-diagnostic-model", () => {
       "not signed in",
       "No valid token: HTTP 401 Unauthorized",
       "No valid token found",
+      "No valid token provided",
       "No access token",
+      "No access token available",
       "No auth token",
+      "No credentials provided",
       "No credentials configured",
+      "No credentials in request",
       "No API key",
+      "No API key configured",
+      "No API key set",
       "no HTTP 503 error; bad credentials",
+      "HTTP 401 Unauthorized (no healthy upstream was affected)",
     ])("classifies explicit auth/credential failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("auth_credential");
     });
@@ -69,10 +76,13 @@ describe("source-diagnostic-model", () => {
       "network error: socket hang up",
       "no healthy upstream (HTTP 503)",
       "no healthy upstream",
+      "no healthy upstream available",
       "no available upstream",
       "no healthy backend",
       "dial tcp 10.0.0.1:443: connect: no route to host",
       "lookup api.github.com: no such host",
+      "HTTP 503 Service Unavailable (no API key required)",
+      "HTTP 503 Service Unavailable (no credentials were rejected)",
       "context deadline exceeded",
       "gateway timeout",
       "timeout",
@@ -115,6 +125,16 @@ describe("source-diagnostic-model", () => {
       "no HTTP 503 error, bad credentials",
       "no credentials error occurred",
       "no api key errors",
+      // Codex Round 4 counter-examples: prose stating no credential is required or rejected.
+      "Invalid JSON from public endpoint (no API key required)",
+      "No credentials were rejected",
+      "No credentials failed",
+      "No API key needed",
+      "No API key-based auth required",
+      "No credentials found invalid",
+      "No credentials provided were rejected",
+      "No healthy upstream was dropped",
+      "No healthy upstream failed",
       "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
@@ -247,7 +267,7 @@ describe("source-diagnostic-model", () => {
         expect(parsed.kind).toBe("unknown");
       }
       expect(
-        parseAutomationSourceDiagnostic("no valid token ".repeat(1_300)).kind,
+        parseAutomationSourceDiagnostic("no valid token; ".repeat(1_250)).kind,
       ).toBe("auth_credential");
       const elapsedMs = performance.now() - startMs;
       expect(elapsedMs).toBeLessThan(250);
@@ -305,6 +325,25 @@ describe("source-diagnostic-model", () => {
         sourceName: "Auth-Gateway",
         sanitizedDetail:
           'source "Auth-Gateway" failed: unexpected payload shape',
+      });
+
+      const publicFeedNoApiKeyRequired = parseAutomationSourceDiagnostic(
+        'source "Public Feed" failed: Invalid JSON from public endpoint (no API key required)',
+      );
+      expect(publicFeedNoApiKeyRequired).toEqual({
+        kind: "unknown",
+        sourceName: "Public Feed",
+        sanitizedDetail:
+          'source "Public Feed" failed: Invalid JSON from public endpoint (no API key required)',
+      });
+
+      const missingTokenProvided = parseAutomationSourceDiagnostic(
+        'source "GitHub" failed: No valid token provided',
+      );
+      expect(missingTokenProvided).toEqual({
+        kind: "auth_credential",
+        sourceName: "GitHub",
+        sanitizedDetail: 'source "GitHub" failed: No valid token provided',
       });
     });
 
