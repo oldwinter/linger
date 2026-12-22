@@ -83,6 +83,7 @@ describe("source-diagnostic-model", () => {
       "lookup api.github.com: no such host",
       "HTTP 503 Service Unavailable (no API key required)",
       "HTTP 503 Service Unavailable (no credentials were rejected)",
+      "HTTP 503 Service Unavailable from https://example.invalid/feed?token=qa-unauthorized-demo",
       "context deadline exceeded",
       "gateway timeout",
       "timeout",
@@ -140,6 +141,14 @@ describe("source-diagnostic-model", () => {
       "No healthy upstream was dropped",
       "No healthy upstream failed",
       "No healthy upstream, backend or proxy failed",
+      // Codex Round 6 counter-examples: URL query params and secret values must not pollute classification.
+      "Invalid JSON from https://example.invalid/feed?token=qa-unauthorized-demo",
+      "Invalid JSON from https://example.invalid/feed?token=qa-reader-demo",
+      "Invalid JSON from https://example.invalid/feed?api_key=qa-timeout-demo&code=unauthorized",
+      '{"token":"qa-unauthorized-demo"}',
+      '{"token":"qa-unauthorized-demo',
+      "token: Token qa-unauthorized-demo",
+      "token: Bearer qa-timeout-demo",
       "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
@@ -271,6 +280,41 @@ describe("source-diagnostic-model", () => {
       expect(
         sanitizeSourceDiagnosticDetail('{"message":"token: demoOnly929xAVX"}'),
       ).toBe('{"message":"token: [REDACTED]"}');
+      // Codex Round 6: scheme+secret in key-value fields, truncated/escaped/multiline JSON secrets, URL query params.
+      expect(
+        sanitizeSourceDiagnosticDetail("token: Token demoOnly929xAVX"),
+      ).toBe("token: Token [REDACTED]");
+      expect(sanitizeSourceDiagnosticDetail("token: Bearer abc123")).toBe(
+        "token: Bearer [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("token: API-Key secret99")).toBe(
+        "token: API-Key [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("token: Bot secret99")).toBe(
+        "token: Bot [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail("token=Bearer abc123")).toBe(
+        "token=Bearer [REDACTED]",
+      );
+      expect(sanitizeSourceDiagnosticDetail('{"token":"demoOnly929xAVX')).toBe(
+        '{"token":"[REDACTED]',
+      );
+      expect(
+        sanitizeSourceDiagnosticDetail('{"token":"demo\\"Only929xAVX"}'),
+      ).toBe('{"token":"[REDACTED]"}');
+      expect(
+        sanitizeSourceDiagnosticDetail('{"token":\n  "demoOnly929xAVX"}'),
+      ).toBe('{"token":\n  "[REDACTED]"}');
+      expect(
+        sanitizeSourceDiagnosticDetail(
+          '{"outer":"{\\"token\\":\\"demoOnly929xAVX\\"}"}',
+        ),
+      ).toBe('{"outer":"{\\"token\\":\\"[REDACTED]\\"}"}');
+      expect(
+        sanitizeSourceDiagnosticDetail(
+          "Invalid JSON from https://example.invalid/feed?token=qa-unauthorized-demo",
+        ),
+      ).toBe("Invalid JSON from https://example.invalid/feed?token=[REDACTED]");
     });
 
     it("preserves non-secret diagnostic prose, HTTP statuses after token:, and lowercase token predicates", () => {
@@ -314,8 +358,10 @@ describe("source-diagnostic-model", () => {
         `no ${"word ".repeat(4_000)}`,
         `no (HTTP 500, HTTP 401) ${"word ".repeat(4_000)}`,
         `{"token":"${"a".repeat(20_000)}`,
+        `{"token":"${'\\"'.repeat(10_000)}`,
         `${'{"token":"'.repeat(2_000)}`,
         `token: ${"a".repeat(20_000)}`,
+        `https://example.invalid/feed?token=${"a".repeat(20_000)}`,
       ];
 
       const startMs = performance.now();
@@ -430,6 +476,25 @@ describe("source-diagnostic-model", () => {
         kind: "unknown",
         sourceName: null,
         sanitizedDetail: "No credentials, API keys or tokens were rejected",
+      });
+
+      const urlTokenUnauthorized = parseAutomationSourceDiagnostic(
+        "Invalid JSON from https://example.invalid/feed?token=qa-unauthorized-demo",
+      );
+      expect(urlTokenUnauthorized).toEqual({
+        kind: "unknown",
+        sourceName: null,
+        sanitizedDetail:
+          "Invalid JSON from https://example.invalid/feed?token=[REDACTED]",
+      });
+
+      const truncatedJsonToken = parseAutomationSourceDiagnostic(
+        'source "GitHub" failed: {"token":"demoOnly929xAVX',
+      );
+      expect(truncatedJsonToken).toEqual({
+        kind: "unknown",
+        sourceName: "GitHub",
+        sanitizedDetail: 'source "GitHub" failed: {"token":"[REDACTED]',
       });
     });
 

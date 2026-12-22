@@ -1206,6 +1206,143 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     }
   });
 
+  it("redacts scheme+token, truncated/escaped/multiline JSON tokens, and URL query token values in expanded details without polluting classification in zh-CN and English", async () => {
+    const r6Routines: TeamHubRoutine[] = [
+      {
+        id: "rt-r6-token-scheme-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Scheme Token Guard",
+        instruction: "Check scheme+token redaction",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:20:00Z",
+        last_fire_detail: "token: Token demoOnly929xAVX",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:20:00Z",
+      },
+      {
+        id: "rt-r6-token-scheme-bearer",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Scheme Bearer Guard",
+        instruction: "Check scheme+bearer redaction",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:21:00Z",
+        last_fire_detail: "token: Bearer abc123",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:21:00Z",
+      },
+      {
+        id: "rt-r6-truncated-json-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Truncated JSON Token Guard",
+        instruction: "Check 500-char truncated JSON token",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:22:00Z",
+        last_fire_detail: '{"token":"demoOnly929xAVX',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:22:00Z",
+      },
+      {
+        id: "rt-r6-escaped-json-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Escaped JSON Token Guard",
+        instruction: "Check escaped quote JSON token",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:23:00Z",
+        last_fire_detail: '{"token":"demo\\"Only929xAVX"}',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:23:00Z",
+      },
+      {
+        id: "rt-r6-multiline-json-token",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Multiline JSON Token Guard",
+        instruction: "Check multiline JSON token",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:24:00Z",
+        last_fire_detail: '{"token":\n  "demoOnly929xAVX"}',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:24:00Z",
+      },
+      {
+        id: "rt-r6-url-query-unauthorized",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "URL Query Token Classification Guard",
+        instruction: "Check URL query param does not pollute classification",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T02:25:00Z",
+        last_fire_detail:
+          "Invalid JSON from https://example.invalid/feed?token=qa-unauthorized-demo",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T02:25:00Z",
+      },
+    ];
+
+    for (const lang of ["zh-CN", "en"] as const) {
+      await setLanguage(lang);
+      const view = renderGlobalAutomationsPage(r6Routines);
+
+      await screen.findByTestId(
+        "global-routine-missing-source-rt-r6-token-scheme-token",
+      );
+
+      for (const [id, forbiddenSecret] of [
+        ["rt-r6-token-scheme-token", "demoOnly929xAVX"],
+        ["rt-r6-token-scheme-bearer", "abc123"],
+        ["rt-r6-truncated-json-token", "demoOnly929xAVX"],
+        ["rt-r6-escaped-json-token", "Only929xAVX"],
+        ["rt-r6-multiline-json-token", "demoOnly929xAVX"],
+        ["rt-r6-url-query-unauthorized", "qa-unauthorized-demo"],
+      ] as const) {
+        fireEvent.click(
+          screen.getByTestId(`global-routine-missing-source-toggle-${id}`),
+        );
+        const detail = screen.getByTestId(
+          `global-routine-missing-source-detail-${id}`,
+        );
+        expect(detail.textContent).toContain("[REDACTED]");
+        expect(detail.textContent).not.toContain(forbiddenSecret);
+      }
+
+      const urlQueryAlert = screen.getByTestId(
+        "global-routine-missing-source-rt-r6-url-query-unauthorized",
+      );
+      expect(urlQueryAlert).toHaveAttribute("data-diagnostic-kind", "unknown");
+      if (lang === "zh-CN") {
+        expect(urlQueryAlert.textContent).toContain(zhDiag.categoryUnknown);
+        expect(urlQueryAlert.textContent).not.toContain(zhDiag.categoryAuth);
+      } else {
+        expect(urlQueryAlert.textContent).toContain("Source read failed");
+        expect(urlQueryAlert.textContent).not.toContain("Authorization failed");
+      }
+
+      view.unmount();
+    }
+  });
+
   it("skips sanitization on collapsed healthy rows and parses missing-source diagnostics only once per row", async () => {
     const parseSpy = vi.spyOn(
       diagnosticModel,
