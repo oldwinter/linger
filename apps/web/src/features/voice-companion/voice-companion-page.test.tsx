@@ -20,11 +20,15 @@ import {
   resetMeetingCoachEnabledForTest,
   setMeetingCoachEnabled,
 } from "./meeting-coach-toggle";
+import { clearDesktopLocalAccountSignedOut } from "@/features/auth/desktop-local-account";
+import { useLogout } from "@/features/auth/use-logout";
 import {
   EXPERIMENTAL_FEATURES_STORAGE_PREFIX,
   setExperimentalFeatureEnabled,
 } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { browserRoomMessageOutbox } from "@/features/rooms/chat/room-message-outbox";
+import { applyTeamHubEventSignal } from "@/features/rooms/event-sync";
 import {
   anotherMeQueryKey,
   roomRoutinesQueryKey,
@@ -32,6 +36,7 @@ import {
   tenantRoutinesQueryKey,
 } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoomEvent } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -2048,6 +2053,414 @@ describe("VoiceCompanionPage", () => {
         page: { has_more: false },
       });
       view.unmount();
+    }
+  });
+
+  it("aborts in-flight morning routine scheduling on real useLogout without repopulating QueryCache or sending post-logout writes", async () => {
+    function LogoutButton() {
+      const { confirmLogout } = useLogout();
+      return (
+        <button onClick={confirmLogout} type="button">
+          Sign out now
+        </button>
+      );
+    }
+
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+    const baseRoutine = {
+      id: "routine-morning-logout-race",
+      revision: 1,
+      name: "Morning Commute Briefing",
+      instruction: "Deliver morning briefing.",
+      cadence: { kind: "daily", timezone: "UTC", hour: 7, minute: 30 },
+      mention_actor_id: "actor-another-me-1",
+    };
+
+    const scenarios: Array<{
+      name: "enabled" | "empty" | "paused";
+      items: Array<Record<string, unknown>>;
+    }> = [
+      { name: "enabled", items: [{ ...baseRoutine, enabled: true }] },
+      { name: "empty", items: [] },
+      { name: "paused", items: [{ ...baseRoutine, enabled: false }] },
+    ];
+
+    for (const scenario of scenarios) {
+      let getCount = 0;
+      let postCount = 0;
+      let patchCount = 0;
+      let postClickGetCompleted = false;
+      let releasePostClickGet!: () => void;
+      const postClickGetGate = new Promise<void>((resolve) => {
+        releasePostClickGet = resolve;
+      });
+
+      const outboxSpy = vi
+        .spyOn(browserRoomMessageOutbox, "clearAccount")
+        .mockResolvedValue();
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("POST", "/v0/auth/logout", () => undefined);
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return { items: [], page: { has_more: false } };
+        }
+        await postClickGetGate;
+        postClickGetCompleted = true;
+        return { items: scenario.items, page: { has_more: false } };
+      });
+      runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+        postCount += 1;
+        return {
+          id: "routine-should-not-create",
+          revision: 1,
+          enabled: true,
+          ...(body as Record<string, unknown>),
+        };
+      });
+      runtime.server.on("PATCH", "/v0/routines/{routineId}", () => {
+        patchCount += 1;
+        return { ...baseRoutine, enabled: true, revision: 2 };
+      });
+
+      const queryClient = createQueryClient();
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+              <Routes>
+                <Route
+                  element={
+                    <>
+                      <LogoutButton />
+                      <VoiceCompanionPage
+                        client={createCompanionClient()}
+                        scope={`logout-race-${scenario.name}`}
+                      />
+                    </>
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+                <Route
+                  element={<div data-testid="login-screen">Signed out</div>}
+                  path="/login"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        const scheduleButton = await screen.findByRole("button", {
+          name: "Schedule daily 07:30 morning briefing",
+        });
+        await waitFor(() => {
+          expect(getCount).toBe(1);
+        });
+
+        fireEvent.click(scheduleButton);
+        await waitFor(() => {
+          expect(getCount).toBe(2);
+        });
+
+        // Trigger real useLogout while the post-click GET is still in flight.
+        fireEvent.click(screen.getByRole("button", { name: "Sign out now" }));
+        expect(await screen.findByTestId("login-screen")).toBeVisible();
+        await waitFor(() => {
+          expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+        });
+
+        // Release the stale in-flight GET after logout has cleared QueryCache.
+        releasePostClickGet();
+        await waitFor(() => {
+          expect(postClickGetCompleted).toBe(true);
+        });
+        await act(async () => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+        });
+
+        expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+        expect(postCount).toBe(0);
+        expect(patchCount).toBe(0);
+      } finally {
+        outboxSpy.mockRestore();
+        view.unmount();
+        queryClient.clear();
+        clearDesktopLocalAccountSignedOut();
+      }
+    }
+  });
+
+  it("converges cache and UI to paused rev2 across concurrent room event refresh orderings without overwriting rev2 with stale rev1", async () => {
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+    const rev1Enabled = {
+      id: "routine-morning-race",
+      revision: 1,
+      enabled: true,
+      name: "Morning Commute Briefing",
+      instruction: "Deliver morning briefing.",
+      cadence: { kind: "daily", timezone: "UTC", hour: 7, minute: 30 },
+      mention_actor_id: "actor-another-me-1",
+    };
+    const rev2Paused = {
+      ...rev1Enabled,
+      revision: 2,
+      enabled: false,
+    };
+
+    const orderings: Array<"get3-before-get2" | "get2-while-get3-in-flight"> = [
+      "get3-before-get2",
+      "get2-while-get3-in-flight",
+    ];
+
+    for (const ordering of orderings) {
+      let getCount = 0;
+      let postCount = 0;
+      let patchCount = 0;
+      let serverRoutine: Record<string, unknown> = rev1Enabled;
+      let get2Completed = false;
+      let get3Completed = false;
+      let releaseGet2!: () => void;
+      let releaseGet3!: () => void;
+      const get2Gate = new Promise<void>((resolve) => {
+        releaseGet2 = resolve;
+      });
+      const get3Gate = new Promise<void>((resolve) => {
+        releaseGet3 = resolve;
+      });
+
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return { items: [], page: { has_more: false } };
+        }
+        if (getCount === 2) {
+          // Post-click GET2 captures enabled rev1 and waits in flight.
+          const snapshot = { ...serverRoutine };
+          await get2Gate;
+          get2Completed = true;
+          return { items: [snapshot], page: { has_more: false } };
+        }
+        // Event-triggered GET3 captures paused rev2.
+        await get3Gate;
+        get3Completed = true;
+        return { items: [{ ...serverRoutine }], page: { has_more: false } };
+      });
+      runtime.server.on("POST", "/v0/rooms/{roomId}/routines", () => {
+        postCount += 1;
+        return rev1Enabled;
+      });
+      runtime.server.on("PATCH", "/v0/routines/{routineId}", () => {
+        patchCount += 1;
+        serverRoutine = rev2Paused;
+        return rev2Paused;
+      });
+
+      const queryClient = createQueryClient();
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+              <Routes>
+                <Route
+                  element={
+                    <VoiceCompanionPage
+                      client={createCompanionClient()}
+                      scope={`event-order-${ordering}`}
+                    />
+                  }
+                  path="/t/:tenantId/briefing"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        const scheduleButton = await screen.findByRole("button", {
+          name: "Schedule daily 07:30 morning briefing",
+        });
+        await waitFor(() => {
+          expect(getCount).toBe(1);
+        });
+
+        // Click Schedule -> starts GET2 (holding enabled rev1).
+        fireEvent.click(scheduleButton);
+        await waitFor(() => {
+          expect(getCount).toBe(2);
+        });
+
+        // Server pauses routine to rev2 via PATCH and emits a real routine.changed room event.
+        await runtime.client.api.PATCH("/v0/routines/{routineId}", {
+          params: { path: { routineId: rev1Enabled.id } },
+          body: {
+            expected_revision: 1,
+            name: rev1Enabled.name,
+            instruction: rev1Enabled.instruction,
+            cadence: {
+              kind: "daily",
+              timezone: "UTC",
+              hour: 7,
+              minute: 30,
+            },
+            mention_actor_id: rev1Enabled.mention_actor_id,
+            enabled: false,
+          },
+        });
+        expect(patchCount).toBe(1);
+
+        await applyTeamHubEventSignal(queryClient, {
+          event: {
+            event_id: `evt-routine-changed-${ordering}`,
+            event_type: "routine.changed",
+            occurred_at: "2026-12-22T08:00:00Z",
+            payload: { kind: "routine.changed", routine_id: rev1Enabled.id },
+            room_id: roomId,
+            room_seq: 9,
+            tenant_id: tenantId,
+          } as TeamHubRoomEvent,
+          type: "room.event",
+        });
+
+        if (ordering === "get3-before-get2") {
+          // Unlock GET3 first (would complete before GET2 if GET2 bypassed React Query),
+          // then release GET2 and confirm final state converges to paused rev2.
+          releaseGet3();
+          await Promise.resolve();
+          releaseGet2();
+          await waitFor(() => {
+            expect(get2Completed).toBe(true);
+            expect(getCount).toBe(3);
+            expect(get3Completed).toBe(true);
+          });
+        } else {
+          // Release GET2 while GET3 is still gated, verify GET3 runs without being cancelled,
+          // then release GET3 and confirm final state converges to paused rev2.
+          releaseGet2();
+          await waitFor(() => {
+            expect(get2Completed).toBe(true);
+            expect(getCount).toBe(3);
+          });
+          releaseGet3();
+          await waitFor(() => {
+            expect(get3Completed).toBe(true);
+          });
+        }
+
+        await act(async () => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+        });
+
+        expect(postCount).toBe(0);
+        expect(patchCount).toBe(1);
+        expect(
+          queryClient.getQueryData(roomRoutinesQueryKey(tenantId, roomId)),
+        ).toEqual({
+          items: [rev2Paused],
+          page: { has_more: false },
+        });
+        const finalButton = screen.getByRole("button", {
+          name: "Schedule daily 07:30 morning briefing",
+        });
+        expect(finalButton).toBeEnabled();
+        expect(
+          screen.queryByRole("button", {
+            name: "Daily 07:30 briefing scheduled",
+          }),
+        ).toBeNull();
+      } finally {
+        view.unmount();
+        queryClient.clear();
+      }
     }
   });
 });

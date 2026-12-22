@@ -6,7 +6,12 @@ import {
   HeadphonesIcon,
   Mic01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  isCancelledError,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -38,7 +43,6 @@ import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
   anotherMeQueryKey,
   anotherMeQueryOptions,
-  fetchAllRoomRoutines,
   invalidateRoutineQueries,
   roomRoutinesQueryKey,
   roomRoutinesQueryOptions,
@@ -517,12 +521,35 @@ function VoiceCompanionPageContent({
       if (!runtime || !tenantId || !anotherMeRoomId) {
         throw new Error(t(m.anotherMeUnavailableError));
       }
-      // Perform a fresh post-click paginated fetch instead of queryClient.fetchQuery
-      // so we never coalesce onto an older in-flight GET that started before the click.
-      const latest = await fetchAllRoomRoutines(
+      // Cancel any pre-click in-flight room routines GET and run a fresh
+      // TanStack-managed fetchQuery so we never coalesce onto a stale snapshot
+      // and automatically abort if logout or a newer invalidation cancels it.
+      const options = roomRoutinesQueryOptions(
         runtime.client,
+        tenantId,
         anotherMeRoomId,
       );
+      await queryClient.cancelQueries({
+        exact: true,
+        queryKey: options.queryKey,
+      });
+      let latest;
+      try {
+        latest = await queryClient.fetchQuery({
+          ...options,
+          retry: false,
+          staleTime: 0,
+        });
+      } catch (error) {
+        if (isCancelledError(error)) {
+          return {
+            kind: "unchanged" as const,
+            roomId: anotherMeRoomId,
+            tenantId,
+          };
+        }
+        throw error;
+      }
       const existing = findMorningBriefingRoutine(
         safeArray(latest?.items),
         localizedMorningRoutineName,
@@ -551,7 +578,6 @@ function VoiceCompanionPageContent({
         }
         return {
           kind: "unchanged" as const,
-          latest,
           roomId: anotherMeRoomId,
           tenantId,
         };
@@ -583,16 +609,7 @@ function VoiceCompanionPageContent({
       };
     },
     onSuccess: async (result) => {
-      const roomRoutinesKey = roomRoutinesQueryKey(
-        result.tenantId,
-        result.roomId,
-      );
-      await queryClient.cancelQueries({
-        exact: true,
-        queryKey: roomRoutinesKey,
-      });
-      if (result.kind === "unchanged") {
-        queryClient.setQueryData(roomRoutinesKey, result.latest);
+      if (result.kind !== "updated") {
         return;
       }
       await invalidateRoutineQueries(
