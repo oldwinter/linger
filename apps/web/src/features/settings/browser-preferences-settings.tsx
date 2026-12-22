@@ -25,6 +25,8 @@ import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
 import { subscribeProfileReviewCards } from "@/features/review-cards/profile-review-cards";
+import { subscribeReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
+import { replyTelemetryMessages } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -63,6 +65,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/review-cards/profile-review-cards.ts": m.prefProfileReviewCards,
   "features/skills/skill-recent-storage.ts": m.prefRecentSkills,
   "features/skills/rehearsal/cases.ts": m.prefSkillCases,
+  "features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference.ts":
+    replyTelemetryMessages.browserPreferenceLabel,
 };
 
 /**
@@ -111,6 +115,7 @@ export function BrowserPreferencesSettings({
       subscribeProfileReviewCards(refresh),
       subscribeRecentSkills(refresh),
       subscribeRehearsalCases(refresh),
+      subscribeReplyTelemetryVisibility(refresh),
     ];
     refresh();
     return () => {

@@ -395,6 +395,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCumulativeUsageSource.
+const (
+	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
+	AgentRuntimeCumulativeUsageSourceUsage       AgentRuntimeCumulativeUsageSource = "usage"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCumulativeUsageSource enum.
+func (e AgentRuntimeCumulativeUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeCumulativeUsageSourceContextUsed:
+		return true
+	case AgentRuntimeCumulativeUsageSourceUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -4738,6 +4756,9 @@ type AgentRuntimeContextRef2 struct {
 	Kind       string `json:"kind"`
 }
 
+// AgentRuntimeCumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+type AgentRuntimeCumulativeUsageSource string
+
 // AgentRuntimeDeletedResult defines model for AgentRuntimeDeletedResult.
 type AgentRuntimeDeletedResult struct {
 	Deleted bool `json:"deleted"`
@@ -5054,6 +5075,8 @@ type AgentRuntimeTurnMetricsGranularity string
 // AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
 type AgentRuntimeTurnMetricsStep struct {
 	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	DecodeMs             *int64   `json:"decode_ms,omitempty"`
+	Engine               *string  `json:"engine,omitempty"`
 	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
@@ -5061,9 +5084,11 @@ type AgentRuntimeTurnMetricsStep struct {
 	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
 	Model             *string                            `json:"model,omitempty"`
+	PromptMs          *int64                             `json:"prompt_ms,omitempty"`
 	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -5078,14 +5103,20 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+
+	// CumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+	CumulativeUsageSource     *AgentRuntimeCumulativeUsageSource     `json:"cumulative_usage_source,omitempty"`
+	DecodeMs                  *int64                                 `json:"decode_ms,omitempty"`
+	Engine                    *string                                `json:"engine,omitempty"`
 	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
 	Final                     *bool                                  `json:"final,omitempty"`
 	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity      *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	IsLocal          *bool                               `json:"is_local,omitempty"`
 	KvDegradedReason *string                             `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio       *float64                            `json:"kv_hit_ratio,omitempty"`
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
@@ -5093,10 +5124,12 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
 	Model             *string                        `json:"model,omitempty"`
+	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
 	RequestCount      int32                          `json:"request_count"`
 	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
 	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
 	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`

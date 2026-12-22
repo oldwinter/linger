@@ -251,6 +251,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
 	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
 	spec.SupportsActivityProgress = d.activityProgress.Load()
+	spec.SupportsModelResponseTelemetry = d.modelResponseTelemetry.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
 	localModelLoadingStatus := d.localModelLoadingStatus.Load()
 	localModelUnavailable := d.localModelUnavailable.Load()

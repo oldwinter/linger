@@ -38,6 +38,12 @@ type ModelResponse struct {
 	KVHitRatio           *float64
 	CumulativeKVHitRatio *float64
 	KVDegradedReason     string
+	// Engine, PromptMs, DecodeMs, and TokensPerSecond carry optional inference
+	// engine identity and native generation timings when observed.
+	Engine          string
+	PromptMs        *float64
+	DecodeMs        *float64
+	TokensPerSecond *float64
 }
 
 // modelRequestClock derives each agent's request start and first item from

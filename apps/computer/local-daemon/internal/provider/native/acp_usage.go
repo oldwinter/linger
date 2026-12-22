@@ -284,6 +284,7 @@ func (t *antigravityTurn) recordPromptUsage(
 				Model:     model,
 				MessageID: antigravityTranscriptStepMessageID(i + 1),
 				Usage:     step.Usage,
+				Engine:    "antigravity",
 			}, observedAt)
 			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
 		}
@@ -307,20 +308,28 @@ func (t *antigravityTurn) recordPromptUsage(
 			Model:     model,
 			MessageID: antigravityTranscriptStepMessageID(1),
 			Usage:     chosen,
+			Engine:    "antigravity",
 		}, now)
+		if toolCalls > 0 {
+			response.Granularity = GranularityItem
+		}
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case len(scan.Steps) == 0 && scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
-		msgID := ""
+		msgID := "usage-step-1"
 		if observedUsed > 0 {
 			msgID = "usage-verified-step-1"
 		}
-		response := t.requests.respond(ModelResponse{Model: model, MessageID: msgID, Usage: count}, now)
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: msgID, Usage: count, Engine: "antigravity"}, now)
+		if toolCalls > 0 {
+			response.Granularity = GranularityItem
+		}
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
 		usedCount := TokenCount{Input: observedUsed}
 		last[model] = usedCount
-		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount}, now)
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: "context-used-step-1", Usage: usedCount, Engine: "antigravity"}, now)
+		response.Granularity = GranularityItem
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	default:
 		// Multi-step cumulative PromptResponse.usage (or post-compaction turn)

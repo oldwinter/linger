@@ -5820,6 +5820,212 @@ describe("RunLoop injected feature ports", () => {
     expect(storedMessages[0]?.rawMessage).toBe(canonical.rawMessage);
     harness.state.close();
   });
+
+  it("defers usage.updated final=true until after empty-turn recovery and recomputes run-wide 90% cache hit ratio", async () => {
+    const statusPublisher = new RecordingRuntimeStatusPublisher();
+    const harness = createHarness(
+      undefined,
+      undefined,
+      statusPublisher,
+      {
+        threadId: "thread-recovery-telemetry",
+      },
+      {
+        kind: "alter_ego",
+        agentId: "agent-1",
+        taskId: "task-recovery-telemetry",
+      },
+    );
+    Object.assign(harness.state, {
+      hasLocalRunReplied: async () => false,
+    });
+
+    const initialRun = new FakeRun([
+      {
+        type: "tool.called",
+        callId: "call-1",
+        toolName: "read_file",
+        input: {},
+        observedAtUnixMs: 1_100,
+      },
+      {
+        type: "tool.returned",
+        callId: "call-1",
+        toolName: "read_file",
+        output: "contents",
+        isError: false,
+        observedAtUnixMs: 1_300,
+      },
+      {
+        type: "model.responded",
+        startedAtUnixMs: 1_000,
+        firstItemAtUnixMs: 1_150,
+        respondedAtUnixMs: 1_800,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        kvHitRatio: 1,
+        cumulativeKvHitRatio: 1,
+        usage: { input: 0, cacheRead: 900, cacheWrite: 0, output: 10 },
+      },
+    ]);
+    const recoveryRun = new FakeRun([
+      {
+        type: "model.responded",
+        startedAtUnixMs: 2_000,
+        firstItemAtUnixMs: 2_200,
+        respondedAtUnixMs: 2_900,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        kvHitRatio: 0,
+        cumulativeKvHitRatio: 0,
+        usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+      },
+      {
+        type: "activity.started",
+        activityId: "msg-rec-1",
+        kind: "message",
+        title: "teamhub message send",
+      },
+      {
+        type: "activity.finished",
+        activityId: "msg-rec-1",
+        outcome: "succeeded",
+      },
+    ]);
+    harness.provider.runs.push(initialRun, recoveryRun);
+
+    const runId = enqueue(harness.state, message("mention-empty-recovery"));
+
+    try {
+      harness.execution.start();
+      await vi.waitFor(() => expect(initialRun.waitCalls).toBe(1));
+      // Turn 1 ends empty after running a tool -> triggers empty-turn recovery.
+      initialRun.complete("");
+
+      // Wait until the recovery turn starts and verify NO premature final=true
+      // usage.updated event was emitted before recovery began.
+      await vi.waitFor(() => expect(recoveryRun.waitCalls).toBe(1));
+      const publishedBeforeRecoveryEnd = statusPublisher.sessions
+        .flatMap((session) => session.updates)
+        .filter((update) => update.type === "usage.updated");
+      expect(publishedBeforeRecoveryEnd.some((u) => u.final === true)).toBe(
+        false,
+      );
+
+      recoveryRun.complete("Recovered final reply.");
+      await harness.execution.drain({ cancelActive: false });
+      expect(harness.state.getLocalRun(runId)?.status).toBe("succeeded");
+
+      const allUsageUpdates = statusPublisher.sessions
+        .flatMap((session) => session.updates)
+        .filter((update) => update.type === "usage.updated");
+      const finalUpdates = allUsageUpdates.filter((u) => u.final === true);
+      expect(finalUpdates).toHaveLength(1);
+      expect(finalUpdates[0]).toMatchObject({
+        final: true,
+        requestCount: 2,
+        cumulativeUsage: {
+          input: 100,
+          cacheRead: 900,
+          cacheWrite: 0,
+          output: 60,
+        },
+        cumulativeKvHitRatio: 0.9,
+      });
+    } finally {
+      harness.state.close();
+    }
+  });
+
+  it("still executes finishLocalRun when final usage.updated returns 409 and revocation reconcile also throws", async () => {
+    const publishConflict = Object.assign(new Error("HTTP 409 Conflict"), {
+      status: 409,
+    });
+    const statusPublisher: RuntimeStatusPublisher = {
+      async open() {
+        return {
+          async publish(updates) {
+            if (
+              updates.some(
+                (update) => update.type === "usage.updated" && update.final,
+              )
+            ) {
+              throw publishConflict;
+            }
+          },
+          close() {},
+        };
+      },
+      async close() {},
+    };
+    const harness = createHarness(undefined, undefined, statusPublisher);
+    let reconcileCalls = 0;
+    Object.assign(harness.state, {
+      reconcileRevokedLocalRun: async (_runId: string, err: unknown) => {
+        if (err === publishConflict) {
+          reconcileCalls += 1;
+          throw new Error("teamhub unreachable during revocation check");
+        }
+        return false;
+      },
+    });
+    const finishSpy = vi.spyOn(harness.state, "finishLocalRun");
+
+    const succeededRun = new FakeRun([
+      {
+        type: "model.responded",
+        startedAtUnixMs: 1_000,
+        firstItemAtUnixMs: 1_100,
+        respondedAtUnixMs: 1_500,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+      },
+    ]);
+    const failedRun = new FakeRun([
+      {
+        type: "model.responded",
+        startedAtUnixMs: 2_000,
+        firstItemAtUnixMs: 2_100,
+        respondedAtUnixMs: 2_500,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        usage: { input: 80, cacheRead: 0, cacheWrite: 0, output: 20 },
+      },
+    ]);
+    harness.provider.runs.push(succeededRun, failedRun);
+
+    const runIdOk = enqueue(harness.state, message("final-409-reconcile-ok"));
+    try {
+      harness.execution.start();
+      await vi.waitFor(() => expect(succeededRun.waitCalls).toBe(1));
+      succeededRun.complete("completed reply");
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runIdOk)?.status).toBe("succeeded"),
+      );
+
+      const runIdFail = enqueue(
+        harness.state,
+        message("final-409-reconcile-fail"),
+      );
+      harness.execution.notifyWorkAvailable();
+      await vi.waitFor(() => expect(failedRun.waitCalls).toBe(1));
+      failedRun.fail(new Error("provider crashed"));
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runIdFail)?.status).toBe("failed"),
+      );
+
+      await harness.execution.drain({ cancelActive: false });
+      expect(reconcileCalls).toBeGreaterThanOrEqual(2);
+      expect(finishSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      harness.state.close();
+    }
+  });
 });
 
 class FakeRun implements AgentRun {

@@ -55,6 +55,9 @@ type OperationSpec struct {
 	SupportsPrestartRuntimeStages bool
 	// SupportsActivityProgress enables structured progress metadata on activity events.
 	SupportsActivityProgress bool
+	// SupportsModelResponseTelemetry enables optional engine, native timing, and
+	// KV cache telemetry fields on model.responded wire events.
+	SupportsModelResponseTelemetry bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -1333,12 +1336,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		emittedResponseText := false
 		nativeRunStarted := spec.OperationKind == "run.start" && (spec.Provider == "codex" || spec.Provider == "claude" || spec.Provider == "pi" || spec.Provider == "antigravity")
 		projection := eventProjection{
-			operationID:                   spec.TaskID,
-			canYield:                      spec.OperationKind == "run.start",
-			supportsBackgroundWait:        spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages: spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:      spec.SupportsActivityProgress,
-			requireRunStarted:             nativeRunStarted,
+			operationID:                    spec.TaskID,
+			canYield:                       spec.OperationKind == "run.start",
+			supportsBackgroundWait:         spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:  spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:       spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry: spec.SupportsModelResponseTelemetry,
+			requireRunStarted:              nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {

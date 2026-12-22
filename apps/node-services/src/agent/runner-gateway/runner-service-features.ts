@@ -62,6 +62,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "host_memory_pressure_policy",
     "compaction_token_details",
     "dsh_runtime",
+    "model_response_telemetry",
   ];
 
 export function buildWelcomeServiceFeatures(

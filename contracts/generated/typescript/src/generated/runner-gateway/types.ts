@@ -111,7 +111,8 @@ export type ServiceFeature =
   | "runtime_health"
   | "host_memory_pressure_policy"
   | "compaction_token_details"
-  | "dsh_runtime";
+  | "dsh_runtime"
+  | "model_response_telemetry";
 export type JsonValue =
   | null
   | boolean
@@ -2112,6 +2113,13 @@ export type RunEvent =
         id: Id;
         parent_call_id?: Id;
       };
+      engine?: string;
+      prompt_ms?: number;
+      decode_ms?: number;
+      tokens_per_second?: number;
+      kv_hit_ratio?: number;
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";

@@ -1,0 +1,44 @@
+{
+  "replyTelemetryLingerx": {
+    "browserPreferenceLabel": "回复推理统计显示",
+    "cacheHit": "缓存命中 {percent}%",
+    "cacheHitRate": "缓存命中率",
+    "decodeDuration": "解码耗时",
+    "durationTotal": "总耗时",
+    "engineLabel": "引擎 / 运行时",
+    "firstBlockLabel": "首块延迟",
+    "generationSpeed": "生成速度",
+    "liveUpdating": "更新中…",
+    "localityLocal": "本机运行",
+    "localityRemote": "远程运行",
+    "modelLabel": "模型",
+    "popoverTitle": "推理统计明细",
+    "regionAria": "回复推理统计",
+    "sectionRuntime": "运行环境",
+    "sectionTiming": "耗时与速度",
+    "sectionTokens": "Token 明细",
+    "settingDescription": "在每条助手回复下方展示 token 数、耗时、tok/s 与缓存命中率。",
+    "settingLabel": "回复推理统计显示",
+    "stepCount": {
+      "other": "{count} 步"
+    },
+    "stepsAndTools": "步数与工具",
+    "tokenCacheRead": "缓存读取",
+    "tokenCacheWrite": "缓存写入",
+    "tokenInput": "输入",
+    "tokenOutput": "输出",
+    "tokenReasoning": "思考",
+    "tokenTotal": "总计",
+    "toolCount": {
+      "other": "{count} 次工具"
+    },
+    "triggerDetailsAria": "查看推理统计明细",
+    "ttftInline": "TTFT {duration}",
+    "ttftLabel": "首字延迟 (TTFT)",
+    "viewTrace": "查看调用链 Trace",
+    "visibilityAlways": "始终显示（全部模型）",
+    "visibilityHidden": "隐藏",
+    "visibilityHover": "悬停时显示",
+    "visibilityLocalOnly": "仅本地模型显示"
+  }
+}

@@ -3201,6 +3201,11 @@ export interface components {
       | "native_step"
       | "transcript_step"
       | "context_used";
+    /**
+     * @description Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+     * @enum {string}
+     */
+    AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -3218,6 +3223,13 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
     };
     AgentRuntimeUsageUpdatedEvent: {
       /**
@@ -3236,6 +3248,7 @@ export interface components {
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage_source?: components["schemas"]["AgentRuntimeCumulativeUsageSource"];
       /** Format: int32 */
       request_count: number;
       /** Format: int32 */
@@ -3249,6 +3262,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
