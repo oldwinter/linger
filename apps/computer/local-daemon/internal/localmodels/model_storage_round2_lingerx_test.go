@@ -290,13 +290,24 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 3000}},
 			StatusAfter: statusAfterAbsent(),
 		})
+		// Block every subsequent status refresh behind a gate file: a
+		// synchronous refresh before answering would stall the 504 for
+		// the gate's lifetime, while the async refresh must not.
+		gate := filepath.Join(fake.state, "status-wait")
+		if err := os.WriteFile(gate, []byte("blocked"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Remove(gate)
+			time.Sleep(300 * time.Millisecond)
+		}()
 		handler := NewModelStorageHTTPHandler(ModelStorageOptions{Library: library})
 		rec := httptest.NewRecorder()
 		body := strings.NewReader(`{"model_id":"` + storageTestModel + `","permanent":true}`)
 		started := time.Now()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/trash-delete", body))
-		if elapsed := time.Since(started); elapsed > 2*time.Second {
-			t.Fatalf("504 response took %v; it must be written immediately, not after a synchronous refresh", elapsed)
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("504 response took %v with refresh blocked; it must return immediately (~150ms)", elapsed)
 		}
 		if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "DELETE_OUTCOME_UNCONFIRMED") {
 			t.Fatalf("HTTP = %d %s, want 504 DELETE_OUTCOME_UNCONFIRMED", rec.Code, rec.Body.String())

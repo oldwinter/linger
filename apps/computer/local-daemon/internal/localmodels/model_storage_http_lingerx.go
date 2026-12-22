@@ -712,7 +712,6 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 	if info, err := os.Lstat(canonModels); err != nil || !info.IsDir() {
 		return nil, ErrModelStorageUnknown
 	}
-	canonBase := canonicalExistingPath(filepath.Clean(tool.BaseDirectory))
 
 	validateInModels := func(p string) (string, error) {
 		cleaned := filepath.Clean(strings.TrimSpace(p))
@@ -817,18 +816,11 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 		}
 	}
 
-	// Per-model deployment directory is additional per-model state, safe to
-	// trash alongside proven weight files when it stays inside the managed
-	// base. It never substitutes for weight ownership above.
-	if _, rec, found := findDiskModelByID(tool.StateDirectory, modelID); found {
-		deploy := strings.TrimSpace(rec.DeployDir)
-		if deploy != "" {
-			if v, err := validateInBase(deploy, canonBase); err == nil && !seen[v] {
-				seen[v] = true
-				targets = append(targets, v)
-			}
-		}
-	}
+	// Deployment directories are deliberately omitted: plan.service.deploy_dir
+	// carries no proof of model-specific ownership (it may name a shared
+	// parent such as the models folder itself), so Trash never moves it.
+	// Orphaned deployment state is small and the catalog prune below still
+	// removes the model record.
 	if len(targets) == 0 {
 		return nil, ErrModelStorageUnknown
 	}
@@ -873,46 +865,33 @@ func verifyPrimaryWeights(storage *wire.LocalModelStorage, canonModels string) e
 	return fmt.Errorf("%w: no exclusive primary weights entry matches the canonical path; refusing Trash delete", ErrModelStorageUnknown)
 }
 
-func validateInBase(p, canonBase string) (string, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(p))
-	if cleaned == "" || !filepath.IsAbs(cleaned) {
-		return "", ErrModelTrashPathRejected
-	}
-	info, err := os.Lstat(cleaned)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", ErrModelTrashPathRejected
-	}
-	resolved, err := filepath.EvalSymlinks(cleaned)
-	if err != nil {
-		return "", ErrModelTrashPathRejected
-	}
-	resolved = filepath.Clean(resolved)
-	if resolved == canonBase || !pathWithinRoot(resolved, canonBase) {
-		return "", ErrModelTrashPathRejected
-	}
-	return cleaned, nil
-}
-
 // verifyDedicatedDirOwnership walks a dedicated models directory and proves
 // every contained regular file is a present, exclusive inventory entry for
 // this model inside that directory. Foreign, shared, symlinked, or
 // out-of-scope entries refuse the Trash delete.
 func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.LocalModelStorage) error {
 	inventory := map[string]bool{}
+	canonDir := canonicalExistingPath(dir)
 	for _, file := range storage.Files {
 		if !file.Present {
 			continue
 		}
 		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+		info, err := os.Lstat(cleaned)
+		if err != nil {
+			return fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return ErrModelTrashPathRejected
+		}
 		canon := canonicalExistingPath(cleaned)
-		canonDir := canonicalExistingPath(dir)
 		if canon == canonDir || !pathWithinRoot(canon, canonDir) {
 			return fmt.Errorf("%w: dedicated inventory entry is outside the model folder", ErrModelStorageUnknown)
 		}
-		inventory[cleaned] = true
 		inventory[canon] = true
 	}
-	return filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+	walked := map[string]bool{}
+	walkErr := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("%w: cannot inspect model files", ErrModelStorageUnknown)
 		}
@@ -928,12 +907,22 @@ func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.
 		if !d.Type().IsRegular() {
 			return ErrModelTrashPathRejected
 		}
-		cleaned := filepath.Clean(path)
-		if !inventory[cleaned] && !inventory[canonicalExistingPath(cleaned)] {
+		canon := canonicalExistingPath(filepath.Clean(path))
+		walked[canon] = true
+		if !inventory[canon] {
 			return fmt.Errorf("%w: model folder contains a file that is not proven exclusive to this model", ErrModelStorageUnknown)
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return walkErr
+	}
+	for canon := range inventory {
+		if !walked[canon] {
+			return fmt.Errorf("%w: listed model file is not present in the model folder", ErrModelStorageUnknown)
+		}
+	}
+	return nil
 }
 
 // modelStillPresentWithFiles reports whether the refreshed snapshot still
