@@ -748,4 +748,62 @@ describe("ThinkingEffortPopover", () => {
     expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
     expect(trigger).toHaveFocus();
   });
+
+  it("closes immediately, releases Escape listener when resolved becomes null, and stays closed upon recovery", async () => {
+    const supportedAgent = createAgent();
+    const unsupportedAgent = createAgent({ model: "unknown-model-no-effort" });
+    const view = renderSwitcher({ registration: supportedAgent });
+
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    expect(
+      await screen.findByTestId("thinking-effort-popover"),
+    ).toBeInTheDocument();
+
+    // Model changes to one without resolved effort options -> popover unmounts and clears open state.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={view.queryClient}>
+          <DirectAgentModelSwitch
+            client={view.runtime.client}
+            currentActorId="actor-jenny"
+            registration={unsupportedAgent}
+            roomId="room-1"
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId("thinking-effort-trigger")).toBeNull();
+    expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
+
+    // Global Escape must NOT be intercepted while unavailable.
+    const escapeEvent = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    document.dispatchEvent(escapeEvent);
+    expect(escapeEvent.defaultPrevented).toBe(false);
+
+    // When resolved recovers, the popover must NOT unexpectedly auto-reopen.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={view.queryClient}>
+          <DirectAgentModelSwitch
+            client={view.runtime.client}
+            currentActorId="actor-jenny"
+            registration={supportedAgent}
+            roomId="room-1"
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const restoredTrigger = await screen.findByTestId(
+      "thinking-effort-trigger",
+    );
+    expect(restoredTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
+  });
 });

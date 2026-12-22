@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
   type MutableRefObject,
   type RefObject,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -576,6 +577,53 @@ function useThinkingEffortMutation({
   });
 }
 
+function usePopoverDismiss({
+  containerRef,
+  isOpen,
+  menuRef,
+  onClose,
+  triggerRef,
+}: {
+  readonly containerRef: RefObject<HTMLDivElement | null>;
+  readonly isOpen: boolean;
+  readonly menuRef: RefObject<HTMLDivElement | null>;
+  readonly onClose: () => void;
+  readonly triggerRef: RefObject<HTMLButtonElement | null>;
+}) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        (containerRef.current && containerRef.current.contains(target)) ||
+        (menuRef.current && menuRef.current.contains(target))
+      ) {
+        return;
+      }
+      onClose();
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        const shouldRestoreTrigger = isFocusInsideNodes([
+          containerRef.current,
+          menuRef.current,
+        ]);
+        onClose();
+        if (shouldRestoreTrigger) {
+          triggerRef.current?.focus({ preventScroll: true });
+        }
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [containerRef, isOpen, menuRef, onClose, triggerRef]);
+}
+
 /**
  * Compact one-click reasoning effort pill and portal-positioned popover placed
  * next to `DirectAgentModelSwitch`. Preserves the agent's original configured
@@ -628,6 +676,16 @@ export function ThinkingEffortPopover({
     () => resolveEffortModel(registration, computers.data?.items),
     [computers.data?.items, registration],
   );
+  const available = resolved !== null;
+  const [prevAvailable, setPrevAvailable] = useState(available);
+  if (available !== prevAvailable) {
+    setPrevAvailable(available);
+    if (!available && open) {
+      setOpen(false);
+      setCoords(null);
+    }
+  }
+  const isOpen = open && available;
 
   const updateEffort = useThinkingEffortMutation({
     actorId,
@@ -638,7 +696,7 @@ export function ThinkingEffortPopover({
 
   // Sync portal coordinates on open, window resize, and ancestor scroll.
   useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
+    if (!isOpen || !triggerRef.current) return;
     const syncCoords = () => {
       if (!triggerRef.current) return;
       setCoords(
@@ -652,41 +710,16 @@ export function ThinkingEffortPopover({
       window.removeEventListener("resize", syncCoords);
       window.removeEventListener("scroll", syncCoords, true);
     };
-  }, [open]);
+  }, [isOpen]);
 
-  // Close on outside click or Escape key without stealing unrelated focus.
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (
-        (containerRef.current && containerRef.current.contains(target)) ||
-        (menuRef.current && menuRef.current.contains(target))
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        const shouldRestoreTrigger = isFocusInsideNodes([
-          containerRef.current,
-          menuRef.current,
-        ]);
-        setOpen(false);
-        if (shouldRestoreTrigger) {
-          triggerRef.current?.focus({ preventScroll: true });
-        }
-      }
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+  const closePopover = useCallback(() => setOpen(false), []);
+  usePopoverDismiss({
+    containerRef,
+    isOpen,
+    menuRef,
+    onClose: closePopover,
+    triggerRef,
+  });
 
   if (!resolved) return null;
 
@@ -823,13 +856,13 @@ export function ThinkingEffortPopover({
     >
       <button
         aria-busy={isPending || undefined}
-        aria-controls={open ? menuId : undefined}
-        aria-expanded={open}
+        aria-controls={isOpen ? menuId : undefined}
+        aria-expanded={isOpen}
         aria-haspopup="menu"
         aria-label={triggerAriaLabel}
         className={cn(
           "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] bg-[var(--composer-action-surface)] px-2 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
-          open && "bg-[var(--composer-action-hover)] text-app-ink",
+          isOpen && "bg-[var(--composer-action-hover)] text-app-ink",
           (errorMessage || workspaceGrantInvalid) && "text-app-danger",
         )}
         data-effort={activeEffort}
@@ -853,7 +886,7 @@ export function ThinkingEffortPopover({
         <span className="whitespace-nowrap">{activeEffortLabel}</span>
       </button>
 
-      {open && coords ? (
+      {isOpen && coords ? (
         <ThinkingEffortMenu
           activeEffort={activeEffort}
           allowed={resolved.allowed}

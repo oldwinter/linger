@@ -663,9 +663,6 @@ importers:
       remark-math:
         specifier: 6.0.0
         version: 6.0.0
-      remark-parse:
-        specifier: 11.0.0
-        version: 11.0.0
       sirv:
         specifier: 3.0.2
         version: 3.0.2
@@ -675,9 +672,6 @@ importers:
       topojson-client:
         specifier: ^3.1.0
         version: 3.1.0
-      unified:
-        specifier: 11.0.5
-        version: 11.0.5
       world-atlas:
         specifier: ^2.0.2
         version: 2.0.2
@@ -739,6 +733,9 @@ importers:
       typescript:
         specifier: 6.0.3
         version: 6.0.3
+      unified:
+        specifier: 11.0.5
+        version: 11.0.5
       vite:
         specifier: 8.1.5
         version: 8.1.5(@types/node@26.0.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.22.4)(yaml@2.9.0)

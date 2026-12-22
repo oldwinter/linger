@@ -1,12 +1,13 @@
 /**
- * Zero-dependency, linear-time Markdown math detector, standalone `$$...$$`
- * display-math normalizer, and currency dollar guard.
+ * Zero-dependency, linear-time CommonMark math sentinel deciding whether to
+ * dynamically import the offline KaTeX renderer chunk.
  *
- * Strictly skips all CommonMark code regions (top-level fenced blocks,
- * arbitrarily nested blockquote/list fenced & indented code blocks, Setext
- * heading boundaries, 4-space / tab indented code blocks, and CommonMark §6.1
- * inline code spans) so code containing `$` or `$$` never triggers the lazy
- * KaTeX chunk and is never escaped or rewritten.
+ * Strictly scopes inline code backtick spans and inline `$...$` / `$$...$$`
+ * matching to individual CommonMark leaf blocks (never crossing Setext heading
+ * underlines, ATX headings, thematic breaks, blockquotes, list items, fenced
+ * code blocks, indented code blocks, or blank lines) so code regions never
+ * trigger the lazy KaTeX chunk and real formulas after a Setext heading are
+ * never swallowed by an earlier unmatched backtick run.
  */
 
 const ASCII_ALNUM_RE = /[A-Za-z0-9]/u;
@@ -14,26 +15,11 @@ const CLOSING_FORBIDDEN_AFTER_RE = /[A-Za-z0-9_$]/u;
 const WHITESPACE_RE = /[ \t]/u;
 const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/u;
 const SETEXT_UNDERLINE_RE = /^(?:=+|-+)[ \t]*$/u;
+const GFM_TABLE_DELIM_RE =
+  /^\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$/u;
 const THEMATIC_BREAK_RE =
   /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 const LIST_MARKER_RE = /^([-*+]|\d{1,9}[.)])(?:[ \t]|$)/u;
-
-export interface CodeOffsetRange {
-  readonly end: number;
-  readonly start: number;
-}
-
-export interface MathAnalysisResult {
-  readonly hasMath: boolean;
-  /**
-   * Markdown with non-math stray/currency `$` outside excluded code regions
-   * escaped to `\$` (so `remark-math` never mistakes `$5 and $10` for inline
-   * math when another real formula exists in the same message) and standalone
-   * single-line `$$...$$` normalized into block display math (`$$\n...\n$$`) so
-   * wide equations always render inside `.katex-display` with local scroll.
-   */
-  readonly preparedMarkdown: string;
-}
 
 interface MarkdownLine {
   readonly ending: string;
@@ -61,6 +47,25 @@ interface ActiveFence {
 
 interface ActiveIndentedCode {
   readonly containerDepth: number;
+}
+
+interface ActiveMathFlow {
+  readonly containerDepth: number;
+  hasContent: boolean;
+  readonly length: number;
+}
+
+interface BlockClassification {
+  /** True when a non-empty CommonMark block `$$\n...\n$$` (`mathFlow`) was found. */
+  readonly hasFlowMath: boolean;
+  /**
+   * Per-line inline-prose block ID (`>= 1`). Lines belonging to code blocks,
+   * blank lines, Setext underlines, thematic breaks, or `mathFlow` blocks get
+   * `0` so inline code/math scanning never crosses block boundaries.
+   */
+  readonly proseBlockIds: readonly number[];
+  /** Per-line start character index within `line.text` after stripped container prefixes. */
+  readonly contentStarts: readonly number[];
 }
 
 function splitLinesPreservingEndings(text: string): MarkdownLine[] {
@@ -197,7 +202,7 @@ function matchFenceOpenContent(
 function isFenceCloseAtCursor(
   line: string,
   cursor: LineCursor,
-  fenceChar: "`" | "~",
+  fenceChar: "`" | "~" | "$",
   fenceLength: number,
 ): boolean {
   const { next, spaces } = peekLeadingSpaces(line, cursor);
@@ -218,16 +223,37 @@ function isFenceCloseAtCursor(
 }
 
 /**
- * Pass 1: classifies each line as belonging to a block-level CommonMark code
- * region (fenced or indented, including inside arbitrarily nested blockquotes
- * and lists, and respecting Setext heading underline paragraph termination).
+ * Matches a CommonMark `micromark-extension-math` flow-math opener (`$$` or
+ * longer dollar fence with optional meta containing no `$`).
  */
-function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
-  const isCodeLine = new Array<boolean>(lines.length).fill(false);
+function matchMathFlowOpen(trimmed: string): number {
+  if (trimmed[0] !== "$" || trimmed[1] !== "$") return 0;
+  let length = 0;
+  while (length < trimmed.length && trimmed[length] === "$") {
+    length += 1;
+  }
+  if (trimmed.slice(length).includes("$")) {
+    return 0;
+  }
+  return length;
+}
+
+/**
+ * Pass 1: classifies each line into CommonMark blocks with strict leaf-block
+ * group IDs so inline backticks and inline `$` never cross Setext underlines,
+ * ATX headings, thematic breaks, blockquotes, list items, or code blocks.
+ */
+function classifyBlocks(lines: readonly MarkdownLine[]): BlockClassification {
+  const proseBlockIds = new Array<number>(lines.length).fill(0);
+  const contentStarts = new Array<number>(lines.length).fill(0);
   const containers: OpenContainer[] = [];
   let activeFence: ActiveFence | null = null;
   let activeIndented: ActiveIndentedCode | null = null;
-  let inParagraph = false;
+  let activeMathFlow: ActiveMathFlow | null = null;
+  let hasFlowMath = false;
+  let inTable = false;
+  let currentParagraphBlockId = 0;
+  let nextBlockId = 1;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const lineText = lines[idx]!.text;
@@ -249,32 +275,23 @@ function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
         } else {
           break;
         }
+      } else if (isRestBlank(lineText, cursor)) {
+        cursor = { col: cursor.col, index: lineText.length, pendingTabCols: 0 };
+        matchedCount += 1;
       } else {
-        // CommonMark list item container: blank lines continue open lists,
-        // non-blank lines must indent at least `contentIndent` columns.
-        if (isRestBlank(lineText, cursor)) {
-          cursor = {
-            col: cursor.col,
-            index: lineText.length,
-            pendingTabCols: 0,
-          };
+        const { spaces } = peekLeadingSpaces(lineText, cursor);
+        if (spaces >= container.contentIndent) {
+          cursor = consumeColumns(lineText, cursor, container.contentIndent);
           matchedCount += 1;
         } else {
-          const { spaces } = peekLeadingSpaces(lineText, cursor);
-          if (spaces >= container.contentIndent) {
-            cursor = consumeColumns(lineText, cursor, container.contentIndent);
-            matchedCount += 1;
-          } else {
-            break;
-          }
+          break;
         }
       }
     }
 
-    // Step 2: continue or close an active fenced / indented code block.
+    // Step 2: continue or close an active fenced code, mathFlow, or indented code block.
     if (activeFence !== null) {
       if (matchedCount >= activeFence.containerDepth) {
-        isCodeLine[idx] = true;
         if (
           matchedCount === activeFence.containerDepth &&
           isFenceCloseAtCursor(
@@ -289,7 +306,29 @@ function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
         continue;
       }
       activeFence = null;
-      inParagraph = false;
+      currentParagraphBlockId = 0;
+    }
+
+    if (activeMathFlow !== null) {
+      if (matchedCount >= activeMathFlow.containerDepth) {
+        if (
+          matchedCount === activeMathFlow.containerDepth &&
+          isFenceCloseAtCursor(lineText, cursor, "$", activeMathFlow.length)
+        ) {
+          if (activeMathFlow.hasContent) {
+            hasFlowMath = true;
+          }
+          activeMathFlow = null;
+        } else if (!isRestBlank(lineText, cursor)) {
+          activeMathFlow.hasContent = true;
+        }
+        continue;
+      }
+      if (activeMathFlow.hasContent) {
+        hasFlowMath = true;
+      }
+      activeMathFlow = null;
+      currentParagraphBlockId = 0;
     }
 
     if (activeIndented !== null) {
@@ -299,35 +338,37 @@ function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
         matchedCount >= activeIndented.containerDepth &&
         (blank || spaces >= 4)
       ) {
-        isCodeLine[idx] = true;
         continue;
       }
       activeIndented = null;
-      inParagraph = false;
+      currentParagraphBlockId = 0;
     }
 
     if (matchedCount < containers.length) {
       containers.length = matchedCount;
-      inParagraph = false;
+      currentParagraphBlockId = 0;
+      inTable = false;
     }
 
     if (isRestBlank(lineText, cursor)) {
-      inParagraph = false;
+      currentParagraphBlockId = 0;
+      inTable = false;
       continue;
     }
 
-    // Step 3: open any new nested containers (`>` / list markers) and classify
-    // the leaf block on this line.
+    // Step 3: open new nested containers (`>` / list markers) and classify the
+    // leaf block on this line.
     while (true) {
       const { next, spaces } = peekLeadingSpaces(lineText, cursor);
       const trimmed = lineText.slice(next.index);
       if (trimmed.length === 0) {
-        inParagraph = false;
+        currentParagraphBlockId = 0;
         break;
       }
 
+      const inParagraph = currentParagraphBlockId !== 0;
+
       if (!inParagraph && spaces >= 4) {
-        isCodeLine[idx] = true;
         activeIndented = { containerDepth: containers.length };
         break;
       }
@@ -340,34 +381,61 @@ function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
             pendingTabCols: 0,
           });
           containers.push({ kind: "blockquote" });
-          inParagraph = false;
+          currentParagraphBlockId = 0;
           continue;
         }
 
         if (inParagraph && SETEXT_UNDERLINE_RE.test(trimmed)) {
-          inParagraph = false;
+          // CommonMark Setext heading underline terminates the heading leaf
+          // block so the next line always starts a fresh block.
+          currentParagraphBlockId = 0;
+          inTable = false;
+          break;
+        }
+
+        if (inParagraph && GFM_TABLE_DELIM_RE.test(trimmed)) {
+          // GFM table delimiter ends the header row and starts row-isolated
+          // table body lines so backticks never pair across table rows.
+          currentParagraphBlockId = 0;
+          inTable = true;
           break;
         }
 
         if (THEMATIC_BREAK_RE.test(trimmed)) {
-          inParagraph = false;
+          currentParagraphBlockId = 0;
+          inTable = false;
           break;
         }
 
         const fence = matchFenceOpenContent(trimmed);
         if (fence) {
-          isCodeLine[idx] = true;
           activeFence = {
             char: fence.char,
             containerDepth: containers.length,
             length: fence.length,
           };
-          inParagraph = false;
+          currentParagraphBlockId = 0;
+          break;
+        }
+
+        const mathFlowLen = matchMathFlowOpen(trimmed);
+        if (mathFlowLen >= 2) {
+          activeMathFlow = {
+            containerDepth: containers.length,
+            hasContent: false,
+            length: mathFlowLen,
+          };
+          currentParagraphBlockId = 0;
           break;
         }
 
         if (ATX_HEADING_RE.test(trimmed)) {
-          inParagraph = false;
+          // An ATX heading is a single-line leaf block: give it its own block
+          // ID so unmatched backticks in a heading never pair with the next line.
+          proseBlockIds[idx] = nextBlockId;
+          contentStarts[idx] = next.index;
+          nextBlockId += 1;
+          currentParagraphBlockId = 0;
           break;
         }
 
@@ -390,58 +458,55 @@ function classifyCodeBlockLines(lines: readonly MarkdownLine[]): boolean[] {
               lineText,
               afterMarkerCursor,
             );
-            // CommonMark §5.2: an empty list line or >= 5 spaces after marker
-            // reserves 1 column of padding so the remaining >= 4 columns start
-            // an indented code block inside the list item on the next iteration.
             const markerPadding =
               afterBlank || afterSpaces >= 5 ? 1 : afterSpaces;
             const contentIndent = spaces + marker.length + markerPadding;
             containers.push({ contentIndent, kind: "list" });
             cursor = consumeColumns(lineText, afterMarkerCursor, markerPadding);
-            inParagraph = false;
+            currentParagraphBlockId = 0;
             continue;
           }
         }
       }
 
-      inParagraph = true;
+      if (inTable) {
+        if (trimmed.includes("|")) {
+          proseBlockIds[idx] = nextBlockId;
+          contentStarts[idx] = next.index;
+          nextBlockId += 1;
+          currentParagraphBlockId = 0;
+          break;
+        }
+        inTable = false;
+      }
+
+      if (currentParagraphBlockId === 0) {
+        currentParagraphBlockId = nextBlockId;
+        nextBlockId += 1;
+      }
+      proseBlockIds[idx] = currentParagraphBlockId;
+      contentStarts[idx] = next.index;
       break;
     }
   }
 
-  return isCodeLine;
+  if (activeMathFlow !== null && activeMathFlow.hasContent) {
+    hasFlowMath = true;
+  }
+
+  return { contentStarts, hasFlowMath, proseBlockIds };
 }
 
-function isBlankLineBreakAt(
-  text: string,
-  index: number,
-  limit: number,
-): boolean {
-  if (text[index] !== "\n") return false;
-  let probe = index + 1;
-  while (probe < limit && (text[probe] === " " || text[probe] === "\t")) {
-    probe += 1;
-  }
-  if (probe < limit && text[probe] === "\r") {
-    probe += 1;
-  }
-  return probe < limit && text[probe] === "\n";
-}
-
-function findInlineCodeEnd(text: string, start: number, limit: number): number {
+function findInlineCodeEnd(text: string, start: number): number {
   let tickCount = 0;
-  while (start + tickCount < limit && text[start + tickCount] === "`") {
+  while (start + tickCount < text.length && text[start + tickCount] === "`") {
     tickCount += 1;
   }
   let cursor = start + tickCount;
-  while (cursor < limit) {
-    // Inline code spans in CommonMark cannot cross blank lines.
-    if (isBlankLineBreakAt(text, cursor, limit)) {
-      return -1;
-    }
+  while (cursor < text.length) {
     if (text[cursor] === "`") {
       let run = 0;
-      while (cursor + run < limit && text[cursor + run] === "`") {
+      while (cursor + run < text.length && text[cursor + run] === "`") {
         run += 1;
       }
       if (run === tickCount) {
@@ -455,22 +520,14 @@ function findInlineCodeEnd(text: string, start: number, limit: number): number {
   return -1;
 }
 
-function findDisplayMathClose(
-  text: string,
-  startAfterOpen: number,
-  limit: number,
-): number {
+function findDisplayMathClose(text: string, startAfterOpen: number): number {
   let cursor = startAfterOpen;
-  while (cursor < limit) {
+  while (cursor < text.length) {
     if (text[cursor] === "\\") {
       cursor += 2;
       continue;
     }
-    if (
-      text[cursor] === "$" &&
-      cursor + 1 < limit &&
-      text[cursor + 1] === "$"
-    ) {
+    if (text[cursor] === "$" && text[cursor + 1] === "$") {
       return cursor;
     }
     cursor += 1;
@@ -478,13 +535,9 @@ function findDisplayMathClose(
   return -1;
 }
 
-function findInlineMathClose(
-  text: string,
-  openIndex: number,
-  limit: number,
-): number {
+function findInlineMathClose(text: string, openIndex: number): number {
   const prev = openIndex > 0 ? text[openIndex - 1] : undefined;
-  const next = openIndex + 1 < limit ? text[openIndex + 1] : undefined;
+  const next = text[openIndex + 1];
   if (
     !next ||
     next === "$" ||
@@ -499,25 +552,21 @@ function findInlineMathClose(
   }
 
   let cursor = openIndex + 1;
-  while (cursor < limit) {
+  while (cursor < text.length) {
     const ch = text[cursor]!;
     if (ch === "\n" || ch === "\r") {
       return -1;
     }
     if (ch === "\\") {
-      // Escaped characters (including `\$`) stay inside the math expression.
       cursor += 2;
       continue;
     }
     if (ch === "$") {
-      // The very first unescaped `$` terminates the candidate; never jump over
-      // an unescaped `$` (which prevents `$10 ... $x$` from pairing across `$x`).
-      if (cursor + 1 < text.length && text[cursor + 1] === "$") {
+      if (text[cursor + 1] === "$") {
         return -1;
       }
       const beforeClose = text[cursor - 1];
-      const afterClose =
-        cursor + 1 < text.length ? text[cursor + 1] : undefined;
+      const afterClose = text[cursor + 1];
       if (!beforeClose || WHITESPACE_RE.test(beforeClose)) {
         return -1;
       }
@@ -535,301 +584,100 @@ function findInlineMathClose(
   return -1;
 }
 
-/**
- * Checks whether a single-line `$$...$$` stands alone on its line (allowing
- * only optional blockquote / list container prefixes and <= 3 leading spaces
- * before `$$`, and horizontal whitespace after `$$`). Returns the line
- * continuation prefix for lines 2 and 3 of the normalized display block.
- */
-function standaloneDisplayContinuationPrefix(
-  fullText: string,
-  openIdx: number,
-  closeEndIdx: number,
-): string | null {
-  const lineStart = fullText.lastIndexOf("\n", openIdx - 1) + 1;
-  const before = fullText.slice(lineStart, openIdx);
-
-  let afterCursor = closeEndIdx;
-  while (afterCursor < fullText.length) {
-    const ch = fullText[afterCursor];
-    if (ch === "\n" || ch === "\r") {
-      break;
-    }
-    if (ch !== " " && ch !== "\t") {
-      return null;
-    }
-    afterCursor += 1;
+function blockContainsMath(blockText: string): boolean {
+  if (!blockText.includes("$")) {
+    return false;
   }
 
-  let cursor: LineCursor = { col: 0, index: 0, pendingTabCols: 0 };
-  let continuation = "";
+  let i = 0;
+  while (i < blockText.length) {
+    const ch = blockText[i]!;
 
-  while (cursor.index < before.length) {
-    const { next, spaces } = peekLeadingSpaces(before, cursor);
-    if (next.index >= before.length) {
-      // Only horizontal whitespace remains before `$$`. Require <= 3 columns so
-      // `remark-math` parses the normalized `$$` as a mathFlow block rather than
-      // an indented code block.
-      if (spaces > 3) return null;
-      continuation += before.slice(cursor.index);
-      break;
-    }
-
-    if (spaces > 3) return null;
-    const rest = before.slice(next.index);
-    if (rest[0] === ">") {
-      const afterGt = consumeOptionalSpaceCol(before, {
-        col: next.col + 1,
-        index: next.index + 1,
-        pendingTabCols: 0,
-      });
-      continuation += before.slice(cursor.index, afterGt.index);
-      cursor = afterGt;
-      continue;
-    }
-
-    const listMatch = LIST_MARKER_RE.exec(rest);
-    if (listMatch) {
-      const marker = listMatch[1]!;
-      const afterMarker: LineCursor = {
-        col: next.col + marker.length,
-        index: next.index + marker.length,
-        pendingTabCols: 0,
-      };
-      const { next: afterPad, spaces: padSpaces } = peekLeadingSpaces(
-        before,
-        afterMarker,
-      );
-      if (padSpaces === 0 || padSpaces >= 5) return null;
-      continuation += " ".repeat(spaces + marker.length + padSpaces);
-      cursor = afterPad;
-      continue;
-    }
-
-    return null;
-  }
-
-  return continuation;
-}
-
-function analyzeProseSlice(
-  fullText: string,
-  sliceStart: number,
-  sliceEnd: number,
-  scanInlineCode: boolean,
-): {
-  readonly hasMath: boolean;
-  readonly out: string;
-} {
-  if (sliceStart >= sliceEnd) {
-    return { hasMath: false, out: "" };
-  }
-  const firstDollar = fullText.indexOf("$", sliceStart);
-  if (firstDollar === -1 || firstDollar >= sliceEnd) {
-    return { hasMath: false, out: fullText.slice(sliceStart, sliceEnd) };
-  }
-
-  let hasMath = false;
-  let out = "";
-  let i = sliceStart;
-
-  while (i < sliceEnd) {
-    const ch = fullText[i]!;
-
-    if (scanInlineCode && ch === "`") {
-      const codeEnd = findInlineCodeEnd(fullText, i, sliceEnd);
+    if (ch === "`") {
+      const codeEnd = findInlineCodeEnd(blockText, i);
       if (codeEnd !== -1) {
-        out += fullText.slice(i, codeEnd);
         i = codeEnd;
         continue;
       }
-      // CommonMark §6.1: an unmatched backtick string of length N is literal
-      // text as a whole — never split it so subsequent shorter code spans
-      // (e.g. `` foo `echo $HOME` ) still pair accurately.
+      // CommonMark §6.1: skip the entire unmatched backtick run as literal text.
       let run = 1;
-      while (i + run < sliceEnd && fullText[i + run] === "`") {
+      while (i + run < blockText.length && blockText[i + run] === "`") {
         run += 1;
       }
-      out += fullText.slice(i, i + run);
       i += run;
       continue;
     }
 
-    if (ch === "\\" && i + 1 < sliceEnd) {
-      out += fullText.slice(i, i + 2);
+    if (ch === "\\" && i + 1 < blockText.length) {
       i += 2;
       continue;
     }
 
     if (ch === "$") {
-      if (i + 1 < sliceEnd && fullText[i + 1] === "$") {
-        // Count consecutive `$` so `$$$` / `$$$$` do not falsely trigger display math.
+      if (blockText[i + 1] === "$") {
         let run = 2;
-        while (i + run < sliceEnd && fullText[i + run] === "$") run += 1;
+        while (blockText[i + run] === "$") run += 1;
         if (run === 2) {
-          const closeIdx = findDisplayMathClose(fullText, i + 2, sliceEnd);
+          const closeIdx = findDisplayMathClose(blockText, i + 2);
           if (closeIdx !== -1) {
-            const inner = fullText.slice(i + 2, closeIdx);
+            const inner = blockText.slice(i + 2, closeIdx);
             if (inner.trim().length > 0) {
-              hasMath = true;
-              const isSingleLine =
-                !inner.includes("\n") && !inner.includes("\r");
-              const continuationPrefix = isSingleLine
-                ? standaloneDisplayContinuationPrefix(fullText, i, closeIdx + 2)
-                : null;
-              if (continuationPrefix !== null) {
-                // Normalize standalone single-line `$$...$$` into block display
-                // math so `remark-math` renders it inside `.katex-display` with
-                // local horizontal scroll instead of clipping on narrow viewports.
-                out += `$$\n${continuationPrefix}${inner.trim()}\n${continuationPrefix}$$`;
-              } else {
-                out += fullText.slice(i, closeIdx + 2);
-              }
-              i = closeIdx + 2;
-              continue;
+              return true;
             }
           }
         }
-        // Stray/unclosed `$$` (or longer run): escape each `$` so remark-math
-        // leaves it as literal text.
-        out += "\\$".repeat(run);
         i += run;
         continue;
       }
 
-      const closeIdx = findInlineMathClose(fullText, i, sliceEnd);
-      if (closeIdx !== -1) {
-        hasMath = true;
-        out += fullText.slice(i, closeIdx + 1);
-        i = closeIdx + 1;
-        continue;
+      if (findInlineMathClose(blockText, i) !== -1) {
+        return true;
       }
-
-      // Non-math currency / shell variable `$`: escape for remark-math.
-      out += "\\$";
       i += 1;
       continue;
     }
 
-    out += ch;
     i += 1;
   }
 
-  return { hasMath, out };
+  return false;
 }
 
 /**
- * Prepares `markdown` for `remark-math` + `rehype-katex` while treating every
- * supplied `[start, end)` range (e.g. exact CommonMark AST `code`, `inlineCode`,
- * `html`, and link-destination offsets) as immutable verbatim source.
+ * Fast zero-dependency CommonMark sentinel deciding whether `markdown` contains
+ * genuine math syntax outside code blocks and block-scoped inline code spans.
  */
-export function prepareMathExcludingRanges(
-  markdown: string,
-  excludedRanges: readonly CodeOffsetRange[],
-): MathAnalysisResult {
+export function containsMathSyntax(markdown: string): boolean {
   if (!markdown.includes("$")) {
-    return { hasMath: false, preparedMarkdown: markdown };
-  }
-
-  const clamped: CodeOffsetRange[] = [];
-  for (const range of excludedRanges) {
-    const start = Math.min(markdown.length, Math.max(0, range.start));
-    const end = Math.min(markdown.length, Math.max(0, range.end));
-    if (end > start) {
-      clamped.push({ end, start });
-    }
-  }
-  clamped.sort((a, b) => a.start - b.start || a.end - b.end);
-
-  const merged: CodeOffsetRange[] = [];
-  for (const range of clamped) {
-    const prev = merged.at(-1);
-    if (prev && range.start <= prev.end) {
-      merged[merged.length - 1] = {
-        end: Math.max(prev.end, range.end),
-        start: prev.start,
-      };
-    } else {
-      merged.push(range);
-    }
-  }
-
-  let hasMath = false;
-  let out = "";
-  let cursor = 0;
-
-  for (const range of merged) {
-    if (range.start > cursor) {
-      const prose = analyzeProseSlice(markdown, cursor, range.start, false);
-      if (prose.hasMath) hasMath = true;
-      out += prose.out;
-    }
-    out += markdown.slice(range.start, range.end);
-    cursor = range.end;
-  }
-
-  if (cursor < markdown.length) {
-    const prose = analyzeProseSlice(markdown, cursor, markdown.length, false);
-    if (prose.hasMath) hasMath = true;
-    out += prose.out;
-  }
-
-  return {
-    hasMath,
-    preparedMarkdown: hasMath ? out : markdown,
-  };
-}
-
-/**
- * Zero-dependency analysis used by `containsMathSyntax` to decide whether to
- * load the lazy KaTeX chunk. Skips all CommonMark code blocks and inline code
- * spans verbatim.
- */
-export function analyzeMathMarkdown(markdown: string): MathAnalysisResult {
-  if (!markdown.includes("$")) {
-    return { hasMath: false, preparedMarkdown: markdown };
+    return false;
   }
 
   const lines = splitLinesPreservingEndings(markdown);
-  const isCodeLine = classifyCodeBlockLines(lines);
+  const { contentStarts, hasFlowMath, proseBlockIds } = classifyBlocks(lines);
+  if (hasFlowMath) {
+    return true;
+  }
 
-  let hasMath = false;
-  let prepared = "";
-  let offset = 0;
   let idx = 0;
-
   while (idx < lines.length) {
-    if (isCodeLine[idx]) {
-      const blockStart = offset;
-      while (idx < lines.length && isCodeLine[idx]) {
-        const line = lines[idx]!;
-        offset += line.text.length + line.ending.length;
-        idx += 1;
-      }
-      prepared += markdown.slice(blockStart, offset);
+    const blockId = proseBlockIds[idx]!;
+    if (blockId === 0) {
+      idx += 1;
       continue;
     }
 
-    const proseStart = offset;
-    while (idx < lines.length && !isCodeLine[idx]) {
+    let blockText = "";
+    while (idx < lines.length && proseBlockIds[idx] === blockId) {
       const line = lines[idx]!;
-      offset += line.text.length + line.ending.length;
+      const content = line.text.slice(contentStarts[idx]);
+      blockText += blockText.length > 0 ? `\n${content}` : content;
       idx += 1;
     }
-    const result = analyzeProseSlice(markdown, proseStart, offset, true);
-    if (result.hasMath) {
-      hasMath = true;
+
+    if (blockContainsMath(blockText)) {
+      return true;
     }
-    prepared += result.out;
   }
 
-  return {
-    hasMath,
-    preparedMarkdown: hasMath ? prepared : markdown,
-  };
-}
-
-/** Fast zero-dependency check deciding whether to load the lazy KaTeX chunk. */
-export function containsMathSyntax(markdown: string): boolean {
-  return analyzeMathMarkdown(markdown).hasMath;
+  return false;
 }

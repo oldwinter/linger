@@ -3,7 +3,7 @@ import { lazy, Suspense, type ReactNode } from "react";
 import { containsMathSyntax } from "./math-detection";
 import type { MathMarkdownRendererProps } from "./math-markdown-renderer";
 
-export { analyzeMathMarkdown, containsMathSyntax } from "./math-detection";
+export { containsMathSyntax } from "./math-detection";
 
 const LazyMathMarkdownRenderer = lazy(() => import("./math-markdown-renderer"));
 
