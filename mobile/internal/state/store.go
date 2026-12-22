@@ -519,12 +519,38 @@ func (s *AppStore) effectivePreferences() config.AppPreferences {
 	return s.effectivePreferencesLocked()
 }
 
+// Project the same eligible routes into native host forms and diagnostics
+// as the dialer uses. Keep suppressed legacy entries in storage for rollback.
+func visibleHost(h config.HostProfile) config.HostProfile {
+	if !h.RelayListKnown {
+		for url := range h.RelaySPKIPins {
+			if url != h.ManualRelayURL && relaytransport.RetiredOrigin(url) {
+				delete(h.RelaySPKIPins, url)
+			}
+		}
+		for url := range h.RelayStaticPublicKeys {
+			if url != h.ManualRelayURL && relaytransport.RetiredOrigin(url) {
+				delete(h.RelayStaticPublicKeys, url)
+			}
+		}
+	}
+	h.RelayURLs = h.EffectiveRelayURLs()
+	h.RelayURL = ""
+	if len(h.RelayURLs) > 0 {
+		h.RelayURL = h.RelayURLs[0]
+	}
+	return h
+}
+
 // Snapshot returns a thread-safe point-in-time snapshot for UI rendering.
 func (s *AppStore) Snapshot() Snapshot {
 	hosts := s.cfg.Hosts()
+	for i := range hosts {
+		hosts[i] = visibleHost(hosts[i])
+	}
 	var activeHost *config.HostProfile
 	if ah, ok := s.cfg.ActiveHost(); ok {
-		cp := ah
+		cp := visibleHost(ah)
 		activeHost = &cp
 	}
 

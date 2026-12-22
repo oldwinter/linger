@@ -92,6 +92,15 @@ func TestCompanionRelayOriginAndReconfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	active(same, "synthetic-session")
+	tr.info.RelayURL = "wss://Companion.EXAMPLE:443/"
+	refresh(nil)
+	active(same, "synthetic-session")
+	state, _, _ = repo.GetClientState(ctx, "tenant", "account")
+	state.EndpointURL = "https://COMPANION.example:443"
+	if _, err = repo.UpsertClientState(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	active(same, "synthetic-session")
 	for _, url := range []string{"wss://companion.example:444", "wss://separate.example"} {
 		tr.info.RelayURL = url
 		refresh(nil)
@@ -142,5 +151,20 @@ func TestCompanionRelayOriginAndReconfiguration(t *testing.T) {
 	refresh(ErrNotConfigured)
 	if tr.requests != before {
 		t.Fatal("blocked settings made discovery request")
+	}
+}
+
+func TestCompanionRelayOriginFirstLoginInterruptedByFlightMode(t *testing.T) {
+	repo := NewMemoryRepository()
+	blocked := false
+	tr := &relayDiscoveryTransport{onRequest: func() { blocked = true }}
+	svc := NewService(repo, testBox(t), Options{DefaultEndpoint: "https://companion.example", HTTPTransport: tr,
+		ExternalAirGapChecker: func(context.Context, string, string) bool { return blocked }})
+	_, err := svc.Authenticate(t.Context(), "tenant", "new-account", AuthInput{Action: "login", Email: "test@example.com", Password: "synthetic"})
+	if !errors.Is(err, ErrAirGapped) {
+		t.Fatalf("first login committed after flight mode: %v", err)
+	}
+	if state, _, err := repo.GetClientState(t.Context(), "tenant", "new-account"); err != nil || len(state.AuthTokenSealed) > 0 || tr.requests != 1 {
+		t.Fatal("flight mode allowed a new session or follow-up request")
 	}
 }

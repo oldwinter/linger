@@ -407,12 +407,12 @@ func (s *Service) Authenticate(ctx context.Context, tenantID, accountID string, 
 	if err != nil {
 		return StatusView{}, err
 	}
+	if s.IsAirGapped(ctx, tenantID, accountID) || (found && current.AirGapped) {
+		return StatusView{}, ErrAirGapped
+	}
 	if found {
 		if current.EndpointURL != state.EndpointURL || current.Mode != state.Mode {
 			return StatusView{}, ErrNotConfigured
-		}
-		if current.AirGapped || s.IsAirGapped(ctx, tenantID, accountID) {
-			return StatusView{}, ErrAirGapped
 		}
 		if state.VaultID != priorVault && current.VaultID == priorVault {
 			current.VaultID = state.VaultID
@@ -1159,9 +1159,10 @@ func (s *Service) ActiveRelayNodes(ctx context.Context) ([]RelayNodeSpec, error)
 		// Only the issuing HTTPS origin may receive the account bearer. A
 		// separately advertised WSS service authenticates the host by proof.
 		nodes[i].AuthToken = ""
-		if strings.EqualFold(st.EndpointURL, "https://"+strings.TrimPrefix(normalizedURL, "wss://")) && len(st.AuthTokenSealed) > 0 {
+		if len(st.AuthTokenSealed) > 0 && sameRelayOrigin(st.EndpointURL, normalizedURL) {
 			tok, err := s.openBearerToken(st)
 			if err != nil {
+				s.logger.Warn("companion relay session unavailable", "tenant_id", st.TenantID)
 				continue
 			}
 			nodes[i].AuthToken = tok
@@ -1440,6 +1441,16 @@ func normalizeEndpointURL(raw string) (string, error) {
 	return normalized, nil
 }
 
+func sameRelayOrigin(endpoint, relay string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	u.Scheme = "wss"
+	origin, err := mobilerelay.NormalizeURL(u.String())
+	return err == nil && origin == relay
+}
+
 func validRelayIdentity(raw string) bool {
 	key, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimSpace(raw))
 	return err == nil && len(key) == 32
@@ -1470,6 +1481,5 @@ func ValidatePublicRelayURL(raw string) (string, error) {
 	if err := netaddr.ValidatePublicHostSyntax(parsed.Hostname()); err != nil {
 		return "", fmt.Errorf("relay_url must target a public host: %w", err)
 	}
-	parsed.Scheme = "wss"
-	return strings.TrimRight(parsed.String(), "/"), nil
+	return mobilerelay.NormalizeURL(trimmed)
 }

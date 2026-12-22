@@ -714,12 +714,21 @@ func (s *Store) UpdateHostRelayConfig(id, relayURL, hostPublicKey, preferredRout
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			h := &s.hosts[i]
-			// Replacing a manual origin must not leave it in the retry list.
-			h.RelayURLs = slices.DeleteFunc(h.RelayURLs, func(u string) bool { return u == h.ManualRelayURL })
-			h.ManualRelayURL = relayURL
-			h.RelayURL = relayURL
-			if relayURL == "" {
-				h.RelayURLs = nil
+			// An unchanged form value is not a new manual override. In
+			// particular, saving only the route preference must not pin a
+			// discovered endpoint or bring back a retired default.
+			visible := ""
+			if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
+				visible = routes[0]
+			}
+			if relayURL != visible {
+				h.ManualRelayURL = relayURL
+				h.RelayURL = relayURL
+				if relayURL == "" {
+					if routes := h.EffectiveRelayURLs(); len(routes) > 0 {
+						h.RelayURL = routes[0]
+					}
+				}
 			}
 			s.hosts[i].HostPublicKey = hostPublicKey
 			s.hosts[i].PreferredRoute = pref

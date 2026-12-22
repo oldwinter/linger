@@ -398,13 +398,24 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 }
 
 // SetRelayRoutes updates the active transport after the user edits a Relay.
-func (c *Client) SetRelayRoutes(manual string, urls []string) {
-	c.mu.RLock()
+func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
+	c.mu.Lock()
 	tr := c.relayTransport
-	c.mu.RUnlock()
-	if tr != nil {
-		tr.SetRelayRoutes(manual, urls)
+	c.relayURL = ""
+	if len(urls) > 0 {
+		c.relayURL = urls[0]
 	}
+	c.mu.Unlock()
+	if tr == nil || !tr.SetRelayRoutes(manual, urls) {
+		return false
+	}
+	c.mu.Lock()
+	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
+		c.activeEndpoint = ""
+		c.lastRTT = 0
+	}
+	c.mu.Unlock()
+	return true
 }
 
 // SetPreferredRoute updates the 3-tier route preference ("auto", "lan",

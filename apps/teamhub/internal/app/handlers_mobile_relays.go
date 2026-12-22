@@ -99,18 +99,21 @@ func (a *App) createMobileRelayNode(c *gin.Context) {
 	if request.Label != nil {
 		label = *request.Label
 	}
-	var err error
+	origin, err := mobilerelay.NewNodeURL(request.Url)
 	_, fromPhone := mobilegateway.PhoneSession(c.Request.Context())
-	if fromPhone {
-		err = mobilerelay.CheckPublic(c.Request.Context(), request.Url)
+	if err == nil && fromPhone {
+		err = mobilerelay.CheckPublic(c.Request.Context(), origin)
 	}
 	var node mobilerelay.Node
 	if err == nil {
-		node, err = a.mobileRelays.Create(c.Request.Context(), request.Url, label, fromPhone)
+		node, err = a.mobileRelays.Create(c.Request.Context(), origin, label, fromPhone)
 	}
 	switch {
 	case errors.Is(err, mobilerelay.ErrPrivate):
 		a.writeError(c, http.StatusForbidden, "RELAY_PRIVATE_FROM_PHONE", "A node on a private network can be added only on the computer")
+		return
+	case errors.Is(err, mobilerelay.ErrRetired):
+		a.writeError(c, http.StatusBadRequest, "INVALID_RELAY_URL", "This built-in Relay address is retired. Use your own Relay origin.")
 		return
 	case errors.Is(err, mobilerelay.ErrInvalidURL):
 		a.writeError(c, http.StatusBadRequest, "INVALID_RELAY_URL", "A Relay node URL is a ws:// or wss:// origin with no path")

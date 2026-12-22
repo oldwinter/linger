@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,19 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	wire := startRecordingTCPProxy(t, addr)
 	upstream := &url.URL{Scheme: "http", Host: wire.addr()}
-	tlsProxy := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(upstream))
+	var authenticatedHost, misplacedAuth atomic.Bool
+	var expected atomic.Value
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	tlsProxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			if r.URL.Path == "/v1/host" && auth == expected.Load() {
+				authenticatedHost.Store(true)
+			} else {
+				misplacedAuth.Store(true)
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
 	defer tlsProxy.Close()
 	origin := "wss" + strings.TrimPrefix(tlsProxy.URL, "https")
 	digest := sha256.Sum256(tlsProxy.Certificate().RawSubjectPublicKeyInfo)
@@ -58,7 +71,20 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil || resp.StatusCode != 200 || info.URL != origin || len(info.Pins) != 1 || info.Pins[0] != pin || info.Key == "" {
 		t.Fatalf("incorrect public relay metadata: %v", err)
 	}
-	gateway := exec.CommandContext(ctx, gatewayBin, "ws://"+addr)
+	// Register a disposable owner only on this test's isolated origin.
+	registration, err := tlsProxy.Client().Post(tlsProxy.URL+"/v1/auth/register", "application/json", strings.NewReader(`{"email":"phone@example.invalid","password":"synthetic-loopback-test","device_name":"Loopback"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registration.Body.Close()
+	var owner struct {
+		Token string `json:"access_token"`
+	}
+	if err = json.NewDecoder(registration.Body).Decode(&owner); err != nil || owner.Token == "" {
+		t.Fatalf("owner registration failed: HTTP %d", registration.StatusCode)
+	}
+	expected.Store("Bearer " + owner.Token)
+	gateway := exec.CommandContext(ctx, gatewayBin, "-pinned-relay")
 	gateway.Env = []string{"HOME=" + dir, "TMPDIR=" + dir}
 	stdin, err := gateway.StdinPipe()
 	if err != nil {
@@ -72,6 +98,9 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = stdin.Close(); _ = gateway.Process.Kill(); _ = gateway.Wait() }()
+	if err := json.NewEncoder(stdin).Encode(map[string]string{"URL": info.URL, "Pin": pin, "Identity": info.Key, "Token": owner.Token}); err != nil {
+		t.Fatal(err)
+	}
 	var gw struct {
 		Key string `json:"host_key"`
 	}
@@ -102,6 +131,9 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 	}
 	if err := client.Client().DoJSON(ctx, http.MethodPost, "/v0/rooms/room_e2e/messages", map[string]string{"text": payload}, &echo); err != nil || echo.Text != payload {
 		t.Fatalf("phone echo: %v", err)
+	}
+	if !authenticatedHost.Load() || misplacedAuth.Load() {
+		t.Fatal("owner credential was not confined to the WSS host control link")
 	}
 	raw := wire.captured()
 	if !bytes.Contains(raw, []byte("GET /v1/connect/")) || bytes.Contains(raw, []byte(payload)) || bytes.Contains(raw, []byte("/v0/rooms/")) {

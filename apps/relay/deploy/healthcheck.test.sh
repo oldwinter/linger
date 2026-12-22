@@ -13,6 +13,7 @@ echo dns >> "$LOG"
 [[ "$1" == ahosts && "$2" == companion.example ]] || exit 2
 case "$CASE" in
   dns) exit 2 ;;
+  dual-*) printf '2606:4700::1111 STREAM\n11.22.33.44 STREAM\n11.22.33.44 DGRAM\n' ;;
   retired-dns) echo "120.26.232.218 STREAM" ;;
   private) echo "192.168.0.10 STREAM" ;;
   mixed) printf '11.22.33.44 STREAM\n::1 STREAM\n' ;;
@@ -29,6 +30,18 @@ cat > "$tmp/curl" <<'EOF'
 set -eu
 echo "curl $*" >> "$LOG"
 [[ "$1" == -q ]] || exit 90
+case "$CASE" in
+  dual-*)
+    # Simulate a runner with only one usable family. Both addresses must
+    # reach curl in a single pinned resolution, without additional lookups.
+    [[ " $* " == *" --resolve companion.example:443:11.22.33.44,[2606:4700::1111] "* ]] || exit 7
+    case "$CASE" in
+      dual-down) exit 7 ;;
+      dual-tls) exit 60 ;;
+      dual-v4|dual-v6) ;;
+      *) exit 91 ;;
+    esac ;;
+esac
 while (( $# )); do
   case "$1" in
     -o) shift; file=$1 ;;
@@ -51,7 +64,11 @@ case "$1" in
   https://companion.example/v1/relay/info|https://companion.example:9443/v1/relay/info)
     url=${COMPANION_RELAY_PUBLIC_URL%/}
     case "$CASE" in
-      info-*) echo "${CASE#info-}"; exit 0 ;;
+      info-[0-9]*) echo "${CASE#info-}"; exit 0 ;;
+      canonical) url=wss://companion.example ;;
+      info-case) url=wss://Companion.Example:443/ ;;
+      info-invalid) url=wss://companion.example:9443:443 ;;
+      info-port) url=wss://companion.example:9443 ;;
       mismatch) url=wss://other.example ;;
       downgrade) url=ws://companion.example ;;
       rotated) KEY="B${KEY:1}" ;;
@@ -121,4 +138,12 @@ done
 for failure in unhealthy mismatch downgrade rotated empty split-body broken pin-failure; do
   check "$failure" "$url" 1 2
 done
+check dual-v4 "$url" ok 2
+check dual-v6 "$url" ok 2
+check dual-down "$url" 1 1
+check dual-tls "$url" 1 1
+check canonical "wss://Companion.Example:443/" ok 2
+check info-case "$url" ok 2
+check info-port "$url" 1 2
+check info-invalid "$url:9443" 1 2
 echo "PASS: $count offline Companion health checks"

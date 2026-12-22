@@ -20,13 +20,16 @@ fail() {
 }
 
 # Restrict the probe to the operator's public WSS origin. Resolve up front
-# and bind curl to that address so a second DNS lookup cannot change it.
+# and pin all validated addresses so curl can try another family without
+# another DNS lookup (multi-address --resolve requires curl 7.75+).
 if [[ ! "$relay" =~ ^wss://([a-zA-Z0-9.-]+)(:([0-9]{1,5}))?/?$ ]]; then
   fail "expected a WSS origin without credentials, path, query or fragment"
 fi
 host=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
 port=${BASH_REMATCH[3]:-443}
-origin="https://$host${BASH_REMATCH[2]:-}"
+authority=$host
+if [[ "$port" != 443 ]]; then authority="$host:$port"; fi
+origin="https://$authority"
 case "$host" in
   relay.heylinger.com|120.26.232.218|localhost|*.localhost|*.local|*.internal|*.|*..*|-*|.*)
     fail "retired or invalid host" ;;
@@ -75,17 +78,17 @@ if [[ -n "${COMPANION_RELAY_SPKI_PINS:-}" ]]; then
   args+=(--pinnedpubkey "$pins")
 fi
 
-address=$(getent ahosts "$host" | python3 -I -c '
+addresses=$(getent ahosts "$host" | python3 -I -c '
 import ipaddress, sys
 addresses = [ipaddress.ip_address(line.split()[0]) for line in sys.stdin if line.strip()]
 retired = ipaddress.ip_address("120.26.232.218")
 if not addresses or any(not ip.is_global or ip.is_multicast or ip.is_reserved or
                         ip == retired or getattr(ip, "ipv4_mapped", None) for ip in addresses):
     sys.exit(1)
-ip = addresses[0]
-print(f"[{ip}]" if ip.version == 6 else ip)
+unique = sorted(dict.fromkeys(addresses), key=lambda ip: ip.version)
+print(",".join(f"[{ip}]" if ip.version == 6 else str(ip) for ip in unique))
 ') || fail "DNS did not return only public addresses"
-args+=(--resolve "$host:$port:$address")
+args+=(--resolve "$host:$port:$addresses")
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -98,10 +101,12 @@ probe() {
 
 probe readyz "$tmp/ready"
 probe v1/relay/info "$tmp/info"
-jq -en --slurpfile ready "$tmp/ready" --slurpfile info "$tmp/info" --arg url "${relay%/}" '
+jq -en --slurpfile ready "$tmp/ready" --slurpfile info "$tmp/info" --arg url "wss://$authority" '
   ($ready | length) == 1 and ($info | length) == 1 and $ready[0].status == "ready" and
   ($ready[0].relay_pk | type == "string" and test("^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) and
-  $ready[0].relay_pk == $info[0].static_public_key and $info[0].relay_url == $url
+  $ready[0].relay_pk == $info[0].static_public_key and
+  ($info[0].relay_url | ascii_downcase | sub("/$"; "") |
+    . == $url or (($url | test(":[0-9]+$") | not) and . == ($url + ":443")))
 ' >/dev/null || fail "readiness, identity or advertised URL mismatch"
 
 echo "Companion Relay readiness and discovery verified over HTTPS."

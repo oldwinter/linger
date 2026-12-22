@@ -30,6 +30,7 @@ const maxLabelLength = 60
 // Errors the API maps to codes.
 var (
 	ErrInvalidURL = errors.New("relay URL must be a ws or wss origin")
+	ErrRetired    = errors.New("retired built-in Relay address")
 	ErrExists     = errors.New("relay node is already listed")
 	ErrNotFound   = errors.New("relay node not found")
 	ErrOfficial   = errors.New("official relay nodes cannot be removed")
@@ -81,7 +82,13 @@ func NormalizeURL(raw string) (string, error) {
 		parsed.User != nil || strings.Trim(parsed.Path, "/") != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", ErrInvalidURL
 	}
-	return parsed.Scheme + "://" + strings.ToLower(parsed.Host), nil
+	host := strings.ToLower(parsed.Host)
+	if parsed.Scheme == "wss" {
+		host = strings.TrimSuffix(host, ":443")
+	} else {
+		host = strings.TrimSuffix(host, ":80")
+	}
+	return parsed.Scheme + "://" + host, nil
 }
 
 // CheckPublic refuses a node URL whose host is, or resolves to, a non-public,
@@ -131,19 +138,41 @@ func RetiredHost(host string) bool {
 	return false
 }
 
+// NewNodeURL excludes retired defaults before DNS or a uniqueness lookup.
+// Previously saved custom rows remain editable regardless of their origin.
+func NewNodeURL(raw string) (string, error) {
+	normalized, err := NormalizeURL(raw)
+	if err != nil {
+		return "", err
+	}
+	origin, _ := url.Parse(normalized)
+	if RetiredHost(origin.Hostname()) {
+		return "", ErrRetired
+	}
+	return normalized, nil
+}
+
 // Prepare seeds only an explicit operator-provided custom origin. A URL
 // conflict leaves the stored identity, provenance and enabled flag intact.
 func (s *Service) Prepare(ctx context.Context, environmentURL string) error {
 	if strings.TrimSpace(environmentURL) == "" {
 		return nil
 	}
-	normalized, err := NormalizeURL(environmentURL)
+	normalized, err := NewNodeURL(environmentURL)
+	if errors.Is(err, ErrRetired) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("TEAMHUB_MOBILE_RELAY_URL: %w", err)
 	}
-	origin, _ := url.Parse(normalized)
-	if RetiredHost(origin.Hostname()) {
-		return nil
+	nodes, err := s.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if node.URL == normalized {
+			return nil
+		}
 	}
 	_, err = s.direct.CreateMobileRelayNode(ctx, store.CreateMobileRelayNodeParams{
 		ID: idgen.New("relay"), Url: normalized, Label: labelFor("", normalized),
@@ -172,7 +201,7 @@ func (s *Service) List(ctx context.Context) ([]Node, error) {
 // Create adds an enabled custom node. Serialized with a transaction-scoped
 // advisory lock so concurrent requests cannot exceed MaxCustom.
 func (s *Service) Create(ctx context.Context, rawURL, label string, publicOnly bool) (Node, error) {
-	normalized, err := NormalizeURL(rawURL)
+	normalized, err := NewNodeURL(rawURL)
 	if err != nil {
 		return Node{}, err
 	}
@@ -188,7 +217,7 @@ func (s *Service) Create(ctx context.Context, rawURL, label string, publicOnly b
 		}
 		custom := 0
 		for _, row := range rows {
-			if row.Url == normalized {
+			if existing, err := NormalizeURL(row.Url); err == nil && existing == normalized {
 				return ErrExists
 			}
 			if row.Kind != KindOfficial {
@@ -266,7 +295,11 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 }
 
 func fromRow(row store.MobileRelayNode) Node {
-	return Node{ID: row.ID, URL: row.Url, Label: row.Label, Kind: row.Kind, Enabled: row.Enabled, PublicOnly: row.PublicOnly}
+	normalized, err := NormalizeURL(row.Url)
+	if err != nil {
+		normalized = row.Url
+	}
+	return Node{ID: row.ID, URL: normalized, Label: row.Label, Kind: row.Kind, Enabled: row.Enabled, PublicOnly: row.PublicOnly}
 }
 
 // labelFor is the Human's label, or the node's host when they gave none.

@@ -192,3 +192,51 @@ func TestRelayUpgradeAndDiscoveryChanges(t *testing.T) {
 		assertRoutes(manual)
 	}
 }
+
+func TestRelayUpgradeFormKeepsFallbackDiscovered(t *testing.T) {
+	const fallback = "wss://custom.example"
+	store := NewStore(NewMemoryPreferencesBackend(), NewMemorySecretsBackend())
+	h := HostProfile{ID: "host", HostPublicKey: "key", RelayURL: "wss://relay.heylinger.com", RelayURLs: []string{fallback}}
+	if err := store.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateHostRelayConfig(h.ID, fallback, "key", RoutePreferenceLAN); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := store.Host(h.ID)
+	if got.ManualRelayURL != "" || got.RelayURL != h.RelayURL || !slices.Equal(got.EffectiveRelayURLs(), []string{fallback}) {
+		t.Fatal("form save changed discovery provenance")
+	}
+	got.SetAdvertisedRelays([]string{})
+	if len(got.EffectiveRelayURLs()) != 0 {
+		t.Fatal("discovered fallback persisted as a manual override")
+	}
+}
+
+func TestRelayClearingManualPreservesDiscovery(t *testing.T) {
+	const found = "wss://companion.example"
+	for _, manual := range []string{"wss://mine.example", found} {
+		prefs := NewMemoryPreferencesBackend()
+		secrets := NewMemorySecretsBackend()
+		store := NewStore(prefs, secrets)
+		p := HostProfile{ID: "host", HostPublicKey: "key", PhoneID: "phone", PreferredRoute: RoutePreferenceTailscale}
+		p.SetAdvertisedRelays([]string{found, "wss://backup.example"})
+		if err := store.UpsertHost(p); err != nil {
+			t.Fatal(err)
+		}
+		// Start with an explicit override, including when discovery later
+		// advertises the same URL.
+		if _, err := store.UpdateHostRelayConfig(p.ID, "wss://temp.example", "key", p.PreferredRoute); err != nil {
+			t.Fatal(err)
+		}
+		for _, url := range []string{manual, ""} {
+			if _, err := store.UpdateHostRelayConfig(p.ID, url, "key", p.PreferredRoute); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, _ := NewStore(prefs, secrets).Host(p.ID)
+		if got.ManualRelayURL != "" || got.RelayURL != found || !slices.Equal(got.RelayURLs, p.RelayURLs) || got.PreferredRoute != p.PreferredRoute || got.PhoneID != "phone" {
+			t.Fatalf("clearing %q discarded discovered routes or pairing: %+v", manual, got)
+		}
+	}
+}

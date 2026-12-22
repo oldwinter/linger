@@ -701,8 +701,18 @@ func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferr
 	}
 	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
 		if client := s.Client(); client != nil {
-			client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs())
 			client.SetPreferredRoute(pref)
+			if client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs()) {
+				// Invalidate stale status before the next request or SSE
+				// reconnect selects a remaining route through the dialer.
+				s.mu.Lock()
+				if s.client == client && client.RelayTransport().Session() == nil {
+					s.activeEndpoint, s.activeRouteTier = "", ""
+					s.relayEncrypted = false
+					s.routeDiag = relaytransport.RouteDiagnostics{}
+				}
+				s.mu.Unlock()
+			}
 		}
 	}
 	s.ClearTransientError()

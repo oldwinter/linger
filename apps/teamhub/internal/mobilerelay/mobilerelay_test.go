@@ -13,6 +13,9 @@ import (
 
 func TestNormalizeURLKeepsOnlyAWebSocketOrigin(t *testing.T) {
 	for raw, want := range map[string]string{
+		"wss://RELAY.example:443/":   "wss://relay.example",
+		"ws://RELAY.example:80":      "ws://relay.example",
+		"wss://RELAY.example:444":    "wss://relay.example:444",
 		"ws://120.26.232.218:7787":   "ws://120.26.232.218:7787",
 		"wss://120.26.232.218:7787":  "wss://120.26.232.218:7787",
 		" wss://Relay.Example.com/ ": "wss://relay.example.com",
@@ -155,5 +158,25 @@ func TestPrepareOnlyExplicitCustomNodes(t *testing.T) {
 	nodes, err := s.List(ctx)
 	if err != nil || len(nodes) != 1 || nodes[0].URL != "wss://own.example" || !nodes[0].Enabled || nodes[0].Kind != KindCustom {
 		t.Fatalf("operator seed: %v, %v", nodes, err)
+	}
+}
+
+func TestRetiredAddressCreationAndDisabledSeed(t *testing.T) {
+	ctx := t.Context()
+	for _, raw := range []string{"wss://RELAY.heylinger.com:443", "ws://120.26.232.218:7787", "wss://120.26.232.218"} {
+		for _, rows := range [][]store.MobileRelayNode{nil, {{ID: "relay_official_mainland", Url: raw, Kind: KindOfficial}}} {
+			svc := newTestPrepareService(newFakePrepareStore(rows...))
+			if _, err := svc.Create(ctx, raw, "", false); !errors.Is(err, ErrRetired) {
+				t.Fatalf("new retired address %q: %v", raw, err)
+			}
+		}
+	}
+	db := newFakePrepareStore(store.MobileRelayNode{ID: "relay_custom", Kind: KindCustom, Url: "wss://Custom.example:443", Enabled: false})
+	svc := newTestPrepareService(db)
+	if err := svc.Prepare(ctx, "wss://custom.example"); err != nil {
+		t.Fatal(err)
+	}
+	if len(db.rows) != 1 || db.rows["relay_custom"].Enabled {
+		t.Fatal("operator seed undid disabled preference")
 	}
 }

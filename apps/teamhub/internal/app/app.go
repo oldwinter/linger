@@ -63,7 +63,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
@@ -261,7 +260,7 @@ type App struct {
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                  *mobilegateway.Gateway
-	mobileRelays                   *mobilerelay.Service
+	mobileRelays                   mobileRelayStore
 	mobileRelayEnvironment         string
 	mobileRelayLinksOff            bool
 	mobilePushServiceURL           string

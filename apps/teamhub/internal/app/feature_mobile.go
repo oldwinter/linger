@@ -16,6 +16,16 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
+type mobileRelayStore interface {
+	Prepare(context.Context, string) error
+	Enabled(context.Context) (bool, error)
+	SetAllEnabled(context.Context, bool) (bool, error)
+	List(context.Context) ([]mobilerelay.Node, error)
+	Create(context.Context, string, string, bool) (mobilerelay.Node, error)
+	SetEnabled(context.Context, string, bool) (mobilerelay.Node, error)
+	Remove(context.Context, string) error
+}
+
 // registerMobile builds the Paired Phones store and, when the deployment has a
 // secret seed, the Mobile Gateway. The Gateway dispatches into a.handler,
 // which New builds after the features, so it resolves it per request. Its
@@ -93,6 +103,9 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 		a.mobileGateway.SetRelays(nil)
 		return
 	}
+	// Reconcile or clear the list before lifting a previous flight-mode
+	// block, including when preferences are disabled or unavailable.
+	defer a.mobileGateway.SetAirGapped(false)
 	// The deployment switch also governs Companion. Drop stale links if
 	// preferences cannot be read rather than dialing with unknown consent.
 	if a.mobileRelays == nil {
@@ -113,13 +126,18 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 		a.mobileGateway.SetRelays(nil)
 		return
 	}
-	a.mobileGateway.SetAirGapped(false)
 	relays := make([]mobilegateway.Relay, 0, len(nodes))
 	seenURLs := map[string]struct{}{}
-	for _, node := range nodes {
+	for i, node := range nodes {
+		origin, err := mobilerelay.NormalizeURL(node.URL)
+		if err != nil {
+			nodes[i].Enabled = false
+			continue
+		}
+		nodes[i].URL = origin
 		// An explicit opt-out also blocks a matching Companion advertisement.
 		if !node.Enabled {
-			seenURLs[node.URL] = struct{}{}
+			seenURLs[origin] = struct{}{}
 		}
 	}
 	if a.companion != nil {
@@ -128,12 +146,8 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 			a.logger.Error("companion.relays_unavailable", "error", err)
 		} else {
 			for _, node := range companionRelays {
-				validatedURL, validErr := companionclient.ValidatePublicRelayURL(node.URL)
+				normalized, validErr := companionclient.ValidatePublicRelayURL(node.URL)
 				if validErr != nil {
-					continue
-				}
-				normalized, normErr := mobilerelay.NormalizeURL(validatedURL)
-				if normErr != nil {
 					continue
 				}
 				if _, dup := seenURLs[normalized]; dup {
@@ -157,6 +171,7 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 		if _, seen := seenURLs[node.URL]; seen || !node.Enabled {
 			continue
 		}
+		seenURLs[node.URL] = struct{}{}
 		relays = append(relays, mobilegateway.Relay{ID: node.ID, URL: node.URL, Label: node.Label, PublicOnly: node.PublicOnly})
 	}
 	a.mobileGateway.SetRelays(relays)

@@ -602,7 +602,9 @@ func (a *App) toCompanionRelayStatusResponse(r companionclient.RelayStatusView) 
 	if a.mobileGateway != nil {
 		lanAddrs, tailscaleAddrs = a.mobileGateway.DirectAddresses()
 		if r.Enabled && !r.AirGapped && r.RelayURL != "" {
-			connected = a.mobileGateway.RelayConnected(r.RelayURL)
+			if origin, err := companionclient.ValidatePublicRelayURL(r.RelayURL); err == nil {
+				connected = a.mobileGateway.RelayConnected(origin)
+			}
 		}
 	}
 	pins := r.SPKIPins

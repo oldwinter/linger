@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -423,11 +424,24 @@ func (t *Transport) StaticPublicKeyFor(endpointURL string) string {
 }
 
 // SetRelayRoutes refreshes retries after an explicit edit, including removal.
-func (t *Transport) SetRelayRoutes(manual string, urls []string) {
+// It reports whether a live route was withdrawn. Direct sessions stay up.
+func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.manualRelayURL = manual
 	t.relayEndpoints = dedupeStrings(urls)
+	if t.activeTier != RouteRelay || slices.Contains(t.relayEndpoints, t.activeEndpoint) {
+		t.mu.Unlock()
+		return false
+	}
+	removed := t.session
+	t.session = nil
+	t.activeTier, t.activeEndpoint = "", ""
+	t.lastRTT = 0
+	t.mu.Unlock()
+	if removed != nil {
+		_ = removed.Close()
+	}
+	return removed != nil
 }
 
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
@@ -681,6 +695,14 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
+		if cand.Tier == RouteRelay {
+			t.mu.RLock()
+			eligible := slices.Contains(t.relayEndpoints, cand.URL)
+			t.mu.RUnlock()
+			if !eligible {
+				continue
+			}
+		}
 		timeout := t.dialTimeout
 		if cand.Tier == RouteLAN && timeout > 2500*time.Millisecond {
 			// Keep LAN failover snappy when away from home, unless user explicitly
@@ -752,7 +774,8 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 	welcome := sess.Welcome()
 	now := time.Now().UTC()
 	t.mu.Lock()
-	if t.closed {
+	// Reject a dial that completed after the user withdrew its route.
+	if t.closed || (tier == RouteRelay && !slices.Contains(t.relayEndpoints, endpoint)) {
 		t.mu.Unlock()
 		_ = sess.Close()
 		return false
