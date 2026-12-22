@@ -632,6 +632,155 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(readComposerCustomHeight()).toBe(460);
   });
 
+  it("cancels an in-flight drag on Escape and never persists the cancelled height", async () => {
+    render(<MessageComposer onSend={vi.fn()} />);
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = await screen.findByTestId("composer-resize-handle");
+    vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 500, 600, 80),
+    );
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, { clientY: 120, pointerId: 1 });
+      fireEvent.pointerUp(handle, { clientY: 120, pointerId: 1 });
+    });
+    expect(readComposerCustomHeight()).toBe(460);
+    expect(textarea.style.height).toBe("460px");
+
+    vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 500, 600, 460),
+    );
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, { clientY: 620, pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("340px");
+
+    fireEvent.keyDown(textarea, { key: "Escape", code: "Escape" });
+    const heightAfterEscape = textarea.style.height;
+    act(() => {
+      fireEvent.pointerUp(handle, { clientY: 620, pointerId: 7 });
+    });
+    expect(heightAfterEscape).toBe("460px");
+    expect(textarea.style.height).toBe("460px");
+    expect(readComposerCustomHeight()).toBe(460);
+  });
+
+  it("rolls back pointercancel through shared textarea layout from auto and saved heights", async () => {
+    const view = render(<MessageComposer onSend={vi.fn()} />);
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = await screen.findByTestId("composer-resize-handle");
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      get: () => 177,
+    });
+    fireEvent.change(textarea, {
+      target: { value: "Draft\n".repeat(7) + "Draft" },
+    });
+    expect(textarea.style.height).toBe("177px");
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 500, 600, Number.parseFloat(textarea.style.height)),
+    );
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, { clientY: 300, pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("377px");
+    act(() => {
+      fireEvent.pointerCancel(handle, { pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("177px");
+    expect(textarea.style.maxHeight).toBe("");
+    expect(readComposerCustomHeight()).toBeNull();
+    view.unmount();
+
+    writeComposerCustomHeight(72);
+    render(<MessageComposer onSend={vi.fn()} />);
+    const savedTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const savedHandle = await screen.findByTestId("composer-resize-handle");
+    Object.defineProperty(savedTextarea, "scrollHeight", {
+      configurable: true,
+      get: () => 177,
+    });
+    fireEvent.change(savedTextarea, {
+      target: { value: "Draft\n".repeat(7) + "Draft" },
+    });
+    expect(savedTextarea.style.height).toBe("72px");
+    vi.spyOn(savedTextarea, "getBoundingClientRect").mockImplementation(
+      () =>
+        new DOMRect(0, 500, 600, Number.parseFloat(savedTextarea.style.height)),
+    );
+    act(() => {
+      fireEvent.pointerDown(savedHandle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(savedHandle, { clientY: 300, pointerId: 7 });
+    });
+    act(() => {
+      fireEvent.pointerCancel(savedHandle, { pointerId: 7 });
+    });
+    expect(savedTextarea.style.height).toBe("72px");
+    expect(savedTextarea.style.overflowY).toBe("auto");
+    expect(readComposerCustomHeight()).toBe(72);
+  });
+
+  it("clamps textarea height immediately when the viewport shrinks during an active drag", async () => {
+    render(<MessageComposer onSend={vi.fn()} />);
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = await screen.findByTestId("composer-resize-handle");
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 500, 600, Number.parseFloat(textarea.style.height)),
+    );
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, { clientY: 112, pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("460px");
+    expect(readComposerCustomHeight()).toBeNull();
+
+    act(() => {
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: 400,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(textarea.style.height).toBe("220px");
+    expect(textarea.style.maxHeight).toBe("220px");
+    expect(readComposerCustomHeight()).toBeNull();
+  });
+
   it("does not mount the drag resize handle or apply desktop custom height on coarse touch or narrow mobile viewports", () => {
     writeComposerCustomHeight(260);
 

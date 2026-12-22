@@ -83,16 +83,30 @@ interface SegmentCollectionResume {
   readonly allFences: readonly FenceLineEntry[];
   readonly checkpoints: ReadonlyMap<number, SegmentCollectionCheckpoint>;
   readonly consultedFallbackOffsets: ReadonlySet<number>;
+  readonly dynamics: SegmentDynamics;
   readonly fencesBefore: readonly FenceLineEntry[];
   readonly fromLineIndex: number;
   readonly pendingFence: FenceLineEntry | null;
   readonly state: SegmentCollectionState;
 }
 
+interface SegmentDynamics {
+  readonly dpBlanks: Int32Array;
+  readonly dpCount: Int32Array;
+  readonly dpTake: Uint8Array;
+  readonly dpTainted: Int32Array;
+  readonly nextCloseIdx: Int32Array;
+  readonly pairHasBlank: Uint8Array;
+  readonly pairValid: Uint8Array;
+  readonly taintKindForOpener: Uint8Array;
+  readonly taintKindFromPrev: Uint8Array;
+}
+
 interface SegmentPlanCacheEntry {
   checkpoints: Map<number, SegmentCollectionCheckpoint>;
   consultedFallbackOffsets: Set<number>;
   dirtyFromLineIndex: number | null;
+  dynamics: SegmentDynamics;
   fences: readonly FenceLineEntry[];
   plan: ContainerMatchPlan;
 }
@@ -100,6 +114,7 @@ interface SegmentPlanCacheEntry {
 interface SegmentCollectionResult {
   readonly checkpoints: Map<number, SegmentCollectionCheckpoint>;
   readonly consultedFallbackOffsets: Set<number>;
+  readonly dynamics: SegmentDynamics;
   readonly fences: FenceLineEntry[];
   readonly plan: ContainerMatchPlan;
 }
@@ -592,6 +607,7 @@ interface MathPlanContext {
   mergedPlans: Set<ContainerMatchPlan>;
   mergedRejectedOffsets: Set<number>;
   mergedRejectedSet: Set<number> | null;
+  readonly planEntriesByFallbackOffset: Map<number, Set<SegmentPlanCacheEntry>>;
   readonly plansBySegment: Map<string, SegmentPlanCacheEntry>;
   readonly ranges: readonly SourceRange[];
   readonly segmentsByFrames: Map<string, FramesSegments>;
@@ -639,11 +655,26 @@ function createMathPlanContext(
     mergedPlans: new Set<ContainerMatchPlan>(),
     mergedRejectedOffsets: new Set<number>(),
     mergedRejectedSet: null,
+    planEntriesByFallbackOffset: new Map<number, Set<SegmentPlanCacheEntry>>(),
     plansBySegment: new Map(),
     ranges,
     segmentsByFrames: new Map<string, FramesSegments>(),
     source,
   };
+}
+
+function indexPlanEntry(
+  context: MathPlanContext,
+  entry: SegmentPlanCacheEntry,
+): void {
+  for (const offset of entry.consultedFallbackOffsets) {
+    let entries = context.planEntriesByFallbackOffset.get(offset);
+    if (entries === undefined) {
+      entries = new Set<SegmentPlanCacheEntry>();
+      context.planEntriesByFallbackOffset.set(offset, entries);
+    }
+    entries.add(entry);
+  }
 }
 
 function findLineIndexForOffset(
@@ -874,6 +905,8 @@ function computeSegmentMatchPlan(
     ? [...resume.state.extraFrames]
     : [];
   let pendingParentFence: FenceLineEntry | null = resume?.pendingFence ?? null;
+  let suffixStartNewIndex = -1;
+  let oldSuffixStartIndex = -1;
 
   const snapshotState = (): SegmentCollectionState => ({
     blockBreakCount,
@@ -1160,8 +1193,17 @@ function computeSegmentMatchPlan(
           previousFenceByLine.get(lineIndex) ?? null,
         )
       ) {
-        for (const cachedFence of resume.allFences) {
-          if (cachedFence.lineIndex > lineIndex) fences.push(cachedFence);
+        suffixStartNewIndex = fences.length;
+        for (
+          let fenceIndex = 0;
+          fenceIndex < resume.allFences.length;
+          fenceIndex += 1
+        ) {
+          const cachedFence = resume.allFences[fenceIndex]!;
+          if (cachedFence.lineIndex > lineIndex) {
+            if (oldSuffixStartIndex === -1) oldSuffixStartIndex = fenceIndex;
+            fences.push(cachedFence);
+          }
         }
         break;
       }
@@ -1241,7 +1283,28 @@ function computeSegmentMatchPlan(
     }
   }
 
-  for (let i = 0; i < n; i += 1) {
+  const classifyEnd =
+    resume !== undefined && suffixStartNewIndex >= 0 ? suffixStartNewIndex : n;
+  if (resume !== undefined && suffixStartNewIndex >= 0) {
+    const dyn = resume.dynamics;
+    pairValid.set(
+      dyn.pairValid.subarray(oldSuffixStartIndex),
+      suffixStartNewIndex,
+    );
+    pairHasBlank.set(
+      dyn.pairHasBlank.subarray(oldSuffixStartIndex),
+      suffixStartNewIndex,
+    );
+    taintKindForOpener.set(
+      dyn.taintKindForOpener.subarray(oldSuffixStartIndex),
+      suffixStartNewIndex,
+    );
+    taintKindFromPrev.set(
+      dyn.taintKindFromPrev.subarray(oldSuffixStartIndex),
+      suffixStartNewIndex,
+    );
+  }
+  for (let i = 0; i < classifyEnd; i += 1) {
     const closeIdx = nextCloseIdx[i]!;
     if (closeIdx === -1) continue;
     const open = fences[i]!;
@@ -1297,7 +1360,29 @@ function computeSegmentMatchPlan(
   const dpBlanks = new Int32Array((n + 1) * dpStride);
   const dpTake = new Uint8Array(n * dpStride);
 
-  for (let i = n - 1; i >= 0; i -= 1) {
+  const dpStartIndex =
+    resume !== undefined && suffixStartNewIndex >= 0 ? suffixStartNewIndex : n;
+  if (resume !== undefined && suffixStartNewIndex >= 0) {
+    const dyn = resume.dynamics;
+    dpCount.set(
+      dyn.dpCount.subarray(oldSuffixStartIndex * dpStride),
+      suffixStartNewIndex * dpStride,
+    );
+    dpTainted.set(
+      dyn.dpTainted.subarray(oldSuffixStartIndex * dpStride),
+      suffixStartNewIndex * dpStride,
+    );
+    dpBlanks.set(
+      dyn.dpBlanks.subarray(oldSuffixStartIndex * dpStride),
+      suffixStartNewIndex * dpStride,
+    );
+    dpTake.set(
+      dyn.dpTake.subarray(oldSuffixStartIndex * dpStride),
+      suffixStartNewIndex * dpStride,
+    );
+  }
+
+  for (let i = Math.min(dpStartIndex, n) - 1; i >= 0; i -= 1) {
     for (let flag = 0; flag <= 1; flag += 1) {
       const effectiveKind = flag === 1 ? taintKindFromPrev[i]! : 0;
       const skipNextFlag =
@@ -1366,6 +1451,17 @@ function computeSegmentMatchPlan(
   return {
     checkpoints,
     consultedFallbackOffsets,
+    dynamics: {
+      dpBlanks,
+      dpCount,
+      dpTake,
+      dpTainted,
+      nextCloseIdx,
+      pairHasBlank,
+      pairValid,
+      taintKindForOpener,
+      taintKindFromPrev,
+    },
     fences,
     plan: { matchedOpenToClose, rejectedOpenOffsets },
   };
@@ -1459,19 +1555,16 @@ function resolveMatchedClosingMathFence(
   void protectedRanges;
   const changedOffsets = context.liveListItemState.collect();
   if (changedOffsets.length > 0) {
-    for (const entry of context.plansBySegment.values()) {
-      for (const offset of changedOffsets) {
-        if (entry.consultedFallbackOffsets.has(offset)) {
-          const changedLineIndex = findLineIndexForOffset(
-            context.lines,
-            offset,
-          );
-          if (
-            entry.dirtyFromLineIndex === null ||
-            changedLineIndex < entry.dirtyFromLineIndex
-          ) {
-            entry.dirtyFromLineIndex = changedLineIndex;
-          }
+    for (const offset of changedOffsets) {
+      const entries = context.planEntriesByFallbackOffset.get(offset);
+      if (entries === undefined) continue;
+      const changedLineIndex = findLineIndexForOffset(context.lines, offset);
+      for (const entry of entries) {
+        if (
+          entry.dirtyFromLineIndex === null ||
+          changedLineIndex < entry.dirtyFromLineIndex
+        ) {
+          entry.dirtyFromLineIndex = changedLineIndex;
         }
       }
     }
@@ -1562,37 +1655,41 @@ function resolveMatchedClosingMathFence(
             allFences: cachedEntry.fences,
             checkpoints: cachedEntry.checkpoints,
             consultedFallbackOffsets: cachedEntry.consultedFallbackOffsets,
+            dynamics: cachedEntry.dynamics,
             fencesBefore,
             fromLineIndex,
             pendingFence,
             state: checkpoint.before,
           });
-    entry = {
-      checkpoints: result.checkpoints,
-      consultedFallbackOffsets: result.consultedFallbackOffsets,
-      dirtyFromLineIndex: null,
-      fences: result.fences,
-      plan: result.plan,
-    };
-    if (context.mergedPlans.delete(cachedEntry.plan)) {
-      for (const rejectedOffset of cachedEntry.plan.rejectedOpenOffsets) {
+    const previousPlan = cachedEntry.plan;
+    cachedEntry.checkpoints = result.checkpoints;
+    cachedEntry.consultedFallbackOffsets = result.consultedFallbackOffsets;
+    cachedEntry.dirtyFromLineIndex = null;
+    cachedEntry.dynamics = result.dynamics;
+    cachedEntry.fences = result.fences;
+    cachedEntry.plan = result.plan;
+    entry = cachedEntry;
+    indexPlanEntry(context, entry);
+    if (context.mergedPlans.delete(previousPlan)) {
+      for (const rejectedOffset of previousPlan.rejectedOpenOffsets) {
         if (!entry.plan.rejectedOpenOffsets.has(rejectedOffset)) {
           context.mergedRejectedOffsets.delete(rejectedOffset);
           rejectedFenceOffsets.delete(rejectedOffset);
         }
       }
     }
-    context.plansBySegment.set(planKey, entry);
   } else {
     const result = computeSegmentMatchPlan(context, frames, segment);
     entry = {
       checkpoints: result.checkpoints,
       consultedFallbackOffsets: result.consultedFallbackOffsets,
       dirtyFromLineIndex: null,
+      dynamics: result.dynamics,
       fences: result.fences,
       plan: result.plan,
     };
     context.plansBySegment.set(planKey, entry);
+    indexPlanEntry(context, entry);
   }
   const plan = entry.plan;
   if (context.mergedRejectedSet !== rejectedFenceOffsets) {

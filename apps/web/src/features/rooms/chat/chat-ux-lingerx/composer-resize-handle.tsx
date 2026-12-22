@@ -27,7 +27,11 @@ export function ComposerResizeHandle({
   const resize = useComposerResizeDrag({
     canResize: viewport.canResize,
     customHeight: viewport.customHeight,
+    dragHeight: viewport.dragHeight,
+    isDragging: viewport.isDragging,
     maxHeight: viewport.maxHeight,
+    onDragHeightChange: viewport.onDragHeightChange,
+    onDraggingChange: viewport.onDraggingChange,
     onSyncHighlightScroll,
     resetHeight: viewport.resetHeight,
     textareaRef,

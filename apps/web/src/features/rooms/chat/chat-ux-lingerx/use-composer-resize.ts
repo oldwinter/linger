@@ -23,9 +23,14 @@ const DRAG_COMMIT_THRESHOLD_PX = 3;
 export interface ComposerResizeViewportState {
   /** False on touch/coarse-pointer or narrow mobile viewports so no drag intercept zone mounts. */
   readonly canResize: boolean;
+  /** Effective height (transient drag height while dragging, else committed). */
   readonly customHeight: number | null;
+  readonly dragHeight: number | null;
+  readonly isDragging: boolean;
   readonly maxHeight: number;
   readonly minHeight: number;
+  readonly onDragHeightChange: (height: number | null) => void;
+  readonly onDraggingChange: (dragging: boolean) => void;
   readonly resetHeight: () => void;
 }
 
@@ -56,8 +61,9 @@ export interface ComposerResizeDragState {
 
 /**
  * Viewport-aware committed composer height for `useMessageComposer`.
- * Recomputes immediately on window shrink/narrow changes so the textarea
- * height always clamps (or resets to automatic) without waiting for a drag.
+ * Owns the transient drag height so `useComposerTextarea` always applies
+ * one shared effective height: viewport shrink/narrow clamps or resets it
+ * immediately, and drag cancellation rolls back through the same path.
  */
 export function useComposerResizeViewport(
   enabled: boolean,
@@ -67,6 +73,8 @@ export function useComposerResizeViewport(
   const [viewportMaxHeight, setViewportMaxHeight] = useState(() =>
     computeMaxComposerHeight(),
   );
+  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
@@ -94,7 +102,18 @@ export function useComposerResizeViewport(
   }, [enabled]);
 
   const canResize = enabled && !touchOrNarrow;
+  const [prevCanResize, setPrevCanResize] = useState(canResize);
+  if (canResize !== prevCanResize) {
+    setPrevCanResize(canResize);
+    if (!canResize) {
+      setDragHeight(null);
+      setIsDragging(false);
+    }
+  }
+
   const resetHeight = useCallback(() => {
+    setDragHeight(null);
+    setIsDragging(false);
     writeComposerCustomHeight(null);
   }, []);
 
@@ -102,46 +121,60 @@ export function useComposerResizeViewport(
     canResize,
     customHeight: !canResize
       ? null
-      : storedHeight !== null
-        ? clampComposerCustomHeight(storedHeight)
-        : null,
+      : dragHeight !== null
+        ? clampComposerCustomHeight(dragHeight)
+        : storedHeight !== null
+          ? clampComposerCustomHeight(storedHeight)
+          : null,
+    dragHeight,
+    isDragging,
     maxHeight: viewportMaxHeight,
     minHeight: MIN_COMPOSER_RESIZE_HEIGHT,
+    onDragHeightChange: setDragHeight,
+    onDraggingChange: setIsDragging,
     resetHeight,
   };
 }
 
 /**
  * Pointer/keyboard drag handling for the top-edge resize handle.
- * Lives in the lazy handle chunk; committed height stays owned by
- * `useComposerResizeViewport` in the parent through the preference store.
+ * Lives in the lazy handle chunk; committed/transient height state stays
+ * owned by `useComposerResizeViewport` in the parent through callbacks,
+ * so every height application goes through `useComposerTextarea`.
  */
 export function useComposerResizeDrag({
   canResize,
   customHeight,
+  dragHeight,
+  isDragging,
   maxHeight,
+  onDragHeightChange,
+  onDraggingChange,
   onSyncHighlightScroll,
   resetHeight,
   textareaRef,
 }: {
   readonly canResize: boolean;
   readonly customHeight: number | null;
+  readonly dragHeight: number | null;
+  readonly isDragging: boolean;
   readonly maxHeight: number;
+  readonly onDragHeightChange: (height: number | null) => void;
+  readonly onDraggingChange: (dragging: boolean) => void;
   readonly onSyncHighlightScroll?: () => void;
   readonly resetHeight: () => void;
   readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
 }): ComposerResizeDragState {
-  const [dragHeight, setDragHeight] = useState<number | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
-
   const dragSessionRef = useRef<{
     handleElement: HTMLDivElement | null;
+    id: number;
     latestHeight: number;
     moved: boolean;
     pointerId: number;
     startHeight: number;
     startY: number;
   } | null>(null);
+  const dragSessionIdRef = useRef(0);
 
   const releaseActiveDragResources = useCallback(() => {
     const session = dragSessionRef.current;
@@ -161,17 +194,29 @@ export function useComposerResizeDrag({
     }
   }, [textareaRef]);
 
-  const abortActiveDrag = useCallback(() => {
+  const invalidateActiveDrag = useCallback(() => {
+    if (!dragSessionRef.current) return;
+    dragSessionIdRef.current += 1;
     releaseActiveDragResources();
-    setIsDragging(false);
-    setDragHeight(null);
-  }, [releaseActiveDragResources]);
+    onDragHeightChange(null);
+    onDraggingChange(false);
+  }, [onDragHeightChange, onDraggingChange, releaseActiveDragResources]);
+
+  useEffect(() => {
+    if (!isDragging) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      invalidateActiveDrag();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [invalidateActiveDrag, isDragging]);
 
   useEffect(() => {
     if (!canResize) {
-      abortActiveDrag();
+      invalidateActiveDrag();
     }
-  }, [abortActiveDrag, canResize]);
+  }, [canResize, invalidateActiveDrag]);
 
   useEffect(() => {
     return () => {
@@ -186,7 +231,13 @@ export function useComposerResizeDrag({
   const finishDrag = useCallback(
     (event: PointerEvent<HTMLDivElement>, commit: boolean) => {
       const session = dragSessionRef.current;
-      if (!session || session.pointerId !== event.pointerId) return;
+      if (
+        !session ||
+        session.pointerId !== event.pointerId ||
+        session.id !== dragSessionIdRef.current
+      ) {
+        return;
+      }
       dragSessionRef.current = null;
       try {
         if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
@@ -198,21 +249,16 @@ export function useComposerResizeDrag({
       const textarea = textareaRef.current;
       if (textarea) {
         textarea.style.transition = "";
-        if (!commit && session.moved) {
-          textarea.style.height =
-            customHeight === null ? "" : `${customHeight}px`;
-          textarea.style.maxHeight = `${maxHeight}px`;
-        }
       }
-      setIsDragging(false);
-      setDragHeight(null);
+      onDragHeightChange(null);
+      onDraggingChange(false);
       if (commit && session.moved) {
         writeComposerCustomHeight(
           clampComposerCustomHeight(session.latestHeight),
         );
       }
     },
-    [customHeight, maxHeight, textareaRef],
+    [onDragHeightChange, onDraggingChange, textareaRef],
   );
 
   const onPointerDown = useCallback(
@@ -230,8 +276,10 @@ export function useComposerResizeDrag({
         MIN_COMPOSER_RESIZE_HEIGHT,
         Math.round(measured),
       );
+      dragSessionIdRef.current += 1;
       dragSessionRef.current = {
         handleElement: event.currentTarget,
+        id: dragSessionIdRef.current,
         latestHeight: startHeight,
         moved: false,
         pointerId: event.pointerId,
@@ -244,15 +292,21 @@ export function useComposerResizeDrag({
         // Ignore environments without Pointer Capture support.
       }
       textarea.style.transition = "none";
-      setIsDragging(true);
+      onDraggingChange(true);
     },
-    [canResize, textareaRef],
+    [canResize, onDraggingChange, textareaRef],
   );
 
   const onPointerMove = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
       const session = dragSessionRef.current;
-      if (!session || session.pointerId !== event.pointerId) return;
+      if (
+        !session ||
+        session.pointerId !== event.pointerId ||
+        session.id !== dragSessionIdRef.current
+      ) {
+        return;
+      }
       const deltaY = session.startY - event.clientY;
       if (!session.moved && Math.abs(deltaY) < DRAG_COMMIT_THRESHOLD_PX) {
         return;
@@ -262,17 +316,10 @@ export function useComposerResizeDrag({
         session.startHeight + deltaY,
       );
       session.latestHeight = nextHeight;
-      setDragHeight(nextHeight);
-      const textarea = textareaRef.current;
-      if (textarea) {
-        textarea.style.maxHeight = `${computeMaxComposerHeight()}px`;
-        textarea.style.height = `${nextHeight}px`;
-        textarea.style.overflowY =
-          textarea.scrollHeight > nextHeight ? "auto" : "hidden";
-      }
+      onDragHeightChange(nextHeight);
       onSyncHighlightScroll?.();
     },
-    [onSyncHighlightScroll, textareaRef],
+    [onDragHeightChange, onSyncHighlightScroll],
   );
 
   const onPointerUp = useCallback(
@@ -295,6 +342,11 @@ export function useComposerResizeDrag({
     },
     [finishDrag],
   );
+
+  const onDoubleClick = useCallback(() => {
+    invalidateActiveDrag();
+    resetHeight();
+  }, [invalidateActiveDrag, resetHeight]);
 
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
@@ -345,7 +397,7 @@ export function useComposerResizeDrag({
         : {}),
       ...(activeDragging ? { "data-dragging": "true" as const } : {}),
       "data-testid": "composer-resize-handle",
-      onDoubleClick: resetHeight,
+      onDoubleClick,
       onKeyDown,
       onLostPointerCapture,
       onPointerCancel,
