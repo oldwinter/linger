@@ -7110,4 +7110,306 @@ describe("AssistantWorkspacesBridge", () => {
       await env.cleanup();
     }
   });
+
+  it("blocks openFolder(assistant_current) with CONFIG_CONFLICT when direct 409 refresh disconnects or after queued conflict disconnects, while keeping normal offline open working (Round 8 R8-2)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Case A: Direct open (no pendingOps) receives 409 CONFIG_CONFLICT on
+      // first tryEnsure, then refreshing summary disconnects (ECONNREFUSED).
+      // MUST return CONFIG_CONFLICT, NOT create OldDirect, NOT call openPath,
+      // stay blocked on a subsequent offline retry, and recover once online!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: { "mgmt-r8-direct": { folderName: "OldDirect" } },
+              hasConfirmedBaseline: true,
+              baseRevision: 1,
+            },
+          },
+        },
+      });
+      let directPhase: "conflict_then_drop" | "still_down" | "recovered" =
+        "conflict_then_drop";
+      const directOpenCalls: string[] = [];
+      const newServerDir = path.join(builtIn, "ServerRenamed");
+      const bridgeDirect = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (directPhase === "conflict_then_drop") {
+            if (method === "PUT") {
+              return {
+                status: 409,
+                body: {
+                  error: {
+                    code: "CONFIG_CONFLICT",
+                    message: "revision mismatch",
+                  },
+                },
+              };
+            }
+            // Refresh GET immediately disconnects!
+            throw new DaemonControlRequestError(
+              "daemon_offline",
+              "connect ECONNREFUSED",
+            );
+          }
+          if (directPhase === "still_down") {
+            throw new DaemonControlRequestError(
+              "daemon_offline",
+              "connect ECONNREFUSED",
+            );
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000000,
+              instance_id: instId,
+              config_revision: 2,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-r8-direct",
+                  folder_name: "ServerRenamed",
+                  registered: true,
+                  effective_path: newServerDir,
+                  is_custom_override: false,
+                  exists: false,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          directOpenCalls.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const directRes1 = await bridgeDirect.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r8-direct",
+        displayName: "OldDirect",
+      });
+      expect(directRes1.ok).toBe(false);
+      expect(directRes1.code).toBe("CONFIG_CONFLICT");
+      expect(directOpenCalls).toEqual([]);
+      expect(
+        await fs
+          .stat(path.join(builtIn, "OldDirect"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+
+      // Still disconnected on second click -> STILL blocked with CONFIG_CONFLICT!
+      directPhase = "still_down";
+      const directRes2 = await bridgeDirect.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r8-direct",
+        displayName: "OldDirect",
+      });
+      expect(directRes2.ok).toBe(false);
+      expect(directRes2.code).toBe("CONFIG_CONFLICT");
+      expect(directOpenCalls).toEqual([]);
+      expect(
+        await fs
+          .stat(path.join(builtIn, "OldDirect"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+
+      // Daemon reconnects -> authoritative sync clears conflict and opens ServerRenamed!
+      directPhase = "recovered";
+      const directRes3 = await bridgeDirect.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r8-direct",
+        displayName: "OldDirect",
+      });
+      expect(directRes3.ok).toBe(true);
+      expect(path.basename(directRes3.path!)).toBe("ServerRenamed");
+      expect(directOpenCalls).toEqual([directRes3.path!]);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBeUndefined();
+
+      // Case B: Queued ensure_agent(Analyst) vs server registered "Other":
+      // 1) First getSummary() online confirms CONFIG_CONFLICT & preserves queue.
+      // 2) Daemon disconnects (ECONNREFUSED).
+      // 3) openFolder("assistant_current") MUST STILL return CONFIG_CONFLICT,
+      //    NOT create Analyst, NOT call openPath, and preserve queue intact!
+      const customOther = path.join(env.homeDir, "R8OtherCustom");
+      await fs.mkdir(customOther, { recursive: true });
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: { "mgmt-r8-queued": { folderName: "Analyst" } },
+              pendingSync: true,
+              pendingOps: [
+                {
+                  kind: "ensure_agent",
+                  agentId: "mgmt-r8-queued",
+                  displayName: "Analyst",
+                  allocatedFolderName: "Analyst",
+                },
+              ],
+            },
+          },
+        },
+      });
+      let queuedOnline = true;
+      const queuedOpenCalls: string[] = [];
+      const bridgeQueued = new AssistantWorkspacesBridge({
+        requestDaemon: async () => {
+          if (!queuedOnline) {
+            throw new DaemonControlRequestError(
+              "daemon_offline",
+              "connect ECONNREFUSED",
+            );
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000000,
+              instance_id: instId,
+              config_revision: 3,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-r8-queued",
+                  folder_name: "Other",
+                  registered: true,
+                  effective_path: customOther,
+                  is_custom_override: true,
+                  custom_path: customOther,
+                  exists: true,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          queuedOpenCalls.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const conflictSum = await bridgeQueued.getSummary();
+      expect(conflictSum.syncErrorCode).toBe("CONFIG_CONFLICT");
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBe(true);
+
+      // Disconnect Daemon now!
+      queuedOnline = false;
+      const queuedOpenAfterDisconnect = await bridgeQueued.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r8-queued",
+        displayName: "Analyst",
+      });
+      expect(queuedOpenAfterDisconnect.ok).toBe(false);
+      expect(queuedOpenAfterDisconnect.code).toBe("CONFIG_CONFLICT");
+      expect(queuedOpenCalls).toEqual([]);
+      expect(
+        await fs
+          .stat(path.join(builtIn, "Analyst"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+      const afterDisconnectScoped = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(afterDisconnectScoped.hasConfirmedConflict).toBe(true);
+      expect(afterDisconnectScoped.pendingOps).toHaveLength(1);
+      expect(
+        afterDisconnectScoped.overrides?.["mgmt-r8-queued"]?.folderName,
+      ).toBe("Analyst");
+
+      // Case C: Normal offline open with NO prior confirmed conflict still works!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {},
+        },
+      });
+      const normalOpenCalls: string[] = [];
+      const bridgeNormalOffline = new AssistantWorkspacesBridge({
+        requestDaemon: async () => {
+          throw new DaemonControlRequestError(
+            "daemon_offline",
+            "connect ECONNREFUSED",
+          );
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          normalOpenCalls.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+      const normalRes = await bridgeNormalOffline.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r8-normal",
+        displayName: "Friendly",
+      });
+      expect(normalRes.ok).toBe(true);
+      expect(path.basename(normalRes.path!)).toBe("Friendly");
+      expect(normalOpenCalls).toEqual([normalRes.path!]);
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

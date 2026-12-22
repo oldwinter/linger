@@ -4572,4 +4572,145 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     ).toBeUndefined();
     await instUnbaselined.daemon.stop("quit");
   });
+
+  it("preserves unmarked same-instance manual clear without adding mirrorPlaceholder while retaining explicit placeholder across cold starts (Round 8 R8-1)", async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "cd-r8-manual-clear-"));
+    const homeB = path.join(tmpRoot, "home-b");
+    mkdirSync(homeB, { recursive: true });
+
+    // Case 1: User manually cleared default_assistant_workspace_root and
+    // assistant_workspace_overrides in same-instance computer/config.json
+    // (preserving instB, with NO placeholder flag and NO configRevision),
+    // while Desktop has no confirmed baseline or local paths for instB.
+    const inst1 = setup({
+      resolveLingerHome: () => homeB,
+    });
+    const computerDir1 = path.join(inst1.directory, "computer");
+    const stateDir1 = path.join(computerDir1, "state");
+    mkdirSync(stateDir1, { recursive: true });
+    const instB1 = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir1,
+    });
+    writeFileSync(
+      path.join(computerDir1, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "ManualClearB",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir1,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instB1,
+      }),
+      "utf8",
+    );
+    await inst1.daemon.start(inst1.ctx);
+    await vi.waitFor(() => expect(inst1.children).toHaveLength(1));
+    const afterManualClear = JSON.parse(
+      readFileSync(path.join(computerDir1, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspace_overrides?: Record<string, unknown>;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterManualClear.assistant_workspaces_instance_id).toBe(instB1);
+    expect(afterManualClear.default_assistant_workspace_root).toBeUndefined();
+    expect(afterManualClear.assistant_workspace_overrides).toBeUndefined();
+    expect(
+      afterManualClear.assistant_workspaces_config_revision,
+    ).toBeUndefined();
+    // MUST NOT re-stamp placeholder onto a genuine unmarked manual clear!
+    expect(
+      afterManualClear.assistant_workspaces_mirror_placeholder,
+    ).toBeUndefined();
+    await inst1.daemon.stop("quit");
+
+    // Case 2: Same-instance empty mirror WITH configRevision tag preserves the
+    // revision tag and STILL does NOT add mirrorPlaceholder.
+    writeFileSync(
+      path.join(computerDir1, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "ManualClearTagged",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir1,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instB1,
+        assistant_workspaces_config_revision: 2,
+      }),
+      "utf8",
+    );
+    const inst1b = setup({
+      directory: inst1.directory,
+      resolveLingerHome: () => homeB,
+    });
+    await inst1b.daemon.start(inst1b.ctx);
+    await vi.waitFor(() => expect(inst1b.children).toHaveLength(1));
+    const afterTaggedEmpty = JSON.parse(
+      readFileSync(path.join(computerDir1, "config.json"), "utf8"),
+    ) as {
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterTaggedEmpty.assistant_workspaces_instance_id).toBe(instB1);
+    expect(afterTaggedEmpty.assistant_workspaces_config_revision).toBe(2);
+    expect(
+      afterTaggedEmpty.assistant_workspaces_mirror_placeholder,
+    ).toBeUndefined();
+    await inst1b.daemon.stop("quit");
+
+    // Case 3: Genuine explicit placeholder on disk stays placeholder across
+    // repeated cold starts (never loses assistant_workspaces_mirror_placeholder).
+    writeFileSync(
+      path.join(computerDir1, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "ExplicitPlaceholder",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir1,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instB1,
+        assistant_workspaces_mirror_placeholder: true,
+      }),
+      "utf8",
+    );
+    const inst2 = setup({
+      directory: inst1.directory,
+      resolveLingerHome: () => homeB,
+    });
+    await inst2.daemon.start(inst2.ctx);
+    await vi.waitFor(() => expect(inst2.children).toHaveLength(1));
+    const afterPlaceholder1 = JSON.parse(
+      readFileSync(path.join(computerDir1, "config.json"), "utf8"),
+    ) as {
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterPlaceholder1.assistant_workspaces_instance_id).toBe(instB1);
+    expect(afterPlaceholder1.assistant_workspaces_mirror_placeholder).toBe(
+      true,
+    );
+    await inst2.daemon.stop("quit");
+
+    const inst3 = setup({
+      directory: inst1.directory,
+      resolveLingerHome: () => homeB,
+    });
+    await inst3.daemon.start(inst3.ctx);
+    await vi.waitFor(() => expect(inst3.children).toHaveLength(1));
+    const afterPlaceholder2 = JSON.parse(
+      readFileSync(path.join(computerDir1, "config.json"), "utf8"),
+    ) as {
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_mirror_placeholder?: boolean;
+    };
+    expect(afterPlaceholder2.assistant_workspaces_instance_id).toBe(instB1);
+    expect(afterPlaceholder2.assistant_workspaces_mirror_placeholder).toBe(
+      true,
+    );
+    await inst3.daemon.stop("quit");
+  });
 });

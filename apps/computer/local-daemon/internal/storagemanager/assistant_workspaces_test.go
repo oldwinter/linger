@@ -3313,8 +3313,9 @@ func TestColdStartEmptyPlaceholderMirrorPreservesExistingDaemonState(t *testing.
 		t.Fatalf("UpdateAssistantWorkspaces MUST clear placeholder flag, got:\n%s", string(rawMirrored))
 	}
 
-	// Genuine manual offline edit (no placeholder flag!) removing root & overrides
-	// is still honored as an explicit manual clear!
+	// Genuine manual offline edit (Desktop cold-start preserves unmarked empty
+	// same-instance mirror without adding mirror_placeholder, Round 8 R8-1):
+	// clears root & overrides and bumps rev ONCE (4 -> 5).
 	writeComputerJSON(map[string]any{
 		"assistant_workspaces_instance_id": "inst-b",
 	})
@@ -3325,5 +3326,37 @@ func TestColdStartEmptyPlaceholderMirrorPreservesExistingDaemonState(t *testing.
 	if sumManualClear.ConfigRevision != 5 || sumManualClear.IsCustomDefaultRoot {
 		t.Fatalf("manual offline clear MUST still work (rev=5, default root), got rev=%d isCustom=%v root=%q",
 			sumManualClear.ConfigRevision, sumManualClear.IsCustomDefaultRoot, sumManualClear.EffectiveDefaultRoot)
+	}
+	for _, it := range sumManualClear.Assistants {
+		if it.AgentID == "agent-b" && (it.IsCustomOverride || it.CustomPath != "") {
+			t.Fatalf("manual offline clear MUST clear agent-b customPath, got %+v", it)
+		}
+	}
+	// Reloading the exact same unmarked empty config on a subsequent boot MUST
+	// bump revision ONLY ONCE (stays at rev=5).
+	sumManualClearReload, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("second GET after manual clear: %v", err)
+	}
+	if sumManualClearReload.ConfigRevision != 5 {
+		t.Fatalf("manual offline clear bumped revision more than once! got rev=%d", sumManualClearReload.ConfigRevision)
+	}
+
+	// Re-verify consecutive placeholder cold starts never bump revision.
+	writeComputerJSON(map[string]any{
+		"assistant_workspaces_instance_id":        "inst-b",
+		"assistant_workspaces_mirror_placeholder": true,
+	})
+	sumPlaceholderReload1, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("placeholder reload 1: %v", err)
+	}
+	sumPlaceholderReload2, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("placeholder reload 2: %v", err)
+	}
+	if sumPlaceholderReload1.ConfigRevision != 5 || sumPlaceholderReload2.ConfigRevision != 5 {
+		t.Fatalf("consecutive placeholder reloads bumped revision: r1=%d r2=%d",
+			sumPlaceholderReload1.ConfigRevision, sumPlaceholderReload2.ConfigRevision)
 	}
 }

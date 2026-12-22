@@ -234,6 +234,9 @@ export function StorageAssistantFoldersPanel({
       const local = byManagementId.get(managementId);
       const availability = resolveAssistantFolderAvailability({
         ...(local ? { item: local } : {}),
+        ...(summary?.daemonStatus
+          ? { summaryDaemonStatus: summary.daemonStatus }
+          : {}),
         ...(summary?.syncErrorCode
           ? { summarySyncErrorCode: summary.syncErrorCode }
           : {}),
@@ -283,6 +286,9 @@ export function StorageAssistantFoldersPanel({
       if (seenManagementIds.has(local.agentId)) continue;
       const availability = resolveAssistantFolderAvailability({
         item: local,
+        ...(summary?.daemonStatus
+          ? { summaryDaemonStatus: summary.daemonStatus }
+          : {}),
         ...(summary?.syncErrorCode
           ? { summarySyncErrorCode: summary.syncErrorCode }
           : {}),
@@ -800,13 +806,28 @@ export function StorageAssistantFoldersPanel({
                       </div>
 
                       {row.canManageFolder && row.allocationUnavailable ? (
-                        <p className="text-[11px] text-[var(--app-status-warning-text)]">
-                          {resolveAssistantWorkspaceErrorMessage(
-                            row.unavailableCode ??
-                              "FOLDER_ALLOCATION_EXHAUSTED",
-                            t,
-                          )}
-                        </p>
+                        <div
+                          className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--app-status-warning-text)]"
+                          data-testid={`assistant-row-unavailable-hint-${row.agentId}`}
+                        >
+                          <span>
+                            {resolveAssistantWorkspaceErrorMessage(
+                              row.unavailableCode ??
+                                "FOLDER_ALLOCATION_EXHAUSTED",
+                              t,
+                            )}
+                          </span>
+                          {!summarySyncErrorCode && !daemonOffline ? (
+                            <Button
+                              disabled={busyActionKey !== null}
+                              onClick={onRetry}
+                              size="compact"
+                              type="button"
+                            >
+                              {t(m.sourceRetry)}
+                            </Button>
+                          ) : null}
+                        </div>
                       ) : null}
 
                       {row.canManageFolder && expanded && displayPath ? (

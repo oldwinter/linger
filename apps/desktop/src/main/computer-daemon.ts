@@ -635,10 +635,12 @@ export const daemonConfig = (
     ) {
       if (
         existingMirrorMatchesInstance &&
-        !options.existingAssistantWorkspacesMirror?.mirrorPlaceholder &&
-        (options.existingAssistantWorkspacesMirror?.defaultRoot ||
-          options.existingAssistantWorkspacesMirror?.overrides)
+        !options.existingAssistantWorkspacesMirror?.mirrorPlaceholder
       ) {
+        // Genuine same-instance mirror on disk (even when both defaultRoot and
+        // overrides were manually cleared by the user): preserve its exact
+        // values and optional configRevision, and NEVER re-stamp placeholder
+        // (Round 8 R8-1).
         sourceDefaultRoot =
           options.existingAssistantWorkspacesMirror?.defaultRoot;
         sourceOverrides = mapExistingMirrorOverrides(

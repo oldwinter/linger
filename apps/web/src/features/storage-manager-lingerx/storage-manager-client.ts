@@ -323,17 +323,28 @@ export interface AssistantFolderAvailability {
   readonly unavailableCode?: string;
 }
 
+const BLOCKING_SYNC_ERROR_CODES = new Set<AssistantWorkspaceSyncErrorCode>([
+  "FOLDER_ALLOCATION_EXHAUSTED",
+  "CONFIG_CONFLICT",
+  "INSTANCE_MISMATCH",
+  "PENDING_QUEUE_FULL",
+]);
+
 /**
  * Shared availability rule for both Storage Settings and Edit Assistant dialog
- * (Round 7 P2-06): blocks Open folder and forbids fabricating fallback paths
- * whenever a row is explicitly `allocationUnavailable` OR the summary reported
- * a non-offline sync error while this assistant has no confirmed path.
+ * (Round 7 P2-06, Round 8 R8-3):
+ * - Explicit row `allocationUnavailable` or explicit blocking summary errors
+ *   (`FOLDER_ALLOCATION_EXHAUSTED`, `CONFIG_CONFLICT`, `INSTANCE_MISMATCH`,
+ *   `PENDING_QUEUE_FULL`) strictly take precedence over any unconfirmed cached
+ *   local `effectivePath`.
+ * - Plain offline (`DAEMON_OFFLINE` with no blocking error) remains openable.
  */
 export function resolveAssistantFolderAvailability(params: {
   readonly item?: Pick<
     DesktopAssistantWorkspaceItem,
     "allocationUnavailable" | "effectivePath"
   >;
+  readonly summaryDaemonStatus?: "online" | "offline";
   readonly summarySyncErrorCode?: AssistantWorkspaceSyncErrorCode;
 }): AssistantFolderAvailability {
   if (params.item?.allocationUnavailable === true) {
@@ -342,8 +353,16 @@ export function resolveAssistantFolderAvailability(params: {
       unavailableCode: "FOLDER_ALLOCATION_EXHAUSTED",
     };
   }
-  const hasConfirmedPath = Boolean(params.item?.effectivePath?.trim());
   const summaryCode = params.summarySyncErrorCode;
+  if (summaryCode && BLOCKING_SYNC_ERROR_CODES.has(summaryCode)) {
+    return {
+      openUnavailable: true,
+      unavailableCode: summaryCode,
+    };
+  }
+  const hasConfirmedPath =
+    params.summaryDaemonStatus !== "offline" &&
+    Boolean(params.item?.effectivePath?.trim());
   if (!hasConfirmedPath && summaryCode && summaryCode !== "DAEMON_OFFLINE") {
     return {
       openUnavailable: true,

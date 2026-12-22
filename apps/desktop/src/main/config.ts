@@ -168,6 +168,7 @@ export const assistantWorkspacesScopedEntry = z.object({
     .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
     .optional(),
   baseRevision: z.number().int().min(0).optional(),
+  hasConfirmedConflict: z.boolean().optional(),
   pendingSync: z.boolean().optional(),
   pendingOps: z
     .array(assistantWorkspacePendingOp)

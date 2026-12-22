@@ -102,6 +102,9 @@ export function AssistantFileLocationRow({
   );
   const availability = resolveAssistantFolderAvailability({
     ...(item ? { item } : {}),
+    ...(summary?.daemonStatus
+      ? { summaryDaemonStatus: summary.daemonStatus }
+      : {}),
     ...(summary?.syncErrorCode
       ? { summarySyncErrorCode: summary.syncErrorCode }
       : {}),

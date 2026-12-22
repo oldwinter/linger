@@ -392,6 +392,9 @@ export function resolveScopedAssistantWorkspacesConfig(
           : {}),
         ...(confirmedOv ? { confirmedOverrides: confirmedOv } : {}),
         ...(scopedEntry.pendingSync ? { pendingSync: true } : {}),
+        ...(scopedEntry.hasConfirmedConflict
+          ? { hasConfirmedConflict: true }
+          : {}),
         ...(scopedEntry.pendingOps && scopedEntry.pendingOps.length > 0
           ? { pendingOps: [...scopedEntry.pendingOps] }
           : {}),
@@ -1485,6 +1488,7 @@ export class AssistantWorkspacesBridge {
       ...(hasCleanPending
         ? { pendingSync: true, pendingOps: cleanPendingOps }
         : {}),
+      ...(entry.hasConfirmedConflict ? { hasConfirmedConflict: true } : {}),
       ...(typeof entry.baseRevision === "number"
         ? { baseRevision: entry.baseRevision }
         : {}),
@@ -1650,6 +1654,14 @@ export class AssistantWorkspacesBridge {
       DEFAULT_MAX_FOLDER_COLLISION_PROBES;
     const rawOverrides = saved.overrides ?? {};
     let effectiveSyncErrorCode = syncErrorCode;
+    if (
+      saved.hasConfirmedConflict &&
+      (!effectiveSyncErrorCode ||
+        effectiveSyncErrorCode === "DAEMON_OFFLINE" ||
+        effectiveSyncErrorCode === "OUTCOME_UNKNOWN")
+    ) {
+      effectiveSyncErrorCode = "CONFIG_CONFLICT";
+    }
     const unavailableAgentIds = new Set<string>();
     let overrides: Record<string, AssistantWorkspaceOverrideConfig>;
     try {
@@ -2091,6 +2103,7 @@ export class AssistantWorkspacesBridge {
       ...baselineFields,
       pendingSync: true,
       pendingOps: writeAheadPendingOps,
+      ...(previous.hasConfirmedConflict ? { hasConfirmedConflict: true } : {}),
       ...(typeof writeAheadBaseRevision === "number"
         ? { baseRevision: writeAheadBaseRevision }
         : {}),
@@ -3183,6 +3196,7 @@ export class AssistantWorkspacesBridge {
               ...saved,
               pendingSync: true,
               pendingOps: ops,
+              hasConfirmedConflict: true,
             });
             const preserved = this.#buildOfflineSummary(
               reqInstanceId,
@@ -3350,18 +3364,26 @@ export class AssistantWorkspacesBridge {
     const updatedBaseline = outcome.lastSummary
       ? confirmedBaselineFromSummary(outcome.lastSummary)
       : confirmedBaselineFromScoped(latestBase);
+    const conflictConfirmed =
+      latestBase.hasConfirmedConflict === true ||
+      (outcome.kind === "rejected_4xx" && outcome.code === "CONFIG_CONFLICT");
     scope.pendingSync = true;
     this.#writeScopedConfig(reqInstanceId, {
       ...scopedWithConfirmedBaseline(latestBase, updatedBaseline),
       pendingSync: true,
       pendingOps: [...outcome.remainingOps],
+      ...(conflictConfirmed ? { hasConfirmedConflict: true } : {}),
       ...(typeof nextBaseRev === "number" ? { baseRevision: nextBaseRev } : {}),
     });
     const syncErrorCode: AssistantWorkspaceSyncErrorCode =
       outcome.kind === "offline"
-        ? "DAEMON_OFFLINE"
+        ? conflictConfirmed
+          ? "CONFIG_CONFLICT"
+          : "DAEMON_OFFLINE"
         : outcome.kind === "outcome_unknown"
-          ? "OUTCOME_UNKNOWN"
+          ? conflictConfirmed
+            ? "CONFIG_CONFLICT"
+            : "OUTCOME_UNKNOWN"
           : outcome.kind === "rejected_4xx" &&
               (outcome.code === "FOLDER_ALLOCATION_EXHAUSTED" ||
                 outcome.code === "CONFIG_CONFLICT" ||
@@ -4040,7 +4062,10 @@ export class AssistantWorkspacesBridge {
                   preflightSummary,
                 ))
               ) {
-                this.#writeScopedConfig(instanceId, previousScoped);
+                this.#writeScopedConfig(instanceId, {
+                  ...previousScoped,
+                  hasConfirmedConflict: true,
+                });
                 scope.pendingSync =
                   (previousScoped.pendingOps?.length ?? 0) > 0;
                 if (newlyCreatedGrantId) {
@@ -4208,7 +4233,13 @@ export class AssistantWorkspacesBridge {
           }
           return;
         }
-        this.#writeScopedConfig(instanceId, previousScoped);
+        this.#writeScopedConfig(instanceId, {
+          ...previousScoped,
+          ...(previousScoped.hasConfirmedConflict ||
+          preserveBaseRevisionOnConflict
+            ? { hasConfirmedConflict: true }
+            : {}),
+        });
         scope.pendingSync = (previousScoped.pendingOps?.length ?? 0) > 0;
         if (newlyCreatedGrantId) {
           await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
@@ -4304,6 +4335,10 @@ export class AssistantWorkspacesBridge {
         ...scopedWithConfirmedBaseline(overlay, restoredBaseline),
         pendingSync: true,
         pendingOps: remainingPriorOps,
+        ...(previousScoped.hasConfirmedConflict ||
+        preserveBaseRevisionOnConflict
+          ? { hasConfirmedConflict: true }
+          : {}),
         ...(typeof restoredBaseRev === "number"
           ? { baseRevision: restoredBaseRev }
           : {}),
@@ -4748,7 +4783,9 @@ export class AssistantWorkspacesBridge {
             };
 
             const savedNow = this.#readScopedConfig(capturedInstanceId);
-            let knownRev = scope.confirmedRevision ?? savedNow.baseRevision;
+            let knownRev = savedNow.hasConfirmedConflict
+              ? undefined
+              : (scope.confirmedRevision ?? savedNow.baseRevision);
             if (knownRev === undefined) {
               // Obtain current baseline revision before first online ensure_agent (P1-02).
               const preflight = await this.#fetchLiveSummary(
@@ -4881,16 +4918,37 @@ export class AssistantWorkspacesBridge {
                     return { kind: "ok", path: retry.path };
                   }
                 }
+                // Once `firstAttempt` explicitly received 409 CONFIG_CONFLICT,
+                // persist the unresolved conflict and NEVER fall through to
+                // offline allocation / mkdir / openPath if refresh disconnected
+                // or retry failed/fell back (Round 8 R8-2)!
+                const conflictSaved =
+                  this.#readScopedConfig(capturedInstanceId);
+                this.#writeScopedConfig(capturedInstanceId, {
+                  ...conflictSaved,
+                  hasConfirmedConflict: true,
+                });
+                return {
+                  kind: "config_conflict",
+                  message:
+                    refreshed.daemonError ??
+                    "Folder settings changed elsewhere; refresh to resolve conflict",
+                };
               }
             }
           }
 
           // Daemon offline, replay still pending, or ensure unavailable:
-          // deterministically allocate a collision-free folder name (also
-          // avoiding other assistants' customPath under effectiveDefaultRoot,
-          // P1-11, F12) and PERSIST it with `allocatedFolderName` (P1-12) and
-          // capacity validation (P1-07).
+          // Never fall through into offline folder creation/opening when this
+          // instance has a persisted unresolved CONFIG_CONFLICT (Round 8 R8-2).
           const saved = this.#readScopedConfig(capturedInstanceId);
+          if (saved.hasConfirmedConflict) {
+            return {
+              kind: "config_conflict",
+              message:
+                "Folder settings changed elsewhere; refresh to resolve conflict",
+            };
+          }
           const pathImpl = this.#platform === "win32" ? path.win32 : path.posix;
           const effectiveDefaultRoot =
             saved.defaultRoot || this.#builtInDefaultRoot();

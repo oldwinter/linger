@@ -1706,4 +1706,255 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
   });
+
+  it("gives blocking syncErrorCode precedence over cached non-empty effectivePath in both views, provides row-level Retry when only row is unavailable, and keeps plain offline openable (Round 8 R8-3)", async () => {
+    await setLanguage("en");
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    try {
+      // 1. Summary carries blocking syncErrorCode (FOLDER_ALLOCATION_EXHAUSTED
+      // and CONFIG_CONFLICT) WITH a non-empty cached local effectivePath on the
+      // row: BOTH StorageAssistantFoldersPanel and AssistantFileLocationRow MUST
+      // hide the cached path, disable Open folder (0 openFolder calls), show
+      // localized hint + working Retry, and keep Custom/Change location enabled!
+      for (const blockingCode of [
+        "FOLDER_ALLOCATION_EXHAUSTED",
+        "CONFIG_CONFLICT",
+      ] as const) {
+        const expectedHintRegex =
+          blockingCode === "FOLDER_ALLOCATION_EXHAUSTED"
+            ? /Could not create a unique folder name/i
+            : /changed elsewhere/i;
+        const cachedErrorClient = makeAssistantWorkspacesClient(
+          makeAssistantWorkspacesSummary({
+            daemonStatus: "online",
+            syncErrorCode: blockingCode,
+            assistants: [
+              {
+                agentId: "actor-codex",
+                displayName: "Codex",
+                folderName: "Codex",
+                effectivePath: "/Users/alice/LingerX/Assistants/Codex",
+                isCustomOverride: false,
+                exists: false,
+                bytes: 0,
+                entryCount: 0,
+                incomplete: true,
+                activeTask: false,
+                legacy: {
+                  hasLegacyOutputs: false,
+                  bytes: 0,
+                  fileCount: 0,
+                  incomplete: true,
+                },
+              },
+            ],
+          }),
+        );
+
+        const renderedStorage = renderStorageTab({
+          assistantClient: cachedErrorClient,
+          desktopClient: makeStorageClient(),
+          initialView: "expert",
+        });
+        fireEvent.click(
+          await screen.findByTestId("storage-subtab-assistant-folders"),
+        );
+        const banner = await screen.findByTestId(
+          "assistant-folders-sync-error-banner",
+        );
+        expect(banner).toHaveTextContent(expectedHintRegex);
+        const row = await screen.findByTestId(
+          "assistant-folder-row-actor-codex",
+        );
+        expect(row).not.toHaveTextContent(
+          "/Users/alice/LingerX/Assistants/Codex",
+        );
+        expect(row).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+        expect(within(row).getByText(expectedHintRegex)).toBeVisible();
+        const openBtn = within(row).getByRole("button", {
+          name: "Open folder",
+        });
+        expect(openBtn).toBeDisabled();
+        fireEvent.click(openBtn);
+        expect(cachedErrorClient.openFolder).not.toHaveBeenCalled();
+        expect(
+          within(row).getByRole("button", { name: "Custom location" }),
+        ).not.toBeDisabled();
+        fireEvent.click(within(banner).getByRole("button", { name: "Retry" }));
+        await waitFor(() =>
+          expect(cachedErrorClient.getSummary).toHaveBeenCalledTimes(2),
+        );
+        renderedStorage.unmount();
+
+        // Same blocking summary with cached effectivePath in Edit Assistant row:
+        (window as { lingerDesktop?: unknown }).lingerDesktop = {
+          assistantWorkspaces: cachedErrorClient,
+        };
+        const qc = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const renderedDialogRow = render(
+          <QueryClientProvider client={qc}>
+            <AssistantFileLocationRow
+              agentId="actor-codex"
+              displayName="Codex"
+              tenantId={TENANT_ID}
+            />
+          </QueryClientProvider>,
+        );
+        fireEvent.click(
+          await screen.findByTestId("assistant-dialog-file-location-toggle"),
+        );
+        const panel = await screen.findByTestId(
+          "assistant-dialog-file-location-panel",
+        );
+        const hint = await within(panel).findByTestId(
+          "assistant-dialog-location-unavailable-hint",
+        );
+        expect(hint).toHaveTextContent(expectedHintRegex);
+        expect(panel).not.toHaveTextContent(
+          "/Users/alice/LingerX/Assistants/Codex",
+        );
+        expect(panel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+        const dialogOpenBtn = within(panel).getByRole("button", {
+          name: "Open folder",
+        });
+        expect(dialogOpenBtn).toBeDisabled();
+        fireEvent.click(dialogOpenBtn);
+        expect(cachedErrorClient.openFolder).not.toHaveBeenCalled();
+        expect(
+          within(panel).getByRole("button", { name: "Change location" }),
+        ).not.toBeDisabled();
+        const callsBeforeDialogRetry = (
+          cachedErrorClient.getSummary as ReturnType<typeof vi.fn>
+        ).mock.calls.length;
+        fireEvent.click(within(hint).getByRole("button", { name: "Retry" }));
+        await waitFor(() =>
+          expect(cachedErrorClient.getSummary).toHaveBeenCalledTimes(
+            callsBeforeDialogRetry + 1,
+          ),
+        );
+        renderedDialogRow.unmount();
+      }
+
+      // 2. Storage settings: online summary with NO summary syncErrorCode, ONLY
+      // single row allocationUnavailable=true -> row warning includes clickable Retry!
+      const rowOnlyClient = makeAssistantWorkspacesClient(
+        makeAssistantWorkspacesSummary({
+          daemonStatus: "online",
+          assistants: [
+            {
+              agentId: "actor-codex",
+              displayName: "Codex",
+              folderName: "",
+              allocationUnavailable: true,
+              effectivePath: "",
+              isCustomOverride: false,
+              exists: false,
+              bytes: 0,
+              entryCount: 0,
+              incomplete: true,
+              activeTask: false,
+              legacy: {
+                hasLegacyOutputs: false,
+                bytes: 0,
+                fileCount: 0,
+                incomplete: true,
+              },
+            },
+          ],
+        }),
+      );
+      const renderedRowOnly = renderStorageTab({
+        assistantClient: rowOnlyClient,
+        desktopClient: makeStorageClient(),
+        initialView: "simple",
+      });
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const rowHint = await screen.findByTestId(
+        "assistant-row-unavailable-hint-actor-codex",
+      );
+      expect(rowHint).toHaveTextContent(
+        /Could not create a unique folder name/i,
+      );
+      fireEvent.click(within(rowHint).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(rowOnlyClient.getSummary).toHaveBeenCalledTimes(2),
+      );
+      renderedRowOnly.unmount();
+
+      // 3. Plain offline (daemonStatus: "offline", syncErrorCode: "DAEMON_OFFLINE",
+      // no blocking error): BOTH Storage panel and AssistantFileLocationRow keep
+      // path visible and Open folder enabled + functional!
+      const plainOfflineClient = makeAssistantWorkspacesClient(
+        makeAssistantWorkspacesSummary({
+          daemonStatus: "offline",
+          syncErrorCode: "DAEMON_OFFLINE",
+        }),
+      );
+      const renderedOfflineStorage = renderStorageTab({
+        assistantClient: plainOfflineClient,
+        desktopClient: makeStorageClient(),
+        initialView: "expert",
+      });
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const offlineRow = await screen.findByTestId(
+        "assistant-folder-row-actor-codex",
+      );
+      expect(offlineRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      const offlineOpenBtn = within(offlineRow).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(offlineOpenBtn).not.toBeDisabled();
+      fireEvent.click(offlineOpenBtn);
+      await waitFor(() =>
+        expect(plainOfflineClient.openFolder).toHaveBeenCalledWith({
+          target: "assistant_current",
+          agentId: "actor-codex",
+          displayName: "Codex",
+        }),
+      );
+      renderedOfflineStorage.unmount();
+
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: plainOfflineClient,
+      };
+      const qcOffline = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedOfflineDialog = render(
+        <QueryClientProvider client={qcOffline}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const offlinePanel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      expect(offlinePanel).toHaveTextContent("~/LingerX/Assistants/Codex");
+      const offlineDialogOpenBtn = within(offlinePanel).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(offlineDialogOpenBtn).not.toBeDisabled();
+      fireEvent.click(offlineDialogOpenBtn);
+      await waitFor(() =>
+        expect(plainOfflineClient.openFolder).toHaveBeenCalledTimes(2),
+      );
+      renderedOfflineDialog.unmount();
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
 });
