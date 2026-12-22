@@ -12,6 +12,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func isSymlinkLoopError(err error) bool {
+	return errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
+}
+
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and
 // junction fallback semantics without ever removing a pre-existing entry.
 // os.Root.Symlink on Windows creates file symlinks for targets outside the

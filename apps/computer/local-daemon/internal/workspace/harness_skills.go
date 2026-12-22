@@ -107,7 +107,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 		resolved, err := filepath.EvalSymlinks(spec.dir)
 		if err != nil {
 			if isPermissionError(err) {
-				return nil, fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+				return nil, ErrSkillDirectoryUnreadable
 			}
 			continue
 		}
@@ -133,7 +133,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			entryInfo, lstatErr := os.Lstat(entryPath)
 			if lstatErr != nil {
 				if isPermissionError(lstatErr) {
-					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, lstatErr)
+					return ErrSkillDirectoryUnreadable
 				}
 				continue
 			}
@@ -143,7 +143,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			canonicalDir, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
 				if isPermissionError(err) {
-					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+					return ErrSkillDirectoryUnreadable
 				}
 				continue
 			}
@@ -154,7 +154,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			dirInfo, err := os.Stat(canonicalDir)
 			if err != nil {
 				if isPermissionError(err) {
-					return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, err)
+					return ErrSkillDirectoryUnreadable
 				}
 				continue
 			}
@@ -163,7 +163,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			}
 			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
 			if permErr != nil {
-				return fmt.Errorf("%w: %w", ErrSkillDirectoryUnreadable, permErr)
+				return ErrSkillDirectoryUnreadable
 			}
 			if !ok {
 				continue

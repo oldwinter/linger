@@ -6,9 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 func recoverProjectionLink(_, _ string, _ bool, linkError error) error { return linkError }
+
+func isSymlinkLoopError(err error) bool {
+	return errors.Is(err, syscall.ELOOP)
+}
 
 // CreateDirectoryLink creates link as a symbolic link to the target directory.
 func CreateDirectoryLink(target, link string) error { return os.Symlink(target, link) }

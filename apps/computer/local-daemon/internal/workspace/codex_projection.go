@@ -219,15 +219,16 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// fail closed if scanning or stale-link cleanup fails.
 		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, config, logger)
 		if syncErr != nil {
+			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {
 				logger.Warn(
 					"Codex Skill projection unavailable",
-					"error", syncErr,
+					"error", sanitizedErr,
 					"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
 					"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
 				)
 			}
-			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", syncErr)
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", sanitizedErr)
 		}
 		skillDigest = syncResult.SkillDigest
 		createdSkillLinks = syncResult.CreatedLinks
@@ -358,6 +359,33 @@ func isLowerHexSHA256(value string) bool {
 		}
 	}
 	return true
+}
+
+// sanitizeCodexSkillSyncError removes raw host filesystem paths from known
+// unreadable-directory and unreadable-config errors while preserving errors.Is
+// chains (including errors.Join cleanup failures).
+func sanitizeCodexSkillSyncError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := multi.Unwrap()
+		sanitized := make([]error, 0, len(parts))
+		for _, part := range parts {
+			if part != nil {
+				sanitized = append(sanitized, sanitizeCodexSkillSyncError(part))
+			}
+		}
+		return errors.Join(sanitized...)
+	}
+	switch {
+	case errors.Is(err, ErrSkillDirectoryUnreadable):
+		return ErrSkillDirectoryUnreadable
+	case errors.Is(err, ErrCodexConfigUnreadable):
+		return ErrCodexConfigUnreadable
+	default:
+		return err
+	}
 }
 
 // codexProjectedModelProvider resolves the active model_provider declared in
