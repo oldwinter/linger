@@ -201,6 +201,7 @@ let fetchOverride: typeof fetch | null = null;
 let eventCounter = 0;
 let sessionGen = 0;
 let djDropGen = 0;
+let pendingPreviewCount = 0;
 let previewSuspendTimer: ReturnType<typeof setTimeout> | null = null;
 let previewSuspendGen = 0;
 
@@ -357,7 +358,7 @@ export function registerBotFmExclusiveAudioListener(
 export async function enableBotFm(): Promise<BotFmAudioStatus> {
   cancelPreviewSuspend();
   notifyExclusiveAudioPause();
-  const mySessionGen = sessionGen;
+  const mySessionGen = ++sessionGen;
   setState({
     enabled: true,
     muted: false,
@@ -381,7 +382,8 @@ export async function enableBotFm(): Promise<BotFmAudioStatus> {
     return "off";
   }
   if (!state.enabled || mySessionGen !== sessionGen) {
-    engine.stop();
+    // Superseded by a pause, disable, or newer enable: never call engine.stop()
+    // because the shared engine may now belong to the newer active session.
     return "off";
   }
   const engineStatus = await engine.start({
@@ -390,8 +392,6 @@ export async function enableBotFm(): Promise<BotFmAudioStatus> {
     muted: state.muted,
   });
   if (!state.enabled || mySessionGen !== sessionGen) {
-    engine.stop();
-    engineActive = false;
     return "off";
   }
   engineActive = engineStatus !== "off" && engineStatus !== "unsupported";
@@ -402,6 +402,7 @@ export async function enableBotFm(): Promise<BotFmAudioStatus> {
 
 export function disableBotFm(): void {
   cancelPreviewSuspend();
+  sessionGen += 1;
   djDropGen += 1;
   if (engineInstance) {
     engineInstance.stop();
@@ -448,9 +449,11 @@ export function pauseBotFmForExclusiveAudio(): boolean {
   djDropGen += 1;
   const pausedRadio = worldRadioBridge?.pauseForExclusiveAudio() ?? false;
   const wasEnabled = state.enabled;
+  const hasPendingPreview = pendingPreviewCount > 0;
   if (
     !wasEnabled &&
     !engineActive &&
+    !hasPendingPreview &&
     state.audioStatus === "off" &&
     !state.djSpeaking
   ) {
@@ -486,7 +489,7 @@ export async function resumeSuspendedBotFm(): Promise<BotFmAudioStatus> {
   }
   cancelPreviewSuspend();
   notifyExclusiveAudioPause();
-  const mySessionGen = sessionGen;
+  const mySessionGen = ++sessionGen;
   setState({
     barDismissed: false,
     hasActiveSession: true,
@@ -508,13 +511,10 @@ export async function resumeSuspendedBotFm(): Promise<BotFmAudioStatus> {
     return "off";
   }
   if (!state.enabled || mySessionGen !== sessionGen) {
-    engine.stop();
     return "off";
   }
   const engineStatus = await engine.resume();
   if (!state.enabled || mySessionGen !== sessionGen) {
-    engine.stop();
-    engineActive = false;
     return "off";
   }
   engineActive = engineStatus !== "off" && engineStatus !== "unsupported";
@@ -582,6 +582,7 @@ export function setBotFmDjMode(djMode: BotFmDjMode): void {
 
 export function dismissBotFmBar(): void {
   cancelPreviewSuspend();
+  sessionGen += 1;
   djDropGen += 1;
   if (state.enabled) {
     disableBotFm();
@@ -606,56 +607,62 @@ export async function previewBotFmEarcon(
   kind: BotFmEarconKind,
 ): Promise<BotFmEngineStatus> {
   const mySessionGen = sessionGen;
-  let engine: BotFmAudioEngine;
+  pendingPreviewCount += 1;
   try {
-    engine = await loadAudioEngine();
-  } catch {
-    return "off";
+    let engine: BotFmAudioEngine;
+    try {
+      engine = await loadAudioEngine();
+    } catch {
+      return "off";
+    }
+    if (mySessionGen !== sessionGen) return "off";
+    if (!state.enabled) {
+      engine.updateConfig({
+        ambientEnabled: false,
+        ambientVolume: state.ambientVolume,
+        muted: false,
+      });
+    }
+    const engineStatus = await engine.playEarcon(kind);
+    if (mySessionGen !== sessionGen) {
+      // Superseded while preview awaited AudioContext.resume(): never call
+      // engine.stop() here because another session may already own the engine.
+      return "off";
+    }
+    engineActive = engineStatus !== "off" && engineStatus !== "unsupported";
+    if (state.enabled) {
+      cancelPreviewSuspend();
+      setState({
+        audioStatus: mapAudioStatus(engineStatus, state.enabled, state.muted),
+      });
+    } else if (engineStatus === "suspended" || engineStatus === "unsupported") {
+      cancelPreviewSuspend();
+      setState({ audioStatus: engineStatus });
+    } else if (engineStatus === "playing") {
+      // Suspend the idle AudioContext automatically once the ~1.5s preview earcon completes.
+      cancelPreviewSuspend();
+      const myPreviewGen = previewSuspendGen;
+      previewSuspendTimer = setTimeout(() => {
+        previewSuspendTimer = null;
+        if (
+          myPreviewGen !== previewSuspendGen ||
+          mySessionGen !== sessionGen ||
+          state.enabled
+        ) {
+          return;
+        }
+        engineActive = false;
+        if (engineInstance?.suspend) {
+          void engineInstance.suspend();
+        } else {
+          engineInstance?.stop();
+        }
+      }, BOT_FM_PREVIEW_SUSPEND_DELAY_MS);
+    }
+    return engineStatus;
+  } finally {
+    pendingPreviewCount = Math.max(0, pendingPreviewCount - 1);
   }
-  if (mySessionGen !== sessionGen) return "off";
-  if (!state.enabled) {
-    engine.updateConfig({
-      ambientEnabled: false,
-      ambientVolume: state.ambientVolume,
-      muted: false,
-    });
-  }
-  const engineStatus = await engine.playEarcon(kind);
-  if (mySessionGen !== sessionGen) {
-    engine.stop();
-    return "off";
-  }
-  engineActive = engineStatus !== "off" && engineStatus !== "unsupported";
-  if (state.enabled) {
-    cancelPreviewSuspend();
-    setState({
-      audioStatus: mapAudioStatus(engineStatus, state.enabled, state.muted),
-    });
-  } else if (engineStatus === "suspended" || engineStatus === "unsupported") {
-    cancelPreviewSuspend();
-    setState({ audioStatus: engineStatus });
-  } else if (engineStatus === "playing") {
-    // Suspend the idle AudioContext automatically once the ~1.5s preview earcon completes.
-    cancelPreviewSuspend();
-    const myPreviewGen = previewSuspendGen;
-    previewSuspendTimer = setTimeout(() => {
-      previewSuspendTimer = null;
-      if (
-        myPreviewGen !== previewSuspendGen ||
-        mySessionGen !== sessionGen ||
-        state.enabled
-      ) {
-        return;
-      }
-      engineActive = false;
-      if (engineInstance?.suspend) {
-        void engineInstance.suspend();
-      } else {
-        engineInstance?.stop();
-      }
-    }, BOT_FM_PREVIEW_SUSPEND_DELAY_MS);
-  }
-  return engineStatus;
 }
 
 export async function dispatchBotFmActivityEvent(
@@ -753,6 +760,7 @@ export function resetBotFmForTest(): void {
   engineInstance = null;
   enginePromise = null;
   engineActive = false;
+  pendingPreviewCount = 0;
   engineLoader = () => import("./audio-engine");
   fetchOverride = null;
   eventCounter = 0;

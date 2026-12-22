@@ -584,9 +584,71 @@ export async function runReadAloudSession(
     },
   };
 
+  const settingsQueryKey = voiceSettingsQueryKey(request.tenantId);
+  const initialSettingsState =
+    request.queryClient?.getQueryState<TeamHubVoiceSettings>(settingsQueryKey);
+  const initialSettingsUpdateCount = initialSettingsState?.dataUpdateCount ?? 0;
+  const initialSettingsUpdatedAt = initialSettingsState?.dataUpdatedAt ?? 0;
+  const initialSettingsData = initialSettingsState?.data;
+  const initialSettingsInvalidated = Boolean(
+    initialSettingsState?.isInvalidated,
+  );
+  const sessionStartedAt = Date.now();
+
+  // Unified read-only volume resolver consulted right before ANY system-speech
+  // playback (including offline aborts, rejected GETs, and mid-playback local
+  // chunk failures) so newer authoritative shared cache values — including 0
+  // mute — are always honored without mutating shared React Query state.
+  const resolveEffectiveSystemVolume = (candidateVolume: number): number => {
+    const latestState =
+      request.queryClient?.getQueryState<TeamHubVoiceSettings>(
+        settingsQueryKey,
+      );
+    if (
+      latestState &&
+      latestState.status === "success" &&
+      latestState.data !== undefined &&
+      !latestState.isInvalidated
+    ) {
+      const updatedSinceStart =
+        latestState.dataUpdateCount > initialSettingsUpdateCount ||
+        latestState.dataUpdatedAt > initialSettingsUpdatedAt ||
+        initialSettingsInvalidated ||
+        (latestState.data !== initialSettingsData &&
+          latestState.dataUpdatedAt >= sessionStartedAt);
+      if (updatedSinceStart) {
+        return normalizeVolumePercent(latestState.data.tts_volume);
+      }
+    }
+    return clampUnit(candidateVolume);
+  };
+
+  let exclusiveAudioFailed = false;
+  const failClosedForExclusiveAudio = () => {
+    if (exclusiveAudioFailed) return;
+    if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
+    exclusiveAudioFailed = true;
+    disposeOwnResources({ allowSystemCancel: false });
+    finishReadAloudSession(token);
+    showToast({
+      message: translate(m.playbackFailedToast),
+      tone: "neutral",
+    });
+  };
+
   if (!registerReadAloudDriver(token, driver)) {
     return;
   }
+
+  // Concurrently monitor exclusive-audio readiness (e.g. Voice Mode dictation
+  // muting its physical microphone) so a hardware mute failure immediately
+  // aborts any hanging GET/POST, settles back to idle, and surfaces one toast
+  // instead of waiting on an in-flight synthesis request.
+  void waitForReadAloudExclusiveAudioReady(token, signal).then((outcome) => {
+    if (outcome === "failed") {
+      failClosedForExclusiveAudio();
+    }
+  });
 
   // Re-sync pause state right after driver registration in case pause occurred
   // synchronously before registration completed.
@@ -795,12 +857,7 @@ export async function runReadAloudSession(
       return;
     }
     if (exclusiveReady === "failed") {
-      disposeOwnResources({ allowSystemCancel: false });
-      finishReadAloudSession(token);
-      showToast({
-        message: translate(m.playbackFailedToast),
-        tone: "neutral",
-      });
+      failClosedForExclusiveAudio();
       return;
     }
 
@@ -816,7 +873,7 @@ export async function runReadAloudSession(
       status: paused ? "paused" : "playing",
     });
 
-    const normalizedVolume = clampUnit(volume);
+    const normalizedVolume = resolveEffectiveSystemVolume(volume);
     let index = 0;
     while (index < chunks.length) {
       if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
@@ -1107,12 +1164,7 @@ export async function runReadAloudSession(
         return;
       }
       if (exclusiveReady === "failed") {
-        disposeOwnResources({ allowSystemCancel: false });
-        finishReadAloudSession(token);
-        showToast({
-          message: translate(m.playbackFailedToast),
-          tone: "neutral",
-        });
+        failClosedForExclusiveAudio();
         return;
       }
 

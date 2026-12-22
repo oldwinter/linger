@@ -1101,4 +1101,128 @@ describe("World Radio Phases 1-3", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("tracks and stops every overlapping voice-drop AudioBufferSourceNode on preemption and focus yield", async () => {
+    const createdSources: Array<{
+      buffer: unknown;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      onended: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+    const mockGain = () => ({
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      gain: {
+        cancelScheduledValues: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+        setValueAtTime: vi.fn(),
+        value: 1,
+      },
+    });
+    const mockAudioCtx = {
+      close: vi.fn(async () => undefined),
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => {
+        const src = {
+          buffer: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          onended: null as (() => void) | null,
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }),
+      createGain: vi.fn(mockGain),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => ({ duration: 2 })),
+      destination: {},
+      resume: vi.fn(async () => {
+        mockAudioCtx.state = "running";
+      }),
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: vi.fn(async () => {
+        mockAudioCtx.state = "suspended";
+      }),
+    };
+
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    try {
+      const engine = createWorldRadioAudioEngine();
+      await expect(
+        engine.playStream("https://example.com/live.mp3"),
+      ).resolves.toBe(true);
+
+      // Start two back-to-back voice drops before the first finishes.
+      const drop1 = engine.playVoiceDrop(btoa("RIFF0001WAVE"));
+      await vi.waitFor(() => expect(createdSources).toHaveLength(1));
+      const source1 = createdSources[0]!;
+      expect(source1.start).toHaveBeenCalledTimes(1);
+
+      const drop2 = engine.playVoiceDrop(btoa("RIFF0002WAVE"));
+      await vi.waitFor(() => expect(createdSources).toHaveLength(2));
+      const source2 = createdSources[1]!;
+
+      // Starting drop #2 immediately stops and disconnects source #1.
+      await expect(drop1).resolves.toBe(false);
+      expect(source1.stop).toHaveBeenCalled();
+      expect(source1.disconnect).toHaveBeenCalled();
+      expect(source2.start).toHaveBeenCalledTimes(1);
+
+      // Yielding focus via suspendSync() stops and disconnects source #2 as well.
+      engine.suspendSync();
+      await expect(drop2).resolves.toBe(false);
+      expect(source2.stop).toHaveBeenCalled();
+      expect(source2.disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

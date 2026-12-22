@@ -1,4 +1,9 @@
 import { StrictMode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReactMarkdown from "react-markdown";
+import remarkBreaks from "remark-breaks";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
+import remarkGfm from "remark-gfm";
 import {
   QueryClient,
   QueryClientProvider,
@@ -3224,5 +3229,227 @@ describe("Round 4 blind-review regressions (P1-1, P1-2)", () => {
     expect(interruptedByHeading.hasCodeBlock).toBe(true);
     expect(interruptedByHeading.text).toBe("List Heading. Code block omitted.");
     expect(interruptedByHeading.text).not.toContain("echo hidden");
+  });
+});
+
+describe("Round 5 blind-review regressions (P1-1, P1-2)", () => {
+  it("P1-1: re-reads fresher shared QueryClient volume (including 0 mute) when an in-flight settings GET rejects or aborts on offline", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    const mutedSettings: TeamHubVoiceSettings = {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      local_computer_id: "comp-1",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "system",
+      tts_model_id: "kokoro-v1.1-zh",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_voice: "af_heart",
+      tts_volume: 0,
+      use_gpu: true,
+    };
+
+    // 1. Old settings GET rejects after shared cache saves muted volume 0.
+    const qcReject = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let rejectSettingsGet!: (err: Error) => void;
+    const { apiGet: apiGetReject, client: clientReject } = makeMockClient({});
+    apiGetReject.mockImplementation((path: string) => {
+      if (path === "/v0/tenants/{tenantId}/voice-settings") {
+        return new Promise((_, reject) => {
+          rejectSettingsGet = reject;
+        });
+      }
+      return Promise.resolve({
+        data: {},
+        response: new Response(null, { status: 200 }),
+      });
+    });
+
+    const tokenReject = beginReadAloudSession({
+      messageId: "msg-r5-reject-vol0",
+      previewText: "Reject fallback volume 0",
+      roomId: "room-r5",
+      tenantId: "tenant-r5-reject",
+    });
+    const runReject = runReadAloudSession(tokenReject, {
+      client: clientReject,
+      messageId: "msg-r5-reject-vol0",
+      queryClient: qcReject,
+      rawText: "Fallback after rejected settings GET must honor volume zero.",
+      roomId: "room-r5",
+      tenantId: "tenant-r5-reject",
+    });
+
+    await waitFor(() => expect(rejectSettingsGet).toBeDefined());
+    qcReject.setQueryData(
+      voiceSettingsQueryOptions(clientReject, "tenant-r5-reject").queryKey,
+      mutedSettings,
+    );
+    rejectSettingsGet(new Error("settings GET failed"));
+
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(speech.spoken[0]!.volume).toBe(0);
+    stopReadAloud();
+    await runReject;
+
+    // 2. Browser drops offline while old settings GET is hanging after shared cache saves 0.
+    speech.spoken.length = 0;
+    const originalLocation = window.location;
+    let online = true;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockImplementation(() => online);
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      const qcOffline = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      let settingsGetStarted = false;
+      const { apiGet: apiGetOffline, client: clientOffline } = makeMockClient(
+        {},
+      );
+      apiGetOffline.mockImplementation((path: string) => {
+        if (path === "/v0/tenants/{tenantId}/voice-settings") {
+          settingsGetStarted = true;
+          return new Promise(() => undefined);
+        }
+        return Promise.resolve({
+          data: {},
+          response: new Response(null, { status: 200 }),
+        });
+      });
+
+      const tokenOffline = beginReadAloudSession({
+        messageId: "msg-r5-offline-vol0",
+        previewText: "Offline fallback volume 0",
+        roomId: "room-r5",
+        tenantId: "tenant-r5-offline",
+      });
+      const runOffline = runReadAloudSession(tokenOffline, {
+        client: clientOffline,
+        messageId: "msg-r5-offline-vol0",
+        queryClient: qcOffline,
+        rawText: "Offline abort during settings GET must honor volume zero.",
+        roomId: "room-r5",
+        tenantId: "tenant-r5-offline",
+      });
+
+      await waitFor(() => expect(settingsGetStarted).toBe(true));
+      qcOffline.setQueryData(
+        voiceSettingsQueryOptions(clientOffline, "tenant-r5-offline").queryKey,
+        mutedSettings,
+      );
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(speech.spoken[0]!.volume).toBe(0);
+      stopReadAloud();
+      await runOffline;
+    } finally {
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("P1-2: matches ReactMarkdown AST 1:1 on nested list+blockquote blank-line resets and scales cleanly at 256/512 nested list depth", () => {
+    const renderHtml = (md: string) =>
+      renderToStaticMarkup(
+        <ReactMarkdown
+          remarkPlugins={[
+            remarkBreaks,
+            remarkCjkFriendly,
+            [remarkGfm, { singleTilde: false }],
+          ]}
+          skipHtml
+        >
+          {md}
+        </ReactMarkdown>,
+      );
+
+    // 1. `- > - List` + lazy + blank line + new blockquote with indented code + Done
+    const nestedQuoteIndented = [
+      "- > - List",
+      "lazy",
+      "",
+      "  >     echo hidden",
+      "  > Done",
+    ].join("\n");
+    const html1 = renderHtml(nestedQuoteIndented);
+    const clean1 = cleanMarkdownForReadAloud(nestedQuoteIndented);
+    expect(html1).toContain("<pre><code>echo hidden");
+    expect(html1).toContain("<p>Done</p>");
+    expect(clean1.hasCodeBlock).toBe(true);
+    expect(clean1.text).toBe("List lazy Code block omitted. Done");
+    expect(clean1.text).not.toContain("echo hidden");
+
+    // 2. `- > Quote` + lazy + fenced code terminated by blank line + new blockquote Done
+    const nestedQuoteFenceBlank = [
+      "- > Quote",
+      "lazy",
+      "  > ~~~js",
+      "  > echo hidden",
+      "",
+      "  > Done",
+    ].join("\n");
+    const html2 = renderHtml(nestedQuoteFenceBlank);
+    const clean2 = cleanMarkdownForReadAloud(nestedQuoteFenceBlank);
+    expect(html2).toContain('<pre><code class="language-js">echo hidden');
+    expect(html2).toContain("<p>Done</p>");
+    expect(clean2.hasCodeBlock).toBe(true);
+    expect(clean2.text).toBe("Quote lazy Code block omitted. Done");
+    expect(clean2.text).not.toContain("echo hidden");
+
+    // 3. HTML comments inside fenced code stay omitted as code while inline HTML comments are skipped
+    const commentInCode = [
+      "Intro <!-- hidden comment --> here.",
+      "```html",
+      "<!-- inside code -->",
+      "```",
+      "Outro.",
+    ].join("\n");
+    const clean3 = cleanMarkdownForReadAloud(commentInCode);
+    expect(clean3.hasCodeBlock).toBe(true);
+    expect(clean3.text).toBe("Intro here. Code block omitted. Outro.");
+    expect(clean3.text).not.toContain("hidden comment");
+    expect(clean3.text).not.toContain("inside code");
+
+    // 4. 256 and 512 nested list containers parse accurately with zero stack overflow and fast runtime
+    const makeDeepNestedList = (depth: number) =>
+      `${"- ".repeat(depth)}List\ncontinuation\n\n${" ".repeat(2 * depth + 4)}echo hidden\n${" ".repeat(2 * depth + 2)}Done`;
+
+    const start256 = performance.now();
+    const res256 = cleanMarkdownForReadAloud(makeDeepNestedList(256));
+    const ms256 = performance.now() - start256;
+    expect(res256.hasCodeBlock).toBe(true);
+    expect(res256.text).toBe("List continuation Code block omitted. Done");
+    expect(res256.text).not.toContain("echo hidden");
+
+    const start512 = performance.now();
+    const res512 = cleanMarkdownForReadAloud(makeDeepNestedList(512));
+    const ms512 = performance.now() - start512;
+    expect(res512.hasCodeBlock).toBe(true);
+    expect(res512.text).toBe("List continuation Code block omitted. Done");
+    expect(res512.text).not.toContain("echo hidden");
+    expect(ms256).toBeLessThan(250);
+    expect(ms512).toBeLessThan(250);
   });
 });

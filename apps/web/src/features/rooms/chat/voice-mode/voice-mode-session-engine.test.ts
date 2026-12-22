@@ -1213,4 +1213,166 @@ describe("Voice Mode session engine live mode", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("immediately aborts a hanging first local synthesis POST and settles to idle with one toast when hardware setMuted(true) rejects", async () => {
+    resetReadAloudStoreForTest();
+    clearToasts();
+
+    const audioPlaySpy = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "Audio",
+      class MockAudio {
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        playbackRate = 1;
+        volume = 1;
+        play = audioPlaySpy;
+        pause = vi.fn();
+      },
+    );
+
+    let rejectHardwareMute!: (err: Error) => void;
+    dictation.setMuted.mockImplementation(
+      (nextMuted: boolean) =>
+        new Promise<undefined>((resolve, reject) => {
+          if (nextMuted) {
+            rejectHardwareMute = reject;
+          } else {
+            resolve(undefined);
+          }
+        }),
+    );
+
+    let postSignal: AbortSignal | undefined;
+    const postAbortEvents: number[] = [];
+    const mockLocalClient = {
+      api: {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/tenants/{tenantId}/voice-settings") {
+            return {
+              data: {
+                keep_loaded_seconds: 900,
+                language: "auto",
+                local_computer_id: "comp-1",
+                silence_timeout_seconds: 0,
+                speech_provider: "local",
+                tts_auto_read_reply: false,
+                tts_coexist_policy: "yield_to_llm",
+                tts_engine: "local",
+                tts_model_id: "kokoro-v1.1-zh",
+                tts_show_read_button: true,
+                tts_speed: 1,
+                tts_voice: "af_heart",
+                tts_volume: 100,
+                use_gpu: true,
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          if (
+            path ===
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts"
+          ) {
+            return {
+              data: {
+                available: true,
+                models: [
+                  {
+                    default_voice: "af_heart",
+                    id: "kokoro-v1.1-zh",
+                    sample_rate: 24_000,
+                    state: "loaded",
+                    voices: [{ id: "af_heart", language: "en" }],
+                  },
+                ],
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          return { data: {}, response: new Response(null, { status: 200 }) };
+        }),
+        POST: vi.fn(
+          (
+            _path: string,
+            init?: {
+              signal?: AbortSignal;
+            },
+          ) => {
+            postSignal = init?.signal;
+            postSignal?.addEventListener("abort", () => {
+              postAbortEvents.push(1);
+            });
+            // Intentionally hang forever unless aborted by hardware-mute rejection.
+            return new Promise<never>(() => undefined);
+          },
+        ),
+      },
+      listTenantLocalComputers: vi.fn(async () => ({
+        items: [{ computer_id: "comp-1", status: "online" }],
+      })),
+    } as unknown as TeamHubClient;
+
+    const queryClient = new QueryClient();
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: mockLocalClient,
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      const token = beginReadAloudSession({
+        messageId: "msg-r5-hanging-post-mute-fail",
+        previewText: "Hanging POST fails immediately on mute error",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      void runReadAloudSession(token, {
+        client: mockLocalClient,
+        messageId: "msg-r5-hanging-post-mute-fail",
+        queryClient: new QueryClient(),
+        rawText: "First local chunk hangs while hardware mute rejects.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+
+      // Wait until both hardware setMuted(true) AND chunk 0 synthesis POST are in flight.
+      await vi.waitFor(() => {
+        expect(rejectHardwareMute).toBeDefined();
+        expect(postSignal).toBeDefined();
+      });
+      expect(postSignal!.aborted).toBe(false);
+      expect(getReadAloudSnapshot().status).toBe("loading");
+
+      // Reject hardware mute while the chunk 0 POST never settles.
+      rejectHardwareMute(new Error("hardware mic mute rejected"));
+
+      await vi.waitFor(() => {
+        expect(postSignal!.aborted).toBe(true);
+        expect(getReadAloudSnapshot().status).toBe("idle");
+      });
+      expect(postAbortEvents).toHaveLength(1);
+      expect(getToastsSnapshot()).toHaveLength(1);
+      expect(audioPlaySpy).not.toHaveBeenCalled();
+    } finally {
+      dictation.setMuted.mockImplementation(async () => undefined);
+      engine.dispose();
+      clearToasts();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
 });

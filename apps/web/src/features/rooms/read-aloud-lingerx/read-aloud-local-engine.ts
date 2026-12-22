@@ -260,15 +260,52 @@ export async function resolveOnlineReadAloudEngine(options: {
     tenantId,
   } = options;
 
+  const settingsQueryKey = voiceSettingsQueryKey(tenantId);
+  const initialSettingsState =
+    queryClient?.getQueryState<TeamHubVoiceSettings>(settingsQueryKey);
+  const initialSettingsUpdateCount = initialSettingsState?.dataUpdateCount ?? 0;
+  const initialSettingsUpdatedAt = initialSettingsState?.dataUpdatedAt ?? 0;
+  const initialSettingsData = initialSettingsState?.data;
+  const initialSettingsInvalidated = Boolean(
+    initialSettingsState?.isInvalidated,
+  );
+  const resolutionStartedAt = Date.now();
+
   let settings: TeamHubVoiceSettings = DEFAULT_VOICE_SETTINGS;
   let volume = fallbackVolume;
+
+  const latestEffectiveVolume = (): number => {
+    const latestState =
+      queryClient?.getQueryState<TeamHubVoiceSettings>(settingsQueryKey);
+    if (
+      latestState &&
+      latestState.status === "success" &&
+      latestState.data !== undefined &&
+      !latestState.isInvalidated
+    ) {
+      const updatedDuringResolution =
+        latestState.dataUpdateCount > initialSettingsUpdateCount ||
+        latestState.dataUpdatedAt > initialSettingsUpdatedAt ||
+        initialSettingsInvalidated ||
+        (latestState.data !== initialSettingsData &&
+          latestState.dataUpdatedAt >= resolutionStartedAt);
+      if (updatedDuringResolution) {
+        return normalizeVoiceSettingsVolume(latestState.data.tts_volume);
+      }
+    }
+    return volume;
+  };
 
   const checkBoundary = (): LocalEngineResolution | null => {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
     if (localSignal.aborted || isOffline()) {
-      return { fallbackFromLocal: true, kind: "system", volume };
+      return {
+        fallbackFromLocal: true,
+        kind: "system",
+        volume: latestEffectiveVolume(),
+      };
     }
     return null;
   };
@@ -287,7 +324,7 @@ export async function resolveOnlineReadAloudEngine(options: {
         ),
       localSignal,
       queryClient,
-      queryKey: voiceSettingsQueryKey(tenantId),
+      queryKey: settingsQueryKey,
       staleTimeMs: VOICE_SETTINGS_STALE_TIME_MS,
     });
     if (loaded) {
@@ -300,11 +337,19 @@ export async function resolveOnlineReadAloudEngine(options: {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   if (settings.tts_engine === "system") {
-    return { fallbackFromLocal: false, kind: "system", volume };
+    return {
+      fallbackFromLocal: false,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   const desktopComputerId = await readDesktopComputerId(localSignal);
@@ -325,7 +370,11 @@ export async function resolveOnlineReadAloudEngine(options: {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   const afterComputers = checkBoundary();
@@ -338,7 +387,11 @@ export async function resolveOnlineReadAloudEngine(options: {
   });
 
   if (!computer || computer.status !== "online") {
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   let ttsView: TeamHubLocalTtsView | undefined;
@@ -365,14 +418,22 @@ export async function resolveOnlineReadAloudEngine(options: {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
     }
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   const afterModels = checkBoundary();
   if (afterModels) return afterModels;
 
   if (!ttsView?.available || !Array.isArray(ttsView.models)) {
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   const selected = resolveSelectedTtsModel(
@@ -385,7 +446,11 @@ export async function resolveOnlineReadAloudEngine(options: {
       : ttsView.models.find(isLocalModelReady);
 
   if (!readyModel) {
-    return { fallbackFromLocal: true, kind: "system", volume };
+    return {
+      fallbackFromLocal: true,
+      kind: "system",
+      volume: latestEffectiveVolume(),
+    };
   }
 
   return {
@@ -400,7 +465,7 @@ export async function resolveOnlineReadAloudEngine(options: {
         settings.tts_voice,
         language,
       ),
-      volume,
+      volume: latestEffectiveVolume(),
     },
   };
 }
