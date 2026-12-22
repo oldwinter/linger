@@ -203,13 +203,23 @@ type confinedManifestInspection struct {
 }
 
 // parseCodexSkillFrontmatter validates a Codex SKILL.md manifest using the
-// structural rules enforced by Codex CLI:
+// exact structural rules empirically aligned with Codex CLI 0.179.0:
 //   - The entire file (frontmatter and body) must be valid UTF-8.
 //   - Frontmatter must be delimited by standalone "---" lines (no leading blank
 //     line or BOM; inline "---" values and non-delimiter lines like "---end"
 //     never close frontmatter).
-//   - Frontmatter must decode as a single YAML mapping without duplicate known
-//     fields ("name", "description", "metadata", "metadata.short-description").
+//   - Frontmatter must decode as a single YAML mapping. When initial YAML
+//     parsing fails due to unquoted single-line scalar syntax accepted by Codex
+//     CLI (such as unquoted ": " or leading "@", "`", "[", "{"), a single
+//     bounded quoting retry is attempted before running all structural checks.
+//   - Both root and metadata mappings reject empty/nil and compound keys
+//     (sequence or mapping keys such as "[one, two]: legacy" or "{a: b}: c"),
+//     while non-string scalar unknown keys (e.g. integers, booleans, null) are
+//     ignored, matching Codex CLI's serde_yaml field-identifier deserializer.
+//   - Duplicate-key contract (aligned with Codex CLI 0.179.0): duplicate known
+//     fields ("name", "description", "metadata", "metadata.short-description")
+//     are rejected, whereas duplicate unknown extension fields (e.g. "license",
+//     "metadata.version") are ignored and permitted.
 //   - "description" must be a non-empty scalar (not null, sequence, or map).
 //   - "name" must be a scalar or omitted/null/empty (falling back to the parent
 //     directory name), normalized to a single line of 1..64 runes.
@@ -227,7 +237,14 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 	}
 	mapping, ok := decodeSingleYAMLMapping(block)
 	if !ok {
-		return skillFrontmatter{}, false, false
+		retried, changed := quoteCodexFrontmatterUnquotedScalars(block)
+		if !changed {
+			return skillFrontmatter{}, false, false
+		}
+		mapping, ok = decodeSingleYAMLMapping(retried)
+		if !ok {
+			return skillFrontmatter{}, false, false
+		}
 	}
 
 	var (
@@ -240,7 +257,13 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 	)
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		keyNode := derefYAMLAlias(mapping.Content[i])
-		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+		// Reject empty/nil and compound keys (sequences/mappings) at the root
+		// level so invalid manifests fail just like Codex CLI's
+		// "expected field identifier" error instead of consuming the 256 cap.
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode {
+			return skillFrontmatter{}, false, false
+		}
+		if keyNode.Tag != "!!str" {
 			continue
 		}
 		valNode := derefYAMLAlias(mapping.Content[i+1])
@@ -304,6 +327,144 @@ func parseCodexSkillFrontmatter(raw []byte, fallbackDirName string) (meta skillF
 	}, nameFromDir, true
 }
 
+// quoteCodexFrontmatterUnquotedScalars performs a single bounded double-quoting
+// retry when strict YAML decoding fails due to unquoted single-line scalar
+// syntax accepted by Codex CLI (such as unquoted ": " or ":\t", or leading
+// "@", "`", "[", "{" values that do not already parse as valid YAML). Callers
+// still run full structural validation afterward so invalid metadata, compound
+// keys, duplicate known fields, and control characters remain rejected.
+func quoteCodexFrontmatterUnquotedScalars(block string) (string, bool) {
+	lines := strings.Split(block, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indentLen := 0
+		for indentLen < len(line) && line[indentLen] == ' ' {
+			indentLen++
+		}
+		rest := line[indentLen:]
+		if rest == "" || strings.ContainsAny(rest[:1], "-?[{}\"'") {
+			continue
+		}
+		colonIdx := -1
+		for j := 0; j < len(rest); j++ {
+			if rest[j] == ':' && (j+1 == len(rest) || rest[j+1] == ' ' || rest[j+1] == '\t') {
+				colonIdx = j
+				break
+			}
+		}
+		if colonIdx <= 0 {
+			continue
+		}
+		key := rest[:colonIdx]
+		if strings.ContainsAny(key, "[]{}\"',") {
+			continue
+		}
+		rawVal := strings.TrimLeft(rest[colonIdx+1:], " \t")
+		if rawVal == "" || hasDisallowedYAMLControlChar(rawVal) {
+			continue
+		}
+		val := stripInlineYAMLComment(rawVal)
+		if val == "" {
+			continue
+		}
+		switch val[0] {
+		case '"', '\'', '|', '>':
+			continue
+		}
+		hasInlineColon := strings.Contains(val, ": ") || strings.Contains(val, ":\t")
+		startsWithUnsafeScalar := val[0] == '@' || val[0] == '`' || val[0] == '[' || val[0] == '{'
+		if !hasInlineColon && (!startsWithUnsafeScalar || isValidSingleLineYAMLMapping(key, rawVal)) {
+			continue
+		}
+		lines[i] = line[:indentLen] + key + ": " + quoteYAMLDoubleString(val)
+		changed = true
+	}
+	if !changed {
+		return "", false
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+func isValidSingleLineYAMLMapping(key, rawVal string) bool {
+	_, ok := decodeSingleYAMLMapping(key + ": " + rawVal)
+	return ok
+}
+
+func stripInlineYAMLComment(raw string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(raw) && raw[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' {
+				return strings.TrimRight(raw[:i], " \t")
+			}
+		}
+	}
+	return strings.TrimRight(raw, " \t")
+}
+
+func hasDisallowedYAMLControlChar(s string) bool {
+	for _, r := range s {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func quoteYAMLDoubleString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func decodeSingleYAMLMapping(block string) (*yaml.Node, bool) {
 	dec := yaml.NewDecoder(strings.NewReader(block))
 	var doc yaml.Node
@@ -351,6 +512,11 @@ func codexOptionalScalarFieldValue(node *yaml.Node) (string, bool) {
 	return node.Value, true
 }
 
+// validCodexSkillMetadataNode validates the optional frontmatter "metadata"
+// mapping using Codex CLI 0.179.0's struct rules: empty/nil and compound keys
+// (sequences/mappings) are rejected, duplicate known "short-description" keys
+// are rejected, while unknown extension metadata keys (including duplicates)
+// are ignored.
 func validCodexSkillMetadataNode(node *yaml.Node) bool {
 	if node == nil {
 		return false
@@ -367,7 +533,10 @@ func validCodexSkillMetadataNode(node *yaml.Node) bool {
 	seenShortDesc := false
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := derefYAMLAlias(node.Content[i])
-		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode {
+			return false
+		}
+		if keyNode.Tag != "!!str" {
 			continue
 		}
 		if keyNode.Value != "short-description" {
@@ -941,7 +1110,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, parseSkillFrontmatterName(insp.raw), nativeEntryManifest)
 			return
 		}
-		enabled, explicitlyEnabled := resolveCodexSkillEnabled(rules, canonicalManifest, graphDir, insp.info, dirInfo, meta.Name, root.source)
+		// Defer resolveCodexSkillEnabled until all directory walks complete so
+		// exact on-disk paths and directory-fallback names are finalized before
+		// computing Enabled / explicitlyEnabled (P1-2).
 		content := sha256.Sum256(insp.raw)
 		contentHex := hex.EncodeToString(content[:])
 		nativeDiscoverable := root.isNativeRoot ||
@@ -957,11 +1128,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 				Description: meta.Description,
 				Path:        canonicalManifest,
 				Source:      root.source,
-				Enabled:     enabled,
 				contentSHA:  contentHex,
 			},
 			sourcePriority:     root.sourcePriority,
-			explicitlyEnabled:  explicitlyEnabled,
 			nativeDiscoverable: nativeDiscoverable,
 			directOnDisk:       isDirect,
 			nameFromDir:        nameFromDir,
@@ -1274,12 +1443,26 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		}
 	}
 
+	// Evaluate enable/disable rules once for every discovered Skill AFTER all
+	// directory walks have upgraded paths and directory-fallback names to exact
+	// on-disk casing and user path rules have been unified (P1-2).
 	var (
 		enabledEntries  []*codexDiscoveredSkill
 		disabledEntries []*codexDiscoveredSkill
 	)
 	for _, rec := range allDiscovered {
-		if rec.skill.Enabled {
+		enabled, explicitlyEnabled := resolveCodexSkillEnabled(
+			rules,
+			rec.skill.Path,
+			filepath.Dir(rec.skill.Path),
+			rec.manifestInfo,
+			rec.dirInfo,
+			rec.skill.Name,
+			rec.skill.Source,
+		)
+		rec.skill.Enabled = enabled
+		rec.explicitlyEnabled = explicitlyEnabled
+		if enabled {
 			enabledEntries = append(enabledEntries, rec)
 		} else {
 			disabledEntries = append(disabledEntries, rec)

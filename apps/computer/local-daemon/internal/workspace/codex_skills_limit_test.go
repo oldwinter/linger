@@ -4450,6 +4450,55 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			wantName:    "long-desc",
 			wantDesc:    strings.Repeat("d", 1024),
 		},
+		{
+			name:        "unquoted_description_with_inline_colon",
+			raw:         []byte("---\nname: colon-desc\ndescription: Use this skill for: a, b or c\n---\n"),
+			fallbackDir: "colon-desc",
+			wantName:    "colon-desc",
+			wantDesc:    "Use this skill for: a, b or c",
+		},
+		{
+			name:        "unquoted_description_with_leading_at",
+			raw:         []byte("---\nname: at-desc\ndescription: @agent example\n---\n"),
+			fallbackDir: "at-desc",
+			wantName:    "at-desc",
+			wantDesc:    "@agent example",
+		},
+		{
+			name:        "unquoted_description_with_backtick_and_brackets",
+			raw:         []byte("---\nname: bt-desc\ndescription: `code` and [tag]: ok\n---\n"),
+			fallbackDir: "bt-desc",
+			wantName:    "bt-desc",
+			wantDesc:    "`code` and [tag]: ok",
+		},
+		{
+			name:        "unquoted_description_with_colon_and_comment",
+			raw:         []byte("---\nname: colon-comment\ndescription: Use for: C# and F# # trailing comment\n---\n"),
+			fallbackDir: "colon-comment",
+			wantName:    "colon-comment",
+			wantDesc:    "Use for: C# and F#",
+		},
+		{
+			name:        "unquoted_description_with_colon_and_backslash",
+			raw:         []byte("---\nname: colon-bs\ndescription: Use for: C:\\path\\\n---\n"),
+			fallbackDir: "colon-bs",
+			wantName:    "colon-bs",
+			wantDesc:    `Use for: C:\path\`,
+		},
+		{
+			name:        "duplicate_unknown_extension_keys_allowed_like_codex_cli",
+			raw:         []byte("---\nname: dup-ext\ndescription: ok\nlicense: MIT\nlicense: Apache-2.0\nmetadata:\n  version: \"1\"\n  version: \"2\"\n---\n"),
+			fallbackDir: "dup-ext",
+			wantName:    "dup-ext",
+			wantDesc:    "ok",
+		},
+		{
+			name:        "scalar_unknown_keys_allowed_like_codex_cli",
+			raw:         []byte("---\nname: scalar-keys\ndescription: ok\n123: numeric\ntrue: boolean\nnull: unit\nmetadata:\n  456: numeric\n---\n"),
+			fallbackDir: "scalar-keys",
+			wantName:    "scalar-keys",
+			wantDesc:    "ok",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -4589,6 +4638,71 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			name:        "control_char_in_frontmatter",
 			raw:         []byte("---\nname: ctrl\ndescription: ok\x07bell\n---\n"),
 			fallbackDir: "ctrl",
+		},
+		{
+			name:        "root_sequence_compound_key",
+			raw:         []byte("---\nname: root-seq-key\ndescription: ok\n[one, two]: legacy\n---\n"),
+			fallbackDir: "root-seq-key",
+		},
+		{
+			name:        "root_mapping_compound_key",
+			raw:         []byte("---\nname: root-map-key\ndescription: ok\n{a: b}: legacy\n---\n"),
+			fallbackDir: "root-map-key",
+		},
+		{
+			name:        "root_alias_sequence_compound_key",
+			raw:         []byte("---\nname: root-alias-key\ndescription: ok\nref: &seq [one, two]\n*seq: legacy\n---\n"),
+			fallbackDir: "root-alias-key",
+		},
+		{
+			name:        "metadata_sequence_compound_key",
+			raw:         []byte("---\nname: meta-seq-key\ndescription: ok\nmetadata:\n  [one, two]: legacy\n---\n"),
+			fallbackDir: "meta-seq-key",
+		},
+		{
+			name:        "metadata_mapping_compound_key",
+			raw:         []byte("---\nname: meta-map-key\ndescription: ok\nmetadata:\n  {a: b}: legacy\n---\n"),
+			fallbackDir: "meta-map-key",
+		},
+		{
+			name:        "unquoted_colon_with_bad_metadata_still_rejected",
+			raw:         []byte("---\nname: colon-bad-meta\ndescription: Use for: a, b\nmetadata: old-format\n---\n"),
+			fallbackDir: "colon-bad-meta",
+		},
+		{
+			name:        "unquoted_at_with_bad_metadata_still_rejected",
+			raw:         []byte("---\nname: at-bad-meta\ndescription: @agent example\nmetadata: old-format\n---\n"),
+			fallbackDir: "at-bad-meta",
+		},
+		{
+			name:        "unquoted_colon_does_not_mask_sequence_name",
+			raw:         []byte("---\nname: [a, b]\ndescription: Use for: a, b\n---\n"),
+			fallbackDir: "seq-name-colon",
+		},
+		{
+			name:        "unquoted_colon_with_compound_key_still_rejected",
+			raw:         []byte("---\nname: colon-compound\ndescription: Use for: a\n[one, two]: legacy\n---\n"),
+			fallbackDir: "colon-compound",
+		},
+		{
+			name:        "unquoted_colon_with_control_char_still_rejected",
+			raw:         []byte("---\nname: colon-ctrl\ndescription: Use for: a\x07b\n---\n"),
+			fallbackDir: "colon-ctrl",
+		},
+		{
+			name:        "unquoted_percent_rejected_like_codex_cli",
+			raw:         []byte("---\nname: percent\ndescription: %percent example\n---\n"),
+			fallbackDir: "percent",
+		},
+		{
+			name:        "unquoted_star_rejected_like_codex_cli",
+			raw:         []byte("---\nname: star\ndescription: *star example\n---\n"),
+			fallbackDir: "star",
+		},
+		{
+			name:        "unclosed_double_quote_not_requoted",
+			raw:         []byte("---\nname: unclosed\ndescription: \"broken: unclosed\n---\n"),
+			fallbackDir: "unclosed",
 		},
 	}
 
@@ -4877,4 +4991,429 @@ func TestCodexSkillStrictFrontmatterPreventsInvalidDisplacementAndAllowsInlineDa
 			t.Fatalf("DiscoverClaudeSkills(inline ---) = %+v, want single inline-dash skill", skills)
 		}
 	})
+}
+
+// Round 10 P1-1, P1-2, P2-1, P2-2: End-to-end and real Codex CLI 0.179.0
+// regression tests for compound-key rejection, post-normalization rule
+// evaluation for omitted-name directory case aliases, unquoted scalar syntax
+// retry, and duplicate-key alignment.
+func TestCodexSkillRound10CompoundKeysFallbackNameAndUnquotedScalars(t *testing.T) {
+	t.Parallel()
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	// P1-1: Root and metadata compound keys ([one, two]: legacy, {a: b}: c)
+	// must be rejected before the 256 cap in both custom CODEX_HOME and .agents
+	// across 0 -> 1 -> 256 -> 0 leading aaa-* entries.
+	compoundKinds := []struct {
+		name    string
+		content func(skillName string, idx int) []byte
+	}{
+		{
+			name: "root_compound_keys",
+			content: func(skillName string, idx int) []byte {
+				if idx%2 == 0 {
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: Root map key\n{a: b}: legacy\n---\nBody\n", skillName))
+				}
+				return []byte(fmt.Sprintf("---\nname: %s\ndescription: Root seq key\n[one, two]: legacy\n---\nBody\n", skillName))
+			},
+		},
+		{
+			name: "metadata_compound_keys",
+			content: func(skillName string, idx int) []byte {
+				if idx%2 == 0 {
+					return []byte(fmt.Sprintf("---\nname: %s\ndescription: Meta map key\nmetadata:\n  {a: b}: legacy\n---\nBody\n", skillName))
+				}
+				return []byte(fmt.Sprintf("---\nname: %s\ndescription: Meta seq key\nmetadata:\n  [one, two]: legacy\n---\nBody\n", skillName))
+			},
+		},
+	}
+
+	for _, kind := range compoundKinds {
+		for _, src := range sources {
+			t.Run("P1_1/"+kind.name+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(skillsRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				for i := 1; i <= 256; i++ {
+					name := fmt.Sprintf("valid-%03d", i)
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid skill")
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				writeCompound := func(idx int) {
+					t.Helper()
+					name := fmt.Sprintf("aaa-%03d", idx)
+					dir := filepath.Join(skillsRoot, name)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), kind.content(name, idx), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				verifyAll256Valid := func(stage string) CodexProjection {
+					t.Helper()
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+					}
+					if len(discovered) != 256 {
+						t.Fatalf("stage %s DiscoverCodexSkills len = %d, want 256", stage, len(discovered))
+					}
+					for _, sk := range discovered {
+						if !strings.HasPrefix(sk.Name, "valid-") {
+							t.Fatalf("stage %s compound-key manifest entered catalog: %+v", stage, sk)
+						}
+					}
+					proj, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+					if err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+					}
+					sum := inspectProjectedCodexSkills(t, target)
+					if sum.LinkCount != 256 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 256", stage, sum.LinkCount)
+					}
+					rules := decodeProjectedSkillConfigs(t, target)
+					for _, r := range rules {
+						if strings.Contains(r.Path, "valid-") || strings.Contains(r.Name, "valid-") {
+							t.Fatalf("stage %s valid skill was displaced into disable rules: %+v", stage, r)
+						}
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						enabledNames := make(map[string]bool, 256)
+						for _, s := range cliSkills {
+							if s.Enabled {
+								if !strings.HasPrefix(s.Name, "valid-") {
+									t.Fatalf("stage %s real Codex CLI enabled unexpected skill: %+v", stage, s)
+								}
+								enabledNames[s.Name] = true
+							}
+						}
+						if len(enabledNames) != 256 {
+							t.Fatalf("stage %s real Codex CLI enabled = %d, want 256", stage, len(enabledNames))
+						}
+					}
+					return proj
+				}
+
+				projBaseline := verifyAll256Valid("0_compound")
+				writeCompound(1)
+				verifyAll256Valid("1_compound")
+				for i := 2; i <= 256; i++ {
+					writeCompound(i)
+				}
+				verifyAll256Valid("256_compound")
+				for i := 1; i <= 256; i++ {
+					if err := os.RemoveAll(filepath.Join(skillsRoot, fmt.Sprintf("aaa-%03d", i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				projRecovered := verifyAll256Valid("0_recovered")
+				if projRecovered.SkillDigest != projBaseline.SkillDigest {
+					t.Fatalf("recovered SkillDigest = %q, want baseline %q", projRecovered.SkillDigest, projBaseline.SkillDigest)
+				}
+			})
+		}
+	}
+
+	// P1-2: Omitted-name skill DirCase/SKILL.md disabled by codex:DirCase or
+	// user:DirCase must stay disabled across no-alias -> AAA->DirCase ->
+	// AAA->dircase -> remove-alias on case-insensitive volumes because
+	// resolveCodexSkillEnabled runs after exact on-disk name normalization.
+	for _, src := range sources {
+		t.Run("P1_2/omitted_name_dir_case_alias_disable/"+src.name, func(t *testing.T) {
+			t.Parallel()
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX relative symlink case-alias fixture")
+			}
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			ruleName := "codex:DirCase"
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+				ruleName = "user:DirCase"
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dirCase := filepath.Join(skillsRoot, "DirCase")
+			if err := os.MkdirAll(dirCase, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			infoUpper, errUpper := os.Stat(dirCase)
+			infoLower, errLower := os.Stat(filepath.Join(skillsRoot, "dircase"))
+			if errUpper != nil || errLower != nil || !os.SameFile(infoUpper, infoLower) {
+				t.Skip("filesystem is case-sensitive (DirCase != dircase)")
+			}
+			if err := os.WriteFile(filepath.Join(dirCase, "SKILL.md"), []byte("---\ndescription: Omitted name DirCase skill\n---\nBody\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := fmt.Sprintf("[[skills.config]]\nname = %q\nenabled = false\n", ruleName)
+			if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			aliasPath := filepath.Join(skillsRoot, "AAA")
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+			verifyDisabled := func(stage string) {
+				t.Helper()
+				discovered, err := DiscoverCodexSkills(shared, user)
+				if err != nil {
+					t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+				}
+				if len(discovered) != 1 || discovered[0].Name != "DirCase" || discovered[0].Enabled {
+					t.Fatalf("stage %s DiscoverCodexSkills = %+v, want single disabled DirCase", stage, discovered)
+				}
+				if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+					t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+				}
+				if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+					t.Fatalf("stage %s projected LinkCount = %d, want 0", stage, sum.LinkCount)
+				}
+				if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+					enabled := 0
+					for _, s := range cliSkills {
+						if s.Enabled {
+							enabled++
+						}
+					}
+					if enabled != 0 {
+						t.Fatalf("stage %s real Codex CLI leaked DirCase as enabled: %+v", stage, cliSkills)
+					}
+				}
+			}
+
+			// State 1: no alias.
+			verifyDisabled("no_alias")
+
+			// State 2: AAA -> DirCase.
+			if err := os.Symlink("DirCase", aliasPath); err != nil {
+				t.Fatal(err)
+			}
+			verifyDisabled("alias_DirCase")
+
+			// State 3: AAA -> dircase (case-variant symlink visited before DirCase).
+			if err := os.Remove(aliasPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("dircase", aliasPath); err != nil {
+				t.Fatal(err)
+			}
+			verifyDisabled("alias_dircase")
+
+			// State 4: remove alias.
+			if err := os.Remove(aliasPath); err != nil {
+				t.Fatal(err)
+			}
+			verifyDisabled("alias_removed")
+		})
+	}
+
+	// P2-1: Unquoted single-line description containing ": " or leading "@"
+	// must stay enabled (1 -> 1 and 256 -> 256, 0 disable rules) across both
+	// custom CODEX_HOME and .agents sources in real Codex CLI 0.179.0.
+	unquotedCases := []struct {
+		name      string
+		skillName string
+		wantDesc  string
+		manifest  []byte
+	}{
+		{
+			name:      "unquoted_inline_colon",
+			skillName: "unquoted-colon",
+			wantDesc:  "Use this skill for: a, b or c",
+			manifest:  []byte("---\nname: unquoted-colon\ndescription: Use this skill for: a, b or c\n---\nBody\n"),
+		},
+		{
+			name:      "unquoted_leading_at",
+			skillName: "unquoted-at",
+			wantDesc:  "@agent example",
+			manifest:  []byte("---\nname: unquoted-at\ndescription: @agent example\n---\nBody\n"),
+		},
+	}
+
+	for _, uc := range unquotedCases {
+		for _, src := range sources {
+			for _, totalCount := range []int{1, 256} {
+				t.Run(fmt.Sprintf("P2_1/%s/%s/total_%d", uc.name, src.name, totalCount), func(t *testing.T) {
+					t.Parallel()
+
+					user := t.TempDir()
+					shared := filepath.Join(user, "custom-codex")
+					target := filepath.Join(user, "context")
+					skillsRoot := filepath.Join(shared, "skills")
+					if src.useAgentsRoot {
+						skillsRoot = filepath.Join(user, ".agents", "skills")
+					}
+					if err := os.MkdirAll(shared, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					skillDir := filepath.Join(skillsRoot, uc.skillName)
+					if err := os.MkdirAll(skillDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), uc.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					for i := 1; i < totalCount; i++ {
+						name := fmt.Sprintf("valid-%03d", i)
+						writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion skill")
+					}
+
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("DiscoverCodexSkills failed: %v", err)
+					}
+					if len(discovered) != totalCount {
+						t.Fatalf("DiscoverCodexSkills len = %d, want %d", len(discovered), totalCount)
+					}
+					found := false
+					for _, sk := range discovered {
+						if sk.Name == uc.skillName {
+							found = true
+							if sk.Description != uc.wantDesc || !sk.Enabled {
+								t.Fatalf("%s discovered = %+v, want desc %q enabled=true", uc.skillName, sk, uc.wantDesc)
+							}
+						}
+					}
+					if !found {
+						t.Fatalf("DiscoverCodexSkills missed %s", uc.skillName)
+					}
+
+					opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("PrepareCodexHome failed: %v", err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != totalCount {
+						t.Fatalf("projected LinkCount = %d, want %d", sum.LinkCount, totalCount)
+					}
+					if rules := decodeProjectedSkillConfigs(t, target); len(rules) != 0 {
+						t.Fatalf("%s unexpectedly generated disable rules: %+v", uc.skillName, rules)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						enabled := 0
+						targetEnabled := false
+						for _, s := range cliSkills {
+							if s.Enabled {
+								enabled++
+								if s.Name == uc.skillName {
+									targetEnabled = true
+								}
+							}
+						}
+						if !targetEnabled || enabled != totalCount {
+							t.Fatalf("real Codex CLI targetEnabled=%v enabled=%d, want true/%d", targetEnabled, enabled, totalCount)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// P2-2: Duplicate-key alignment with real Codex CLI 0.179.0: duplicate
+	// unknown extension keys (license, metadata.version) stay enabled, while
+	// duplicate known keys (name, description, metadata, metadata.short-description)
+	// are rejected and excluded from the catalog.
+	for _, src := range sources {
+		t.Run("P2_2/duplicate_keys_alignment/"+src.name, func(t *testing.T) {
+			t.Parallel()
+
+			user := t.TempDir()
+			shared := filepath.Join(user, "custom-codex")
+			target := filepath.Join(user, "context")
+			skillsRoot := filepath.Join(shared, "skills")
+			if src.useAgentsRoot {
+				skillsRoot = filepath.Join(user, ".agents", "skills")
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			// Valid skill with duplicate unknown extension keys.
+			extDir := filepath.Join(skillsRoot, "dup-ext-ok")
+			if err := os.MkdirAll(extDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			extManifest := []byte("---\nname: dup-ext-ok\ndescription: Duplicate unknown keys\nlicense: MIT\nlicense: Apache-2.0\nmetadata:\n  version: \"1\"\n  version: \"2\"\n---\nBody\n")
+			if err := os.WriteFile(filepath.Join(extDir, "SKILL.md"), extManifest, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Invalid skills with duplicate known keys.
+			badDupKnown := map[string][]byte{
+				"dup-name":  []byte("---\nname: a\nname: b\ndescription: ok\n---\n"),
+				"dup-desc":  []byte("---\nname: dup-desc\ndescription: a\ndescription: b\n---\n"),
+				"dup-meta":  []byte("---\nname: dup-meta\ndescription: ok\nmetadata: {}\nmetadata: {}\n---\n"),
+				"dup-short": []byte("---\nname: dup-short\ndescription: ok\nmetadata:\n  short-description: a\n  short-description: b\n---\n"),
+			}
+			for dirName, content := range badDupKnown {
+				dir := filepath.Join(skillsRoot, dirName)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			discovered, err := DiscoverCodexSkills(shared, user)
+			if err != nil {
+				t.Fatalf("DiscoverCodexSkills failed: %v", err)
+			}
+			if len(discovered) != 1 || discovered[0].Name != "dup-ext-ok" || !discovered[0].Enabled {
+				t.Fatalf("DiscoverCodexSkills = %+v, want only enabled dup-ext-ok", discovered)
+			}
+			opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+			if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+				t.Fatalf("PrepareCodexHome failed: %v", err)
+			}
+			if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 1 {
+				t.Fatalf("projected LinkCount = %d, want 1", sum.LinkCount)
+			}
+			for _, r := range decodeProjectedSkillConfigs(t, target) {
+				if strings.Contains(r.Path, "dup-ext-ok") || strings.Contains(r.Name, "dup-ext-ok") {
+					t.Fatalf("dup-ext-ok was wrongly written to disable rules: %+v", r)
+				}
+			}
+			if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+				enabled := 0
+				extEnabled := false
+				for _, s := range cliSkills {
+					if s.Enabled {
+						enabled++
+						if s.Name == "dup-ext-ok" {
+							extEnabled = true
+						}
+					}
+				}
+				if !extEnabled || enabled != 1 {
+					t.Fatalf("real Codex CLI extEnabled=%v enabled=%d, want true/1", extEnabled, enabled)
+				}
+			}
+		})
+	}
 }
