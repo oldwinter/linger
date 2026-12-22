@@ -571,7 +571,11 @@ type OMLXBackend struct {
 	// asyncLoads tracks accepted HTTP 202 load operations per wire model
 	// ID until the backend confirms a terminal state (loaded, gone, or
 	// tracked timeout). Ownership outlives the LoadModel caller's context.
-	asyncLoads   map[string]*omlxAsyncLoadOp
+	asyncLoads map[string]*omlxAsyncLoadOp
+	// lastAsyncOps retains the most recently settled async operation per
+	// wire model so corrective drain can bind to the ORIGINAL load's
+	// (generation, exited) even after the tracker settles and unregisters.
+	lastAsyncOps map[string]*omlxAsyncLoadOp
 	startEnv     map[string]string
 	lastLoaded   []wire.LocalModel
 	lastCrashIDs []string
@@ -1163,6 +1167,29 @@ func (b *OMLXBackend) ProcessGenerationAndExited() (uint64, chan struct{}) {
 	return b.processGeneration, b.exited
 }
 
+// AsyncLoadBinding returns the (generation, exited) captured by the
+// model's pending or most recently settled async load operation.
+func (b *OMLXBackend) AsyncLoadBinding(modelID string) (uint64, chan struct{}, bool) {
+	if b == nil {
+		return 0, nil, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if op := b.lookupAsyncLoadLocked(modelID); op != nil {
+		return op.gen, op.exited, true
+	}
+	wireID := normalizeOMLXWireModelID(modelID)
+	if op, ok := b.lastAsyncOps[wireID]; ok {
+		return op.gen, op.exited, true
+	}
+	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
+		if op, ok2 := b.lastAsyncOps[normalizeOMLXWireModelID(served)]; ok2 {
+			return op.gen, op.exited, true
+		}
+	}
+	return 0, nil, false
+}
+
 // PendingAsyncLoad reports whether an async load operation is currently
 // admitted/accepted for modelID.
 func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
@@ -1180,6 +1207,10 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 		if cur, ok := b.asyncLoads[wireID]; ok && cur == op {
 			delete(b.asyncLoads, wireID)
 		}
+		if b.lastAsyncOps == nil {
+			b.lastAsyncOps = make(map[string]*omlxAsyncLoadOp)
+		}
+		b.lastAsyncOps[wireID] = op
 		b.mu.Unlock()
 		close(op.done)
 	}()
@@ -1383,6 +1414,18 @@ func (b *OMLXBackend) cancellationCause(expectGen uint64) error {
 		return errOMLXGenerationChanged
 	}
 	return nil
+}
+
+func exitedClosed(exited chan struct{}) bool {
+	if exited == nil {
+		return false
+	}
+	select {
+	case <-exited:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *OMLXBackend) clearManagedFailureLocked() {
@@ -1672,6 +1715,21 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	expectGen := b.processGeneration
 	exitedAtEntry := b.exited
 	b.mu.Unlock()
+	return b.unloadModelForGeneration(ctx, modelID, expectGen, exitedAtEntry)
+}
+
+// UnloadModelForGeneration is UnloadModel bound to the caller's captured
+// original process generation and child exit channel: if that process has
+// exited or been replaced, it fails with typed cancellation instead of
+// POSTing an unload against the replacement process.
+func (b *OMLXBackend) UnloadModelForGeneration(ctx context.Context, modelID string, expectGen uint64, expectExited chan struct{}) error {
+	return b.unloadModelForGeneration(ctx, modelID, expectGen, expectExited)
+}
+
+func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID string, expectGen uint64, exitedAtEntry chan struct{}) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return errors.New("omlx unload requires a model ID")
@@ -1680,6 +1738,15 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	// unload must not race its queued completion.
 	if err := b.WaitModelLoadSettled(ctx, modelID); err != nil {
 		return err
+	}
+	if cause := b.cancellationCause(expectGen); cause != nil {
+		return cause
+	}
+	if exitedClosed(exitedAtEntry) {
+		if cause := b.cancellationCause(expectGen); cause != nil {
+			return cause
+		}
+		return errOMLXGenerationChanged
 	}
 	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
 	if validatedLoopbackURL(endpoint) == "" {
@@ -1758,9 +1825,17 @@ func (b *OMLXBackend) waitModelLoadedState(
 	defer cancel()
 	wireID := normalizeOMLXWireModelID(servedID)
 	check := func() (done bool, supported bool) {
-		entries, _, ok, _ := b.fetchModelsStatus(waitCtx, "/v1/models/status")
-		if !ok {
-			entries, _, ok, _ = b.fetchModelsStatus(waitCtx, "/admin/api/models")
+		entries, _, ok, transportFailed := b.fetchModelsStatusTyped(waitCtx, "/v1/models/status")
+		if !ok && !transportFailed {
+			var ok2, transportFailed2 bool
+			entries, _, ok2, transportFailed2 = b.fetchModelsStatusTyped(waitCtx, "/admin/api/models")
+			ok, transportFailed = ok2, transportFailed2
+		}
+		if transportFailed {
+			// Transport failure (refused/EOF/cancelled) is NOT an
+			// unsupported endpoint: keep waiting (exited/deliberate
+			// checks in the loop terminate the wait correctly).
+			return false, true
 		}
 		if !ok {
 			return false, false
@@ -1782,6 +1857,9 @@ func (b *OMLXBackend) waitModelLoadedState(
 	if done, supported := check(); done || (!supported && allowUnsupported) {
 		if cause := b.cancellationCause(expectGen); cause != nil {
 			return cause
+		}
+		if exitedClosed(exited) {
+			return errors.New("omlx process exited while waiting for model state")
 		}
 		return nil
 	}
@@ -1814,6 +1892,9 @@ func (b *OMLXBackend) waitModelLoadedState(
 			if done, supported := check(); done || (!supported && allowUnsupported) {
 				if cause := b.cancellationCause(expectGen); cause != nil {
 					return cause
+				}
+				if exitedClosed(exited) {
+					return errors.New("omlx process exited while waiting for model state")
 				}
 				return nil
 			}
@@ -3017,13 +3098,21 @@ func (b *OMLXBackend) listCatalogModels(ctx context.Context) (entries []omlxCata
 }
 
 func (b *OMLXBackend) fetchModelsStatus(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, error) {
+	entries, poolUsed, ok, _ := b.fetchModelsStatusTyped(ctx, path)
+	return entries, poolUsed, ok, nil
+}
+
+// fetchModelsStatusTyped additionally reports transport failure (dial/EOF/
+// context errors) distinctly from genuine unsupported HTTP statuses: a
+// transport failure is never an "unsupported endpoint" signal.
+func (b *OMLXBackend) fetchModelsStatusTyped(ctx context.Context, path string) ([]omlxCatalogEntry, uint64, bool, bool) {
 	endpoint := b.baseURL + path
 	if validatedLoopbackURL(endpoint) == "" {
-		return nil, 0, false, errors.New("refusing non-loopback omlx models request")
+		return nil, 0, false, false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, 0, false, errors.New("build omlx models request")
+		return nil, 0, false, false
 	}
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
@@ -3031,31 +3120,31 @@ func (b *OMLXBackend) fetchModelsStatus(ctx context.Context, path string) ([]oml
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, 0, false, nil
+		return nil, 0, false, true
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed ||
 		resp.StatusCode == http.StatusNotImplemented || resp.StatusCode == http.StatusUnauthorized ||
 		resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, 0, false, nil
+		return nil, 0, false, false
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, 0, false, nil
+		return nil, 0, false, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
 	if err != nil {
-		return nil, 0, false, errors.New("read omlx models response")
+		return nil, 0, false, false
 	}
 	if len(body) > maxOMLXModelsBodyBytes {
-		return nil, 0, false, errors.New("omlx models response exceeded size cap")
+		return nil, 0, false, false
 	}
 	entries, poolUsed, ok := decodeOMLXModelsStatus(body)
 	if !ok {
-		return nil, 0, false, nil
+		return nil, 0, false, false
 	}
-	return entries, poolUsed, true, nil
+	return entries, poolUsed, true, false
 }
 
 func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry, error) {

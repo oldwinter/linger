@@ -1704,6 +1704,10 @@ type backendLoadOptions struct {
 	workerDone        chan struct{}
 	workerDoneClose   func()
 	workerReservation *loadReservation
+	// expectGen/expectExited carry the ORIGINAL load's process generation
+	// and child exit channel into corrective drain binding.
+	expectGen    uint64
+	expectExited chan struct{}
 }
 
 // crashAttemptOutcome carries a load attempt's structured terminal outcome
@@ -1898,8 +1902,15 @@ func (l *Library) runCrashAutoRestartAttempt(
 	retained := false
 	if backend, _ := l.backendForModelLoad(modelID); backend != nil {
 		if checker, ok := backend.(interface{ PendingAsyncLoad(string) bool }); ok && checker.PendingAsyncLoad(modelID) {
+			var handoffGen uint64
+			var handoffExited chan struct{}
+			if genBackend, ok := backend.(interface {
+				ProcessGenerationAndExited() (uint64, chan struct{})
+			}); ok {
+				handoffGen, handoffExited = genBackend.ProcessGenerationAndExited()
+			}
 			l.wg.Add(1)
-			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen)
+			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen, handoffGen, handoffExited)
 			retained = true
 			reservationTransferred = true
 		}
@@ -1917,7 +1928,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 // caller-context timeouts must not release ownership into a second POST).
 // On settlement it corrective-drains if the epoch was superseded, then
 // releases the reservation.
-func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, modelID string, pending *pendingCrashRestart, epoch, stopGen uint64) {
+func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, modelID string, pending *pendingCrashRestart, epoch, stopGen uint64, expectGen uint64, expectExited chan struct{}) {
 	defer l.wg.Done()
 	defer l.releaseLoadReservation(pending.reservation)
 	settler, ok := backend.(interface {
@@ -1942,7 +1953,7 @@ func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, mo
 	intentCurrent := st != nil && st.epoch == epoch && st.desiredLoaded
 	l.mu.Unlock()
 	if !intentCurrent {
-		l.drainFencedBackendLoad(backend, modelID, pending.reservation)
+		l.drainFencedBackendLoad(backend, modelID, pending.reservation, expectGen, expectExited)
 	}
 }
 
@@ -1982,6 +1993,11 @@ func (l *Library) executeCrashAutoRestartLoad(
 		if admission == crashAdmitStale {
 			return crashAttemptOutcome{code: CodeModelBusy, err: &LocalModelLoadError{Code: CodeModelBusy, ModelID: modelID}, deferUntilFresh: true, deferUncharge: true}
 		}
+		// Binding (gen, exited) is resolved inside the drain from the
+		// backend's async operation record — capturing it here, before
+		// LoadModel's ensure-restart, would bind to the dead process.
+		var expectGen uint64
+		var expectExited chan struct{}
 		refusal, answered := l.runBackendLoadActionWithOptions(
 			attemptCtx,
 			modelID,
@@ -1995,6 +2011,8 @@ func (l *Library) executeCrashAutoRestartLoad(
 				workerDone:        pending.workerDone,
 				workerDoneClose:   pending.closeWorkerDone,
 				workerReservation: pending.reservation,
+				expectGen:         expectGen,
+				expectExited:      expectExited,
 			},
 		)
 		// The worker goroutine owns the reservation through reconciliation:

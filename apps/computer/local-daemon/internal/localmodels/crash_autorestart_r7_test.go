@@ -79,7 +79,7 @@ func TestR7DrainRenewsOwnershipUntilFreshIdle(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		lib.drainFencedBackendLoad(owner, testModel, reservation)
+		lib.drainFencedBackendLoad(owner, testModel, reservation, 0, nil)
 	}()
 	select {
 	case <-done:

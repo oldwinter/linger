@@ -2813,6 +2813,18 @@ func (l *Library) runBackendLoadAction(
 	return l.runBackendLoadActionWithOptions(ctx, modelID, backend, engine, deadline, backendLoadOptions{})
 }
 
+// unloadBackendModelForGeneration POSTs an unload bound to the original
+// load's generation/exited when the backend supports it; otherwise it
+// falls back to the plain unload.
+func unloadBackendModelForGeneration(ctx context.Context, backend LoadableBackend, unloadable IdleUnloadableBackend, modelID string, expectGen uint64, expectExited chan struct{}) error {
+	if bound, ok := backend.(interface {
+		UnloadModelForGeneration(ctx context.Context, modelID string, expectGen uint64, expectExited chan struct{}) error
+	}); ok && expectGen != 0 {
+		return bound.UnloadModelForGeneration(ctx, modelID, expectGen, expectExited)
+	}
+	return unloadable.UnloadModel(ctx, modelID)
+}
+
 // drainFencedBackendLoad reconciles a fenced automatic backend load whose
 // worker returned after invalidation. A backend async load (HTTP 202) may
 // still be running server-side: poll snapshot state under an independent
@@ -2820,7 +2832,7 @@ func (l *Library) runBackendLoadAction(
 // unload if it landed loaded, and confirm idle. Corrective cleanup is
 // bound strictly to the owning reservation: if a newer owner holds the
 // model, this stale worker must never unload it.
-func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation) {
+func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited chan struct{}) {
 	unloadable, ok := backend.(IdleUnloadableBackend)
 	if !ok {
 		return
@@ -2833,16 +2845,27 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		defer l.mu.Unlock()
 		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
 	}
-	// Bind corrective cleanup to the ORIGINAL process generation and
-	// child exit channel: once that process is replaced or exits,
-	// corrective work for it ends immediately and never POSTs against
-	// the replacement process.
-	var expectGen uint64
-	var expectExited chan struct{}
-	if genBackend, ok := backend.(interface {
-		ProcessGenerationAndExited() (uint64, chan struct{})
-	}); ok {
-		expectGen, expectExited = genBackend.ProcessGenerationAndExited()
+	// Corrective cleanup stays bound to the ORIGINAL load's captured
+	// (generation, exited) carried in by the caller — never recaptured
+	// here, so a Stop()+Start() landing between handoff and drain polls
+	// ends cleanup instead of POSTing against the replacement. Callers
+	// that did not capture at handoff (goroutine fence path) resolve the
+	// binding from the backend's pending/last async operation record.
+	if expectGen == 0 {
+		if bindingBackend, ok := backend.(interface {
+			AsyncLoadBinding(modelID string) (uint64, chan struct{}, bool)
+		}); ok {
+			if gen, exited, found := bindingBackend.AsyncLoadBinding(modelID); found {
+				expectGen, expectExited = gen, exited
+			}
+		}
+	}
+	if expectGen == 0 {
+		if genBackend, ok := backend.(interface {
+			ProcessGenerationAndExited() (uint64, chan struct{})
+		}); ok {
+			expectGen, expectExited = genBackend.ProcessGenerationAndExited()
+		}
 	}
 	genStale := func() bool {
 		if expectGen == 0 {
@@ -2910,7 +2933,7 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			l.mu.Unlock()
 			if row != nil && row.State == "loaded" && owns() {
 				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = unloadable.UnloadModel(correctCtx, modelID)
+				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
 			}
 			return
@@ -2921,11 +2944,18 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			case "loading":
 				// Server-side async load still in flight: wait for terminal.
 			case "loaded":
-				if !owns() {
+				if !owns() || genStale() {
 					return
 				}
+				if expectExited != nil {
+					select {
+					case <-expectExited:
+						return
+					default:
+					}
+				}
 				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = unloadable.UnloadModel(correctCtx, modelID)
+				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
 				// Loop to confirm a FRESH idle row (carried loaded rows
 				// never confirm settlement).
@@ -3036,7 +3066,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 			allowed := opts.fenceLocked()
 			l.mu.Unlock()
 			if !allowed {
-				l.drainFencedBackendLoad(backend, modelID, opts.workerReservation)
+				l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, opts.expectGen, opts.expectExited)
 				fenced := crashRestartFencedRefusal
 				answer.give(&fenced)
 				return
