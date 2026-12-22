@@ -17,6 +17,7 @@ import {
 import { registerStorageManagerIpcHandlers } from "./desktop-ipc-storage-manager.js";
 import { registerUnifiedGatewayIpcHandlers } from "./desktop-ipc-unified-gateway.js";
 import { registerLocalModelsUxIpcHandlers } from "./desktop-ipc-local-models-ux.js";
+import { registerModelStorageIpcHandlers } from "./desktop-ipc-model-storage-lingerx.js";
 import type { AssistantWorkspacesBridge } from "./assistant-workspaces.js";
 import type { FileOrganizerBridge } from "./file-organizer.js";
 import type { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
@@ -259,6 +260,11 @@ export function registerLocalVaultsIpcHandlers(
     rejectForbiddenKeys,
     host.localModelsUx,
   );
+  const disposeModelStorage = registerModelStorageIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.localModelsUx,
+  );
   return () => {
     host.fileOrganizer?.close();
     disposeOpenKitchen();
@@ -267,6 +273,7 @@ export function registerLocalVaultsIpcHandlers(
     disposeAssistantWorkspaces();
     disposeUnifiedGateway();
     disposeLocalModelsUx();
+    disposeModelStorage();
   };
 }
 

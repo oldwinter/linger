@@ -24,7 +24,10 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "Static reference ~{value} tok/s. Actual speed is shown once measured on this machine.",
   fluencyEstimatedHintSimple:
     "Estimated from this computer's specs. Updates after your first run.",
+  fluencyEstimatedExpert: "{tier} · ~{value} tok/s est.",
+  fluencyEstimatedSimple: "{tier} · Estimated",
   fluencyMeasured: "Measured {value} tok/s",
+  fluencyMeasuredExpert: "{tier} · {value} tok/s measured",
   fluencyMeasuredHintSimple: "Measured from real replies on this computer.",
   fluencyMeasuredSimple: "{tier} · Measured",
   fluencyTierModerate: "Moderate",
@@ -77,6 +80,22 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   quantTierLight: "Light",
   quantTierNearLossless: "Near-lossless",
   quantTierUltraLight: "Ultra-light",
+  removeBusyNotice:
+    "This model is running or downloading. Stop it first, then remove it.",
+  removeDeletePermanently: "Delete permanently",
+  removeFailedGeneric: "Could not remove this model. Please try again.",
+  removeMovedToTrashToast:
+    "Moved to Trash. Restore it from your system Trash anytime before emptying it.",
+  removeMoveToTrash: "Move to Trash",
+  removePermanentCheckbox:
+    "Permanently delete to free {size} immediately (skip Trash)",
+  removePermanentDescription:
+    "Permanently deletes its files and frees {size} of disk right away. This cannot be undone.",
+  removePermanentlyDeletedToast: "Deleted permanently. Freed {size}.",
+  removeTrashDescription:
+    "Moves its {size} of files to your system Trash. You can restore them from Trash later.",
+  removeTrashUnavailableNotice:
+    "This drive cannot move files to Trash. Tick “Permanently delete” if you want to remove it permanently.",
   resetDefaultsAdvancedDescription:
     "Restore controllable local model tuning overrides to factory defaults and restart the local runtime cleanly.",
   resetDefaultsAdvancedTitle: "Parameter recovery",
@@ -102,5 +121,36 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   simpleQualityHeading: "Version quality",
   simpleVariantsColSpeed: "Experience",
   simpleVariantsHeading: "Available versions ({count})",
+  storageModelsBusyWarning:
+    "A model is running or downloading. Stop it first, then move the folder.",
+  storageModelsCancelMove: "Cancel move",
+  storageModelsCurrent: "Current folder",
+  storageModelsDesktopOnly:
+    "Folder picking runs in the LingerX Desktop app on this computer.",
+  storageModelsDescription:
+    "Models you download live in one folder. Move it to another drive to free up this one — if anything goes wrong, your models stay where they are.",
+  storageModelsDoneToast:
+    "Models folder moved. Everything is in the new location.",
+  storageModelsFailedToast:
+    "The move did not finish. Your models are still in the old folder.",
+  storageModelsInsufficientSpace:
+    "Not enough free space on that drive for your models.",
+  storageModelsInvalidTarget:
+    "That folder cannot be used. Pick an empty folder outside the current models folder.",
+  storageModelsManualLabel: "Folder path",
+  storageModelsManualPlaceholder: "Folder path on this computer",
+  storageModelsMoveButton: "Move models folder",
+  storageModelsPickHint:
+    "Pick a folder on another drive. An empty folder works best.",
+  storageModelsPickTitle: "Choose a new folder",
+  storageModelsPreviewCopy:
+    "Another drive — files are copied and checked first, then switched over.",
+  storageModelsPreviewSameDrive: "Same drive — moves almost instantly.",
+  storageModelsPreviewSize: "{size} in {count} files",
+  storageModelsProgress: "Moving models… {percent}%",
+  storageModelsShortcut: "Move models to another drive",
+  storageModelsSizeFree: "{size} of models · {free} free on that drive",
+  storageModelsStartMove: "Start move",
+  storageModelsTitle: "Local models folder",
   variantSelectAction: "Select",
 });

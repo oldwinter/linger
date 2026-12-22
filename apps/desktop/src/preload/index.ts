@@ -660,6 +660,16 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
     resetDefaults: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
+    getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
+    preflightRelocate: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),
+    relocateModels: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxRelocateModels, request),
+    cancelRelocateModels: () =>
+      ipcRenderer.invoke(IPC.localModelsUxCancelRelocate),
+    trashDeleteModel: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxTrashDeleteModel, request),
+    pickModelsDir: () => ipcRenderer.invoke(IPC.localModelsUxPickModelsDir),
   },
   gatewayMode: {
     getState: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.getState),

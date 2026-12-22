@@ -39,6 +39,7 @@ import {
   switchModelSource,
 } from "./model-source-queries";
 import { resolveByokDisplayLabel } from "./locmodel-ux-lingerx/byok-alias-helpers";
+import { ModelStorageRelocateShortcut } from "./locmodel-ux-lingerx/model-storage-relocate-panel";
 
 const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
 
@@ -632,6 +633,7 @@ export function ModelSourceTabs({
           {t(m.activeSourceSummary, { source: activeSummary })}
         </span>
       ) : null}
+      <ModelStorageRelocateShortcut />
     </div>
   );
 }

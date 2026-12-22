@@ -1,10 +1,12 @@
 import { Alert02Icon } from "@hugeicons/core-free-icons";
-import type { ReactNode } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { useContext, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { showToast } from "@/components/ui/toast-store";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -15,6 +17,12 @@ import {
   usedByAgentNames,
 } from "./local-model-agents";
 import { localModelsMessages as m } from "./local-models.messages";
+import {
+  getDesktopModelStorageApi,
+  hasDesktopModelStorageApi,
+  type DesktopModelStorageApi,
+} from "./locmodel-ux-lingerx/model-storage-client";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import type { LocalModelsView } from "./local-models-queries";
 import {
   formatGigabytes,
@@ -247,12 +255,19 @@ export function UnloadModelDialog({
   );
 }
 
+/**
+ * Removing a downloaded model defaults to the OS Trash so multi-GB files
+ * stay recoverable; only the explicit permanent-deletion checkbox deletes
+ * in place. When no Desktop storage bridge is present (plain browser),
+ * the dialog keeps the legacy gateway remove.
+ */
 export function RemoveModelDialog({
   assignableAgents = [],
   disabled,
   entry,
   onClose,
   onConfirm,
+  storageApi,
   view,
 }: {
   assignableAgents?: readonly AssignableLocalModelAgent[];
@@ -260,24 +275,82 @@ export function RemoveModelDialog({
   disabled: boolean;
   entry: ModelEntry;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: (permanent: boolean) => void;
+  /** Test override; undefined detects the Desktop bridge on window. */
+  storageApi?: DesktopModelStorageApi | null;
   view: LocalModelsView;
 }) {
   const t = useT();
+  const queryClient = useContext(QueryClientContext);
+  const [permanent, setPermanent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const api =
+    storageApi === undefined ? getDesktopModelStorageApi() : storageApi;
+  const canTrash = hasDesktopModelStorageApi(api ?? undefined);
   const names = usedByAgentNames(
     entry,
     assignableAgents,
     view.computer.computer_id,
   );
+  const size = formatGigabytes(entry.model.download_bytes, t);
+
+  const confirm = async () => {
+    if (!canTrash || !api?.trashDeleteModel) {
+      onConfirm(permanent);
+      return;
+    }
+    setBusy(true);
+    setErrorNotice(null);
+    try {
+      const res = await api.trashDeleteModel({
+        modelId: entry.model.id,
+        permanent,
+      });
+      if (res.ok) {
+        showToast({
+          message: permanent
+            ? t(ux.removePermanentlyDeletedToast, { size })
+            : t(ux.removeMovedToTrashToast),
+          tone: "success",
+        });
+        const computerId = view.computer.computer_id;
+        void queryClient?.invalidateQueries({
+          predicate: (query) => query.queryKey.includes(computerId),
+        });
+        onClose();
+        return;
+      }
+      setErrorNotice(
+        res.code === "TRASH_UNAVAILABLE"
+          ? t(ux.removeTrashUnavailableNotice)
+          : res.code === "MODEL_BUSY"
+            ? t(ux.removeBusyNotice)
+            : t(ux.removeFailedGeneric),
+      );
+    } catch {
+      setErrorNotice(t(ux.removeFailedGeneric));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <ModalDialog
-      description={withAgents(
-        t(m.removeDescription, {
-          size: formatGigabytes(entry.model.download_bytes, t),
-        }),
-        names,
-        t,
-      )}
+      description={
+        canTrash
+          ? withAgents(
+              t(
+                permanent
+                  ? ux.removePermanentDescription
+                  : ux.removeTrashDescription,
+                { size },
+              ),
+              names,
+              t,
+            )
+          : withAgents(t(m.removeDescription, { size }), names, t)
+      }
       footer={
         <>
           <Button onClick={onClose} size="compact">
@@ -285,12 +358,14 @@ export function RemoveModelDialog({
           </Button>
           <Button
             data-voice-risk="never"
-            disabled={disabled}
-            onClick={onConfirm}
+            disabled={disabled || busy}
+            onClick={() => void confirm()}
             size="compact"
             tone="danger"
           >
-            {t(commonMessages.remove)}
+            {canTrash
+              ? t(permanent ? ux.removeDeletePermanently : ux.removeMoveToTrash)
+              : t(commonMessages.remove)}
           </Button>
         </>
       }
@@ -301,7 +376,29 @@ export function RemoveModelDialog({
         names,
       )}
     >
-      {null}
+      {canTrash || errorNotice ? (
+        <div className="flex flex-col gap-3 px-5 py-3">
+          {canTrash ? (
+            <label className="flex cursor-pointer items-start gap-2.5 text-sm text-foreground">
+              <input
+                checked={permanent}
+                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                data-testid="remove-model-permanent"
+                disabled={busy}
+                onChange={(event) => {
+                  setPermanent(event.target.checked);
+                  setErrorNotice(null);
+                }}
+                type="checkbox"
+              />
+              <span>{t(ux.removePermanentCheckbox, { size })}</span>
+            </label>
+          ) : null}
+          {errorNotice ? (
+            <FormFeedback tone="danger">{errorNotice}</FormFeedback>
+          ) : null}
+        </div>
+      ) : null}
     </ModalDialog>
   );
 }

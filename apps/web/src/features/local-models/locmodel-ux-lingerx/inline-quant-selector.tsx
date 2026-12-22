@@ -11,7 +11,11 @@ import {
   formatGigabytes,
   type ModelEntry,
 } from "../local-models-rules";
-import { classifyModelFluency, type ModelFluencyTier } from "./fluency-rating";
+import {
+  classifyModelFluency,
+  formatCompactMeasuredSpeed,
+  type ModelFluencyTier,
+} from "./fluency-rating";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
   evaluateVariantFit,
@@ -102,6 +106,36 @@ function fluencyTierLabelFor(tier: ModelFluencyTier, t: Translate): string {
   }
 }
 
+/**
+ * Fluency with its source made explicit: measured speed shows the numeric
+ * `tok/s` ONLY in Expert Mode (Simple Mode stays qualitative but still says
+ * "Measured" vs "Estimated"); estimated speed never presents as measured.
+ */
+function fluencySuffixLabelFor(
+  fluency: NonNullable<ReturnType<typeof classifyModelFluency>>,
+  isSimpleMode: boolean,
+  t: Translate,
+): string {
+  const tier = fluencyTierLabelFor(fluency.tier, t);
+  if (fluency.kind === "measured" && fluency.measuredTokS !== undefined) {
+    return isSimpleMode
+      ? t(ux.fluencyMeasuredSimple, { tier })
+      : t(ux.fluencyMeasuredExpert, {
+          tier,
+          value: formatCompactMeasuredSpeed(fluency.measuredTokS),
+        });
+  }
+  if (fluency.kind === "estimated" && fluency.estimatedTokS !== undefined) {
+    return isSimpleMode
+      ? t(ux.fluencyEstimatedSimple, { tier })
+      : t(ux.fluencyEstimatedExpert, {
+          tier,
+          value: formatCompactMeasuredSpeed(fluency.estimatedTokS),
+        });
+  }
+  return tier;
+}
+
 function inlineQuantActiveStatusSuffix(
   variant: ModelEntry,
   t: Translate,
@@ -183,7 +217,7 @@ export function formatInlineQuantOptionLabel(
     ? classifyModelFluency(variant, options.view)
     : null;
   const fluencySuffix = fluency
-    ? ` · ${fluencyTierLabelFor(fluency.tier, t)}`
+    ? ` · ${fluencySuffixLabelFor(fluency, isSimpleMode, t)}`
     : "";
   const primary = isSimpleMode
     ? quantTierLabel(resolveQuantTier(vm), t)
@@ -257,6 +291,9 @@ export function InlineQuantSelector({
         )}
         disabled={disabled}
         onValueChange={onSelectVariant}
+        // 375px phones: option labels wrap onto a clean second line instead
+        // of being truncated mid-word by the shared truncate label style.
+        popupClassName="[&_.dropdown-option-label]:whitespace-normal [&_.dropdown-option-label]:overflow-visible [&_.dropdown-option-label]:break-words"
         value={selectedId}
         variant="subtle"
       >
