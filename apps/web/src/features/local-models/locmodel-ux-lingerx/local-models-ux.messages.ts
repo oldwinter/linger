@@ -17,6 +17,9 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   filterFitsVisionEmptyBody:
     "No vision models match the current hardware memory filter. Clear the filter to browse all vision models or choose a lighter version.",
   filterFitsVisionEmptyTitle: "No vision models currently fit available memory",
+  fitAutoMatchedBadge: "Auto-matched size",
+  fitAutoMatchedHint:
+    "Automatically switched to a lighter version that fits this computer right now.",
   fluencyEstimatedHint:
     "Static reference ~{value} tok/s. Actual speed is shown once measured on this machine.",
   fluencyEstimatedHintSimple:
@@ -38,6 +41,9 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   inlineQuantInstalledTag: "Installed",
   inlineQuantLoadedTag: "Loaded",
   inlineQuantRecommendedTag: "Rec",
+  inlineQuantStatusDownloading: "Downloading",
+  inlineQuantStatusFailed: "Needs retry",
+  inlineQuantStatusLoading: "Starting",
   logsAutoFollowActive: "Following live",
   logsAutoFollowPaused: "Scroll locked",
   logsCloseButton: "Close",

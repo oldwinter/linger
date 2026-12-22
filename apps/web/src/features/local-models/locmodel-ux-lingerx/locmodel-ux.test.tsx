@@ -27,9 +27,14 @@ import {
   localModelsQueryKey,
   type LocalModelsView,
 } from "../local-models-queries";
-import { buildModelGroups, modelEntries } from "../local-models-rules";
+import {
+  buildModelGroups,
+  modelEntries,
+  modelFitsCurrentMemory,
+} from "../local-models-rules";
 import {
   gb,
+  gpuPool,
   labView,
   localModel,
   modelView,
@@ -48,6 +53,7 @@ import {
   evaluateVariantFit,
   InlineQuantSelector,
   resolveQuantTier,
+  resolveRecommendedVariantId,
 } from "./inline-quant-selector";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
@@ -58,6 +64,7 @@ import {
   pruneSelectedVariantsByGroup,
   readPersistedFitsOnly,
   resolveActiveVariantEntry,
+  resolveActiveVariantResolution,
   writePersistedFitsOnly,
 } from "./model-library-filters";
 import {
@@ -553,7 +560,9 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       );
       const select = screen.getByLabelText("Choose version for Qwen3 14B");
       expect(select.textContent ?? "").toContain("Balanced");
-      expect(select.textContent ?? "").toContain("Fits");
+      // Round 7 (#1992 parity): the trigger label stays short; fit details
+      // live only inside the popup options asserted below.
+      expect(select.textContent ?? "").not.toContain("Fits");
       const simpleOptions = await openInlineQuantOptions(select);
       const simpleOptionsText = simpleOptions
         .map((option) => option.textContent ?? "")
@@ -624,6 +633,8 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         "filterFitsEmptyTitle",
         "filterFitsVisionEmptyBody",
         "filterFitsVisionEmptyTitle",
+        "fitAutoMatchedBadge",
+        "fitAutoMatchedHint",
         "fluencyEstimatedHintSimple",
         "fluencyMeasuredHintSimple",
         "fluencyMeasuredSimple",
@@ -637,6 +648,9 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         "inlineQuantFitExceeds",
         "inlineQuantFitFitsNow",
         "inlineQuantFitTight",
+        "inlineQuantStatusDownloading",
+        "inlineQuantStatusFailed",
+        "inlineQuantStatusLoading",
         "makeRoomVariantNoLongerFitsNotice",
         "makeRoomVariantNoLongerFitsToast",
         "quantTierBalanced",
@@ -2807,6 +2821,319 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(
         within(singleRendered.container).queryByRole("combobox"),
       ).toBeNull();
+    });
+  });
+
+  describe("Round 7 regressions: legacy loaded fit parity, single Rec with popup fluency/status, auto-matched badge", () => {
+    function qwen14Fixture() {
+      const tightDefault = modelView(
+        localModel({
+          best_for_tier: true,
+          download_bytes: gb(11.8),
+          estimated_tokens_per_second: 12,
+          fit: "gpu",
+          fits_now: false,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q6_K",
+          memory_bytes: gb(16.8),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q6_K",
+          state: "loading",
+          suitability_rank: 1,
+        }),
+      );
+      const fittingQ4 = modelView(
+        localModel({
+          download_bytes: gb(8.4),
+          estimated_tokens_per_second: 25,
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q4_K_M",
+          memory_bytes: gb(10.2),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          recommended: true,
+          state: "absent",
+          suitability_rank: 2,
+        }),
+      );
+      const fittingIq3 = modelView(
+        localModel({
+          download_bytes: gb(6.2),
+          estimated_tokens_per_second: 30,
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:IQ3_S",
+          memory_bytes: gb(7.5),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "IQ3_S",
+          state: "absent",
+          suitability_rank: 3,
+        }),
+      );
+      const view = labView({
+        models: [tightDefault, fittingQ4, fittingIq3],
+      });
+      const entries = modelEntries(view);
+      const byId = (id: string) =>
+        entries.find((entry) => entry.model.id === id)!;
+      return { byId, entries, view };
+    }
+
+    it("keeps an already-loaded legacy model (fits_now omitted) in Fits when current memory is short, and MEMORY_INSUFFICIENT legacy stays tight (P2-1)", () => {
+      // Coordinator repro fixture: 15.2 GiB footprint in a 19.2 GiB pool with
+      // 18 GiB used (12 GiB model holder + 6 GiB component) — raw memory
+      // fallback fails, but the model is already loaded.
+      const coder = modelView(
+        localModel({
+          download_bytes: gb(12),
+          fit: "gpu",
+          fits_now: undefined,
+          group_id: "coder-legacy",
+          id: "coder-legacy:Q4_K_M",
+          memory_bytes: gb(15.2),
+          name: "Qwen3 Coder 30B",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "loaded",
+        }),
+      );
+      const busyLegacy = modelView(
+        localModel({
+          availability: {
+            downloadable: true,
+            reason: {
+              code: "MEMORY_INSUFFICIENT",
+              have_bytes: gb(4),
+              need_bytes: gb(12),
+            },
+          },
+          download_bytes: gb(9),
+          fit: "gpu",
+          fits_now: undefined,
+          group_id: "busy-legacy",
+          id: "busy-legacy:Q4_K_M",
+          memory_bytes: gb(12),
+          name: "Busy Legacy",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "absent",
+        }),
+      );
+      const view = labView({
+        models: [coder, busyLegacy],
+        pools: [
+          gpuPool(1, 19.2, [
+            { gb: 12, id: "coder-legacy:Q4_K_M", name: "Qwen3 Coder 30B" },
+            { component: true, gb: 6, id: "os", name: "OS" },
+          ]),
+        ],
+      });
+      const entries = modelEntries(view);
+      const coderEntry = entries.find(
+        (entry) => entry.model.id === "coder-legacy:Q4_K_M",
+      )!;
+      const busyEntry = entries.find(
+        (entry) => entry.model.id === "busy-legacy:Q4_K_M",
+      )!;
+
+      // The raw memory fallback alone would call the loaded Coder "tight".
+      expect(modelFitsCurrentMemory(view, coderEntry.model)).toBe(false);
+      // #1992 parity restores it: already-loaded counts as fits_now.
+      expect(evaluateVariantFit(view, coderEntry)).toBe("fits_now");
+      expect(isEntryFitsComputer(coderEntry, view)).toBe(true);
+      expect(evaluateVariantFit(view, busyEntry)).toBe("tight");
+      expect(isEntryFitsComputer(busyEntry, view)).toBe(false);
+
+      const sections = buildModelGroups(entries);
+      const allGroups = [
+        ...sections.myModels,
+        ...sections.market,
+        ...sections.blocked,
+      ];
+      const fitsCount = allGroups.filter((group) =>
+        isGroupFitsComputer(group, view),
+      ).length;
+      expect(fitsCount).toBe(1);
+      const coderGroup = allGroups.find(
+        (group) => group.key === "group:coder-legacy",
+      )!;
+      expect(
+        filterGroupVariantsForFit(coderGroup, true, view).map(
+          (entry) => entry.model.id,
+        ),
+      ).toEqual(["coder-legacy:Q4_K_M"]);
+    });
+
+    it("marks at most one fitting variant Recommended and shows per-option fluency/status only inside the popup (P2-2)", async () => {
+      const { byId, entries, view } = qwen14Fixture();
+      const failedQ8Entry = {
+        ...modelView(
+          localModel({
+            download_bytes: gb(14),
+            error: { code: "ENGINE_START_FAILED", detail: "boom" },
+            estimated_tokens_per_second: 6,
+            fit: "gpu",
+            fits_now: false,
+            group_id: "qwen3-14b",
+            id: "qwen3-14b:Q8_0",
+            memory_bytes: gb(18),
+            name: "Qwen3 14B",
+            pool: "gpu:1",
+            quant: "Q8_0",
+            state: "failed",
+            suitability_rank: 4,
+          }),
+        ),
+        status: "failed" as const,
+      };
+      const variants = [
+        byId("qwen3-14b:Q6_K"),
+        byId("qwen3-14b:Q4_K_M"),
+        byId("qwen3-14b:IQ3_S"),
+        failedQ8Entry,
+      ];
+
+      // Fitting pool wins: tight Q6_K (rank 1 + best_for_tier) must NOT be Rec.
+      expect(resolveRecommendedVariantId(variants, view)).toBe(
+        "qwen3-14b:Q4_K_M",
+      );
+
+      render(
+        <InlineQuantSelector
+          modelName="Qwen3 14B"
+          onSelectVariant={() => {}}
+          selectedId="qwen3-14b:Q4_K_M"
+          variants={variants}
+          view={view}
+        />,
+      );
+      const select = screen.getByLabelText(
+        "Select quantization variant for Qwen3 14B",
+      );
+      // Trigger stays short: no fluency/status/Rec decorations leak onto it.
+      expect(select.textContent ?? "").toContain("Q4_K_M");
+      expect(select.textContent ?? "").not.toContain("Smooth");
+      expect(select.textContent ?? "").not.toContain("★");
+
+      const options = await openInlineQuantOptions(select);
+      expect(options).toHaveLength(4);
+      const textFor = (quant: string) =>
+        options.find((option) => (option.textContent ?? "").includes(quant))
+          ?.textContent ?? "";
+      const q6Text = textFor("Q6_K");
+      const q4Text = textFor("Q4_K_M");
+      const iq3Text = textFor("IQ3_S");
+      const q8Text = textFor("Q8_0");
+
+      // Exactly one Recommended marker, on the fitting Q4_K_M.
+      expect(q4Text).toContain("★ Rec");
+      expect(q6Text).not.toContain("★");
+      expect(iq3Text).not.toContain("★");
+      expect(q8Text).not.toContain("★");
+
+      // Per-option fluency ratings inside the popup.
+      expect(q6Text).toContain("Moderate");
+      expect(q4Text).toContain("Smooth");
+      expect(q8Text).toContain("Strained");
+
+      // Per-option active states inside the popup.
+      expect(q6Text).toContain("Starting");
+      expect(q8Text).toContain("Needs retry");
+      expect(entries).toHaveLength(3);
+    });
+
+    it("shows Auto-matched size only on automatic fit substitution, never on manual picks (P2-3)", () => {
+      const { byId, entries, view } = qwen14Fixture();
+      const sections = buildModelGroups(entries);
+      const group = [
+        ...sections.myModels,
+        ...sections.market,
+        ...sections.blocked,
+      ].find((candidate) => candidate.key === "group:qwen3-14b")!;
+      expect(group.defaultEntry.model.id).toBe("qwen3-14b:Q6_K");
+
+      const filters = { fitsOnly: true, visionOnly: false } as const;
+      const automatic = resolveActiveVariantResolution(
+        group,
+        undefined,
+        filters,
+        view,
+      );
+      expect(automatic.entry.model.id).toBe("qwen3-14b:Q4_K_M");
+      expect(automatic.autoSwitchedForFit).toBe(true);
+
+      const manualIq3 = resolveActiveVariantResolution(
+        group,
+        "qwen3-14b:IQ3_S",
+        filters,
+        view,
+      );
+      expect(manualIq3.entry.model.id).toBe("qwen3-14b:IQ3_S");
+      expect(manualIq3.autoSwitchedForFit).toBe(false);
+
+      const manualQ4 = resolveActiveVariantResolution(
+        group,
+        "qwen3-14b:Q4_K_M",
+        filters,
+        view,
+      );
+      expect(manualQ4.entry.model.id).toBe("qwen3-14b:Q4_K_M");
+      expect(manualQ4.autoSwitchedForFit).toBe(false);
+
+      const unfiltered = resolveActiveVariantResolution(
+        group,
+        undefined,
+        { fitsOnly: false, visionOnly: false },
+        view,
+      );
+      expect(unfiltered.entry.model.id).toBe("qwen3-14b:Q6_K");
+      expect(unfiltered.autoSwitchedForFit).toBe(false);
+
+      const noop = () => {};
+      const renderRow = (resolution: typeof automatic) =>
+        render(
+          <ModelRow
+            autoSwitchedForFit={resolution.autoSwitchedForFit}
+            disabled={false}
+            entry={resolution.entry}
+            expanded={false}
+            onCancel={noop}
+            onDownload={noop}
+            onLoad={noop}
+            onRemove={noop}
+            onSelectVariant={noop}
+            onToggle={noop}
+            onUnload={noop}
+            variants={entries}
+            view={view}
+          />,
+        );
+
+      const automaticRow = renderRow(automatic);
+      const badge = automaticRow.container.querySelector(
+        "[data-auto-matched-badge]",
+      );
+      expect(badge?.textContent ?? "").toBe("Auto-matched size");
+      expect(containsSimpleModeJargon(badge?.textContent ?? "")).toBe(false);
+      expect(containsSimpleModeJargon(translate(ux.fitAutoMatchedHint))).toBe(
+        false,
+      );
+      expect(containsSimpleModeJargon(translate(ux.fitAutoMatchedBadge))).toBe(
+        false,
+      );
+      cleanup();
+
+      const manualRow = renderRow(manualIq3);
+      expect(
+        manualRow.container.querySelector("[data-auto-matched-badge]"),
+      ).toBeNull();
+      expect(byId("qwen3-14b:IQ3_S").model.id).toBe("qwen3-14b:IQ3_S");
     });
   });
 });

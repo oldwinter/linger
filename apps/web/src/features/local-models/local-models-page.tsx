@@ -216,7 +216,7 @@ import {
   isGroupMatchingFilters,
   pruneSelectedVariantsByGroup,
   readPersistedFitsOnly,
-  resolveActiveVariantEntry,
+  resolveActiveVariantResolution,
   writePersistedFitsOnly,
 } from "./locmodel-ux-lingerx/model-library-filters";
 import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
@@ -2071,7 +2071,7 @@ function Library({
 
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
     const rowVariants = filterGroupVariants(group, activeFilterCriteria, view);
-    const entry = resolveActiveVariantEntry(
+    const { autoSwitchedForFit, entry } = resolveActiveVariantResolution(
       group,
       prunedSelectedVariants[group.key],
       activeFilterCriteria,
@@ -2090,6 +2090,7 @@ function Library({
     return (
       <ModelRow
         assignableAgents={assignableAgents}
+        autoSwitchedForFit={autoSwitchedForFit}
         computer={computer}
         disabled={offline || readOnly || switching || busy(modelId)}
         entry={entry}

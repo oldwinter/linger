@@ -6,7 +6,12 @@ import { cn } from "@/lib/cn";
 import { useCheckupInterfaceMode } from "../health-checkup/checkup-command-copy";
 import { engineNameCopy } from "../local-model-engine";
 import type { LocalModel, LocalModelsView } from "../local-models-queries";
-import { formatGigabytes, type ModelEntry } from "../local-models-rules";
+import {
+  downloadStopped,
+  formatGigabytes,
+  type ModelEntry,
+} from "../local-models-rules";
+import { classifyModelFluency, type ModelFluencyTier } from "./fluency-rating";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
   evaluateVariantFit,
@@ -82,11 +87,65 @@ export function quantTierLabel(tier: QuantTier, t: Translate): string {
   }
 }
 
+function fluencyTierLabelFor(tier: ModelFluencyTier, t: Translate): string {
+  switch (tier) {
+    case "silky":
+      return t(ux.fluencyTierSilky);
+    case "smooth":
+      return t(ux.fluencyTierSmooth);
+    case "moderate":
+      return t(ux.fluencyTierModerate);
+    case "strained":
+      return t(ux.fluencyTierStrained);
+    case "too_large":
+      return t(ux.fluencyTierTooLarge);
+  }
+}
+
+function inlineQuantActiveStatusSuffix(
+  variant: ModelEntry,
+  t: Translate,
+): string {
+  switch (variant.status) {
+    case "loading":
+      return ` · ${t(ux.inlineQuantStatusLoading)}`;
+    case "downloading":
+      return ` · ${t(ux.inlineQuantStatusDownloading)}`;
+    case "failed":
+      return downloadStopped(variant.model)
+        ? ""
+        : ` · ${t(ux.inlineQuantStatusFailed)}`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Picks AT MOST ONE variant to carry the Recommended marker (`#1992` parity):
+ * fitting siblings first, preferring `best_for_host`, then `recommended`,
+ * then `suitability_rank === 1` in that exact priority order.
+ */
+export function resolveRecommendedVariantId(
+  variants: readonly ModelEntry[],
+  view?: LocalModelsView,
+): string | undefined {
+  const fitting = view
+    ? variants.filter((entry) => evaluateVariantFit(view, entry) === "fits_now")
+    : [];
+  const pool = fitting.length > 0 ? fitting : variants;
+  return (
+    pool.find((entry) => Boolean(entry.model.best_for_host))?.model.id ??
+    pool.find((entry) => entry.model.recommended)?.model.id ??
+    pool.find((entry) => entry.model.suitability_rank === 1)?.model.id
+  );
+}
+
 export function formatInlineQuantOptionLabel(
   variant: ModelEntry,
   isSimpleMode: boolean,
   t: Translate,
   options?: {
+    readonly isRecommended?: boolean;
     readonly showEngine?: boolean;
     readonly view?: LocalModelsView;
   },
@@ -94,10 +153,11 @@ export function formatInlineQuantOptionLabel(
   const vm = variant.model;
   const size = formatGigabytes(vm.download_bytes, t);
   const isRec =
-    variant.recommendation === "recommended" ||
-    Boolean(vm.best_for_tier) ||
-    Boolean(vm.best_for_host) ||
-    vm.recommended;
+    options?.isRecommended ??
+    (variant.recommendation === "recommended" ||
+      Boolean(vm.best_for_tier) ||
+      Boolean(vm.best_for_host) ||
+      vm.recommended);
   const fitSuffix = options?.view
     ? (() => {
         const fitLevel = evaluateVariantFit(options.view, variant);
@@ -118,10 +178,33 @@ export function formatInlineQuantOptionLabel(
         ? ` · ${t(ux.inlineQuantInstalledTag)}`
         : "";
   const recSuffix = isRec ? ` · ★ ${t(ux.inlineQuantRecommendedTag)}` : "";
+  const statusSuffix = inlineQuantActiveStatusSuffix(variant, t);
+  const fluency = options?.view
+    ? classifyModelFluency(variant, options.view)
+    : null;
+  const fluencySuffix = fluency
+    ? ` · ${fluencyTierLabelFor(fluency.tier, t)}`
+    : "";
   const primary = isSimpleMode
     ? quantTierLabel(resolveQuantTier(vm), t)
     : vm.quant;
-  return `${primary} · ${size}${fitSuffix}${engineSuffix}${recSuffix}${stateSuffix}`;
+  return `${primary} · ${size}${fitSuffix}${engineSuffix}${recSuffix}${stateSuffix}${statusSuffix}${fluencySuffix}`;
+}
+
+/**
+ * Short trigger label (`#1992` parity): the compact fluency/status details
+ * live only inside the popup options, never on the row trigger.
+ */
+export function formatInlineQuantTriggerLabel(
+  variant: ModelEntry,
+  isSimpleMode: boolean,
+  t: Translate,
+): string {
+  const vm = variant.model;
+  const primary = isSimpleMode
+    ? quantTierLabel(resolveQuantTier(vm), t)
+    : vm.quant;
+  return `${primary} · ${formatGigabytes(vm.download_bytes, t)}`;
 }
 
 /**
@@ -155,6 +238,7 @@ export function InlineQuantSelector({
       .filter((label): label is string => Boolean(label)),
   );
   const showEngine = !isSimpleMode && distinctEngines.size > 1;
+  const recommendedVariantId = resolveRecommendedVariantId(variants, view);
 
   return (
     <div
@@ -177,8 +261,17 @@ export function InlineQuantSelector({
         variant="subtle"
       >
         {variants.map((variant) => (
-          <SelectItem key={variant.model.id} value={variant.model.id}>
+          <SelectItem
+            key={variant.model.id}
+            triggerLabel={formatInlineQuantTriggerLabel(
+              variant,
+              isSimpleMode,
+              t,
+            )}
+            value={variant.model.id}
+          >
             {formatInlineQuantOptionLabel(variant, isSimpleMode, t, {
+              isRecommended: variant.model.id === recommendedVariantId,
               showEngine,
               view,
             })}

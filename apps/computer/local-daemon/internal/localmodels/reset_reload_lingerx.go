@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"strings"
@@ -17,9 +18,10 @@ import (
 // verifies BOTH that the exact reload job itself exited cleanly with zero
 // error (exit code 0, terminal "result" event, no refusal or error event) AND
 // that the subsequent post-job snapshot refresh confirms a fresh terminal
-// "loaded" state. Any refusal, error event, missing result event, or non-zero
-// exit code fails closed even if status.json still reports a stale "loaded"
-// row.
+// "loaded" state. Any refusal, error event, missing result event, non-zero
+// exit code, a "result" event with explicit ok:false, or a "result" naming a
+// different model fails closed even if status.json still reports a stale
+// "loaded" row.
 func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error {
 	if l == nil {
 		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: strings.TrimSpace(modelID)}
@@ -287,6 +289,44 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 	}
 }
 
+// reloadResultEventFailure reports whether a terminal "result" event must be
+// rejected as a reload failure: an explicit ok:false, or a returned model
+// (string form or object .id) that does not match the model the reload was
+// asked for. The returned code is the tool's own error code when present.
+func reloadResultEventFailure(event libraryEvent, wantModel string) (failed bool, code string) {
+	code = strings.TrimSpace(event.Code)
+	if code == "" {
+		code = CodeLoadFailed
+	}
+	if event.OK != nil && !*event.OK {
+		return true, code
+	}
+	if got := reloadResultModelID(event); got != "" && got != wantModel {
+		return true, code
+	}
+	return false, code
+}
+
+// reloadResultModelID extracts the model ID a result event names, accepting
+// both the string form ("model":"<id>") and the object form
+// ("model":{"id":"<id>"}). It returns "" when the event names no model.
+func reloadResultModelID(event libraryEvent) string {
+	if len(event.Model) == 0 {
+		return ""
+	}
+	var id string
+	if json.Unmarshal(event.Model, &id) == nil {
+		return strings.TrimSpace(id)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(event.Model, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
+}
+
 func (l *Library) superviseReloadJob(
 	action Action,
 	events <-chan libraryEvent,
@@ -331,9 +371,22 @@ func (l *Library) superviseReloadJob(
 				l.progress(event)
 			}
 		case "result":
-			markOutcome(nil)
 			ev := event
-			final = &ev
+			if failed, code := reloadResultEventFailure(event, action.Model); failed {
+				// A terminal "result" that reports ok:false or names a
+				// different model never counts as reload success: latch it
+				// as an error event (carrying the tool's own error code,
+				// mirroring setup_cli's prepare forwarding) BEFORE the
+				// post-job snapshot is trusted, so an unchanged stale
+				// "loaded" row cannot complete the reset.
+				markOutcome(nil)
+				ev.Code = code
+				errorEvent = &ev
+				final = &ev
+			} else {
+				markOutcome(nil)
+				final = &ev
+			}
 		case "error":
 			markOutcome(event.refusal())
 			ev := event

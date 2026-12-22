@@ -132,7 +132,22 @@ export function evaluateVariantFit(
   if (model.memory_pressure_warning?.level === "high") {
     return "tight";
   }
-  return modelFitsCurrentMemory(view, model) ? "fits_now" : "tight";
+  // Legacy snapshots without fits_now (#1992 parity): an explicit
+  // recommendation counts as fitting now, a MEMORY_INSUFFICIENT report means
+  // currently tight, and an already-loaded model always fits.
+  if (
+    entry.recommendation === "fits_now" ||
+    entry.recommendation === "recommended"
+  ) {
+    return "fits_now";
+  }
+  if (model.availability?.reason?.code === "MEMORY_INSUFFICIENT") {
+    return "tight";
+  }
+  if (status === "loaded" || modelFitsCurrentMemory(view, model)) {
+    return "fits_now";
+  }
+  return "tight";
 }
 
 /**
@@ -226,29 +241,58 @@ export function isGroupFitsComputer(
  * - Otherwise when a filter is active and the default variant doesn't satisfy
  *   the filter, promotes the first eligible variant.
  */
-export function resolveActiveVariantEntry(
+export interface ActiveVariantResolution {
+  /** True only when the Fits filter automatically substituted a fitting sibling for the default/unfit pick. */
+  readonly autoSwitchedForFit: boolean;
+  readonly entry: ModelEntry;
+}
+
+/**
+ * Resolves the active variant plus whether the "Fits my computer" filter
+ * automatically substituted it (`#1992` parity): an explicit user selection
+ * is never reported as automatic, and the badge shows only for automatic fit
+ * substitutions under `fitsOnly`.
+ */
+export function resolveActiveVariantResolution(
   group: ModelCardGroup,
   selectedVariantId: string | undefined,
   filters: boolean | ModelLibraryFilterCriteria,
   view: LocalModelsView,
-): ModelEntry {
+): ActiveVariantResolution {
   const criteria = normalizeFilterCriteria(filters);
   const eligibleVariants = filterGroupVariants(group, criteria, view);
   if (selectedVariantId) {
     const matched = eligibleVariants.find(
       (variant) => variant.model.id === selectedVariantId,
     );
-    if (matched) return matched;
+    if (matched) {
+      return { autoSwitchedForFit: false, entry: matched };
+    }
   }
   if (criteria.fitsOnly || criteria.visionOnly) {
     if (isEntryMatchingFilters(group.defaultEntry, criteria, view)) {
-      return group.defaultEntry;
+      return { autoSwitchedForFit: false, entry: group.defaultEntry };
     }
     if (eligibleVariants[0]) {
-      return eligibleVariants[0];
+      return {
+        autoSwitchedForFit:
+          criteria.fitsOnly &&
+          eligibleVariants[0].model.id !== group.defaultEntry.model.id,
+        entry: eligibleVariants[0],
+      };
     }
   }
-  return group.defaultEntry;
+  return { autoSwitchedForFit: false, entry: group.defaultEntry };
+}
+
+export function resolveActiveVariantEntry(
+  group: ModelCardGroup,
+  selectedVariantId: string | undefined,
+  filters: boolean | ModelLibraryFilterCriteria,
+  view: LocalModelsView,
+): ModelEntry {
+  return resolveActiveVariantResolution(group, selectedVariantId, filters, view)
+    .entry;
 }
 
 /**

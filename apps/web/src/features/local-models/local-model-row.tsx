@@ -381,6 +381,7 @@ function DownloadProgress({
  */
 export function ModelRow({
   assignableAgents = [],
+  autoSwitchedForFit = false,
   computer,
   disabled,
   entry,
@@ -400,6 +401,8 @@ export function ModelRow({
   ...handlers
 }: Handlers & {
   assignableAgents?: readonly AssignableLocalModelAgent[];
+  /** The Fits filter automatically substituted this variant for the default pick (`#1992` parity). */
+  autoSwitchedForFit?: boolean;
   computer?: TeamHubLocalComputerPage["items"][number];
   /** Actions are off: the Computer is offline, the viewer only reads, or one is pending. */
   disabled: boolean;
@@ -709,6 +712,21 @@ export function ModelRow({
                 >
                   {rowPostureAlert}
                 </StatusPill>
+              ) : null}
+              {autoSwitchedForFit ? (
+                <Hint
+                  align="start"
+                  floating
+                  placement="top"
+                  text={t(ux.fitAutoMatchedHint)}
+                >
+                  <span
+                    className="town-badge town-badge-success"
+                    data-auto-matched-badge=""
+                  >
+                    {t(ux.fitAutoMatchedBadge)}
+                  </span>
+                </Hint>
               ) : null}
               {variantCount > 1 ? (
                 <span

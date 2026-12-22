@@ -68,6 +68,12 @@ func runResetFakeLocalModelsTool(args []string) int {
 			return 0
 		case "failed_exit_no_event_unchanged_loaded":
 			return 1
+		case "result_ok_false_unchanged_loaded":
+			_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"result","ok":false,"code":"ENGINE_START_FAILED","model":{"id":%q}}`+"\n", modelID)
+			return 0
+		case "result_wrong_model_unchanged_loaded":
+			_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":"another-model"}}`+"\n")
+			return 0
 		default:
 			_, _ = fmt.Fprintf(os.Stdout, `{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"ENGINE_START_FAILED","detail":"async reload crashed","model":%q}`+"\n", modelID)
 			return 1
@@ -610,7 +616,7 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 		}
 		var afterRaw []byte
 		switch outcome {
-		case "loaded", "failed_unchanged_loaded", "failed_exit_no_event_unchanged_loaded":
+		case "loaded", "failed_unchanged_loaded", "failed_exit_no_event_unchanged_loaded", "result_ok_false_unchanged_loaded", "result_wrong_model_unchanged_loaded":
 			// Deliberately keep status.json in "loaded" state after reload exits
 			// to verify ResetToDefaults fails closed on reload job error/exit.
 			afterRaw = makeFakeLibraryStatusJSON(modelID, "loaded", nil)
@@ -757,7 +763,7 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 			if got.err == nil {
 				t.Fatalf("expected reload failure error for outcome=%q, got %+v", outcome, got)
 			}
-			if outcome != "failed_exit_no_event_unchanged_loaded" && !strings.Contains(got.err.Error(), "ENGINE_START_FAILED") {
+			if outcome != "failed_exit_no_event_unchanged_loaded" && outcome != "result_wrong_model_unchanged_loaded" && !strings.Contains(got.err.Error(), "ENGINE_START_FAILED") {
 				t.Fatalf("expected ENGINE_START_FAILED error, got %+v", got)
 			}
 			if len(overrides) != 1 || overrides[lh.KnobIdleUnloadTTLSec].SnapshotID != "snap-real" {
@@ -793,6 +799,14 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 
 	t.Run("starts loaded then progress -> non-zero exit without error event and unchanged loaded status -> fails closed, keeps override 1->1", func(t *testing.T) {
 		runCase(t, "failed_exit_no_event_unchanged_loaded")
+	})
+
+	t.Run("starts loaded then progress -> result ok:false ENGINE_START_FAILED (exit 0) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		runCase(t, "result_ok_false_unchanged_loaded")
+	})
+
+	t.Run("starts loaded then progress -> result ok:true for another model (exit 0) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		runCase(t, "result_wrong_model_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then async reload succeeds -> waits for job settle and commits atomically", func(t *testing.T) {

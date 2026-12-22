@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -183,5 +184,67 @@ func TestReloadAndWaitLoadedFailsClosedOnNonZeroExitWithoutErrorEventAndStatusSt
 	}
 	if code := loadCode(err); code != CodeToolFailed {
 		t.Fatalf("loadCode = %q, want %q (err=%v)", code, CodeToolFailed, err)
+	}
+}
+
+func TestReloadAndWaitLoadedFailsClosedOnResultOkFalseWithUnchangedLoaded(t *testing.T) {
+	fake := newFakeTool(t)
+	// Model starts "loaded" and status.json STAYS "loaded" even though the
+	// reload job ends with a terminal result event reporting ok:false (exit 0).
+	fake.write("status.json", status(model(testModel, "loaded")))
+
+	library := newEnsureLibrary(t, fake, 5*time.Second)
+	library.progressInterval = time.Hour
+	library.Refresh(context.Background())
+	if err := library.awaitSettled(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.script("load", fakeScript{
+		Lines: []fakeLine{
+			{Line: progressLine(testModel, "load", 0, 2)},
+			{Line: json.RawMessage(fmt.Sprintf(`{"schema":"localmodels.library-event/v1","event":"result","ok":false,"code":"ENGINE_START_FAILED","model":{"id":%q}}`, testModel))},
+		},
+		Exit:        0,
+		StatusAfter: nil, // status.json deliberately remains "loaded"
+	})
+
+	err := library.ReloadAndWaitLoaded(context.Background(), testModel, 5*time.Second)
+	if err == nil {
+		t.Fatal("ReloadAndWaitLoaded succeeded despite result ok:false (exit 0) with unchanged loaded status")
+	}
+	if code := loadCode(err); code != "ENGINE_START_FAILED" {
+		t.Fatalf("loadCode = %q, want ENGINE_START_FAILED (err=%v)", code, err)
+	}
+}
+
+func TestReloadAndWaitLoadedFailsClosedOnResultForWrongModelWithUnchangedLoaded(t *testing.T) {
+	fake := newFakeTool(t)
+	// Model starts "loaded" and status.json STAYS "loaded" even though the
+	// reload job ends with ok:true for a DIFFERENT model (exit 0).
+	fake.write("status.json", status(model(testModel, "loaded")))
+
+	library := newEnsureLibrary(t, fake, 5*time.Second)
+	library.progressInterval = time.Hour
+	library.Refresh(context.Background())
+	if err := library.awaitSettled(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.script("load", fakeScript{
+		Lines: []fakeLine{
+			{Line: progressLine(testModel, "load", 0, 2)},
+			{Line: resultLine("another-model")},
+		},
+		Exit:        0,
+		StatusAfter: nil, // status.json deliberately remains "loaded"
+	})
+
+	err := library.ReloadAndWaitLoaded(context.Background(), testModel, 5*time.Second)
+	if err == nil {
+		t.Fatal("ReloadAndWaitLoaded succeeded despite result for wrong model (exit 0) with unchanged loaded status")
+	}
+	if code := loadCode(err); code != CodeLoadFailed {
+		t.Fatalf("loadCode = %q, want %q (err=%v)", code, CodeLoadFailed, err)
 	}
 }
