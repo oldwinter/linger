@@ -1432,14 +1432,8 @@ export class ContextExecutor<TRuntimeSettings> {
       getDeactivationPromise: () => this.#deactivationPromise,
       getActivationPromise: () => this.#activationPromise,
       getUnreleasedRuntimeError: () => this.#unreleasedRuntimeError(),
-      failBlockedRuns: async () => {
-        const activationId = randomUUID();
-        await this.#settleOrphanedSteersForFailure(activationId);
-        await this.#failQueuedRuns(
-          { code: "cleanup_unconfirmed" },
-          activationId,
-        );
-      },
+      failBlockedRuns: () =>
+        this.#failQueuedRuns({ code: "cleanup_unconfirmed" }, randomUUID()),
       discardStaleRuntimeSession: () => this.#discardStaleRuntimeSession(),
       beginActivation: (mode) => this.#beginActivation(mode, options),
     });
@@ -2334,7 +2328,6 @@ export class ContextExecutor<TRuntimeSettings> {
         ? preOpenedStatus.opening?.runId
         : undefined;
       if (failure) {
-        await this.#settleOrphanedSteersForFailure(activationId);
         await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
@@ -2415,7 +2408,7 @@ export class ContextExecutor<TRuntimeSettings> {
       await this.requeueUnsettledFailureClaim();
       return { status: "aborted" };
     }
-    const sweepOutcome = await this.#failQueuedRuns(
+    const sweepOutcome = await this.#failQueuedRunsInternal(
       failure,
       activationId,
       undefined,
@@ -2546,10 +2539,23 @@ export class ContextExecutor<TRuntimeSettings> {
 
   /**
    * Invalid configuration or unconfirmed cleanup prevents activation from
-   * progressing. Finish each queued Run with the public cause so the Room
-   * shows it on the Human's message.
+   * progressing. Settle any orphaned non-active steers and finish each queued
+   * Run with the public cause so the Room shows it on the Human's message.
    */
   async #failQueuedRuns(
+    failure: RuntimeExecutionFailure,
+    activationId: string,
+    preOpenedStatusRunId?: string,
+  ): Promise<void> {
+    await this.#settleOrphanedSteersForFailure(activationId);
+    await this.#failQueuedRunsInternal(
+      failure,
+      activationId,
+      preOpenedStatusRunId,
+    );
+  }
+
+  async #failQueuedRunsInternal(
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
