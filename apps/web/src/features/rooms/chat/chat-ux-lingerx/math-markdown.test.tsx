@@ -1928,4 +1928,53 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(t1000).toBeLessThan(2500);
     expect(t1000).toBeLessThan(t250 * 10 + 500);
   });
+
+  it("does not crash on an empty suffix when a streaming update appends a trailing fence (Round-22)", async () => {
+    const initial = "$$\na\n$$\n2. x";
+    const appended = "$$\na\n$$\n2. x\n\n$$";
+    expect(() => containsMathSyntax(appended)).not.toThrow();
+    expect(containsMathSyntax(appended)).toBe(true);
+
+    const cold = render(<MessageMarkdown authorKind="agent" body={appended} />);
+    await waitFor(() =>
+      expect(cold.container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(cold.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      cold.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("a");
+    expect(cold.container.textContent).toContain("x");
+    expect(cold.container.textContent).toContain("$$");
+    cold.unmount();
+
+    const view = render(<MessageMarkdown authorKind="agent" body={initial} />);
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    view.rerender(<MessageMarkdown authorKind="agent" body={appended} />);
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(view.container.querySelector(".katex-error")).toBeNull();
+    view.rerender(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"$$\na\n$$\n2. x\n\n$$\nb\n$$"}
+      />,
+    );
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".katex-display")).toHaveLength(2),
+    );
+    expect(view.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      Array.from(
+        view.container.querySelectorAll(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        ),
+      ).map((el) => el.textContent),
+    ).toEqual(["a", "b"]);
+    view.unmount();
+  });
 });

@@ -4,10 +4,8 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
-import {
-  type ComposerResizeViewportState,
-  useComposerResizeDrag,
-} from "./use-composer-resize";
+import { useComposerResizeDrag } from "./use-composer-resize-drag";
+import type { ComposerResizeViewportState } from "./use-composer-resize";
 
 /**
  * Unobtrusive top-edge drag grip mounted on the chat composer frame.

@@ -57,8 +57,8 @@ interface FenceLineEntry {
 }
 
 interface ContainerMatchPlan {
-  readonly matchedOpenToClose: ReadonlyMap<number, number>;
-  readonly rejectedOpenOffsets: ReadonlySet<number>;
+  readonly matchedOpenToClose: Map<number, number>;
+  readonly rejectedOpenOffsets: Set<number>;
 }
 
 interface SegmentCollectionState {
@@ -84,7 +84,8 @@ interface SegmentCollectionResume {
   readonly checkpoints: ReadonlyMap<number, SegmentCollectionCheckpoint>;
   readonly consultedFallbackOffsets: ReadonlySet<number>;
   readonly dynamics: SegmentDynamics;
-  readonly fencesBefore: readonly FenceLineEntry[];
+  readonly fences: FenceLineEntry[];
+  readonly plan: ContainerMatchPlan;
   readonly fromLineIndex: number;
   readonly pendingFence: FenceLineEntry | null;
   readonly state: SegmentCollectionState;
@@ -107,7 +108,8 @@ interface SegmentPlanCacheEntry {
   consultedFallbackOffsets: Set<number>;
   dirtyFromLineIndex: number | null;
   dynamics: SegmentDynamics;
-  fences: readonly FenceLineEntry[];
+  fences: FenceLineEntry[];
+  indexedConsultedOffsets: Set<number>;
   plan: ContainerMatchPlan;
 }
 
@@ -668,12 +670,25 @@ function indexPlanEntry(
   entry: SegmentPlanCacheEntry,
 ): void {
   for (const offset of entry.consultedFallbackOffsets) {
+    if (entry.indexedConsultedOffsets.has(offset)) continue;
+    entry.indexedConsultedOffsets.add(offset);
     let entries = context.planEntriesByFallbackOffset.get(offset);
     if (entries === undefined) {
       entries = new Set<SegmentPlanCacheEntry>();
       context.planEntriesByFallbackOffset.set(offset, entries);
     }
     entries.add(entry);
+  }
+  for (const offset of [...entry.indexedConsultedOffsets]) {
+    if (entry.consultedFallbackOffsets.has(offset)) continue;
+    entry.indexedConsultedOffsets.delete(offset);
+    const entries = context.planEntriesByFallbackOffset.get(offset);
+    if (entries !== undefined) {
+      entries.delete(entry);
+      if (entries.size === 0) {
+        context.planEntriesByFallbackOffset.delete(offset);
+      }
+    }
   }
 }
 
@@ -871,9 +886,9 @@ function computeSegmentMatchPlan(
   const source = context.source;
   const protectedRanges = context.ranges;
   const blockRanges = context.blockRanges;
-  const consultedFallbackOffsets = new Set<number>(
-    resume?.consultedFallbackOffsets ?? [],
-  );
+  const consultedFallbackOffsets: Set<number> = resume
+    ? (resume.consultedFallbackOffsets as Set<number>)
+    : new Set<number>();
   const listItemWidthAt = (offset: number): number | undefined => {
     const live = context.liveListItemState.widths.get(offset);
     if (live !== undefined) return live;
@@ -881,17 +896,49 @@ function computeSegmentMatchPlan(
     return context.listItemWidths.get(offset);
   };
 
-  const fences: FenceLineEntry[] = resume ? [...resume.fencesBefore] : [];
-  const checkpoints = new Map<number, SegmentCollectionCheckpoint>(
-    resume?.checkpoints ?? [],
-  );
-  const previousCheckpoints = resume?.checkpoints;
-  const previousFenceByLine = new Map<number, FenceLineEntry>();
+  const fences: FenceLineEntry[] = resume ? resume.fences : [];
+  const previousFences: FenceLineEntry[] = resume ? resume.fences.slice() : [];
+  let cachedTail: FenceLineEntry[] = [];
+  let truncIndex = 0;
   if (resume !== undefined) {
-    for (const fence of resume.allFences) {
-      previousFenceByLine.set(fence.lineIndex, fence);
+    let lo = 0;
+    let hi = fences.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (fences[mid]!.lineIndex < resume.fromLineIndex) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
+    truncIndex = lo;
+    cachedTail = previousFences.slice(lo);
+    fences.length = lo;
   }
+  const checkpoints: Map<number, SegmentCollectionCheckpoint> = resume
+    ? (resume.checkpoints as Map<number, SegmentCollectionCheckpoint>)
+    : new Map<number, SegmentCollectionCheckpoint>();
+  const previousFinalAfter = resume?.checkpoints.get(
+    segment.endLineIndex,
+  )?.after;
+  const previousFenceAtLine = (
+    targetLineIndex: number,
+  ): FenceLineEntry | null => {
+    let lo = 0;
+    let hi = cachedTail.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cachedTail[mid]!.lineIndex < targetLineIndex) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const found = cachedTail[lo];
+    return found !== undefined && found.lineIndex === targetLineIndex
+      ? found
+      : null;
+  };
   let nonSpaceCount = resume?.state.nonSpaceCount ?? 0;
   let nonCodeBlankCount = resume?.state.nonCodeBlankCount ?? 0;
   let blockBreakCount = resume?.state.blockBreakCount ?? 0;
@@ -907,6 +954,7 @@ function computeSegmentMatchPlan(
   let pendingParentFence: FenceLineEntry | null = resume?.pendingFence ?? null;
   let suffixStartNewIndex = -1;
   let oldSuffixStartIndex = -1;
+  let resynced = false;
 
   const snapshotState = (): SegmentCollectionState => ({
     blockBreakCount,
@@ -927,6 +975,7 @@ function computeSegmentMatchPlan(
     lineIndex += 1
   ) {
     const beforeState = snapshotState();
+    const previousAfter = resume?.checkpoints.get(lineIndex)?.after;
     const checkpoint: SegmentCollectionCheckpoint = {
       after: beforeState,
       before: beforeState,
@@ -1183,30 +1232,59 @@ function computeSegmentMatchPlan(
     }
 
     checkpoint.after = snapshotState();
-    if (resume !== undefined && previousCheckpoints !== undefined) {
-      const previousAfter = previousCheckpoints.get(lineIndex)?.after;
+    if (resume !== undefined) {
       if (
         previousAfter !== undefined &&
         segmentCollectionStatesEqual(checkpoint.after, previousAfter) &&
-        fenceEntriesEqual(
-          producedFence,
-          previousFenceByLine.get(lineIndex) ?? null,
-        )
+        fenceEntriesEqual(producedFence, previousFenceAtLine(lineIndex))
       ) {
-        suffixStartNewIndex = fences.length;
-        for (
-          let fenceIndex = 0;
-          fenceIndex < resume.allFences.length;
-          fenceIndex += 1
-        ) {
-          const cachedFence = resume.allFences[fenceIndex]!;
-          if (cachedFence.lineIndex > lineIndex) {
-            if (oldSuffixStartIndex === -1) oldSuffixStartIndex = fenceIndex;
-            fences.push(cachedFence);
+        resynced = true;
+        let lo = 0;
+        let hi = cachedTail.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (cachedTail[mid]!.lineIndex <= lineIndex) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        if (lo < cachedTail.length) {
+          oldSuffixStartIndex = truncIndex + lo;
+          suffixStartNewIndex = fences.length;
+          for (
+            let tailIndex = lo;
+            tailIndex < cachedTail.length;
+            tailIndex += 1
+          ) {
+            fences.push(cachedTail[tailIndex]!);
           }
         }
         break;
       }
+    }
+  }
+
+  if (resume !== undefined) {
+    const sequenceUnchanged =
+      fences.length === previousFences.length &&
+      fences.every(
+        (fence, index) =>
+          fence === previousFences[index] ||
+          fenceEntriesEqual(fence, previousFences[index]!),
+      );
+    const finalStateUnchanged =
+      resynced ||
+      (previousFinalAfter !== undefined &&
+        segmentCollectionStatesEqual(snapshotState(), previousFinalAfter));
+    if (sequenceUnchanged && finalStateUnchanged) {
+      return {
+        checkpoints,
+        consultedFallbackOffsets,
+        dynamics: resume.dynamics,
+        fences,
+        plan: resume.plan,
+      };
     }
   }
 
@@ -1284,8 +1362,14 @@ function computeSegmentMatchPlan(
   }
 
   const classifyEnd =
-    resume !== undefined && suffixStartNewIndex >= 0 ? suffixStartNewIndex : n;
-  if (resume !== undefined && suffixStartNewIndex >= 0) {
+    resume !== undefined && suffixStartNewIndex >= 0 && oldSuffixStartIndex >= 0
+      ? suffixStartNewIndex
+      : n;
+  if (
+    resume !== undefined &&
+    suffixStartNewIndex >= 0 &&
+    oldSuffixStartIndex >= 0
+  ) {
     const dyn = resume.dynamics;
     pairValid.set(
       dyn.pairValid.subarray(oldSuffixStartIndex),
@@ -1361,8 +1445,14 @@ function computeSegmentMatchPlan(
   const dpTake = new Uint8Array(n * dpStride);
 
   const dpStartIndex =
-    resume !== undefined && suffixStartNewIndex >= 0 ? suffixStartNewIndex : n;
-  if (resume !== undefined && suffixStartNewIndex >= 0) {
+    resume !== undefined && suffixStartNewIndex >= 0 && oldSuffixStartIndex >= 0
+      ? suffixStartNewIndex
+      : n;
+  if (
+    resume !== undefined &&
+    suffixStartNewIndex >= 0 &&
+    oldSuffixStartIndex >= 0
+  ) {
     const dyn = resume.dynamics;
     dpCount.set(
       dyn.dpCount.subarray(oldSuffixStartIndex * dpStride),
@@ -1423,14 +1513,35 @@ function computeSegmentMatchPlan(
     }
   }
 
-  const matchedOpenToClose = new Map<number, number>();
-  const rejectedOpenOffsets = new Set<number>();
+  const matchedOpenToClose =
+    resume?.plan.matchedOpenToClose ?? new Map<number, number>();
+  const rejectedOpenOffsets =
+    resume?.plan.rejectedOpenOffsets ?? new Set<number>();
+  if (resume !== undefined) {
+    const deleteEndIndex =
+      suffixStartNewIndex >= 0 && oldSuffixStartIndex >= 0
+        ? oldSuffixStartIndex
+        : previousFences.length;
+    for (
+      let fenceIndex = truncIndex;
+      fenceIndex < deleteEndIndex;
+      fenceIndex += 1
+    ) {
+      const staleFence = previousFences[fenceIndex]!;
+      matchedOpenToClose.delete(staleFence.startOffset);
+      rejectedOpenOffsets.delete(staleFence.startOffset);
+    }
+  }
   let idx = 0;
   let incomingFlag = 0;
   while (idx < n) {
     if (dpTake[idx * dpStride + incomingFlag] === 1) {
       const j = nextCloseIdx[idx]!;
-      matchedOpenToClose.set(fences[idx]!.startOffset, fences[j]!.startOffset);
+      const openStartOffset = fences[idx]!.startOffset;
+      const closeStartOffset = fences[j]!.startOffset;
+      if (matchedOpenToClose.get(openStartOffset) !== closeStartOffset) {
+        matchedOpenToClose.set(openStartOffset, closeStartOffset);
+      }
       idx = j + 1;
       incomingFlag = 0;
     } else {
@@ -1638,14 +1749,12 @@ function resolveMatchedClosingMathFence(
   } else if (cachedEntry !== undefined) {
     const fromLineIndex = cachedEntry.dirtyFromLineIndex!;
     const checkpoint = cachedEntry.checkpoints.get(fromLineIndex);
-    const fencesBefore = cachedEntry.fences.filter(
-      (fence) => fence.lineIndex < fromLineIndex,
-    );
     const pendingFence =
       checkpoint === undefined || checkpoint.before.pendingStartOffset === null
         ? null
-        : (fencesBefore.find(
+        : (cachedEntry.fences.find(
             (fence) =>
+              fence.lineIndex < fromLineIndex &&
               fence.startOffset === checkpoint.before.pendingStartOffset,
           ) ?? null);
     const result =
@@ -1656,9 +1765,10 @@ function resolveMatchedClosingMathFence(
             checkpoints: cachedEntry.checkpoints,
             consultedFallbackOffsets: cachedEntry.consultedFallbackOffsets,
             dynamics: cachedEntry.dynamics,
-            fencesBefore,
+            fences: cachedEntry.fences,
             fromLineIndex,
             pendingFence,
+            plan: cachedEntry.plan,
             state: checkpoint.before,
           });
     const previousPlan = cachedEntry.plan;
@@ -1686,6 +1796,7 @@ function resolveMatchedClosingMathFence(
       dirtyFromLineIndex: null,
       dynamics: result.dynamics,
       fences: result.fences,
+      indexedConsultedOffsets: new Set<number>(),
       plan: result.plan,
     };
     context.plansBySegment.set(planKey, entry);
