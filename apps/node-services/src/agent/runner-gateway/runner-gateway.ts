@@ -512,6 +512,7 @@ export class RunnerGateway
   /** Disconnects active Computers and clears retained per-runner metadata caches. */
   close(): void {
     this.#connections.close();
+    this.#localSpeech.close();
   }
 
   async acceptConnection(

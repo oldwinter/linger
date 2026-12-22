@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -63,10 +65,11 @@ var (
 // CustomHubSearchRequest is an in-memory hub search. Tokens are never logged
 // or written to disk.
 type CustomHubSearchRequest struct {
-	Hub    string
-	Query  string
-	Format string
-	Limit  int
+	Hub      string
+	Query    string
+	Format   string
+	Modality string
+	Limit    int
 	// HuggingFaceToken and ModelScopeToken are transient read-only credentials.
 	HuggingFaceToken string
 	ModelScopeToken  string
@@ -126,6 +129,7 @@ type CustomHubSearchResponse struct {
 	Query            string                   `json:"query"`
 	Hub              string                   `json:"hub"`
 	Format           string                   `json:"format"`
+	Modality         string                   `json:"modality,omitempty"`
 	Platform         string                   `json:"platform"`
 	Arch             string                   `json:"arch"`
 	SupportedFormats []string                 `json:"supported_formats"`
@@ -142,12 +146,15 @@ type CustomHubSearchResult struct {
 	Title                string   `json:"title"`
 	Owner                string   `json:"owner"`
 	Format               string   `json:"format"`
+	Modality             string   `json:"modality,omitempty"`
 	Family               string   `json:"family,omitempty"`
 	Compatible           bool     `json:"compatible"`
 	CompatibleEngines    []string `json:"compatible_engines,omitempty"`
 	PreferredEngine      string   `json:"preferred_engine,omitempty"`
+	SuggestedEngine      string   `json:"suggested_engine,omitempty"`
 	Quantization         string   `json:"quantization,omitempty"`
 	EstimatedMemoryBytes uint64   `json:"estimated_memory_bytes,omitempty"`
+	EstimatedDiskBytes   uint64   `json:"estimated_disk_bytes,omitempty"`
 	Fit                  string   `json:"fit,omitempty"`
 	Gated                bool     `json:"gated"`
 	Downloads            int64    `json:"downloads"`
@@ -202,6 +209,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		Query:            strings.TrimSpace(req.Query),
 		Hub:              strings.ToLower(strings.TrimSpace(req.Hub)),
 		Format:           strings.ToLower(strings.TrimSpace(req.Format)),
+		Modality:         strings.ToLower(strings.TrimSpace(req.Modality)),
 		Platform:         platform,
 		Arch:             arch,
 		SupportedFormats: supportedHubFormats(platform, arch),
@@ -215,6 +223,9 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 	if response.Format == "" {
 		response.Format = "auto"
 	}
+	if response.Modality == "" {
+		response.Modality = "all"
+	}
 	if err := ctx.Err(); err != nil {
 		return response, err
 	}
@@ -222,7 +233,17 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		return response, &HubSearchError{Code: "invalid_request", Message: "hub must be all, huggingface, or modelscope"}
 	}
 	if !validFormatChoice(response.Format) {
-		return response, &HubSearchError{Code: "invalid_request", Message: "format must be auto, compatible, gguf, mlx, omlx, or all"}
+		return response, &HubSearchError{Code: "invalid_request", Message: "format must be auto, compatible, gguf, mlx, omlx, onnx, sherpa-onnx, or all"}
+	}
+	if !validModalityChoice(response.Modality) {
+		return response, &HubSearchError{Code: "invalid_request", Message: "modality must be all, llm, vlm, embedding, reranker, asr, tts, ocr, image, or video"}
+	}
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "hub_search", response.Hub)
+		return response, &HubSearchError{
+			Code:    "hub_airgap_blocked",
+			Message: "Air-Gapped Mode is active: community model hub search is blocked.",
+		}
 	}
 	limit := clampHubSearchLimit(req.Limit)
 	tokens := []string{req.HuggingFaceToken, req.ModelScopeToken}
@@ -251,7 +272,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		response.Warnings = append(response.Warnings, outcome.warnings...)
 		reachedAny = reachedAny || outcome.reached
 	}
-	filtered := filterHubResults(merged, response.Format, response.SupportedFormats)
+	filtered := filterHubResults(merged, response.Format, response.Modality, response.SupportedFormats)
 	ranked := rankHubResults(filtered, limit, platform, arch, response.Format, req.OMLXAvailable)
 	response.Results = ranked
 	response.OK = reachedAny
@@ -287,7 +308,7 @@ func searchOneHub(ctx context.Context, client *http.Client, req CustomHubSearchR
 			lastDetail = err.Error()
 			continue
 		}
-		call, err := buildHubCall(endpoint, hub, response.Query, response.Format, response.Platform, response.Arch, limit)
+		call, err := buildHubCall(endpoint, hub, response.Query, response.Format, response.Modality, response.Platform, response.Arch, limit)
 		if err != nil {
 			lastErr = err
 			lastDetail = err.Error()
@@ -465,13 +486,14 @@ func hubDo(ctx context.Context, client *http.Client, method, rawURL, token strin
 
 var errHubResponseTooLarge = errors.New("hub response exceeded the size cap")
 
-func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int) (hubCall, error) {
+func buildHubCall(endpoint, hub, query, format, modality, platform, arch string, limit int) (hubCall, error) {
 	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(endpoint), "/"))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
 		return hubCall{}, errors.New("hub endpoint is invalid")
 	}
 	clean := clip(strings.TrimSpace(query), 512)
 	preferGGUF := !mlxSupported(platform, arch)
+	isNonLLMModality := modality != "" && modality != "all" && modality != "llm"
 	switch hub {
 	case "huggingface":
 		parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/models"
@@ -479,20 +501,48 @@ func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int
 		values.Set("limit", strconv.Itoa(limit))
 		values.Set("sort", "downloads")
 		values.Set("direction", "-1")
-		if clean != "" {
-			values.Set("search", clean)
+		searchTerm := clean
+		if format == "sherpa-onnx" && !strings.Contains(strings.ToLower(searchTerm), "sherpa-onnx") {
+			if searchTerm == "" {
+				searchTerm = "sherpa-onnx"
+			} else {
+				searchTerm += " sherpa-onnx"
+			}
+		}
+		if modality == "reranker" && !strings.Contains(strings.ToLower(searchTerm), "rerank") {
+			if searchTerm == "" {
+				searchTerm = "reranker"
+			} else {
+				searchTerm += " reranker"
+			}
+		} else if modality == "ocr" && !strings.Contains(strings.ToLower(searchTerm), "ocr") {
+			if searchTerm == "" {
+				searchTerm = "ocr"
+			} else {
+				searchTerm += " ocr"
+			}
+		}
+		if searchTerm != "" {
+			values.Set("search", searchTerm)
+		}
+		if pipeTag := hfPipelineTagForModality(modality); pipeTag != "" {
+			values.Set("pipeline_tag", pipeTag)
 		}
 		switch format {
 		case "mlx", "omlx":
 			values.Set("filter", "mlx")
 		case "gguf":
 			values.Set("filter", "gguf")
+		case "onnx":
+			values.Set("filter", "onnx")
+		case "sherpa-onnx":
+			// Narrowed via search term above; sherpa-onnx repos do not always carry tag "onnx".
 		case "compatible", "auto":
-			if preferGGUF {
+			if preferGGUF && !isNonLLMModality {
 				values.Set("filter", "gguf")
 			}
 		case "all":
-			if clean == "" && preferGGUF {
+			if clean == "" && preferGGUF && !isNonLLMModality {
 				values.Set("filter", "gguf")
 			}
 		}
@@ -507,7 +557,7 @@ func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int
 			"PageSize":        limit,
 			"PageNumber":      1,
 			"SortBy":          "DownloadsCount",
-			"Name":            modelScopeSearchTerm(clean, format, platform, arch),
+			"Name":            modelScopeSearchTerm(clean, format, modality, platform, arch),
 			"Target":          "",
 			"SingleCriterion": []any{},
 		})
@@ -520,9 +570,69 @@ func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int
 	}
 }
 
-func modelScopeSearchTerm(query, format, platform, arch string) string {
+func hfPipelineTagForModality(modality string) string {
+	switch modality {
+	case "llm":
+		return "text-generation"
+	case "vlm":
+		return "image-text-to-text"
+	case "embedding":
+		return "feature-extraction"
+	case "asr":
+		return "automatic-speech-recognition"
+	case "tts":
+		return "text-to-speech"
+	case "image":
+		return "text-to-image"
+	case "video":
+		return "text-to-video"
+	default:
+		return ""
+	}
+}
+
+func modelScopeSearchTerm(query, format, modality, platform, arch string) string {
 	preferGGUF := !mlxSupported(platform, arch)
 	isMLXQuery := format == "mlx" || format == "omlx"
+	isNonLLMModality := modality != "" && modality != "all" && modality != "llm"
+	if format == "sherpa-onnx" {
+		if query == "" {
+			return "sherpa-onnx"
+		}
+		if !strings.Contains(strings.ToLower(query), "sherpa") {
+			return query + " sherpa-onnx"
+		}
+		return query
+	}
+	if format == "onnx" {
+		if query == "" {
+			return "ONNX"
+		}
+		if !strings.Contains(strings.ToLower(query), "onnx") {
+			return query + " ONNX"
+		}
+		return query
+	}
+	if query == "" && isNonLLMModality {
+		switch modality {
+		case "vlm":
+			return "VL"
+		case "embedding":
+			return "Embedding"
+		case "reranker":
+			return "Reranker"
+		case "asr":
+			return "ASR"
+		case "tts":
+			return "TTS"
+		case "ocr":
+			return "OCR"
+		case "image":
+			return "FLUX"
+		case "video":
+			return "Wan2.1"
+		}
+	}
 	switch {
 	case query == "" && isMLXQuery:
 		return "MLX"
@@ -530,7 +640,7 @@ func modelScopeSearchTerm(query, format, platform, arch string) string {
 		return ""
 	case query == "":
 		return "GGUF"
-	case (format == "gguf" || ((format == "compatible" || format == "auto") && preferGGUF)) && !strings.Contains(strings.ToLower(query), "gguf"):
+	case (format == "gguf" || ((format == "compatible" || format == "auto") && preferGGUF && !isNonLLMModality)) && !strings.Contains(strings.ToLower(query), "gguf"):
 		return query + " GGUF"
 	case isMLXQuery && !strings.Contains(strings.ToLower(query), "mlx"):
 		return query + " MLX"
@@ -811,9 +921,15 @@ func decodeHubItem(hub string, item map[string]any, supported []string, memoryBu
 	}
 	tags := hubTags(hub, item)
 	libraryName := firstString(item, "library_name", "LibraryName")
+	pipelineTag := firstString(item, "pipeline_tag", "PipelineTag", "Tasks")
 	format := classifyHubFormat(repoID, tags, libraryName)
+	modality := classifyHubModality(repoID, tags, pipelineTag)
 	compatible := formatIn(format, supported)
 	quantLabel, estimatedBytes := estimateHubModelMemory(repoID, format, tags, item)
+	estimatedDisk := uint64(0)
+	if estimatedBytes > 0 {
+		estimatedDisk = (estimatedBytes * 85) / 100
+	}
 	result := CustomHubSearchResult{
 		Hub:                  hub,
 		RepoID:               repoID,
@@ -821,10 +937,12 @@ func decodeHubItem(hub string, item map[string]any, supported []string, memoryBu
 		Title:                title,
 		Owner:                owner,
 		Format:               format,
+		Modality:             modality,
 		Family:               inferHubFamily(repoID, tags),
 		Compatible:           compatible,
 		Quantization:         quantLabel,
 		EstimatedMemoryBytes: estimatedBytes,
+		EstimatedDiskBytes:   estimatedDisk,
 		Fit:                  gradeHubModelFit(estimatedBytes, memoryBudget),
 		Gated:                hubGated(item),
 		Downloads:            firstInt(item, "downloads", "Downloads", "DownloadCount"),
@@ -841,16 +959,52 @@ func decodeHubItem(hub string, item map[string]any, supported []string, memoryBu
 }
 
 func populateHubEngineMetadata(result *CustomHubSearchResult) {
-	if result == nil || !result.Compatible {
+	if result == nil {
 		return
 	}
 	switch result.Format {
+	case "sherpa-onnx":
+		result.SuggestedEngine = "sherpa-onnx"
+		if result.Compatible {
+			result.CompatibleEngines = []string{"sherpa-onnx", "onnx-runtime"}
+			result.PreferredEngine = "sherpa-onnx"
+		}
+	case "onnx":
+		if result.Modality == "asr" || result.Modality == "tts" {
+			result.SuggestedEngine = "sherpa-onnx"
+		} else {
+			result.SuggestedEngine = "onnx-runtime"
+		}
+		if result.Compatible {
+			result.CompatibleEngines = []string{result.SuggestedEngine}
+			result.PreferredEngine = result.SuggestedEngine
+		}
 	case "mlx":
-		result.CompatibleEngines = []string{EngineOMLX, EngineMLX}
-		result.PreferredEngine = EngineOMLX
+		switch result.Modality {
+		case "image":
+			result.SuggestedEngine = "mflux"
+		case "video":
+			result.SuggestedEngine = "mlx-video"
+		case "asr", "tts":
+			result.SuggestedEngine = "mlx-audio"
+		default:
+			result.SuggestedEngine = EngineOMLX
+		}
+		if result.Compatible {
+			if result.SuggestedEngine == EngineOMLX {
+				result.CompatibleEngines = []string{EngineOMLX, EngineMLX}
+				result.PreferredEngine = EngineOMLX
+			} else {
+				result.CompatibleEngines = []string{result.SuggestedEngine}
+				result.PreferredEngine = result.SuggestedEngine
+			}
+		}
 	case "gguf":
-		result.CompatibleEngines = []string{"llama.cpp"}
-		result.PreferredEngine = "llama.cpp"
+		result.SuggestedEngine = "llama.cpp"
+		if result.Compatible {
+			result.CompatibleEngines = []string{"llama.cpp"}
+			result.PreferredEngine = "llama.cpp"
+		}
 	}
 }
 
@@ -1022,14 +1176,14 @@ func gradeHubModelFit(estimatedBytes uint64, budget *HubSearchMemoryBudget) stri
 	return HubFitExceedsBudget
 }
 
-func filterHubResults(results []CustomHubSearchResult, format string, supported []string) []CustomHubSearchResult {
+func filterHubResults(results []CustomHubSearchResult, format, modality string, supported []string) []CustomHubSearchResult {
 	filtered := make([]CustomHubSearchResult, 0, len(results))
 	for _, result := range results {
 		switch format {
 		case "all":
 			filtered = append(filtered, result)
-		case "gguf", "mlx":
-			if result.Format == format {
+		case "gguf", "mlx", "onnx", "sherpa-onnx":
+			if result.Format == format || (format == "onnx" && result.Format == "sherpa-onnx") {
 				filtered = append(filtered, result)
 			}
 		case "omlx":
@@ -1041,6 +1195,15 @@ func filterHubResults(results []CustomHubSearchResult, format string, supported 
 				filtered = append(filtered, result)
 			}
 		}
+	}
+	if modality != "" && modality != "all" {
+		matched := make([]CustomHubSearchResult, 0, len(filtered))
+		for _, item := range filtered {
+			if item.Modality == modality {
+				matched = append(matched, item)
+			}
+		}
+		return matched
 	}
 	return filtered
 }
@@ -1182,6 +1345,24 @@ func classifyHubFormat(repoID string, tags []string, libraryName string) string 
 		return "mlx"
 	}
 	for _, tag := range tags {
+		if strings.EqualFold(tag, "sherpa-onnx") || strings.EqualFold(tag, "sherpa_onnx") {
+			return "sherpa-onnx"
+		}
+	}
+	if strings.Contains(lowerRepo, "sherpa-onnx") || strings.Contains(lowerRepo, "sherpa_onnx") {
+		return "sherpa-onnx"
+	}
+	for _, tag := range tags {
+		switch strings.ToLower(tag) {
+		case "onnx", "onnxruntime", "onnx-runtime":
+			return "onnx"
+		}
+	}
+	if lowerLib == "onnx" || lowerLib == "onnxruntime" ||
+		strings.Contains(lowerRepo, "-onnx") || strings.Contains(lowerRepo, "_onnx") || strings.HasSuffix(lowerRepo, ".onnx") {
+		return "onnx"
+	}
+	for _, tag := range tags {
 		if strings.EqualFold(tag, "safetensors") || strings.EqualFold(tag, "transformers") {
 			return "safetensors"
 		}
@@ -1190,6 +1371,50 @@ func classifyHubFormat(repoID string, tags []string, libraryName string) string 
 		return "safetensors"
 	}
 	return "unknown"
+}
+
+func classifyHubModality(repoID string, tags []string, pipelineTag string) string {
+	pipe := strings.ToLower(strings.TrimSpace(pipelineTag))
+	switch pipe {
+	case "automatic-speech-recognition":
+		return "asr"
+	case "text-to-speech", "text-to-audio":
+		return "tts"
+	case "feature-extraction", "sentence-similarity":
+		return "embedding"
+	case "text-to-image", "image-to-image":
+		return "image"
+	case "text-to-video", "image-to-video":
+		return "video"
+	case "image-text-to-text", "visual-question-answering":
+		if strings.Contains(strings.ToLower(repoID), "ocr") {
+			return "ocr"
+		}
+		return "vlm"
+	}
+	haystack := strings.ToLower(repoID + " " + strings.Join(tags, " "))
+	switch {
+	case strings.Contains(haystack, "rerank") || strings.Contains(haystack, "cross-encoder"):
+		return "reranker"
+	case strings.Contains(haystack, "embed") || strings.Contains(haystack, "bge-") || strings.Contains(haystack, "bge_"):
+		return "embedding"
+	case strings.Contains(haystack, "pp-ocr") || strings.Contains(haystack, "paddleocr") || strings.Contains(haystack, "-ocr") || strings.Contains(haystack, "_ocr") || strings.Contains(haystack, "trocr"):
+		return "ocr"
+	case strings.Contains(haystack, "kokoro") || strings.Contains(haystack, "cosyvoice") || strings.Contains(haystack, "f5-tts") || strings.Contains(haystack, "-tts") || strings.Contains(haystack, "_tts") || strings.Contains(haystack, "text-to-speech"):
+		return "tts"
+	case strings.Contains(haystack, "whisper") || strings.Contains(haystack, "funasr") || strings.Contains(haystack, "sensevoice") || strings.Contains(haystack, "sense-voice") || strings.Contains(haystack, "zipformer") || strings.Contains(haystack, "-asr") || strings.Contains(haystack, "_asr") || strings.Contains(haystack, "automatic-speech-recognition"):
+		return "asr"
+	case strings.Contains(haystack, "t2v") || strings.Contains(haystack, "i2v") || strings.Contains(haystack, "wan2") || strings.Contains(haystack, "text-to-video") || strings.Contains(haystack, "mlx-video"):
+		return "video"
+	case strings.Contains(haystack, "flux") || strings.Contains(haystack, "z-image") || strings.Contains(haystack, "mflux") || strings.Contains(haystack, "text-to-image") || strings.Contains(haystack, "sdxl"):
+		return "image"
+	case strings.Contains(haystack, "-vl") || strings.Contains(haystack, "_vl") || strings.Contains(haystack, "vlm") || strings.Contains(haystack, "llava") || strings.Contains(haystack, "image-text-to-text"):
+		return "vlm"
+	case pipe == "text-generation" || strings.Contains(haystack, "gguf") || strings.Contains(haystack, "instruct") || strings.Contains(haystack, "chat") || strings.Contains(haystack, "qwen") || strings.Contains(haystack, "llama") || strings.Contains(haystack, "gemma") || strings.Contains(haystack, "deepseek") || strings.Contains(haystack, "mistral"):
+		return "llm"
+	default:
+		return "other"
+	}
 }
 
 func inferHubFamily(repoID string, tags []string) string {
@@ -1421,9 +1646,9 @@ func mlxSupported(platform, arch string) bool {
 
 func supportedHubFormats(platform, arch string) []string {
 	if mlxSupported(platform, arch) {
-		return []string{"gguf", "mlx"}
+		return []string{"gguf", "mlx", "onnx", "sherpa-onnx"}
 	}
-	return []string{"gguf"}
+	return []string{"gguf", "onnx", "sherpa-onnx"}
 }
 
 func searchPlatform(req CustomHubSearchRequest) (string, string) {
@@ -1458,7 +1683,16 @@ func validHubChoice(hub string) bool {
 
 func validFormatChoice(format string) bool {
 	switch format {
-	case "auto", "compatible", "gguf", "mlx", "omlx", "all":
+	case "auto", "compatible", "gguf", "mlx", "omlx", "onnx", "sherpa-onnx", "all":
+		return true
+	default:
+		return false
+	}
+}
+
+func validModalityChoice(modality string) bool {
+	switch modality {
+	case "", "all", "llm", "vlm", "embedding", "reranker", "asr", "tts", "ocr", "image", "video":
 		return true
 	default:
 		return false

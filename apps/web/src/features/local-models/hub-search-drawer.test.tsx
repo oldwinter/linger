@@ -19,6 +19,7 @@ import {
   localModelsHubSearchPath,
   type LocalModelsHubSearchResponse,
 } from "./local-models-queries";
+import { localCustomModelsPath } from "./multi-angle/custom-models-queries";
 
 const GiB = 1024 ** 3;
 const tenantId = "tenant-northstar";
@@ -107,6 +108,11 @@ function renderDrawer(
   open = true,
   onClose = vi.fn(),
 ) {
+  runtime.server.on("GET", localCustomModelsPath, () => ({
+    computer_id: computerId,
+    online: true,
+    models: [],
+  }));
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -261,6 +267,11 @@ describe("HubSearchDrawer", () => {
         status: 502,
       },
       {
+        code: "AIRGAP_BLOCKED",
+        expected: zhCN.localModels.hubSearchErrorAirgap,
+        status: 409,
+      },
+      {
         code: "HUB_SEARCH_AIRGAP_BLOCKED",
         expected: zhCN.localModels.hubSearchErrorAirgap,
         status: 409,
@@ -273,7 +284,7 @@ describe("HubSearchDrawer", () => {
       {
         code: "HUB_SEARCH_TIMEOUT",
         expected: zhCN.localModels.hubSearchErrorTimeout,
-        status: 503,
+        status: 504,
       },
       {
         code: "HUB_SEARCH_UPSTREAM_FAILED",

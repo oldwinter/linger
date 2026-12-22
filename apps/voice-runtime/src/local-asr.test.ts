@@ -14,9 +14,10 @@ import {
   voiceTrackFailureCode,
 } from "./livekit-worker.js";
 import { VoiceFailure } from "./voice-failure.js";
-import type {
-  SpeechActivity,
-  SpeechActivityDetector,
+import {
+  SileroSpeechActivityDetector,
+  type SpeechActivity,
+  type SpeechActivityDetector,
 } from "./voice-activity.js";
 
 const SAMPLE_RATE = 16_000;
@@ -2233,5 +2234,82 @@ describe("LocalASRProvider", () => {
 
     const finals = events.filter((ev) => ev.kind === "final");
     expect(finals.map((ev) => ev.text)).toEqual(["Fresh turn after discard."]);
+  });
+
+  it("reports real active vad_detector (silero, rms_fallback, unknown) on provider open and relay transcribe", async () => {
+    // 1. Before open(), activeVadDetector() is honestly "unknown".
+    const relayBodies: Record<string, unknown>[] = [];
+    const fakeFetch: typeof fetch = vi.fn(async (_url, init) => {
+      relayBodies.push(
+        JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      );
+      return new Response(JSON.stringify({ text: "hello" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const sileroSpy = vi
+      .spyOn(SileroSpeechActivityDetector, "openPrewarmed")
+      .mockResolvedValueOnce(new ScriptedVad());
+    try {
+      const providerSilero = new LocalASRProvider({
+        mode: "chat_dictation",
+        relay: {
+          url: "http://127.0.0.1:8080",
+          token: "tok",
+          tenantId: "tenant_1",
+          ownerActorId: "actor_1",
+          computerId: "computer_1",
+        },
+        fetchImpl: fakeFetch,
+        warmUp: true,
+      });
+      expect(providerSilero.activeVadDetector()).toBe("unknown");
+      const streamSilero = await providerSilero.open(
+        new AbortController().signal,
+      );
+      expect(providerSilero.activeVadDetector()).toBe("silero");
+      await providerSilero.engineSettled();
+      await streamSilero.close();
+      expect(relayBodies[0]?.vad_detector).toBe("silero");
+
+      // 2. When Silero openPrewarmed fails and falls back to RMS, reports "rms_fallback".
+      sileroSpy.mockRejectedValueOnce(
+        new Error("silero native binding missing"),
+      );
+      const observedDetectors: string[] = [];
+      const providerRms = new LocalASRProvider({
+        mode: "chat_dictation",
+        relay: {
+          url: "http://127.0.0.1:8080",
+          token: "tok",
+          tenantId: "tenant_1",
+          ownerActorId: "actor_1",
+          computerId: "computer_1",
+        },
+        fetchImpl: fakeFetch,
+        warmUp: true,
+        onVadDetectorResolved: (d) => observedDetectors.push(d),
+      });
+      const streamRms = await providerRms.open(new AbortController().signal);
+      expect(providerRms.activeVadDetector()).toBe("rms_fallback");
+      expect(observedDetectors).toEqual(["rms_fallback"]);
+      await providerRms.engineSettled();
+      await streamRms.close();
+      expect(relayBodies[1]?.vad_detector).toBe("rms_fallback");
+
+      // 3. When externalVad is true without createVad, stays honestly "unknown".
+      const providerExt = new LocalASRProvider({
+        mode: "chat_dictation",
+        externalVad: true,
+        transcribe: async () => ({ text: "" }),
+      });
+      const streamExt = await providerExt.open(new AbortController().signal);
+      expect(providerExt.activeVadDetector()).toBe("unknown");
+      await streamExt.close();
+    } finally {
+      sileroSpy.mockRestore();
+    }
   });
 });

@@ -15,6 +15,7 @@ func TestEnsureExtractedIsDeterministicAndIdempotent(t *testing.T) {
 	}
 	for _, rel := range []string{
 		filepath.Join("localmodels_multimodal", "__main__.py"),
+		filepath.Join("localmodels_multimodal", "custom_models.py"),
 		filepath.Join("localmodels_multimodal", "catalog_audio.py"),
 		filepath.Join("localmodels_multimodal", "workers", "__init__.py"),
 		filepath.Join("localmodels_multimodal", "workers", "_audio_http.py"),

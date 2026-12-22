@@ -119,12 +119,15 @@ export interface LocalASRRelayTarget {
   readonly computerId: string;
 }
 
+export type VoiceVadDetector = "silero" | "rms_fallback" | "unknown";
+
 export interface LocalASRTranscribeInput {
   readonly wav: Buffer;
   readonly modelId?: string;
   readonly language?: string;
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
+  readonly vadDetector?: VoiceVadDetector;
   readonly partial: boolean;
   readonly signal: AbortSignal;
 }
@@ -149,6 +152,8 @@ export interface LocalASRProviderOptions {
   readonly fetchImpl?: typeof fetch;
   readonly transcribe?: LocalASRTranscribeFn;
   readonly createVad?: () => Promise<SpeechActivityDetector>;
+  /** Optional observer invoked whenever open() resolves the active VAD detector. */
+  readonly onVadDetectorResolved?: (detector: VoiceVadDetector) => void;
   /** The pause after speech that closes a segment and decodes it as a final. */
   readonly segmentCloseMs?: number;
   /**
@@ -296,6 +301,7 @@ export class LocalASRProvider implements ASRProvider {
   private loading = false;
   private loadFailure?: VoiceFailure;
   private warmupAttempt = 0;
+  private vadDetector: VoiceVadDetector = "unknown";
 
   constructor(private readonly options: LocalASRProviderOptions) {
     const transcribeTimeoutMs = normalizePositiveInt(
@@ -330,22 +336,31 @@ export class LocalASRProvider implements ASRProvider {
   async open(signal: AbortSignal): Promise<ASRStream> {
     signal.throwIfAborted();
     if (this.loadFailure) throw this.loadFailure;
-    const warmup = this.warmUp(signal);
-    const vad =
+    const vadOpened =
       this.options.externalVad && !this.options.createVad
         ? undefined
         : await openVad(this.options.createVad);
     if (signal.aborted) {
-      vad?.close();
+      vadOpened?.detector.close();
       signal.throwIfAborted();
     }
+    const resolvedDetector: VoiceVadDetector = vadOpened?.kind ?? "unknown";
+    this.vadDetector = resolvedDetector;
+    this.options.onVadDetectorResolved?.(resolvedDetector);
+    const warmup = this.warmUp(signal);
     return new LocalASRStream(
       this.options,
       this.transcribeFn,
-      vad,
+      vadOpened?.detector,
+      resolvedDetector,
       signal,
       warmup,
     );
+  }
+
+  /** Reports the real VAD detector opened by this provider ("unknown" until open). */
+  activeVadDetector(): VoiceVadDetector {
+    return this.vadDetector;
   }
 
   engineLoading(): boolean {
@@ -377,6 +392,7 @@ export class LocalASRProvider implements ASRProvider {
         language: this.options.language,
         useGpu: this.options.useGpu,
         keepLoadedSeconds: this.options.keepLoadedSeconds,
+        vadDetector: this.vadDetector,
         partial: true,
         signal,
       });
@@ -497,6 +513,7 @@ class LocalASRStream implements ASRStream {
     private readonly options: LocalASRProviderOptions,
     private readonly transcribeFn: LocalASRTranscribeFn,
     private readonly vad: SpeechActivityDetector | undefined,
+    private readonly vadDetector: VoiceVadDetector,
     private readonly callerSignal: AbortSignal,
     warmup: Promise<void> = Promise.resolve(),
   ) {
@@ -1180,6 +1197,7 @@ class LocalASRStream implements ASRStream {
             language: this.options.language,
             useGpu: this.options.useGpu,
             keepLoadedSeconds: this.options.keepLoadedSeconds,
+            vadDetector: this.vadDetector,
             partial: true,
             signal: partialSignal,
           });
@@ -1453,6 +1471,7 @@ class LocalASRStream implements ASRStream {
                 language: this.options.language,
                 useGpu: this.options.useGpu,
                 keepLoadedSeconds: this.options.keepLoadedSeconds,
+                vadDetector: this.vadDetector,
                 partial: false,
                 signal: finalSignal,
               });
@@ -1803,6 +1822,9 @@ function createRelayTranscribe(
             ...(input.keepLoadedSeconds === undefined
               ? {}
               : { keep_loaded_seconds: input.keepLoadedSeconds }),
+            ...(input.vadDetector === undefined
+              ? {}
+              : { vad_detector: input.vadDetector }),
             audio_wav_base64: input.wav.toString("base64"),
           }),
           signal,
@@ -1936,12 +1958,27 @@ async function readErrorCode(
 
 async function openVad(
   createVad?: () => Promise<SpeechActivityDetector>,
-): Promise<SpeechActivityDetector> {
-  if (createVad) return createVad();
+): Promise<{ detector: SpeechActivityDetector; kind: VoiceVadDetector }> {
+  if (createVad) {
+    const detector = await createVad();
+    const kind: VoiceVadDetector =
+      detector instanceof SileroSpeechActivityDetector
+        ? "silero"
+        : detector instanceof RmsSpeechActivityDetector
+          ? "rms_fallback"
+          : "unknown";
+    return { detector, kind };
+  }
   try {
-    return await SileroSpeechActivityDetector.openPrewarmed();
+    return {
+      detector: await SileroSpeechActivityDetector.openPrewarmed(),
+      kind: "silero",
+    };
   } catch {
-    return new RmsSpeechActivityDetector();
+    return {
+      detector: new RmsSpeechActivityDetector(),
+      kind: "rms_fallback",
+    };
   }
 }
 

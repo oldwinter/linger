@@ -315,6 +315,7 @@ type App struct {
 	retention                  *retention.Sweeper
 	herdrCoreOps               herdrCoreOpCache
 	hardwareAccelPendingSync   hardwareAccelPendingStore
+	localModelOpIdem           localModelOpIdempotencyStore
 }
 
 // Deps are the outside systems TeamHub calls, and the seams a test observes

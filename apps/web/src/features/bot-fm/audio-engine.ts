@@ -239,6 +239,7 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
   let activeVoiceDropCleanup: (() => void) | null = null;
+  let lifecycleGen = 0;
   let voiceDropGen = 0;
   let isDucking = false;
   let status: BotFmEngineStatus = "off";
@@ -389,7 +390,9 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
     return ctx;
   }
 
-  async function ensureRunning(): Promise<BotFmEngineStatus> {
+  async function ensureRunning(
+    expectedLifecycleGen: number,
+  ): Promise<BotFmEngineStatus> {
     const activeCtx = ensureContext();
     if (!activeCtx) {
       status = "unsupported";
@@ -402,6 +405,14 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
       } catch {
         // Autoplay policy blocked resume until explicit user gesture.
       }
+    }
+
+    if (
+      expectedLifecycleGen !== lifecycleGen ||
+      ctx !== activeCtx ||
+      activeCtx.state === "closed"
+    ) {
+      return "off";
     }
 
     status = activeCtx.state === "running" ? "playing" : "suspended";
@@ -447,12 +458,14 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
 
   return {
     async start(nextConfig) {
+      const myGen = ++lifecycleGen;
       config = {
         ambientEnabled: nextConfig.ambientEnabled,
         ambientVolume: clampUnit(nextConfig.ambientVolume),
         muted: nextConfig.muted,
       };
-      const nextStatus = await ensureRunning();
+      const nextStatus = await ensureRunning(myGen);
+      if (myGen !== lifecycleGen || nextStatus === "off") return "off";
       if (nextStatus === "unsupported") return nextStatus;
       if (config.ambientEnabled) {
         startAmbientGraph();
@@ -464,7 +477,9 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
     },
 
     async resume() {
-      const nextStatus = await ensureRunning();
+      const myGen = ++lifecycleGen;
+      const nextStatus = await ensureRunning(myGen);
+      if (myGen !== lifecycleGen || nextStatus === "off") return "off";
       if (
         nextStatus === "playing" &&
         config.ambientEnabled &&
@@ -477,15 +492,21 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
     },
 
     async suspend() {
+      const myGen = ++lifecycleGen;
       if (!ctx || ctx.state === "closed") return;
-      if (ctx.state === "running") {
+      const targetCtx = ctx;
+      if (targetCtx.state === "running") {
         try {
-          await ctx.suspend();
+          await targetCtx.suspend();
         } catch {
           // Ignore browser-specific suspend errors.
         }
       }
-      if (ctx && ctx.state === "suspended") {
+      if (
+        myGen === lifecycleGen &&
+        ctx === targetCtx &&
+        targetCtx.state === "suspended"
+      ) {
         status = "suspended";
       }
     },
@@ -506,8 +527,15 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
     },
 
     async playEarcon(kind) {
-      const nextStatus = await ensureRunning();
-      if (nextStatus !== "playing" || !ctx || !earconBusGain) {
+      const myLifecycleGen = lifecycleGen;
+      const nextStatus = await ensureRunning(myLifecycleGen);
+      if (
+        myLifecycleGen !== lifecycleGen ||
+        nextStatus !== "playing" ||
+        !ctx ||
+        ctx.state !== "running" ||
+        !earconBusGain
+      ) {
         return nextStatus;
       }
 
@@ -601,8 +629,15 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
 
     async playVoiceDrop(audioBase64) {
       if (!audioBase64.trim()) return false;
-      const nextStatus = await ensureRunning();
-      if (nextStatus !== "playing" || !ctx || !voiceDropBusGain) {
+      const myLifecycleGen = lifecycleGen;
+      const nextStatus = await ensureRunning(myLifecycleGen);
+      if (
+        myLifecycleGen !== lifecycleGen ||
+        nextStatus !== "playing" ||
+        !ctx ||
+        ctx.state !== "running" ||
+        !voiceDropBusGain
+      ) {
         return false;
       }
 
@@ -617,9 +652,10 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
       }
 
       if (
+        myLifecycleGen !== lifecycleGen ||
         myGen !== voiceDropGen ||
         !ctx ||
-        ctx.state === "closed" ||
+        ctx.state !== "running" ||
         !voiceDropBusGain
       ) {
         return false;
@@ -690,6 +726,7 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
     },
 
     stop() {
+      lifecycleGen += 1;
       stopActiveVoiceDrop();
       clearAllTimers();
       teardownAmbientGraph();

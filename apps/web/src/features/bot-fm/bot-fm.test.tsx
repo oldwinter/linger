@@ -906,4 +906,97 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
     expect(track1()).toHaveTextContent("Off");
     expect(track1()).toHaveAttribute("aria-pressed", "false");
   });
+
+  it("isolates Bot FM engine ownership across superseded resume() and cancels pending disabled-state preview on exclusive audio focus yield", async () => {
+    const createdContexts: Array<{
+      ctx: MockAudioContext;
+      resolveResume?: () => void;
+    }> = [];
+
+    class DeferredResumeAudioContext extends MockAudioContext {
+      override state: AudioContextState = "suspended";
+      private readonly entry: {
+        ctx: MockAudioContext;
+        resolveResume?: () => void;
+      };
+
+      constructor() {
+        super();
+        this.entry = { ctx: this };
+        createdContexts.push(this.entry);
+      }
+
+      override resume() {
+        return new Promise<void>((resolve) => {
+          this.entry.resolveResume = () => {
+            if (!this.closed) {
+              this.state = "running";
+            }
+            resolve();
+          };
+        });
+      }
+    }
+
+    vi.stubGlobal("AudioContext", DeferredResumeAudioContext);
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine,
+    }));
+
+    // 1. Old enableBotFm() awaits AudioContext.resume() -> exclusive audio pauses it ->
+    //    new enableBotFm() starts fresh running context -> old resume() settles late.
+    //    Old task must NOT stop or close the new session's AudioContext.
+    const firstEnable = enableBotFm();
+    await waitFor(() =>
+      expect(createdContexts[0]?.resolveResume).toBeDefined(),
+    );
+
+    pauseBotFmForExclusiveAudio();
+    expect(createdContexts[0]!.ctx.closed).toBe(true);
+
+    const secondEnable = enableBotFm();
+    await waitFor(() =>
+      expect(createdContexts[1]?.resolveResume).toBeDefined(),
+    );
+    createdContexts[1]!.resolveResume!();
+    await expect(secondEnable).resolves.toBe("playing");
+    expect(createdContexts[1]!.ctx.closed).toBe(false);
+    expect(getBotFmState()).toMatchObject({
+      audioStatus: "playing",
+      enabled: true,
+    });
+
+    // Release the stale first resume() — must leave session #2 alive and running.
+    createdContexts[0]!.resolveResume!();
+    await expect(firstEnable).resolves.toBe("off");
+    expect(createdContexts[1]!.ctx.closed).toBe(false);
+    expect(createdContexts[1]!.ctx.state).toBe("running");
+    expect(getBotFmState()).toMatchObject({
+      audioStatus: "playing",
+      enabled: true,
+    });
+
+    // 2. Disabled-state preview awaiting AudioContext.resume() must yield when
+    //    exclusive audio claims focus and schedule 0 oscillators after resume resolves.
+    resetBotFmForTest();
+    createdContexts.length = 0;
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine,
+    }));
+    expect(getBotFmState().enabled).toBe(false);
+
+    const previewPromise = previewBotFmEarcon("done");
+    await waitFor(() =>
+      expect(createdContexts[0]?.resolveResume).toBeDefined(),
+    );
+
+    // Exclusive audio focus claimed while preview is suspended in resume().
+    pauseBotFmForExclusiveAudio();
+    expect(createdContexts[0]!.ctx.closed).toBe(true);
+
+    // Late resume() settles — engine must NOT schedule any preview oscillators.
+    createdContexts[0]!.resolveResume!();
+    await expect(previewPromise).resolves.toBe("off");
+    expect(createdContexts[0]!.ctx.oscillators).toHaveLength(0);
+  });
 });

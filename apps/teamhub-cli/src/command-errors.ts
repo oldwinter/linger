@@ -231,7 +231,14 @@ function remoteErrorMessage(
   code: string,
   command: string | undefined,
   hasIssues: boolean,
+  details?: Record<string, unknown>,
 ): string {
+  if (code === "operation_forbidden" && details?.reason === "AIRGAP_BLOCKED") {
+    return "Air-Gapped Mode is active on the Local Computer; remote network access is blocked.";
+  }
+  if (code === "dependency_unavailable" && details?.http_status === 504) {
+    return "The Local Computer request timed out; check whether the computer is busy and run this command again.";
+  }
   if (code === "version_conflict" && !command?.startsWith("docs ")) {
     return "The resource changed since it was read; read it again before retrying.";
   }
@@ -262,7 +269,7 @@ export function formatCommandError(
   const message =
     error.origin === "local"
       ? singleLine(error.message)
-      : remoteErrorMessage(code, context.command, hasIssues);
+      : remoteErrorMessage(code, context.command, hasIssues, error.details);
   const details = Object.fromEntries(
     [
       "http_status",

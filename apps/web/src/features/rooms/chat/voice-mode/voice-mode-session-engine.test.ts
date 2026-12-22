@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { roomMessagesQueryKey } from "@/features/rooms/room-queries";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubVoiceLiveRuntimeEvent } from "@/features/teamhub/teamhub-types";
+import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
 import type { VoiceModeEvent } from "./voice-mode-controller";
 import type { VoiceModeSession } from "./voice-mode-session";
 import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
@@ -10,6 +15,13 @@ import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
 } from "./voice-call-summary-store";
+import { runReadAloudSession } from "../../read-aloud-lingerx/read-aloud-controller";
+import {
+  beginReadAloudSession,
+  getReadAloudSnapshot,
+  resetReadAloudStoreForTest,
+  stopReadAloud,
+} from "../../read-aloud-lingerx/read-aloud-store";
 
 interface Opened {
   receive: (event: VoiceModeEvent) => void;
@@ -51,6 +63,7 @@ const dictation = vi.hoisted(() => ({
   opened: undefined as undefined | Opened,
   open: vi.fn(),
   close: vi.fn(async () => undefined),
+  setMuted: vi.fn(async (_muted: boolean) => undefined),
   setSoundOff: vi.fn(),
   speakReply: vi.fn(),
   cancelReplySpeech: vi.fn(),
@@ -62,7 +75,7 @@ vi.mock("./voice-mode-transport", () => ({
     const conn = {
       close: dictation.close,
       commit: async () => undefined,
-      setMuted: async () => undefined,
+      setMuted: dictation.setMuted,
       setSoundOff: dictation.setSoundOff,
       speakReply: dictation.speakReply,
       cancelReplySpeech: dictation.cancelReplySpeech,
@@ -438,5 +451,928 @@ describe("Voice Mode session engine live mode", () => {
     ]);
     expect(summaries[0]!.actionItems.length).toBeGreaterThanOrEqual(2);
     engine.dispose();
+  });
+
+  it("keeps dictation microphone muted across handoff from auto-read to manual read-aloud and never kills manual read-aloud on soundOff or exit", async () => {
+    resetReadAloudStoreForTest();
+
+    interface FakeUtterance {
+      lang: string;
+      onend: (() => void) | null;
+      onerror: ((event: { error?: string }) => void) | null;
+      rate: number;
+      text: string;
+      voice: SpeechSynthesisVoice | null;
+      volume: number;
+    }
+
+    const localEnVoice = {
+      default: true,
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+      voiceURI: "Samantha",
+    } as SpeechSynthesisVoice;
+    const spoken: FakeUtterance[] = [];
+    const cancel = vi.fn();
+    const synth = {
+      addEventListener: vi.fn(),
+      cancel,
+      getVoices: vi.fn(() => [localEnVoice]),
+      pause: vi.fn(),
+      paused: false,
+      pending: false,
+      removeEventListener: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn((utterance: FakeUtterance) => {
+        spoken.push(utterance);
+      }),
+      speaking: false,
+    };
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: synth,
+      writable: true,
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class MockUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: { error?: string }) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: SpeechSynthesisVoice | null = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(voiceSettingsQueryKey(target.tenantId), {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "system",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_volume: 100,
+      use_gpu: true,
+    });
+    queryClient.setQueryData(
+      roomMessagesQueryKey(target.tenantId, target.roomId),
+      { pageParams: [undefined], pages: [{ items: [] }] },
+    );
+
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // 1. Dictation receives an assistant reply and begins system auto-read (mutes mic).
+      queryClient.setQueryData(
+        roomMessagesQueryKey(target.tenantId, target.roomId),
+        {
+          pageParams: [undefined],
+          pages: [
+            {
+              items: [
+                {
+                  attachments: [],
+                  author: {
+                    display_name: "Nova",
+                    id: "actor-nova",
+                    kind: "agent",
+                    tenant_id: target.tenantId,
+                  },
+                  created_at: new Date(Date.now() + 5_000).toISOString(),
+                  id: "msg-auto-reply",
+                  message_kind: "conversation",
+                  raw_message: "Auto dictation reply speaking now.",
+                  room_id: target.roomId,
+                  segments: [
+                    {
+                      content: "Auto dictation reply speaking now.",
+                      type: "text",
+                    },
+                  ],
+                  tenant_id: target.tenantId,
+                },
+              ],
+            },
+          ],
+        },
+      );
+
+      await vi.waitFor(() => expect(spoken).toHaveLength(1));
+      expect(dictation.setMuted).toHaveBeenCalledWith(true);
+      dictation.setMuted.mockClear();
+
+      // 2. User triggers manual single-reply read-aloud during active auto-read:
+      // dictation speech is canceled, mic stays muted (NO setMuted(false) echo!).
+      const token = beginReadAloudSession({
+        messageId: "msg-manual-read",
+        previewText: "Manual read aloud",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      const manualRun = runReadAloudSession(token, {
+        messageId: "msg-manual-read",
+        rawText: "Manual read aloud takes over cleanly.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      await vi.waitFor(() => expect(spoken).toHaveLength(2));
+      expect(dictation.cancelReplySpeech).toHaveBeenCalledWith("read_aloud");
+      expect(dictation.setMuted).not.toHaveBeenCalledWith(false);
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        messageId: "msg-manual-read",
+        status: "playing",
+      });
+
+      // 3. Toggling reply soundOff during manual read-aloud must NOT call cancel()
+      // or kill manual read-aloud.
+      const cancelBeforeSoundOff = cancel.mock.calls.length;
+      engine.setSoundOff(true);
+      expect(cancel.mock.calls.length).toBe(cancelBeforeSoundOff);
+      expect(getReadAloudSnapshot().status).toBe("playing");
+
+      // 4. Finishing manual read-aloud restores dictation microphone listening safely.
+      spoken[1]!.onend?.();
+      await manualRun;
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(dictation.setMuted).toHaveBeenCalledWith(false);
+
+      // 5. Exiting dictation while a second manual read-aloud is active must NOT
+      // call speechSynthesis.cancel() or stop manual read-aloud.
+      const token2 = beginReadAloudSession({
+        messageId: "msg-manual-during-exit",
+        previewText: "Survives exit",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      const manualRun2 = runReadAloudSession(token2, {
+        messageId: "msg-manual-during-exit",
+        rawText: "Keeps reading even as dictation exits.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      await vi.waitFor(() => expect(spoken).toHaveLength(3));
+      const cancelBeforeExit = cancel.mock.calls.length;
+
+      await engine.exit();
+      expect(cancel.mock.calls.length).toBe(cancelBeforeExit);
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        messageId: "msg-manual-during-exit",
+        status: "playing",
+      });
+
+      stopReadAloud();
+      await manualRun2;
+    } finally {
+      engine.dispose();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("waits for pending hardware mute confirmation before manual read-aloud speaks and blocks user unmute from reopening the mic during playback", async () => {
+    resetReadAloudStoreForTest();
+
+    interface FakeUtterance {
+      lang: string;
+      onend: (() => void) | null;
+      onerror: ((event: { error?: string }) => void) | null;
+      rate: number;
+      text: string;
+      voice: SpeechSynthesisVoice | null;
+      volume: number;
+    }
+
+    const localEnVoice = {
+      default: true,
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+      voiceURI: "Samantha",
+    } as SpeechSynthesisVoice;
+    const spoken: FakeUtterance[] = [];
+    const synth = {
+      addEventListener: vi.fn(),
+      cancel: vi.fn(),
+      getVoices: vi.fn(() => [localEnVoice]),
+      pause: vi.fn(),
+      paused: false,
+      pending: false,
+      removeEventListener: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn((utterance: FakeUtterance) => {
+        spoken.push(utterance);
+      }),
+      speaking: false,
+    };
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: synth,
+      writable: true,
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class MockUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: { error?: string }) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: SpeechSynthesisVoice | null = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    let resolveHardwareMute!: () => void;
+    let pendingHardwareMute = true;
+    dictation.setMuted.mockImplementation(async (nextMuted: boolean) => {
+      if (nextMuted && pendingHardwareMute) {
+        await new Promise<void>((resolve) => {
+          resolveHardwareMute = () => {
+            pendingHardwareMute = false;
+            resolve();
+          };
+        });
+      }
+    });
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(voiceSettingsQueryKey(target.tenantId), {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "system",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_volume: 100,
+      use_gpu: true,
+    });
+    queryClient.setQueryData(
+      roomMessagesQueryKey(target.tenantId, target.roomId),
+      { pageParams: [undefined], pages: [{ items: [] }] },
+    );
+
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // 1. Auto-read starts and suspends while waiting for hardware setMuted(true).
+      queryClient.setQueryData(
+        roomMessagesQueryKey(target.tenantId, target.roomId),
+        {
+          pageParams: [undefined],
+          pages: [
+            {
+              items: [
+                {
+                  attachments: [],
+                  author: {
+                    display_name: "Nova",
+                    id: "actor-nova",
+                    kind: "agent",
+                    tenant_id: target.tenantId,
+                  },
+                  created_at: new Date(Date.now() + 5_000).toISOString(),
+                  id: "msg-auto-muting",
+                  message_kind: "conversation",
+                  raw_message: "Auto reply waiting on hardware mute.",
+                  room_id: target.roomId,
+                  segments: [
+                    {
+                      content: "Auto reply waiting on hardware mute.",
+                      type: "text",
+                    },
+                  ],
+                  tenant_id: target.tenantId,
+                },
+              ],
+            },
+          ],
+        },
+      );
+
+      await vi.waitFor(() => expect(resolveHardwareMute).toBeDefined());
+
+      // 2. While hardware mute is STILL pending, user starts manual read-aloud.
+      const token = beginReadAloudSession({
+        messageId: "msg-manual-wait-mute",
+        previewText: "Waits for hardware mute",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      const manualRun = runReadAloudSession(token, {
+        messageId: "msg-manual-wait-mute",
+        rawText: "Manual speech must wait for physical mic mute confirmation.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+
+      // Even after 60ms, speak() must NOT have been called while mic is unmuted.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(spoken).toHaveLength(0);
+
+      // 3. Hardware mute resolves -> manual read-aloud now speaks safely.
+      resolveHardwareMute();
+      await vi.waitFor(() => expect(spoken).toHaveLength(1));
+      expect(spoken[0]!.text).toContain("Manual speech must wait");
+
+      // 4. User clicks mute then unmute while manual read-aloud is actively playing:
+      // hardware microphone must NOT reopen until playback ends.
+      dictation.setMuted.mockClear();
+      await engine.setMuted(true);
+      await engine.setMuted(false);
+      expect(dictation.setMuted).not.toHaveBeenCalledWith(false);
+
+      // 5. Once manual read-aloud finishes, serialized hardware mute restores mic.
+      spoken[0]!.onend?.();
+      await manualRun;
+      await vi.waitFor(() =>
+        expect(dictation.setMuted).toHaveBeenCalledWith(false),
+      );
+    } finally {
+      dictation.setMuted.mockImplementation(async () => undefined);
+      engine.dispose();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("fails closed without speaking or playing local audio when dictation hardware setMuted(true) rejects", async () => {
+    resetReadAloudStoreForTest();
+    clearToasts();
+
+    const localEnVoice = {
+      default: true,
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+      voiceURI: "com.apple.voice.compact.en-US.Samantha",
+    } as SpeechSynthesisVoice;
+    const spoken: Array<{ text: string }> = [];
+    const synth = {
+      addEventListener: vi.fn(),
+      cancel: vi.fn(),
+      getVoices: vi.fn(() => [localEnVoice]),
+      pause: vi.fn(),
+      paused: false,
+      pending: false,
+      removeEventListener: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn((utterance: { text: string }) => {
+        spoken.push(utterance);
+      }),
+      speaking: false,
+    };
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: synth,
+      writable: true,
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class MockUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: { error?: string }) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: SpeechSynthesisVoice | null = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    const audioPlaySpy = vi.fn(async () => undefined);
+    const revokeSpy = vi.fn();
+    vi.stubGlobal(
+      "Audio",
+      class MockAudio {
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        playbackRate = 1;
+        volume = 1;
+        play = audioPlaySpy;
+        pause = vi.fn();
+      },
+    );
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-local-audio");
+    URL.revokeObjectURL = revokeSpy;
+
+    dictation.setMuted.mockRejectedValue(new Error("hardware mute failed"));
+
+    const mockLocalClient = {
+      api: {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/tenants/{tenantId}/voice-settings") {
+            return {
+              data: {
+                keep_loaded_seconds: 900,
+                language: "auto",
+                local_computer_id: "comp-1",
+                silence_timeout_seconds: 0,
+                speech_provider: "local",
+                tts_auto_read_reply: false,
+                tts_coexist_policy: "yield_to_llm",
+                tts_engine: "local",
+                tts_model_id: "kokoro-v1.1-zh",
+                tts_show_read_button: true,
+                tts_speed: 1,
+                tts_voice: "af_heart",
+                tts_volume: 100,
+                use_gpu: true,
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          if (
+            path ===
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts"
+          ) {
+            return {
+              data: {
+                available: true,
+                models: [
+                  {
+                    default_voice: "af_heart",
+                    id: "kokoro-v1.1-zh",
+                    sample_rate: 24_000,
+                    state: "loaded",
+                    voices: [{ id: "af_heart", language: "en" }],
+                  },
+                ],
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          return { data: {}, response: new Response(null, { status: 200 }) };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            audio_wav_base64: btoa("RIFF0000WAVE"),
+            content_type: "audio/wav",
+          },
+          response: new Response(null, { status: 200 }),
+        })),
+      },
+      listTenantLocalComputers: vi.fn(async () => ({
+        items: [{ computer_id: "comp-1", status: "online" }],
+      })),
+    } as unknown as TeamHubClient;
+
+    const queryClient = new QueryClient();
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: mockLocalClient,
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // 1. Manual system read-aloud fails closed with 0 speak() calls.
+      const systemToken = beginReadAloudSession({
+        messageId: "msg-mute-fail-system",
+        previewText: "Mute fail system",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      await runReadAloudSession(systemToken, {
+        messageId: "msg-mute-fail-system",
+        rawText: "Must never speak into an unmuted microphone.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      expect(spoken).toHaveLength(0);
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot().length).toBeGreaterThanOrEqual(1);
+
+      // 2. Manual local TTS read-aloud also fails closed with 0 play() and 0 speak() calls.
+      clearToasts();
+      const localToken = beginReadAloudSession({
+        messageId: "msg-mute-fail-local",
+        previewText: "Mute fail local",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      await runReadAloudSession(localToken, {
+        client: mockLocalClient,
+        messageId: "msg-mute-fail-local",
+        queryClient: new QueryClient(),
+        rawText: "Must never play local audio into an unmuted microphone.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      expect(audioPlaySpy).not.toHaveBeenCalled();
+      expect(spoken).toHaveLength(0);
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot().length).toBeGreaterThanOrEqual(1);
+    } finally {
+      dictation.setMuted.mockImplementation(async () => undefined);
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+      engine.dispose();
+      clearToasts();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps microphone muted across overlapping dictation auto-replies when reply #1 expires while awaiting hardware mute", async () => {
+    resetReadAloudStoreForTest();
+
+    const localEnVoice = {
+      default: true,
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+      voiceURI: "com.apple.voice.compact.en-US.Samantha",
+    } as SpeechSynthesisVoice;
+    interface FakeUtterance {
+      onend: (() => void) | null;
+      onerror: ((event: { error?: string }) => void) | null;
+      text: string;
+    }
+    const spoken: FakeUtterance[] = [];
+    const synth = {
+      addEventListener: vi.fn(),
+      cancel: vi.fn(),
+      getVoices: vi.fn(() => [localEnVoice]),
+      pause: vi.fn(),
+      paused: false,
+      pending: false,
+      removeEventListener: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn((utterance: FakeUtterance) => {
+        spoken.push(utterance);
+      }),
+      speaking: false,
+    };
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: synth,
+      writable: true,
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class MockUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: { error?: string }) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: SpeechSynthesisVoice | null = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    let resolveFirstMute!: () => void;
+    let blockFirstMute = true;
+    dictation.setMuted.mockImplementation(async (nextMuted: boolean) => {
+      if (nextMuted && blockFirstMute) {
+        blockFirstMute = false;
+        await new Promise<void>((resolve) => {
+          resolveFirstMute = resolve;
+        });
+      }
+    });
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(voiceSettingsQueryKey(target.tenantId), {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "system",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_volume: 100,
+      use_gpu: true,
+    });
+    queryClient.setQueryData(
+      roomMessagesQueryKey(target.tenantId, target.roomId),
+      { pageParams: [undefined], pages: [{ items: [] }] },
+    );
+
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      const baseMs = Date.now() + 5_000;
+      const makeAgentMsg = (id: string, text: string, offsetMs: number) => ({
+        attachments: [],
+        author: {
+          display_name: "Nova",
+          id: "actor-nova",
+          kind: "agent",
+          tenant_id: target.tenantId,
+        },
+        created_at: new Date(baseMs + offsetMs).toISOString(),
+        id,
+        message_kind: "conversation",
+        raw_message: text,
+        room_id: target.roomId,
+        segments: [{ content: text, type: "text" }],
+        tenant_id: target.tenantId,
+      });
+
+      // 1. Reply #1 arrives and suspends awaiting hardware setMuted(true).
+      const msg1 = makeAgentMsg("msg-auto-overlap-1", "First auto reply.", 0);
+      queryClient.setQueryData(
+        roomMessagesQueryKey(target.tenantId, target.roomId),
+        { pageParams: [undefined], pages: [{ items: [msg1] }] },
+      );
+      await vi.waitFor(() => expect(resolveFirstMute).toBeDefined());
+
+      // 2. Reply #2 arrives while reply #1 is STILL waiting on setMuted(true).
+      const msg2 = makeAgentMsg(
+        "msg-auto-overlap-2",
+        "Second auto reply must stay muted.",
+        100,
+      );
+      queryClient.setQueryData(
+        roomMessagesQueryKey(target.tenantId, target.roomId),
+        { pageParams: [undefined], pages: [{ items: [msg1, msg2] }] },
+      );
+
+      // Give microtasks a chance so reply #2 enters speakSystemReply before mute resolves.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // 3. Hardware mute resolves -> reply #1 is superseded, MUST NOT unmute reply #2.
+      resolveFirstMute();
+
+      await vi.waitFor(() =>
+        expect(spoken.some((u) => u.text.includes("Second auto reply"))).toBe(
+          true,
+        ),
+      );
+      expect(dictation.setMuted).not.toHaveBeenCalledWith(false);
+
+      // 4. Only after reply #2 ends (plus tail guard) should hardware unmute.
+      const reply2Utterance = spoken.find((u) =>
+        u.text.includes("Second auto reply"),
+      )!;
+      reply2Utterance.onend?.();
+      await vi.waitFor(
+        () => expect(dictation.setMuted).toHaveBeenCalledWith(false),
+        { timeout: 1_500 },
+      );
+    } finally {
+      dictation.setMuted.mockImplementation(async () => undefined);
+      engine.dispose();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("immediately aborts a hanging first local synthesis POST and settles to idle with one toast when hardware setMuted(true) rejects", async () => {
+    resetReadAloudStoreForTest();
+    clearToasts();
+
+    const audioPlaySpy = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "Audio",
+      class MockAudio {
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        playbackRate = 1;
+        volume = 1;
+        play = audioPlaySpy;
+        pause = vi.fn();
+      },
+    );
+
+    let rejectHardwareMute!: (err: Error) => void;
+    dictation.setMuted.mockImplementation(
+      (nextMuted: boolean) =>
+        new Promise<undefined>((resolve, reject) => {
+          if (nextMuted) {
+            rejectHardwareMute = reject;
+          } else {
+            resolve(undefined);
+          }
+        }),
+    );
+
+    let postSignal: AbortSignal | undefined;
+    const postAbortEvents: number[] = [];
+    const mockLocalClient = {
+      api: {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/tenants/{tenantId}/voice-settings") {
+            return {
+              data: {
+                keep_loaded_seconds: 900,
+                language: "auto",
+                local_computer_id: "comp-1",
+                silence_timeout_seconds: 0,
+                speech_provider: "local",
+                tts_auto_read_reply: false,
+                tts_coexist_policy: "yield_to_llm",
+                tts_engine: "local",
+                tts_model_id: "kokoro-v1.1-zh",
+                tts_show_read_button: true,
+                tts_speed: 1,
+                tts_voice: "af_heart",
+                tts_volume: 100,
+                use_gpu: true,
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          if (
+            path ===
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts"
+          ) {
+            return {
+              data: {
+                available: true,
+                models: [
+                  {
+                    default_voice: "af_heart",
+                    id: "kokoro-v1.1-zh",
+                    sample_rate: 24_000,
+                    state: "loaded",
+                    voices: [{ id: "af_heart", language: "en" }],
+                  },
+                ],
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          return { data: {}, response: new Response(null, { status: 200 }) };
+        }),
+        POST: vi.fn(
+          (
+            _path: string,
+            init?: {
+              signal?: AbortSignal;
+            },
+          ) => {
+            postSignal = init?.signal;
+            postSignal?.addEventListener("abort", () => {
+              postAbortEvents.push(1);
+            });
+            // Intentionally hang forever unless aborted by hardware-mute rejection.
+            return new Promise<never>(() => undefined);
+          },
+        ),
+      },
+      listTenantLocalComputers: vi.fn(async () => ({
+        items: [{ computer_id: "comp-1", status: "online" }],
+      })),
+    } as unknown as TeamHubClient;
+
+    const queryClient = new QueryClient();
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: mockLocalClient,
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      const token = beginReadAloudSession({
+        messageId: "msg-r5-hanging-post-mute-fail",
+        previewText: "Hanging POST fails immediately on mute error",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+      void runReadAloudSession(token, {
+        client: mockLocalClient,
+        messageId: "msg-r5-hanging-post-mute-fail",
+        queryClient: new QueryClient(),
+        rawText: "First local chunk hangs while hardware mute rejects.",
+        roomId: target.roomId,
+        tenantId: target.tenantId,
+      });
+
+      // Wait until both hardware setMuted(true) AND chunk 0 synthesis POST are in flight.
+      await vi.waitFor(() => {
+        expect(rejectHardwareMute).toBeDefined();
+        expect(postSignal).toBeDefined();
+      });
+      expect(postSignal!.aborted).toBe(false);
+      expect(getReadAloudSnapshot().status).toBe("loading");
+
+      // Reject hardware mute while the chunk 0 POST never settles.
+      rejectHardwareMute(new Error("hardware mic mute rejected"));
+
+      await vi.waitFor(() => {
+        expect(postSignal!.aborted).toBe(true);
+        expect(getReadAloudSnapshot().status).toBe("idle");
+      });
+      expect(postAbortEvents).toHaveLength(1);
+      expect(getToastsSnapshot()).toHaveLength(1);
+      expect(audioPlaySpy).not.toHaveBeenCalled();
+    } finally {
+      dictation.setMuted.mockImplementation(async () => undefined);
+      engine.dispose();
+      clearToasts();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
   });
 });

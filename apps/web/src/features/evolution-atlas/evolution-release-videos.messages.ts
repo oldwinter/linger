@@ -115,10 +115,10 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "Completes native Swift iOS Waves 4–9 and Android on-device LLM chat, adds pure-outbound Feishu / Lark and Slack channels, Group threads, steer-first chat, element-snapping Point & Chat, Evolution Atlas release theater, and 10-file single-package releases.",
 
     release_v0_12_0_title:
-      "Local Voice Engines, Unified Gateway, Storage & 9-Channel Side-Chat Tree",
-    release_v0_12_0_motif: "Production Cut Pending",
+      "Local Multimodal Hub, Honest Telemetry, Visible Folders & Unified Gateway",
+    release_v0_12_0_motif: "The Continuous Signal Tape & Archival Folio",
     release_v0_12_0_summary:
-      "Introduces multi-category Local Models with Kokoro v1.1, Qwen3-TTS, FunASR Nano, and Qwen3-ASR voice engines, low-memory Unified Gateway Mode, unified Storage & Files and flattened Settings with an Orca-style Resource Manager, all 9 IM channels in the Another Me side-chat tree, dedicated Point & Chat privacy shield settings, and opt-in Developer Mode. Release showcase film is currently in production.",
+      "Connects local voice and images into traceable desktop outputs: Local Models Hub with Kokoro v1.1, Qwen3-TTS, FunASR Nano, Qwen3-ASR, ONNX embeddings/reranker, PP-OCRv6, and dual-lane background queues; in-place Live Center popovers with voice dictation and pin/box annotation; per-reply inference telemetry and one-click code downloads; all 9 IM channels in the Another Me side-chat tree; visible ~/LingerX/Assistants/ folders and unified Storage & Files; and low-memory Gateway Mode with native DeepSeek Harness.",
   },
 );
 

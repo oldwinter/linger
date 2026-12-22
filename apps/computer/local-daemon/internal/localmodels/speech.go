@@ -73,6 +73,7 @@ var (
 	speechRuntimeStates    = []string{"stopped", "standby", "loading", "loaded", "error"}
 	speechRequestedDevices = []string{"gpu", "cpu"}
 	speechEffectiveDevices = []string{"cuda", "metal", "vulkan", "directml", "cpu"}
+	speechVadDetectors     = []string{"silero", "rms_fallback", "unknown"}
 	speechFallbackReasons  = []string{
 		"insufficient_vram", "insufficient_unified_memory", "memory_pressure_warn",
 		"memory_pressure_critical", "driver_update_required", "vulkan_unavailable",

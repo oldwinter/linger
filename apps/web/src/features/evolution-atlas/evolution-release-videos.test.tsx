@@ -77,9 +77,10 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.9.0",
       "v0.10.0",
       "v0.11.0",
+      "v0.12.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
-    expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("upcoming");
+    expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -155,15 +156,15 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 11 ready releases show spine play micro-badges; v0.12.0 shows a quiet upcoming indicator.
+    // All 12 ready releases show spine play micro-badges.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
       ).toBeInTheDocument();
     }
     expect(
-      screen.getByTestId("evolution-spine-video-upcoming-v0.12.0"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("evolution-spine-video-upcoming-v0.12.0"),
+    ).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
     // Hovering v0.9.0 spine badge reveals compact motif preview popover without any network fetch
@@ -475,7 +476,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       within(v11Card).getByTestId("evolution-inspector-watch-film"),
     ).toBeInTheDocument();
 
-    // Upcoming v0.12.0 node shows quiet upcoming message in Inspector
+    // Published v0.12.0 node shows its localized release film card and Watch button in Inspector
     fireEvent.click(
       screen.getByTestId("atlas-node-local-models-voice-gateway-v012"),
     );
@@ -484,7 +485,10 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(v12Card).toHaveAttribute("data-version", "v0.12.0");
     expect(v12Card).toHaveTextContent(
-      zhShard.evolutionAtlasVideos.inspectorUpcomingHint,
+      zhShard.evolutionAtlasVideos.release_v0_12_0_motif,
     );
+    expect(
+      within(v12Card).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
   });
 });

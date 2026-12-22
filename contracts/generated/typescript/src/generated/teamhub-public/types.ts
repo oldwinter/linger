@@ -1362,6 +1362,77 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List user-registered custom local models on an owned Local Computer.
+     * @description Read-only listing of remotely installed custom models and read-only locally imported weight directories registered on the owned Local Computer. Does not mutate custom-models.json or model weights (embedded helper scripts are extracted once under stateDir during daemon startup).
+     */
+    get: operations["listLocalComputerCustomModels"];
+    put?: never;
+    /**
+     * Install a remote HuggingFace/ModelScope custom model or import an existing local weights directory.
+     * @description Registers and downloads a remote repository into managed custom storage or registers a local weights directory in non-destructive read-only reference mode. Remote installs are blocked with 409 AIRGAP_BLOCKED when Air-Gapped Mode is active.
+     */
+    post: operations["installLocalComputerCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Probe a remote HuggingFace or ModelScope repository for weight format, category, engine, and size. */
+    post: operations["probeLocalComputerCustomModel"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/{modelId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        modelId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Remove or cancel a custom local model registration.
+     * @description For locally imported folders, removes only the registry entry without deleting or touching the user's external folder. For remotely downloaded models, removes managed weights and registry metadata. Pass ?cancel=true to cancel an in-progress download.
+     */
+    delete: operations["removeLocalComputerCustomModel"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings": {
     parameters: {
       query?: never;
@@ -14119,6 +14190,14 @@ export interface components {
       loaded_llm_bytes: number;
       /** Format: int64 */
       active_multimodal_bytes: number;
+      active_modality?: string;
+      /** Format: int64 */
+      onnx_resident_bytes?: number;
+      /** Format: int64 */
+      audio_resident_bytes?: number;
+      onnx_active_models?: string[];
+      audio_active_models?: string[];
+      resident_memory_estimated?: boolean;
       yielded_to_modality?: string;
       yielded_models?: string[];
       active_leases: number;
@@ -14150,10 +14229,16 @@ export interface components {
     /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
     LocalMultimodalEngineView: {
       /** @enum {string} */
-      id: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
+      id:
+        | "omlx"
+        | "mflux"
+        | "mlx-video"
+        | "onnx-runtime"
+        | "sherpa-onnx"
+        | "mlx-audio";
       name: string;
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video" | "ocr" | "onnx";
+      modality: "retrieval" | "image" | "video" | "ocr" | "onnx" | "audio";
       /** @enum {string} */
       state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
       /** @enum {string} */
@@ -14177,9 +14262,15 @@ export interface components {
       id: string;
       name: string;
       /** @enum {string} */
-      engine: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
+      engine:
+        | "omlx"
+        | "mflux"
+        | "mlx-video"
+        | "onnx-runtime"
+        | "sherpa-onnx"
+        | "mlx-audio";
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video" | "ocr";
+      modality: "retrieval" | "image" | "video" | "ocr" | "audio";
       role: string;
       license: string;
       quantization: string;
@@ -14210,6 +14301,53 @@ export interface components {
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
+    /** @enum {string} */
+    LocalCustomModelOrigin: "remote" | "local_import";
+    /** @enum {string} */
+    LocalCustomModelCategory:
+      | "llm"
+      | "vlm"
+      | "embedding"
+      | "reranker"
+      | "asr"
+      | "tts"
+      | "ocr"
+      | "image"
+      | "video"
+      | "other";
+    /** @description One user-registered custom local model (remote HF/ModelScope install or read-only local directory import). */
+    LocalCustomModelView: {
+      id: string;
+      name: string;
+      origin: components["schemas"]["LocalCustomModelOrigin"];
+      category: components["schemas"]["LocalCustomModelCategory"];
+      format: string;
+      engine: string;
+      source?: string;
+      repo_id?: string;
+      local_path?: string;
+      /** Format: int64 */
+      disk_bytes: number;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes?: number;
+      file_count?: number;
+      /** @enum {string} */
+      state:
+        | "absent"
+        | "downloading"
+        | "installed"
+        | "removing"
+        | "failed"
+        | "missing";
+      installed: boolean;
+      can_remove: boolean;
+      deletes_files_on_remove?: boolean;
+      created_at?: string;
+      job?: components["schemas"]["LocalMultimodalJobStatus"];
+      error?: components["schemas"]["LocalMultimodalError"];
+    };
     /** @description Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer. */
     LocalMultimodalStatusView: {
       computer_id: components["schemas"]["Id"];
@@ -14223,6 +14361,7 @@ export interface components {
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
       engines?: components["schemas"]["LocalMultimodalEngineView"][];
       models?: components["schemas"]["LocalMultimodalModelView"][];
+      custom_models?: components["schemas"]["LocalCustomModelView"][];
     };
     /** @description Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model. */
     LocalMultimodalActionRequest: {
@@ -14265,6 +14404,71 @@ export interface components {
       latency_ms: number;
       provider: string;
       model: string;
+    };
+    LocalCustomModelListResponse: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      models: components["schemas"]["LocalCustomModelView"][];
+    };
+    /** @enum {string} */
+    LocalCustomModelSource: "huggingface" | "modelscope" | "auto";
+    LocalCustomModelInstallRequest: {
+      mode: components["schemas"]["LocalCustomModelOrigin"];
+      repo_id?: string;
+      source?: components["schemas"]["LocalCustomModelSource"];
+      local_path?: string;
+      category?: components["schemas"]["LocalCustomModelCategory"];
+      name?: string;
+      model_id?: string;
+    };
+    LocalCustomModelInstallResponse: {
+      accepted: boolean;
+      computer_id: components["schemas"]["Id"];
+      model?: components["schemas"]["LocalCustomModelView"];
+      models: components["schemas"]["LocalCustomModelView"][];
+    };
+    LocalCustomModelProbeRequest: {
+      repo_id: string;
+      source?: components["schemas"]["LocalCustomModelSource"];
+    };
+    /**
+     * @description 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
+     * @enum {string}
+     */
+    HubSearchFitGrade:
+      | "fits_comfortably"
+      | "tight_fit"
+      | "exceeds_budget"
+      | "unknown";
+    LocalCustomModelProbeResponse: {
+      computer_id: components["schemas"]["Id"];
+      repo_id: string;
+      source: string;
+      source_host?: string;
+      suggested_id: string;
+      suggested_name: string;
+      detected_format: string;
+      suggested_category: components["schemas"]["LocalCustomModelCategory"];
+      suggested_engine: string;
+      /** Format: int64 */
+      estimated_disk_bytes: number;
+      /** Format: int64 */
+      estimated_peak_bytes: number;
+      file_count: number;
+      weight_file_count: number;
+      has_weights: boolean;
+      sample_files?: string[];
+      fit?: components["schemas"]["HubSearchFitGrade"] | null;
+    };
+    LocalCustomModelRemoveResponse: {
+      computer_id: components["schemas"]["Id"];
+      id: string;
+      origin?: string;
+      removed: boolean;
+      deleted_files: boolean;
+      cancelled?: boolean;
+      already_installed?: boolean;
+      models: components["schemas"]["LocalCustomModelView"][];
     };
     /** @description DeepSeek Harness extension isolation preference for a Local Computer. */
     LocalDshSettingsView: {
@@ -14993,6 +15197,11 @@ export interface components {
       keep_loaded_seconds: number;
       idle_remaining_seconds?: number | null;
       active_sessions: number;
+      /**
+       * @description Active voice activity detector reported by the live voice runtime when detected.
+       * @enum {string|null}
+       */
+      vad_detector?: "silero" | "rms_fallback" | "unknown" | null;
     };
     /**
      * @description Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.
@@ -17040,15 +17249,6 @@ export interface components {
       comfortable_bytes: number;
       constrained_24gb: boolean;
     };
-    /**
-     * @description 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
-     * @enum {string}
-     */
-    HubSearchFitGrade:
-      | "fits_comfortably"
-      | "tight_fit"
-      | "exceeds_budget"
-      | "unknown";
     /** @description One normalized HuggingFace or ModelScope repository candidate graded for this Computer. */
     HubSearchResult: {
       /** @enum {string} */
@@ -17058,13 +17258,17 @@ export interface components {
       title: string;
       owner: string;
       format: string;
+      modality?: string | null;
       family?: string | null;
       compatible: boolean;
       compatible_engines?: string[];
       preferred_engine?: string | null;
+      suggested_engine?: string | null;
       quantization?: string | null;
       /** Format: int64 */
       estimated_memory_bytes?: number | null;
+      /** Format: int64 */
+      estimated_disk_bytes?: number | null;
       fit?: components["schemas"]["HubSearchFitGrade"] | null;
       gated: boolean;
       /** Format: int64 */
@@ -17090,7 +17294,27 @@ export interface components {
       /** @enum {string} */
       hub: "all" | "huggingface" | "modelscope";
       /** @enum {string} */
-      format: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+      format:
+        | "auto"
+        | "compatible"
+        | "gguf"
+        | "mlx"
+        | "omlx"
+        | "onnx"
+        | "sherpa-onnx"
+        | "all";
+      /** @enum {string} */
+      modality?:
+        | "all"
+        | "llm"
+        | "vlm"
+        | "embedding"
+        | "reranker"
+        | "asr"
+        | "tts"
+        | "ocr"
+        | "image"
+        | "video";
       platform: string;
       arch: string;
       supported_formats: string[];
@@ -31455,6 +31679,152 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  listLocalComputerCustomModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Registered custom local models. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  installLocalComputerCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCustomModelInstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom model installation started or local directory imported. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelInstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  probeLocalComputerCustomModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCustomModelProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Detected repository format, suggested category/engine, and host memory fit. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelProbeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer probe timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  removeLocalComputerCustomModel: {
+    parameters: {
+      query?: {
+        cancel?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        modelId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Custom model removed or download cancelled. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCustomModelRemoveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerDshSettings: {
     parameters: {
       query?: never;
@@ -32703,7 +33073,26 @@ export interface operations {
       query?: {
         q?: string;
         hub?: "all" | "huggingface" | "modelscope";
-        format?: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+        format?:
+          | "auto"
+          | "compatible"
+          | "gguf"
+          | "mlx"
+          | "omlx"
+          | "onnx"
+          | "sherpa-onnx"
+          | "all";
+        modality?:
+          | "all"
+          | "llm"
+          | "vlm"
+          | "embedding"
+          | "reranker"
+          | "asr"
+          | "tts"
+          | "ocr"
+          | "image"
+          | "video";
         limit?: number;
       };
       header?: never;
@@ -32732,6 +33121,15 @@ export interface operations {
       429: components["responses"]["TooManyRequests"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Community model hub search timed out on the Local Computer or upstream hub. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   listLocalComputerAppGrants: {
