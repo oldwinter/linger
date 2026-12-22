@@ -4,10 +4,11 @@ import { type ComponentProps, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 
+import { extractProtectedCodeRanges } from "./math-detection";
+import type { MarkdownAuthorKind } from "./math-markdown-parse-plugins";
 import {
   rehypeProtectFencedMathCode,
   rehypeRestoreFencedMathCode,
-  remarkPromoteStandaloneDisplayMath,
   remarkSafeMath,
 } from "./remark-safe-math";
 
@@ -73,6 +74,7 @@ const KATEX_ELEMENTS: readonly string[] = [
 
 export interface MathMarkdownRendererProps {
   readonly allowedElements: readonly string[];
+  readonly authorKind: MarkdownAuthorKind;
   readonly components: Components;
   readonly markdown: string;
   readonly remarkPlugins: RemarkPlugins;
@@ -82,12 +84,12 @@ export interface MathMarkdownRendererProps {
 /**
  * Lazy-loaded Markdown renderer with offline bundled KaTeX support.
  * Loaded on demand only when `containsMathSyntax` detects real math syntax.
- * Parses the unmodified source in a single CommonMark + GFM + math pass so code
- * blocks/spans and fenced ```` ```math ```` blocks are never rewritten or
- * swallowed by KaTeX.
+ * Uses the exact same `authorKind` protected code-range extraction and
+ * micromark math constructs as `math-detection.ts`.
  */
 export function MathMarkdownRenderer({
   allowedElements,
+  authorKind,
   components,
   markdown,
   remarkPlugins,
@@ -97,14 +99,13 @@ export function MathMarkdownRenderer({
     () => [...new Set([...allowedElements, ...KATEX_ELEMENTS])],
     [allowedElements],
   );
-  const mergedRemarkPlugins = useMemo<RemarkPlugins>(
-    () => [
-      remarkSafeMath,
-      ...remarkPlugins,
-      remarkPromoteStandaloneDisplayMath,
-    ],
-    [remarkPlugins],
-  );
+  const mergedRemarkPlugins = useMemo<RemarkPlugins>(() => {
+    const protectedCodeRanges = extractProtectedCodeRanges(
+      markdown,
+      authorKind,
+    );
+    return [...remarkPlugins, [remarkSafeMath, { protectedCodeRanges }]];
+  }, [authorKind, markdown, remarkPlugins]);
   const mergedRehypePlugins = useMemo(
     () => [
       rehypeProtectFencedMathCode,

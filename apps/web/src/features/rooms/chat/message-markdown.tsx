@@ -26,9 +26,6 @@ import ReactMarkdown, {
   defaultUrlTransform,
   type Components,
 } from "react-markdown";
-import remarkBreaks from "remark-breaks";
-import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
-import remarkGfm from "remark-gfm";
 
 import "./message-markdown.css";
 
@@ -64,8 +61,8 @@ import {
 import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
 import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
-import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
 import { LazyMathMarkdown } from "./chat-ux-lingerx/math-markdown-lazy";
+import { getBaseRemarkParsePlugins } from "./chat-ux-lingerx/math-markdown-parse-plugins";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),
@@ -90,12 +87,6 @@ const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
 const skillUrlPrefix = "linger-skill:";
 const everyoneUrl = "linger-everyone:";
-
-// Require GFM double tildes (~~deleted~~) so single-tilde numeric ranges such
-// as 13~23℃ or 1~2 render as literal text instead of strikethrough.
-const remarkGfmPlugin: NonNullable<
-  ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
->[number] = [remarkGfm, { singleTilde: false }];
 
 const humanElements = [
   "a",
@@ -307,13 +298,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   const remarkPlugins: NonNullable<
     ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
   > = [
-    remarkBreaks,
-    // CommonMark ignores ** next to CJK punctuation, such as a fullwidth colon
-    // (U+FF1A) right before the closing ** that CJK text follows directly.
-    remarkCjkFriendly,
-    ...(authorKind === "agent"
-      ? [remarkGfmPlugin, remarkAutolinkCjkBoundary]
-      : []),
+    ...getBaseRemarkParsePlugins(authorKind),
     ...(authorKind === "agent"
       ? [unavailableCitationPlugin(t(chatMessages.sourceLinkUnavailable))]
       : []),
@@ -353,6 +338,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
       <MarkdownLinksContext.Provider value={links}>
         <LazyMathMarkdown
           allowedElements={allowedElements}
+          authorKind={authorKind}
           components={markdownComponents}
           fallback={plainMarkdown}
           markdown={renderedMarkdown}

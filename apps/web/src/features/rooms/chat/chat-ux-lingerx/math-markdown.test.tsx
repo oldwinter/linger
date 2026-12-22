@@ -39,6 +39,9 @@ describe("math-detection CommonMark sentinel", () => {
     "> quote ``\n---\n``echo $$ && echo $$``",
     "> Type ``echo\n$$ && echo $$``",
     "> Type ``echo\n> $$ && echo $$\n> ok``",
+    "> Type ``echo\n> $$\n> ok``",
+    "> Type ``echo\n> $$\n> ok``\n\n```sh\necho $HOME\n```",
+    "Intro\n$$\nno close\n\n```sh\necho $HOME\n```",
     "- Type ``echo\n$$ && echo $$``",
     "$$ see `$?` $$",
     "1. Type `foo\n2. `echo $x$`",
@@ -66,8 +69,15 @@ describe("math-detection CommonMark sentinel", () => {
     "Title ``\n=====\n$x$\n``foo``",
     "Title ``\r=====\r$x$\r``",
     "1. Type `foo\n2. $x$ plus `bar",
+    "\u53c2\u8003 https://example.com\uff0c\u7ed3\u679c\u4e3a$x$\u3002",
   ])("detects genuine math in: %s", (input) => {
     expect(containsMathSyntax(input)).toBe(true);
+  });
+
+  it("uses human parse rules (no GFM table splitting) for human messages", () => {
+    expect(
+      containsMathSyntax("| `a | $x$ | b` |\n| --- | --- | --- |", "human"),
+    ).toBe(false);
   });
 });
 
@@ -88,6 +98,8 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       "Title ``\n=====\n``echo $$ && echo $$``",
       "> Type ``echo\n$$ && echo $$``",
       "> Type ``echo\n> $$ && echo $$\n> ok``",
+      "> Type ``echo\n> $$\n> ok``",
+      "> Type ``echo\n> $$\n> ok``\n\n```sh\necho $HOME\n```",
       "$$ see `$?` $$",
       "1. Type `foo\n2. `echo $x$`",
       "Price $5 and $10, check `$?`",
@@ -127,10 +139,12 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       value: { writeText },
     });
 
-    // 1. Single-line $$x$$ (and trailing tab $$x$$\t) followed immediately by 4-space indented code with "$HOME" and "$?".
+    // 1. Single-line $$x$$ (with or without Intro paragraph / trailing tab) followed immediately by 4-space indented code with "$HOME" and "$?".
     for (const body of [
       '$$x$$\n    echo "$HOME" && echo "$?"',
       '$$x$$\t\n    echo "$HOME" && echo "$?"',
+      'Intro\n$$x$$\n    echo "$HOME" && echo "$?"',
+      'Intro\n$$x$$\t\n    echo "$HOME" && echo "$?"',
     ]) {
       writeText.mockClear();
       const quotedShell = render(
@@ -141,6 +155,7 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
           quotedShell.container.querySelector(".katex-display"),
         ).not.toBeNull(),
       );
+      expect(quotedShell.container.querySelector(".katex-error")).toBeNull();
       const quotedCode = quotedShell.container.querySelector("pre code");
       expect(quotedCode).not.toBeNull();
       expect(quotedCode?.textContent?.trim()).toBe('echo "$HOME" && echo "$?"');
@@ -257,6 +272,86 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       ),
     ).toBe(true);
     expect(codes).toContain("$?");
+  });
+
+  it("protects multiline blockquote inlineCode containing bare $$ and preserves following fenced code blocks", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "Formula $x$:",
+          "",
+          "> Type ``echo",
+          "> $$",
+          "> ok``",
+          "",
+          "```sh",
+          "echo $HOME",
+          "```",
+        ].join("\n")}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.querySelector(".katex-display")).toBeNull();
+
+    const quoteCode =
+      container.querySelector("blockquote code")?.textContent ?? "";
+    expect(quoteCode).toContain("echo");
+    expect(quoteCode).toContain("$$");
+    expect(quoteCode).toContain("ok");
+
+    const preCode = container.querySelector("pre code");
+    expect(preCode?.textContent?.trim()).toBe("echo $HOME");
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(copyBtn).not.toBeNull();
+    fireEvent.click(copyBtn!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo $HOME"));
+  });
+
+  it("matches authorKind parse plugins for agent CJK autolink boundary and human non-GFM tables", async () => {
+    // 1. Agent message: CJK punctuation terminates bare URL so `$x$` renders.
+    const agent = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={
+          "\u53c2\u8003 https://example.com\uff0c\u7ed3\u679c\u4e3a$x$\u3002"
+        }
+      />,
+    );
+    await waitFor(() =>
+      expect(agent.container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(agent.container.querySelector("a")?.getAttribute("href")).toBe(
+      "https://example.com",
+    );
+    agent.unmount();
+
+    // 2. Human message: GFM tables are disabled so inlineCode is not split and lazy math never loads.
+    const human = render(
+      <MessageMarkdown
+        authorKind="human"
+        body={"| `a | $x$ | b` |\n| --- | --- | --- |"}
+      />,
+    );
+    expect(
+      human.container.querySelector('[data-math-rendered="true"]'),
+    ).toBeNull();
+    expect(human.container.querySelector(".katex")).toBeNull();
+    expect(human.container.querySelector("code")?.textContent).toBe(
+      "a | $x$ | b",
+    );
   });
 
   it("isolates ordered list items so unmatched backticks in item 1 do not suppress $x$ in item 2", async () => {

@@ -20,13 +20,14 @@ export interface LazyMathMarkdownProps extends MathMarkdownRendererProps {
  */
 export function LazyMathMarkdown({
   allowedElements,
+  authorKind,
   components,
   fallback,
   markdown,
   remarkPlugins,
   urlTransform,
 }: LazyMathMarkdownProps) {
-  if (!containsMathSyntax(markdown)) {
+  if (!containsMathSyntax(markdown, authorKind)) {
     return <>{fallback}</>;
   }
 
@@ -34,6 +35,7 @@ export function LazyMathMarkdown({
     <Suspense fallback={fallback}>
       <LazyMathMarkdownRenderer
         allowedElements={allowedElements}
+        authorKind={authorKind}
         components={components}
         markdown={markdown}
         remarkPlugins={remarkPlugins}

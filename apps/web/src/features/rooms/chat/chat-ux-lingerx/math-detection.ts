@@ -1,8 +1,15 @@
-import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { type Plugin, unified } from "unified";
 
-import { safeMathMicromarkExtension } from "./math-micromark-constructs";
+import {
+  getBaseRemarkParsePlugins,
+  type MarkdownAuthorKind,
+} from "./math-markdown-parse-plugins";
+import {
+  type ProtectedCodeRangesRef,
+  safeMathMicromarkExtension,
+  type SourceRange,
+} from "./math-micromark-constructs";
 
 interface CompileContextLike {
   buffer(): void;
@@ -17,8 +24,16 @@ interface CompileContextLike {
   stack: MdastNode[];
 }
 
+interface MdastPositionOffset {
+  readonly offset?: number;
+}
+
 interface MdastNode {
   children?: MdastNode[];
+  position?: {
+    readonly end?: MdastPositionOffset;
+    readonly start?: MdastPositionOffset;
+  };
   type: string;
   value?: string;
 }
@@ -27,6 +42,8 @@ interface ParserData {
   fromMarkdownExtensions?: unknown[];
   micromarkExtensions?: unknown[];
 }
+
+const EMPTY_RANGES: readonly SourceRange[] = [];
 
 function sentinelMathFromMarkdown() {
   return {
@@ -76,29 +93,77 @@ function sentinelMathFromMarkdown() {
   };
 }
 
-const remarkSentinelMath: Plugin = function remarkSentinelMath() {
-  const data = this.data() as unknown as ParserData;
-  const micromarkExtensions =
-    data.micromarkExtensions ?? (data.micromarkExtensions = []);
-  const fromMarkdownExtensions =
-    data.fromMarkdownExtensions ?? (data.fromMarkdownExtensions = []);
-  micromarkExtensions.push(safeMathMicromarkExtension());
-  fromMarkdownExtensions.push(sentinelMathFromMarkdown());
+function createRemarkSentinelMath(
+  protectedRangesRef: ProtectedCodeRangesRef,
+): Plugin {
+  return function remarkSentinelMath() {
+    const data = this.data() as unknown as ParserData;
+    const micromarkExtensions =
+      data.micromarkExtensions ?? (data.micromarkExtensions = []);
+    const fromMarkdownExtensions =
+      data.fromMarkdownExtensions ?? (data.fromMarkdownExtensions = []);
+    micromarkExtensions.push(safeMathMicromarkExtension(protectedRangesRef));
+    fromMarkdownExtensions.push(sentinelMathFromMarkdown());
+  };
+}
+
+function createBaseParser(authorKind: MarkdownAuthorKind) {
+  return unified().use(remarkParse).use(getBaseRemarkParsePlugins(authorKind));
+}
+
+const activeProtectedRangesRef: ProtectedCodeRangesRef = {
+  current: EMPTY_RANGES,
 };
 
+const plainParsers = {
+  agent: createBaseParser("agent").freeze(),
+  human: createBaseParser("human").freeze(),
+} as const;
+
+const sentinelParsers = {
+  agent: createBaseParser("agent")
+    .use(createRemarkSentinelMath(activeProtectedRangesRef))
+    .freeze(),
+  human: createBaseParser("human")
+    .use(createRemarkSentinelMath(activeProtectedRangesRef))
+    .freeze(),
+} as const;
+
 /**
- * Reuses the exact CommonMark + GFM parser (`unified` + `remark-parse` +
- * `remark-gfm`) already statically bundled by `react-markdown`, paired with
- * `safeMathMicromarkExtension` (zero `remark-math` / `katex` / `rehype-katex`
- * imports) so the sentinel and the lazy KaTeX renderer can never drift on
- * Setext headings, lone `\r`, ordered/unordered lists, lazy continuations,
- * indented/fenced code, or CommonMark §6.1 backtick spans.
+ * Pre-extracts exact sorted CommonMark `code` and `inlineCode` source offset
+ * ranges using the exact same `authorKind` parse pipeline as `MessageMarkdown`
+ * (without math), so neither single-line nor multiline flow math can interrupt
+ * or close inside a code span or code block.
  */
-const sentinelParser = unified()
-  .use(remarkParse)
-  .use(remarkGfm, { singleTilde: false })
-  .use(remarkSentinelMath)
-  .freeze();
+export function extractProtectedCodeRanges(
+  markdown: string,
+  authorKind: MarkdownAuthorKind = "agent",
+): readonly SourceRange[] {
+  if (!markdown.includes("$")) {
+    return EMPTY_RANGES;
+  }
+  const tree = plainParsers[authorKind].parse(markdown) as unknown as MdastNode;
+  const ranges: SourceRange[] = [];
+
+  const visit = (node: MdastNode): void => {
+    if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) {
+        ranges.push({ end, start });
+      }
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child);
+      }
+    }
+  };
+
+  visit(tree);
+  return ranges;
+}
 
 function treeContainsMathNode(node: MdastNode): boolean {
   if (node.type === "math" || node.type === "inlineMath") {
@@ -124,13 +189,24 @@ function treeContainsMathNode(node: MdastNode): boolean {
 /**
  * Decides whether `markdown` contains genuine math syntax that requires loading
  * the offline KaTeX renderer chunk. Messages without `$` exit in O(1); messages
- * with `$` run the real CommonMark + GFM parser with the exact same math
- * constructs used by `MathMarkdownRenderer`.
+ * with `$` run the exact `authorKind` CommonMark/GFM parser and shared micromark
+ * math constructs used by `MathMarkdownRenderer`.
  */
-export function containsMathSyntax(markdown: string): boolean {
+export function containsMathSyntax(
+  markdown: string,
+  authorKind: MarkdownAuthorKind = "agent",
+): boolean {
   if (!markdown.includes("$")) {
     return false;
   }
-  const tree = sentinelParser.parse(markdown) as unknown as MdastNode;
-  return treeContainsMathNode(tree);
+  const protectedRanges = extractProtectedCodeRanges(markdown, authorKind);
+  activeProtectedRangesRef.current = protectedRanges;
+  try {
+    const tree = sentinelParsers[authorKind].parse(
+      markdown,
+    ) as unknown as MdastNode;
+    return treeContainsMathNode(tree);
+  } finally {
+    activeProtectedRangesRef.current = EMPTY_RANGES;
+  }
 }

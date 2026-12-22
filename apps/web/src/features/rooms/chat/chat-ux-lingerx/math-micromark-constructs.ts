@@ -11,6 +11,15 @@ import type {
   Tokenizer,
 } from "micromark-util-types";
 
+export interface SourceRange {
+  readonly end: number;
+  readonly start: number;
+}
+
+export interface ProtectedCodeRangesRef {
+  current: readonly SourceRange[];
+}
+
 const MATH_TEXT_DATA_TOKEN = "mathTextData" as Token["type"];
 const MATH_TEXT_PADDING_TOKEN = "mathTextPadding" as Token["type"];
 
@@ -25,6 +34,29 @@ function isAsciiAlnum(code: Code): boolean {
 
 function isForbiddenAfterSingleClose(code: Code): boolean {
   return code === 36 || code === 95 || isAsciiAlnum(code);
+}
+
+export function isOffsetInRanges(
+  offset: number,
+  ranges: readonly SourceRange[],
+): boolean {
+  for (const range of ranges) {
+    if (offset < range.start) return false;
+    if (offset < range.end) return true;
+  }
+  return false;
+}
+
+export function rangeIntersectsRanges(
+  start: number,
+  end: number,
+  ranges: readonly SourceRange[],
+): boolean {
+  for (const range of ranges) {
+    if (end <= range.start) return false;
+    if (start < range.end) return true;
+  }
+  return false;
 }
 
 function consumeSpaces(
@@ -58,11 +90,10 @@ function consumeSpaces(
 
 /**
  * Creates a partial CommonMark §6.1 inline code-span lookahead probe.
- * - `stopAtLineEnding: false` (used inside text tokenizers): scans across
- *   single line endings up to the end of the leaf block (`code === null`).
- * - `stopAtLineEnding: true` (used inside single-line flow tokenizers): stays
- *   strictly within the current line so container stream boundaries are never
- *   crossed.
+ * - `stopAtLineEnding: false` (text tokenizers): scans across line endings up
+ *   to the end of the leaf block (`code === null`).
+ * - `stopAtLineEnding: true` (single-line flow tokenizer): stays strictly
+ *   within the current line so container stream boundaries are never crossed.
  */
 function createCodeSpanProbe(stopAtLineEnding: boolean): Construct {
   return {
@@ -150,7 +181,7 @@ const nonLazyContinuation: Construct = {
 
     function start(code: Code): State | undefined {
       if (code === null) {
-        return ok(code);
+        return nok(code);
       }
       effects.enter("lineEnding");
       effects.consume(code);
@@ -168,14 +199,16 @@ const nonLazyContinuation: Construct = {
  * Matches standalone single-line display math (`$$...$$[ \t]*(eol|eof)`)
  * directly in micromark's flow (block) lexer:
  * - Uses `markdownSpace` so spaces AND micromark-preprocessed tabs (`-1`/`-2`)
- *   are recognized cleanly (e.g. `$$x$$\t\n    echo "$HOME" && echo "$?"`).
- * - Never interrupts an already-open paragraph (`self.interrupt === true`) so
- *   multi-line inline code spans like ``> Type ``echo\n> $$ && echo $$\n> ok`` ``
- *   are never torn apart.
- * - Rejects lines containing paired backtick code spans (e.g. ``$$ see `$?` $$``)
- *   via `sameLineCodeSpanProbe`.
+ *   are recognized cleanly (e.g. `Intro\n$$x$$\t\n    echo "$HOME" && echo "$?"`).
+ * - Can interrupt ordinary paragraphs so subsequent 4-space indented code stays
+ *   a native `<pre><code>` block with Copy button, while strictly refusing to
+ *   start inside or intersect any pre-extracted CommonMark `code`/`inlineCode`
+ *   range (protecting ``> Type ``echo\n> $$ && echo $$\n> ok`` `` and
+ *   ``$$ see `$?` $$``).
  */
-export function singleLineMathFlow(): Construct {
+export function singleLineMathFlow(
+  protectedRangesRef: ProtectedCodeRangesRef,
+): Construct {
   const tokenize: Tokenizer = function tokenizeSingleLineMathFlow(
     effects,
     ok,
@@ -183,6 +216,7 @@ export function singleLineMathFlow(): Construct {
   ) {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- micromark tokenizer receives context via `this`
     const self = this;
+    const openStartOffset = self.now().offset;
     let openCount = 0;
     let hasContent = false;
     let sawDoubleDollarMidLine = false;
@@ -200,7 +234,7 @@ export function singleLineMathFlow(): Construct {
     return start;
 
     function start(code: Code): State | undefined {
-      if (self.interrupt) {
+      if (isOffsetInRanges(openStartOffset, protectedRangesRef.current)) {
         return nok(code);
       }
       effects.enter("mathFlow" as Token["type"]);
@@ -333,6 +367,15 @@ export function singleLineMathFlow(): Construct {
     }
 
     function after(code: Code): State | undefined {
+      if (
+        rangeIntersectsRanges(
+          openStartOffset,
+          self.now().offset,
+          protectedRangesRef.current,
+        )
+      ) {
+        return nok(code);
+      }
       effects.exit("mathFlow" as Token["type"]);
       return ok(code);
     }
@@ -416,13 +459,17 @@ export function singleLineMathFlow(): Construct {
 }
 
 /**
- * Fenced multiline display math (`$$\n...\n$$`) matching
- * `micromark-extension-math`'s `mathFlow` token structure with zero dependency
- * on `/node_modules/remark-math/` so the static Room Chat sentinel and lazy
- * KaTeX renderer share the exact same block grammar. Also forbids backticks in
- * fence meta so opening lines like ``$$ see `foo`` cannot hijack inline code.
+ * Fenced multiline display math (`$$\n...\n$$`):
+ * - Strictly refuses to open inside any pre-extracted CommonMark `code` /
+ *   `inlineCode` range (protecting ``> Type ``echo\n> $$\n> ok`` ``).
+ * - Strictly requires a matching same-container non-lazy closing `$$` fence
+ *   outside protected code ranges (even during `self.interrupt === true`) so
+ *   unclosed `$$` never truncates code spans or swallows subsequent fenced code
+ *   blocks.
  */
-export function multilineMathFlow(): Construct {
+export function multilineMathFlow(
+  protectedRangesRef: ProtectedCodeRangesRef,
+): Construct {
   const tokenize: Tokenizer = function tokenizeMultilineMathFlow(
     effects,
     ok,
@@ -430,16 +477,22 @@ export function multilineMathFlow(): Construct {
   ) {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- micromark tokenizer receives context via `this`
     const self = this;
+    const openStartOffset = self.now().offset;
     const tail = self.events[self.events.length - 1];
     const initialSize =
       tail && tail[1].type === "linePrefix"
         ? tail[2].sliceSerialize(tail[1], true).length
         : 0;
     let sizeOpen = 0;
+    let closedByFence = false;
+    let hasNonSpaceContent = false;
 
     return start;
 
     function start(code: Code): State | undefined {
+      if (isOffsetInRanges(openStartOffset, protectedRangesRef.current)) {
+        return nok(code);
+      }
       effects.enter("mathFlow" as Token["type"]);
       effects.enter("mathFlowFence" as Token["type"]);
       effects.enter("mathFlowFenceSequence" as Token["type"]);
@@ -482,10 +535,16 @@ export function multilineMathFlow(): Construct {
     }
 
     function metaAfter(code: Code): State | undefined {
-      effects.exit("mathFlowFence" as Token["type"]);
-      if (self.interrupt) {
-        return ok(code);
+      if (
+        rangeIntersectsRanges(
+          openStartOffset,
+          self.now().offset,
+          protectedRangesRef.current,
+        )
+      ) {
+        return nok(code);
       }
+      effects.exit("mathFlowFence" as Token["type"]);
       return effects.attempt(
         nonLazyContinuation,
         beforeNonLazyContinuation,
@@ -532,11 +591,17 @@ export function multilineMathFlow(): Construct {
         effects.exit("mathFlowValue" as Token["type"]);
         return beforeContentChunk(code);
       }
+      if (!markdownSpace(code)) {
+        hasNonSpaceContent = true;
+      }
       effects.consume(code);
       return contentChunk;
     }
 
     function after(code: Code): State | undefined {
+      if (!closedByFence || !hasNonSpaceContent) {
+        return nok(code);
+      }
       effects.exit("mathFlow" as Token["type"]);
       return ok(code);
     }
@@ -561,6 +626,12 @@ export function multilineMathFlow(): Construct {
       );
 
       function beforeSequenceClose(code: Code): State | undefined {
+        if (code !== 36) {
+          return subNok(code);
+        }
+        if (isOffsetInRanges(self.now().offset, protectedRangesRef.current)) {
+          return subNok(code);
+        }
         subEffects.enter("mathFlowFence" as Token["type"]);
         subEffects.enter("mathFlowFenceSequence" as Token["type"]);
         return sequenceClose(code);
@@ -586,6 +657,7 @@ export function multilineMathFlow(): Construct {
       function afterSequenceClose(code: Code): State | undefined {
         if (code === null || markdownLineEnding(code)) {
           subEffects.exit("mathFlowFence" as Token["type"]);
+          closedByFence = true;
           return subOk(code);
         }
         return subNok(code);
@@ -667,11 +739,12 @@ function previousDollar(this: TokenizeContext, code: Code): boolean {
  * - Captures `self.previous` before consuming the opening `$` so alphanumeric
  *   prefixes (`foo$bar$`) are rejected reliably.
  * - Uses `markdownSpace` so spaces and tabs (`-1`/`-2`) are treated consistently.
- * - Probes backticks with CommonMark §6.1 `textCodeSpanProbe` so an opening `$`
- *   or `$$` never crosses into or swallows an inline code span (e.g.
- *   ``Price $5 and $10, check `$?` `` or ``$$ see `$?` $$``).
+ * - Rejects spans intersecting pre-extracted CommonMark `code`/`inlineCode`
+ *   ranges and probes backticks with CommonMark §6.1 `textCodeSpanProbe`.
  */
-export function currencySafeMathText(): Construct {
+export function currencySafeMathText(
+  protectedRangesRef: ProtectedCodeRangesRef,
+): Construct {
   const tokenize: Tokenizer = function tokenizeCurrencySafeMath(
     effects,
     ok,
@@ -679,6 +752,7 @@ export function currencySafeMathText(): Construct {
   ) {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- micromark tokenizer receives context via `this`
     const self = this;
+    const openStartOffset = self.now().offset;
     const charBeforeOpen: Code = self.previous;
     let sizeOpen = 0;
     let hasNonSpace = false;
@@ -689,6 +763,9 @@ export function currencySafeMathText(): Construct {
     return start;
 
     function start(code: Code): State | undefined {
+      if (isOffsetInRanges(openStartOffset, protectedRangesRef.current)) {
+        return nok(code);
+      }
       effects.enter("mathText" as Token["type"]);
       effects.enter("mathTextSequence" as Token["type"]);
       return sequenceOpen(code);
@@ -809,6 +886,15 @@ export function currencySafeMathText(): Construct {
       if (isForbiddenAfterSingleClose(code)) {
         return nok(code);
       }
+      if (
+        rangeIntersectsRanges(
+          openStartOffset,
+          self.now().offset,
+          protectedRangesRef.current,
+        )
+      ) {
+        return nok(code);
+      }
       effects.exit("mathTextSequence" as Token["type"]);
       effects.exit("mathText" as Token["type"]);
       return ok(code);
@@ -903,6 +989,15 @@ export function currencySafeMathText(): Construct {
         if (!hasNonSpace) {
           return nok(code);
         }
+        if (
+          rangeIntersectsRanges(
+            openStartOffset,
+            self.now().offset,
+            protectedRangesRef.current,
+          )
+        ) {
+          return nok(code);
+        }
         effects.exit("mathTextSequence" as Token["type"]);
         effects.exit("mathText" as Token["type"]);
         return ok(code);
@@ -929,13 +1024,18 @@ export function currencySafeMathText(): Construct {
  * CommonMark sentinel (`math-detection.ts`) and the lazy KaTeX renderer
  * (`remark-safe-math.ts`).
  */
-export function safeMathMicromarkExtension(): Extension {
+export function safeMathMicromarkExtension(
+  protectedRangesRef: ProtectedCodeRangesRef,
+): Extension {
   return {
     flow: {
-      36: [singleLineMathFlow(), multilineMathFlow()],
+      36: [
+        singleLineMathFlow(protectedRangesRef),
+        multilineMathFlow(protectedRangesRef),
+      ],
     },
     text: {
-      36: currencySafeMathText(),
+      36: currencySafeMathText(protectedRangesRef),
     },
   };
 }
