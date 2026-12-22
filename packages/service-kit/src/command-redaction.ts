@@ -20,14 +20,18 @@ export function redactCommandCredentials(value: string): string {
   const R = COMMAND_REDACTED_PLACEHOLDER;
   return (
     value
-      // PEM private key blocks.
+      // PEM private key blocks (case-insensitive, including truncated blocks).
       .replace(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gu,
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/giu,
         R,
       )
       // Embedded URL credentials: both https://user:pass@host and http://token@host.
+      // Anchors scheme start and bounds scheme length to prevent quadratic backtracking.
       // Forbids '/' before '@' so paths like https://example.com/users/alice@example.com stay intact.
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/giu, `$1${R}@`)
+      .replace(
+        /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@"'<>]+@/giu,
+        `$1${R}@`,
+      )
       // Authorization / Proxy-Authorization headers with Bearer / Basic / Token scheme.
       .replace(
         /(\b(?:proxy-)?authorization(?:%3A|[:=])(?:%20|\+|[ \t])*(?:Bearer|Basic|Token)(?:%20|\+|[ \t])+)[^\s,;"'&<>)}\]]+/giu,
@@ -85,6 +89,20 @@ export function redactCommandCredentials(value: string): string {
       // Sensitive env assignments / key=value pairs (TOKEN=, API_KEY=, SECRET=, PASSWORD=, ACCESS_KEY=, etc.).
       .replace(
         /((?:^|[\s;|&,('"])(?:[A-Za-z][A-Za-z0-9_]{0,40}_)?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:_(?:hex|b64))?[ \t]*=[ \t]*)(?!\[REDACTED\])(?!(?:true|false|null)(?=$|[\s,;&#"']))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&#"')}\]]+)/giu,
+        `$1${R}`,
+      )
+      // JSON / JS quoted key-value pairs (e.g. {"api_key":"secret"}). Preserves quotes for valid JSON.
+      .replace(
+        /((["'])(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:[_-](?:hex|b64))?\2[ \t]*:[ \t]*)(?:"(?!\[REDACTED\]")(?:\\.|[^"\\\r\n])*"|'(?!\[REDACTED\]')(?:\\.|[^'\\\r\n])*')/giu,
+        (match, prefix: string) => {
+          const quote = match.endsWith("'") ? "'" : '"';
+          return `${prefix}${quote}${R}${quote}`;
+        },
+      )
+      // Structured YAML / key: value lines (e.g. api_key: secret, password: pw).
+      // Requires key at line or delimiter boundary so prose like "Error: invalid token: expired" stays intact.
+      .replace(
+        /((?:^|[\r\n,;{(])[ \t]*(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:[_-](?:hex|b64))?[ \t]*:[ \t]*)(?!\[REDACTED\])(?!(?:true|false|null)(?=$|[\s,;}]))(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;"'{}[\]]+)/giu,
         `$1${R}`,
       )
   );
