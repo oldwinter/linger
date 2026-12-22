@@ -382,7 +382,7 @@ func TestDSHOnlyConnectionHelloEmitsSchemaValidLegacyDiagnosticWithoutDSH(t *tes
 	}
 }
 
-func TestDSHMixedReconnectActivateStreamPublishesPostWelcomeSyncBeforeReplay(t *testing.T) {
+func TestDSHMixedReconnectReplaysOfflineCompletionBeforePostWelcomeSyncBarrier(t *testing.T) {
 	t.Parallel()
 
 	checkedAt := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
@@ -422,7 +422,7 @@ func TestDSHMixedReconnectActivateStreamPublishesPostWelcomeSyncBeforeReplay(t *
 		t.Fatal(err)
 	}
 	ledger := NewMemoryLedger()
-	dshIdentity := OperationIdentity{
+	liveIdentity := OperationIdentity{
 		ProtocolVersion: protocol.Version,
 		TenantID:        "tenant-1",
 		RegistrationID:  "reg-dsh",
@@ -432,14 +432,37 @@ func TestDSHMixedReconnectActivateStreamPublishesPostWelcomeSyncBeforeReplay(t *
 		RuntimeType:     "dsh",
 		OperationKind:   "run.start",
 	}
-	if _, err := ledger.Begin(t.Context(), dshIdentity); err != nil {
+	if _, err := ledger.Begin(t.Context(), liveIdentity); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Append(t.Context(), dshIdentity, protocol.Event{
+	if _, err := ledger.Append(t.Context(), liveIdentity, protocol.Event{
 		Type:        protocol.EventOperationAccepted,
 		OperationID: "op-dsh-live",
 		RuntimeType: "dsh",
 		Payload:     json.RawMessage(`{"command_id":"cmd-1"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second DSH operation finished WHILE DISCONNECTED (no longer in ledger.Active()).
+	offlineDoneIdentity := OperationIdentity{
+		ProtocolVersion: protocol.Version,
+		TenantID:        "tenant-1",
+		RegistrationID:  "reg-dsh",
+		RunnerID:        "comp-mixed",
+		AgentID:         "agent-dsh",
+		OperationID:     "op-dsh-offline-done",
+		RuntimeType:     "dsh",
+		OperationKind:   "run.start",
+	}
+	if _, err := ledger.Begin(t.Context(), offlineDoneIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Complete(t.Context(), offlineDoneIdentity, protocol.Event{
+		Type:        protocol.EventOperationCompleted,
+		OperationID: "op-dsh-offline-done",
+		RuntimeType: "dsh",
+		Payload:     json.RawMessage(`{"status":"completed"}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -457,26 +480,42 @@ func TestDSHMixedReconnectActivateStreamPublishesPostWelcomeSyncBeforeReplay(t *
 	}
 	d.dshRuntime.Store(true)
 
-	if err := d.activateStreamAndReplay(t.Context(), stream, []string{"op-dsh-live"}, false, 1); err != nil {
+	if err := d.activateStreamAndReplay(t.Context(), stream, []string{"op-dsh-offline-done", "op-dsh-live"}, false, 1); err != nil {
 		t.Fatalf("activateStreamAndReplay: %v", err)
 	}
-	if len(stream.events) < 2 {
-		t.Fatalf("expected post-welcome diagnostics sync followed by replay, got %+v", stream.events)
+	if len(stream.events) != 3 {
+		t.Fatalf("expected 2 replayed events followed by 1 post-welcome diagnostics barrier, got %d: %+v", len(stream.events), stream.events)
 	}
-	syncEv := stream.events[0]
+	if stream.events[0].Type != protocol.EventOperationCompleted || stream.events[0].OperationID != "op-dsh-offline-done" {
+		t.Fatalf("expected offline-completed DSH terminal replayed FIRST before sync barrier, got %+v", stream.events[0])
+	}
+	if stream.events[1].Type != protocol.EventOperationAccepted || stream.events[1].OperationID != "op-dsh-live" {
+		t.Fatalf("expected retained live DSH event replayed before sync barrier, got %+v", stream.events[1])
+	}
+	syncEv := stream.events[2]
 	if syncEv.Type != protocol.EventRuntimeDiagnostics {
-		t.Fatalf("first post-welcome event = %q, want %q", syncEv.Type, protocol.EventRuntimeDiagnostics)
+		t.Fatalf("final post-welcome barrier event = %q, want %q", syncEv.Type, protocol.EventRuntimeDiagnostics)
 	}
 	if !strings.Contains(string(syncEv.Payload), `"dsh"`) {
 		t.Fatalf("post-welcome diagnostics missing dsh catalog: %s", syncEv.Payload)
 	}
 	if !strings.Contains(string(syncEv.ActiveOperations), `"op-dsh-live"`) {
-		t.Fatalf("post-welcome diagnostics missing active_operations op-dsh-live: %s", syncEv.ActiveOperations)
+		t.Fatalf("post-welcome diagnostics missing still-running op-dsh-live: %s", syncEv.ActiveOperations)
+	}
+	if strings.Contains(string(syncEv.ActiveOperations), `"op-dsh-offline-done"`) {
+		t.Fatalf("already-replayed offline terminal op-dsh-offline-done must not be re-listed in ActiveOperations: %s", syncEv.ActiveOperations)
 	}
 	if !strings.Contains(string(syncEv.AgentRunners), `"agent-dsh"`) {
 		t.Fatalf("post-welcome diagnostics missing agent_runners agent-dsh: %s", syncEv.AgentRunners)
 	}
-	if stream.events[1].Type != protocol.EventOperationAccepted || stream.events[1].OperationID != "op-dsh-live" {
-		t.Fatalf("expected retained DSH event replayed AFTER diagnostics sync, got %+v", stream.events[1])
+
+	// ActiveOrPendingReplay must STILL include a terminal op whose terminal
+	// sequence exceeds maxReplayedSeq (finished concurrently after replay read).
+	pendingJSON, err := ledger.ActiveOrPendingReplay(t.Context(), map[string]uint64{})
+	if err != nil {
+		t.Fatalf("ActiveOrPendingReplay: %v", err)
+	}
+	if !strings.Contains(string(pendingJSON), `"op-dsh-offline-done"`) {
+		t.Fatalf("expected un-replayed terminal op included by ActiveOrPendingReplay, got %s", pendingJSON)
 	}
 }

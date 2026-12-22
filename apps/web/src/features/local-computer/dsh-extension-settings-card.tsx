@@ -16,6 +16,17 @@ import {
 } from "./dsh-settings-queries";
 import { RuntimeLogo } from "./runtime-logo";
 
+// Module-level monotonic generation counter so remounting the same Computer
+// (e.g. ComputersPage A -> B -> A where key={computer_id} unmounts & remounts)
+// always allocates a globally unique query/mutation generation and can never
+// collide with an unmounted instance's in-flight PUT rollback.
+let nextDshSettingsGeneration = 0;
+
+function allocateDshSettingsGeneration(): number {
+  nextDshSettingsGeneration += 1;
+  return nextDshSettingsGeneration;
+}
+
 export function DshExtensionSettingsCard({
   computerId,
   online,
@@ -34,17 +45,23 @@ export function DshExtensionSettingsCard({
     null,
   );
 
-  // Track connection generation per (tenantId, computerId, online) scope so
-  // stale in-flight GET/PUT callbacks from an earlier connection can never
-  // write back, roll back, or clear a newer connection's error state.
+  // Track a globally unique connection generation per mount and per
+  // (tenantId, computerId, online) scope so stale in-flight GET/PUT callbacks
+  // from an earlier mount or earlier connection can never write back, roll
+  // back, or clear a newer mount/connection's error state.
   const scopeKey = `${tenantId}\0${computerId}\0${online ? "1" : "0"}`;
-  const [scopeGen, setScopeGen] = useState({ gen: 0, scopeKey });
+  const [scopeGen, setScopeGen] = useState(() => ({
+    gen: allocateDshSettingsGeneration(),
+    scopeKey,
+  }));
   const connectionGen =
-    scopeGen.scopeKey === scopeKey ? scopeGen.gen : scopeGen.gen + 1;
+    scopeGen.scopeKey === scopeKey
+      ? scopeGen.gen
+      : allocateDshSettingsGeneration();
   if (scopeGen.scopeKey !== scopeKey) {
     setScopeGen({ gen: connectionGen, scopeKey });
   }
-  const connectionGenRef = useRef(connectionGen);
+  const activeGenRef = useRef<number | null>(connectionGen);
 
   const activeQueryKey = localDshSettingsQueryKey(
     tenantId,
@@ -63,17 +80,21 @@ export function DshExtensionSettingsCard({
   });
 
   useEffect(() => {
-    connectionGenRef.current = connectionGen;
-    if (!tenantId || !computerId) return;
-    const prefixKey = localDshSettingsQueryKey(tenantId, computerId);
-    if (!online) {
-      // Discard cached settings on disconnect so a failed read after reconnect
-      // can never re-enable the switch with a stale pre-disconnect boolean.
-      queryClient.removeQueries({ queryKey: prefixKey });
+    activeGenRef.current = connectionGen;
+    if (tenantId && computerId) {
+      const prefixKey = localDshSettingsQueryKey(tenantId, computerId);
+      if (!online) {
+        // Discard cached settings on disconnect so a failed read after reconnect
+        // can never re-enable the switch with a stale pre-disconnect boolean.
+        queryClient.removeQueries({ queryKey: prefixKey });
+      }
       setErrorMessage(null);
-      return;
     }
-    setErrorMessage(null);
+    return () => {
+      // Invalidate this generation on unmount or scope switch so any late
+      // in-flight PUT callback from this mount/scope is discarded cleanly.
+      activeGenRef.current = null;
+    };
   }, [computerId, connectionGen, online, queryClient, tenantId]);
 
   const mutation = useMutation({
@@ -90,7 +111,7 @@ export function DshExtensionSettingsCard({
       setErrorMessage(null);
       setActiveMutationGen(gen);
       await queryClient.cancelQueries({ queryKey: key });
-      if (connectionGenRef.current !== gen) {
+      if (activeGenRef.current !== gen) {
         return { gen, key, previous: undefined };
       }
       const previous = queryClient.getQueryData<LocalDshSettingsView>(key);
@@ -103,13 +124,13 @@ export function DshExtensionSettingsCard({
       return { gen, key, previous };
     },
     onSuccess: (updated, _vars, context) => {
-      if (!context || connectionGenRef.current !== context.gen) {
+      if (!context || activeGenRef.current !== context.gen) {
         return;
       }
       queryClient.setQueryData(context.key, updated);
     },
     onError: (_err, _vars, context) => {
-      if (!context || connectionGenRef.current !== context.gen) {
+      if (!context || activeGenRef.current !== context.gen) {
         return;
       }
       if (context.previous) {
@@ -120,6 +141,7 @@ export function DshExtensionSettingsCard({
       setErrorMessage(t(m.saveFailed));
     },
     onSettled: (_data, _err, _vars, context) => {
+      if (activeGenRef.current === null) return;
       setActiveMutationGen((current) =>
         current === context?.gen ? null : current,
       );

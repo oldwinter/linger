@@ -398,6 +398,8 @@ func TestDSHACPHelperProcess(t *testing.T) {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(os.Stdout)
+	currentModelVal := `["deepseek-official","deepseek-flash"]`
+	currentEffortVal := "low"
 
 	for scanner.Scan() {
 		var req struct {
@@ -644,21 +646,31 @@ func TestDSHACPHelperProcess(t *testing.T) {
 					"id":      req.ID,
 					"error":   map[string]any{"code": -32602, "message": "effort rejected by fake dsh"},
 				})
+			case mode == "plain_empty_model_set_config_response" && cfgID == "model":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+			case mode == "plain_rewritten_model_after_model_set" && cfgID == "model":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+					"configOptions": makeOpts(`["deepseek-official","deepseek-flash"]`, currentEffortVal),
+				}})
+			case mode == "plain_rewritten_model_after_effort_set" && cfgID == "reasoning_effort":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+					"configOptions": makeOpts(`["deepseek-official","deepseek-flash"]`, val),
+				}})
+			case mode == "plain_empty_effort_set_config_response" && cfgID == "reasoning_effort":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
 			default:
-				activeModelVal := `["deepseek-official","deepseek-flash"]`
-				activeEffortVal := "low"
 				if cfgID == "model" && val != "" {
-					activeModelVal = val
+					currentModelVal = val
 				} else if mode == "airgap_reverted_by_effort_set" || mode == "airgap_empty_effort_set_response" || mode == "airgap_models_current_shadow_cloud_after_effort" {
-					activeModelVal = `["local-ollama","qwen3:8b"]`
+					currentModelVal = `["local-ollama","qwen3:8b"]`
 				} else if mode == "extgw_reverted_by_effort_set" || mode == "extgw_wrong_model_after_effort_set" || mode == "extgw_confirmed_after_effort_set" || mode == "extgw_models_current_shadow_cloud_after_effort" {
-					activeModelVal = `["extgw-magpie","gpt-5"]`
+					currentModelVal = `["extgw-magpie","gpt-5"]`
 				}
 				if cfgID == "reasoning_effort" {
-					activeEffortVal = val
+					currentEffortVal = val
 				}
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
-					"configOptions": makeOpts(activeModelVal, activeEffortVal),
+					"configOptions": makeOpts(currentModelVal, currentEffortVal),
 				}})
 			}
 		case "session/prompt":
@@ -1317,6 +1329,65 @@ func TestDSHReviewHardeningP0P1P2Invariants(t *testing.T) {
 				t.Fatalf("expected usage attributed to verified gateway pair extgw-magpie/gpt-5, got %+v", outcome.Usage)
 			}
 		})
+
+		// P1-A: Ordinary DSH (Air-Gap OFF, no ExpectedProviderID) with an explicit
+		// requested model MUST fail closed before session/prompt (and emit zero
+		// fabricated usage) whenever final configOptions is empty, missing, or
+		// rewritten away from the requested model.
+		for _, tc := range []struct {
+			name   string
+			mode   string
+			effort string
+		}{
+			{name: "empty_model_set_config_response", mode: "plain_empty_model_set_config_response"},
+			{name: "rewritten_model_after_model_set", mode: "plain_rewritten_model_after_model_set"},
+			{name: "rewritten_model_after_effort_set", mode: "plain_rewritten_model_after_effort_set", effort: "high"},
+			{name: "empty_effort_set_config_response", mode: "plain_empty_effort_set_config_response", effort: "high"},
+		} {
+			t.Run("P1-A_"+tc.name, func(t *testing.T) {
+				recordPath := filepath.Join(t.TempDir(), "rec.json")
+				rt, err := newBYORACPRuntime("dsh", Profile{
+					Program: wrapper,
+					Env: map[string]string{
+						"LINGER_DSH_FAKE_MODE":   tc.mode,
+						"LINGER_DSH_FAKE_RECORD": recordPath,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				run, err := rt.Start(ctx, "hello", RunSpec{
+					Dir:    t.TempDir(),
+					Model:  "deepseek-official/deepseek-chat",
+					Effort: tc.effort,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for range run.Events {
+				}
+				outcome := <-run.Outcome
+				if outcome.Status != "failed" {
+					t.Fatalf("expected plain dsh %s to fail closed before prompt, got %+v", tc.name, outcome)
+				}
+				if len(outcome.Usage) != 0 {
+					t.Fatalf("expected no usage billed when %s failed closed, got %+v", tc.name, outcome.Usage)
+				}
+				rawRec, err := os.ReadFile(recordPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rec dshFakeRPCRecord
+				if err := json.Unmarshal(rawRec, &rec); err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(rec.Methods, "session/prompt") {
+					t.Fatalf("session/prompt MUST NOT be called on plain dsh %s; methods=%v", tc.name, rec.Methods)
+				}
+			})
+		}
 
 		// P2-2 / P2-1: reasoning_effort missing option, RPC failure, and silent
 		// server-side ignore/reset all emit EventLog warnings AND retain warnings on Outcome.Warnings.

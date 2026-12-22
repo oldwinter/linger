@@ -1124,13 +1124,19 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 }
 
 func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stream, operationIDs []string) error {
+	_, err := d.replayRetainedEventsWithSeq(ctx, stream, operationIDs)
+	return err
+}
+
+func (d *Daemon) replayRetainedEventsWithSeq(ctx context.Context, stream transport.Stream, operationIDs []string) (map[string]uint64, error) {
 	events, err := d.ledger.Replay(ctx, operationIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	usageFeatures := d.usageProviderFeatures()
 	failureFeatures := d.failurePayloadFeatures()
 	allowDSHRuntime := d.dshRuntime.Load()
+	maxReplayedSeq := make(map[string]uint64, len(operationIDs))
 	for _, event := range events {
 		if !allowDSHRuntime && event.RuntimeType == "dsh" {
 			// Older Agent Services without dsh_runtime reject runtime_type="dsh"
@@ -1140,17 +1146,20 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		}
 		event, err = transport.BoundToolOutput(event)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
 		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
 		event = d.negotiatedActivityProgress(event)
 		if err := stream.Send(ctx, event); err != nil {
-			return err
+			return nil, err
+		}
+		if event.Sequence > maxReplayedSeq[event.OperationID] {
+			maxReplayedSeq[event.OperationID] = event.Sequence
 		}
 	}
-	return nil
+	return maxReplayedSeq, nil
 }
 
 // setLocalSpeechStream updates the live stream used to publish runner.local_speech snapshots.
@@ -1198,12 +1207,30 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowDSHRuntime := d.dshRuntime.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
+	// Always replay retained events BEFORE sending the post-welcome diagnostics
+	// sync frame so any DSH operation that completed while disconnected delivers
+	// its real terminal outcome before the Gateway runs deferred host_restart
+	// reconciliation on runner.runtime_diagnostics.
+	maxReplayedSeq, err := d.replayRetainedEventsWithSeq(ctx, stream, operationIDs)
+	if err != nil {
+		return err
+	}
 	var postWelcomeActiveOps json.RawMessage
 	var postWelcomeAgentRunners json.RawMessage
 	var hasDSHActiveOps bool
 	var hasDSHRunners bool
 	if allowDSHRuntime {
-		if activeOps, activeErr := d.ledger.Active(ctx); activeErr == nil && len(activeOps) > 0 {
+		type retainedSyncLedger interface {
+			ActiveOrPendingReplay(context.Context, map[string]uint64) (json.RawMessage, error)
+		}
+		var activeOps json.RawMessage
+		var activeErr error
+		if syncLedger, ok := d.ledger.(retainedSyncLedger); ok {
+			activeOps, activeErr = syncLedger.ActiveOrPendingReplay(ctx, maxReplayedSeq)
+		} else {
+			activeOps, activeErr = d.ledger.Active(ctx)
+		}
+		if activeErr == nil && len(activeOps) > 0 {
 			if !bytes.Equal(filterGatewayActiveOperations(activeOps, false), activeOps) {
 				hasDSHActiveOps = true
 				postWelcomeActiveOps = activeOps
@@ -1246,42 +1273,24 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		latestRev = d.diagnosticsRevision
 	}
 	d.inventoryMu.Unlock()
-	sendPostWelcomeDiagnostics := func() error {
-		if !needPublish {
-			return nil
-		}
-		ev := protocol.Event{
-			Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
-			RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-			WindowsGitBash: reportWindowsGitBash,
-			Payload:        postWelcomeDiag,
-		}
-		if allowDSHRuntime {
-			ev.ActiveOperations = postWelcomeActiveOps
-			ev.AgentRunners = postWelcomeAgentRunners
-		}
-		if err := stream.Send(ctx, ev); err != nil {
-			return err
-		}
-		d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, latestRev)
+	if !needPublish {
 		return nil
 	}
-	if dshSyncNeeded {
-		// Publish post-welcome DSH catalog + active_operations + agent_runners
-		// BEFORE replaying DSH operation events so the Gateway restores DSH
-		// placement resolution and retained-operation tracking first.
-		if err := sendPostWelcomeDiagnostics(); err != nil {
-			return err
-		}
-		if err := d.replayRetainedEvents(ctx, stream, operationIDs); err != nil {
-			return err
-		}
-		return nil
+	ev := protocol.Event{
+		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
+		RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
+		WindowsGitBash: reportWindowsGitBash,
+		Payload:        postWelcomeDiag,
 	}
-	if err := d.replayRetainedEvents(ctx, stream, operationIDs); err != nil {
+	if allowDSHRuntime {
+		ev.ActiveOperations = postWelcomeActiveOps
+		ev.AgentRunners = postWelcomeAgentRunners
+	}
+	if err := stream.Send(ctx, ev); err != nil {
 		return err
 	}
-	return sendPostWelcomeDiagnostics()
+	d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, latestRev)
+	return nil
 }
 
 // filterLegacyAgentRunnerEfforts returns a copy of records with any non-legacy

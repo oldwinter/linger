@@ -1479,6 +1479,299 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     });
     conn2.disconnect();
   });
+
+  it("preserves reported runner_revision floor when initial catalog lacks the target model so later backfill adopts rev 7 or ensures rev 8 instead of stale rev 1 (P1-C)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+    });
+    const dynamicModel = "gpt-dynamic-rev7";
+    const regId = testRegistrationId("codex");
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-adopt-rev7",
+        runtime: { type: "codex", model: dynamicModel },
+      }),
+    );
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-bump-rev8",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "high",
+        },
+      }),
+    );
+
+    const reportedRunners: RunnerHello["agent_runners"] = [
+      {
+        runner_id: "computer-local",
+        tenant_id: "tenant-acme",
+        agent_id: "agent-adopt-rev7",
+        runner_revision: 7,
+        registration_id: regId,
+        assignment_revision: 1,
+        workspace_grant_id: "grant-repo",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "low",
+        },
+        state: "ready",
+        runner_pid: 201,
+      },
+      {
+        runner_id: "computer-local",
+        tenant_id: "tenant-acme",
+        agent_id: "agent-bump-rev8",
+        runner_revision: 7,
+        registration_id: regId,
+        assignment_revision: 1,
+        workspace_grant_id: "grant-repo",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "low",
+        },
+        state: "ready",
+        runner_pid: 202,
+      },
+    ];
+
+    // Initial hello reports both Runners at runner_revision=7 while dynamicModel
+    // has not yet appeared in runtime_diagnostics.
+    const emptyCatalogHello: RunnerHello = {
+      ...hello(reportedRunners),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }).map((d) =>
+        d.type === "codex" ? { ...d, models: [] } : d,
+      ) as RunnerHello["runtime_diagnostics"],
+    };
+
+    const peer = new RecordingPeer();
+    const conn = await gateway.acceptConnection(
+      principal(),
+      emptyCatalogHello,
+      peer,
+    );
+    expect(commands(peer, "agent_runner.ensure")).toHaveLength(0);
+    expect(commands(peer, "agent_runner.remove")).toHaveLength(0);
+
+    // Later runtime_diagnostics delivers dynamicModel WITHOUT repeating agent_runners.
+    const fullDiagnostics = runtimeDiagnostics({ ready: ["codex"] }).map((d) =>
+      d.type === "codex"
+        ? {
+            ...d,
+            models: [
+              {
+                id: dynamicModel,
+                label: "Dynamic Rev7 Model",
+                is_default: true,
+                allowed_reasoning_effort: ["low", "high"],
+              },
+            ],
+          }
+        : d,
+    ) as RunnerHello["runtime_diagnostics"];
+
+    await conn.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:10.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+
+    const ensures = commands(peer, "agent_runner.ensure");
+    // Unchanged agent-adopt-rev7 is adopted directly at runner_revision=7 with no ensure.
+    expect(
+      ensures.filter((cmd) => cmd.agent_id === "agent-adopt-rev7"),
+    ).toHaveLength(0);
+    // Changed agent-bump-rev8 MUST advance to runner_revision=8 (> 7), NEVER stale 1.
+    const bumpEnsure = ensures.find(
+      (cmd) => cmd.agent_id === "agent-bump-rev8",
+    );
+    expect(bumpEnsure).toBeDefined();
+    expect(bumpEnsure!.runner_revision).toBe(8);
+    expect(bumpEnsure!.runtime).toEqual({
+      type: "codex",
+      model: dynamicModel,
+      reasoning_effort: "high",
+    });
+
+    // Starting an operation on adopted agent-adopt-rev7 uses runner_revision=7 directly.
+    await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-adopt-rev7",
+        runtime: { type: "codex", model: dynamicModel },
+      }),
+    );
+    const opStart = peer.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    expect(opStart?.runner_revision).toBe(7);
+    conn.disconnect();
+  });
+
+  it("delivers real offline-completed DSH operation result replayed before post-welcome diagnostics barrier even when target model is absent from catalog (P1-D)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 5_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-offline",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    const ensured = requireCommand(peer1, "agent_runner.ensure");
+    await acknowledgeReady(conn1, ensured);
+
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh-offline",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+
+    // Disconnect; DSH operation completes on Daemon while offline.
+    conn1.disconnect();
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+
+    // Daemon replays operation.completed FIRST before sending the post-welcome
+    // runtime_diagnostics barrier (which even temporarily lacks dshModel and
+    // omits the already-completed operation from active_operations).
+    await conn2.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "completed while offline",
+        session: { threadId: "dsh-offline-thread" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+
+    await conn2.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 2,
+      sent_at: "2026-07-30T00:00:06.000Z",
+      runtime_diagnostics: [
+        ...runtimeDiagnostics({ ready: ["codex"] }),
+        {
+          type: "dsh" as const,
+          status: "ready" as const,
+          protocol: "acp" as const,
+          version: "0.3.0-rc.4",
+          checked_at: "2026-07-30T00:00:06.000Z",
+          models: [],
+        },
+      ] as RunnerHello["runtime_diagnostics"],
+      active_operations: [],
+    });
+
+    await expect(operation.result).resolves.toMatchObject({
+      type: "run",
+      final_response: "completed while offline",
+    });
+    expect(
+      peer2.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === started.operation_id,
+      ),
+    ).toBe(false);
+    conn2.disconnect();
+  });
 });
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {

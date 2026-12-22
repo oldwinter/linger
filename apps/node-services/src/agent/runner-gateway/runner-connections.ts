@@ -851,17 +851,24 @@ export class RunnerConnections {
           connection.reportedActiveOperations = merged;
         }
         if (envelope.agent_runners !== undefined) {
-          const existingRunners = [...(connection.hello.agent_runners ?? [])];
-          const seenAgents = new Set(
-            existingRunners.map((runner) => runner.agent_id),
-          );
+          const mergedByKey = new Map<
+            string,
+            NonNullable<RunnerHello["agent_runners"]>[number]
+          >();
+          for (const runner of connection.hello.agent_runners ?? []) {
+            mergedByKey.set(`${runner.tenant_id}\0${runner.agent_id}`, runner);
+          }
           for (const runner of envelope.agent_runners) {
-            if (!seenAgents.has(runner.agent_id)) {
-              seenAgents.add(runner.agent_id);
-              existingRunners.push(runner);
+            const key = `${runner.tenant_id}\0${runner.agent_id}`;
+            const existing = mergedByKey.get(key);
+            if (
+              !existing ||
+              runner.runner_revision >= existing.runner_revision
+            ) {
+              mergedByKey.set(key, runner);
             }
           }
-          connection.hello.agent_runners = existingRunners;
+          connection.hello.agent_runners = [...mergedByKey.values()];
         }
         const previousRuntimes = connection.hello.runtimes;
         connection.hello.runtimes = compatibleRuntimeTypes(

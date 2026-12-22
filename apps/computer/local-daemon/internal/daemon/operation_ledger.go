@@ -426,6 +426,27 @@ func (l *MemoryLedger) Active(context.Context) (json.RawMessage, error) {
 	return json.Marshal(items)
 }
 
+// ActiveOrPendingReplay lists every still-running Operation plus any terminal
+// Operation whose unacknowledged terminal sequence exceeds maxReplayedSeq[id]
+// (meaning it finished concurrently after reconnect replay and its terminal
+// event is queued behind connectionMu to be delivered right after the
+// post-welcome diagnostics sync frame).
+func (l *MemoryLedger) ActiveOrPendingReplay(_ context.Context, maxReplayedSeq map[string]uint64) (json.RawMessage, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	items := make([]map[string]any, 0)
+	for _, operationID := range sortedKeys(l.operations) {
+		operation := l.operations[operationID]
+		if operation.terminal != nil {
+			if operation.lastAcked >= operation.lastEmitted || operation.lastEmitted <= maxReplayedSeq[operationID] {
+				continue
+			}
+		}
+		items = append(items, activeOperationSnapshot(operation.identity, operation.lastEmitted, operation.lastAcked))
+	}
+	return json.Marshal(items)
+}
+
 // Unacknowledged counts Operations with events the Gateway has not confirmed.
 func (l *MemoryLedger) Unacknowledged() int {
 	l.mu.Lock()

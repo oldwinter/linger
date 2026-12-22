@@ -465,4 +465,100 @@ describe("DshExtensionSettingsCard", () => {
       ),
     ).not.toBeInTheDocument();
   });
+
+  it("allocates a fresh monotonic generation across A -> B -> A remounts so an unmounted PUT rollback cannot clear a remounted GET failure", async () => {
+    let failGetA = false;
+    let releasePutA!: () => void;
+    const putAGate = new Promise<void>((resolve) => {
+      releasePutA = resolve;
+    });
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      ({ params }) => {
+        if (params.computerId === "comp-a" && failGetA) {
+          return teamHubErrorResponse(502, "DAEMON_REQUEST_FAILED");
+        }
+        return {
+          allow_host_plugins: false,
+          computer_id: params.computerId,
+          online: true,
+        };
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      async () => {
+        await putAGate;
+        return teamHubErrorResponse(502, "DAEMON_REQUEST_FAILED");
+      },
+    );
+
+    // Simulate ComputersPage switching key={computer_id}: A -> B -> A.
+    const { rerender } = render(
+      <DshExtensionSettingsCard
+        computerId="comp-a"
+        key="comp-a"
+        online
+        teamHubApi={runtime.client.api}
+        tenantId="tenant-1"
+      />,
+      runtime,
+    );
+
+    const toggleA1 = await screen.findByRole("switch", {
+      name: "Allow reusing local DeepSeek extensions",
+    });
+    await waitFor(() => {
+      expect(toggleA1).toBeEnabled();
+      expect(screen.getByText("Isolated (default)")).toBeInTheDocument();
+    });
+
+    // Mount 1 of A starts an in-flight PUT, then user switches to Computer B (unmounting A).
+    fireEvent.click(toggleA1);
+    rerender(
+      <DshExtensionSettingsCard
+        computerId="comp-b"
+        key="comp-b"
+        online
+        teamHubApi={runtime.client.api}
+        tenantId="tenant-1"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Isolated (default)")).toBeInTheDocument();
+    });
+
+    // User switches back to Computer A (remounting a fresh instance) while GET fails.
+    failGetA = true;
+    rerender(
+      <DshExtensionSettingsCard
+        computerId="comp-a"
+        key="comp-a"
+        online
+        teamHubApi={runtime.client.api}
+        tenantId="tenant-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Read failed")).toBeInTheDocument();
+    });
+    const toggleA2 = screen.getByRole("switch", {
+      name: "Allow reusing local DeepSeek extensions",
+    });
+    expect(toggleA2).toBeDisabled();
+
+    // Unmounted Mount 1 PUT now rejects: its rollback MUST NOT collide with Mount 2's
+    // query key or re-enable the switch / clear the Read failed error state.
+    releasePutA();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(screen.getByText("Read failed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(toggleA2).toBeDisabled();
+    expect(screen.queryByText("Isolated (default)")).not.toBeInTheDocument();
+  });
 });

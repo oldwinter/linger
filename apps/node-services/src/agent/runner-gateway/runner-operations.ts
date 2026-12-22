@@ -583,20 +583,6 @@ export class RunnerOperations {
         )
           continue;
         if (
-          connection.awaitingPostWelcomeDshSync &&
-          operation.start.runtime_type === "dsh" &&
-          !retainedByDaemon.has(operation.start.operation_id)
-        ) {
-          // A mixed-environment Daemon withholds DSH catalog/active_operations
-          // from runner.hello until runner.welcome confirms dsh_runtime. Defer
-          // host_restart/agent_moved classification and reconnectCommands until
-          // the immediate post-welcome diagnostics sync frame (or timeout).
-          (connection.deferredDshReconcileOperations ??= new Set()).add(
-            operation.start.operation_id,
-          );
-          continue;
-        }
-        if (
           this.owners
             .lifecycle()
             .hasAssignedPlacement(
@@ -605,6 +591,21 @@ export class RunnerOperations {
               operation.start.agent_id,
             )
         ) {
+          if (
+            connection.awaitingPostWelcomeDshSync &&
+            operation.start.runtime_type === "dsh" &&
+            !retainedByDaemon.has(operation.start.operation_id)
+          ) {
+            // A mixed-environment Daemon withholds DSH catalog/active_operations
+            // from runner.hello until runner.welcome confirms dsh_runtime, and
+            // replays retained DSH events (including offline completions) before
+            // its post-welcome diagnostics sync barrier. Defer host_restart
+            // classification and reconnectCommands until that sync (or timeout).
+            (connection.deferredDshReconcileOperations ??= new Set()).add(
+              operation.start.operation_id,
+            );
+            continue;
+          }
           // TeamHub still assigns this Agent to this Computer; its Runner was
           // simply not yet resolvable from the initial runner.hello catalog
           // (for example local or dynamic models arrive right after a host or

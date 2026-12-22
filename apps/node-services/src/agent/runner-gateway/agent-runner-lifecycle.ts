@@ -270,11 +270,20 @@ export class AgentRunnerLifecycle {
         if (!this.owners.connections().getConnection(computerId)?.connected) {
           return;
         }
-        const resolved = this.#tryResolveRawPlacement(computerId, placement);
-        if (!resolved) continue;
-        const key = agentRunnerKey(resolved);
+        const key = agentRunnerKey({
+          computerId,
+          tenantId: placement.tenantId,
+          agentId: placement.agentId,
+        });
         const reported = reportedByKey.get(key);
         reportedByKey.delete(key);
+        const resolved = this.#tryResolveRawPlacement(computerId, placement);
+        if (!resolved) {
+          if (reported) {
+            this.#agentRunners.rememberReportedSnapshot(computerId, reported);
+          }
+          continue;
+        }
         const { changed, adopted, record } = this.#agentRunners.adoptOrEnsure(
           resolved,
           reported,
@@ -312,6 +321,7 @@ export class AgentRunnerLifecycle {
           snapshot.agent_id,
         )
       ) {
+        this.#agentRunners.rememberReportedSnapshot(computerId, snapshot);
         continue;
       }
       const removal = this.#agentRunners.removeReported(computerId, snapshot);

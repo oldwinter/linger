@@ -1764,18 +1764,50 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
-	usageModel := effectiveActiveModel
-	if usageModel == "" || usageModel == t.spec.DefaultModelID {
-		if canonicalRequestedModel != "" && canonicalRequestedModel != t.spec.DefaultModelID && !switchFailed {
-			usageModel = canonicalRequestedModel
-		} else if initialModel != "" {
-			usageModel = initialModel
+	// Fail-closed explicit model verification AFTER all ACP config writes
+	// (model and reasoning_effort) and BEFORE dispatching session/prompt on dsh:
+	// whenever an explicit model was requested (even outside Air-Gap or
+	// ExternalGateway), require server-confirmed configOptions proving the
+	// requested model actually became active; never dispatch session/prompt or
+	// estimate usage from an unconfirmed request.
+	if t.spec.Kind == "dsh" && modelRequested && (dshSwitchFailed || confirmedActiveModel == "" || !strings.EqualFold(confirmedActiveModel, canonicalRequestedModel)) {
+		msg := fmt.Sprintf(
+			"DeepSeek Harness could not confirm requested model %q (final active model: %q); refusing to send prompt.",
+			canonicalRequestedModel,
+			confirmedActiveModel,
+		)
+		return Outcome{
+			Status:       statusFailed,
+			SessionID:    session.SessionID,
+			Warnings:     warnings,
+			Error:        msg,
+			PublicDetail: "DeepSeek Harness could not confirm the requested model.",
 		}
 	}
-	if usageModel == "" {
-		usageModel = t.spec.DefaultModelID
+
+	usageModel := effectiveActiveModel
+	if t.spec.Kind == "dsh" {
+		// On dsh, never attribute usage to an unconfirmed request or stale
+		// initial model when the latest ACP configOptions did not confirm one.
+		if usageModel == "" {
+			usageModel = t.spec.DefaultModelID
+		}
+	} else {
+		if usageModel == "" || usageModel == t.spec.DefaultModelID {
+			if canonicalRequestedModel != "" && canonicalRequestedModel != t.spec.DefaultModelID && !switchFailed {
+				usageModel = canonicalRequestedModel
+			} else if initialModel != "" {
+				usageModel = initialModel
+			}
+		}
+		if usageModel == "" {
+			usageModel = t.spec.DefaultModelID
+		}
 	}
 	windowModelKnown := !needsSwitch || !switchFailed || initialModel != ""
+	if t.spec.Kind == "dsh" {
+		windowModelKnown = !dshSwitchFailed && confirmedActiveModel != ""
+	}
 	t.mu.Lock()
 	t.switchingModel = false
 	if needsSwitch {
