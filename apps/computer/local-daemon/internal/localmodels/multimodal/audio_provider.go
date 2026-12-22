@@ -678,14 +678,6 @@ func (p *AudioProvider) ResidentMemory() (uint64, []string) {
 				mlxBytes = entry.RamEstimateBytes
 			}
 		}
-		if mlxBytes == 0 {
-			if entry, ok := lookupAudioCatalog(w.lastModelID); ok {
-				addModel(entry.ID)
-				mlxBytes = entry.RamEstimateBytes
-			} else if entry, ok := lookupAudioCatalog(ModelIDQwen3ASR8Bit); ok {
-				mlxBytes = entry.RamEstimateBytes
-			}
-		}
 		total += mlxBytes
 	}
 

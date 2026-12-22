@@ -368,4 +368,123 @@ describe("models P4 CLI commands (accel, multimodal, custom)", () => {
     );
     expect(removeCode).toBe(6);
   });
+
+  it("preserves 409 AIRGAP_BLOCKED reason, 504 timeouts, and x-teamhub-operation-id headers", async () => {
+    const { cwd, env } = await makeTestEnv();
+
+    // 1. 409 operation_forbidden + details.reason=AIRGAP_BLOCKED -> exit code 4 with AIRGAP_BLOCKED output
+    const airgapStderr: string[] = [];
+    const airgapCode = await runCli(
+      ["models", "custom", "probe", "BAAI/bge-m3-onnx"],
+      {
+        cwd,
+        env,
+        fetch: makeFakeFetch(() =>
+          Response.json(
+            {
+              error: {
+                code: "operation_forbidden",
+                message: "Air-Gapped Mode active",
+                details: { reason: "AIRGAP_BLOCKED" },
+              },
+            },
+            { status: 409 },
+          ),
+        ),
+        stdout: () => {},
+        stderr: (s) => {
+          airgapStderr.push(s);
+        },
+      },
+    );
+    expect(airgapCode).toBe(4);
+    expect(airgapStderr.join("")).toContain("AIRGAP_BLOCKED");
+    expect(airgapStderr.join("")).toMatch(/Air-Gapped Mode/i);
+
+    // 2. 504 dependency_unavailable on models accel get -> exit code 1 with timeout output
+    const timeoutStderr: string[] = [];
+    const timeoutCode = await runCli(["models", "accel", "get"], {
+      cwd,
+      env,
+      fetch: makeFakeFetch(() =>
+        Response.json(
+          {
+            error: {
+              code: "dependency_unavailable",
+              message: "Timed out",
+            },
+          },
+          { status: 504 },
+        ),
+      ),
+      stdout: () => {},
+      stderr: (s) => {
+        timeoutStderr.push(s);
+      },
+    });
+    expect(timeoutCode).toBe(1);
+    expect(timeoutStderr.join("")).toMatch(/timed out/i);
+
+    // 3. accel set and custom import forward x-teamhub-operation-id header and operation_id body
+    const seenOpHeaders: (string | null)[] = [];
+    const opFetch = makeFakeFetch((url, init) => {
+      const headers = new Headers(init?.headers);
+      seenOpHeaders.push(headers.get("x-teamhub-operation-id"));
+      const { pathname } = new URL(url);
+      if (pathname.endsWith("/accel")) {
+        return Response.json({
+          computer_id: "lc_1",
+          online: true,
+          enabled: false,
+          detected_backend: "metal",
+          effective_backend: "cpu",
+          device_label: "Apple Silicon",
+        });
+      }
+      return Response.json({
+        computer_id: "lc_1",
+        accepted: true,
+        model: {
+          id: "custom-op-imp",
+          name: "Op Imp",
+          origin: "local_import",
+          category: "asr",
+          format: "onnx",
+          engine: "sherpa-onnx",
+          state: "installed",
+          installed: true,
+          disk_bytes: 1024,
+        },
+      });
+    });
+
+    const accelCode = await runCli(
+      [
+        "models",
+        "accel",
+        "set",
+        "--enabled",
+        "false",
+        "--operation-id",
+        "op_accel_hdr_1",
+        "--json",
+      ],
+      { cwd, env, fetch: opFetch, stdout: () => {}, stderr: () => {} },
+    );
+    expect(accelCode).toBe(0);
+    const impCode = await runCli(
+      [
+        "models",
+        "custom",
+        "import",
+        "/Users/demo/models/asr",
+        "--operation-id",
+        "op_imp_hdr_1",
+        "--json",
+      ],
+      { cwd, env, fetch: opFetch, stdout: () => {}, stderr: () => {} },
+    );
+    expect(impCode).toBe(0);
+    expect(seenOpHeaders).toEqual(["op_accel_hdr_1", "op_imp_hdr_1"]);
+  });
 });

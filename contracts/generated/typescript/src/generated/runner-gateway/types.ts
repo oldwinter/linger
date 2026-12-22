@@ -4011,6 +4011,7 @@ export interface LocalSpeechRuntime {
   keep_loaded_seconds: number;
   idle_remaining_seconds?: number;
   active_sessions: NonNegativeInteger;
+  vad_detector?: "silero" | "rms_fallback" | "unknown";
 }
 export interface LocalSpeechModel {
   id: LocalSpeechModelId;

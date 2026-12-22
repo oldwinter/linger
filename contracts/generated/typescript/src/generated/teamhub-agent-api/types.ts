@@ -16504,6 +16504,15 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer hardware acceleration query timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
@@ -16533,7 +16542,17 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer hardware acceleration update timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
@@ -16559,6 +16578,15 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer multimodal inventory query timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
@@ -16646,6 +16674,15 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer custom model list request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
@@ -16677,6 +16714,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Remote custom model repository probe timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
@@ -16739,6 +16785,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Local directory custom model import timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };

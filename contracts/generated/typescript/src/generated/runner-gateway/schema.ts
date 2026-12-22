@@ -7318,6 +7318,10 @@ export const runnerGatewayEnvelopeSchema = {
         active_sessions: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        vad_detector: {
+          type: "string",
+          enum: ["silero", "rms_fallback", "unknown"],
+        },
       },
     },
     LocalSpeechUnavailableReason: {

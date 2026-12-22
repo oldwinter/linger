@@ -40,6 +40,29 @@ virtual_surfaces:
     notes:
       Desktop quick-note shortcut window and shell preferences live strictly in Electron
       main-process IPC.
+  - id: local_models.custom_import
+    domain: models
+    status: mapped
+    tier: B
+    mapped_cli:
+      - models
+      - custom
+      - import
+    server_action: models_custom_import
+    notes: Explicit action-level parity entry for mode=local_import on POST
+      /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom.
+  - id: local_models.multimodal_remove
+    domain: models
+    status: mapped
+    tier: C
+    mapped_cli:
+      - models
+      - multimodal
+      - remove
+    server_action: models_multimodal_remove
+    notes:
+      Explicit action-level parity entry for remove/uninstall actions on POST
+      /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-actions.
 operations:
   - method: GET
     path: /api/v1/computers/{computerId}/herdr-core/attach

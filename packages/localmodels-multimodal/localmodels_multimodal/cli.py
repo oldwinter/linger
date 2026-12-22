@@ -312,22 +312,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 return 0
             if args.action == "probe":
+                stream_mode = bool(getattr(args, "jsonl", False))
                 result = probe_custom_repo(
                     args.repo_id,
                     paths,
                     source=args.source or "auto",
                     region=args.region or None,
                     hf_endpoint=args.hf_endpoint or None,
+                    emit=_emit_json if stream_mode else None,
                 )
-                _emit_json(
-                    {
-                        "schema": SCHEMA_ACTION,
-                        "ok": True,
-                        "action": "probe",
-                        "probe": result,
-                        "transfers": result.get("transfers", []),
-                    }
-                )
+                payload_out: Dict[str, Any] = {
+                    "schema": SCHEMA_EVENT if stream_mode else SCHEMA_ACTION,
+                    "ok": True,
+                    "action": "probe",
+                    "probe": result,
+                    "transfers": result.get("transfers", []),
+                }
+                if stream_mode:
+                    payload_out["event"] = "result"
+                _emit_json(payload_out)
                 return 0
             if args.action == "install":
                 install_custom_remote(
@@ -376,12 +379,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 return 0
             if args.action == "cancel":
-                model_view = cancel_custom_model(args.model_id, paths, platform_info)
+                outcome = cancel_custom_model(args.model_id, paths, platform_info)
+                model_view = outcome.get("model")
+                result_doc = {k: v for k, v in outcome.items() if k != "model"}
                 _emit_json(
                     {
                         "schema": SCHEMA_ACTION,
                         "ok": True,
                         "action": "cancel",
+                        "result": result_doc,
                         "model": model_view,
                         "models": probe_all_custom_models(paths, platform_info),
                     }

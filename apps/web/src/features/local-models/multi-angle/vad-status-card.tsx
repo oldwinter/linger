@@ -17,22 +17,27 @@ import { cn } from "@/lib/cn";
 
 import { localModelsCustomHubMessages as m } from "./custom-hub.messages";
 
+export type RuntimeVadDetector = "silero" | "rms_fallback" | "unknown";
+
 export interface VadStatusCardProps {
   readonly compact?: boolean;
   readonly computerId: string;
   readonly tenantId: string;
+  /** Optional live VAD detector reported by the active voice runtime. */
+  readonly vadDetector?: RuntimeVadDetector | null;
 }
 
 /**
  * Compact, honest Voice Activity Detection (VAD) status card shown in
- * Settings › Local Models › ASR and the "All" overview. Reflects real
- * Desktop Voice Pack availability and workspace voice-media policy without
- * synthesizing readiness or fallback numbers.
+ * Settings › Local Models › ASR and the "All" overview. Reflects the real
+ * voice-runtime VAD detector when reported, and explicitly displays standby or
+ * unverified states rather than assuming Silero is active from pack/speech flags.
  */
 export function VadStatusCard({
   compact = false,
   computerId,
   tenantId,
+  vadDetector,
 }: VadStatusCardProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -53,29 +58,36 @@ export function VadStatusCard({
     packState === "downloading" ||
     packState === "verifying" ||
     packState === "extracting";
-  const sileroReady =
-    packState === "installed" ||
-    packState === "bundled" ||
-    (!packAvailability.bridgeAvailable &&
-      localSpeechEnabled &&
-      (policy?.local_speech_ready === true ||
-        speechQuery.data?.available === true));
+  const packInstalled = packState === "installed" || packState === "bundled";
 
-  const mode: "silero" | "installing" | "rms_no_pack" | "rms_disabled" =
-    sileroReady
+  const reportedDetector: RuntimeVadDetector | undefined =
+    vadDetector ?? speechQuery.data?.runtime?.vad_detector ?? undefined;
+
+  type VadCardMode =
+    | "silero"
+    | "rms_fallback"
+    | "installing"
+    | "standby"
+    | "rms_no_pack"
+    | "unverified";
+
+  const mode: VadCardMode =
+    reportedDetector === "silero"
       ? "silero"
-      : packInstalling
-        ? "installing"
-        : packAvailability.installableOnSlim
-          ? "rms_no_pack"
-          : localSpeechEnabled
-            ? "rms_no_pack"
-            : "rms_disabled";
+      : reportedDetector === "rms_fallback"
+        ? "rms_fallback"
+        : packInstalling
+          ? "installing"
+          : packInstalled
+            ? "standby"
+            : packAvailability.installableOnSlim
+              ? "rms_no_pack"
+              : "unverified";
 
   const statusTone =
     mode === "silero"
       ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
-      : mode === "installing"
+      : mode === "installing" || mode === "standby"
         ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
         : "bg-muted text-muted-foreground";
 
@@ -84,19 +96,33 @@ export function VadStatusCard({
       ? t(m.vadStatusReady)
       : mode === "installing"
         ? t(m.vadStatusInstalling)
-        : t(m.vadStatusFallback);
+        : mode === "standby"
+          ? t(m.vadStatusStandby)
+          : mode === "rms_fallback" || mode === "rms_no_pack"
+            ? t(m.vadStatusFallback)
+            : t(m.vadStatusUnverified);
 
   const engineLabel =
-    mode === "silero" ? t(m.vadEngineSilero) : t(m.vadEngineRms);
+    mode === "silero"
+      ? t(m.vadEngineSilero)
+      : mode === "standby"
+        ? t(m.vadEngineStandby)
+        : mode === "rms_fallback" || mode === "rms_no_pack"
+          ? t(m.vadEngineRms)
+          : t(m.vadEngineUnverified);
 
   const description =
     mode === "silero"
       ? t(m.vadDescSilero)
       : mode === "installing"
         ? t(m.vadDescInstalling)
-        : mode === "rms_no_pack"
-          ? t(m.vadDescRmsNoPack)
-          : t(m.vadDescRmsDisabled);
+        : mode === "standby"
+          ? t(m.vadDescStandby)
+          : mode === "rms_no_pack" || mode === "rms_fallback"
+            ? t(m.vadDescRmsNoPack)
+            : localSpeechEnabled
+              ? t(m.vadDescUnverified)
+              : t(m.vadDescRmsDisabled);
 
   const bridge = getDesktopOptionalPacksBridge();
   const canInstallPack = Boolean(
@@ -125,7 +151,13 @@ export function VadStatusCard({
         "rounded-2xl border border-border bg-card px-4",
         compact ? "mt-3 py-3" : "py-3.5",
       )}
-      data-vad-engine={mode === "silero" ? "silero" : "rms"}
+      data-vad-engine={
+        mode === "silero"
+          ? "silero"
+          : mode === "rms_fallback" || mode === "rms_no_pack"
+            ? "rms"
+            : "unknown"
+      }
       data-vad-status-card=""
     >
       <div className="flex flex-wrap items-start justify-between gap-2.5">

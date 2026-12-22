@@ -1540,7 +1540,8 @@ paths:
       summary: List user-registered custom local models on an owned Local Computer.
       description: >-
         Read-only listing of remotely installed custom models and read-only locally imported
-        weight directories registered on the owned Local Computer. Performs zero disk writes.
+        weight directories registered on the owned Local Computer. Does not mutate custom-models.json
+        or model weights (embedded helper scripts are extracted once under stateDir during daemon startup).
       responses:
         '200':
           description: Registered custom local models.

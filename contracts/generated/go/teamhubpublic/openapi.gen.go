@@ -9596,6 +9596,27 @@ func (e LocalSpeechRequestedDevice) Valid() bool {
 	}
 }
 
+// Defines values for LocalSpeechRuntimeVadDetector.
+const (
+	LocalSpeechVadDetectorRmsFallback LocalSpeechRuntimeVadDetector = "rms_fallback"
+	LocalSpeechVadDetectorSilero      LocalSpeechRuntimeVadDetector = "silero"
+	LocalSpeechVadDetectorUnknown     LocalSpeechRuntimeVadDetector = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalSpeechRuntimeVadDetector enum.
+func (e LocalSpeechRuntimeVadDetector) Valid() bool {
+	switch e {
+	case LocalSpeechVadDetectorRmsFallback:
+		return true
+	case LocalSpeechVadDetectorSilero:
+		return true
+	case LocalSpeechVadDetectorUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSpeechRuntimeState.
 const (
 	LocalSpeechRuntimeStateError   LocalSpeechRuntimeState = "error"
@@ -26105,6 +26126,9 @@ type LocalCustomModelProbeResponse struct {
 
 // LocalCustomModelRemoveResponse defines model for LocalCustomModelRemoveResponse.
 type LocalCustomModelRemoveResponse struct {
+	AlreadyInstalled *bool `json:"already_installed,omitempty"`
+	Cancelled        *bool `json:"cancelled,omitempty"`
+
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ComputerId   Id                     `json:"computer_id"`
 	DeletedFiles bool                   `json:"deleted_files"`
@@ -27619,20 +27643,22 @@ type LocalMultimodalActionResponse struct {
 
 // LocalMultimodalArbiterStatus Live unified-memory MemoryArbiter status reported by an online Local Computer.
 type LocalMultimodalArbiterStatus struct {
-	ActiveLeases          int       `json:"active_leases"`
-	ActiveMultimodalBytes int64     `json:"active_multimodal_bytes"`
-	AudioActiveModels     *[]string `json:"audio_active_models,omitempty"`
-	AudioResidentBytes    *int64    `json:"audio_resident_bytes,omitempty"`
-	ExclusiveActive       bool      `json:"exclusive_active"`
-	HostTotalMemoryBytes  int64     `json:"host_total_memory_bytes"`
-	LoadedLlmBytes        int64     `json:"loaded_llm_bytes"`
-	OnnxActiveModels      *[]string `json:"onnx_active_models,omitempty"`
-	OnnxResidentBytes     *int64    `json:"onnx_resident_bytes,omitempty"`
-	PinnedBytes           int64     `json:"pinned_bytes"`
-	QueuedWaiters         int       `json:"queued_waiters"`
-	SafeBudgetBytes       int64     `json:"safe_budget_bytes"`
-	YieldedModels         *[]string `json:"yielded_models,omitempty"`
-	YieldedToModality     *string   `json:"yielded_to_modality,omitempty"`
+	ActiveLeases            int       `json:"active_leases"`
+	ActiveModality          *string   `json:"active_modality,omitempty"`
+	ActiveMultimodalBytes   int64     `json:"active_multimodal_bytes"`
+	AudioActiveModels       *[]string `json:"audio_active_models,omitempty"`
+	AudioResidentBytes      *int64    `json:"audio_resident_bytes,omitempty"`
+	ExclusiveActive         bool      `json:"exclusive_active"`
+	HostTotalMemoryBytes    int64     `json:"host_total_memory_bytes"`
+	LoadedLlmBytes          int64     `json:"loaded_llm_bytes"`
+	OnnxActiveModels        *[]string `json:"onnx_active_models,omitempty"`
+	OnnxResidentBytes       *int64    `json:"onnx_resident_bytes,omitempty"`
+	PinnedBytes             int64     `json:"pinned_bytes"`
+	QueuedWaiters           int       `json:"queued_waiters"`
+	ResidentMemoryEstimated *bool     `json:"resident_memory_estimated,omitempty"`
+	SafeBudgetBytes         int64     `json:"safe_budget_bytes"`
+	YieldedModels           *[]string `json:"yielded_models,omitempty"`
+	YieldedToModality       *string   `json:"yielded_to_modality,omitempty"`
 }
 
 // LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
@@ -28140,8 +28166,14 @@ type LocalSpeechRuntime struct {
 	RequestedDevice      LocalSpeechRequestedDevice `json:"requested_device"`
 	Running              bool                       `json:"running"`
 	State                LocalSpeechRuntimeState    `json:"state"`
-	VramUsedBytes        int64                      `json:"vram_used_bytes"`
+
+	// VadDetector Active voice activity detector reported by the live voice runtime when detected.
+	VadDetector   *LocalSpeechRuntimeVadDetector `json:"vad_detector,omitempty"`
+	VramUsedBytes int64                          `json:"vram_used_bytes"`
 }
+
+// LocalSpeechRuntimeVadDetector Active voice activity detector reported by the live voice runtime when detected.
+type LocalSpeechRuntimeVadDetector string
 
 // LocalSpeechRuntimeState defines model for LocalSpeechRuntimeState.
 type LocalSpeechRuntimeState string

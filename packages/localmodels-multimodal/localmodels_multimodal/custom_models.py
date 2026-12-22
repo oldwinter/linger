@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import signal
 import stat
 import sys
+import threading
 import urllib.error
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -43,12 +46,13 @@ from .state import (
 
 CUSTOM_REGISTRY_SCHEMA_VERSION = 1
 CUSTOM_REGISTRY_MAX_ENTRIES = 128
+CUSTOM_REGISTRY_MAX_BYTES = 1024 * 1024
 CUSTOM_LOCAL_IMPORT_MAX_FILES = 20_000
 CUSTOM_ENGINE_STORAGE_BUCKET = "custom"
 
 CUSTOM_MODEL_ID_RE = re.compile(r"^custom-[a-z0-9][a-z0-9._-]{1,62}$")
 CUSTOM_REPO_ID_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 )
 
 VALID_CUSTOM_CATEGORIES = frozenset(
@@ -275,24 +279,64 @@ def detect_model_profile(
     }
 
 
-def read_custom_registry(paths: RuntimePaths) -> List[Dict[str, Any]]:
-    """Read-only custom registry load. Never writes or creates directories on disk."""
-    record = read_json_bounded(paths.custom_models_file, trusted_root=paths.state_dir)
-    if not isinstance(record, dict):
+def read_custom_registry(paths: RuntimePaths, *, strict: bool = False) -> List[Dict[str, Any]]:
+    """Load custom-models.json without writing or creating directories on disk.
+
+    When strict=True (used by all mutating paths), only genuine ENOENT yields an
+    empty list; any I/O error (such as EIO/EACCES), symlink, oversize payload,
+    corrupt JSON, or invalid structure raises MultimodalError so existing
+    registrations are never silently wiped on write.
+    """
+    try:
+        record = read_json_bounded(
+            paths.custom_models_file,
+            max_bytes=CUSTOM_REGISTRY_MAX_BYTES,
+            trusted_root=paths.state_dir,
+            raise_on_io_error=strict,
+            raise_on_corrupt=strict,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "symlink" in msg.lower() or "escapes trusted root" in msg.lower():
+            raise MultimodalError("SYMLINK_FORBIDDEN", msg) from exc
+        raise MultimodalError("REGISTRY_CORRUPTED", msg) from exc
+    except OSError as exc:
+        raise MultimodalError("REGISTRY_READ_FAILED", f"Failed to read custom model registry: {exc}") from exc
+
+    if record is None:
         return []
     raw_entries = record.get("models")
     if not isinstance(raw_entries, list):
+        if strict:
+            raise MultimodalError(
+                "REGISTRY_CORRUPTED",
+                "Custom model registry has invalid structure (expected 'models' list).",
+            )
         return []
     entries: List[Dict[str, Any]] = []
     seen = set()
     for item in raw_entries:
         if not isinstance(item, dict):
+            if strict:
+                raise MultimodalError(
+                    "REGISTRY_CORRUPTED",
+                    "Custom model registry contains a malformed non-object entry.",
+                )
             continue
         model_id = str(item.get("id") or "").strip()
-        if not model_id or model_id in seen or is_builtin_id(model_id) or not CUSTOM_MODEL_ID_RE.match(model_id):
-            continue
         origin = str(item.get("origin") or "").strip()
-        if origin not in ("remote", "local_import"):
+        if (
+            not model_id
+            or model_id in seen
+            or is_builtin_id(model_id)
+            or not CUSTOM_MODEL_ID_RE.match(model_id)
+            or origin not in ("remote", "local_import")
+        ):
+            if strict:
+                raise MultimodalError(
+                    "REGISTRY_CORRUPTED",
+                    f"Custom model registry contains an invalid entry ({model_id!r}).",
+                )
             continue
         seen.add(model_id)
         entries.append(dict(item))
@@ -300,16 +344,30 @@ def read_custom_registry(paths: RuntimePaths) -> List[Dict[str, Any]]:
 
 
 def _write_custom_registry_locked(paths: RuntimePaths, entries: List[Dict[str, Any]]) -> None:
-    """Atomically persist custom-models.json (0600) while holding TargetLock."""
+    """Atomically persist custom-models.json (0600) while holding TargetLock.
+
+    Uses compact UTF-8 serialization with a symmetric byte cap matching
+    read_custom_registry so a written registry can never exceed the read limit.
+    """
     payload = {
         "schema_version": CUSTOM_REGISTRY_SCHEMA_VERSION,
         "updated_at": utc_now_iso(),
         "models": entries,
     }
     try:
-        atomic_write_json(paths.custom_models_file, payload, trusted_root=paths.state_dir)
+        atomic_write_json(
+            paths.custom_models_file,
+            payload,
+            trusted_root=paths.state_dir,
+            compact=True,
+            ensure_ascii=False,
+            max_bytes=CUSTOM_REGISTRY_MAX_BYTES,
+        )
     except ValueError as exc:
-        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+        msg = str(exc)
+        if "exceeds maximum size" in msg.lower():
+            raise MultimodalError("CUSTOM_REGISTRY_TOO_LARGE", msg) from exc
+        raise MultimodalError("SYMLINK_FORBIDDEN", msg) from exc
 
 
 def _custom_remote_model_spec(entry: Dict[str, Any]) -> ModelSpec:
@@ -610,8 +668,14 @@ def probe_custom_repo(
     source: str = "auto",
     region: Optional[str] = None,
     hf_endpoint: Optional[str] = None,
+    emit: Optional[EmitFn] = None,
 ) -> Dict[str, Any]:
-    """Fetch remote repository tree and detect format, category, engine, and size."""
+    """Fetch remote repository tree and detect format, category, engine, and size.
+
+    Streams exact 16 KiB received byte progress when emit is provided and
+    flushes terminal transfer_summary on SIGTERM/cancellation so callers always
+    observe real network bytes received prior to airgap cutoff or timeout.
+    """
     clean_repo = validate_repo_id(repo_id)
     clean_source = validate_source(source, default="auto")
     resolved_region = resolve_region(region)
@@ -622,58 +686,128 @@ def probe_custom_repo(
         source_override=clean_source,
     )
 
-    tracker = _TransferTracker()
+    def _on_transfer_delta(host: str, _delta: int) -> None:
+        if emit is None:
+            return
+        emit(
+            {
+                "schema": SCHEMA_EVENT,
+                "event": "progress",
+                "target_type": "custom_model",
+                "target_id": clean_repo,
+                "source_host": host,
+                "done_bytes": tracker.total_bytes(),
+                "transfers": tracker.snapshot("partial", estimated=False),
+            }
+        )
+
+    tracker = _TransferTracker(on_delta=_on_transfer_delta if emit is not None else None)
     files: List[Dict[str, Any]] = []
     chosen_source = ""
     chosen_endpoint = ""
     fetch_errors: List[str] = []
+    cancelled = False
 
-    for endpoint, ep_source in endpoints:
-        try:
-            files = _fetch_repo_tree(
-                endpoint,
-                clean_repo,
-                source=ep_source,
-                revision="main",
-                tracker=tracker,
+    def _handle_term(_signum: int, _frame: Any) -> None:
+        nonlocal cancelled
+        cancelled = True
+        raise KeyboardInterrupt("cancelled")
+
+    prev_term: Any = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        prev_term = signal.signal(signal.SIGTERM, _handle_term)
+
+    try:
+        for endpoint, ep_source in endpoints:
+            try:
+                files = _fetch_repo_tree(
+                    endpoint,
+                    clean_repo,
+                    source=ep_source,
+                    revision="main",
+                    tracker=tracker,
+                )
+                chosen_source = ep_source
+                chosen_endpoint = endpoint
+                break
+            except MultimodalError as exc:
+                if exc.code in ("REDIRECT_BLOCKED", "INVALID_ENDPOINT", "SYMLINK_FORBIDDEN"):
+                    transfers = tracker.snapshot("failed", estimated=False)
+                    if emit is not None and transfers:
+                        emit(
+                            {
+                                "schema": SCHEMA_EVENT,
+                                "event": "transfer_summary",
+                                "target_type": "custom_model",
+                                "target_id": clean_repo,
+                                "transfers": transfers,
+                            }
+                        )
+                    exc.transfers = transfers
+                    raise
+                fetch_errors.append(f"{ep_source}: {exc.message}")
+            except (urllib.error.URLError, OSError) as exc:
+                fetch_errors.append(f"{ep_source}: {exc}")
+
+        if not files or not chosen_endpoint:
+            transfers = tracker.snapshot("failed", estimated=False)
+            if emit is not None and transfers:
+                emit(
+                    {
+                        "schema": SCHEMA_EVENT,
+                        "event": "transfer_summary",
+                        "target_type": "custom_model",
+                        "target_id": clean_repo,
+                        "transfers": transfers,
+                    }
+                )
+            raise MultimodalError(
+                "NETWORK_UNAVAILABLE",
+                f"Could not inspect repository {clean_repo} ({'; '.join(fetch_errors)})",
+                transfers=transfers,
             )
-            chosen_source = ep_source
-            chosen_endpoint = endpoint
-            break
-        except MultimodalError as exc:
-            if exc.code in ("REDIRECT_BLOCKED", "INVALID_ENDPOINT", "SYMLINK_FORBIDDEN"):
-                exc.transfers = tracker.snapshot("failed", estimated=False)
-                raise
-            fetch_errors.append(f"{ep_source}: {exc.message}")
-        except (urllib.error.URLError, OSError) as exc:
-            fetch_errors.append(f"{ep_source}: {exc}")
 
-    if not files or not chosen_endpoint:
+        profile = detect_model_profile(clean_repo, files)
+        suggested_id = derive_custom_model_id(clean_repo)
+        return {
+            "repo_id": clean_repo,
+            "source": chosen_source,
+            "source_host": (urllib.parse.urlparse(chosen_endpoint).hostname or "").lower(),
+            "suggested_id": suggested_id,
+            "suggested_name": clean_repo.split("/", 1)[1],
+            "detected_format": profile["detected_format"],
+            "suggested_category": profile["suggested_category"],
+            "suggested_engine": profile["suggested_engine"],
+            "estimated_disk_bytes": profile["estimated_disk_bytes"],
+            "estimated_peak_bytes": profile["estimated_peak_bytes"],
+            "file_count": profile["file_count"],
+            "weight_file_count": profile["weight_file_count"],
+            "has_weights": profile["has_weights"],
+            "sample_files": profile["sample_files"],
+            "transfers": tracker.snapshot("complete", estimated=False),
+        }
+    except KeyboardInterrupt as exc:
+        transfers = tracker.snapshot("cancelled", estimated=False)
+        if emit is not None and transfers:
+            emit(
+                {
+                    "schema": SCHEMA_EVENT,
+                    "event": "transfer_summary",
+                    "target_type": "custom_model",
+                    "target_id": clean_repo,
+                    "transfers": transfers,
+                }
+            )
+        code = "CANCELLED" if cancelled else "INTERRUPTED"
         raise MultimodalError(
-            "NETWORK_UNAVAILABLE",
-            f"Could not inspect repository {clean_repo} ({'; '.join(fetch_errors)})",
-            transfers=tracker.snapshot("failed", estimated=False),
-        )
-
-    profile = detect_model_profile(clean_repo, files)
-    suggested_id = derive_custom_model_id(clean_repo)
-    return {
-        "repo_id": clean_repo,
-        "source": chosen_source,
-        "source_host": (urllib.parse.urlparse(chosen_endpoint).hostname or "").lower(),
-        "suggested_id": suggested_id,
-        "suggested_name": clean_repo.split("/", 1)[1],
-        "detected_format": profile["detected_format"],
-        "suggested_category": profile["suggested_category"],
-        "suggested_engine": profile["suggested_engine"],
-        "estimated_disk_bytes": profile["estimated_disk_bytes"],
-        "estimated_peak_bytes": profile["estimated_peak_bytes"],
-        "file_count": profile["file_count"],
-        "weight_file_count": profile["weight_file_count"],
-        "has_weights": profile["has_weights"],
-        "sample_files": profile["sample_files"],
-        "transfers": tracker.snapshot("complete", estimated=False),
-    }
+            code,
+            f"Repository probe for {clean_repo} was cancelled.",
+            transfers=transfers,
+        ) from exc
+    finally:
+        if on_main_thread and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def install_custom_remote(
@@ -690,146 +824,191 @@ def install_custom_remote(
     hf_endpoint: Optional[str] = None,
     job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Register and download a remote HuggingFace/ModelScope custom model using Phase 1-3 downloader."""
+    """Register and download a remote HuggingFace/ModelScope custom model using Phase 1-3 downloader.
+
+    Global lock order is strictly TargetLock('model', model_id) FIRST, then
+    short-lived TargetLock('custom', 'registry') SECOND (never held across
+    network I/O). This eliminates install/remove interleaving and orphan weights.
+    """
     clean_repo = validate_repo_id(repo_id)
     clean_source = validate_source(source, default="auto")
     explicit_category = validate_category(category, default=None)
     resolved_id = validate_custom_model_id(model_id) if (model_id and model_id.strip()) else derive_custom_model_id(clean_repo)
     display_name = (name or "").strip()[:128] or clean_repo.split("/", 1)[1]
     initial_category = explicit_category or _suggest_category(clean_repo, [])
+    install_token = uuid.uuid4().hex
 
-    reg_lock = TargetLock(paths, "custom", "registry")
+    model_lock = TargetLock(paths, "model", resolved_id)
     try:
-        if not reg_lock.acquire():
-            raise MultimodalError("JOB_RUNNING", "Custom model registry is busy; retry shortly.")
+        if not model_lock.acquire():
+            raise MultimodalError("JOB_RUNNING", f"Custom model {resolved_id!r} already has an active operation.")
     except ValueError as exc:
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
     try:
-        entries = read_custom_registry(paths)
-        existing_idx: Optional[int] = None
-        for idx, item in enumerate(entries):
-            if item["id"] == resolved_id:
-                existing_idx = idx
-                break
-        if existing_idx is not None:
-            existing = entries[existing_idx]
-            if existing.get("origin") != "remote" or existing.get("repo_id") != clean_repo:
-                raise MultimodalError(
-                    "CUSTOM_MODEL_EXISTS",
-                    f"Custom model ID {resolved_id!r} already exists for a different source.",
-                )
-            entry = dict(existing)
-            entry["name"] = display_name
-            entry["source"] = clean_source
-            if explicit_category is not None:
-                entry["category"] = explicit_category
-            entries[existing_idx] = entry
-        else:
-            if len(entries) >= CUSTOM_REGISTRY_MAX_ENTRIES:
-                raise MultimodalError(
-                    "CUSTOM_REGISTRY_FULL",
-                    f"Custom model registry reached its limit ({CUSTOM_REGISTRY_MAX_ENTRIES} entries).",
-                )
-            entry = {
-                "id": resolved_id,
-                "name": display_name,
-                "origin": "remote",
-                "repo_id": clean_repo,
-                "source": clean_source,
-                "category": initial_category,
-                "format": "unknown",
-                "engine": "custom",
-                "estimated_disk_bytes": 0,
-                "estimated_peak_bytes": 0,
-                "file_count": 0,
-                "created_at": utc_now_iso(),
-            }
-            entries.append(entry)
-        _write_custom_registry_locked(paths, entries)
-    finally:
-        reg_lock.release()
-
-    spec = _custom_remote_model_spec(entry)
-    # Capture download_model's result event so we can enrich custom-models.json
-    # before emitting the final result with the full custom_model view.
-    buffered_result: List[Dict[str, Any]] = []
-
-    def _intercept_emit(ev: Dict[str, Any]) -> None:
-        if ev.get("event") == "result":
-            buffered_result.append(ev)
-            return
-        emit(ev)
-
-    download_model(
-        resolved_id,
-        paths,
-        platform_info,
-        _intercept_emit,
-        region=region,
-        hf_endpoint=hf_endpoint,
-        spec_override=spec,
-        source_override=clean_source,
-        job_id=job_id,
-    )
-
-    # Refresh detected format, engine, category, and size from downloaded directory.
-    final_dir = paths.model_dir(CUSTOM_ENGINE_STORAGE_BUCKET, resolved_id)
-    scanned_files: List[Dict[str, Any]] = []
-    if final_dir.is_dir() and not final_dir.is_symlink():
-        for root, dirs, files in os.walk(final_dir, followlinks=False):
-            dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
-            for fname in files:
-                if fname == ".complete.json":
-                    continue
-                fp = Path(root) / fname
-                try:
-                    st = fp.lstat()
-                    if stat.S_ISREG(st.st_mode):
-                        scanned_files.append(
-                            {"path": fp.relative_to(final_dir).as_posix(), "size": st.st_size}
-                        )
-                except OSError:
-                    continue
-    profile = detect_model_profile(clean_repo, scanned_files)
-
-    reg_lock2 = TargetLock(paths, "custom", "registry")
-    updated_entry = entry
-    if reg_lock2.acquire():
+        reg_lock = TargetLock(paths, "custom", "registry")
         try:
-            entries = read_custom_registry(paths)
+            if not reg_lock.acquire():
+                raise MultimodalError("JOB_RUNNING", "Custom model registry is busy; retry shortly.")
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+        try:
+            entries = read_custom_registry(paths, strict=True)
+            existing_idx: Optional[int] = None
             for idx, item in enumerate(entries):
                 if item["id"] == resolved_id:
-                    updated_entry = dict(item)
-                    updated_entry["format"] = profile["detected_format"]
-                    updated_entry["engine"] = profile["suggested_engine"]
-                    if explicit_category is None:
-                        updated_entry["category"] = profile["suggested_category"]
-                    updated_entry["estimated_disk_bytes"] = profile["estimated_disk_bytes"]
-                    updated_entry["estimated_peak_bytes"] = profile["estimated_peak_bytes"]
-                    updated_entry["file_count"] = profile["file_count"]
-                    entries[idx] = updated_entry
-                    _write_custom_registry_locked(paths, entries)
+                    existing_idx = idx
                     break
+            if existing_idx is not None:
+                existing = entries[existing_idx]
+                if existing.get("origin") != "remote" or existing.get("repo_id") != clean_repo:
+                    raise MultimodalError(
+                        "CUSTOM_MODEL_EXISTS",
+                        f"Custom model ID {resolved_id!r} already exists for a different source.",
+                    )
+                entry = dict(existing)
+                entry["name"] = display_name
+                entry["source"] = clean_source
+                entry["install_gen"] = int(existing.get("install_gen") or 0) + 1
+                entry["install_token"] = install_token
+                if explicit_category is not None:
+                    entry["category"] = explicit_category
+                entries[existing_idx] = entry
+            else:
+                if len(entries) >= CUSTOM_REGISTRY_MAX_ENTRIES:
+                    raise MultimodalError(
+                        "CUSTOM_REGISTRY_FULL",
+                        f"Custom model registry reached its limit ({CUSTOM_REGISTRY_MAX_ENTRIES} entries).",
+                    )
+                entry = {
+                    "id": resolved_id,
+                    "name": display_name,
+                    "origin": "remote",
+                    "repo_id": clean_repo,
+                    "source": clean_source,
+                    "category": initial_category,
+                    "format": "unknown",
+                    "engine": "custom",
+                    "estimated_disk_bytes": 0,
+                    "estimated_peak_bytes": 0,
+                    "file_count": 0,
+                    "install_gen": 1,
+                    "install_token": install_token,
+                    "created_at": utc_now_iso(),
+                }
+                entries.append(entry)
+            _write_custom_registry_locked(paths, entries)
         finally:
-            reg_lock2.release()
+            reg_lock.release()
 
-    view = probe_custom_model(updated_entry, paths, platform_info)
-    if buffered_result:
-        final_ev = dict(buffered_result[-1])
-        final_ev["custom_model"] = view
-        emit(final_ev)
-    else:
-        emit(
-            {
-                "schema": SCHEMA_EVENT,
-                "event": "result",
-                "target_type": "custom_model",
-                "target_id": resolved_id,
-                "custom_model": view,
-            }
+        spec = _custom_remote_model_spec(entry)
+        # Capture download_model's result event so we can enrich custom-models.json
+        # before emitting the final result with the full custom_model view.
+        buffered_result: List[Dict[str, Any]] = []
+
+        def _intercept_emit(ev: Dict[str, Any]) -> None:
+            if ev.get("event") == "result":
+                buffered_result.append(ev)
+                return
+            emit(ev)
+
+        def _verify_entry_before_swap() -> None:
+            verify_lock = TargetLock(paths, "custom", "registry")
+            try:
+                if not verify_lock.acquire():
+                    raise MultimodalError("JOB_RUNNING", "Custom model registry is busy during activation.")
+            except ValueError as exc:
+                raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+            try:
+                cur_entries = read_custom_registry(paths, strict=True)
+                matched = next((item for item in cur_entries if item["id"] == resolved_id), None)
+                if (
+                    matched is None
+                    or matched.get("origin") != "remote"
+                    or matched.get("repo_id") != clean_repo
+                    or matched.get("install_token") != install_token
+                ):
+                    raise MultimodalError(
+                        "CUSTOM_MODEL_CONFLICT",
+                        f"Custom model {resolved_id!r} registration changed during download; aborting activation.",
+                    )
+            finally:
+                verify_lock.release()
+
+        download_model(
+            resolved_id,
+            paths,
+            platform_info,
+            _intercept_emit,
+            region=region,
+            hf_endpoint=hf_endpoint,
+            spec_override=spec,
+            source_override=clean_source,
+            job_id=job_id,
+            model_lock_held=True,
+            before_swap=_verify_entry_before_swap,
         )
-    return view
+
+        # Refresh detected format, engine, category, and size from downloaded directory.
+        final_dir = paths.model_dir(CUSTOM_ENGINE_STORAGE_BUCKET, resolved_id)
+        scanned_files: List[Dict[str, Any]] = []
+        if final_dir.is_dir() and not final_dir.is_symlink():
+            for root, dirs, files in os.walk(final_dir, followlinks=False):
+                dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+                for fname in files:
+                    if fname == ".complete.json":
+                        continue
+                    fp = Path(root) / fname
+                    try:
+                        st = fp.lstat()
+                        if stat.S_ISREG(st.st_mode):
+                            scanned_files.append(
+                                {"path": fp.relative_to(final_dir).as_posix(), "size": st.st_size}
+                            )
+                    except OSError:
+                        continue
+        profile = detect_model_profile(clean_repo, scanned_files)
+
+        reg_lock2 = TargetLock(paths, "custom", "registry")
+        updated_entry = entry
+        if reg_lock2.acquire():
+            try:
+                entries = read_custom_registry(paths, strict=True)
+                for idx, item in enumerate(entries):
+                    if item["id"] == resolved_id and item.get("install_token") == install_token:
+                        updated_entry = dict(item)
+                        updated_entry["format"] = profile["detected_format"]
+                        updated_entry["engine"] = profile["suggested_engine"]
+                        if explicit_category is None:
+                            updated_entry["category"] = profile["suggested_category"]
+                        updated_entry["estimated_disk_bytes"] = profile["estimated_disk_bytes"]
+                        updated_entry["estimated_peak_bytes"] = profile["estimated_peak_bytes"]
+                        updated_entry["file_count"] = profile["file_count"]
+                        entries[idx] = updated_entry
+                        _write_custom_registry_locked(paths, entries)
+                        break
+            finally:
+                reg_lock2.release()
+
+        view = probe_custom_model(updated_entry, paths, platform_info)
+        if buffered_result:
+            final_ev = dict(buffered_result[-1])
+            final_ev["custom_model"] = view
+            emit(final_ev)
+        else:
+            emit(
+                {
+                    "schema": SCHEMA_EVENT,
+                    "event": "result",
+                    "target_type": "custom_model",
+                    "target_id": resolved_id,
+                    "custom_model": view,
+                }
+            )
+        return view
+    finally:
+        model_lock.release()
 
 
 def import_custom_local(
@@ -853,51 +1032,61 @@ def import_custom_local(
         else derive_custom_model_id(f"local-{folder_name}-{real_dir}")
     )
 
-    reg_lock = TargetLock(paths, "custom", "registry")
+    model_lock = TargetLock(paths, "model", resolved_id)
     try:
-        if not reg_lock.acquire():
-            raise MultimodalError("JOB_RUNNING", "Custom model registry is busy; retry shortly.")
+        if not model_lock.acquire():
+            raise MultimodalError("JOB_RUNNING", f"Custom model {resolved_id!r} already has an active operation.")
     except ValueError as exc:
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
     try:
-        entries = read_custom_registry(paths)
-        for item in entries:
-            if item["id"] == resolved_id:
+        reg_lock = TargetLock(paths, "custom", "registry")
+        try:
+            if not reg_lock.acquire():
+                raise MultimodalError("JOB_RUNNING", "Custom model registry is busy; retry shortly.")
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+        try:
+            entries = read_custom_registry(paths, strict=True)
+            for item in entries:
+                if item["id"] == resolved_id:
+                    raise MultimodalError(
+                        "CUSTOM_MODEL_EXISTS",
+                        f"Custom model ID {resolved_id!r} is already registered.",
+                    )
+                if item.get("origin") == "local_import" and item.get("local_path") == real_dir:
+                    raise MultimodalError(
+                        "CUSTOM_MODEL_EXISTS",
+                        f"Directory is already imported as {item['id']!r}.",
+                    )
+            if len(entries) >= CUSTOM_REGISTRY_MAX_ENTRIES:
                 raise MultimodalError(
-                    "CUSTOM_MODEL_EXISTS",
-                    f"Custom model ID {resolved_id!r} is already registered.",
+                    "CUSTOM_REGISTRY_FULL",
+                    f"Custom model registry reached its limit ({CUSTOM_REGISTRY_MAX_ENTRIES} entries).",
                 )
-            if item.get("origin") == "local_import" and item.get("local_path") == real_dir:
-                raise MultimodalError(
-                    "CUSTOM_MODEL_EXISTS",
-                    f"Directory is already imported as {item['id']!r}.",
-                )
-        if len(entries) >= CUSTOM_REGISTRY_MAX_ENTRIES:
-            raise MultimodalError(
-                "CUSTOM_REGISTRY_FULL",
-                f"Custom model registry reached its limit ({CUSTOM_REGISTRY_MAX_ENTRIES} entries).",
-            )
-        entry: Dict[str, Any] = {
-            "id": resolved_id,
-            "name": display_name,
-            "origin": "local_import",
-            "category": resolved_category,
-            "format": profile["detected_format"],
-            "engine": profile["suggested_engine"],
-            "source": "local",
-            "repo_id": "",
-            "local_path": real_dir,
-            "disk_bytes": int(profile["estimated_disk_bytes"]),
-            "estimated_disk_bytes": int(profile["estimated_disk_bytes"]),
-            "estimated_peak_bytes": int(profile["estimated_peak_bytes"]),
-            "file_count": int(profile["file_count"]),
-            "created_at": utc_now_iso(),
-        }
-        entries.append(entry)
-        _write_custom_registry_locked(paths, entries)
+            entry: Dict[str, Any] = {
+                "id": resolved_id,
+                "name": display_name,
+                "origin": "local_import",
+                "category": resolved_category,
+                "format": profile["detected_format"],
+                "engine": profile["suggested_engine"],
+                "source": "local",
+                "repo_id": "",
+                "local_path": real_dir,
+                "disk_bytes": int(profile["estimated_disk_bytes"]),
+                "estimated_disk_bytes": int(profile["estimated_disk_bytes"]),
+                "estimated_peak_bytes": int(profile["estimated_peak_bytes"]),
+                "file_count": int(profile["file_count"]),
+                "created_at": utc_now_iso(),
+            }
+            entries.append(entry)
+            _write_custom_registry_locked(paths, entries)
+        finally:
+            reg_lock.release()
     finally:
-        reg_lock.release()
+        model_lock.release()
 
     return probe_custom_model(entry, paths, platform_info)
 
@@ -907,15 +1096,30 @@ def cancel_custom_model(
     paths: RuntimePaths,
     platform_info: Dict[str, Any],
 ) -> Dict[str, Any]:
+    """Cancel only an in-flight remote download without deleting installed weights or registry entries."""
     clean_id = validate_custom_model_id(model_id)
-    entries = read_custom_registry(paths)
+    entries = read_custom_registry(paths, strict=True)
     matched = next((item for item in entries if item["id"] == clean_id), None)
     if matched is None:
         raise MultimodalError("MODEL_UNKNOWN", f"Unknown custom model: {clean_id}")
-    if matched.get("origin") == "remote":
-        spec = _custom_remote_model_spec(matched)
-        cancel_model(clean_id, paths, platform_info, spec_override=spec)
-    return probe_custom_model(matched, paths, platform_info)
+    origin = str(matched.get("origin") or "remote")
+    cancelled_job = False
+    if origin == "remote":
+        job = read_active_job(paths, "model", clean_id)
+        if isinstance(job, dict) and job.get("status") == "running":
+            cancelled_job = True
+            spec = _custom_remote_model_spec(matched)
+            cancel_model(clean_id, paths, platform_info, spec_override=spec)
+    view = probe_custom_model(matched, paths, platform_info)
+    return {
+        "id": clean_id,
+        "origin": origin,
+        "removed": False,
+        "deleted_files": False,
+        "cancelled": cancelled_job,
+        "already_installed": bool(view.get("installed")) and not cancelled_job,
+        "model": view,
+    }
 
 
 def remove_custom_model(
@@ -925,23 +1129,16 @@ def remove_custom_model(
 ) -> Dict[str, Any]:
     """Remove a custom model entry.
 
+    Uses the same global lock order as install_custom_remote: TargetLock('model', id)
+    FIRST, then TargetLock('custom', 'registry') SECOND. Never races an in-flight
+    install (returns JOB_RUNNING while install holds the model lock).
+
     - For origin == 'local_import': ONLY deletes the registry entry in
       custom-models.json. NEVER deletes or modifies the user's external folder!
-    - For origin == 'remote': cancels any running download, deletes managed
-      weights under <baseDir>/multimodal/custom/<model_id>, and deletes the
-      registry entry.
+    - For origin == 'remote': deletes managed weights under
+      <baseDir>/multimodal/custom/<model_id> and deletes the registry entry.
     """
     clean_id = validate_custom_model_id(model_id)
-    entries_preview = read_custom_registry(paths)
-    matched_preview = next((item for item in entries_preview if item["id"] == clean_id), None)
-    if matched_preview is None:
-        raise MultimodalError("MODEL_UNKNOWN", f"Unknown custom model: {clean_id}")
-
-    # Cancel any active download before acquiring the model lock so removal works cleanly.
-    if matched_preview.get("origin") == "remote":
-        job = read_active_job(paths, "model", clean_id)
-        if isinstance(job, dict) and job.get("status") == "running":
-            cancel_model(clean_id, paths, platform_info, spec_override=_custom_remote_model_spec(matched_preview))
 
     model_lock = TargetLock(paths, "model", clean_id)
     try:
@@ -959,7 +1156,7 @@ def remove_custom_model(
             raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
         try:
-            entries = read_custom_registry(paths)
+            entries = read_custom_registry(paths, strict=True)
             matched = next((item for item in entries if item["id"] == clean_id), None)
             if matched is None:
                 raise MultimodalError("MODEL_UNKNOWN", f"Unknown custom model: {clean_id}")

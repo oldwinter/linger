@@ -1374,7 +1374,7 @@ export interface paths {
     };
     /**
      * List user-registered custom local models on an owned Local Computer.
-     * @description Read-only listing of remotely installed custom models and read-only locally imported weight directories registered on the owned Local Computer. Performs zero disk writes.
+     * @description Read-only listing of remotely installed custom models and read-only locally imported weight directories registered on the owned Local Computer. Does not mutate custom-models.json or model weights (embedded helper scripts are extracted once under stateDir during daemon startup).
      */
     get: operations["listLocalComputerCustomModels"];
     put?: never;
@@ -14136,12 +14136,14 @@ export interface components {
       loaded_llm_bytes: number;
       /** Format: int64 */
       active_multimodal_bytes: number;
+      active_modality?: string;
       /** Format: int64 */
       onnx_resident_bytes?: number;
       /** Format: int64 */
       audio_resident_bytes?: number;
       onnx_active_models?: string[];
       audio_active_models?: string[];
+      resident_memory_estimated?: boolean;
       yielded_to_modality?: string;
       yielded_models?: string[];
       active_leases: number;
@@ -14410,6 +14412,8 @@ export interface components {
       origin?: string;
       removed: boolean;
       deleted_files: boolean;
+      cancelled?: boolean;
+      already_installed?: boolean;
       models: components["schemas"]["LocalCustomModelView"][];
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
@@ -15127,6 +15131,11 @@ export interface components {
       keep_loaded_seconds: number;
       idle_remaining_seconds?: number | null;
       active_sessions: number;
+      /**
+       * @description Active voice activity detector reported by the live voice runtime when detected.
+       * @enum {string|null}
+       */
+      vad_detector?: "silero" | "rms_fallback" | "unknown" | null;
     };
     /**
      * @description Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.
@@ -32914,6 +32923,15 @@ export interface operations {
       429: components["responses"]["TooManyRequests"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+      /** @description Community model hub search timed out on the Local Computer or upstream hub. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   listLocalComputerAppGrants: {

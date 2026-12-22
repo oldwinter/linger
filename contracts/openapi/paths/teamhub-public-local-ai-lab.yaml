@@ -1006,3 +1006,9 @@ localModelsHubSearch:
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Community model hub search timed out on the Local Computer or upstream hub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

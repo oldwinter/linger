@@ -6,7 +6,7 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, lazy, Suspense, useState } from "react";
+import { type FormEvent, lazy, Suspense, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -39,7 +39,9 @@ import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.mes
 import {
   installLocalCustomModel,
   localCustomModelsQueryKey,
+  localCustomModelsQueryOptions,
   type LocalCustomModelCategory,
+  type LocalCustomModelView,
 } from "./multi-angle/custom-models-queries";
 
 type HubSource = "all" | "huggingface" | "modelscope";
@@ -47,11 +49,29 @@ type HubFormat = "auto" | "mlx" | "gguf" | "onnx" | "all";
 type HubModalityPill =
   | "all"
   | "llm"
+  | "vlm"
   | "embedding"
+  | "reranker"
   | "asr"
   | "tts"
   | "ocr"
-  | "image";
+  | "image"
+  | "video";
+
+function matchCustomEntryForHubItem(
+  models: readonly LocalCustomModelView[],
+  item: HubSearchResult,
+): LocalCustomModelView | undefined {
+  const targetRepo = item.repo_id.trim().toLowerCase();
+  return models.find((entry) => {
+    if (entry.origin !== "remote") return false;
+    if ((entry.repo_id ?? "").trim().toLowerCase() !== targetRepo) return false;
+    if (entry.source && entry.source !== "auto" && entry.source !== item.hub) {
+      return false;
+    }
+    return true;
+  });
+}
 
 function mapHubModalityToCategory(
   modality: string | null | undefined,
@@ -180,10 +200,12 @@ export function HubSearchDrawer({
   const [installingRepoKey, setInstallingRepoKey] = useState<string | null>(
     null,
   );
-  const [installedRepos, setInstalledRepos] = useState<
-    Readonly<Record<string, boolean>>
-  >({});
   const [installError, setInstallError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setInstallingRepoKey(null);
+    setInstallError(null);
+  }, [computerId, tenantId]);
 
   const searchQuery = useQuery({
     ...localModelsHubSearchQueryOptions(client, tenantId, computerId, {
@@ -196,6 +218,12 @@ export function HubSearchDrawer({
     enabled: open && Boolean(tenantId && computerId),
   });
 
+  const customModelsQuery = useQuery({
+    ...localCustomModelsQueryOptions(client, tenantId, computerId),
+    enabled: open && Boolean(tenantId && computerId),
+  });
+  const liveCustomModels = customModelsQuery.data?.models ?? [];
+
   if (!open) return null;
 
   async function handleOneClickInstall(item: HubSearchResult) {
@@ -204,14 +232,23 @@ export function HubSearchDrawer({
     setInstallingRepoKey(repoKey);
     setInstallError(null);
     try {
-      await installLocalCustomModel(client, tenantId, computerId, {
+      const resp = await installLocalCustomModel(client, tenantId, computerId, {
         mode: "remote",
         repo_id: item.repo_id,
         source: item.hub === "modelscope" ? "modelscope" : "huggingface",
         category: mapHubModalityToCategory(item.modality, modality),
         name: item.title || undefined,
       });
-      setInstalledRepos((prev) => ({ ...prev, [repoKey]: true }));
+      if (Array.isArray(resp.models)) {
+        queryClient.setQueryData(
+          localCustomModelsQueryKey(tenantId, computerId),
+          {
+            computer_id: computerId,
+            online: true,
+            models: resp.models,
+          },
+        );
+      }
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: localCustomModelsQueryKey(tenantId, computerId),
@@ -278,15 +315,17 @@ export function HubSearchDrawer({
   const modalityOptions: readonly {
     readonly id: HubModalityPill;
     readonly label: string;
-    readonly defaultQuery?: string;
   }[] = [
     { id: "all", label: t(ch.hubModalityAll) },
-    { id: "llm", label: t(ch.hubModalityChatVision) },
-    { id: "embedding", label: t(ch.hubModalityRetrieval) },
+    { id: "llm", label: t(ch.hubModalityLlm) },
+    { id: "vlm", label: t(ch.hubModalityVlm) },
+    { id: "embedding", label: t(ch.hubModalityEmbedding) },
+    { id: "reranker", label: t(ch.hubModalityReranker) },
     { id: "asr", label: t(ch.hubModalityAsr) },
     { id: "tts", label: t(ch.hubModalityTts) },
     { id: "ocr", label: t(ch.hubModalityOcr) },
-    { id: "image", label: t(ch.hubModalityMedia) },
+    { id: "image", label: t(ch.hubModalityImage) },
+    { id: "video", label: t(ch.hubModalityVideo) },
   ];
 
   return (
@@ -629,35 +668,53 @@ export function HubSearchDrawer({
                       {(() => {
                         const repoKey = `${item.hub}:${item.repo_id}`;
                         const isInstalling = installingRepoKey === repoKey;
-                        const isQueued = Boolean(installedRepos[repoKey]);
+                        const liveEntry = matchCustomEntryForHubItem(
+                          liveCustomModels,
+                          item,
+                        );
+                        const liveInstalled = liveEntry?.state === "installed";
+                        const liveDownloading =
+                          liveEntry?.state === "downloading";
+                        const liveActive = liveInstalled || liveDownloading;
                         return (
                           <Button
                             data-hub-install-repo={item.repo_id}
+                            data-hub-install-state={
+                              liveInstalled
+                                ? "installed"
+                                : liveDownloading
+                                  ? "downloading"
+                                  : isInstalling
+                                    ? "starting"
+                                    : "available"
+                            }
                             disabled={
                               airgap.enabled ||
-                              isQueued ||
+                              liveActive ||
                               installingRepoKey !== null
                             }
-                            loading={isInstalling}
+                            loading={isInstalling || liveDownloading}
                             onClick={() => void handleOneClickInstall(item)}
                             size="compact"
-                            tone={isQueued ? "secondary" : "primary"}
+                            tone={liveActive ? "secondary" : "primary"}
                             type="button"
                           >
                             <Icon
                               icon={
-                                isQueued
+                                liveInstalled
                                   ? CheckmarkCircle02Icon
                                   : Download01Icon
                               }
                               size={12}
                             />
                             <span>
-                              {isQueued
-                                ? t(ch.hubInstalledQueued)
-                                : isInstalling
-                                  ? t(ch.hubInstalling)
-                                  : t(ch.hubOneClickInstall)}
+                              {liveInstalled
+                                ? t(ch.hubInstalledReady)
+                                : liveDownloading
+                                  ? t(ch.hubDownloading)
+                                  : isInstalling
+                                    ? t(ch.hubInstalling)
+                                    : t(ch.hubOneClickInstall)}
                             </span>
                           </Button>
                         );

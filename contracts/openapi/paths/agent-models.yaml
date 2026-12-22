@@ -705,6 +705,12 @@ accel:
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer hardware acceleration query timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   put:
@@ -735,8 +741,16 @@ accel:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer hardware acceleration update timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 
@@ -763,6 +777,12 @@ multimodalList:
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer multimodal inventory query timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 
@@ -861,6 +881,12 @@ customList:
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer custom model list request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 
@@ -897,6 +923,12 @@ customProbe:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Remote custom model repository probe timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 
@@ -969,6 +1001,12 @@ customImport:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local directory custom model import timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 

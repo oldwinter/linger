@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -216,5 +219,275 @@ func TestCustomModelsProbeRemoteLocalImportAndAirgap(t *testing.T) {
 		ModelID:   "custom-offline-ok",
 	}); err != nil {
 		t.Fatalf("expected local_import to succeed under airgap, got %v", err)
+	}
+
+	// 6. Owner length cap unified at 96 chars across all layers.
+	if _, err := ValidateCustomRepoID(strings.Repeat("a", 96) + "/repo"); err != nil {
+		t.Fatalf("expected 96-char owner to be valid, got %v", err)
+	}
+	if _, err := ValidateCustomRepoID(strings.Repeat("a", 97) + "/repo"); err == nil {
+		t.Fatal("expected 97-char owner to be rejected")
+	}
+}
+
+func TestCustomModelCancelAfterInstallPreservesWeightsAndRejectsInvalidMode(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test-init", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test-cleanup", false) })
+
+	weightsPayload := []byte(strings.Repeat("FINISHED_CUSTOM_ONNX", 64))
+	repoSrv := newTestCustomRepoServer(t, map[string]map[string][]byte{
+		"org/completed-onnx": {
+			"weights.onnx": weightsPayload,
+		},
+	})
+
+	stateDir := t.TempDir()
+	baseDir := filepath.Join(stateDir, "models")
+	toolsDir := filepath.Join(stateDir, "tools")
+
+	settled := make(chan error, 1)
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		BaseDirectory:            baseDir,
+		ToolsDirectory:           toolsDir,
+		HFEndpoint:               repoSrv.URL,
+		AllowUnsupportedPlatform: true,
+		OnAsyncActionSettled: func(_ ManagerActionRequest, err error) {
+			select {
+			case settled <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close(context.Background()) })
+
+	if _, _, err := mgr.InstallCustomModel(context.Background(), CustomModelInstallRequest{
+		Mode:    "remote",
+		RepoID:  "org/completed-onnx",
+		Source:  "huggingface",
+		ModelID: "custom-completed-onnx",
+	}); err != nil {
+		t.Fatalf("InstallCustomModel(remote): %v", err)
+	}
+	select {
+	case setErr := <-settled:
+		if setErr != nil {
+			t.Fatalf("remote install settled with error: %v", setErr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for remote custom install to finish")
+	}
+
+	weightsPath := filepath.Join(baseDir, "multimodal", "custom", "custom-completed-onnx", "weights.onnx")
+	if got, err := os.ReadFile(weightsPath); err != nil || string(got) != string(weightsPayload) {
+		t.Fatalf("expected installed weights.onnx before cancel, err=%v", err)
+	}
+
+	// Cancel arriving AFTER completion MUST keep weights.onnx and registry entry intact!
+	cancelRes, modelsAfterCancel, err := mgr.RemoveCustomModel(context.Background(), CustomModelRemoveRequest{
+		ModelID:    "custom-completed-onnx",
+		Mode:       "cancel",
+		CancelOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RemoveCustomModel(cancel): %v", err)
+	}
+	if cancelRes.Removed || cancelRes.DeletedFiles || cancelRes.Cancelled || !cancelRes.AlreadyInstalled {
+		t.Fatalf("expected removed=false deleted_files=false cancelled=false already_installed=true, got %+v", cancelRes)
+	}
+	if len(modelsAfterCancel) != 1 || !modelsAfterCancel[0].Installed {
+		t.Fatalf("expected custom model to remain registered & installed after cancel, got %+v", modelsAfterCancel)
+	}
+	if got, err := os.ReadFile(weightsPath); err != nil || string(got) != string(weightsPayload) {
+		t.Fatalf("cancel must not delete installed weights.onnx: err=%v", err)
+	}
+
+	// Unknown mode or conflicting mode=remove + cancel_only=true MUST fail closed and never delete.
+	if _, _, err := mgr.RemoveCustomModel(context.Background(), CustomModelRemoveRequest{
+		ModelID: "custom-completed-onnx",
+		Mode:    "unknown_mode",
+	}); err == nil {
+		t.Fatal("expected unknown mode to fail closed")
+	}
+	if _, _, err := mgr.RemoveCustomModel(context.Background(), CustomModelRemoveRequest{
+		ModelID:    "custom-completed-onnx",
+		Mode:       "remove",
+		CancelOnly: true,
+	}); err == nil {
+		t.Fatal("expected conflicting mode=remove + cancel_only=true to fail closed")
+	}
+	if _, err := os.Stat(weightsPath); err != nil {
+		t.Fatalf("failed closed validation must preserve weights.onnx: %v", err)
+	}
+}
+
+func TestProbeCustomModelMidFlightAirgapRecordsReceivedBytes(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test-init", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test-cleanup", false) })
+
+	firstChunkSent := make(chan struct{})
+	clientClosed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", 32768))
+		w.WriteHeader(http.StatusOK)
+		// Send 16,384 bytes valid JSON prefix then hold connection open until airgap cuts it off.
+		chunk := "[" + strings.Repeat(" ", 16383)
+		_, _ = w.Write([]byte(chunk))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-firstChunkSent:
+		default:
+			close(firstChunkSent)
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case <-clientClosed:
+			default:
+				close(clientClosed)
+			}
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	ledger := &networkactivity.Ledger{}
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		BaseDirectory:            filepath.Join(stateDir, "models"),
+		ToolsDirectory:           filepath.Join(stateDir, "tools"),
+		HFEndpoint:               srv.URL,
+		AllowUnsupportedPlatform: true,
+		ActivityLedger:           ledger,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close(context.Background()) })
+
+	// Prewarm extraction so the airgap timer measures pure probe streaming.
+	if err := mgr.PrewarmExtracted(); err != nil {
+		t.Fatalf("PrewarmExtracted: %v", err)
+	}
+
+	probeErrCh := make(chan error, 1)
+	go func() {
+		_, pErr := mgr.ProbeCustomModel(context.Background(), CustomModelProbeRequest{
+			RepoID: "org/slow-tree",
+			Source: "huggingface",
+		})
+		probeErrCh <- pErr
+	}()
+
+	select {
+	case <-firstChunkSent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for server to flush initial 16 KiB")
+	}
+	// Give Python's read1(16KiB) + stdout flush a brief moment to deliver the progress event.
+	time.Sleep(150 * time.Millisecond)
+
+	_, _ = airgap.SetEnabled(true, "test-midflight-probe", false)
+
+	select {
+	case probeErr := <-probeErrCh:
+		var mmErr *ManagerActionError
+		if !errors.As(probeErr, &mmErr) || mmErr.Code != airgap.ErrorCodeBlocked {
+			t.Fatalf("expected AIRGAP_BLOCKED on mid-flight cutoff, got %v", probeErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ProbeCustomModel did not abort promptly when Air-Gapped Mode was enabled")
+	}
+
+	select {
+	case <-clientClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("loopback server did not observe client disconnect after airgap cutoff")
+	}
+
+	entries := ledger.Snapshot("")
+	var sawReceivedBytes int64
+	var sawExact bool
+	var sawBlocked bool
+	for _, entry := range entries {
+		if entry.Kind != "custom_model_probe" {
+			continue
+		}
+		if entry.State == "blocked" {
+			sawBlocked = true
+		}
+		if entry.Received >= 16384 {
+			sawReceivedBytes = entry.Received
+			if !entry.Estimated {
+				sawExact = true
+			}
+		}
+	}
+	if !sawBlocked {
+		t.Fatalf("expected blocked airgap record in networkactivity, got %+v", entries)
+	}
+	if sawReceivedBytes < 16384 || !sawExact {
+		t.Fatalf("expected exact >=16384 received bytes (estimated=false) in networkactivity, got %+v", entries)
+	}
+}
+
+func TestResidentMemoryZeroWhenWorkersEmptyAndArbiterActiveModality(t *testing.T) {
+	// 1. Alive ONNXAdapter with zero loaded models MUST report 0 B (not 256 MiB).
+	onnx := &ONNXAdapter{
+		cmd:          &exec.Cmd{},
+		serverURL:    "http://127.0.0.1:19999",
+		loadedModels: map[string]bool{},
+	}
+	if b, models := onnx.ResidentMemory(); b != 0 || len(models) != 0 {
+		t.Fatalf("expected empty ONNX worker to report 0 B, got %d (%v)", b, models)
+	}
+
+	// 2. Alive AudioProvider MLX Audio worker with zero loaded/in-flight models MUST report 0 B.
+	ap := &AudioProvider{
+		workers: map[string]*managedAudioWorker{
+			EngineMLXAudio: {
+				cmd:             &exec.Cmd{},
+				baseURL:         "http://127.0.0.1:19998",
+				loadedModels:    map[string]bool{},
+				inFlightByModel: map[string]int{},
+			},
+		},
+	}
+	if b, models := ap.ResidentMemory(); b != 0 || len(models) != 0 {
+		t.Fatalf("expected empty MLX Audio worker to report 0 B, got %d (%v)", b, models)
+	}
+
+	// 3. Loading lx-qwen3-asr-1.7b-8bit reports its catalog footprint once, and ArbiterStatus exposes ActiveModality="audio".
+	ap.workers[EngineMLXAudio].loadedModels[ModelIDQwen3ASR8Bit] = true
+	audioBytes, audioModels := ap.ResidentMemory()
+	if audioBytes == 0 || len(audioModels) != 1 || audioModels[0] != ModelIDQwen3ASR8Bit {
+		t.Fatalf("expected lx-qwen3-asr-1.7b-8bit resident footprint, got %d (%v)", audioBytes, audioModels)
+	}
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      16 << 30,
+		PinnedBytes:          1 << 30,
+	})
+	lease, err := arb.Acquire(context.Background(), LeaseRequest{
+		Modality:           ModalityAudio,
+		ModelID:            ModelIDQwen3ASR8Bit,
+		EstimatedPeakBytes: audioBytes,
+	})
+	if err != nil {
+		t.Fatalf("Acquire audio lease: %v", err)
+	}
+	defer lease.Release()
+
+	st := arb.Status()
+	if st.ActiveModality != string(ModalityAudio) || st.ActiveMultimodalBytes != audioBytes {
+		t.Fatalf("expected ActiveModality=audio and ActiveMultimodalBytes=%d, got %+v", audioBytes, st)
 	}
 }

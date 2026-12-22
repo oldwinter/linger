@@ -281,7 +281,7 @@ export function computeUnifiedMultimodalBudget(
       : loadedModels.map((entry) => entry.model.name);
 
   const onnxResidentBytes = Math.max(0, liveArbiter?.onnx_resident_bytes ?? 0);
-  const audioResidentBytes = Math.max(
+  const rawAudioResidentBytes = Math.max(
     0,
     liveArbiter?.audio_resident_bytes ?? 0,
   );
@@ -291,10 +291,20 @@ export function computeUnifiedMultimodalBudget(
   const audioActiveModels = Array.isArray(liveArbiter?.audio_active_models)
     ? liveArbiter.audio_active_models
     : [];
-  const activeMultimodalBytes = Math.max(
+  const rawActiveMultimodalBytes = Math.max(
     0,
     liveArbiter?.active_multimodal_bytes ?? 0,
   );
+  // Prevent MLX Audio double counting when an active audio arbiter lease
+  // overlaps with the dedicated audio resident memory bucket.
+  const activeLeaseIsAudio =
+    (liveArbiter?.active_modality ?? "").toLowerCase() === "audio";
+  const audioResidentBytes = activeLeaseIsAudio
+    ? Math.max(rawAudioResidentBytes, rawActiveMultimodalBytes)
+    : rawAudioResidentBytes;
+  const activeMultimodalBytes = activeLeaseIsAudio
+    ? 0
+    : rawActiveMultimodalBytes;
   const activeModelBytes =
     pinnedBytes +
     loadedLlmBytes +

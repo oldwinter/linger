@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -25,7 +27,179 @@ const (
 
 	customModelProbeTimeout   = 30 * time.Second
 	customModelInstallTimeout = 45 * time.Second
+
+	localModelOpIdemTTL        = 15 * time.Minute
+	localModelOpIdemMaxEntries = 4096
 )
+
+type localModelOpIdemEntry struct {
+	payloadHash [32]byte
+	inFlight    bool
+	done        chan struct{}
+	completed   bool
+	status      int
+	body        []byte
+	expiresAt   time.Time
+}
+
+type localModelOpIdempotencyStore struct {
+	mu      sync.Mutex
+	entries map[string]*localModelOpIdemEntry
+}
+
+type localModelOpIdemClaim struct {
+	store *localModelOpIdempotencyStore
+	key   string
+	entry *localModelOpIdemEntry
+	done  bool
+}
+
+func (c *localModelOpIdemClaim) Commit(status int, payload any) ([]byte, error) {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		c.Abort()
+		return nil, err
+	}
+	if c == nil || c.store == nil || c.entry == nil {
+		return encoded, nil
+	}
+	c.store.mu.Lock()
+	if !c.done {
+		c.done = true
+		c.entry.inFlight = false
+		c.entry.completed = true
+		c.entry.status = status
+		c.entry.body = encoded
+		c.entry.expiresAt = time.Now().Add(localModelOpIdemTTL)
+		close(c.entry.done)
+	}
+	c.store.mu.Unlock()
+	return encoded, nil
+}
+
+func (c *localModelOpIdemClaim) Abort() {
+	if c == nil || c.store == nil || c.entry == nil {
+		return
+	}
+	c.store.mu.Lock()
+	if !c.done {
+		c.done = true
+		if cur, ok := c.store.entries[c.key]; ok && cur == c.entry {
+			delete(c.store.entries, c.key)
+		}
+		c.entry.inFlight = false
+		close(c.entry.done)
+	}
+	c.store.mu.Unlock()
+}
+
+func (s *localModelOpIdempotencyStore) pruneLocked(now time.Time) {
+	for k, e := range s.entries {
+		if !e.inFlight && !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+			delete(s.entries, k)
+		}
+	}
+	if len(s.entries) < localModelOpIdemMaxEntries {
+		return
+	}
+	// Evict oldest completed entry when at capacity.
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range s.entries {
+		if e.inFlight {
+			continue
+		}
+		if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = e.expiresAt
+		}
+	}
+	if oldestKey != "" {
+		delete(s.entries, oldestKey)
+	}
+}
+
+// Claim atomically deduplicates a mutating local-model operation by key + payloadHash.
+//   - replayStatus > 0: replay cached response without re-dispatching upstream.
+//   - conflict == true: same operation_id reused with different inputs -> 409 idempotency_conflict.
+//   - claim != nil: caller owns execution and MUST call Commit or Abort.
+func (s *localModelOpIdempotencyStore) Claim(
+	ctx context.Context,
+	key string,
+	payloadHash [32]byte,
+) (claim *localModelOpIdemClaim, replayStatus int, replayBody []byte, conflict bool, err error) {
+	if s == nil || key == "" {
+		return &localModelOpIdemClaim{}, 0, nil, false, nil
+	}
+	for {
+		now := time.Now()
+		s.mu.Lock()
+		if s.entries == nil {
+			s.entries = make(map[string]*localModelOpIdemEntry)
+		}
+		s.pruneLocked(now)
+		existing, ok := s.entries[key]
+		if !ok {
+			entry := &localModelOpIdemEntry{
+				payloadHash: payloadHash,
+				inFlight:    true,
+				done:        make(chan struct{}),
+			}
+			s.entries[key] = entry
+			s.mu.Unlock()
+			return &localModelOpIdemClaim{store: s, key: key, entry: entry}, 0, nil, false, nil
+		}
+		if existing.payloadHash != payloadHash {
+			s.mu.Unlock()
+			return nil, 0, nil, true, nil
+		}
+		if existing.completed && !now.After(existing.expiresAt) {
+			st := existing.status
+			body := append([]byte(nil), existing.body...)
+			s.mu.Unlock()
+			return nil, st, body, false, nil
+		}
+		if !existing.inFlight {
+			// Expired entry: replace atomically.
+			entry := &localModelOpIdemEntry{
+				payloadHash: payloadHash,
+				inFlight:    true,
+				done:        make(chan struct{}),
+			}
+			s.entries[key] = entry
+			s.mu.Unlock()
+			return &localModelOpIdemClaim{store: s, key: key, entry: entry}, 0, nil, false, nil
+		}
+		waitCh := existing.done
+		s.mu.Unlock()
+
+		select {
+		case <-waitCh:
+			// Loop to observe either the committed cached result or retry if the owner aborted on error.
+		case <-ctx.Done():
+			return nil, 0, nil, false, ctx.Err()
+		}
+	}
+}
+
+func resolveAgentOperationID(c *gin.Context, bodyOpID *string) string {
+	if bodyOpID != nil {
+		if trimmed := strings.TrimSpace(*bodyOpID); trimmed != "" {
+			return trimmed
+		}
+	}
+	if c != nil && c.Request != nil {
+		if hdr := strings.TrimSpace(c.GetHeader("X-Teamhub-Operation-Id")); hdr != "" {
+			return hdr
+		}
+	}
+	return ""
+}
+
+func hashLocalModelOpPayload(payload any) [32]byte {
+	encoded, _ := json.Marshal(payload)
+	return sha256.Sum256(encoded)
+}
 
 var (
 	customModelIDPattern   = regexp.MustCompile(`^custom-[a-z0-9][a-z0-9._-]{1,62}$`)
@@ -322,9 +496,14 @@ func (a *App) removeLocalComputerCustomModel(c *gin.Context) {
 	}
 
 	cancelOnly := strings.EqualFold(strings.TrimSpace(c.Query("cancel")), "true")
+	mode := "remove"
+	if cancelOnly {
+		mode = "cancel"
+	}
 	raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "local_custom_models_remove", map[string]any{
-		"model_id": modelID,
-		"cancel":   cancelOnly,
+		"model_id":    modelID,
+		"mode":        mode,
+		"cancel_only": cancelOnly,
 	})
 	if err != nil {
 		a.writeLocalGatewayError(c, err)
@@ -338,6 +517,12 @@ func (a *App) removeLocalComputerCustomModel(c *gin.Context) {
 		Removed:      localAiBool(raw, "removed"),
 		DeletedFiles: localAiBool(raw, "deleted_files"),
 		Models:       []httpapi.LocalCustomModelView{},
+	}
+	if cancelledVal, ok := raw["cancelled"].(bool); ok {
+		resp.Cancelled = &cancelledVal
+	}
+	if alreadyVal, ok := raw["already_installed"].(bool); ok {
+		resp.AlreadyInstalled = &alreadyVal
 	}
 	if id := localAiTrimmedString(raw, "id", 80); id != "" {
 		resp.Id = id
@@ -470,16 +655,39 @@ func projectLocalCustomModelProbeResponse(computerID string, raw map[string]any)
 func (a *App) writeAgentLocalCustomError(c *gin.Context, err error) {
 	var upErr *localGatewayUpstreamError
 	if errors.As(err, &upErr) {
+		msg := StripHostPaths(upErr.Message)
+		if upErr.Code == "AIRGAP_BLOCKED" || upErr.Code == "HUB_SEARCH_AIRGAP_BLOCKED" {
+			reason := teamhubagentapi.AgentApiErrorDetailsReasonAirgapBlocked
+			a.writeAgentAPIErrorWithDetails(
+				c,
+				http.StatusConflict,
+				teamhubagentapi.AgentApiErrorCodeOperationForbidden,
+				msg,
+				&teamhubagentapi.AgentApiErrorDetails{Reason: &reason},
+			)
+			return
+		}
+		if upErr.Status == http.StatusGatewayTimeout ||
+			upErr.Code == "LOCAL_MEDIA_TIMEOUT" ||
+			upErr.Code == "LOCAL_AI_CONTROL_TIMEOUT" ||
+			upErr.Code == "HUB_SEARCH_TIMEOUT" {
+			a.writeAgentAPIError(c, http.StatusGatewayTimeout, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, msg)
+			return
+		}
 		switch upErr.Status {
 		case http.StatusBadRequest:
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, StripHostPaths(upErr.Message))
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, msg)
 		case http.StatusForbidden:
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, StripHostPaths(upErr.Message))
+			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, msg)
 		case http.StatusConflict:
-			a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeToolExecutionFailed, StripHostPaths(upErr.Message))
+			a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeToolExecutionFailed, msg)
 		default:
-			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, StripHostPaths(upErr.Message))
+			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, msg)
 		}
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		a.writeAgentAPIError(c, http.StatusGatewayTimeout, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Local Computer request timed out")
 		return
 	}
 	a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Local models service is temporarily unavailable")
@@ -500,7 +708,17 @@ func (a *App) getAgentModelsAccel(c *gin.Context) {
 	view := defaultLocalHardwareAccelView(computer.ComputerID, online, voiceEnabled)
 
 	if online {
-		if raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
+		raw, ctrlErr := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_get", nil)
+		if ctrlErr != nil {
+			var upErr *localGatewayUpstreamError
+			if errors.As(ctrlErr, &upErr) && upErr.Code == "LOCAL_COMPUTER_OFFLINE" {
+				online = false
+				view = defaultLocalHardwareAccelView(computer.ComputerID, false, voiceEnabled)
+			} else {
+				a.writeAgentLocalCustomError(c, ctrlErr)
+				return
+			}
+		} else {
 			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, voiceEnabled)
 		}
 	}
@@ -534,6 +752,36 @@ func (a *App) setAgentModelsAccel(c *gin.Context) {
 		a.writeCliComputerResolveError(c, err)
 		return
 	}
+
+	var claim *localModelOpIdemClaim
+	if opID := resolveAgentOperationID(c, req.OperationId); opID != "" {
+		idemKey := fmt.Sprintf("%s|%s|%s|models_accel_set|%s", auth.TenantID, auth.AgentActorID, computer.ComputerID, opID)
+		payloadHash := hashLocalModelOpPayload(struct {
+			Enabled bool `json:"enabled"`
+		}{Enabled: req.Enabled})
+		var (
+			replayStatus int
+			replayBody   []byte
+			conflict     bool
+			claimErr     error
+		)
+		claim, replayStatus, replayBody, conflict, claimErr = a.localModelOpIdem.Claim(c.Request.Context(), idemKey, payloadHash)
+		if claimErr != nil {
+			a.writeAgentLocalCustomError(c, claimErr)
+			return
+		}
+		if conflict {
+			a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "operation_id already used with different hardware acceleration parameters")
+			return
+		}
+		if replayStatus > 0 {
+			c.Header("Cache-Control", "no-store")
+			c.Data(replayStatus, "application/json; charset=utf-8", replayBody)
+			return
+		}
+		defer claim.Abort()
+	}
+
 	online := localComputerOnline(computer.Status, computer.LastSeenAt, time.Now())
 
 	release, lockErr := a.hardwareAccelPendingSync.Acquire(c.Request.Context(), auth.TenantID, computer.ComputerID)
@@ -567,8 +815,7 @@ func (a *App) setAgentModelsAccel(c *gin.Context) {
 	}
 
 	providers := append([]string(nil), view.AvailableProviders...)
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, teamhubagentapi.AgentModelsAccelResponse{
+	resp := teamhubagentapi.AgentModelsAccelResponse{
 		ComputerId:         computer.ComputerID,
 		Online:             online,
 		Enabled:            view.Enabled,
@@ -577,7 +824,16 @@ func (a *App) setAgentModelsAccel(c *gin.Context) {
 		DeviceLabel:        view.DeviceLabel,
 		AvailableProviders: &providers,
 		VoiceUseGpuSynced:  &voiceSynced,
-	})
+	}
+	if claim != nil {
+		if encoded, commitErr := claim.Commit(http.StatusOK, resp); commitErr == nil {
+			c.Header("Cache-Control", "no-store")
+			c.Data(http.StatusOK, "application/json; charset=utf-8", encoded)
+			return
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) listAgentMultimodalModels(c *gin.Context) {
@@ -727,7 +983,7 @@ func (a *App) confirmAgentMultimodalAction(c *gin.Context, policyAction, actionC
 		TargetSummary:  fmt.Sprintf("%s local multimodal %s %s on %s", verb, targetType, targetID, computer.DisplayName),
 		ActionSummary:  fmt.Sprintf("%s local multimodal %s %s", verb, targetType, targetID),
 		CommandPreview: fmt.Sprintf("teamhub models multimodal %s %s", op, targetID),
-		OperationID:    derefString(req.OperationId),
+		OperationID:    resolveAgentOperationID(c, req.OperationId),
 	})
 }
 
@@ -915,7 +1171,7 @@ func (a *App) installAgentCustomModel(c *gin.Context) {
 		TargetSummary:  fmt.Sprintf("Install custom model %s on %s", repoID, computer.DisplayName),
 		ActionSummary:  fmt.Sprintf("Install custom model %s", repoID),
 		CommandPreview: fmt.Sprintf("teamhub models custom install %s", repoID),
-		OperationID:    derefString(req.OperationId),
+		OperationID:    resolveAgentOperationID(c, req.OperationId),
 	})
 }
 
@@ -960,6 +1216,34 @@ func (a *App) importAgentCustomModel(c *gin.Context) {
 		a.writeCliComputerResolveError(c, err)
 		return
 	}
+
+	var claim *localModelOpIdemClaim
+	if opID := resolveAgentOperationID(c, req.OperationId); opID != "" {
+		idemKey := fmt.Sprintf("%s|%s|%s|models_custom_import|%s", auth.TenantID, auth.AgentActorID, computer.ComputerID, opID)
+		payloadHash := hashLocalModelOpPayload(payload)
+		var (
+			replayStatus int
+			replayBody   []byte
+			conflict     bool
+			claimErr     error
+		)
+		claim, replayStatus, replayBody, conflict, claimErr = a.localModelOpIdem.Claim(c.Request.Context(), idemKey, payloadHash)
+		if claimErr != nil {
+			a.writeAgentLocalCustomError(c, claimErr)
+			return
+		}
+		if conflict {
+			a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "operation_id already used with different custom import parameters")
+			return
+		}
+		if replayStatus > 0 {
+			c.Header("Cache-Control", "no-store")
+			c.Data(replayStatus, "application/json; charset=utf-8", replayBody)
+			return
+		}
+		defer claim.Abort()
+	}
+
 	if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Local Computer is offline")
 		return
@@ -975,12 +1259,20 @@ func (a *App) importAgentCustomModel(c *gin.Context) {
 			item = projectAgentCustomItem(projected)
 		}
 	}
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, teamhubagentapi.AgentModelsCustomImportResponse{
+	resp := teamhubagentapi.AgentModelsCustomImportResponse{
 		ComputerId: computer.ComputerID,
 		Accepted:   localAiBool(raw, "accepted"),
 		Model:      item,
-	})
+	}
+	if claim != nil {
+		if encoded, commitErr := claim.Commit(http.StatusOK, resp); commitErr == nil {
+			c.Header("Cache-Control", "no-store")
+			c.Data(http.StatusOK, "application/json; charset=utf-8", encoded)
+			return
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) removeAgentCustomModel(c *gin.Context) {
@@ -1018,7 +1310,7 @@ func (a *App) removeAgentCustomModel(c *gin.Context) {
 		TargetSummary:  fmt.Sprintf("Remove custom model %s from %s", modelID, computer.DisplayName),
 		ActionSummary:  fmt.Sprintf("Remove custom model %s", modelID),
 		CommandPreview: fmt.Sprintf("teamhub models custom remove %s", modelID),
-		OperationID:    derefString(req.OperationId),
+		OperationID:    resolveAgentOperationID(c, req.OperationId),
 	})
 }
 
@@ -1132,7 +1424,9 @@ func (a *App) modelsCustomRemoveExecutor() CliActionHandler {
 				return cliActionFailed("local computer is offline")
 			}
 			result, err := a.dispatchLocalGatewayControl(ctx, computer, "local_custom_models_remove", map[string]any{
-				"model_id": params.ModelID,
+				"model_id":    params.ModelID,
+				"mode":        "remove",
+				"cancel_only": false,
 			})
 			if err != nil {
 				return cliActionFailed("custom model remove failed")

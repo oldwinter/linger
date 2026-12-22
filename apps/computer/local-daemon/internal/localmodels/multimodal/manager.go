@@ -343,6 +343,17 @@ func (m *Manager) BaseDirectory() string {
 	return m.baseDir
 }
 
+// PrewarmExtracted materializes the embedded localmodels_multimodal Python
+// package once during daemon startup so subsequent read-only status and custom
+// model list calls perform zero disk writes even on a cold state directory.
+func (m *Manager) PrewarmExtracted() error {
+	if m == nil {
+		return nil
+	}
+	_, err := m.resolveModuleDir()
+	return err
+}
+
 // ToolsDirectory returns the root directory where isolated engine venvs live.
 func (m *Manager) ToolsDirectory() string {
 	if m == nil {

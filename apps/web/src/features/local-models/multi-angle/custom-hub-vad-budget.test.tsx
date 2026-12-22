@@ -13,6 +13,7 @@ import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { HardwareBudgetBar } from "../hardware-budget-bar";
 import { HubSearchDrawer } from "../hub-search-drawer";
@@ -231,7 +232,13 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     const runtime = createTestTeamHubRuntime();
     const seenModalities: string[] = [];
     let installCalledWith: Record<string, unknown> | null = null;
+    let liveCustomList: LocalCustomModelView[] = [];
 
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: liveCustomList,
+    }));
     runtime.server.on("GET", localModelsHubSearchPath, ({ query }) => {
       seenModalities.push(query.get("modality") ?? "all");
       const resp: LocalModelsHubSearchResponse = {
@@ -270,10 +277,29 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     });
     runtime.server.on("POST", localCustomModelsPath, ({ body }) => {
       installCalledWith = (body ?? null) as Record<string, unknown> | null;
+      liveCustomList = [
+        {
+          id: "custom-kokoro-onnx",
+          name: "Kokoro-82M-ONNX",
+          origin: "remote",
+          category: "tts",
+          format: "onnx",
+          engine: "sherpa-onnx",
+          source: "huggingface",
+          repo_id: "hexgrad/Kokoro-82M-ONNX",
+          estimated_disk_bytes: 310 * MiB,
+          disk_bytes: 310 * MiB,
+          state: "installed",
+          installed: true,
+          can_remove: true,
+          deletes_files_on_remove: true,
+        },
+      ];
       return {
         accepted: true,
         computer_id: computerId,
-        models: [],
+        model: liveCustomList[0],
+        models: liveCustomList,
       };
     });
 
@@ -331,10 +357,13 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     await waitFor(() => {
       expect(screen.getByText("hexgrad/Kokoro-82M-ONNX")).toBeTruthy();
     });
-    fireEvent.click(document.querySelector('[data-hub-modality="tts"]')!);
-    await waitFor(() => {
-      expect(seenModalities).toContain("tts");
-    });
+    // Verify distinct vlm, reranker, and video pills all dispatch exact modalities (P1-5)
+    for (const mod of ["vlm", "reranker", "video", "tts"] as const) {
+      fireEvent.click(document.querySelector(`[data-hub-modality="${mod}"]`)!);
+      await waitFor(() => {
+        expect(seenModalities).toContain(mod);
+      });
+    }
 
     fireEvent.click(
       document.querySelector(
@@ -349,10 +378,30 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
         category: "tts",
       });
     });
+
+    // P2-3: Live registry cache drives button state -> Installed, and recovers when removed/failed!
+    await waitFor(() => {
+      const btn = document.querySelector(
+        '[data-hub-install-repo="hexgrad/Kokoro-82M-ONNX"]',
+      ) as HTMLButtonElement;
+      expect(btn.getAttribute("data-hub-install-state")).toBe("installed");
+      expect(btn.disabled).toBe(true);
+    });
+
+    liveCustomList = [];
+    await qcOnline.invalidateQueries();
+    await waitFor(() => {
+      const btn = document.querySelector(
+        '[data-hub-install-repo="hexgrad/Kokoro-82M-ONNX"]',
+      ) as HTMLButtonElement;
+      expect(btn.getAttribute("data-hub-install-state")).toBe("available");
+      expect(btn.disabled).toBe(false);
+    });
   });
 
-  it("renders honest Silero VAD vs RMS fallback status from real Voice Pack & policy state", async () => {
+  it("renders honest VAD runtime state: never claims silero without runtime confirmation", async () => {
     const runtime = createTestTeamHubRuntime();
+    const vadState: { detector?: "silero" | "rms_fallback" } = {};
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/voice-media-policy",
@@ -367,12 +416,53 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       () => ({
-        available: false,
+        available: true,
         models: [],
+        ...(vadState.detector
+          ? {
+              runtime: {
+                running: true,
+                state: "loaded",
+                requested_device: "gpu",
+                vram_used_bytes: 0,
+                ram_used_bytes: 0,
+                keep_loaded_seconds: 900,
+                active_sessions: 1,
+                vad_detector: vadState.detector,
+              },
+            }
+          : {}),
       }),
     );
 
-    // Case 1: Desktop Slim without Voice Pack -> honest RMS fallback
+    // Case 1 (P1-8 adversarial): No Desktop bridge + local_speech_enabled=true + local_speech_ready=false + models=[]
+    // MUST NOT render silero ready! Must honestly show unverified.
+    const qcNoBridge = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resNoBridge = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcNoBridge}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resNoBridge.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("unverified");
+    });
+    expect(
+      resNoBridge.container.querySelector('[data-vad-status-pill="silero"]'),
+    ).toBeNull();
+
+    cleanup();
+
+    // Case 2: Desktop Slim without Voice Pack -> honest RMS fallback + install CTA
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       optionalPacks: {
         getSnapshot: async () => ({
@@ -404,7 +494,7 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
 
     cleanup();
 
-    // Case 2: Desktop with Voice Pack installed -> honest Silero VAD Ready
+    // Case 3: Desktop Voice Pack installed, runtime NOT yet reporting silero -> honest standby (NOT silero ready!)
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       optionalPacks: {
         getSnapshot: async () => ({
@@ -429,9 +519,195 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     await waitFor(() => {
       expect(
         res2.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("standby");
+    });
+
+    cleanup();
+
+    // Case 4: Live voice runtime explicitly confirms vad_detector="silero" -> lights up Silero Ready!
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    vadState.detector = "silero";
+    const qc3 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const res3 = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qc3}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        res3.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("silero");
+      expect(
+        res3.container
           .querySelector("[data-vad-status-card]")
           ?.getAttribute("data-vad-engine"),
       ).toBe("silero");
+    });
+  });
+
+  it("aborts stale probe when repo changes, preserves user-edited fields, handles already-installed cancel, and sanitizes unknown errors", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveStaleProbe!: (value: unknown) => void;
+    let submittedInstallBody: Record<string, unknown> | null = null;
+    let cancelHitCount = 0;
+
+    const downloadingModel: LocalCustomModelView = {
+      id: "custom-dl-1",
+      name: "Race Model",
+      origin: "remote",
+      category: "embedding",
+      format: "onnx",
+      engine: "onnx-runtime",
+      repo_id: "org/race-model",
+      estimated_disk_bytes: 200 * MiB,
+      disk_bytes: 0,
+      state: "downloading",
+      installed: false,
+      can_remove: true,
+      deletes_files_on_remove: true,
+    };
+
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: [downloadingModel],
+    }));
+    runtime.server.on("POST", localCustomModelProbePath, ({ body }) => {
+      const payload = (body ?? {}) as { repo_id?: string };
+      if (payload.repo_id === "org/A") {
+        return new Promise((resolve) => {
+          resolveStaleProbe = resolve;
+        });
+      }
+      return teamHubErrorResponse(
+        502,
+        "INTERNAL_UNMAPPED_PANIC",
+        "dial tcp 10.0.0.1:8080: raw internal traceback",
+      );
+    });
+    runtime.server.on("POST", localCustomModelsPath, ({ body }) => {
+      submittedInstallBody = (body ?? null) as Record<string, unknown> | null;
+      return {
+        accepted: true,
+        computer_id: computerId,
+        models: [downloadingModel],
+      };
+    });
+    runtime.server.on("DELETE", localCustomModelItemPath, () => {
+      cancelHitCount += 1;
+      return {
+        computer_id: computerId,
+        id: "custom-dl-1",
+        origin: "remote",
+        removed: false,
+        deleted_files: false,
+        cancelled: false,
+        already_installed: true,
+        models: [],
+      };
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qc}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <CustomModelsSection
+              computerId={computerId}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Race Model")).toBeTruthy();
+    });
+
+    // P1-7: Probe org/A -> while in flight, change input to org/B and fill name "chosen-B"
+    const repoInput = container.querySelector(
+      "[data-custom-repo-input]",
+    ) as HTMLInputElement;
+    fireEvent.change(repoInput, { target: { value: "org/A" } });
+    fireEvent.click(container.querySelector("[data-custom-probe-btn]")!);
+
+    await waitFor(() => {
+      expect(resolveStaleProbe).toBeTypeOf("function");
+    });
+
+    fireEvent.change(repoInput, { target: { value: "org/B" } });
+    const nameInput = container.querySelector(
+      'form[data-custom-remote-card] input[maxlength="128"]',
+    ) as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "chosen-B" } });
+
+    // Late org/A probe resolves with stale name & tts category -> MUST be ignored!
+    resolveStaleProbe({
+      computer_id: computerId,
+      repo_id: "org/A",
+      source: "huggingface",
+      suggested_id: "custom-org-a",
+      suggested_name: "stale-A",
+      detected_format: "onnx",
+      suggested_category: "tts",
+      suggested_engine: "sherpa-onnx",
+      estimated_disk_bytes: 100 * MiB,
+      estimated_peak_bytes: 150 * MiB,
+      file_count: 2,
+      weight_file_count: 1,
+      has_weights: true,
+      fit: "fits_comfortably",
+    });
+
+    // Wait a tick and submit install -> MUST submit org/B + chosen-B (never stale-A or tts)
+    await Promise.resolve();
+    fireEvent.click(
+      container.querySelector(
+        'form[data-custom-remote-card] button[type="submit"]',
+      )!,
+    );
+    await waitFor(() => {
+      expect(submittedInstallBody).toMatchObject({
+        mode: "remote",
+        repo_id: "org/B",
+        name: "chosen-B",
+        category: "other",
+      });
+    });
+
+    // P2-5: Unmapped backend error MUST NOT leak raw internal prose
+    fireEvent.change(repoInput, { target: { value: "org/panic" } });
+    fireEvent.click(container.querySelector("[data-custom-probe-btn]")!);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Could not complete the custom model action/i),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText(/raw internal traceback/i)).toBeNull();
+
+    // P1-1: Cancel response with already_installed=true shows honest kept message (not "Cancelled download")
+    fireEvent.click(
+      container.querySelector('[data-custom-cancel-btn="custom-dl-1"]')!,
+    );
+    await waitFor(() => {
+      expect(cancelHitCount).toBe(1);
+      expect(
+        screen.getByText(/already finished downloading and was kept intact/i),
+      ).toBeTruthy();
     });
   });
 
@@ -443,9 +719,9 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
       online: true,
       available: true,
       arbiter: {
-        safe_budget_bytes: 15.5 * GiB,
+        safe_budget_bytes: Math.round(15.5 * GiB),
         host_total_memory_bytes: 24 * GiB,
-        pinned_bytes: 1.3 * GiB,
+        pinned_bytes: Math.round(1.3 * GiB),
         loaded_llm_bytes: 4 * GiB,
         active_multimodal_bytes: 0,
         onnx_resident_bytes: 0,
@@ -501,5 +777,28 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
     ).toBeTruthy();
     expect(screen.getByText(/pp-ocrv6-medium/)).toBeTruthy();
     expect(screen.getByText(/lx-kokoro-v1\.1-multi/)).toBeTruthy();
+
+    // P1-6: Active MLX Audio lease overlapping with audio_resident_bytes MUST NOT double count (3.4 GB, not 6.8 GB)!
+    const qwenAsrBytes = Math.round(3.4 * GiB);
+    const mlxAudioLeaseStatus: LocalMultimodalStatusView = {
+      ...idleStatus,
+      arbiter: {
+        ...idleStatus.arbiter!,
+        active_modality: "audio",
+        active_multimodal_bytes: qwenAsrBytes,
+        audio_resident_bytes: qwenAsrBytes,
+        audio_active_models: ["lx-qwen3-asr-1.7b-8bit"],
+        active_leases: 1,
+      },
+    };
+    const dedupBudget = computeUnifiedMultimodalBudget(
+      view,
+      mlxAudioLeaseStatus,
+    )!;
+    expect(dedupBudget.audioResidentBytes).toBe(qwenAsrBytes);
+    expect(dedupBudget.activeMultimodalBytes).toBe(0);
+    expect(dedupBudget.activeModelBytes - idleBudget.activeModelBytes).toBe(
+      qwenAsrBytes,
+    );
   });
 });

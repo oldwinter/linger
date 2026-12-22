@@ -1203,9 +1203,7 @@ func filterHubResults(results []CustomHubSearchResult, format, modality string, 
 				matched = append(matched, item)
 			}
 		}
-		if len(matched) > 0 {
-			return matched
-		}
+		return matched
 	}
 	return filtered
 }

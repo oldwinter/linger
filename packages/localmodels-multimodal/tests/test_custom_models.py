@@ -541,6 +541,220 @@ class CustomModelsTests(unittest.TestCase):
             )
         self.assertEqual(bad_ep.exception.code, "INVALID_ENDPOINT")
 
+    def test_p2_owner_length_cap_unified_at_96(self) -> None:
+        owner_96 = "a" * 96
+        owner_97 = "a" * 97
+        self.assertEqual(custom_models.validate_repo_id(f"{owner_96}/repo"), f"{owner_96}/repo")
+        with self.assertRaises(MultimodalError) as ctx:
+            custom_models.validate_repo_id(f"{owner_97}/repo")
+        self.assertEqual(ctx.exception.code, "INVALID_REPO_ID")
+
+    def test_p1_1_cancel_after_download_completes_preserves_weights_and_registry(self) -> None:
+        weight_bytes = b"FINISHED_ONNX_WEIGHTS" * 64
+        server = _RepoFixtureServer(
+            {
+                "org/model-a": {
+                    "weights.onnx": weight_bytes,
+                }
+            }
+        )
+        try:
+            view = custom_models.install_custom_remote(
+                "org/model-a",
+                self.paths,
+                self.platform_info,
+                lambda _: None,
+                source="huggingface",
+                model_id="custom-finish-race",
+                hf_endpoint=server.url,
+            )
+            self.assertTrue(view["installed"])
+            weights_file = Path(view["local_path"]) / "weights.onnx"
+            self.assertEqual(weights_file.read_bytes(), weight_bytes)
+
+            # Cancel arriving after download already completed must NEVER delete weights or registry!
+            outcome = custom_models.cancel_custom_model("custom-finish-race", self.paths, self.platform_info)
+            self.assertFalse(outcome["removed"])
+            self.assertFalse(outcome["deleted_files"])
+            self.assertFalse(outcome["cancelled"])
+            self.assertTrue(outcome["already_installed"])
+            self.assertTrue(weights_file.is_file())
+            self.assertEqual(weights_file.read_bytes(), weight_bytes)
+
+            # Verify CLI custom cancel also reports removed=False, deleted_files=False, already_installed=True.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "custom",
+                        "cancel",
+                        "custom-finish-race",
+                        "--base-dir",
+                        str(self.paths.base_dir),
+                        "--state-dir",
+                        str(self.paths.state_dir),
+                        "--tools-dir",
+                        str(self.paths.tools_dir),
+                        "--allow-unsupported-platform",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["ok"])
+            self.assertFalse(cli_out["result"]["removed"])
+            self.assertFalse(cli_out["result"]["deleted_files"])
+            self.assertTrue(cli_out["result"]["already_installed"])
+            self.assertEqual(len(cli_out["models"]), 1)
+            self.assertTrue(weights_file.is_file())
+        finally:
+            server.close()
+
+    def test_p1_2_registry_byte_cap_and_io_or_corrupt_read_never_wipes_entries(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        # 1. Symmetric byte cap rejects overflow BEFORE replacing disk and preserves all prior entries.
+        orig_cap = custom_models.CUSTOM_REGISTRY_MAX_BYTES
+        try:
+            custom_models.CUSTOM_REGISTRY_MAX_BYTES = 1800
+            imported_ids: List[str] = []
+            hit_cap = False
+            cjk_prefix = "\u6a21\u578b\u76ee\u5f55"
+            cjk_chunk = "\u4e2d\u6587\u6743\u91cd\u540d\u79f0"
+            for idx in range(25):
+                # Long multibyte CJK directory names exercise UTF-8 byte sizing.
+                zh_dir = self.root / f"{cjk_prefix}_{idx:02d}_{cjk_chunk * 8}"
+                zh_dir.mkdir(parents=True, exist_ok=True)
+                (zh_dir / "model.onnx").write_bytes(b"WEIGHTS")
+                try:
+                    v = custom_models.import_custom_local(
+                        str(zh_dir),
+                        self.paths,
+                        self.platform_info,
+                        model_id=f"custom-zh-{idx:02d}",
+                    )
+                    imported_ids.append(v["id"])
+                except MultimodalError as exc:
+                    self.assertEqual(exc.code, "CUSTOM_REGISTRY_TOO_LARGE")
+                    hit_cap = True
+                    break
+            self.assertTrue(hit_cap, "expected CUSTOM_REGISTRY_TOO_LARGE before 25 long entries")
+            self.assertGreater(len(imported_ids), 0)
+            listed = custom_models.read_custom_registry(self.paths, strict=True)
+            self.assertEqual([e["id"] for e in listed], imported_ids)
+            self.assertLessEqual(self.paths.custom_models_file.stat().st_size, 1800)
+        finally:
+            custom_models.CUSTOM_REGISTRY_MAX_BYTES = orig_cap
+
+        # 2. Inject EIO on read_bytes: mutating import MUST abort and keep custom-models.json byte-for-byte identical.
+        snapshot_before = self.paths.custom_models_file.read_bytes()
+        extra_dir = self.root / "extra-after-eio"
+        extra_dir.mkdir()
+        (extra_dir / "model.onnx").write_bytes(b"EXTRA")
+        real_read_bytes = Path.read_bytes
+
+        def _eio_on_registry(path_self: Path) -> bytes:
+            if path_self == self.paths.custom_models_file:
+                raise OSError(_errno.EIO, "simulated disk EIO")
+            return real_read_bytes(path_self)
+
+        with mock.patch.object(Path, "read_bytes", _eio_on_registry):
+            with self.assertRaises(MultimodalError) as eio_ctx:
+                custom_models.import_custom_local(
+                    str(extra_dir),
+                    self.paths,
+                    self.platform_info,
+                    model_id="custom-after-eio",
+                )
+        self.assertEqual(eio_ctx.exception.code, "REGISTRY_READ_FAILED")
+        self.assertEqual(self.paths.custom_models_file.read_bytes(), snapshot_before)
+
+        # 3. Corrupted / truncated JSON MUST abort and preserve original file bytes without wiping!
+        corrupt_bytes = b'{"schema_version":1,"models":[{"id":"custom-broken"'
+        self.paths.custom_models_file.write_bytes(corrupt_bytes)
+        with self.assertRaises(MultimodalError) as corrupt_ctx:
+            custom_models.import_custom_local(
+                str(extra_dir),
+                self.paths,
+                self.platform_info,
+                model_id="custom-after-corrupt",
+            )
+        self.assertEqual(corrupt_ctx.exception.code, "REGISTRY_CORRUPTED")
+        self.assertEqual(self.paths.custom_models_file.read_bytes(), corrupt_bytes)
+
+    def test_p1_3_concurrent_install_and_remove_cannot_leave_orphan_weights(self) -> None:
+        from unittest import mock
+
+        server = _RepoFixtureServer(
+            {
+                "org/race-model": {
+                    "a.onnx": b"RACE_ONNX_WEIGHTS" * 64,
+                }
+            }
+        )
+        entered_download = threading.Event()
+        release_download = threading.Event()
+        real_download = custom_models.download_model
+
+        def _gated_download(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            entered_download.set()
+            self.assertTrue(release_download.wait(timeout=5.0), "barrier timed out")
+            return real_download(*args, **kwargs)
+
+        install_result: Dict[str, Any] = {}
+        install_errors: List[BaseException] = []
+        remove_result: Dict[str, Any] = {}
+        remove_errors: List[BaseException] = []
+
+        def _run_install() -> None:
+            try:
+                install_result["view"] = custom_models.install_custom_remote(
+                    "org/race-model",
+                    self.paths,
+                    self.platform_info,
+                    lambda _: None,
+                    source="huggingface",
+                    model_id="custom-race-lock",
+                    hf_endpoint=server.url,
+                )
+            except BaseException as exc:
+                install_errors.append(exc)
+
+        try:
+            with mock.patch.object(custom_models, "download_model", side_effect=_gated_download):
+                t_install = threading.Thread(target=_run_install)
+                t_install.start()
+                self.assertTrue(entered_download.wait(timeout=5.0))
+
+                # Concurrent remove while install holds TargetLock("model", "custom-race-lock")
+                # MUST be rejected with JOB_RUNNING rather than deleting registry while install finishes.
+                try:
+                    remove_result["out"] = custom_models.remove_custom_model(
+                        "custom-race-lock", self.paths, self.platform_info
+                    )
+                except BaseException as exc:
+                    remove_errors.append(exc)
+
+                release_download.set()
+                t_install.join(timeout=10.0)
+
+            self.assertFalse(install_errors, f"unexpected install error: {install_errors}")
+            self.assertTrue(install_result["view"]["installed"])
+            self.assertFalse(remove_result, "remove must not succeed concurrently with install")
+            self.assertEqual(len(remove_errors), 1)
+            self.assertIsInstance(remove_errors[0], MultimodalError)
+            self.assertEqual(remove_errors[0].code, "JOB_RUNNING")
+
+            # Disk and registry MUST stay 100% consistent (no orphan weights).
+            entries = custom_models.probe_all_custom_models(self.paths, self.platform_info)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["id"], "custom-race-lock")
+            self.assertTrue(entries[0]["installed"])
+            self.assertTrue((Path(entries[0]["local_path"]) / "a.onnx").is_file())
+        finally:
+            server.close()
+
 
 if __name__ == "__main__":
     unittest.main()

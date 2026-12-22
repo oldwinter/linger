@@ -89,6 +89,9 @@ export const localModelsCustomHubMessages = defineMessages(
     removeSuccessLocal:
       "Unregistered {name}. Your original folder was not modified.",
     cancelSuccess: "Cancelled download for {name}.",
+    cancelAlreadyInstalled:
+      "{name} already finished downloading and was kept intact.",
+    cancelNoActiveDownload: "No active download to cancel for {name}.",
 
     // Errors
     errorAirgap:
@@ -103,21 +106,40 @@ export const localModelsCustomHubMessages = defineMessages(
       "Symbolic links are not allowed for local folder imports.",
     errorNoWeights:
       "No supported model weight files were found inside that folder.",
+    errorModelExists:
+      "This custom model or folder is already registered on this computer.",
+    errorRegistryFull:
+      "The custom model list is full. Remove an unused entry and try again.",
+    errorJobRunning:
+      "Another download or removal is already running for this model. Wait for it to finish or cancel it first.",
+    errorOffline:
+      "This computer went offline before the request could finish. Reconnect it and try again.",
+    errorTimeout:
+      "The request timed out while contacting the computer or model hub. Try again shortly.",
+    errorNetworkUnavailable:
+      "Could not reach the model repository. Check your network connection or try another source.",
+    errorProbeFailed:
+      "Could not inspect this repository. Verify the repository name and try again.",
     errorGeneric: "Could not complete the custom model action. Try again.",
 
     // Hub Search Drawer multi-modality & one-click install upgrades
     hubModalityLabel: "Filter by capability",
     hubModalityAll: "All",
-    hubModalityChatVision: "Chat & Vision",
-    hubModalityRetrieval: "Embeddings & Rerank",
+    hubModalityLlm: "Chat (LLM)",
+    hubModalityVlm: "Vision (VLM)",
+    hubModalityEmbedding: "Embeddings",
+    hubModalityReranker: "Reranker",
     hubModalityAsr: "Speech (ASR)",
     hubModalityTts: "Voice (TTS)",
     hubModalityOcr: "OCR",
-    hubModalityMedia: "Image & Video",
+    hubModalityImage: "Image",
+    hubModalityVideo: "Video",
     hubFormatOnnx: "ONNX",
     hubFormatAll: "All formats",
     hubOneClickInstall: "Install to this computer",
     hubInstalling: "Starting…",
+    hubDownloading: "Downloading…",
+    hubInstalledReady: "Installed",
     hubInstalledQueued: "Added to Custom",
     hubAirgapInstallHint:
       "Offline protection is active. Remote installs are disabled.",
@@ -129,17 +151,25 @@ export const localModelsCustomHubMessages = defineMessages(
     vadTitle: "Voice Activity Detection (VAD)",
     vadEngineSilero: "Silero VAD",
     vadEngineRms: "RMS energy fallback",
+    vadEngineStandby: "Voice Pack installed",
+    vadEngineUnverified: "Not detected",
     vadStatusReady: "Ready",
+    vadStatusStandby: "Standby",
+    vadStatusUnverified: "Not verified",
     vadStatusInstalling: "Installing Voice Pack…",
     vadStatusFallback: "Fallback active",
     vadDescSilero:
-      "Built into the local Voice Pack for accurate neural speech boundary detection before local transcription.",
+      "Confirmed active in the local voice runtime for neural speech boundary detection before local transcription.",
+    vadDescStandby:
+      "The local Voice Pack is installed. Silero VAD activates automatically once local voice capture starts.",
+    vadDescUnverified:
+      "The voice runtime has not reported an active detector yet. Start local voice capture or check Voice settings to verify Silero VAD.",
     vadDescInstalling:
-      "Downloading the local Voice Pack. Basic RMS energy detection is active until installation finishes.",
+      "Downloading the local Voice Pack. Speech boundary detection will activate once installation finishes.",
     vadDescRmsNoPack:
-      "The local Voice Pack is not installed yet, so voice capture currently uses lightweight RMS volume detection instead of Silero VAD.",
+      "The local Voice Pack is not installed yet, so voice capture falls back to lightweight RMS volume detection instead of Silero VAD.",
     vadDescRmsDisabled:
-      "Local speech processing is turned off in this workspace. Voice capture falls back to basic RMS energy detection.",
+      "Local speech processing is turned off in this workspace. Enable local speech in Voice settings to activate on-device VAD.",
     vadInstallPackButton: "Install Voice Pack",
     vadInstallingPackButton: "Installing…",
     vadOpenVoiceSettings: "Voice settings",

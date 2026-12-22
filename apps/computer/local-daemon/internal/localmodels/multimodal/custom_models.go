@@ -31,7 +31,7 @@ const (
 
 var (
 	customModelIDPattern = regexp.MustCompile(`^custom-[a-z0-9][a-z0-9._-]{1,62}$`)
-	customRepoIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	customRepoIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
 // CustomModelView describes one user-registered custom model (either remotely
@@ -98,17 +98,23 @@ type CustomModelInstallRequest struct {
 }
 
 // CustomModelRemoveRequest unregisters (or cancels) a custom model entry.
+// Callers should send explicit mode ("cancel" | "remove") and/or cancel_only.
+// Unknown or conflicting mode fields fail closed and never default to deletion.
 type CustomModelRemoveRequest struct {
 	ModelID    string `json:"model_id"`
+	Mode       string `json:"mode,omitempty"`
 	CancelOnly bool   `json:"cancel_only,omitempty"`
+	Cancel     bool   `json:"cancel,omitempty"`
 }
 
-// CustomModelRemoveResult reports the outcome of removing a custom model.
+// CustomModelRemoveResult reports the outcome of removing or cancelling a custom model.
 type CustomModelRemoveResult struct {
-	ID           string `json:"id"`
-	Origin       string `json:"origin"`
-	Removed      bool   `json:"removed"`
-	DeletedFiles bool   `json:"deleted_files"`
+	ID               string `json:"id"`
+	Origin           string `json:"origin"`
+	Removed          bool   `json:"removed"`
+	DeletedFiles     bool   `json:"deleted_files"`
+	Cancelled        bool   `json:"cancelled,omitempty"`
+	AlreadyInstalled bool   `json:"already_installed,omitempty"`
 }
 
 // ValidateCustomModelID checks custom-* ID syntax and protects built-in models.
@@ -322,7 +328,7 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	if endpoint := strings.TrimSpace(m.cfg.HFEndpoint); endpoint != "" {
 		args = append(args, "--hf-endpoint", endpoint)
 	}
-	args = append(args, "--json")
+	args = append(args, "--jsonl")
 
 	callCtx, cancel := context.WithTimeout(ctx, defaultCustomProbeTimeout)
 	defer cancel()
@@ -331,10 +337,12 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	if err != nil {
 		return CustomModelProbeResult{}, err
 	}
-	var stdout bytes.Buffer
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return CustomModelProbeResult{}, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
 	var stderr boundedOutputBuffer
 	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxCustomProbeStdBytes}
 	cmd.Stderr = &stderr
 
 	job := &activeChildJob{
@@ -402,11 +410,157 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	}
 	m.mu.Unlock()
 
+	stopCtxWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-callCtx.Done():
+			job.signalGroup(syscall.SIGTERM)
+			select {
+			case <-job.done:
+			case <-time.After(200 * time.Millisecond):
+				job.signalGroup(syscall.SIGKILL)
+			}
+		case <-stopCtxWatch:
+		}
+	}()
+
+	type probeTransfer struct {
+		Host          string `json:"host"`
+		BytesReceived int64  `json:"bytes_received"`
+		Status        string `json:"status"`
+		Estimated     bool   `json:"estimated"`
+	}
+	var (
+		hasResult         bool
+		resultDoc         CustomModelProbeResult
+		hasError          bool
+		errCode           string
+		errMessage        string
+		recordedTransfers bool
+		latestByHost      = make(map[string]int64)
+		latestHostOrder   []string
+	)
+	recordTransferBatch := func(transfers []probeTransfer, defaultState string) {
+		if recordedTransfers || len(transfers) == 0 {
+			return
+		}
+		recordedTransfers = true
+		for _, tr := range transfers {
+			host := strings.TrimSpace(tr.Host)
+			if host == "" {
+				host = fallbackHost
+			}
+			state := strings.ToLower(strings.TrimSpace(tr.Status))
+			switch state {
+			case "complete", "failed", "cancelled", "partial":
+			case "aborted":
+				state = "cancelled"
+			default:
+				state = defaultState
+			}
+			if (job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled)) && (state == "failed" || state == "partial") {
+				state = "cancelled"
+			}
+			m.activityLedger().RecordTransfer(
+				networkactivity.Scope{},
+				networkactivity.SourceModel,
+				"custom_model_probe",
+				host,
+				0,
+				tr.BytesReceived,
+				tr.Estimated,
+				state,
+			)
+		}
+	}
+
+	scanner := bufio.NewScanner(io.LimitReader(stdoutPipe, maxCustomProbeStdBytes))
+	scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var ev struct {
+			Event     string                 `json:"event"`
+			OK        bool                   `json:"ok"`
+			Code      string                 `json:"code"`
+			Message   string                 `json:"message"`
+			Probe     CustomModelProbeResult `json:"probe"`
+			Transfers []probeTransfer        `json:"transfers"`
+		}
+		if jsonErr := json.Unmarshal(line, &ev); jsonErr != nil {
+			continue
+		}
+		switch ev.Event {
+		case "progress":
+			for _, tr := range ev.Transfers {
+				host := strings.TrimSpace(tr.Host)
+				if host == "" {
+					host = fallbackHost
+				}
+				if _, exists := latestByHost[host]; !exists {
+					latestHostOrder = append(latestHostOrder, host)
+				}
+				if tr.BytesReceived > latestByHost[host] {
+					latestByHost[host] = tr.BytesReceived
+				}
+			}
+		case "transfer_summary":
+			defaultState := "failed"
+			if job.airgapKilled.Load() {
+				defaultState = "cancelled"
+			}
+			recordTransferBatch(ev.Transfers, defaultState)
+		case "error":
+			hasError = true
+			errCode = strings.TrimSpace(ev.Code)
+			errMessage = strings.TrimSpace(ev.Message)
+			recordTransferBatch(ev.Transfers, "failed")
+		case "result", "":
+			if ev.OK {
+				hasResult = true
+				resultDoc = ev.Probe
+				recordTransferBatch(ev.Transfers, "complete")
+			} else if strings.TrimSpace(ev.Code) != "" {
+				hasError = true
+				errCode = strings.TrimSpace(ev.Code)
+				errMessage = strings.TrimSpace(ev.Message)
+				recordTransferBatch(ev.Transfers, "failed")
+			}
+		}
+	}
+	_, _ = io.Copy(io.Discard, stdoutPipe)
+
 	waitErr := process.Wait(cmd)
-	job.markReapedAndKillGroup(job.airgapKilled.Load())
+	close(stopCtxWatch)
+	job.markReapedAndKillGroup(job.airgapKilled.Load() || callCtx.Err() != nil)
 	_ = process.WaitEmpty(cmd, 2*time.Second)
 	process.Release(cmd)
 	cleanupJob()
+
+	// Always record exact real bytes received before airgap cutoff, timeout, or cancel.
+	if !recordedTransfers && len(latestHostOrder) > 0 {
+		state := "failed"
+		if job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled) {
+			state = "cancelled"
+		}
+		for _, host := range latestHostOrder {
+			if n := latestByHost[host]; n > 0 {
+				m.activityLedger().RecordTransfer(
+					networkactivity.Scope{},
+					networkactivity.SourceModel,
+					"custom_model_probe",
+					host,
+					0,
+					n,
+					false,
+					state,
+				)
+			}
+		}
+		recordedTransfers = true
+	}
 
 	if job.airgapKilled.Load() {
 		return CustomModelProbeResult{}, &ManagerActionError{
@@ -420,52 +574,12 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 			Message: "Inspecting remote model repository timed out.",
 		}
 	}
-
-	var doc struct {
-		OK        bool                   `json:"ok"`
-		Code      string                 `json:"code"`
-		Message   string                 `json:"message"`
-		Probe     CustomModelProbeResult `json:"probe"`
-		Transfers []struct {
-			Host          string `json:"host"`
-			BytesReceived int64  `json:"bytes_received"`
-			Status        string `json:"status"`
-			Estimated     bool   `json:"estimated"`
-		} `json:"transfers"`
+	if hasError && errCode != "" {
+		return CustomModelProbeResult{}, &ManagerActionError{Code: errCode, Message: errMessage}
 	}
-	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &doc); jsonErr == nil {
-		for _, tr := range doc.Transfers {
-			host := strings.TrimSpace(tr.Host)
-			if host == "" {
-				host = fallbackHost
-			}
-			state := strings.ToLower(strings.TrimSpace(tr.Status))
-			if state != "complete" && state != "failed" && state != "cancelled" && state != "partial" {
-				if doc.OK {
-					state = "complete"
-				} else {
-					state = "failed"
-				}
-			}
-			m.activityLedger().RecordTransfer(
-				networkactivity.Scope{},
-				networkactivity.SourceModel,
-				"custom_model_probe",
-				host,
-				0,
-				tr.BytesReceived,
-				tr.Estimated,
-				state,
-			)
-		}
-		if !doc.OK && doc.Code != "" {
-			return CustomModelProbeResult{}, &ManagerActionError{Code: doc.Code, Message: doc.Message}
-		}
-		if waitErr == nil {
-			res := doc.Probe
-			res.Fit = gradeCustomProbeMemoryFit(res.EstimatedPeakBytes)
-			return res, nil
-		}
+	if hasResult && waitErr == nil {
+		resultDoc.Fit = gradeCustomProbeMemoryFit(resultDoc.EstimatedPeakBytes)
+		return resultDoc, nil
 	}
 	if waitErr != nil {
 		return CustomModelProbeResult{}, &ManagerActionError{
@@ -1010,8 +1124,24 @@ func (m *Manager) RemoveCustomModel(
 	callCtx, cancel := context.WithTimeout(ctx, defaultManagerSyncActionTimeout)
 	defer cancel()
 
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	wantCancel := req.CancelOnly || req.Cancel
+	if mode != "" && mode != "cancel" && mode != "remove" {
+		return CustomModelRemoveResult{}, nil, &ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: fmt.Sprintf("Unsupported custom model remove mode: %q (expected cancel or remove).", mode),
+		}
+	}
+	if mode == "remove" && wantCancel {
+		return CustomModelRemoveResult{}, nil, &ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Conflicting custom model remove request: cannot combine mode=remove with cancel_only=true.",
+		}
+	}
+	isCancel := mode == "cancel" || wantCancel
+
 	sub := "remove"
-	if req.CancelOnly {
+	if isCancel {
 		sub = "cancel"
 	}
 	args := []string{"custom", sub, cleanID}
@@ -1052,7 +1182,7 @@ func (m *Manager) RemoveCustomModel(
 			res := doc.Result
 			if res.ID == "" {
 				res.ID = cleanID
-				res.Removed = !req.CancelOnly
+				res.Removed = !isCancel
 			}
 			return res, doc.Models, nil
 		}

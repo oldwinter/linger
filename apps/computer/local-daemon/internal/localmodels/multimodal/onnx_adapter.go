@@ -573,8 +573,8 @@ func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
 		}
 	}
 	slices.Sort(active)
-	if total == 0 {
-		total = 256 << 20
+	if len(active) == 0 {
+		return 0, nil
 	}
 	return total, active
 }

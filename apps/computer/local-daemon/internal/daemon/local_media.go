@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -415,6 +416,11 @@ func (s *LocalMediaService) Start() error {
 			slog.Warn("local_media.gateway_stopped", "error", serveErr)
 		}
 	}()
+	if s.manager != nil {
+		if preErr := s.manager.PrewarmExtracted(); preErr != nil {
+			slog.Debug("local_media.manager_prewarm_failed", "error", preErr)
+		}
+	}
 	s.SyncONNXRetrievalFallback()
 	return nil
 }
@@ -628,6 +634,17 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		audioBytes, audioModels := audioProbe()
 		arb.AudioResidentBytes = audioBytes
 		arb.AudioActiveModels = audioModels
+	}
+	// Deduplicate MLX Audio arbiter leases from the generic active_multimodal_bytes
+	// bucket so Audio memory is counted exactly once across dedicated audio + media segments.
+	if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
+		if arb.ActiveMultimodalBytes > arb.AudioResidentBytes {
+			arb.AudioResidentBytes = arb.ActiveMultimodalBytes
+		}
+		arb.ActiveMultimodalBytes = 0
+	}
+	if arb.ONNXResidentBytes > 0 || arb.AudioResidentBytes > 0 {
+		arb.ResidentMemoryEstimated = true
 	}
 	payload := map[string]any{
 		"available":            true,
@@ -893,6 +910,8 @@ func (s *LocalMediaService) InstallCustomModel(ctx context.Context, rawPayload j
 }
 
 // RemoveCustomModel removes or cancels a custom model registration.
+// Decodes strictly with DisallowUnknownFields so field-name mismatches fail
+// closed instead of silently defaulting to destructive deletion.
 func (s *LocalMediaService) RemoveCustomModel(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
 	if s == nil || s.manager == nil {
 		return nil, &multimodal.ManagerActionError{
@@ -901,7 +920,15 @@ func (s *LocalMediaService) RemoveCustomModel(ctx context.Context, rawPayload js
 		}
 	}
 	var req multimodal.CustomModelRemoveRequest
-	if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil {
+	if len(bytes.TrimSpace(rawPayload)) == 0 {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Invalid custom model remove payload.",
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawPayload))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		return nil, &multimodal.ManagerActionError{
 			Code:    "INVALID_REQUEST",
 			Message: "Invalid custom model remove payload.",
@@ -912,11 +939,13 @@ func (s *LocalMediaService) RemoveCustomModel(ctx context.Context, rawPayload js
 		return nil, err
 	}
 	return map[string]any{
-		"removed":       res.Removed,
-		"id":            res.ID,
-		"origin":        res.Origin,
-		"deleted_files": res.DeletedFiles,
-		"models":        models,
+		"removed":           res.Removed,
+		"id":                res.ID,
+		"origin":            res.Origin,
+		"deleted_files":     res.DeletedFiles,
+		"cancelled":         res.Cancelled,
+		"already_installed": res.AlreadyInstalled,
+		"models":            models,
 	}, nil
 }
 

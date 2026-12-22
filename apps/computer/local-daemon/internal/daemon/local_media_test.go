@@ -635,3 +635,52 @@ func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
 		t.Fatalf("unexpected omlx actions: %+v", omlxActions)
 	}
 }
+
+func TestLocalMediaServiceAudioLeaseDedupStrictCancelAndHubAirgapCode(t *testing.T) {
+	stateDir := t.TempDir()
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      16 << 30,
+		PinnedBytes:          1 << 30,
+	})
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		StateDirectory: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// 1. P1-6: Active MLX Audio lease + audioMemoryProbe MUST NOT double count!
+	const qwenAsrBytes uint64 = 3_400_000_000
+	svc.SetAudioMemoryProbe(func() (uint64, []string) {
+		return qwenAsrBytes, []string{multimodal.ModelIDQwen3ASR8Bit}
+	})
+	lease, err := arb.Acquire(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityAudio,
+		ModelID:            multimodal.ModelIDQwen3ASR8Bit,
+		EstimatedPeakBytes: qwenAsrBytes,
+	})
+	if err != nil {
+		t.Fatalf("Acquire audio lease: %v", err)
+	}
+	defer lease.Release()
+
+	payload := svc.StatusPayloadContext(context.Background())
+	gotArb, ok := payload["arbiter"].(multimodal.ArbiterStatus)
+	if !ok {
+		t.Fatalf("expected multimodal.ArbiterStatus, got %T", payload["arbiter"])
+	}
+	if gotArb.AudioResidentBytes != qwenAsrBytes || gotArb.ActiveMultimodalBytes != 0 || !gotArb.ResidentMemoryEstimated {
+		t.Fatalf("expected single-counted AudioResidentBytes=%d ActiveMultimodalBytes=0 ResidentMemoryEstimated=true, got %+v", qwenAsrBytes, gotArb)
+	}
+
+	// 2. P1-1: Unknown JSON fields in RemoveCustomModel fail closed with INVALID_REQUEST.
+	if _, err := svc.RemoveCustomModel(context.Background(), json.RawMessage(`{"model_id":"custom-demo-id","bogus_cancel_typo":true}`)); err == nil {
+		t.Fatal("expected unknown field in RemoveCustomModel payload to fail closed")
+	}
+}

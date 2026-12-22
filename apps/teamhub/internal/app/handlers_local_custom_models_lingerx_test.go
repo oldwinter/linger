@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +17,6 @@ import (
 )
 
 func TestLocalCustomModelsPublicHandlersAuthzAirgapTimeoutAndBuiltinProtection(t *testing.T) {
-	t.Parallel()
-
 	var lastAction string
 	var lastPayload map[string]any
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -466,5 +466,284 @@ func TestAgentModelsP4EndpointsAccelMultimodalAndCustom(t *testing.T) {
 	}
 	if len(*cards) != 4 {
 		t.Fatalf("expected 4 confirmation cards (2 multimodal + 2 custom), got %d", len(*cards))
+	}
+}
+
+func TestP1CancelFieldIdempotencyAndAgentErrorContracts(t *testing.T) {
+	// 1. P1-1: Public DELETE .../custom/:id?cancel=true sends mode="cancel" + cancel_only=true (never ambiguous "cancel").
+	var seenRemovePayload map[string]any
+	cancelUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenRemovePayload = body.Payload
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"id":                body.Payload["model_id"],
+				"origin":            "remote",
+				"removed":           false,
+				"deleted_files":     false,
+				"cancelled":         false,
+				"already_installed": true,
+				"models":            []map[string]any{},
+			},
+		})
+	}))
+	defer cancelUpstream.Close()
+
+	pubApp := newLocalAiLabTestApp(cancelUpstream.URL, "secret-token")
+	now := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_cancel": {
+			ComputerID: "comp_cancel",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner: agentruntimestate.LocalComputerOwner{
+				TenantID:     "ten_1",
+				OwnerActorID: "actor_owner",
+			},
+		},
+	}, "acct_owner")
+
+	ownerSession := localAiTestSessionFor("acct_owner", "actor_owner", "ten_1")
+	rmParams := gin.Params{
+		{Key: "tenantId", Value: "ten_1"},
+		{Key: "computerId", Value: "comp_cancel"},
+		{Key: "modelId", Value: "custom-completed-onnx"},
+	}
+	cCancel, recCancel := localAiTestContextWithSession(
+		http.MethodDelete,
+		"/v0/tenants/ten_1/local-computers/comp_cancel/local-models/custom/custom-completed-onnx?cancel=true",
+		nil,
+		rmParams,
+		ownerSession,
+	)
+	pubApp.removeLocalComputerCustomModel(cCancel)
+	if recCancel.Code != http.StatusOK {
+		t.Fatalf("cancel expected 200, got %d: %s", recCancel.Code, recCancel.Body.String())
+	}
+	if seenRemovePayload["mode"] != "cancel" || seenRemovePayload["cancel_only"] != true {
+		t.Fatalf("expected mode=cancel and cancel_only=true, got %+v", seenRemovePayload)
+	}
+	if _, hasAmbiguous := seenRemovePayload["cancel"]; hasAmbiguous {
+		t.Fatalf("must not send ambiguous 'cancel' field, got %+v", seenRemovePayload)
+	}
+	var cancelResp httpapi.LocalCustomModelRemoveResponse
+	if err := json.Unmarshal(recCancel.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatal(err)
+	}
+	if cancelResp.Removed || cancelResp.DeletedFiles || cancelResp.AlreadyInstalled == nil || !*cancelResp.AlreadyInstalled {
+		t.Fatalf("expected removed=false deleted_files=false already_installed=true, got %+v", cancelResp)
+	}
+
+	// 2. P1-9: operation_id atomic idempotency dedupe + conflict + failure retry + stale replay never overwrites newer state.
+	var (
+		accelDispatches  atomic.Int32
+		importDispatches atomic.Int32
+		failNextImport   atomic.Bool
+		liveAccelMu      sync.Mutex
+		liveAccelEnabled = true
+	)
+	idemUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch body.Action {
+		case "hardware_accel_set":
+			time.Sleep(40 * time.Millisecond)
+			accelDispatches.Add(1)
+			enabled, _ := body.Payload["enabled"].(bool)
+			liveAccelMu.Lock()
+			liveAccelEnabled = enabled
+			liveAccelMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"enabled":             enabled,
+					"detected_backend":    "metal",
+					"effective_backend":   map[bool]string{true: "metal", false: "cpu"}[enabled],
+					"available_providers": []string{"metal", "cpu"},
+					"device_label":        "Apple Silicon",
+				},
+			})
+		case "local_custom_models_install":
+			importDispatches.Add(1)
+			if failNextImport.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "SERVICE_UNAVAILABLE", "message": "temporary busy"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"accepted": true,
+					"model": map[string]any{
+						"id":                      "custom-idem-1",
+						"name":                    "Idem Local",
+						"origin":                  "local_import",
+						"category":                "asr",
+						"format":                  "onnx",
+						"engine":                  "sherpa-onnx",
+						"local_path":              body.Payload["local_path"],
+						"disk_bytes":              1024,
+						"state":                   "installed",
+						"installed":               true,
+						"can_remove":              true,
+						"deletes_files_on_remove": false,
+					},
+				},
+			})
+		case "hardware_accel_get":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "LOCAL_AI_CONTROL_TIMEOUT", "message": "hardware_accel_get timed out"},
+			})
+		case "local_custom_models_probe":
+			if body.Payload["repo_id"] == "airgap/blocked" {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "AIRGAP_BLOCKED", "message": "Air-Gapped Mode active"},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "LOCAL_MEDIA_TIMEOUT", "message": "probe timed out"},
+			})
+		}
+	}))
+	defer idemUpstream.Close()
+
+	agentApp, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
+	agentApp.cfg.NodeServicesURL = idemUpstream.URL
+	agentApp.cfg.NodeServicesInternalToken = "test-internal-token"
+
+	// Concurrent replay of accel set(op1, false) dispatches upstream ONCE.
+	var wg sync.WaitGroup
+	codes := make([]int, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+				"enabled":      false,
+				"operation_id": "op-accel-1",
+			})
+			codes[idx] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+	for idx, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent accel replay #%d got %d, want 200", idx, code)
+		}
+	}
+	if got := accelDispatches.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream dispatch for 3 identical concurrent op-accel-1 calls, got %d", got)
+	}
+
+	// Same op-accel-1 with DIFFERENT params -> 409 idempotency_conflict.
+	recConflict := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      true,
+		"operation_id": "op-accel-1",
+	})
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 idempotency_conflict, got %d: %s", recConflict.Code, recConflict.Body.String())
+	}
+
+	// New op-accel-2 sets enabled=true -> then replaying old op-accel-1 MUST NOT overwrite live true!
+	recOp2 := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      true,
+		"operation_id": "op-accel-2",
+	})
+	if recOp2.Code != http.StatusOK {
+		t.Fatalf("op-accel-2 failed: %d", recOp2.Code)
+	}
+	recStaleReplay := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-accel-1",
+	})
+	if recStaleReplay.Code != http.StatusOK {
+		t.Fatalf("stale replay of op-accel-1 failed: %d", recStaleReplay.Code)
+	}
+	if got := accelDispatches.Load(); got != 2 {
+		t.Fatalf("replaying stale op-accel-1 must not call upstream again; dispatches=%d", got)
+	}
+	liveAccelMu.Lock()
+	stillEnabled := liveAccelEnabled
+	liveAccelMu.Unlock()
+	if !stillEnabled {
+		t.Fatal("stale replay of op-accel-1 overwrote live enabled=true state!")
+	}
+
+	// custom import: failure releases claim so retry succeeds, then replay deduplicates and param mismatch 409s.
+	failNextImport.Store(true)
+	recFail := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/dir-a",
+		"operation_id": "op-imp-1",
+	})
+	if recFail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected initial failure 503, got %d", recFail.Code)
+	}
+	recRetry := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/dir-a",
+		"operation_id": "op-imp-1",
+	})
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("expected retry after failure to succeed, got %d: %s", recRetry.Code, recRetry.Body.String())
+	}
+	recReplayImp := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/dir-a",
+		"operation_id": "op-imp-1",
+	})
+	if recReplayImp.Code != http.StatusOK || importDispatches.Load() != 2 {
+		t.Fatalf("expected replay 200 without 3rd dispatch, code=%d dispatches=%d", recReplayImp.Code, importDispatches.Load())
+	}
+	recImpConflict := invokeAgentJSON(agentApp.importAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/import", map[string]any{
+		"local_path":   "/tmp/dir-b",
+		"operation_id": "op-imp-1",
+	})
+	if recImpConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 idempotency_conflict on changed local_path, got %d", recImpConflict.Code)
+	}
+
+	// 3. P1-10: Online hardware_accel_get 504 MUST return 504 (never fake 200), and probe preserves 504 + 409 AIRGAP_BLOCKED.
+	recAccelTimeout := invokeAgentJSON(agentApp.getAgentModelsAccel, http.MethodGet, "/api/agent/v1/models/accel", nil)
+	if recAccelTimeout.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on online hardware_accel_get timeout (never fake 200), got %d: %s", recAccelTimeout.Code, recAccelTimeout.Body.String())
+	}
+
+	recProbeAirgap := invokeAgentJSON(agentApp.probeAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/probe", map[string]any{
+		"repo_id": "airgap/blocked",
+	})
+	if recProbeAirgap.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on airgap probe, got %d: %s", recProbeAirgap.Code, recProbeAirgap.Body.String())
+	}
+	var airgapEnv teamhubagentapi.AgentApiErrorEnvelope
+	if err := json.Unmarshal(recProbeAirgap.Body.Bytes(), &airgapEnv); err != nil {
+		t.Fatal(err)
+	}
+	if airgapEnv.Error.Code != teamhubagentapi.AgentApiErrorCodeOperationForbidden ||
+		airgapEnv.Error.Details == nil || airgapEnv.Error.Details.Reason == nil ||
+		*airgapEnv.Error.Details.Reason != teamhubagentapi.AgentApiErrorDetailsReasonAirgapBlocked {
+		t.Fatalf("expected operation_forbidden with reason=AIRGAP_BLOCKED, got %+v", airgapEnv.Error)
+	}
+
+	recProbeTimeout := invokeAgentJSON(agentApp.probeAgentCustomModel, http.MethodPost, "/api/agent/v1/models/custom/probe", map[string]any{
+		"repo_id": "slow/repo",
+	})
+	if recProbeTimeout.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on probe timeout, got %d: %s", recProbeTimeout.Code, recProbeTimeout.Body.String())
+	}
+
+	// 4. P2-2: HUB_SEARCH_TIMEOUT always maps to 504 even when upstream wrapper status was 502/503.
+	if got := mapLocalGatewayErrorStatus(http.StatusBadGateway, "HUB_SEARCH_TIMEOUT"); got != http.StatusGatewayTimeout {
+		t.Fatalf("expected mapLocalGatewayErrorStatus(502, HUB_SEARCH_TIMEOUT) = 504, got %d", got)
 	}
 }

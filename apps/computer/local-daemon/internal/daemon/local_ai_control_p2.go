@@ -589,7 +589,7 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 			case "invalid_request":
 				return nil, &HubSearchControlError{Code: "HUB_SEARCH_INVALID", Message: hubErr.Message}
 			case "hub_airgap_blocked":
-				return nil, &HubSearchControlError{Code: "HUB_SEARCH_AIRGAP_BLOCKED", Message: hubErr.Message}
+				return nil, &HubSearchControlError{Code: "AIRGAP_BLOCKED", Message: hubErr.Message}
 			case "hub_private_address_blocked":
 				return nil, &HubSearchControlError{Code: "HUB_SEARCH_NETWORK_BLOCKED", Message: hubErr.Message}
 			case "hub_timeout":

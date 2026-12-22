@@ -1110,3 +1110,69 @@ func TestSearchCustomHubMultiModalityONNXSherpaAndAirgap(t *testing.T) {
 		t.Fatal("hub search made an HTTP request while Air-Gapped Mode was enabled")
 	}
 }
+
+func TestSearchCustomHubStrictModalityNoFallbackAndAllModalities(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test-init", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test-cleanup", false) })
+
+	// 1. Upstream returns ONLY an LLM; requesting modality=tts MUST return [] (never fall back to LLM!).
+	llmOnlyHF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"id":"mlx-community/Qwen3-8B-4bit","downloads":50000,"likes":200,"tags":["mlx","text-generation"],"pipeline_tag":"text-generation"}
+		]`))
+	}))
+	t.Cleanup(llmOnlyHF.Close)
+
+	ttsEmpty, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+		Hub:                "huggingface",
+		Query:              "qwen",
+		Format:             "all",
+		Modality:           "tts",
+		Platform:           "darwin",
+		Arch:               "arm64",
+		HuggingFaceAPIBase: llmOnlyHF.URL,
+	})
+	if err != nil {
+		t.Fatalf("SearchCustomHub modality=tts: %v", err)
+	}
+	if len(ttsEmpty.Results) != 0 {
+		t.Fatalf("expected empty results when no TTS model matches, never LLM fallback; got %+v", ttsEmpty.Results)
+	}
+
+	// 2. VLM, reranker, and video modalities each return their exact matching repositories.
+	mixedHF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"id":"mlx-community/Qwen2.5-VL-7B-Instruct-4bit","downloads":40000,"likes":180,"tags":["mlx"],"pipeline_tag":"image-text-to-text"},
+			{"id":"BAAI/bge-reranker-v2-m3-onnx","downloads":35000,"likes":150,"tags":["onnx","reranker"]},
+			{"id":"Wan-AI/Wan2.1-T2V-1.3B-MLX","downloads":30000,"likes":140,"tags":["mlx"],"pipeline_tag":"text-to-video"},
+			{"id":"mlx-community/Qwen3-8B-4bit","downloads":90000,"likes":300,"tags":["mlx"],"pipeline_tag":"text-generation"}
+		]`))
+	}))
+	t.Cleanup(mixedHF.Close)
+
+	for _, tc := range []struct {
+		modality string
+		wantRepo string
+	}{
+		{modality: "vlm", wantRepo: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"},
+		{modality: "reranker", wantRepo: "BAAI/bge-reranker-v2-m3-onnx"},
+		{modality: "video", wantRepo: "Wan-AI/Wan2.1-T2V-1.3B-MLX"},
+	} {
+		got, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+			Hub:                "huggingface",
+			Format:             "all",
+			Modality:           tc.modality,
+			Platform:           "darwin",
+			Arch:               "arm64",
+			HuggingFaceAPIBase: mixedHF.URL,
+		})
+		if err != nil {
+			t.Fatalf("SearchCustomHub(%s): %v", tc.modality, err)
+		}
+		if len(got.Results) != 1 || got.Results[0].RepoID != tc.wantRepo || got.Results[0].Modality != tc.modality {
+			t.Fatalf("modality=%s: expected [%s], got %+v", tc.modality, tc.wantRepo, got.Results)
+		}
+	}
+}

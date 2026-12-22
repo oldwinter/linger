@@ -1593,6 +1593,9 @@ components:
           type: integer
           format: int64
           minimum: 0
+        active_modality:
+          type: string
+          maxLength: 32
         onnx_resident_bytes:
           type: integer
           format: int64
@@ -1613,6 +1616,8 @@ components:
           items:
             type: string
             maxLength: 128
+        resident_memory_estimated:
+          type: boolean
         yielded_to_modality:
           type: string
           maxLength: 64
@@ -2722,6 +2727,10 @@ components:
         removed:
           type: boolean
         deleted_files:
+          type: boolean
+        cancelled:
+          type: boolean
+        already_installed:
           type: boolean
         models:
           type: array

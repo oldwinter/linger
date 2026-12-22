@@ -887,6 +887,7 @@ func projectLocalMultimodalStatusView(
 			PinnedBytes:           localAiNonNegInt64(rawArbiter, "pinned_bytes"),
 			LoadedLlmBytes:        localAiNonNegInt64(rawArbiter, "loaded_llm_bytes"),
 			ActiveMultimodalBytes: localAiNonNegInt64(rawArbiter, "active_multimodal_bytes"),
+			ActiveModality:        localAiOptString(rawArbiter, "active_modality", 32),
 			OnnxActiveModels:      localAiOptStringSlice(rawArbiter, "onnx_active_models", 16, 128),
 			AudioActiveModels:     localAiOptStringSlice(rawArbiter, "audio_active_models", 16, 128),
 			YieldedToModality:     localAiOptString(rawArbiter, "yielded_to_modality", 64),
@@ -902,6 +903,9 @@ func projectLocalMultimodalStatusView(
 		if _, exists := rawArbiter["audio_resident_bytes"]; exists && rawArbiter["audio_resident_bytes"] != nil {
 			v := localAiNonNegInt64(rawArbiter, "audio_resident_bytes")
 			arb.AudioResidentBytes = &v
+		}
+		if est, ok := rawArbiter["resident_memory_estimated"].(bool); ok {
+			arb.ResidentMemoryEstimated = &est
 		}
 		view.Arbiter = arb
 	}

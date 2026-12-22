@@ -3,7 +3,7 @@ import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option, requiredOption } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
-import { teamHubData } from "./http-client.js";
+import { operationHeaders, teamHubData } from "./http-client.js";
 import { inputIssue, invalidFlag, invalidInput } from "./input-issues.js";
 
 type Json = Record<string, unknown>;
@@ -304,6 +304,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
     },
     async execute(input, { client, operationId }) {
       const response = client.api.PUT("/api/agent/v1/models/accel", {
+        headers: operationHeaders(operationId),
         body: {
           enabled: Boolean(input.enabled),
           ...(operationId ? { operation_id: operationId } : {}),
@@ -455,6 +456,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
       const response = client.api.POST(
         "/api/agent/v1/models/multimodal/install",
         {
+          headers: operationHeaders(operationId),
           body: {
             target_id: String(input.target_id),
             ...(typeof input.target_type === "string"
@@ -531,6 +533,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
       const response = client.api.POST(
         "/api/agent/v1/models/multimodal/remove",
         {
+          headers: operationHeaders(operationId),
           body: {
             target_id: String(input.target_id),
             ...(typeof input.target_type === "string"
@@ -764,6 +767,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
     },
     async execute(input, { client, operationId }) {
       const response = client.api.POST("/api/agent/v1/models/custom/install", {
+        headers: operationHeaders(operationId),
         body: {
           repo_id: String(input.repo_id),
           ...(typeof input.source === "string"
@@ -857,6 +861,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
     },
     async execute(input, { client, operationId }) {
       const response = client.api.POST("/api/agent/v1/models/custom/import", {
+        headers: operationHeaders(operationId),
         body: {
           local_path: String(input.local_path),
           ...(typeof input.category === "string"
@@ -923,6 +928,7 @@ export const modelsP4CommandDefinitions: readonly CommandDefinition[] = [
     },
     async execute(input, { client, operationId }) {
       const response = client.api.POST("/api/agent/v1/models/custom/remove", {
+        headers: operationHeaders(operationId),
         body: {
           model_id: String(input.model_id),
           ...(typeof input.reason === "string" ? { reason: input.reason } : {}),

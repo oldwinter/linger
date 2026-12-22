@@ -95,8 +95,25 @@ function customErrorCopy(error: unknown, t: Translate): string {
         return t(m.errorSymlinkForbidden);
       case "NO_WEIGHT_FILES":
         return t(m.errorNoWeights);
+      case "CUSTOM_MODEL_EXISTS":
+        return t(m.errorModelExists);
+      case "CUSTOM_REGISTRY_FULL":
+      case "CUSTOM_REGISTRY_TOO_LARGE":
+        return t(m.errorRegistryFull);
+      case "JOB_RUNNING":
+        return t(m.errorJobRunning);
+      case "LOCAL_COMPUTER_OFFLINE":
+        return t(m.errorOffline);
+      case "LOCAL_MEDIA_TIMEOUT":
+      case "LOCAL_AI_CONTROL_TIMEOUT":
+      case "LOCAL_AI_CONTROL_EXPIRED":
+        return t(m.errorTimeout);
+      case "NETWORK_UNAVAILABLE":
+        return t(m.errorNetworkUnavailable);
+      case "PROBE_FAILED":
+        return t(m.errorProbeFailed);
       default:
-        return error.message || t(m.errorGeneric);
+        return t(m.errorGeneric);
     }
   }
   return t(m.errorGeneric);
@@ -205,6 +222,7 @@ export function CustomModelsSection({
     useState<LocalCustomModelCategory>("other");
   const [remoteCategoryDirty, setRemoteCategoryDirty] = useState(false);
   const [remoteName, setRemoteName] = useState("");
+  const [remoteNameDirty, setRemoteNameDirty] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] =
     useState<LocalCustomModelProbeResponse | null>(null);
@@ -212,6 +230,25 @@ export function CustomModelsSection({
   const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   const probeSeqRef = useRef(0);
+  const repoIdRef = useRef(repoId);
+  const sourceRef = useRef(source);
+  const remoteCategoryDirtyRef = useRef(remoteCategoryDirty);
+  const remoteNameDirtyRef = useRef(remoteNameDirty);
+  const remoteNameRef = useRef(remoteName);
+
+  repoIdRef.current = repoId;
+  sourceRef.current = source;
+  remoteCategoryDirtyRef.current = remoteCategoryDirty;
+  remoteNameDirtyRef.current = remoteNameDirty;
+  remoteNameRef.current = remoteName;
+
+  function cancelPendingProbe() {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbing(false);
+    setProbeResult(null);
+  }
 
   // Local directory import form state
   const [localPath, setLocalPath] = useState("");
@@ -229,10 +266,14 @@ export function CustomModelsSection({
   } | null>(null);
 
   useEffect(() => {
+    cancelPendingProbe();
+    setRemoteError(null);
+    setRemoteNotice(null);
+    setListFeedback(null);
     return () => {
       probeAbortRef.current?.abort();
     };
-  }, []);
+  }, [computerId, tenantId]);
 
   const customQuery = useQuery({
     ...localCustomModelsQueryOptions(client, tenantId, computerId),
@@ -257,6 +298,7 @@ export function CustomModelsSection({
 
   async function handleProbe() {
     const trimmed = repoId.trim();
+    const reqSource = source;
     if (!trimmed || remoteDisabled) return;
     probeAbortRef.current?.abort();
     const controller = new AbortController();
@@ -271,15 +313,26 @@ export function CustomModelsSection({
         client,
         tenantId,
         computerId,
-        { repo_id: trimmed, source },
+        { repo_id: trimmed, source: reqSource },
         controller.signal,
       );
-      if (seq !== probeSeqRef.current) return;
+      if (
+        controller.signal.aborted ||
+        seq !== probeSeqRef.current ||
+        repoIdRef.current.trim() !== trimmed ||
+        sourceRef.current !== reqSource
+      ) {
+        return;
+      }
       setProbeResult(result);
-      if (!remoteCategoryDirty && result.suggested_category) {
+      if (!remoteCategoryDirtyRef.current && result.suggested_category) {
         setRemoteCategory(result.suggested_category);
       }
-      if (!remoteName.trim() && result.suggested_name) {
+      if (
+        !remoteNameDirtyRef.current &&
+        !remoteNameRef.current.trim() &&
+        result.suggested_name
+      ) {
         setRemoteName(result.suggested_name);
       }
     } catch (error) {
@@ -310,10 +363,12 @@ export function CustomModelsSection({
     },
     onSuccess: async (resp) => {
       const label = resp.model?.name || repoId.trim();
+      cancelPendingProbe();
       setRemoteNotice(t(m.remoteInstallSuccess, { name: label }));
       setRepoId("");
       setRemoteName("");
-      setProbeResult(null);
+      setRemoteNameDirty(false);
+      setRemoteCategory("other");
       setRemoteCategoryDirty(false);
       if (Array.isArray(resp.models)) {
         queryClient.setQueryData(
@@ -393,13 +448,18 @@ export function CustomModelsSection({
           },
         );
       }
+      const feedbackText = cancel
+        ? resp.cancelled === true
+          ? t(m.cancelSuccess, { name: model.name })
+          : resp.already_installed === true
+            ? t(m.cancelAlreadyInstalled, { name: model.name })
+            : t(m.cancelNoActiveDownload, { name: model.name })
+        : model.origin === "local_import"
+          ? t(m.removeSuccessLocal, { name: model.name })
+          : t(m.removeSuccessRemote, { name: model.name });
       setListFeedback({
         tone: "success",
-        text: cancel
-          ? t(m.cancelSuccess, { name: model.name })
-          : model.origin === "local_import"
-            ? t(m.removeSuccessLocal, { name: model.name })
-            : t(m.removeSuccessRemote, { name: model.name }),
+        text: feedbackText,
       });
       await refreshCustomCaches();
     } catch (error) {
@@ -516,8 +576,8 @@ export function CustomModelsSection({
                       disabled={remoteDisabled}
                       maxLength={256}
                       onChange={(e) => {
+                        cancelPendingProbe();
                         setRepoId(e.target.value);
-                        setProbeResult(null);
                         setRemoteError(null);
                       }}
                       placeholder={t(m.remoteRepoPlaceholder)}
@@ -549,9 +609,11 @@ export function CustomModelsSection({
                       aria-label={t(m.remoteSourceLabel)}
                       className="h-8 w-full text-xs"
                       disabled={remoteDisabled}
-                      onValueChange={(next) =>
-                        setSource(next as LocalCustomModelSource)
-                      }
+                      onValueChange={(next) => {
+                        cancelPendingProbe();
+                        setSource(next as LocalCustomModelSource);
+                        setRemoteError(null);
+                      }}
                       value={source}
                     >
                       <SelectItem value="auto">
@@ -598,7 +660,11 @@ export function CustomModelsSection({
                     className="h-8 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     disabled={remoteDisabled}
                     maxLength={128}
-                    onChange={(e) => setRemoteName(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setRemoteName(next);
+                      setRemoteNameDirty(next.trim().length > 0);
+                    }}
                     placeholder={t(m.remoteNamePlaceholder)}
                     type="text"
                     value={remoteName}
@@ -928,6 +994,7 @@ export function CustomModelsSection({
                       <div className="flex shrink-0 items-center gap-1.5">
                         {isDownloading ? (
                           <Button
+                            data-custom-cancel-btn={model.id}
                             disabled={busyModelId !== null}
                             loading={isBusy}
                             onClick={() =>
