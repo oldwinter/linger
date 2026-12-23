@@ -891,6 +891,10 @@ func (s *Store) DrainOutboxFiltered(
 // quarantined/removed so a poison-pill mutation cannot head-of-line block newer writes forever.
 const MaxOutboxAttempts = 5
 
+// ErrStopOutboxDrain signals that delivery was not attempted. Leave this row
+// and all later rows untouched, including their retry budgets.
+var ErrStopOutboxDrain = errors.New("cache: stop outbox drain")
+
 // ErrPermanentOutboxFailure marks an outbox delivery error as non-retryable (for example
 // a corrupt payload or a permanent 4xx rejection) so DrainOutbox skips and removes that item.
 var ErrPermanentOutboxFailure = errors.New("cache: permanent outbox failure")
@@ -914,6 +918,9 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 			return sent, ctx.Err()
 		}
 		if sendErr := sendFn(ctx, item); sendErr != nil {
+			if errors.Is(sendErr, ErrStopOutboxDrain) {
+				return sent, lastErr
+			}
 			exhausted := item.Attempts+1 >= MaxOutboxAttempts
 			if errors.Is(sendErr, ErrPermanentOutboxFailure) || (exhausted && !retainOnExhaustion) {
 				if err := s.AckOutbox(ctx, item.ID); err != nil {
