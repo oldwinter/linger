@@ -520,7 +520,13 @@ export function deriveRoomActionReceipts(
     if (!writeBuckets.has("files")) untouched.push("local_files");
     if (!sentExternalMessage) untouched.push("external_messages");
     if (!ranSystemCommand) untouched.push("system_commands");
-    if (outboundBytes === 0) untouched.push("off_device");
+    if (
+      outboundBytes === 0 &&
+      !matchedTurnNetwork &&
+      !externalAppActions.length
+    ) {
+      untouched.push("off_device");
+    }
 
     receipts.push({
       externalAppActions,

@@ -32,6 +32,7 @@ import type {
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 import { setLanguage } from "@/i18n/language";
+import receiptZh from "@/i18n/locales/lingerx/action-receipt.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { ActionReceiptBar } from "./action-receipt-bar";
@@ -49,6 +50,7 @@ import {
 } from "./action-receipt-preference";
 import { AgentMessageActionReceiptSlot } from "./action-receipt-slot";
 import {
+  clearActionReceiptNetwork,
   purgeMessageActionReceipts,
   upsertMessageActionReceipts,
   type MessageActionReceipt,
@@ -588,6 +590,7 @@ describe("Action receipt network evidence", () => {
   const local = { ...proxy, boundary: "local" };
   const unknown = { ...proxy, boundary: "unknown" };
   const zeroProxy = { ...proxy, sent: 0, received: 512 };
+  const incoming = { ...internet, sent: 0, received: 512 };
 
   function receiptFor(networkEvents: ActivityEvent[], networkObserved = true) {
     return deriveRoomActionReceipts({
@@ -650,6 +653,168 @@ describe("Action receipt network evidence", () => {
     );
     expect(shouldShowActionReceipt(receipt, "always")).toBe(true);
     expect(shouldShowActionReceipt(receipt, "hidden")).toBe(false);
+  });
+
+  it.each(["lan", "internet"])(
+    "distinguishes %s receives from local activity and outbound traffic",
+    (boundary) => {
+      const sample = { ...incoming, boundary };
+      const receipt = receiptFor([sample, { ...sample }, local]);
+      expect(receipt).toMatchObject({
+        outboundBytes: 0,
+        inboundBytes: 512,
+        outboundTargets: ["example.org"],
+      });
+      expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(false);
+      expect(receipt.untouched).not.toContain("off_device");
+      upsertMessageActionReceipts([
+        receipt,
+        receiptFor([local]),
+        receiptFor([]),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      const toggle = screen.getByTestId("action-receipt-toggle");
+      expect(toggle).toHaveAccessibleDescription("Received 512 B");
+      fireEvent.click(toggle);
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("0 B sent · 512 B received");
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).not.toHaveTextContent(
+        /stayed on this device|off-device uploads/,
+      );
+    },
+  );
+
+  it("keeps receives separate from unresolved traffic in both languages", async () => {
+    const receipt = receiptFor([
+      { ...incoming, estimated: true },
+      zeroProxy,
+      unknown,
+    ]);
+    expect(receipt.outboundBytes).toBeNull();
+    expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(false);
+    upsertMessageActionReceipts([receipt, receiptFor([local]), receiptFor([])]);
+    render(<ActionReceiptBar messageId="reply" />);
+    const toggle = screen.getByTestId("action-receipt-toggle");
+    expect(toggle).toHaveAccessibleDescription(
+      "Received 512 B (est.) · Route unknown",
+    );
+    fireEvent.click(toggle);
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("Hosts: example.org");
+    expect(details).toHaveTextContent("Another destination is unknown");
+    expect(details).not.toHaveTextContent(
+      /Only the local proxy|proxy.invalid|0 B sent/,
+    );
+    await act(() => setLanguage("zh-CN"));
+    const label = receiptZh.receiptNetwork.received.replace(
+      "{traffic}",
+      "512 B",
+    );
+    expect(toggle).toHaveTextContent(label);
+    expect(details).toHaveTextContent(label);
+    expect(details).toHaveTextContent(receiptZh.receiptNetwork.proxyObserved);
+    expect(details).toHaveTextContent(
+      receiptZh.receiptNetwork.hosts.replace("{hosts}", "example.org"),
+    );
+  });
+
+  it.each([internet, unknown])(
+    "does not call a zero-send proxy the only route alongside $boundary",
+    (other) => {
+      upsertMessageActionReceipts([
+        receiptFor([other, zeroProxy]),
+        receiptFor([zeroProxy]),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent(/local proxy/i);
+      expect(details).toHaveTextContent(/destination is unknown/i);
+      expect(details).not.toHaveTextContent(
+        /Only the local proxy|512 B|proxy.invalid/,
+      );
+      if (other === internet)
+        expect(details).toHaveTextContent("1.0 KB sent · 0 B received");
+      else expect(details).toHaveTextContent("Another destination is unknown");
+    },
+  );
+
+  it("retains an observed local zero through empty snapshots only within its turn", () => {
+    upsertMessageActionReceipts([
+      receiptFor([local]),
+      receiptFor([]),
+      receiptFor([], false),
+    ]);
+    render(<ActionReceiptBar messageId="reply" />);
+    const toggle = screen.getByTestId("action-receipt-toggle");
+    fireEvent.click(toggle);
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("0 B (stayed on this device)");
+    expect(details).toHaveTextContent("off-device uploads");
+    for (const scope of [{ roomId: "other" }, { runId: "other" }]) {
+      act(() =>
+        upsertMessageActionReceipts([
+          receiptFor([local]),
+          { ...receiptFor([]), ...scope },
+        ]),
+      );
+      expect(toggle).toHaveTextContent("Outbound traffic unavailable");
+    }
+    act(() =>
+      upsertMessageActionReceipts([
+        receiptFor([local]),
+        receiptFor([unknown]),
+        receiptFor([]),
+      ]),
+    );
+    expect(toggle).toHaveTextContent("Destination unknown");
+    expect(details).not.toHaveTextContent("stayed on this device");
+  });
+
+  it("does not label a receive-only peer as an upload destination after partial expiry", () => {
+    const send = { ...internet, target: "upload.invalid" };
+    upsertMessageActionReceipts([
+      receiptFor([incoming, send]),
+      receiptFor([send]),
+    ]);
+    render(<ActionReceiptBar messageId="reply" />);
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("1.0 KB sent · 512 B received");
+    expect(details).toHaveTextContent("Hosts: example.org, upload.invalid");
+  });
+
+  it("clears expired receives and local zeros without hiding a connector write", () => {
+    const connector = {
+      ...receiptFor([incoming]),
+      externalAppActions: makeOffDeviceReceipt("reply").externalAppActions,
+    };
+    expect(shouldShowActionReceipt(connector, "egress_only")).toBe(true);
+    upsertMessageActionReceipts([
+      connector,
+      { ...receiptFor([local]), messageId: "local" },
+      { ...receiptFor([]), externalAppActions: connector.externalAppActions },
+      { ...receiptFor([]), messageId: "local" },
+    ]);
+    render(
+      <>
+        <ActionReceiptBar messageId="reply" />
+        <ActionReceiptBar messageId="local" />
+      </>,
+    );
+    const [remoteToggle, localToggle] = screen.getAllByTestId(
+      "action-receipt-toggle",
+    );
+    expect(remoteToggle).toHaveTextContent("Received 512 B");
+    expect(localToggle).toHaveTextContent("Outbound 0 B");
+    act(() => clearActionReceiptNetwork());
+    expect(remoteToggle).toHaveTextContent("Outbound traffic unavailable");
+    expect(localToggle).toHaveTextContent("Outbound traffic unavailable");
+    act(() => writeActionReceiptVisibility("egress_only"));
+    expect(screen.getByTestId("action-receipt-toggle")).toHaveTextContent(
+      "Gmail",
+    );
   });
 
   it("keeps missing measurements unknown and connector writes independent", () => {

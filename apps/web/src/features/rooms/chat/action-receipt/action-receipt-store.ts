@@ -184,7 +184,9 @@ export function upsertMessageActionReceipts(
       existing &&
       existing.roomId === incoming.roomId &&
       existing.runId === incoming.runId &&
-      (existing.proxy || existing.unknownDestination || existing.outboundBytes)
+      (existing.proxy ||
+        existing.unknownDestination ||
+        existing.outboundBytes !== null)
     ) {
       // Completed-turn snapshots overlap. Keep the largest observed totals
       // independently as older samples fall out, never add polls together.
@@ -194,12 +196,29 @@ export function upsertMessageActionReceipts(
       );
       const previousProxy = existing.proxy;
       const nextProxy = incoming.proxy;
+      const unknownDestination =
+        existing.unknownDestination || incoming.unknownDestination;
+      // A known zero survives an empty window, but not an unresolved route.
+      const uncertain = previousProxy || nextProxy || unknownDestination;
+      const outboundBytes = sent === 0 && uncertain ? null : sent;
+      const untouched: ActionReceiptUntouchedKind[] = incoming.untouched.filter(
+        (item) => item !== "off_device",
+      );
+      if (
+        outboundBytes === 0 &&
+        !incoming.externalAppActions.length &&
+        existing.untouched.includes("off_device") &&
+        (incoming.outboundBytes === null ||
+          incoming.untouched.includes("off_device"))
+      ) {
+        untouched.push("off_device");
+      }
       merged = {
         ...incoming,
-        outboundBytes: sent || null,
+        outboundBytes,
         inboundBytes:
           Math.max(existing.inboundBytes ?? 0, incoming.inboundBytes ?? 0) ||
-          (sent ? 0 : null),
+          (outboundBytes === null ? null : 0),
         outboundEstimated:
           existing.outboundEstimated || incoming.outboundEstimated,
         outboundTargets: [
@@ -208,8 +227,7 @@ export function upsertMessageActionReceipts(
             ...incoming.outboundTargets,
           ]),
         ].slice(0, MAX_OUTBOUND_TARGETS),
-        unknownDestination:
-          existing.unknownDestination || incoming.unknownDestination,
+        unknownDestination,
         proxy:
           previousProxy && nextProxy
             ? {
@@ -217,7 +235,7 @@ export function upsertMessageActionReceipts(
                 estimated: previousProxy.estimated || nextProxy.estimated,
               }
             : (previousProxy ?? nextProxy),
-        untouched: incoming.untouched.filter((item) => item !== "off_device"),
+        untouched,
       };
     }
 
