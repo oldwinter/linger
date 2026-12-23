@@ -132,6 +132,14 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 	d.resetDefaultsMu.Lock()
 	defer d.resetDefaultsMu.Unlock()
 
+	// Fence and drain crash auto-restart for the whole reset (oMLX tuning
+	// restart and the final reload) so no automatic load can race either.
+	releaseFence, fenceErr := fenceCrashAutoRestartsForTuning(d.localModels, "reset_to_defaults")
+	if fenceErr != nil {
+		return resp, fenceErr
+	}
+	defer releaseFence()
+
 	addRestored := func(key string) {
 		if key != "" && !slices.Contains(resp.RestoredKeys, key) {
 			resp.RestoredKeys = append(resp.RestoredKeys, key)

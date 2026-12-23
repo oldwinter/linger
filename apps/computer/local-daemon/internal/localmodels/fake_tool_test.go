@@ -26,6 +26,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("LOCALMODELS_FAKE_TOOL") == "1" {
 		os.Exit(runFakeTool(os.Args[1:]))
 	}
+	if os.Getenv("LINGER_FAKE_OMLX_SERVER") == "1" {
+		os.Exit(runFakeOMLXServer(os.Args[1:]))
+	}
 	os.Exit(m.Run())
 }
 

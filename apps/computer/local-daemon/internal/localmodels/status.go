@@ -514,7 +514,9 @@ func sanitizeModel(model *wire.LocalModel) {
 		if !slices.Contains(errorCodes, model.Error.Code) {
 			model.Error.Code = "UNKNOWN_ERROR"
 			model.Error.Cause, model.Error.Path = "", ""
-		} else if model.Error.Cause != "" && !slices.Contains(errorCauses, model.Error.Cause) {
+		} else if model.Error.Cause != "" && !slices.Contains(errorCauses, model.Error.Cause) && model.Error.Cause != internalTransientCrashCause {
+			// internalTransientCrashCause is a parser-internal typed signal
+			// stripped by Library.read before commit; never wire-visible.
 			model.Error.Cause, model.Error.Path = "", ""
 		}
 		if model.Error.Pool != "" {

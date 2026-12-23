@@ -85,6 +85,20 @@ type modelErrorRecorder interface {
 	RecordModelError(modelID, engine string)
 }
 
+// crashAutoRestartFencer fences and drains local-model crash auto-restart
+// around external oMLX process restarts (runtime tuning, auto-rollback,
+// reset-to-defaults) so no automatic load races the restart.
+type crashAutoRestartFencer interface {
+	FenceCrashAutoRestartsForTuning(reason string) (func(), error)
+}
+
+func fenceCrashAutoRestartsForTuning(library any, reason string) (func(), error) {
+	if fencer, ok := library.(crashAutoRestartFencer); ok {
+		return fencer.FenceCrashAutoRestartsForTuning(reason)
+	}
+	return func() {}, nil
+}
+
 // LocalModelsIdleUnloadTTLProvider exposes the Library's live IdleUnloadTTL getter.
 func (d *Daemon) LocalModelsIdleUnloadTTLProvider() func() time.Duration {
 	if d == nil {
@@ -845,6 +859,11 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 		if err != nil || n < 1 {
 			return fmt.Errorf("invalid omlx max_concurrent_requests %q", value)
 		}
+		releaseFence, fenceErr := fenceCrashAutoRestartsForTuning(d.localModels, "runtime_restart_tuning")
+		if fenceErr != nil {
+			return fenceErr
+		}
+		defer releaseFence()
 		return tunable.OMLXBackend().ApplyRuntimeRestartTuning(ctx, d.downloadSourceEnv, healthlm.OMLXRestartTuningPatch{
 			MaxConcurrentRequests: &n,
 		}, healthlm.OMLXRestartTuningOptions{})
@@ -857,6 +876,11 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 		if err != nil || gb < 1 {
 			return fmt.Errorf("invalid omlx memory_guard_gb %q", value)
 		}
+		releaseFence, fenceErr := fenceCrashAutoRestartsForTuning(d.localModels, "runtime_restart_tuning")
+		if fenceErr != nil {
+			return fenceErr
+		}
+		defer releaseFence()
 		return tunable.OMLXBackend().ApplyRuntimeRestartTuning(ctx, d.downloadSourceEnv, healthlm.OMLXRestartTuningPatch{
 			MemoryGuardGB: &gb,
 		}, healthlm.OMLXRestartTuningOptions{})

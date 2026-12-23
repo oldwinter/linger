@@ -313,6 +313,19 @@ type Library struct {
 	launchCancel    context.CancelFunc
 	activePreLaunch int
 	preLaunchZero   chan struct{}
+	// crashRestart coordinates bounded crash auto-restart with epoch fencing
+	// and circuit breaking for previously loaded local models. Guarded by mu.
+	crashRestart *crashAutoRestartManager
+	// loadReservations serializes manual/ensure/automatic loads per model
+	// from admission through settled completion. Guarded by mu.
+	loadReservations      map[string]*loadReservation
+	nextLoadReservationID uint64
+	// crashFailureKinds holds producer-typed failure classifications by
+	// model, and carriedRows marks rows preserved from cache after a
+	// backend read failure (stale: excluded from promotion/stability).
+	// Both guarded by mu.
+	crashFailureKinds map[string]crashFailureKind
+	carriedRows       map[string]bool
 }
 
 type cachedHealthEndpoint struct {
@@ -326,7 +339,10 @@ type modelActivity struct {
 }
 
 type job struct {
-	action Action
+	action       Action
+	autoRestart  bool
+	ensureOrigin bool
+	autoHandle   *crashAutoRestartJobHandle
 }
 
 // New returns a Library. Close stops its supervision; jobs keep running.
@@ -392,6 +408,18 @@ func New(options Options) *Library {
 		bgRefreshDelay:        250 * time.Millisecond,
 		launchCtx:             launchCtx,
 		launchCancel:          launchCancel,
+		crashRestart:          newCrashAutoRestartManager(),
+		loadReservations:      make(map[string]*loadReservation),
+		crashFailureKinds:     make(map[string]crashFailureKind),
+		carriedRows:           make(map[string]bool),
+	}
+	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
+	// fence and drain crash auto-restart through this Library for the
+	// whole restart, regardless of which daemon caller drives them.
+	for _, backend := range library.backends {
+		if omlxBackend, ok := backend.(*OMLXBackend); ok {
+			omlxBackend.setRestartFenceHook(library.FenceCrashAutoRestartsForTuning)
+		}
 	}
 	probeCacheDir := options.ProbeCacheDirectory
 	if probeCacheDir == "" && options.JobDirectory != "" {
@@ -572,11 +600,13 @@ func (l *Library) Close() {
 	l.cancelAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
 	clear(l.pendingEngineUpgrades)
+	closeCrashLogs := l.crashAutoRestartCancelAllLocked("close")
 	if l.launchCancel != nil {
 		l.launchCancel()
 		l.launchCancel = nil
 	}
 	l.mu.Unlock()
+	emitCrashLogEntries(closeCrashLogs)
 	l.wg.Wait()
 	if len(l.backends) > 0 {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), OMLXDefaultGracefulShutdownTimeout)
@@ -699,6 +729,7 @@ func (l *Library) beginStopAll() func() {
 	l.mu.Lock()
 	l.cancelStartupRestoreLocked()
 	clear(l.pendingEngineUpgrades)
+	stopCrashLogs := l.crashAutoRestartCancelAllLocked("stop_all")
 	l.stoppingCount++
 	l.stopGen++
 	if l.launchCancel != nil {
@@ -709,6 +740,7 @@ func (l *Library) beginStopAll() func() {
 		l.launchCtx, l.launchCancel = context.WithCancel(l.ctx)
 	}
 	l.mu.Unlock()
+	emitCrashLogEntries(stopCrashLogs)
 
 	var once sync.Once
 	return func() {
@@ -1508,10 +1540,11 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	}
 	startStopGen := l.stopGen
 	startedJobs := l.jobsAtReadStartLocked()
+	readCrashGen := l.crashRestartGenerationLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true)
 }
 
 // refreshForKitSwap runs a single live `library status` against candidate
@@ -1541,6 +1574,7 @@ func (l *Library) refreshForKitSwap(
 	}
 	l.mu.Lock()
 	startedJobs := l.jobsAtReadStartLocked()
+	readCrashGen := l.crashRestartGenerationLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
@@ -1566,7 +1600,8 @@ func (l *Library) refreshForKitSwap(
 	}
 	populateHostModelsDir(&snapshot, newTool)
 	l.restoreCauses(&snapshot)
-	snapshot, parsedSpecs = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs)
+	baseTransientIDs := extractProducerTransientSignals(&snapshot)
+	snapshot, parsedSpecs, _ = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs, baseTransientIDs)
 	if prevAvailable && prevModelCount > 0 && len(snapshot.Models) == 0 {
 		return fmt.Errorf("post-swap library refresh returned 0 models (previously %d)", prevModelCount)
 	}
@@ -1574,7 +1609,7 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs)
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1587,6 +1622,13 @@ func (l *Library) refreshForKitSwap(
 	return nil
 }
 
+func (l *Library) crashRestartGenerationLocked() uint64 {
+	if l.crashRestart == nil {
+		return 0
+	}
+	return l.crashRestart.generation
+}
+
 func (l *Library) finishRefreshLocked(
 	ctx context.Context,
 	tool *Tool,
@@ -1595,6 +1637,8 @@ func (l *Library) finishRefreshLocked(
 	startStopGen uint64,
 	readAfterSettle bool,
 	startedJobs map[string]*job,
+	readCrashGen uint64,
+	hasReadCrashGen bool,
 ) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
@@ -1733,6 +1777,7 @@ func (l *Library) finishRefreshLocked(
 		l.catalogChanged()
 	}
 	l.reconcile(committed)
+	l.observeCrashAutoRestartSnapshotGen(committed, readCrashGen, hasReadCrashGen)
 	return committed
 }
 
@@ -1827,6 +1872,30 @@ func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
 func (l *Library) UnloadAllLoaded(ctx context.Context) {
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
+	// Invalidate every pending/in-flight automatic restart BEFORE any
+	// loaded-only filtering or early return: a crashed (failed) model with
+	// a pending timer is invisible to loaded-only selection, and switching
+	// to subscription must never let its timer reload it afterwards.
+	{
+		var unloadAllLogs []crashLogEntry
+		var settleChans []chan struct{}
+		l.mu.Lock()
+		if l.crashRestart != nil {
+			// Unconditional generation bump at bulk-suppression entry so a
+			// read that started before this call is always fenced, even
+			// when no model has a tracked crash entry yet.
+			l.crashRestart.generation++
+			for id, st := range l.crashRestart.models {
+				if st.pending != nil || st.desiredLoaded {
+					settleChans = append(settleChans, l.crashSettleChansLocked(id)...)
+					unloadAllLogs = append(unloadAllLogs, l.crashAutoRestartDisarmModelLocked(id, "unload_all")...)
+				}
+			}
+		}
+		l.mu.Unlock()
+		emitCrashLogEntries(unloadAllLogs)
+		waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+	}
 	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
 		return
 	}
@@ -1852,18 +1921,30 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			l.mu.Unlock()
 			return
 		}
+		unloadAllLogs := l.crashAutoRestartDisarmModelLocked(modelID, "unload_all")
 		ensure := l.ensures[modelID]
 		if ensure == nil {
 			ensure = &ensureLoad{turn: make(chan struct{}, 1)}
 			l.ensures[modelID] = ensure
 		}
 		l.mu.Unlock()
+		emitCrashLogEntries(unloadAllLogs)
 
+		turnTimer := time.NewTimer(crashTeardownSettleTimeout)
 		select {
 		case ensure.turn <- struct{}{}:
+			turnTimer.Stop()
+		case <-turnTimer.C:
+			// Automatic load did not settle after cancellation/kill; its
+			// intent is already disarmed and the fence path reconciles any
+			// stale backend side effect. Do not block teardown forever.
+			slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
+			continue
 		case <-ctx.Done():
+			turnTimer.Stop()
 			return
 		case <-l.ctx.Done():
+			turnTimer.Stop()
 			return
 		}
 		l.mu.Lock()
@@ -2048,8 +2129,21 @@ func (l *Library) syncLocalPiProfile(stateDir string, specs []DirectPiModelSpec)
 // before or if a trailing Python status read fails, and invokes onModelUnloaded
 // so parked Pi residents and stale provider routing are cleared synchronously.
 func (l *Library) finalizeUnloadedModels(unloadedIDs map[string]struct{}) {
+	l.finalizeUnloadedModelsWithDisarm(unloadedIDs, true)
+}
+
+func (l *Library) finalizeUnloadedModelsWithDisarm(unloadedIDs map[string]struct{}, disarmCrashRestart bool) {
 	if len(unloadedIDs) == 0 {
 		return
+	}
+	if disarmCrashRestart {
+		var logs []crashLogEntry
+		l.mu.Lock()
+		for id := range unloadedIDs {
+			logs = append(logs, l.crashAutoRestartDisarmModelLocked(id, "unload")...)
+		}
+		l.mu.Unlock()
+		emitCrashLogEntries(logs)
 	}
 	l.markModelsUnloaded(unloadedIDs)
 	if stateDir := l.effectiveStateDir(); stateDir != "" {
@@ -2175,7 +2269,9 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 			}
 		}
 	}
-	return l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs)
+	baseTransientIDs := extractProducerTransientSignals(&baseSnapshot)
+	mergedSnap, mergedSpecs, _ := l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs, baseTransientIDs)
+	return mergedSnap, mergedSpecs
 }
 
 func (l *Library) mergeConfiguredBackends(
@@ -2183,22 +2279,106 @@ func (l *Library) mergeConfiguredBackends(
 	now time.Time,
 	baseSnapshot wire.LocalModelsSnapshot,
 	baseSpecs []DirectPiModelSpec,
-) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
+	baseTransientIDs map[string]bool,
+) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool) {
+	transientIDs := make(map[string]bool)
+	for id := range baseTransientIDs {
+		transientIDs[id] = true
+	}
 	if len(l.backends) == 0 {
-		return baseSnapshot, baseSpecs
+		l.recordProducerSignals(baseSnapshot, transientIDs, nil)
+		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
+	var failedBackends []LocalModelBackend
 	for _, backend := range l.backends {
 		snap, specs, err := backend.Snapshot(ctx, now)
 		if err != nil {
 			slog.Warn("local_models.backend_snapshot_failed", "backend", backend.Name(), "error", err)
+			failedBackends = append(failedBackends, backend)
 			continue
+		}
+		if tc, ok := backend.(interface{ TransientCrashModelIDs() []string }); ok {
+			for _, id := range tc.TransientCrashModelIDs() {
+				transientIDs[id] = true
+			}
 		}
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
 	}
-	return mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
+	merged, specs := mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
+	// Preserve desired rows of backends whose read failed in this pass when
+	// a peer (or the base) still produced an available snapshot: dropping
+	// them would make the observer disarm their crash recovery merely
+	// because one backend read blipped. Preserved rows are CARRIED (stale):
+	// freshness metadata excludes them from promotion/stability/reset.
+	var preservedIDs []string
+	if merged.Available && len(failedBackends) > 0 {
+		if prev := l.Snapshot(); prev != nil {
+			present := make(map[string]struct{}, len(merged.Models))
+			for _, row := range merged.Models {
+				present[row.ID] = struct{}{}
+			}
+			for _, backend := range failedBackends {
+				handler, ok := backend.(interface{ HandlesModel(wire.LocalModel) bool })
+				if !ok {
+					continue
+				}
+				for _, row := range prev.Models {
+					if _, exists := present[row.ID]; exists {
+						continue
+					}
+					if handler.HandlesModel(row) {
+						merged.Models = append(merged.Models, row)
+						present[row.ID] = struct{}{}
+						preservedIDs = append(preservedIDs, row.ID)
+					}
+				}
+			}
+		}
+	}
+	l.recordProducerSignals(merged, transientIDs, preservedIDs)
+	return merged, specs, transientIDs
+}
+
+// recordProducerSignals updates per-model typed failure kinds and carried
+// (stale-preserved) row freshness from a merged snapshot. Fresh rows come
+// from the base snapshot or a successful backend snapshot this pass;
+// preserved rows (previous snapshot carried forward after a backend read
+// failure) are marked carried until a fresh successful read.
+func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDs []string) {
+	preserved := make(map[string]bool, len(preservedIDs))
+	for _, id := range preservedIDs {
+		preserved[id] = true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.crashFailureKinds == nil {
+		l.crashFailureKinds = make(map[string]crashFailureKind)
+	}
+	if l.carriedRows == nil {
+		l.carriedRows = make(map[string]bool)
+	}
+	for _, row := range merged.Models {
+		if preserved[row.ID] {
+			l.carriedRows[row.ID] = true
+		} else {
+			delete(l.carriedRows, row.ID)
+		}
+		if row.State == "failed" {
+			kind := crashFailureKindForError(row.Error)
+			if kind != crashKindPermanent && transientIDs[row.ID] {
+				// Explicit producer exit/liveness signal (managed-exit
+				// crash snapshot, a backend's TransientCrashModelIDs, or
+				// the legacy parser's typed TRANSIENT_CRASH cause).
+				kind = crashKindTransientCrash
+			}
+			l.crashFailureKinds[row.ID] = kind
+		} else {
+			delete(l.crashFailureKinds, row.ID)
+		}
+	}
 }
 
 // populateHostModelsDir derives <base_dir>/models for older localmodels kits
@@ -2356,9 +2536,18 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 // outcome reaches the owner through the snapshots published once the tool
 // decides.
 func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (refusal *wire.LocalModelActionRefusal, answered bool) {
+	return l.actWithOrigin(ctx, action, deadline, false)
+}
+
+// actWithOrigin is Act with explicit load origin. EnsureLoaded JIT loads
+// pass ensureOrigin=true: they fence/reserve like manual loads (so they can
+// never overlap an automatic restart) but a settled success does not reset
+// the crash circuit breaker; only an explicit manual success (or verified
+// stability) does.
+func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline time.Time, ensureOrigin bool) (refusal *wire.LocalModelActionRefusal, answered bool) {
 	if action.Name == ActionLoad {
 		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-			return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+			return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
 		}
 		l.mu.Lock()
 		known := l.current != nil
@@ -2366,17 +2555,43 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		if !known && l.hasLoadableBackend() {
 			l.Refresh(ctx)
 			if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-				return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+				return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
 			}
 		}
 	}
 	if action.Name == ActionUnload {
 		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline)
+			l.mu.Lock()
+			disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_unload")
+			l.mu.Unlock()
+			emitCrashLogEntries(disarmLogs)
+			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
 		}
 	}
 	tool := l.currentTool()
 	if tool == nil || !tool.installed() {
+		// Backend-only libraries have no legacy tool: Cancel/Remove/Unload
+		// must still disarm pending automatic restarts before returning.
+		if action.Name == ActionCancel || action.Name == ActionUnload || action.Name == ActionRemove {
+			reason := "explicit_unload"
+			if action.Name == ActionCancel {
+				reason = "explicit_cancel"
+			} else if action.Name == ActionRemove {
+				reason = "explicit_remove"
+			}
+			l.mu.Lock()
+			disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, reason)
+			l.mu.Unlock()
+			emitCrashLogEntries(disarmLogs)
+			if action.Name != ActionCancel {
+				if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
+					return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
+				}
+			} else {
+				waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+				return nil, true
+			}
+		}
 		if action.Name == ActionRefresh {
 			snapshot := l.Refresh(ctx)
 			if len(l.backends) > 0 {
@@ -2418,23 +2633,37 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		return l.startJob(ctx, action, deadline)
 	case ActionLoad:
 		defer l.beginUserPrefetchPreemption()()
+		if ensureOrigin {
+			return l.startLoadWithOptions(ctx, action, deadline, startLoadOptions{ensureOrigin: true})
+		}
 		return l.startLoad(ctx, action, deadline, false)
 	case ActionUpgradeEngine:
 		defer l.beginUserPrefetchPreemption()()
+		l.SuppressCrashAutoRestart(action.Model, "engine_upgrade")
 		return l.startEngineUpgrade(ctx, action, deadline)
 	case ActionCancel:
 		defer l.beginUserPrefetchPreemption()()
+		l.mu.Lock()
+		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_cancel")
+		l.mu.Unlock()
+		emitCrashLogEntries(disarmLogs)
 		if l.cancelDeferredEngineUpgrade(action.Model) {
 			return nil, true
 		}
-		return l.runAction(ctx, action, deadline)
+		return l.runAction(ctx, action, deadline, settleChans)
 	case ActionUnload, ActionRemove:
 		defer l.beginUserPrefetchPreemption()()
+		reason := "explicit_unload"
+		if action.Name == ActionRemove {
+			reason = "explicit_remove"
+		}
 		l.mu.Lock()
 		delete(l.pendingEngineUpgrades, action.Model)
 		delete(l.engineUpgradeNotices, action.Model)
+		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, reason)
 		l.mu.Unlock()
-		return l.runAction(ctx, action, deadline)
+		emitCrashLogEntries(disarmLogs)
+		return l.runAction(ctx, action, deadline, settleChans)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
 }
@@ -2473,7 +2702,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 }
 
 // runAction answers unload, remove and cancel once the tool finishes.
-func (l *Library) runAction(ctx context.Context, action Action, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
+func (l *Library) runAction(ctx context.Context, action Action, deadline time.Time, settleChans []chan struct{}) (*wire.LocalModelActionRefusal, bool) {
 	if !l.track(1) {
 		refusal := closedRefusal
 		return &refusal, true
@@ -2481,6 +2710,14 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		// Serialize teardown against an automatic load it just invalidated:
+		// wait (bounded) for the cancelled/killed attempt and its supervised
+		// child to settle before running the unload/remove tool, so nothing
+		// can write "loaded" after this action is acknowledged. Manual jobs
+		// are not in settleChans and keep their survival semantics.
+		if len(settleChans) > 0 {
+			waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+		}
 		cancelledProbe := false
 		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
 		releaseUnload := func() {}
@@ -2573,35 +2810,341 @@ func (l *Library) runBackendLoadAction(
 	engine string,
 	deadline time.Time,
 ) (*wire.LocalModelActionRefusal, bool) {
+	return l.runBackendLoadActionWithOptions(ctx, modelID, backend, engine, deadline, backendLoadOptions{})
+}
+
+// unloadBackendModelForGeneration POSTs an unload bound to the original
+// load's generation/exited when the backend supports it; otherwise it
+// falls back to the plain unload.
+func unloadBackendModelForGeneration(ctx context.Context, backend LoadableBackend, unloadable IdleUnloadableBackend, modelID string, expectGen uint64, expectExited chan struct{}) error {
+	if bound, ok := backend.(interface {
+		UnloadModelForGeneration(ctx context.Context, modelID string, expectGen uint64, expectExited chan struct{}) error
+	}); ok && expectGen != 0 {
+		return bound.UnloadModelForGeneration(ctx, modelID, expectGen, expectExited)
+	}
+	return unloadable.UnloadModel(ctx, modelID)
+}
+
+// drainFencedBackendLoad reconciles a fenced automatic backend load whose
+// worker returned after invalidation. A backend async load (HTTP 202) may
+// still be running server-side: poll snapshot state under an independent
+// bounded context until the load reaches a terminal state, corrective-
+// unload if it landed loaded, and confirm idle. Corrective cleanup is
+// bound strictly to the owning reservation: if a newer owner holds the
+// model, this stale worker must never unload it.
+func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}) {
+	unloadable, ok := backend.(IdleUnloadableBackend)
+	if !ok {
+		return
+	}
+	// oMLX corrective cleanup requires an actual admitted operation
+	// captured at admission; with none (gen == 0 on a generation-aware
+	// backend) there is nothing to reconcile — release cleanly with
+	// zero unload cleanup instead of falling through to plain unload.
+	if expectGen == 0 {
+		if _, genAware := backend.(interface {
+			ProcessGenerationAndExited() (uint64, chan struct{})
+		}); genAware {
+			return
+		}
+	}
+	owns := func() bool {
+		if ownReservation == nil {
+			return true
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
+	}
+	// Corrective cleanup stays bound to the ORIGINAL load's immutable
+	// (generation, exited) captured at admission and carried in by the
+	// caller — never resolved or recaptured here, so a replacement
+	// generation's async operation overwriting backend records can never
+	// rebind this drain. A zero expectGen (non-202 synchronous loads)
+	// disables generation fencing for this drain.
+	genStale := func() bool {
+		if expectGen == 0 {
+			return false
+		}
+		genBackend, ok := backend.(interface {
+			ProcessGenerationAndExited() (uint64, chan struct{})
+		})
+		if !ok {
+			return false
+		}
+		genNow, _ := genBackend.ProcessGenerationAndExited()
+		return genNow != expectGen
+	}
+	// Accepted async (HTTP 202) operations are owned by the backend until
+	// confirmed terminal settlement; a queued loaded:false snapshot is not
+	// settlement. Wait for the ORIGINAL operation's done channel (carried
+	// from admission) first and reject a stale generation before any
+	// model-ID lookup, so a replacement operation can never rebind this
+	// drain to its own settlement. Backends without a carried done fall
+	// back to the model-ID settler lookup.
+	waitOwnership := func() bool {
+		if expectGen != 0 && genStale() {
+			return false
+		}
+		if expectDone != nil {
+			for {
+				if !owns() || genStale() {
+					return false
+				}
+				select {
+				case <-expectDone:
+					return true
+				case <-expectExited:
+					return false
+				case <-l.ctx.Done():
+					return true
+				case <-time.After(crashBackendDrainTimeout):
+					// Renew ownership checks; a timeout alone is
+					// never treated as settlement.
+				}
+			}
+		}
+		if settler, ok := backend.(interface {
+			WaitModelLoadSettled(ctx context.Context, modelID string) error
+		}); ok {
+			// Ownership is retained by the backend across polling timeouts:
+			// keep waiting (fresh bounded contexts) until actual settlement,
+			// ownership loss, or library shutdown. A settlement timeout is
+			// never treated as settled.
+			for {
+				if !owns() || l.ctx.Err() != nil {
+					break
+				}
+				settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
+				err := settler.WaitModelLoadSettled(settleCtx, modelID)
+				settleCancel()
+				if err == nil {
+					break
+				}
+			}
+		}
+		return true
+	}
+	if !waitOwnership() {
+		return
+	}
+	refreshRow := func() (*wire.LocalModel, bool) {
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		l.Refresh(refreshCtx)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.rowByIDLocked(modelID), l.carriedRows[modelID]
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	// Ownership is renewed across bounded waits: this loop exits only on
+	// a fresh terminal row, confirmed process exit, ownership loss, or
+	// library shutdown — never merely because one poll window elapsed
+	// while the row is missing and the original process stays alive.
+	for {
+		if !owns() || genStale() {
+			return
+		}
+		if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
+			// Original child confirmed exited: queued work can never
+			// commit on it, so settlement is confirmed by exit.
+			return
+		}
+		if l.ctx.Err() != nil {
+			// Library closing: best-effort single corrective unload if the
+			// last known row is loaded, then stop draining.
+			l.mu.Lock()
+			row := l.rowByIDLocked(modelID)
+			l.mu.Unlock()
+			if row != nil && row.State == "loaded" && owns() {
+				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
+				correctCancel()
+			}
+			return
+		}
+		row, carried := refreshRow()
+		if row != nil {
+			switch row.State {
+			case "loading":
+				// Server-side async load still in flight: wait for terminal.
+			case "loaded":
+				if !owns() || genStale() {
+					return
+				}
+				if expectExited != nil {
+					select {
+					case <-expectExited:
+						return
+					default:
+					}
+				}
+				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
+				correctCancel()
+				// Loop to confirm a FRESH idle row (carried loaded rows
+				// never confirm settlement).
+			case "idle", "failed", "absent":
+				if !carried {
+					// Fresh terminal row: load settled without landing
+					// (or failed server-side). Nothing remains.
+					return
+				}
+				// Carried rows are stale: keep polling for a fresh read.
+			default:
+				// downloading etc.: not terminal settlement yet.
+			}
+		}
+		// nil/missing row is NEVER settlement: keep ownership and poll.
+		if expectExited != nil {
+			select {
+			case <-expectExited:
+				// Original child exited: corrective cleanup for it ends
+				// now — never POST against a replacement process.
+				return
+			case <-ticker.C:
+			}
+		} else {
+			<-ticker.C
+		}
+	}
+}
+
+func (l *Library) runBackendLoadActionWithOptions(
+	ctx context.Context,
+	modelID string,
+	backend LoadableBackend,
+	engine string,
+	deadline time.Time,
+	opts backendLoadOptions,
+) (*wire.LocalModelActionRefusal, bool) {
+	// Manual/ensure admission reserves the model synchronously (and fences
+	// any pending automatic restart) so a refresh observing the old failed
+	// row can never schedule an overlapping automatic load while this
+	// backend call is in flight.
+	var reservation *loadReservation
+	reservationWait := false
+	if !opts.autoRestart {
+		l.mu.Lock()
+		logs := l.crashAutoRestartOnManualLoadStartLocked(modelID)
+		if res, ok := l.tryAcquireLoadReservationLocked(modelID, "manual"); ok {
+			reservation = res
+		} else {
+			reservationWait = true
+		}
+		l.mu.Unlock()
+		emitCrashLogEntries(logs)
+	}
 	if !l.track(1) {
+		l.releaseLoadReservation(reservation)
+		if opts.workerDoneClose != nil {
+			opts.workerDoneClose()
+		} else if opts.workerDone != nil {
+			close(opts.workerDone)
+		}
 		refusal := closedRefusal
 		return &refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
+		if opts.workerDoneClose != nil {
+			defer opts.workerDoneClose()
+		} else if opts.workerDone != nil {
+			defer close(opts.workerDone)
+		}
+		defer l.releaseLoadReservation(reservation)
+		if reservationWait {
+			if !l.waitForLoadReservation(ctx, modelID, "manual", &reservation) {
+				refusal := &wire.LocalModelActionRefusal{Code: CodeLoadTimeout, Detail: "timed out waiting for the model load reservation"}
+				answer.give(refusal)
+				return
+			}
+			defer l.releaseLoadReservation(reservation)
+		}
+		if opts.fenceLocked != nil {
+			l.mu.Lock()
+			allowed := opts.fenceLocked()
+			l.mu.Unlock()
+			if !allowed {
+				refusal := crashRestartFencedRefusal
+				answer.give(&refusal)
+				return
+			}
+		}
+		parentCtx := l.ctx
+		if opts.attemptCtx != nil {
+			parentCtx = opts.attemptCtx
+		}
+		runCtx, cancel := context.WithTimeout(parentCtx, l.actionTimeout)
 		err := backend.LoadModel(runCtx, modelID)
 		cancel()
 
+		// Automatic restarts are fenced through completion: if teardown
+		// invalidated this attempt while the backend load ran (or the
+		// backend completed its load server-side despite client
+		// cancellation), reconcile the stale side effect with a corrective
+		// unload before answering, so an acknowledged unload is never
+		// undone. Manual loads keep their ordinary survival semantics.
+		if opts.fenceLocked != nil {
+			l.mu.Lock()
+			allowed := opts.fenceLocked()
+			l.mu.Unlock()
+			if !allowed {
+				func() {
+					var drainGen uint64
+					var drainExited, drainDone chan struct{}
+					if opts.bindingSlot != nil {
+						drainGen, drainExited, drainDone = opts.bindingSlot.gen, opts.bindingSlot.exited, opts.bindingSlot.done
+					}
+					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited, drainDone)
+				}()
+				fenced := crashRestartFencedRefusal
+				answer.give(&fenced)
+				return
+			}
+		}
+
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
+			refusalCode := CodeLoadFailed
+			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) {
+				// Deliberate-stop / generation fencing is cancellation,
+				// never a retryable load failure.
+				refusalCode = "CANCELLED"
+			}
 			refusal = &wire.LocalModelActionRefusal{
-				Code:   CodeLoadFailed,
+				Code:   refusalCode,
 				Detail: clip(redact.Text(err.Error()), 500),
 			}
 		}
 		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			l.Refresh(l.ctx)
+			l.Refresh(parentCtx)
+			// Reset the crash breaker only for an explicit manual load whose
+			// settled refresh confirms "loaded"; an ensure-origin success
+			// leaves the budget to the verified stability window.
+			if !opts.autoRestart && !opts.ensureOrigin {
+				l.mu.Lock()
+				resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(modelID)
+				l.mu.Unlock()
+				emitCrashLogEntries(resetLogs)
+			} else if opts.ensureOrigin && !opts.autoRestart {
+				l.mu.Lock()
+				if row := l.rowByIDLocked(modelID); row != nil && row.State == "loaded" {
+					l.crashAutoRestartPromoteLoadedLocked(modelID)
+				}
+				l.mu.Unlock()
+			}
 			answer.give(nil)
 			l.runtimeChanged()
 			return
 		}
 		answer.give(refusal)
-		if answer.missed() {
-			l.Refresh(l.ctx)
+		if answer.missed() && parentCtx.Err() == nil {
+			l.Refresh(parentCtx)
 		}
 	}()
 	return answer.await(ctx, deadline)
@@ -2638,6 +3181,7 @@ func (l *Library) runBackendUnloadAction(
 	backend IdleUnloadableBackend,
 	engine string,
 	deadline time.Time,
+	settleChans []chan struct{},
 ) (*wire.LocalModelActionRefusal, bool) {
 	modelID := action.Model
 	if !l.track(1) {
@@ -2647,6 +3191,44 @@ func (l *Library) runBackendUnloadAction(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		// Wait (bounded) for the invalidated automatic load worker to fully
+		// reconcile (including any async-load drain) before unloading, so
+		// the unload is never acknowledged and then undone by a completing
+		// backend load. If settlement cannot be established in time, refuse
+		// as busy instead of acking: suppression stays in force and the
+		// worker's drain still reconciles when the server settles.
+		if len(settleChans) > 0 {
+			// Bound the wait by the caller's deadline (with margin) so an
+			// explicit MODEL_BUSY reaches the caller before its deadline
+			// expires instead of expiring unanswered.
+			waitBound := crashBackendTeardownTimeout
+			if d := time.Until(deadline); d > 0 && d < waitBound {
+				waitBound = d - 250*time.Millisecond
+			}
+			var settled bool
+			if waitBound > 0 {
+				settled = waitCrashSettleChansTimeout(settleChans, waitBound)
+			} else {
+				settled = true
+				for _, ch := range settleChans {
+					if ch == nil {
+						continue
+					}
+					select {
+					case <-ch:
+					default:
+						settled = false
+					}
+				}
+			}
+			if !settled {
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model load is still settling after cancellation",
+				})
+				return
+			}
+		}
 		l.mu.Lock()
 		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
 		if reserveErr != nil {
@@ -2755,18 +3337,83 @@ func (p *pendingAnswer) await(ctx context.Context, deadline time.Time) (*wire.Lo
 // and resolved the model from on-disk state, avoiding a redundant pre-load
 // `library status` Python fork.
 func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Time, skipPreloadRefresh bool) (*wire.LocalModelActionRefusal, bool) {
+	return l.startLoadWithOptions(ctx, action, deadline, startLoadOptions{skipPreloadRefresh: skipPreloadRefresh})
+}
+
+func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadline time.Time, opts startLoadOptions) (*wire.LocalModelActionRefusal, bool) {
+	var startLogs []crashLogEntry
+	// Manual/ensure admission reserves the model synchronously through
+	// settled completion (released by the supervising goroutine once the
+	// job settles), so no automatic load can overlap this load even before
+	// the tool child prints its first line.
+	var reservation *loadReservation
+	reservationWait := false
+	l.mu.Lock()
+	if !opts.autoRestart {
+		startLogs = append(startLogs, l.crashAutoRestartOnManualLoadStartLocked(action.Model)...)
+		if res, ok := l.tryAcquireLoadReservationLocked(action.Model, "manual"); ok {
+			reservation = res
+		} else {
+			reservationWait = true
+		}
+	}
+	for _, unloadID := range action.UnloadFirst {
+		startLogs = append(startLogs, l.crashAutoRestartDisarmModelLocked(unloadID, "lru_eviction")...)
+	}
+	l.mu.Unlock()
+	emitCrashLogEntries(startLogs)
+
 	launchCtx, gen, refusal := l.enterPreLaunch()
 	if refusal != nil {
+		l.releaseLoadReservation(reservation)
 		return refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
+		reservationTransferred := false
+		defer func() {
+			if !reservationTransferred {
+				l.releaseLoadReservation(reservation)
+			}
+		}()
+		if reservationWait {
+			if !l.waitForLoadReservation(launchCtx, action.Model, "manual", &reservation) {
+				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+					answer.give(fenced)
+				} else {
+					timeoutRefusal := wire.LocalModelActionRefusal{Code: CodeLoadTimeout, Detail: "timed out waiting for the model load reservation"}
+					answer.give(&timeoutRefusal)
+				}
+				return
+			}
+		}
+		checkFenced := func() *wire.LocalModelActionRefusal {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if r := l.launchRefusalLocked(gen); r != nil {
+				return r
+			}
+			if opts.fenceLocked != nil && !opts.fenceLocked() {
+				r := crashRestartFencedRefusal
+				return &r
+			}
+			return nil
+		}
+		opCtx := launchCtx
+		var stopAttemptBridge func() bool
+		if opts.attemptCtx != nil {
+			var cancelOp context.CancelFunc
+			opCtx, cancelOp = context.WithCancel(launchCtx)
+			defer cancelOp()
+			stopAttemptBridge = context.AfterFunc(opts.attemptCtx, cancelOp)
+			defer stopAttemptBridge()
+		}
 		settledBefore := l.settled()
 		if !settledBefore {
-			if err := l.awaitSettled(launchCtx); err != nil {
-				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+			if err := l.awaitSettled(opCtx); err != nil {
+				if fenced := checkFenced(); fenced != nil {
 					answer.give(fenced)
 				} else {
 					refusal := closedRefusal
@@ -2775,7 +3422,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				return
 			}
 		}
-		if !skipPreloadRefresh {
+		if !opts.skipPreloadRefresh {
 			l.mu.Lock()
 			known := l.current != nil
 			settleWaited := l.settleWaited
@@ -2789,7 +3436,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 						touchActivity:   true,
 						scheduleRefresh: true,
 					}) {
-						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+						if fenced := checkFenced(); fenced != nil {
 							answer.give(fenced)
 							return
 						}
@@ -2800,7 +3447,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 			}
 			if !known || !snapshotTrusted {
 				l.Refresh(launchCtx)
-				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+				if fenced := checkFenced(); fenced != nil {
 					answer.give(fenced)
 					return
 				}
@@ -2816,7 +3463,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				l.mu.Unlock()
 				if row != nil {
 					if !unloading && copied.State == "loaded" && l.cachedLoadedHealthy(launchCtx, copied) && l.touchActivityIfNotUnloading(copied.ID) {
-						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+						if fenced := checkFenced(); fenced != nil {
 							answer.give(fenced)
 							return
 						}
@@ -2824,7 +3471,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 						return
 					}
 					if copied.State == "loading" {
-						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+						if fenced := checkFenced(); fenced != nil {
 							answer.give(fenced)
 							return
 						}
@@ -2834,7 +3481,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				}
 			}
 		}
-		if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+		if fenced := checkFenced(); fenced != nil {
 			answer.give(fenced)
 			return
 		}
@@ -2872,6 +3519,12 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 		}
 		refreshOnRefusal := false
 		l.mu.Lock()
+		if opts.fenceLocked != nil && !opts.fenceLocked() {
+			l.mu.Unlock()
+			r := crashRestartFencedRefusal
+			answer.give(&r)
+			return
+		}
 		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
 		var releaseReset func()
 		if needsReset {
@@ -2895,10 +3548,10 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				defer releaseReset()
 			}
 			l.cancelProbe(action.Model)
-			unloadCtx, cancel := context.WithTimeout(launchCtx, l.actionTimeout)
+			unloadCtx, cancel := context.WithTimeout(opCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
-			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+			if fenced := checkFenced(); fenced != nil {
 				answer.give(fenced)
 				return
 			}
@@ -2912,14 +3565,35 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				}
 				return
 			}
-			l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			if opts.autoRestart {
+				l.mu.Lock()
+				if l.crashRestart != nil {
+					if st := l.crashRestart.models[action.Model]; st != nil && st.pending != nil && (opts.fenceLocked == nil || opts.fenceLocked()) {
+						st.resetToIdleByAutoRestart = true
+					}
+				}
+				l.mu.Unlock()
+			}
+			l.finalizeUnloadedModelsWithDisarm(map[string]struct{}{action.Model: {}}, false)
 			if releaseReset != nil {
 				releaseReset()
 			}
 			refreshOnRefusal = true
 		}
+		if fenced := checkFenced(); fenced != nil {
+			answer.give(fenced)
+			return
+		}
 		unloadFirstTransferred = true
-		l.launchJob(launchCtx, action, answer, refreshOnRefusal, gen, releaseUnloadFirst)
+		reservationTransferred = l.launchJobWithOptions(launchCtx, action, answer, gen, jobLaunchOptions{
+			refreshOnRefusal:   refreshOnRefusal,
+			releaseUnloadFirst: releaseUnloadFirst,
+			autoRestart:        opts.autoRestart,
+			ensureOrigin:       opts.ensureOrigin,
+			fenceLocked:        opts.fenceLocked,
+			autoHandle:         opts.autoHandle,
+			reservation:        reservation,
+		})
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -2934,25 +3608,62 @@ func (l *Library) startJob(ctx context.Context, action Action, deadline time.Tim
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
-		l.launchJob(launchCtx, action, answer, false, gen, nil)
+		l.launchJobWithOptions(launchCtx, action, answer, gen, jobLaunchOptions{})
 	}()
 	return answer.await(ctx, deadline)
 }
 
-// launchJob spawns a download or load child process and supervises it, giving
-// the first refusal or acceptance to answer. When refreshOnRefusal is true (a
-// reset-unload already changed state on disk), any refusal refreshes the
-// snapshot and signals runtimeChanged so the idle state is published.
-func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pendingAnswer, refreshOnRefusal bool, gen uint64, releaseUnloadFirst func()) {
+type jobLaunchOptions struct {
+	refreshOnRefusal   bool
+	releaseUnloadFirst func()
+	autoRestart        bool
+	ensureOrigin       bool
+	fenceLocked        func() bool
+	autoHandle         *crashAutoRestartJobHandle
+	reservation        *loadReservation
+}
+
+// launchJobWithOptions spawns a download or load child process and supervises it,
+// giving the first refusal or acceptance to answer. When refreshOnRefusal is
+// true (a reset-unload already changed state on disk), any refusal refreshes
+// the snapshot and signals runtimeChanged so the idle state is published. It
+// reports whether supervision was spawned (reservation ownership transferred
+// to the supervising goroutine).
+func (l *Library) launchJobWithOptions(
+	launchCtx context.Context,
+	action Action,
+	answer *pendingAnswer,
+	gen uint64,
+	opts jobLaunchOptions,
+) bool {
+	refreshOnRefusal := opts.refreshOnRefusal
+	fenceLocked := opts.fenceLocked
+	releaseUnloadFirst := opts.releaseUnloadFirst
 	unloadFirstTransferred := false
+	superviseSpawned := false
 	defer func() {
 		if !unloadFirstTransferred && releaseUnloadFirst != nil {
 			releaseUnloadFirst()
 		}
+		if !superviseSpawned && opts.autoHandle != nil {
+			opts.autoHandle.closeDone()
+		}
 	}()
-	if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+	checkFenced := func() *wire.LocalModelActionRefusal {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if r := l.launchRefusalLocked(gen); r != nil {
+			return r
+		}
+		if fenceLocked != nil && !fenceLocked() {
+			r := crashRestartFencedRefusal
+			return &r
+		}
+		return nil
+	}
+	if fenced := checkFenced(); fenced != nil {
 		answer.give(fenced)
-		return
+		return false
 	}
 	output, err := l.jobOutput()
 	if err != nil {
@@ -2964,15 +3675,26 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 				l.runtimeChanged()
 			}
 		}
-		return
+		return false
 	}
 	// tail and superviseJob are reserved before the job starts, so no job
 	// starts unsupervised after Close or after StopAll begins.
-	if fenced := l.reserveLaunch(gen); fenced != nil {
+	l.mu.Lock()
+	var reserveRefusal *wire.LocalModelActionRefusal
+	if r := l.launchRefusalLocked(gen); r != nil {
+		reserveRefusal = r
+	} else if fenceLocked != nil && !fenceLocked() {
+		r := crashRestartFencedRefusal
+		reserveRefusal = &r
+	} else {
+		l.wg.Add(2)
+	}
+	l.mu.Unlock()
+	if reserveRefusal != nil {
 		_ = output.Close()
 		_ = os.Remove(output.Name())
-		answer.give(fenced)
-		return
+		answer.give(reserveRefusal)
+		return false
 	}
 	tool := l.currentTool()
 	if tool == nil {
@@ -2980,7 +3702,7 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 		_ = output.Close()
 		_ = os.Remove(output.Name())
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
-		return
+		return false
 	}
 	cmd := tool.command(l.environment, action)
 	cmd.Stdout, cmd.Stderr = output, output
@@ -2999,24 +3721,38 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 				l.runtimeChanged()
 			}
 		}
-		return
+		return false
 	}
 	_ = output.Close()
-	// If StopAll began during cmd.Start, terminate the just-spawned child
-	// before leaving preLaunch so it cannot outlive StopAll and leak a loaded
-	// engine. Normal Close (without StopAll) intentionally leaves started jobs
-	// running across Daemon restarts.
+	// If StopAll began or the crash-restart epoch changed during cmd.Start,
+	// terminate the just-spawned child before leaving preLaunch so it cannot
+	// leak a loaded engine or resurrect an unloaded model. Normal Close
+	// (without StopAll) intentionally leaves started jobs running across
+	// Daemon restarts.
 	l.mu.Lock()
 	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+	fencedByEpoch := !fencedByStop && fenceLocked != nil && !fenceLocked()
+	if !fencedByStop && !fencedByEpoch && opts.autoHandle != nil {
+		// Register the kill hook atomically with the fence pass: an
+		// invalidation after this point cancels and reaps this child.
+		jobCmd := cmd
+		opts.autoHandle.setKillChild(func() { _ = jobCmd.Process.Kill() })
+	}
 	l.mu.Unlock()
-	if fencedByStop {
+	if fencedByStop || fencedByEpoch {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = os.Remove(output.Name())
+		if opts.autoHandle != nil {
+			opts.autoHandle.closeDone()
+		}
 		l.wg.Add(-2)
 		refusal := stoppingRefusal
+		if fencedByEpoch {
+			refusal = crashRestartFencedRefusal
+		}
 		answer.give(&refusal)
-		return
+		return false
 	}
 	slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
 	exited := make(chan int, 1)
@@ -3031,13 +3767,20 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 		ended <- l.tail(action, output.Name(), exited, events)
 	}()
 	unloadFirstTransferred = true
+	superviseSpawned = true
 	go func() {
 		defer l.wg.Done()
 		if releaseUnloadFirst != nil {
 			defer releaseUnloadFirst()
 		}
-		l.superviseJob(action, events, ended, answer, refreshOnRefusal)
+		l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, jobSuperviseOptions{
+			autoRestart:  opts.autoRestart,
+			ensureOrigin: opts.ensureOrigin,
+			handle:       opts.autoHandle,
+			reservation:  opts.reservation,
+		})
 	}()
+	return true
 }
 
 func (l *Library) jobOutput() (*os.File, error) {
@@ -3144,6 +3887,24 @@ func (l *Library) tail(action Action, path string, exited <-chan int, events cha
 // superviseJob answers the action from its first event, then follows the
 // job to its end.
 func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool) {
+	l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, jobSuperviseOptions{})
+}
+
+type jobSuperviseOptions struct {
+	autoRestart  bool
+	ensureOrigin bool
+	handle       *crashAutoRestartJobHandle
+	reservation  *loadReservation
+}
+
+func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool, opts jobSuperviseOptions) {
+	autoRestart := opts.autoRestart
+	defer func() {
+		if opts.handle != nil {
+			opts.handle.closeDone()
+		}
+		l.releaseLoadReservation(opts.reservation)
+	}()
 	answered := false
 	accepted := false
 	reply := func(refusal *wire.LocalModelActionRefusal) {
@@ -3161,7 +3922,7 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 						l.cancelPrefixWarmupLocked(unloadModel)
 					}
 				}
-				l.jobs[action.Model] = &job{action: action}
+				l.jobs[action.Model] = &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
 				delete(l.causes, action.Model)
 				l.mu.Unlock()
 			}
@@ -3256,6 +4017,14 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 		if cause := final.cause(); cause != nil {
 			l.causes[action.Model] = cause
 		}
+		if opts.handle != nil {
+			refusal := final.refusal()
+			opts.handle.hasTerminal = true
+			opts.handle.terminalCode = refusal.Code
+			opts.handle.terminalDet = refusal.Detail
+			opts.handle.terminalShort = refusal.ShortfallBytes
+			opts.handle.terminalCause = final.Cause
+		}
 	}
 	l.mu.Unlock()
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
@@ -3268,6 +4037,21 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 		}
 	}
 	l.Refresh(l.ctx)
+	// Reset the crash breaker only now: an explicit manual (never ensure,
+	// never automatic) load whose settled refresh confirms "loaded". The
+	// reset helper itself re-checks the settled row under mu.
+	if action.Name == ActionLoad && final != nil && final.Event == "result" && !autoRestart && !opts.ensureOrigin {
+		l.mu.Lock()
+		manualResetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
+		l.mu.Unlock()
+		emitCrashLogEntries(manualResetLogs)
+	} else if action.Name == ActionLoad && final != nil && final.Event == "result" && opts.ensureOrigin && !autoRestart {
+		l.mu.Lock()
+		if row := l.rowByIDLocked(action.Model); row != nil && row.State == "loaded" {
+			l.crashAutoRestartPromoteLoadedLocked(action.Model)
+		}
+		l.mu.Unlock()
+	}
 	if action.Name == ActionLoad {
 		l.runtimeChanged()
 	}
@@ -4074,10 +4858,13 @@ func (l *Library) loadWithMode(ctx context.Context, id, state string, skipPreloa
 	case "idle", "failed":
 		var refusal *wire.LocalModelActionRefusal
 		var answered bool
+		// Ensure loads are automatic-origin for crash-breaker purposes and
+		// use real elapsed deadlines for I/O waits (the injected clock is
+		// policy time only and must never feed time.Until).
 		if skipPreloadRefresh {
-			refusal, answered = l.startLoad(budget, Action{Name: ActionLoad, Model: id}, l.now().Add(l.actionTimeout), true)
+			refusal, answered = l.startLoadWithOptions(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), startLoadOptions{skipPreloadRefresh: true, ensureOrigin: true})
 		} else {
-			refusal, answered = l.Act(budget, Action{Name: ActionLoad, Model: id}, l.now().Add(l.actionTimeout))
+			refusal, answered = l.actWithOrigin(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), true)
 		}
 		if !answered {
 			if err := ctx.Err(); err != nil {
@@ -4714,6 +5501,7 @@ func (l *Library) runIdleSweeper() {
 			return
 		case <-ticker.C:
 			l.sweepIdleModels()
+			l.checkLoadedModelsHealthForAutoRestart()
 		}
 	}
 }
@@ -4724,6 +5512,13 @@ func (l *Library) sweepIdleModels() {
 	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.IdleUnloadTTL() <= 0 {
 		return
 	}
+	// Idle reclamation is a bulk suppression entry: fence stale reads
+	// unconditionally before candidate selection.
+	l.mu.Lock()
+	if l.crashRestart != nil {
+		l.crashRestart.generation++
+	}
+	l.mu.Unlock()
 	type candidate struct {
 		id     string
 		ensure *ensureLoad
@@ -4806,7 +5601,9 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		return
 	}
 	l.cancelPrefixWarmupLocked(id)
+	idleDisarmLogs := l.crashAutoRestartDisarmModelLocked(id, "idle_unload")
 	l.mu.Unlock()
+	emitCrashLogEntries(idleDisarmLogs)
 	defer releaseUnload()
 
 	unloadCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
