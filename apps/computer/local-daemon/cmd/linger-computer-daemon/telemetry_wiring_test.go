@@ -346,13 +346,16 @@ func (h *stalledOMLXHealth) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe(t *testing.T) {
-	t.Parallel()
+	// Status looks up unrelated media tools before scraping oMLX. Searching the
+	// Windows runner's PATH can exhaust the deadline before /health starts.
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
 
 	// Stall the real scraper at the HTTP boundary without scheduling a TCP server.
 	health := &stalledOMLXHealth{t: t, cause: errors.New("caller deadline")}
 	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
 		BaseURL:          "http://127.0.0.1:8000",
-		BinaryPath:       filepath.Join(t.TempDir(), "omlx"),
+		BinaryPath:       filepath.Join(binDir, "omlx"),
 		HTTPClient:       &http.Client{Transport: health},
 		TotalMemoryBytes: 24 << 30,
 	})
