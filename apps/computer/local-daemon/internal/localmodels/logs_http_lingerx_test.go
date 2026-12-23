@@ -139,6 +139,7 @@ func TestRedactEngineLogLinePersonalData(t *testing.T) {
 		{`account_email=fake@localhost error=EIO`, `account_email=[REDACTED] error=EIO`},
 		{`{"account_email":"partial@`, `{"account_email":"[REDACTED]`},
 		{`{"account_email":"partial`, `{"account_email":"[REDACTED]`},
+		{`{"account_email":"partial` + "\r\n", `{"account_email":"[REDACTED]`},
 		{`/Users/fake@example.invalid/models/test.gguf: EIO`, `~/models/test.gguf: EIO`},
 		{`path=/home/mock/bin/model account_email=test@example.invalid api_key=synthetic123`,
 			`path=~/bin/model account_email=[REDACTED] api_key=[REDACTED]`},

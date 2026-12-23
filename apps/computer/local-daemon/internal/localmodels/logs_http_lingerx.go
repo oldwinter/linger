@@ -92,7 +92,7 @@ var (
 
 	// Spaces in a bare home value can run to end of line. In prose, require
 	// a separator or closing quote so "open /home/demo EIO" keeps the error.
-	logHomeValuePattern = regexp.MustCompile(`(^|=)` + logHomeRoot + logHomeName + `\r?\n?$`)
+	logHomeValuePattern = regexp.MustCompile(`(^|=)` + logHomeRoot + logHomeName + `$`)
 	logHomePattern      = regexp.MustCompile(`(^|[\s"'=:(\[{,;<>]|file:///?)` + logHomeRoot +
 		`(?:` + logHomeName + `([\\/]+|["'])|` + logHomeWord + `)`)
 	// Explicit email fields can contain local domains or a partially written
@@ -114,18 +114,19 @@ func RedactEngineLogLine(line string) string {
 	scrubbed = logAuthBearerPattern.ReplaceAllString(scrubbed, "${1} [REDACTED]")
 	scrubbed = logJWTPattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	scrubbed = logKVSecretPattern.ReplaceAllString(scrubbed, "${1}${2}[REDACTED]")
+	scrubbed = strings.TrimRight(scrubbed, "\r\n")
 	if strings.ContainsAny(scrubbed, `/\`) {
 		scrubbed = logHomeValuePattern.ReplaceAllString(scrubbed, "${1}~")
 		scrubbed = logHomePattern.ReplaceAllString(scrubbed, "${1}~${2}")
 	}
-	if !strings.HasSuffix(scrubbed, "\n") {
+	if strings.ContainsAny(scrubbed, `"'`) {
 		scrubbed = logPartialAccountPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]")
 	}
 	if strings.Contains(scrubbed, "@") || strings.Contains(scrubbed, `\u0040`) {
 		scrubbed = logAccountEmailPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]")
 		scrubbed = logEmailPattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	}
-	return strings.TrimRight(scrubbed, "\r\n")
+	return scrubbed
 }
 
 // NewLocalModelsControlHTTPHandler mounts read-only engine log tailing
