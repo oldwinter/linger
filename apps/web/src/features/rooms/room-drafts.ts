@@ -17,8 +17,10 @@ const localQueuedPromptsOwnerKey = "linger.local-queued-prompts-owner.v1";
 let localQueueAuthEpoch = 0;
 let localQueueMemoryResetter: (() => void) | null = null;
 interface CommittedKeyEvent {
+  readonly createdAt?: string;
   readonly idempotencyKey: string;
-  readonly messageId: string;
+  readonly kind?: "committed" | "retry_started" | "retry_ended";
+  readonly messageId?: string;
   readonly roomId: string;
 }
 const committedKeyListeners = new Set<(event: CommittedKeyEvent) => void>();
@@ -230,21 +232,6 @@ export function localQueueScopeStorageKey(scope: {
   });
 }
 
-function parseJsonRecord(raw: string | null) {
-  if (!raw) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Lightweight probe used by RoomChatComposerSection and off-screen Voice Mode
- * to check for persisted local-queue items. Pass `includeOwnerMismatch = false`
- * for FIFO send guards so foreign-account residue never blocks the current user.
- */
 export function hasStoredLocalQueue(
   scope: {
     readonly accountId: string;
@@ -261,19 +248,25 @@ export function hasStoredLocalQueue(
     if (!storage) return false;
     const ownerRaw = storage.getItem(localQueuedPromptsOwnerKey);
     if (ownerRaw !== null) {
-      const owner = parseJsonRecord(ownerRaw);
-      if (
-        !owner ||
-        owner.accountId !== scope.accountId ||
-        owner.tenantId !== scope.tenantId
-      )
+      try {
+        const owner: unknown = JSON.parse(ownerRaw);
+        if (
+          !isRecord(owner) ||
+          owner.accountId !== scope.accountId ||
+          owner.tenantId !== scope.tenantId
+        )
+          return includeOwnerMismatch;
+      } catch {
         return includeOwnerMismatch;
+      }
     }
     const raw = storage.getItem(localQueueScopeStorageKey(scope));
     if (raw === null) return false;
     if (includeOwnerMismatch) return true;
-    const data = parseJsonRecord(raw);
-    return Boolean(data && Array.isArray(data.items) && data.items.length > 0);
+    const data: unknown = JSON.parse(raw);
+    return Boolean(
+      isRecord(data) && Array.isArray(data.items) && data.items.length,
+    );
   } catch {
     return false;
   }

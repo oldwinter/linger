@@ -24,6 +24,7 @@ import type {
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import { subscribeCommittedIdempotencyKeys } from "../room-drafts";
 import { composerMessages } from "./composer.messages";
 import {
   roomMessageSender,
@@ -1403,6 +1404,136 @@ describe("Room Message delivery identity", () => {
     );
     const outcome = await sendOutcomePromise;
     expect(outcome.ok).toBe(false);
+  });
+
+  it("emits retry_started, retry_ended, and committed(createdAt) during real visibilitychange outbox retries (R7 P1-1/P1-2)", async () => {
+    const events: Array<{
+      readonly createdAt?: string;
+      readonly idempotencyKey: string;
+      readonly kind?: string;
+      readonly messageId?: string;
+      readonly roomId: string;
+    }> = [];
+    const unsubscribe = subscribeCommittedIdempotencyKeys((event) => {
+      events.push(event);
+    });
+
+    const createdIso = "2026-12-24T03:26:00.050Z";
+    let call = 0;
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>(() => {
+      call += 1;
+      if (call === 1 || call === 2) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return Promise.resolve({
+        message: {
+          attachments: [],
+          author: {
+            display_name: "You",
+            id: "actor-1",
+            kind: "human",
+            tenant_id: "tenant-1",
+          },
+          created_at: createdIso,
+          id: "msg-vis-committed",
+          message_kind: "conversation",
+          raw_message: "Retry me on visibility",
+          room_id: "room-vis",
+          segments: [{ content: "Retry me on visibility", type: "text" }],
+          tenant_id: "tenant-1",
+        },
+        presentation: { attachments: [], mentions: [] },
+      });
+    });
+
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const scope = testOutboxScope("room-vis");
+    const outbox = createMemoryRoomMessageOutbox();
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages"],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    let hidden = false;
+    const hiddenSpy = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => hidden);
+
+    try {
+      // Attempt 1 (direct sendMessage with onCommitted) fails -> unknown status, 0 retry_started events.
+      const directCommitted = vi.fn();
+      const first = await act(() =>
+        result.current.sendMessage({
+          body: "Retry me on visibility",
+          files: [],
+          mentions: [],
+          messageIdempotencyKey: "idem-vis-r7",
+          onCommitted: directCommitted,
+        }),
+      );
+      expect(first.ok).toBe(false);
+      expect(result.current.outgoing[0]?.status).toBe("unknown");
+      expect(events).toEqual([]);
+
+      // Visibility retry #1 fails -> emits retry_started followed by retry_ended.
+      act(() => {
+        hidden = true;
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() =>
+        expect(events).toEqual([
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_started",
+            roomId: "room-vis",
+          },
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_ended",
+            roomId: "room-vis",
+          },
+        ]),
+      );
+
+      // Visibility retry #2 succeeds -> emits retry_started followed by committed with server created_at!
+      events.length = 0;
+      act(() => {
+        hidden = true;
+        document.dispatchEvent(new Event("visibilitychange"));
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() =>
+        expect(events).toEqual([
+          {
+            idempotencyKey: "idem-vis-r7",
+            kind: "retry_started",
+            roomId: "room-vis",
+          },
+          {
+            createdAt: createdIso,
+            idempotencyKey: "idem-vis-r7",
+            messageId: "msg-vis-committed",
+            roomId: "room-vis",
+          },
+        ]),
+      );
+    } finally {
+      hiddenSpy.mockRestore();
+      unsubscribe();
+    }
   });
 });
 

@@ -375,6 +375,7 @@ export function ModelRecoveryStrip({
     if (!turnKey) return undefined;
     const subscribedAuthEpoch = getLocalQueueAuthEpoch();
     return subscribeCommittedIdempotencyKeys((event) => {
+      if (event.kind && event.kind !== "committed") return;
       if (getLocalQueueAuthEpoch() !== subscribedAuthEpoch) return;
       if (event.roomId !== room.id) return;
       const expectedKey = getResendIdempotencyKey(turnKey);

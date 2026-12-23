@@ -93,11 +93,18 @@ export type TrackedDispatchedTurn =
       readonly observedNewRunId: string | null;
     };
 
+export interface LocalQueueDispatchPriorAttempt {
+  readonly attemptStartedAtMs: number;
+  readonly baselineRunIds: readonly string[];
+  readonly observedNewRunId: string | null;
+}
+
 export interface LocalQueueDispatchAttemptRecord {
   readonly attemptStartedAtMs: number;
   readonly baselineRunIds: readonly string[];
   readonly observedNewRunId: string | null;
   readonly observingActiveSend: boolean;
+  readonly priorAttempt: LocalQueueDispatchPriorAttempt | null;
 }
 
 /**

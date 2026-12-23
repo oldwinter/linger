@@ -427,12 +427,11 @@ export function RoomChatComposerSection({
   useEffect(() => {
     latestQueueScopeKeyRef.current = localQueueScopeKey;
   }, [localQueueScopeKey]);
-  const [activatedQueueKey, setActivatedQueueKey] = useState("");
-  const [hasItemsQueueKey, setHasItemsQueueKey] = useState("");
-  const hasLocalQueueItems = hasItemsQueueKey === localQueueScopeKey;
+  const [queueActiveKey, setQueueActiveKey] = useState("");
+  const hasLocalQueueItems = queueActiveKey === localQueueScopeKey;
   const handleHasLocalQueueItemsChange = useCallback(
     (hasItems: boolean) =>
-      setHasItemsQueueKey(hasItems ? localQueueScopeKey : ""),
+      setQueueActiveKey(hasItems ? localQueueScopeKey : ""),
     [localQueueScopeKey],
   );
   const currentRunFailed = hasCurrentRunFailure(
@@ -444,17 +443,9 @@ export function RoomChatComposerSection({
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
   const shouldMountModelRecoverySlot =
     hasLocalQueueItems ||
-    activatedQueueKey === localQueueScopeKey ||
     hasStoredLocalQueue(localQueueScope) ||
     currentRunFailed ||
-    Boolean(
-      latestRoomRun?.status === "aborted" &&
-      !latestRoomRun.replied &&
-      !latestRoomRun.resume_available &&
-      !latestRoomRun.stop_reason?.startsWith("cancel") &&
-      !latestRoomRun.visibility_kind?.startsWith("background_") &&
-      dock.runtimePresentationEventsByRunStatusId?.[latestRoomRun.id]?.length,
-    );
+    (latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -814,8 +805,8 @@ export function RoomChatComposerSection({
         if (mention.kind === "agent") agents.add(mention.id);
       }
       const collaborative = agents.size > 1;
-      const upstreamCommitted = (id: string) => {
-        originalCommit?.(id);
+      const upstreamCommitted = (id: string, createdAt?: string) => {
+        originalCommit?.(id, createdAt);
         if (collaborative) completed?.("collaboration", "message:" + id);
       };
       if (
@@ -826,8 +817,8 @@ export function RoomChatComposerSection({
       ) {
         return sendMessage({
           ...composition,
-          onCommitted: (messageId: string) => {
-            upstreamCommitted?.(messageId);
+          onCommitted: (messageId: string, createdAt?: string) => {
+            upstreamCommitted(messageId, createdAt);
             void import("@/features/local-jury/composer-privacy-shield").then(
               ({ recordSentAirlockPreview }) => {
                 recordSentAirlockPreview({
@@ -867,27 +858,24 @@ export function RoomChatComposerSection({
       }
       if (localQueueEnqueueRef.current) {
         if (!localQueueEnqueueRef.current(composition).ok) return false;
-        setActivatedQueueKey(localQueueScopeKey);
+        setQueueActiveKey(localQueueScopeKey);
         return undefined;
       }
       const capturedAuthEpoch = getLocalQueueAuthEpoch();
       return loadModelRecoverySlot().then((mod) => {
-        if (
-          !mod.enqueueDeferredLocalQueue({
-            agentWorking,
-            capturedAuthEpoch,
-            capturedScopeKey: localQueueScopeKey,
-            composition,
-            directAgentId: directAgentPeer?.id,
-            getLatestScopeKey: () => latestQueueScopeKeyRef.current,
-            roomId,
-            runStatuses: agentStreaming.runStatuses,
-            scope: localQueueScope,
-          })
-        )
-          return false;
-        setActivatedQueueKey(localQueueScopeKey);
-        return undefined;
+        const ok = mod.enqueueDeferredLocalQueue({
+          agentWorking,
+          capturedAuthEpoch,
+          capturedScopeKey: localQueueScopeKey,
+          composition,
+          directAgentId: directAgentPeer?.id,
+          getLatestScopeKey: () => latestQueueScopeKeyRef.current,
+          roomId,
+          runStatuses: agentStreaming.runStatuses,
+          scope: localQueueScope,
+        });
+        if (ok) setQueueActiveKey(localQueueScopeKey);
+        return ok ? undefined : false;
       });
     },
     [
@@ -929,16 +917,14 @@ export function RoomChatComposerSection({
         channel.kind !== "local" &&
         (channel.kind === "direct" ||
           (overview && overview.policy?.mode !== "off")) &&
-        composition.body.trim().length > 0
+        composition.body.trim()
       ) {
         const preview = checker(composition.body, channel);
         if (preview.blockedCount > 0) {
           setPendingHighRiskSend({
-            bypassLocalQueueRouting: options?.bypassLocalQueueRouting,
+            ...options,
             channel,
-            clearComposerDraft: options?.clearComposerDraft ?? false,
             composition,
-            confirmStillValid: options?.confirmStillValid,
             preview,
           });
           return "blocked_high_risk" as const;
@@ -954,22 +940,18 @@ export function RoomChatComposerSection({
   );
 
   const confirmHighRiskSend = async (masked: boolean) => {
-    if (!pendingHighRiskSend) return;
-    const {
-      bypassLocalQueueRouting,
-      clearComposerDraft,
-      composition,
-      confirmStillValid,
-      preview,
-    } = pendingHighRiskSend;
+    const pending = pendingHighRiskSend;
+    if (!pending) return;
     setPendingHighRiskSend(null);
-    if (confirmStillValid && !confirmStillValid()) return;
+    if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
       const result = await deliverConfirmedComposition(
-        masked ? { ...composition, body: preview.redactedText } : composition,
-        bypassLocalQueueRouting,
+        masked
+          ? { ...pending.composition, body: pending.preview.redactedText }
+          : pending.composition,
+        pending.bypassLocalQueueRouting,
       );
-      if (clearComposerDraft !== false && result !== false) {
+      if (pending.clearComposerDraft !== false && result !== false) {
         interactions.composerRef.current?.clearDraft();
       }
     } catch {

@@ -1678,4 +1678,144 @@ describe("Voice Mode session engine live mode", () => {
       }
     }
   });
+
+  it("defers sending and fallback transcript recording for a composer-prepared turn blocked after unmount with 0 sending flashes and no duplicate recap (R7 P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+    clearAllVoiceCallSummaries();
+
+    const { resolveQueuedSubmissionRoute } =
+      await import("@/features/rooms/room-drafts");
+    const { hasPendingLocalQueueForVoiceRoom } =
+      await import("../model-recovery-lingerx/local-queue-storage");
+
+    let resolveTurn1!: () => void;
+    const composerDelivered: string[] = [];
+    const bindings = new Map<string, VoiceModeRoomBinding>();
+    const composerBinding: VoiceModeRoomBinding = {
+      onChange: () => undefined,
+      prepareSend: (text, eventId) => {
+        const hasDocContext = eventId === "r7-turn-2";
+        return async (_voiceLiveTurn, onQueued) => {
+          const route = resolveQueuedSubmissionRoute(
+            {
+              documentContexts: hasDocContext ? [{ documentId: "doc-1" }] : [],
+              files: [],
+            },
+            hasPendingLocalQueueForVoiceRoom(target),
+          );
+          if (route === "block_mixed") {
+            throw new Error("Message could not be sent");
+          }
+          onQueued?.();
+          composerDelivered.push(text);
+          if (eventId === "r7-turn-1") {
+            await new Promise<void>((resolve) => {
+              resolveTurn1 = resolve;
+            });
+          }
+        };
+      },
+    };
+    bindings.set(target.roomId, composerBinding);
+
+    const turn2Snapshots: Array<{
+      readonly error?: string;
+      readonly sending: boolean;
+    }> = [];
+    let recordingTurn2 = false;
+    let session: VoiceModeSession | undefined;
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(
+      roomMessagesQueryKey(target.tenantId, target.roomId),
+      { pageParams: [undefined], pages: [{ items: [] }] },
+    );
+
+    const engine = createVoiceModeSessionEngine({
+      bindings,
+      deps: () => ({
+        hardware: null,
+        queryClient,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next && recordingTurn2) {
+          turn2Snapshots.push({
+            error: next.state.error,
+            sending: next.state.sending,
+          });
+        }
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // Turn 1 starts via mounted composer while queue is empty.
+      dictation.opened!.receive({
+        endOffsetMs: 1,
+        id: "r7-turn-1",
+        kind: "turn",
+        text: "Turn one",
+      });
+      await vi.waitFor(() => expect(composerDelivered).toEqual(["Turn one"]));
+
+      // Turn 2 is prepared in the mounted composer WITH document context while Turn 1 is in flight.
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "r7-turn-2",
+        kind: "turn",
+        text: "Turn two",
+      });
+
+      // Side-chat local queue becomes non-empty, AND composer unmounts before Turn 2 handoff!
+      expect(
+        enqueueLocalQueueItem(
+          {
+            accountId: target.accountId,
+            roomId: "parent-room",
+            sideChatId: target.roomId,
+            tenantId: target.tenantId,
+          },
+          { body: "Side-chat queued before Turn 2 handoff" },
+        ).ok,
+      ).toBe(true);
+      bindings.delete(target.roomId);
+
+      // Turn 1 settles -> Turn 2 hands off and is blocked by block_mixed with 0 sending: true flashes!
+      recordingTurn2 = true;
+      resolveTurn1();
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(composerDelivered).toEqual(["Turn one"]);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
+
+      // Manual retry while still blocked also emits 0 sending: true flashes and 0 sends!
+      engine.retry();
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(composerDelivered).toEqual(["Turn one"]);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
+
+      // Exiting with empty message history builds fallback recap with ONLY ["Turn one"] (no Turn two duplicates)!
+      await engine.exit();
+      const summaries = getRoomVoiceCallSummaries(
+        target.tenantId,
+        target.roomId,
+      );
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.transcript.map((entry) => entry.text)).toEqual([
+        "Turn one",
+      ]);
+    } finally {
+      engine.dispose();
+      clearAllVoiceCallSummaries();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
+    }
+  });
 });

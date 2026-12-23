@@ -24,6 +24,7 @@ import {
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
 } from "./room-message-outbox";
+import { notifyCommittedIdempotencyKey } from "../room-drafts";
 import { appendRoomMessage } from "./room-projection";
 import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
@@ -190,7 +191,7 @@ export function useRoomMessageDelivery({
   async function commitOutgoing(
     current: OutgoingMessage,
     onAccepted?: () => void,
-    onCommitted?: (messageId: string) => void,
+    onCommitted?: (messageId: string, createdAt?: string) => void,
   ): Promise<boolean> {
     if (abortControllersRef.current.has(current.clientId)) {
       return false;
@@ -205,6 +206,8 @@ export function useRoomMessageDelivery({
     abortControllersRef.current.set(current.clientId, controller);
     const sending = sendingIntent(current);
     replaceOutgoing(sending);
+    let retryStarted = false;
+    let didCommit = false;
 
     try {
       try {
@@ -222,6 +225,14 @@ export function useRoomMessageDelivery({
       await previousDelivery;
       if (controller.signal.aborted) {
         return false;
+      }
+      if (!onCommitted) {
+        retryStarted = true;
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_started",
+          roomId,
+        });
       }
       const attempt = (attemptsRef.current.get(current.clientId) ?? 0) + 1;
       attemptsRef.current.set(current.clientId, attempt);
@@ -293,7 +304,14 @@ export function useRoomMessageDelivery({
         items.filter((item) => item.clientId !== sending.clientId),
       );
       appendRoomMessage(queryClient, messagesQueryKey, result.message);
-      onCommitted?.(result.message.id);
+      didCommit = true;
+      onCommitted?.(result.message.id, result.message.created_at);
+      notifyCommittedIdempotencyKey({
+        createdAt: result.message.created_at,
+        idempotencyKey: sending.idempotencyKey,
+        messageId: result.message.id,
+        roomId,
+      });
       onMessageCommitted?.({
         body: sending.body,
         contextMessageIds: sending.contextMessages.map((message) => message.id),
@@ -336,6 +354,13 @@ export function useRoomMessageDelivery({
       }
       return false;
     } finally {
+      if (retryStarted && !didCommit) {
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_ended",
+          roomId,
+        });
+      }
       await previousDelivery;
       releaseDelivery();
       if (abortControllersRef.current.get(current.clientId) === controller) {

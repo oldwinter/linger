@@ -32,16 +32,13 @@ export function useRoomRunStatusCollection({
   const { client, runStatuses } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const target = enabled ? `${tenantId}:${roomId}` : "";
-  const [snapshot, setSnapshot] = useState({
-    loaded: false,
-    runStatuses,
-    target,
-  });
-  let initialSnapshotLoaded = enabled && snapshot.loaded;
-  if (snapshot.target !== target || snapshot.runStatuses !== runStatuses) {
-    initialSnapshotLoaded = false;
-    setSnapshot({ loaded: false, runStatuses, target });
-  }
+  const [loaded, setLoaded] = useState<{
+    readonly k: string;
+    readonly s: typeof runStatuses;
+  } | null>(null);
+  const initialSnapshotLoaded = Boolean(
+    enabled && loaded && loaded.k === target && loaded.s === runStatuses,
+  );
   const runStatusQuery = useQuery({
     ...roomRunStatusesQueryOptions(client, tenantId, roomId),
     enabled: false,
@@ -83,13 +80,14 @@ export function useRoomRunStatusCollection({
         previousActiveRunStatusIds = activeRunStatusIds;
       },
       onInitialSnapshotLoaded: () => {
-        if (active) setSnapshot({ loaded: true, runStatuses, target });
+        if (active) setLoaded({ k: target, s: runStatuses });
       },
       onSessionExpired: reportTeamHubAuthenticationRequired,
       roomId,
     });
     return () => {
       active = false;
+      setLoaded(null);
       unsubscribe();
       if (published)
         queryClient.setQueryData<RoomRunStatusCollection>(

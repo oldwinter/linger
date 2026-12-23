@@ -323,9 +323,9 @@ export function useRoomChatTimelineActions(
     await chatActions.sendMessage({
       ...value,
       clientId,
-      onCommitted: (messageId) => {
+      onCommitted: (messageId, createdAt) => {
         timeline.bindSentPromptMessageId(anchorToken, messageId);
-        upstreamOnCommitted?.(messageId);
+        upstreamOnCommitted?.(messageId, createdAt);
       },
     });
     interactions.clearContext(contextIds);

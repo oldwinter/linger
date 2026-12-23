@@ -2307,11 +2307,17 @@ describe("LocalQueueBar", () => {
               rejectDrop = reject;
             });
           }
-          // TeamHub idempotent replay returns original message without spawning a new run!
-          composition.onCommitted?.("msg-A-original-idempotent");
+          // TeamHub idempotent replay returns original message (created at t=0+50ms) without spawning a new run!
+          composition.onCommitted?.(
+            "msg-A-original-idempotent",
+            new Date(baseNow + 50).toISOString(),
+          );
           return Promise.resolve();
         }
-        composition.onCommitted?.("msg-B-after-idempotent");
+        composition.onCommitted?.(
+          "msg-B-after-idempotent",
+          new Date(currentNow).toISOString(),
+        );
         return Promise.resolve();
       });
 
@@ -2418,6 +2424,379 @@ describe("LocalQueueBar", () => {
       );
       expect(seenKeys[0]).toBe(keyA);
       expect(seenKeys[1]).toBe(keyA);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("re-opens observation on outbox visibility retry so A completing before the +61s receipt unlocks B on Resume (R7 P1-1)", async () => {
+    const baseNow = Date.parse("2026-12-24T03:25:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      const addedA = enqueueLocalQueueItem(SCOPE, {
+        body: "Item A visibility retry fast complete",
+      });
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item B after fast visibility retry",
+      });
+      if (!addedA.ok) throw new Error("expected ok");
+      const keyA = addedA.item.idempotencyKey;
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectAttempt1!: (error: Error) => void;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A visibility retry fast complete") {
+          return new Promise<void>((_resolve, reject) => {
+            rejectAttempt1 = reject;
+          });
+        }
+        composition.onCommitted?.(
+          "msg-B-after-fast-vis",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; t = +1s: network failure pauses queue with observingActiveSend = false.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual(["Item A visibility retry fast complete"]),
+      );
+      currentNow = baseNow + 1_000;
+      await act(async () => {
+        rejectAttempt1(new Error("offline socket drop"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      // t = +25s..+30s: unrelated other-device run U runs & completes while paused -> NOT latched.
+      currentNow = baseNow + 25_000;
+      const runUCompleted = makeRunStatus({
+        created_at: new Date(baseNow + 25_000).toISOString(),
+        finished_at: new Date(baseNow + 30_000).toISOString(),
+        id: "rs-vis-other-u",
+        replied: true,
+        revision: 2,
+        run_id: "run-U-during-pause",
+        status: "completed",
+        updated_at: new Date(baseNow + 30_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted]}
+          scope={SCOPE}
+        />,
+      );
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA],
+      ).toEqual(
+        expect.objectContaining({
+          observedNewRunId: null,
+          observingActiveSend: false,
+        }),
+      );
+
+      // t = +60s: outbox visibility retry starts -> opens observation window and absorbs U into baseline!
+      currentNow = baseNow + 60_000;
+      act(() => {
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: keyA,
+          kind: "retry_started",
+          roomId: SCOPE.roomId,
+        });
+      });
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA],
+      ).toEqual(
+        expect.objectContaining({
+          baselineRunIds: ["run-U-during-pause"],
+          observedNewRunId: null,
+          observingActiveSend: true,
+        }),
+      );
+
+      // t = +60.2s: A's run becomes active -> latched immediately!
+      currentNow = baseNow + 60_200;
+      const runACreatedIso = new Date(currentNow).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            runUCompleted,
+            makeRunStatus({
+              created_at: runACreatedIso,
+              id: "rs-vis-a",
+              replied: false,
+              run_id: "run-A-vis-fast",
+              status: "active",
+              updated_at: runACreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA]
+          ?.observedNewRunId,
+      ).toBe("run-A-vis-fast");
+
+      // t = +60.8s: A COMPLETES and replies BEFORE the +61s HTTP receipt arrives!
+      currentNow = baseNow + 60_800;
+      const runACompleted = makeRunStatus({
+        created_at: runACreatedIso,
+        finished_at: new Date(currentNow).toISOString(),
+        id: "rs-vis-a",
+        replied: true,
+        revision: 2,
+        run_id: "run-A-vis-fast",
+        status: "completed",
+        updated_at: new Date(currentNow).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted, runACompleted]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +61s: key-only outbox commit receipt arrives -> inherits run-A-vis-fast, sees completed, clears tracker!
+      currentNow = baseNow + 61_000;
+      act(() => {
+        notifyCommittedIdempotencyKey({
+          createdAt: new Date(baseNow + 60_050).toISOString(),
+          idempotencyKey: keyA,
+          messageId: "msg-A-vis-61s",
+          roomId: SCOPE.roomId,
+        });
+      });
+      expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+        "Item B after fast visibility retry",
+      ]);
+      await waitFor(() =>
+        expect(
+          getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn,
+        ).toBeNull(),
+      );
+
+      // t = +62s: user clicks Resume -> B dispatches cleanly (0 deadlock)!
+      currentNow = baseNow + 62_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A visibility retry fast complete",
+          "Item B after fast visibility retry",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("discards a prior concurrent other-device run U when Resume retry creates message A for the first time at +60.05s (R7 P1-2)", async () => {
+    const baseNow = Date.parse("2026-12-24T03:30:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      const addedA = enqueueLocalQueueItem(SCOPE, {
+        body: "Item A concurrent U",
+      });
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item B waits for real post-60s A",
+      });
+      if (!addedA.ok) throw new Error("expected ok");
+      const keyA = addedA.item.idempotencyKey;
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectAttempt1!: (error: Error) => void;
+      let aCalls = 0;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A concurrent U") {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectAttempt1 = reject;
+            });
+          }
+          // Server FIRST creates message A during the +60s retry (created_at = +60.05s)!
+          composition.onCommitted?.(
+            "msg-A-created-at-60s",
+            new Date(baseNow + 60_050).toISOString(),
+          );
+          return Promise.resolve();
+        }
+        composition.onCommitted?.(
+          "msg-B-after-real-A",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; t = +200ms: concurrent other-device run U starts and gets latched.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(sentBodies).toEqual(["Item A concurrent U"]));
+
+      currentNow = baseNow + 200;
+      const runUCreatedIso = new Date(currentNow).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runUCreatedIso,
+              id: "rs-concurrent-u",
+              replied: false,
+              run_id: "run-U-concurrent",
+              status: "active",
+              updated_at: runUCreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA]
+          ?.observedNewRunId,
+      ).toBe("run-U-concurrent");
+
+      // t = +1s: A's attempt 1 fails BEFORE reaching server -> queue pauses.
+      currentNow = baseNow + 1_000;
+      await act(async () => {
+        rejectAttempt1(new Error("request failed before reaching server"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      // t = +9s: other-device run U completes.
+      currentNow = baseNow + 9_000;
+      const runUCompleted = makeRunStatus({
+        created_at: runUCreatedIso,
+        finished_at: new Date(currentNow).toISOString(),
+        id: "rs-concurrent-u",
+        replied: true,
+        revision: 2,
+        run_id: "run-U-concurrent",
+        status: "completed",
+        updated_at: new Date(currentNow).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +60s: Resume retries A; server creates A for the FIRST time at +60.05s.
+      // Only completed U is visible -> MUST NOT use U to release B early!
+      currentNow = baseNow + 60_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A concurrent U",
+          "Item A concurrent U",
+        ]),
+      );
+
+      // Next frame with only U visible -> STILL strictly [A, A], 0 premature B!
+      currentNow = baseNow + 61_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted]}
+          scope={SCOPE}
+        />,
+      );
+      expect(sentBodies).toEqual([
+        "Item A concurrent U",
+        "Item A concurrent U",
+      ]);
+
+      // Only once A's own post-+60s run finishes does B dispatch!
+      currentNow = baseNow + 64_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            runUCompleted,
+            makeRunStatus({
+              created_at: new Date(baseNow + 60_200).toISOString(),
+              finished_at: new Date(currentNow).toISOString(),
+              id: "rs-real-a-60s",
+              replied: true,
+              revision: 2,
+              run_id: "run-A-real-60s",
+              status: "completed",
+              updated_at: new Date(currentNow).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A concurrent U",
+          "Item A concurrent U",
+          "Item B waits for real post-60s A",
+        ]),
+      );
     } finally {
       nowSpy.mockRestore();
     }
