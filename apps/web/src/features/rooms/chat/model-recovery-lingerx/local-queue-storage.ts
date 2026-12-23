@@ -92,15 +92,22 @@ export type TrackedDispatchedTurn =
       readonly dispatchedAtMs: number;
       readonly observedNewRunId: string | null;
       /**
-       * Same-server causal floor (`Date.parse(message.created_at) - 100`) when
-       * TeamHub returned `message.created_at`. Eliminates cross-clock comparison
-       * against browser `Date.now()`.
+       * Same-server causal floor (`Date.parse(message.created_at)`, strict 0ms
+       * tolerance) when TeamHub returned `message.created_at`. Eliminates
+       * cross-clock comparison against browser `Date.now()`.
        */
       readonly serverCausalFloorMs?: number | null;
     };
 
+export type LocalQueueObservedRunOutcome =
+  | "working"
+  | "succeeded"
+  | "failed_or_unconfirmed"
+  | "user_canceled";
+
 export interface LocalQueueObservedRunRef {
   readonly createdAtMs: number;
+  readonly outcome?: LocalQueueObservedRunOutcome;
   readonly runId: string;
 }
 
@@ -109,6 +116,8 @@ export interface LocalQueueDispatchPriorAttempt {
   readonly baselineRunIds: readonly string[];
   readonly observedNewRunCreatedAtMs: number | null;
   readonly observedNewRunId: string | null;
+  readonly observedRuns: readonly LocalQueueObservedRunRef[];
+  readonly seenPostBaselineRuns: readonly LocalQueueObservedRunRef[];
 }
 
 export interface LocalQueueDispatchAttemptRecord {
@@ -117,6 +126,7 @@ export interface LocalQueueDispatchAttemptRecord {
   readonly baselineRuns: readonly LocalQueueObservedRunRef[];
   readonly observedNewRunCreatedAtMs: number | null;
   readonly observedNewRunId: string | null;
+  readonly observedRuns: readonly LocalQueueObservedRunRef[];
   readonly observingActiveSend: boolean;
   readonly priorAttempt: LocalQueueDispatchPriorAttempt | null;
 }
