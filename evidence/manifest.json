@@ -1,0 +1,2394 @@
+{
+  "pr": 2041,
+  "main": "7414954bbf875f451c4aa19b2613611868a2d38c",
+  "before": "d6ff4f7e03c1c6ad8fc909cbecac8fef00801260",
+  "after": "03039e1d06ce28a8f5e7a2dd0bbc2e4f60387cd4",
+  "browser": "149.0.7827.55",
+  "fixtureSha256": "3a94925c207dcf5f5e931e34de5f608f9b450837dc6f34bf2507b90973464bfc",
+  "clock": "2026-12-18T12:00:00Z",
+  "data": "Synthetic TeamHub responses and names. Mobile drawer uses RoomNavigation. The isolated list uses RoomSecondaryNavigation. Desktop shell styling in Chromium. No physical devices.",
+  "panels": "Main, before and after from left to right. Light above dark. All dimensions in CSS pixels.",
+  "measurements": [
+    {
+      "scene": "phone375",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        375,
+        812
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          194,
+          252,
+          56
+        ],
+        "name": [
+          124,
+          204,
+          38.03,
+          18
+        ],
+        "time": [
+          264.55,
+          205,
+          31.45,
+          16
+        ],
+        "button": [
+          229.12,
+          205.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          194,
+          252,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          232,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          196,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          194,
+          252,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          232,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          196,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "phone375",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        375,
+        812
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          194,
+          252,
+          56
+        ],
+        "name": [
+          124,
+          204,
+          38.03,
+          18
+        ],
+        "time": [
+          264.55,
+          205,
+          31.45,
+          16
+        ],
+        "button": [
+          229.12,
+          205.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          194,
+          252,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          232,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          196,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          194,
+          252,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          232,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          196,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "phone390",
+      "theme": "light",
+      "language": "zh-CN",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          194,
+          257,
+          56
+        ],
+        "name": [
+          124,
+          204,
+          48.03,
+          18
+        ],
+        "time": [
+          269.55,
+          205,
+          31.45,
+          16
+        ],
+        "button": [
+          234.12,
+          205.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          194,
+          257,
+          74
+        ],
+        "name": [
+          118,
+          196,
+          47.55,
+          32
+        ],
+        "time": [
+          189.55,
+          204,
+          39.45,
+          16
+        ],
+        "button": [
+          229,
+          211,
+          40,
+          40
+        ],
+        "preview": [
+          112,
+          248,
+          117,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          194,
+          257,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          237,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          201,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "phone390",
+      "theme": "dark",
+      "language": "zh-CN",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          194,
+          257,
+          56
+        ],
+        "name": [
+          124,
+          204,
+          48.03,
+          18
+        ],
+        "time": [
+          269.55,
+          205,
+          31.45,
+          16
+        ],
+        "button": [
+          234.12,
+          205.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          194,
+          257,
+          74
+        ],
+        "name": [
+          118,
+          196,
+          47.55,
+          32
+        ],
+        "time": [
+          189.55,
+          204,
+          39.45,
+          16
+        ],
+        "button": [
+          229,
+          211,
+          40,
+          40
+        ],
+        "preview": [
+          112,
+          248,
+          117,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          194,
+          257,
+          106
+        ],
+        "name": [
+          118,
+          200,
+          136.67,
+          20
+        ],
+        "time": [
+          72,
+          270,
+          31.45,
+          16
+        ],
+        "button": [
+          237,
+          260,
+          36,
+          36
+        ],
+        "preview": [
+          112,
+          240,
+          201,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "edge303",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          232,
+          303,
+          56
+        ],
+        "name": [
+          68,
+          242,
+          89.03,
+          18
+        ],
+        "time": [
+          259.55,
+          243,
+          31.45,
+          16
+        ],
+        "button": [
+          224.12,
+          243.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          232,
+          303,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          93.55,
+          32
+        ],
+        "time": [
+          179.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          219,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          163,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          232,
+          303,
+          106
+        ],
+        "name": [
+          62,
+          238,
+          136.67,
+          20
+        ],
+        "time": [
+          16,
+          308,
+          31.45,
+          16
+        ],
+        "button": [
+          227,
+          298,
+          36,
+          36
+        ],
+        "preview": [
+          56,
+          278,
+          247,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "edge303",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          232,
+          303,
+          56
+        ],
+        "name": [
+          68,
+          242,
+          89.03,
+          18
+        ],
+        "time": [
+          259.55,
+          243,
+          31.45,
+          16
+        ],
+        "button": [
+          224.12,
+          243.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          232,
+          303,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          93.55,
+          32
+        ],
+        "time": [
+          179.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          219,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          163,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          232,
+          303,
+          106
+        ],
+        "name": [
+          62,
+          238,
+          136.67,
+          20
+        ],
+        "time": [
+          16,
+          308,
+          31.45,
+          16
+        ],
+        "button": [
+          227,
+          298,
+          36,
+          36
+        ],
+        "preview": [
+          56,
+          278,
+          247,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "edge304",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          232,
+          304,
+          56
+        ],
+        "name": [
+          68,
+          242,
+          90.03,
+          18
+        ],
+        "time": [
+          260.55,
+          243,
+          31.45,
+          16
+        ],
+        "button": [
+          225.12,
+          243.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          232,
+          304,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          94.55,
+          32
+        ],
+        "time": [
+          180.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          220,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          164,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          232,
+          304,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          94.55,
+          32
+        ],
+        "time": [
+          180.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          220,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          164,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "edge304",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          232,
+          304,
+          56
+        ],
+        "name": [
+          68,
+          242,
+          90.03,
+          18
+        ],
+        "time": [
+          260.55,
+          243,
+          31.45,
+          16
+        ],
+        "button": [
+          225.12,
+          243.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          232,
+          304,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          94.55,
+          32
+        ],
+        "time": [
+          180.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          220,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          164,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          232,
+          304,
+          74
+        ],
+        "name": [
+          62,
+          234,
+          94.55,
+          32
+        ],
+        "time": [
+          180.55,
+          242,
+          39.45,
+          16
+        ],
+        "button": [
+          220,
+          249,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          286,
+          164,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "wide384",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          68,
+          200,
+          136.67,
+          18
+        ],
+        "time": [
+          340.55,
+          201,
+          31.45,
+          16
+        ],
+        "button": [
+          305.12,
+          201.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          62,
+          192,
+          90.03,
+          32
+        ],
+        "time": [
+          260.55,
+          200,
+          39.45,
+          16
+        ],
+        "button": [
+          300,
+          198,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          226,
+          244,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          62,
+          192,
+          90.03,
+          32
+        ],
+        "time": [
+          260.55,
+          200,
+          39.45,
+          16
+        ],
+        "button": [
+          300,
+          198,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          226,
+          244,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "wide384",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        440,
+        860
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          68,
+          200,
+          136.67,
+          18
+        ],
+        "time": [
+          340.55,
+          201,
+          31.45,
+          16
+        ],
+        "button": [
+          305.12,
+          201.44,
+          33.12,
+          33.12
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          62,
+          192,
+          90.03,
+          32
+        ],
+        "time": [
+          260.55,
+          200,
+          39.45,
+          16
+        ],
+        "button": [
+          300,
+          198,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          226,
+          244,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          0,
+          190,
+          384,
+          56
+        ],
+        "name": [
+          62,
+          192,
+          90.03,
+          32
+        ],
+        "time": [
+          260.55,
+          200,
+          39.45,
+          16
+        ],
+        "button": [
+          300,
+          198,
+          40,
+          40
+        ],
+        "preview": [
+          56,
+          226,
+          244,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "touch150",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          255,
+          257,
+          75
+        ],
+        "name": [
+          138,
+          270,
+          0,
+          18
+        ],
+        "time": [
+          247.81,
+          267,
+          47.19,
+          24
+        ],
+        "button": [
+          196.68,
+          267.66,
+          49.68,
+          49.68
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          255,
+          257,
+          138
+        ],
+        "name": [
+          117,
+          263,
+          166,
+          30
+        ],
+        "time": [
+          80,
+          357,
+          47.19,
+          24
+        ],
+        "button": [
+          235,
+          351,
+          36,
+          36
+        ],
+        "preview": [
+          108,
+          321,
+          205,
+          30
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          255,
+          257,
+          138
+        ],
+        "name": [
+          117,
+          263,
+          166,
+          30
+        ],
+        "time": [
+          80,
+          357,
+          47.19,
+          24
+        ],
+        "button": [
+          235,
+          351,
+          36,
+          36
+        ],
+        "preview": [
+          108,
+          321,
+          205,
+          30
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "touch150",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          255,
+          257,
+          75
+        ],
+        "name": [
+          138,
+          270,
+          0,
+          18
+        ],
+        "time": [
+          247.81,
+          267,
+          47.19,
+          24
+        ],
+        "button": [
+          196.68,
+          267.66,
+          49.68,
+          49.68
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          56,
+          255,
+          257,
+          138
+        ],
+        "name": [
+          117,
+          263,
+          166,
+          30
+        ],
+        "time": [
+          80,
+          357,
+          47.19,
+          24
+        ],
+        "button": [
+          235,
+          351,
+          36,
+          36
+        ],
+        "preview": [
+          108,
+          321,
+          205,
+          30
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          255,
+          257,
+          138
+        ],
+        "name": [
+          117,
+          263,
+          166,
+          30
+        ],
+        "time": [
+          80,
+          357,
+          47.19,
+          24
+        ],
+        "button": [
+          235,
+          351,
+          36,
+          36
+        ],
+        "preview": [
+          108,
+          321,
+          205,
+          30
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "touch200",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          316,
+          257,
+          100
+        ],
+        "name": [
+          152,
+          339,
+          0,
+          18
+        ],
+        "time": [
+          226.09,
+          332,
+          62.91,
+          32
+        ],
+        "button": [
+          159.24,
+          332.88,
+          66.24,
+          66.24
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 20
+      },
+      "before": {
+        "box": [
+          56,
+          316,
+          257,
+          170
+        ],
+        "name": [
+          128,
+          326,
+          149,
+          40
+        ],
+        "time": [
+          88,
+          444,
+          62.91,
+          32
+        ],
+        "button": [
+          233,
+          442,
+          36,
+          36
+        ],
+        "preview": [
+          116,
+          402,
+          197,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          316,
+          257,
+          170
+        ],
+        "name": [
+          128,
+          326,
+          149,
+          40
+        ],
+        "time": [
+          88,
+          444,
+          62.91,
+          32
+        ],
+        "button": [
+          233,
+          442,
+          36,
+          36
+        ],
+        "preview": [
+          116,
+          402,
+          197,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "touch200",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        390,
+        844
+      ],
+      "coarse": true,
+      "main": {
+        "box": [
+          56,
+          316,
+          257,
+          100
+        ],
+        "name": [
+          152,
+          339,
+          0,
+          18
+        ],
+        "time": [
+          226.09,
+          332,
+          62.91,
+          32
+        ],
+        "button": [
+          159.24,
+          332.88,
+          66.24,
+          66.24
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 20
+      },
+      "before": {
+        "box": [
+          56,
+          316,
+          257,
+          170
+        ],
+        "name": [
+          128,
+          326,
+          149,
+          40
+        ],
+        "time": [
+          88,
+          444,
+          62.91,
+          32
+        ],
+        "button": [
+          233,
+          442,
+          36,
+          36
+        ],
+        "preview": [
+          116,
+          402,
+          197,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          56,
+          316,
+          257,
+          170
+        ],
+        "name": [
+          128,
+          326,
+          149,
+          40
+        ],
+        "time": [
+          88,
+          444,
+          62.91,
+          32
+        ],
+        "button": [
+          233,
+          442,
+          36,
+          36
+        ],
+        "preview": [
+          116,
+          402,
+          197,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "desktop",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          154,
+          260,
+          60
+        ],
+        "name": [
+          80,
+          166,
+          48.03,
+          18
+        ],
+        "time": [
+          230.55,
+          167,
+          31.45,
+          16
+        ],
+        "button": [
+          208,
+          170,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          154,
+          260,
+          74
+        ],
+        "name": [
+          76,
+          156,
+          106,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          206,
+          156,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          208,
+          204,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          154,
+          260,
+          74
+        ],
+        "name": [
+          76,
+          156,
+          106,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          206,
+          156,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          208,
+          204,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "desktop",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          154,
+          260,
+          60
+        ],
+        "name": [
+          80,
+          166,
+          48.03,
+          18
+        ],
+        "time": [
+          230.55,
+          167,
+          31.45,
+          16
+        ],
+        "button": [
+          208,
+          170,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          154,
+          260,
+          74
+        ],
+        "name": [
+          76,
+          156,
+          106,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          206,
+          156,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          208,
+          204,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          154,
+          260,
+          74
+        ],
+        "name": [
+          76,
+          156,
+          106,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          206,
+          156,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          208,
+          204,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "type200",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          236,
+          240,
+          88
+        ],
+        "name": [
+          100,
+          253,
+          0,
+          18
+        ],
+        "time": [
+          167.09,
+          246,
+          62.91,
+          32
+        ],
+        "button": [
+          126,
+          252,
+          56,
+          56
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 27
+      },
+      "before": {
+        "box": [
+          14,
+          236,
+          240,
+          166
+        ],
+        "name": [
+          86,
+          246,
+          132,
+          40
+        ],
+        "time": [
+          46,
+          362,
+          62.91,
+          32
+        ],
+        "button": [
+          182,
+          362,
+          32,
+          32
+        ],
+        "preview": [
+          74,
+          322,
+          180,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          236,
+          240,
+          166
+        ],
+        "name": [
+          86,
+          246,
+          132,
+          40
+        ],
+        "time": [
+          46,
+          362,
+          62.91,
+          32
+        ],
+        "button": [
+          182,
+          362,
+          32,
+          32
+        ],
+        "preview": [
+          74,
+          322,
+          180,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "type200",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          236,
+          240,
+          88
+        ],
+        "name": [
+          100,
+          253,
+          0,
+          18
+        ],
+        "time": [
+          167.09,
+          246,
+          62.91,
+          32
+        ],
+        "button": [
+          126,
+          252,
+          56,
+          56
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 27
+      },
+      "before": {
+        "box": [
+          14,
+          236,
+          240,
+          166
+        ],
+        "name": [
+          86,
+          246,
+          132,
+          40
+        ],
+        "time": [
+          46,
+          362,
+          62.91,
+          32
+        ],
+        "button": [
+          182,
+          362,
+          32,
+          32
+        ],
+        "preview": [
+          74,
+          322,
+          180,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          236,
+          240,
+          166
+        ],
+        "name": [
+          86,
+          246,
+          132,
+          40
+        ],
+        "time": [
+          46,
+          362,
+          62.91,
+          32
+        ],
+        "button": [
+          182,
+          362,
+          32,
+          32
+        ],
+        "preview": [
+          74,
+          322,
+          180,
+          40
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "quiet",
+      "theme": "light",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          112,
+          340,
+          60
+        ],
+        "name": [
+          80,
+          133,
+          136.67,
+          18
+        ],
+        "time": null,
+        "button": [
+          288,
+          128,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          124,
+          101.48,
+          32
+        ],
+        "time": null,
+        "button": [
+          286,
+          124,
+          32,
+          32
+        ],
+        "preview": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          124,
+          101.48,
+          32
+        ],
+        "time": null,
+        "button": [
+          286,
+          124,
+          32,
+          32
+        ],
+        "preview": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "quiet",
+      "theme": "dark",
+      "language": "en",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          112,
+          340,
+          60
+        ],
+        "name": [
+          80,
+          133,
+          136.67,
+          18
+        ],
+        "time": null,
+        "button": [
+          288,
+          128,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          124,
+          101.48,
+          32
+        ],
+        "time": null,
+        "button": [
+          286,
+          124,
+          32,
+          32
+        ],
+        "preview": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          124,
+          101.48,
+          32
+        ],
+        "time": null,
+        "button": [
+          286,
+          124,
+          32,
+          32
+        ],
+        "preview": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "local",
+      "theme": "light",
+      "language": "zh-CN",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          112,
+          340,
+          60
+        ],
+        "name": [
+          80,
+          124,
+          133.03,
+          18
+        ],
+        "time": [
+          310.55,
+          125,
+          31.45,
+          16
+        ],
+        "button": [
+          288,
+          128,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          114,
+          106.48,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          286,
+          114,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          148,
+          284,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          114,
+          106.48,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          286,
+          114,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          148,
+          284,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    },
+    {
+      "scene": "local",
+      "theme": "dark",
+      "language": "zh-CN",
+      "viewport": [
+        1280,
+        800
+      ],
+      "coarse": false,
+      "main": {
+        "box": [
+          14,
+          112,
+          340,
+          60
+        ],
+        "name": [
+          80,
+          124,
+          133.03,
+          18
+        ],
+        "time": [
+          310.55,
+          125,
+          31.45,
+          16
+        ],
+        "button": [
+          288,
+          128,
+          28,
+          28
+        ],
+        "preview": null,
+        "host": null,
+        "overflow": 0
+      },
+      "before": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          114,
+          106.48,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          286,
+          114,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          148,
+          284,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      },
+      "after": {
+        "box": [
+          14,
+          112,
+          340,
+          56
+        ],
+        "name": [
+          76,
+          114,
+          106.48,
+          32
+        ],
+        "time": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "button": [
+          286,
+          114,
+          32,
+          32
+        ],
+        "preview": [
+          70,
+          148,
+          284,
+          20
+        ],
+        "host": null,
+        "overflow": 0
+      }
+    }
+  ],
+  "sweep": [
+    {
+      "locale": "en",
+      "cases": 255,
+      "minWidth": 255,
+      "maxWidth": 305,
+      "footerCases": 245,
+      "overflowCases": 0
+    },
+    {
+      "locale": "zh-CN",
+      "cases": 255,
+      "minWidth": 255,
+      "maxWidth": 305,
+      "footerCases": 245,
+      "overflowCases": 0
+    }
+  ],
+  "videos": [
+    {
+      "scene": "tap",
+      "viewport": [
+        390,
+        812
+      ],
+      "theme": "light",
+      "locale": "en"
+    },
+    {
+      "scene": "keys",
+      "viewport": [
+        1280,
+        800
+      ],
+      "theme": "dark",
+      "locale": "en"
+    }
+  ],
+  "sha256": {
+    "keys-fix.mp4": "8ad0fd97420952b4bc183da8656b6794e9cd31371d653560cc296ad9cbe029c0",
+    "keys-previous.mp4": "ebe0c4629394ae0d4e63c1bead868f2bf29ba39a035d3679e24eb871efd78dbd",
+    "keys.mp4": "30ca90d983a805363f59cc6c1a3686b591b05202770236ef30e28b59b95df05a",
+    "panel-desktop.png": "956ca73d5ac8c9e332a725c837803bdfaa9bc197f7aed1fe222e0723a5efcf7d",
+    "panel-edge303.png": "171650e899a0305252d2c6f5f3846b619d253d5010a179e75f4a96ac6b8885c7",
+    "panel-edge304.png": "9e497aeea156186ab7979d48119b59929f5fce637ad69c08b332cd16c1823f8a",
+    "panel-local.png": "26728441e61568edcb0b6dfe6b46dcd9cec77da7a436b243b20a7a7b86774191",
+    "panel-phone375.png": "581a69c8fee7271d0ced5ba410c2bdc6b3e066c265612b1f6c9d15a8dbeab751",
+    "panel-phone390.png": "f120dae44fac106fac0d5c5671e2afcb116adcc5b7c878f0e16d99bd62979a48",
+    "panel-quiet.png": "d15b2c18c04c600b69271bc1887f0e43442847b156a6e4e41c5dbdb019d5a5ef",
+    "panel-touch150.png": "574b6fef3f0509884d0dc173c0f18d624db76569e961295e2bc0aabee60bde77",
+    "panel-touch200.png": "122c0c760cf453123b3cad165e2f4eddd7f044609b467c309c1a4d3be419e29b",
+    "panel-type200.png": "ad8e5bdc27e64312cc9baf2ddaf69c29a49235f689e021e5bb8ae01ba0f9e1fa",
+    "panel-wide384.png": "fcc9f5769d3aff2669ff534985d744fcf683b8e2e28f7185b6d0f34dd4e66485",
+    "tap-fix.mp4": "bb8188782fbc71d5c119b4b80816acca134938bf8346a1a836467f9baeb238e9",
+    "tap-previous.mp4": "40fbe2adc56ece402c394eb44a6f1c293702fa989a07739b65a35e1b39ec763a",
+    "tap.mp4": "3120746d52787d6d7a30caf09d7d57b2efc020fed8e1b268e786ff67159bae83"
+  }
+}
