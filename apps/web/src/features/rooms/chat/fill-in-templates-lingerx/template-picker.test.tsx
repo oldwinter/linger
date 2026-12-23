@@ -35,7 +35,7 @@ function change(value: string, cursor = value.length) {
 
 async function openTemplates() {
   fireEvent.click(await screen.findByRole("button", { name: "Templates" }));
-  return screen.getByRole("button", { name: "Write an email" });
+  return screen.findByRole("button", { name: "Write an email" });
 }
 
 describe("Chat fill-in templates", () => {

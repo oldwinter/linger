@@ -6,7 +6,7 @@ import {
   MagicWand01Icon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useLayoutEffect, useRef } from "react";
+import { lazy, startTransition, useLayoutEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { formatLocalSkillRuntimeLabel } from "@/features/skills/skill-frontmatter";
@@ -16,10 +16,7 @@ import { isImeComposition } from "@/lib/ime";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { composerMessages } from "./composer.messages";
-import {
-  TemplatePicker,
-  type TemplateTarget,
-} from "./fill-in-templates-lingerx/template-picker";
+import type { TemplateTarget } from "./fill-in-templates-lingerx/template-picker";
 import { templateMessages } from "./fill-in-templates-lingerx/templates.messages";
 import {
   lookupSkillToken,
@@ -31,6 +28,11 @@ import {
   type SkillSourceFilter,
   type SlashPickerItem,
 } from "./message-composer-references";
+
+const TemplatePicker = lazy(async () => ({
+  default: (await import("./fill-in-templates-lingerx/template-picker"))
+    .TemplatePicker,
+}));
 
 function skillSourceBadgeLabel(
   skill: MessageSkillOption,
@@ -122,7 +124,8 @@ export function ComposerSlashMenu({
     <button
       className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
       onClick={() => {
-        if (!templateTarget.isComposing.current) templateTarget.setOpen(true);
+        if (templateTarget.isComposing.current) return;
+        startTransition(() => templateTarget.setOpen(true));
       }}
       onKeyDown={(event) => {
         if (templateTarget.isComposing.current || isImeComposition(event)) {
