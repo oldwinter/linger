@@ -529,14 +529,15 @@ export function deriveRoomActionReceipts(
       untouched.push("off_device");
     }
 
+    const outboundTargets = [...sentByHost.keys()];
     receipts.push({
       externalAppActions,
       inboundBytes,
       messageId: targetMessageId,
       outboundBytes,
       outboundEstimated,
-      outboundTargets: [...sentByHost.keys()],
-      hasNonSendTarget: [...sentByHost.values()].includes(false),
+      outboundTargets,
+      hasNonSendTarget: outboundTargets.some((host) => !sentByHost.get(host)),
       proxy,
       unknownDestination,
       readItems,

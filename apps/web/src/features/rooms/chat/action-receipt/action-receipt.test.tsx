@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -53,6 +54,7 @@ import {
   clearActionReceiptNetwork,
   purgeMessageActionReceipts,
   upsertMessageActionReceipts,
+  useMessageActionReceipt,
   type MessageActionReceipt,
 } from "./action-receipt-store";
 
@@ -891,6 +893,26 @@ describe("Action receipt network evidence", () => {
       );
     },
   );
+
+  it("keeps the same receipt for replays but updates a changed route", () => {
+    upsertMessageActionReceipts([receiptFor([incoming])]);
+    const { result } = renderHook(() => useMessageActionReceipt("reply"));
+    const first = result.current;
+    act(() =>
+      upsertMessageActionReceipts([
+        receiptFor([{ ...incoming }]),
+        receiptFor([]),
+      ]),
+    );
+    expect(result.current).toBe(first);
+    act(() => upsertMessageActionReceipts([receiptFor([zeroProxy])]));
+    expect(result.current).toMatchObject({
+      outboundBytes: null,
+      inboundBytes: 512,
+      proxy: { sent: 0 },
+    });
+    expect(result.current).not.toBe(first);
+  });
 
   it("keeps proxy sends separate from a confirmed receive", () => {
     upsertMessageActionReceipts([
