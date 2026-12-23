@@ -122,9 +122,8 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "56 PRs launching Open Kitchen live browser takeover, Teach-a-Task (/teach), Fill-Not-Reveal Credential Vault with SHA-256 hash locks, Telegram Wave 1A, WebGL split terminals, and Plan A slim releases.",
 
     release_v0_10_0_title: "Resource Manager, Native Wrapped & Discord",
-    release_v0_10_0_motif: "Production Cut Pending",
     release_v0_10_0_summary:
-      "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel. Release showcase film is currently in production.",
+      "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel.",
 
     release_v0_11_0_title:
       "Native Swift iOS Parity, Feishu & Slack Channels & Atlas Theater",
@@ -146,28 +145,27 @@ export const evolutionReleaseVideoMessages = defineMessages(
   },
 );
 
-export interface ReleaseVideoMessageBundle {
-  readonly title: Message;
-  readonly motif: Message;
-  readonly summary: Message;
-}
-
-export function getReleaseVideoMessages(
+export function getReleaseVideoCopy(
   version: string,
-): ReleaseVideoMessageBundle {
+  t: (message: Message<string>) => string,
+) {
   const keyPrefix = `release_${version.replaceAll(".", "_")}`;
   const table = evolutionReleaseVideoMessages as Readonly<
-    Record<string, Message>
+    Record<string, Message<string> | undefined>
   >;
+  function text(field: "title" | "motif" | "summary") {
+    const message = table[`${keyPrefix}_${field}`];
+    return message ? t(message).trim() : "";
+  }
+
+  // A film can ship without a named visual motif. Only availability determines status.
+  const motif = text("motif");
+  const title = text("title");
   return {
-    title:
-      table[`${keyPrefix}_title`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
-    motif:
-      table[`${keyPrefix}_motif`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
-    summary:
-      table[`${keyPrefix}_summary`] ??
-      evolutionReleaseVideoMessages.inspectorCardEyebrow,
+    heading:
+      motif || title || t(evolutionReleaseVideoMessages.inspectorCardEyebrow),
+    subtitle: motif ? title : "",
+    title,
+    summary: text("summary"),
   };
 }

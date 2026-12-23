@@ -41,7 +41,7 @@ import {
 } from "./evolution-release-videos";
 import {
   evolutionReleaseVideoMessages as vm,
-  getReleaseVideoMessages,
+  getReleaseVideoCopy,
 } from "./evolution-release-videos.messages";
 
 type StageState =
@@ -170,7 +170,7 @@ export function AtlasReleaseTheaterModal({
   const isAirGapped = Boolean(status?.airGapped ?? bridge?.airGapped);
   const totalCacheBytes = status?.cacheDirBytes ?? 0;
 
-  const entryMsgs = getReleaseVideoMessages(entry.version);
+  const copy = getReleaseVideoCopy(entry.version, t);
   const baselineLabel =
     entry.baselineVersion === "edc9f5de"
       ? t(vm.baselineUpstreamFork)
@@ -481,7 +481,7 @@ export function AtlasReleaseTheaterModal({
               className="truncate text-sm font-semibold tracking-tight text-zinc-100"
               data-testid="theater-motif-title"
             >
-              {t(entryMsgs.motif)}
+              {copy.heading}
             </h2>
 
             <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
@@ -568,7 +568,7 @@ export function AtlasReleaseTheaterModal({
                   {t(vm.theaterLoading, { version: entry.version })}
                 </p>
                 <p className="font-mono text-xs text-zinc-400">
-                  {t(entryMsgs.motif)} · {durationLabel}
+                  {copy.heading} · {durationLabel}
                 </p>
               </div>
               <div className="h-1 w-44 overflow-hidden rounded-full bg-white/10">
@@ -734,7 +734,7 @@ export function AtlasReleaseTheaterModal({
 
           {/* Quiet Raycast Keyboard Hint Row */}
           <div className="hidden items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-zinc-500 sm:flex">
-            <span className="truncate">{t(entryMsgs.title)}</span>
+            <span className="truncate">{copy.subtitle}</span>
             <div className="flex shrink-0 items-center gap-3 font-mono text-[10px]">
               <span>{t(vm.theaterPlayPauseHint)}</span>
               <span>{t(vm.theaterSwitchHint)}</span>
@@ -767,7 +767,7 @@ function TheaterFallbackPoster({
   readonly onRetry?: () => void;
 }) {
   const t = useT();
-  const msgs = getReleaseVideoMessages(entry.version);
+  const copy = getReleaseVideoCopy(entry.version, t);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
 
   const bannerTitle =
@@ -873,11 +873,13 @@ function TheaterFallbackPoster({
             {t(vm.fallbackKeyHighlightsLabel)}
           </p>
           <h3 className="text-lg leading-tight font-semibold tracking-tight text-white sm:text-2xl">
-            {t(msgs.motif)}
+            {copy.heading}
           </h3>
-          <p className="text-xs font-medium text-zinc-300 sm:text-sm">
-            {t(msgs.title)}
-          </p>
+          {copy.subtitle ? (
+            <p className="text-xs font-medium text-zinc-300 sm:text-sm">
+              {copy.subtitle}
+            </p>
+          ) : null}
           <p
             className={cn(
               "text-xs leading-relaxed text-zinc-400 sm:text-sm",
@@ -885,7 +887,7 @@ function TheaterFallbackPoster({
             )}
             data-testid="theater-fallback-summary"
           >
-            {t(msgs.summary)}
+            {copy.summary}
           </p>
           <button
             aria-expanded={summaryExpanded}
