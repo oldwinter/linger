@@ -556,13 +556,17 @@
   --app-atmosphere-dot: transparent;
 }
 
+/* Full-window sky micro-glow layered above docked shell chrome (.app-navigation
+   z-40, .app-web-topbar / top controls z-45) and strictly below floating layers
+   (ActivityPopoverShell z-47/48, drawers/popovers z-50+, menus z-100+, toasts
+   z-200, and top-layer <dialog> modals / mobile navigation drawer). */
 .app-shell::after {
   content: "";
   position: fixed;
   inset: 0 0 auto 0;
   height: 240px;
   pointer-events: none;
-  z-index: 35;
+  z-index: 46;
   background-image: var(--app-atmosphere-glow);
   opacity: 0;
   transition: opacity 600ms ease;
@@ -580,5 +584,110 @@
 @media (prefers-reduced-motion: reduce) {
   .app-shell::after {
     transition: none;
+  }
+}
+
+/* Plan B sidebar immersion (active only when Live Atmosphere is enabled and
+   never on Pure Black OLED): soften the sidebar shell outline, vertical seam,
+   and nested card stroke so the top sky glow flows across the full window. */
+:root[data-desktop-shell][data-atmosphere="on"] {
+  --desktop-seam: rgb(0 0 0 / 5%);
+  --app-card-shadow:
+    0 0 0 1px rgb(0 0 0 / 3.2%), 0 1px 2px rgb(0 0 0 / 2.2%),
+    0 6px 18px rgb(0 0 0 / 3.5%);
+}
+
+:root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+    [data-theme-variant="black"]
+  ) {
+  --desktop-seam: rgb(255 255 255 / 5.5%);
+  --app-card-shadow:
+    0 0 0 1px rgb(255 255 255 / 4.8%), 0 2px 6px rgb(0 0 0 / 34%),
+    0 8px 22px rgb(0 0 0 / 42%);
+}
+
+:root[data-atmosphere="on"]:not([data-theme-variant="black"])
+  .another-me-card:not([data-active="true"]) {
+  background-color: hsl(var(--town-card) / 0.88);
+  box-shadow:
+    0 0 0 1px rgb(26 25 26 / 4.2%),
+    0 1px 2px rgb(0 0 0 / 2%);
+}
+
+:root[data-theme="dark"][data-atmosphere="on"]:not([data-theme-variant="black"])
+  .another-me-card:not([data-active="true"]) {
+  background-color: hsl(var(--town-card) / 0.8);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 5.5%);
+}
+
+@media (min-width: 48rem) {
+  :root[data-desktop-shell][data-atmosphere="on"]
+    .app-navigation
+    .room-secondary-navigation-list,
+  :root[data-desktop-shell][data-atmosphere="on"]
+    .app-navigation
+    .live-center-sidebar-surface {
+    background: color-mix(in srgb, var(--app-surface) 52%, var(--app-sidebar));
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-navigation
+    .app-secondary-navigation {
+    background: transparent;
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-navigation
+    .room-secondary-navigation-list,
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-navigation
+    .live-center-sidebar-surface {
+    background: color-mix(in srgb, var(--app-sidebar) 88%, var(--app-canvas));
+  }
+
+  :root[data-desktop-shell][data-atmosphere="on"]
+    .app-shell:has(.app-navigation[data-secondary-navigation])
+    .app-room-surface
+    > .room-header {
+    border-left-color: rgb(0 0 0 / 3.5%);
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:has(.app-navigation[data-secondary-navigation])
+    .app-room-surface
+    > .room-header {
+    border-left-color: rgb(255 255 255 / 4%);
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-navigation:not([data-workspace-adjoined]) {
+    border-right-color: hsl(var(--town-border) / 0.42);
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-web-topbar {
+    border-bottom-color: hsl(var(--town-border) / 0.45);
+    background: hsl(var(--town-card) / 0.9);
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not([data-theme="dark"])
+    .app-navigation,
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not([data-theme="dark"])
+    .app-primary-navigation,
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not([data-theme="dark"])
+    .app-secondary-navigation {
+    background: color-mix(in srgb, var(--app-surface) 74%, var(--app-sidebar));
   }
 }

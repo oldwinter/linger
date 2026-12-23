@@ -129,16 +129,14 @@ describe("Subtle Live Atmosphere (offline solar & World Radio sync)", () => {
     );
   });
 
-  it("renders the glow as a non-blocking top overlay above work surfaces while suppressing World Radio and Pure Black", () => {
-    const css = readFileSync(
-      path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "visual-theme.css",
-      ),
-      "utf8",
-    );
+  it("renders the glow across docked shell chrome while staying below floating overlays and suppressing World Radio and Pure Black", () => {
+    const appDir = path.dirname(fileURLToPath(import.meta.url));
+    const webSrcDir = path.resolve(appDir, "..");
+    const css = readFileSync(path.resolve(appDir, "visual-theme.css"), "utf8");
 
-    // Must render via .app-shell::after (not occluded .app-shell::before) at z-index 35.
+    // Must render via .app-shell::after (not occluded .app-shell::before) at z-index 46:
+    // above .app-navigation (40) and .app-web-topbar/top controls (45), and strictly below
+    // ActivityPopoverShell (47/48), floating popovers/drawers (50+), and menus (100+).
     expect(css).not.toMatch(/\.app-shell::before\b/u);
     const afterBlock = css.match(/\.app-shell::after\s*\{([^}]*)\}/u)?.[1];
     expect(afterBlock).toBeDefined();
@@ -146,12 +144,61 @@ describe("Subtle Live Atmosphere (offline solar & World Radio sync)", () => {
     expect(afterBlock).toMatch(/inset:\s*0 0 auto 0;/u);
     expect(afterBlock).toMatch(/height:\s*240px;/u);
     expect(afterBlock).toMatch(/pointer-events:\s*none;/u);
-    expect(afterBlock).toMatch(/z-index:\s*35;/u);
+    const afterZMatch = afterBlock?.match(/z-index:\s*(\d+);/u);
+    expect(afterZMatch).not.toBeNull();
+    const afterZ = Number(afterZMatch![1]);
+    expect(afterZ).toBe(46);
+    expect(afterZ).toBeGreaterThan(45);
+    expect(afterZ).toBeLessThan(47);
+
+    // Floating top-zone overlays and drawers stay strictly above .app-shell::after.
+    const activityShellSrc = readFileSync(
+      path.resolve(
+        webSrcDir,
+        "features/rooms/action-center/popover-lingerx/activity-popover-shell.tsx",
+      ),
+      "utf8",
+    );
+    expect(activityShellSrc).toMatch(/z-\[47\]/u);
+    expect(activityShellSrc).toMatch(/z-\[48\]/u);
+
+    const pocketNoteSrc = readFileSync(
+      path.resolve(
+        webSrcDir,
+        "features/rooms/pocket-notes/pocket-note-panel.tsx",
+      ),
+      "utf8",
+    );
+    expect(pocketNoteSrc).toMatch(/app-floating-enter fixed z-50/u);
+
+    const workItemInspectorSrc = readFileSync(
+      path.resolve(
+        webSrcDir,
+        "features/rooms/chat/direct-room-work-item-inspector.tsx",
+      ),
+      "utf8",
+    );
+    expect(workItemInspectorSrc).toMatch(
+      /work-item-inspector-backdrop fixed inset-0 z-50/u,
+    );
 
     // Gradient centers sit on the top viewport edge instead of clipped off-screen negative y.
     expect(css).toMatch(/at 22% 0%/u);
     expect(css).toMatch(/at 80% 0%/u);
     expect(css).not.toMatch(/at \d+% -\d+%/u);
+
+    // Sidebar shell/seam softening is strictly scoped to [data-atmosphere="on"]
+    // and never leaks into data-atmosphere="off" or Pure Black OLED.
+    expect(css).toMatch(
+      /:root\[data-desktop-shell\]\[data-atmosphere="on"\][\s\S]*--desktop-seam:/u,
+    );
+    expect(css).toMatch(
+      /:root\[data-desktop-shell\]\[data-atmosphere="on"\][\s\S]*\.room-secondary-navigation-list/u,
+    );
+    expect(css).toMatch(
+      /:root\[data-atmosphere="on"\]:not\(\[data-theme-variant="black"\]\)[\s\S]*\.another-me-card:not\(\[data-active="true"\]\)/u,
+    );
+    expect(css).not.toMatch(/^\s*\.room-secondary-navigation-list\s*\{/mu);
 
     // World Radio full-screen stage and Pure Black OLED stay completely clean.
     expect(css).toMatch(
