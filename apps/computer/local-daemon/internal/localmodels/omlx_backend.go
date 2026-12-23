@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -2011,6 +2013,49 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	}
 
 	escaped := url.PathEscape(served)
+	// ONE dispatch-aware failure handler shared by the primary admin
+	// POST and the 401/404 fallback POST. Order matters: termination of
+	// the original generation (deliberate stop, replacement, child
+	// exit, backend Close) releases immediately; a PROVEN unsent
+	// request (cancelled before dispatch, or standard transport failed
+	// before writing headers) also releases cleanly so fresh retries
+	// succeed with zero polls; a possibly-sent request whose response
+	// was lost (caller cancellation mid-POST or client timeout with a
+	// live parent context) publishes failure once and RETAINS the
+	// original op under the tracker until terminal confirmation or
+	// termination — releasing there would let an unload succeed that
+	// the queued load then undoes, and forbid duplicate admissions.
+	handleLoadPostError := func(dispatched bool) error {
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			b.releaseAsyncAdmission(op, false)
+			return cause
+		}
+		if !dispatched {
+			b.releaseAsyncAdmission(op, false)
+			return errors.New("omlx load request failed")
+		}
+		b.publishAsyncResult(op, false, false)
+		b.acceptAsyncLoad(op)
+		return errors.New("omlx load request failed")
+	}
+	// Pre-dispatch guard immediately before EACH POST (also after the
+	// settings/prefill PUT above): a context cancelled before dispatch
+	// never reaches the server, so release cleanly instead of retaining
+	// an admission no POST backs — fresh retries must not join it.
+	prePostGuard := func() error {
+		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+			b.releaseAsyncAdmission(op, false)
+			return cause
+		}
+		if ctx.Err() != nil {
+			b.releaseAsyncAdmission(op, false)
+			return ctx.Err()
+		}
+		return nil
+	}
+	if err := prePostGuard(); err != nil {
+		return err
+	}
 	// EVERY managed POST (admin and the 401/404 fallback) is fenced by the
 	// same deliberate-stop + generation check, and registered so an
 	// external Stop cancels it in flight.
@@ -2019,41 +2064,24 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		b.releaseAsyncAdmission(op, false)
 		return guardErr
 	}
-	statusCode, err := b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
+	statusCode, dispatched, err := b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
 	reqDone()
 	if err != nil {
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-			b.releaseAsyncAdmission(op, false)
-			return cause
-		}
-		if ctx.Err() != nil {
-			// Cancellation landed while the POST was in flight: the
-			// server may already have accepted the load even though
-			// the client saw an error. Publish the failure to
-			// callers but RETAIN ownership under the tracker until a
-			// terminal signal or termination — releasing here would
-			// let an unload succeed that the queued load then undoes.
-			b.publishAsyncResult(op, false, false)
-			b.acceptAsyncLoad(op)
-			return errors.New("omlx load request failed")
-		}
-		b.releaseAsyncAdmission(op, false)
-		return errors.New("omlx load request failed")
+		return handleLoadPostError(dispatched)
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
+		if err := prePostGuard(); err != nil {
+			return err
+		}
 		reqCtx, reqDone, guardErr = b.beginManagedRequest(ctx, op.gen, managedEntry)
 		if guardErr != nil {
 			b.releaseAsyncAdmission(op, false)
 			return guardErr
 		}
-		statusCode, err = b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
+		statusCode, dispatched, err = b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
 		reqDone()
 		if err != nil {
-			b.releaseAsyncAdmission(op, false)
-			if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-				return cause
-			}
-			return errors.New("omlx load request failed")
+			return handleLoadPostError(dispatched)
 		}
 	}
 	if statusCode == http.StatusAccepted {
@@ -2121,34 +2149,63 @@ func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
 	}
 }
 
-func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, error) {
+// postModelLifecycle POSTs a lifecycle request and reports dispatch
+// evidence alongside the HTTP status: dispatched is true when the
+// request may have reached the server (httptrace WroteHeaders/
+// WroteRequest fired, or a non-standard RoundTripper failed without
+// trace evidence). dispatched is false only when the request is PROVEN
+// unsent: context already cancelled before Do, or the standard
+// http.Transport failed before writing headers (pre-dial cancellation,
+// connection refused). Callers use this to distinguish an ambiguous
+// response loss (retain load ownership) from a confirmed unsent
+// request (release cleanly).
+func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, bool, error) {
 	if validatedLoopbackURL(endpoint) == "" {
-		return 0, errors.New("refusing non-loopback omlx lifecycle request")
+		return 0, false, errors.New("refusing non-loopback omlx lifecycle request")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
+	if ctx.Err() != nil {
+		return 0, false, ctx.Err()
+	}
+	var dispatched atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { dispatched.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { dispatched.Store(true) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		if dispatched.Load() {
+			return 0, true, err
+		}
+		if client.Transport == nil {
+			return 0, false, err
+		}
+		if _, standard := client.Transport.(*http.Transport); standard {
+			return 0, false, err
+		}
+		// Custom RoundTripper without trace evidence: once Do started,
+		// the request may have been handled — treat as possibly sent.
+		return 0, true, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	return resp.StatusCode, nil
+	return resp.StatusCode, true, nil
 }
 
 // postModelUnloadBounded issues one bounded, generation-fenced unload
 // POST to cancel a queued async load whose status endpoints are
 // unsupported. It bypasses UnloadModel's settlement wait (which would
 // wait on this very operation): the POST is only a cancellation attempt —
-// ownership is released by the tracker only when a later terminal signal
-// (explicit legacy idle, confirmed loaded, or child exit) confirms the
-// queued work's fate.
+// it never releases ownership; the tracker releases only on a later
+// terminal signal (confirmed loaded) or termination.
 func (b *OMLXBackend) postModelUnloadBounded(op *omlxAsyncLoadOp) {
 	if op == nil {
 		return
@@ -2166,7 +2223,7 @@ func (b *OMLXBackend) postModelUnloadBounded(op *omlxAsyncLoadOp) {
 	if guardErr != nil {
 		return
 	}
-	statusCode, err := b.postModelLifecycle(reqCtx, b.client, b.baseURL+"/admin/api/models/"+escaped+"/unload")
+	statusCode, _, err := b.postModelLifecycle(reqCtx, b.client, b.baseURL+"/admin/api/models/"+escaped+"/unload")
 	reqDone()
 	if err != nil || (statusCode != http.StatusUnauthorized && statusCode != http.StatusNotFound) {
 		return
@@ -2178,7 +2235,7 @@ func (b *OMLXBackend) postModelUnloadBounded(op *omlxAsyncLoadOp) {
 	if guardErr != nil {
 		return
 	}
-	_, _ = b.postModelLifecycle(reqCtx, b.client, b.baseURL+"/v1/models/"+escaped+"/unload")
+	_, _, _ = b.postModelLifecycle(reqCtx, b.client, b.baseURL+"/v1/models/"+escaped+"/unload")
 	reqDone()
 }
 
