@@ -8,7 +8,7 @@ let server: ViteDevServer;
 test.beforeAll(async () => {
   server = await createServer({
     root: fileURLToPath(new URL("../", import.meta.url)),
-    server: { host: "127.0.0.1", port: 0, hmr: false },
+    server: { host: "127.0.0.1", strictPort: false, hmr: false, ws: false },
   });
   await server.listen();
 });
@@ -204,6 +204,9 @@ test("empty titles stay aligned with actions beside or above their details", asy
     "Planner This computer",
   );
   await expect(local.getByText("This computer", { exact: true })).toBeVisible();
+  const hostTag = local.locator("[data-agent-host-tag]");
+  await expect(hostTag).toHaveCSS("font-size", "11px");
+  await expect(hostTag).toHaveCSS("font-weight", "400");
   await expect(local.getByText("Draft")).toBeVisible();
   await expect(page.getByText("Snoozed")).toBeVisible();
   for (const id of ["empty", "pinned", "Laptop", "Studio"]) {
@@ -316,6 +319,42 @@ test("a failed read update sits below the chat and its buttons", async ({
 
 test.describe("touch", () => {
   test.use({ hasTouch: true, viewport: { width: 375, height: 812 } });
+  test("the default mobile drawer keeps pinned Room and Agent names clear of actions", async ({
+    page,
+  }) => {
+    await openList(page, "?web&details&drawer");
+    const drawer = page.locator("aside.app-navigation");
+    await expect(drawer).toHaveAttribute("data-expanded", "false");
+    for (const [width, height] of [
+      [375, 812],
+      [390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const id of ["pinned", "Laptop"]) {
+        const row = drawer.locator(`[data-room-row="${id}"]`);
+        const title = row.getByText(
+          /^(Planning the autumn field trip|Planner)$/,
+        );
+        const text = await box(title);
+        if (id === "pinned") expect(text.width).toBeGreaterThan(150);
+        else
+          expect(
+            await title.evaluate((el) => el.scrollWidth - el.clientWidth),
+          ).toBe(0);
+        const preview = await box(row.getByText("Meet at the trailhead."));
+        const time = await box(row.getByText("2345d"));
+        const more = row.getByRole("button", { name: /More actions/ });
+        expect(time.top).toBeGreaterThanOrEqual(preview.bottom);
+        expect((await box(more)).top).toBeGreaterThanOrEqual(preview.bottom);
+        await more.tap();
+        await expect(page.getByRole("menu")).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("menu")).toBeHidden();
+        expect(await box(title)).toEqual(text);
+      }
+    }
+  });
+
   for (const language of ["en", "zh-CN"]) {
     test(`keeps touch titles and details clear of older dates in ${language}`, async ({
       page,
@@ -352,7 +391,7 @@ test.describe("touch", () => {
               );
         await expect(hint).toBeAttached();
         const time = row.getByText("2345d");
-        for (const width of [304, 320, 360]) {
+        for (const width of [256, 258, 262, 263, 267, 303, 304, 320, 360]) {
           await size(row, width);
           const text = await box(title);
           const clock = await box(time);
@@ -361,12 +400,23 @@ test.describe("touch", () => {
             row.getByTestId(new RegExp("new-side-chat-" + id + "$")),
           );
           expect(text.width).toBeGreaterThanOrEqual(id === "snoozed" ? 24 : 40);
-          expect(text.right).toBeLessThanOrEqual(clock.left);
           expect(clock.right).toBeLessThanOrEqual(create.left);
-          expect(create.width).toBe(40);
-          expect((await box(draft)).top).toBeGreaterThanOrEqual(clock.bottom);
-          expect(detail.top).toBeGreaterThanOrEqual(clock.bottom);
-          expect(detail.right).toBeLessThanOrEqual(create.left);
+          if (width < 304) {
+            const preview = await box(row.getByText("Meet at the trailhead."));
+            if (id === "pinned") expect(text.width).toBeGreaterThan(150);
+            expect(create.width).toBe(36);
+            expect((await box(draft)).top).toBeGreaterThanOrEqual(text.bottom);
+            expect(detail.top).toBeGreaterThanOrEqual(text.bottom);
+            expect(detail.bottom).toBeLessThanOrEqual(preview.top);
+            expect(preview.bottom).toBeLessThanOrEqual(clock.top);
+            expect(preview.bottom).toBeLessThanOrEqual(create.top);
+          } else {
+            expect(text.right).toBeLessThanOrEqual(clock.left);
+            expect(create.width).toBe(40);
+            expect((await box(draft)).top).toBeGreaterThanOrEqual(clock.bottom);
+            expect(detail.top).toBeGreaterThanOrEqual(clock.bottom);
+            expect(detail.right).toBeLessThanOrEqual(create.left);
+          }
           expect(detail.width).toBeGreaterThan(20);
           if (id === "Laptop")
             await expect(hint.getByText("·", { exact: true })).toBeHidden();

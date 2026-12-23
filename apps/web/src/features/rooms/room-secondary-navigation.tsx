@@ -2828,24 +2828,26 @@ function NavSection({
 // The first track centers the title, time and actions together. Details and
 // previews each have their own content-sized track, which collapses when empty.
 // The link spans the optional action footer so gaps still open the chat.
+// Below 19rem, a pin, a four-digit age and two touch targets would leave
+// too little space for the name in the default mobile drawer.
 const roomNavClass = cn(
   "workspace-nav-row col-span-full row-start-1 row-end-4 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center gap-0! rounded-lg py-0! pl-2 text-foreground",
   "[&>:first-child]:row-span-3",
   "@max-[11rem]/room-row:[&>:first-child]:size-[28px]! @max-[11rem]/room-row:[&>:first-child]:mr-0!",
   "@max-[10rem]/room-row:row-end-5 @max-[10rem]/room-row:py-1!",
-  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-end-5 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:py-1!",
+  "[@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:row-end-5 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:py-1!",
 );
 
 const roomRowTime = cn(
   "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:is(:hover,:has(:focus-visible),[data-menu-open])]/room:hidden",
   "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-center pr-2 text-2xs leading-4 tabular-nums text-app-muted",
   "@max-[10rem]/room-row:col-start-1 @max-[10rem]/room-row:col-end-4 @max-[10rem]/room-row:row-start-4 @max-[10rem]/room-row:justify-self-start @max-[10rem]/room-row:pr-0",
-  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pr-0",
+  "[@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:pr-0",
 );
 
 const roomRowPreview = cn(
   "room-row-preview col-start-2 -col-end-1 row-start-3 flex min-w-0 flex-wrap items-center gap-x-1.5 self-start pr-2 pb-1 pl-1.5 empty:hidden",
-  "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
+  "[@media(hover:none),(pointer:coarse)]:@min-[19rem]/room-row:col-end-4",
   "[&>.row-reveal-hide]:max-w-full [&>.row-reveal-hide]:flex-wrap [&>.row-reveal-hide]:justify-end [&>.row-reveal-hide>.flex]:min-w-0",
 );
 
@@ -2943,8 +2945,8 @@ function NavRow({
             "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:opacity-0",
             // Coarse pointers and the smallest columns keep actions visible.
             "@max-[10rem]/room-row:[&>button]:row-start-4 @max-[10rem]/room-row:[&>button]:mb-1",
-            "[@media(hover:none),(pointer:coarse)]:[&>button]:size-[36px] [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:mb-1",
-            "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:size-[40px] [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:row-end-4",
+            "[@media(hover:none),(pointer:coarse)]:[&>button]:size-[36px] [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:[&>button]:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:[&>button]:mb-1",
+            "[@media(hover:none),(pointer:coarse)]:@min-[19rem]/room-row:[&>button]:size-[40px] [@media(hover:none),(pointer:coarse)]:@min-[19rem]/room-row:[&>button]:row-end-4",
           )}
         >
           {actions}
@@ -3022,20 +3024,20 @@ function RoomRowTitle({
     <span
       className={cn(
         "col-start-2 -col-end-1 row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center text-sm leading-[max(32px,1.25rem)] font-medium text-foreground",
-        "@max-[10rem]/room-row:leading-5 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:leading-5",
-        "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
+        "@max-[10rem]/room-row:leading-5 [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:leading-5",
+        "[@media(hover:none),(pointer:coarse)]:@min-[19rem]/room-row:col-end-4",
         className,
       )}
     >
       <span
         className={cn(
           "flex min-w-0 items-center gap-x-1",
-          "@max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full",
+          "@max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-span-full",
           hasDetails &&
             "@max-[19rem]/room-row:contents [@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:contents",
         )}
       >
-        <span className="my-[2px] flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full">
+        <span className="my-[2px] flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[19rem]/room-row:col-span-full">
           <span className="min-w-0 truncate">{children}</span>
           {pinned ? <RoomPinnedMarker /> : null}
         </span>

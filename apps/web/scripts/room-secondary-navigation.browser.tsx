@@ -9,6 +9,7 @@ import {
   muteRoomMention,
   setRoomMentionSnooze,
 } from "@/features/rooms/room-mention-snooze";
+import { RoomNavigation } from "@/features/rooms/room-navigation";
 import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setLanguage } from "@/i18n/language";
@@ -170,49 +171,66 @@ runtime.server
     })),
     page: { has_more: false },
   }));
+const list = [
+  room,
+  pinned,
+  ...peers,
+  project,
+  empty,
+  ...(details ? [snoozed] : []),
+];
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={new QueryClient()}>
     <TeamHubRuntimeProvider runtime={runtime}>
-      <MemoryRouter>
-        <div
-          className="app-navigation"
-          style={
-            {
-              display: "flex",
-              height: "100vh",
-              "--sidebar-width": "340px",
-            } as CSSProperties
-          }
+      {options.has("drawer") ? (
+        <MemoryRouter
+          initialEntries={[`/t/${tenant.id}/rooms/${room.id}/chat`]}
         >
-          <RoomSecondaryNavigation
+          <RoomNavigation
             accountId={accountId}
+            mobileOpen
             onCloseMobile={() => undefined}
             onCreateRoom={() => undefined}
-            rooms={[
-              room,
-              pinned,
-              ...peers,
-              project,
-              empty,
-              ...(details ? [snoozed] : []),
-            ]}
-            runningTasks={[
-              {
-                assignee_agent_id: "Studio",
-                assignee_name: "Planner",
-                origin_room_id: project.id,
-                started_at: now.toISOString(),
-                status: "running",
-                task_id: "plan",
-                title: "Plan",
-                work_item_id: "plan",
-              },
-            ]}
-            runningRoomIds={[room.id]}
+            rooms={list}
             tenant={tenant}
+            username="Planner"
           />
-        </div>
-      </MemoryRouter>
+        </MemoryRouter>
+      ) : (
+        <MemoryRouter>
+          <div
+            className="app-navigation"
+            style={
+              {
+                display: "flex",
+                height: "100vh",
+                "--sidebar-width": "340px",
+              } as CSSProperties
+            }
+          >
+            <RoomSecondaryNavigation
+              accountId={accountId}
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={list}
+              runningTasks={[
+                {
+                  assignee_agent_id: "Studio",
+                  assignee_name: "Planner",
+                  origin_room_id: project.id,
+                  started_at: now.toISOString(),
+                  status: "running",
+                  task_id: "plan",
+                  title: "Plan",
+                  work_item_id: "plan",
+                },
+              ]}
+              runningRoomIds={[room.id]}
+              tenant={tenant}
+            />
+          </div>
+        </MemoryRouter>
+      )}
     </TeamHubRuntimeProvider>
   </QueryClientProvider>,
 );
