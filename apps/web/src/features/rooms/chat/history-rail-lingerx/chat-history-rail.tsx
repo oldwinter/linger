@@ -1,8 +1,4 @@
 import {
-  ArrowTurnBackwardIcon,
-  LeftToRightListBulletIcon,
-} from "@hugeicons/core-free-icons";
-import {
   memo,
   type WheelEvent as ReactWheelEvent,
   useCallback,
@@ -11,18 +7,24 @@ import {
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 
-import { Icon } from "@/components/ui/icon";
 import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
+import { useTranslation } from "@/i18n/use-translation";
 
 import type { DocumentCardMetadata } from "../../files/document-card-metadata";
-import { chatHistoryRailMessages as m } from "./chat-history-rail.messages";
+import type {
+  ReadingFollowIntent,
+  ScrollToMessageResult,
+} from "../use-room-timeline-scroll";
+import {
+  HistoryRailCompactTrigger,
+  HistoryRailReturnCapsule,
+  HistoryRailTickStrip,
+} from "./chat-history-rail-parts";
 import { ChatHistoryRailPopover } from "./chat-history-rail-popover";
 import {
+  arePromptInputsEquivalent,
   buildRailTicks,
   extractPromptEntries,
   HISTORY_RAIL_MIN_PROMPTS,
@@ -32,25 +34,30 @@ import {
   historyRailShortcutLabel,
   isHistoryRailShortcut,
   isNearBottomMetrics,
+  isTimelineSurfaceActive,
+  MIN_RETURN_DISPLACEMENT_PX,
   type ReturnAnchorSnapshot,
   shouldAutoDismissReturnAnchor,
   stepHighlightedIndex,
 } from "./rail-navigation-state";
-import { useStableUserPrompts } from "./use-stable-user-prompts";
 
 const HOVER_OPEN_DELAY_MS = 140;
 const HOVER_CLOSE_DELAY_MS = 220;
 const SMOOTH_JUMP_SETTLE_GUARD_MS = 650;
 const MOBILE_BREAKPOINT_QUERY = "(max-width: 767px)";
+const NARROW_DESKTOP_PANE_WIDTH_PX = 720;
 
 export interface ChatHistoryRailProps {
   readonly awayFromLatest: boolean;
   readonly documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
+  readonly isAutoFollowingBottom?: () => boolean;
+  readonly isProgrammaticNavActive?: () => boolean;
   readonly messages: readonly TeamHubMessage[];
-  readonly onJumpToMessage: (messageId: string) => boolean;
+  readonly onJumpToMessage: (messageId: string) => ScrollToMessageResult;
   readonly onReturnToPosition: (anchor: ReturnAnchorSnapshot) => void;
   readonly presentations?: Readonly<Record<string, TeamHubMessagePresentation>>;
   readonly roomId: string;
+  readonly showUnreadJump?: boolean;
   readonly timelineElement: HTMLDivElement | null;
 }
 
@@ -82,8 +89,6 @@ function findActivePromptInViewport(
     return entries.at(-1)?.id ?? null;
   }
 
-  // Binary search the last user prompt whose top sits above the reading line
-  // (55% down the viewport). Only O(log N) layout reads even on 200+ turns.
   const probeY = viewportRect.top + viewportRect.height * 0.55;
   const measured = new Map<number, DOMRect | null>();
   const getRect = (index: number): DOMRect | null => {
@@ -104,7 +109,6 @@ function findActivePromptInViewport(
     const mid = (low + high) >> 1;
     const rect = getRect(mid);
     if (!rect) {
-      // If this prompt isn't mounted, probe linearly nearby without throwing.
       high = mid - 1;
       continue;
     }
@@ -120,25 +124,7 @@ function findActivePromptInViewport(
   return entries[0]!.id;
 }
 
-function findVisibleAnchorMessageId(timeline: HTMLDivElement): string | null {
-  const rows = timeline.querySelectorAll<HTMLElement>("[data-message-id]");
-  if (rows.length === 0) return null;
-  const top = timeline.getBoundingClientRect().top;
-  let low = 0;
-  let high = rows.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (rows[mid]!.getBoundingClientRect().bottom > top) high = mid;
-    else low = mid + 1;
-  }
-  return (
-    rows[low]?.dataset.messageId ??
-    rows[rows.length - 1]?.dataset.messageId ??
-    null
-  );
-}
-
-function isNarrowViewport(): boolean {
+function readNarrowViewport(): boolean {
   if (typeof window === "undefined") return false;
   if (typeof window.matchMedia === "function") {
     return window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches;
@@ -146,36 +132,129 @@ function isNarrowViewport(): boolean {
   return window.innerWidth < 768;
 }
 
+interface ReadingPositionSnapshot {
+  readonly anchorMessageId: string | null;
+  readonly anchorOffset: number | null;
+  readonly followIntent: ReadingFollowIntent;
+  readonly originScrollTop: number;
+  readonly wasAtBottom: boolean;
+}
+
+function captureTimelineReadingPosition(
+  timeline: HTMLDivElement,
+  isAutoFollowingBottom?: () => boolean,
+): ReadingPositionSnapshot {
+  const maxScrollTop = Math.max(
+    0,
+    timeline.scrollHeight - timeline.clientHeight,
+  );
+  const hasScrollableGeometry = timeline.scrollHeight > timeline.clientHeight;
+  const nearBottom = hasScrollableGeometry
+    ? isNearBottomMetrics({
+        clientHeight: timeline.clientHeight,
+        scrollHeight: timeline.scrollHeight,
+        scrollTop: timeline.scrollTop,
+      })
+    : true;
+  const followIntent: ReadingFollowIntent = (
+    isAutoFollowingBottom ? isAutoFollowingBottom() : nearBottom
+  )
+    ? "follow_bottom"
+    : "manual";
+  const rows = timeline.querySelectorAll<HTMLElement>(
+    "[data-message-id], [data-receipt-message-ids]",
+  );
+  const timelineTop = timeline.getBoundingClientRect().top;
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rows[mid]!.getBoundingClientRect().bottom > timelineTop) high = mid;
+    else low = mid + 1;
+  }
+  const anchorEl = rows[low] ?? null;
+  const anchorMessageId = anchorEl
+    ? (anchorEl.dataset.messageId ??
+      anchorEl.dataset.receiptMessageIds?.split(",")[0] ??
+      null)
+    : null;
+  return {
+    anchorMessageId,
+    anchorOffset: anchorEl
+      ? anchorEl.getBoundingClientRect().top - timelineTop
+      : null,
+    followIntent,
+    originScrollTop: hasScrollableGeometry
+      ? Math.max(0, Math.min(timeline.scrollTop, maxScrollTop))
+      : timeline.scrollTop,
+    wasAtBottom: nearBottom,
+  };
+}
+
+function restorePreviousFocus(target: HTMLElement | null): void {
+  if (!target?.isConnected) return;
+  window.requestAnimationFrame(() => {
+    if (target.isConnected) {
+      target.focus({ preventScroll: true });
+    }
+  });
+}
+
+function areHistoryRailPropsEqual(
+  prev: ChatHistoryRailProps,
+  next: ChatHistoryRailProps,
+): boolean {
+  if (
+    prev.awayFromLatest !== next.awayFromLatest ||
+    prev.isAutoFollowingBottom !== next.isAutoFollowingBottom ||
+    prev.isProgrammaticNavActive !== next.isProgrammaticNavActive ||
+    prev.onJumpToMessage !== next.onJumpToMessage ||
+    prev.onReturnToPosition !== next.onReturnToPosition ||
+    prev.roomId !== next.roomId ||
+    prev.showUnreadJump !== next.showUnreadJump ||
+    prev.timelineElement !== next.timelineElement
+  ) {
+    return false;
+  }
+  return arePromptInputsEquivalent(prev, next);
+}
+
 /**
  * Quiet right-edge Chat History Rail with hover/keyboard Raycast-style
  * quick-preview popover, mobile bottom sheet drawer, and return capsule.
  */
-export const ChatHistoryRail = memo(function ChatHistoryRail({
+function ChatHistoryRailImpl({
   awayFromLatest,
   documentMetadata,
+  isAutoFollowingBottom,
+  isProgrammaticNavActive,
   messages,
   onJumpToMessage,
   onReturnToPosition,
   presentations,
   roomId,
+  showUnreadJump = false,
   timelineElement,
 }: ChatHistoryRailProps) {
-  const t = useT();
-  const stableUserPrompts = useStableUserPrompts(messages);
+  const { language, t } = useTranslation();
   const entries = useMemo(
     () =>
-      extractPromptEntries(stableUserPrompts, {
+      extractPromptEntries(messages, {
         documentMetadata,
+        language,
         presentations,
         t,
       }),
-    [documentMetadata, presentations, stableUserPrompts, t],
+    [documentMetadata, language, messages, presentations, t],
   );
 
-  const railRef = useRef<HTMLDivElement>(null);
+  const railRef = useRef<HTMLElement>(null);
+  const overlayRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
+  const openModeRef = useRef<OpenMode>({ kind: "closed" });
+  const hopCounterRef = useRef(0);
   const userInteractedSinceJumpRef = useRef(false);
   const settledFromJumpRef = useRef(false);
   const leftOriginZoneRef = useRef(false);
@@ -190,9 +269,17 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
     readonly roomId: string;
     readonly snapshot: ReturnAnchorSnapshot;
   } | null>(null);
-  const [mobileHeaderSlot, setMobileHeaderSlot] = useState<Element | null>(
-    null,
-  );
+  const [isNarrowViewport, setIsNarrowViewport] = useState(readNarrowViewport);
+  const isNarrowViewportRef = useRef(isNarrowViewport);
+  const [paneWidth, setPaneWidth] = useState<number>(0);
+  const [portalSlots, setPortalSlots] = useState<{
+    readonly mobileHeader: Element | null;
+    readonly returnFooter: Element | null;
+  }>({ mobileHeader: null, returnFooter: null });
+
+  useEffect(() => {
+    openModeRef.current = openMode;
+  }, [openMode]);
 
   const activeReturnAnchor =
     returnAnchor?.roomId === roomId ? returnAnchor.snapshot : null;
@@ -216,18 +303,107 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
 
   useEffect(() => clearHoverTimers, [clearHoverTimers]);
 
-  // Discover the optional mobile header portal slot inside the active RoomSurface.
+  // Discover optional header & non-overlapping footer portal slots.
   useEffect(() => {
     const surface = timelineElement?.closest(".app-room-surface") ?? null;
-    const slot =
+    const viewportWrapper = timelineElement?.parentElement ?? null;
+    const mobileHeader =
       surface?.querySelector("[data-history-rail-header-slot]") ?? null;
+    const siblingReturnSlot = viewportWrapper?.nextElementSibling?.matches(
+      "[data-history-rail-return-slot]",
+    )
+      ? viewportWrapper.nextElementSibling
+      : null;
+    const returnFooter =
+      siblingReturnSlot ??
+      viewportWrapper?.querySelector("[data-history-rail-return-slot]") ??
+      null;
     const frame = window.requestAnimationFrame(() => {
-      setMobileHeaderSlot((current) => (current === slot ? current : slot));
+      setPortalSlots((current) =>
+        current.mobileHeader === mobileHeader &&
+        current.returnFooter === returnFooter
+          ? current
+          : { mobileHeader, returnFooter },
+      );
     });
     return () => window.cancelAnimationFrame(frame);
   }, [roomId, timelineElement]);
 
-  // Keep active turn synced with timeline scrolling via rAF coalescing.
+  // Close/unmount open popover or mobile sheet immediately when crossing
+  // desktop <-> mobile breakpoint.
+  useEffect(() => {
+    isNarrowViewportRef.current = isNarrowViewport;
+  }, [isNarrowViewport]);
+
+  useEffect(() => {
+    const syncBreakpoint = () => {
+      const nextNarrow = readNarrowViewport();
+      if (isNarrowViewportRef.current !== nextNarrow) {
+        isNarrowViewportRef.current = nextNarrow;
+        setIsNarrowViewport(nextNarrow);
+        if (openModeRef.current.kind !== "closed") {
+          clearHoverTimers();
+          setOpenMode({ kind: "closed" });
+        }
+      }
+    };
+
+    const mql =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(MOBILE_BREAKPOINT_QUERY)
+        : null;
+    mql?.addEventListener?.("change", syncBreakpoint);
+    window.addEventListener("resize", syncBreakpoint);
+    return () => {
+      mql?.removeEventListener?.("change", syncBreakpoint);
+      window.removeEventListener("resize", syncBreakpoint);
+    };
+  }, [clearHoverTimers]);
+
+  // Track timeline pane width & surface visibility so narrow desktop panes
+  // collapse gracefully and hidden rooms never keep a popover/sheet open.
+  useEffect(() => {
+    if (!timelineElement) return;
+    let hadVisibleWidth = timelineElement.clientWidth > 0;
+
+    const syncGeometry = () => {
+      const width = timelineElement.clientWidth;
+      setPaneWidth((prev) => (prev === width ? prev : width));
+      if (width > 0) {
+        hadVisibleWidth = true;
+      } else if (hadVisibleWidth && openModeRef.current.kind !== "closed") {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === "hidden" &&
+        openModeRef.current.kind !== "closed"
+      ) {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+      }
+    };
+
+    const initFrame = window.requestAnimationFrame(syncGeometry);
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(syncGeometry)
+        : null;
+    observer?.observe(timelineElement);
+    window.addEventListener("resize", syncGeometry);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.cancelAnimationFrame(initFrame);
+      observer?.disconnect();
+      window.removeEventListener("resize", syncGeometry);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [clearHoverTimers, timelineElement]);
+
+  // Sync active turn indicator while scrolling (rAF-coalesced O(log N)).
   useEffect(() => {
     if (!timelineElement || entries.length < HISTORY_RAIL_MIN_PROMPTS) return;
     let rafId: number | null = null;
@@ -252,8 +428,7 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
     };
   }, [entries, timelineElement]);
 
-  // Auto-dismiss the return capsule once the user scrolls back to bottom or
-  // back past their pre-jump reading anchor.
+  // Per-hop return capsule auto-dismiss lifecycle.
   useEffect(() => {
     if (!activeReturnAnchor || !timelineElement) return;
 
@@ -269,12 +444,11 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
         return !isNearBottomMetrics(metrics);
       }
       return (
-        Math.abs(metrics.scrollTop - activeReturnAnchor.originScrollTop) > 120
+        Math.abs(metrics.scrollTop - activeReturnAnchor.originScrollTop) >=
+        MIN_RETURN_DISPLACEMENT_PX
       );
     };
 
-    // Synchronous jumps (instant / reduced-motion / jsdom) may have already
-    // left the origin zone before this effect attaches.
     if (
       checkHasLeftOriginZone({
         clientHeight: timelineElement.clientHeight,
@@ -296,8 +470,12 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
         scrollHeight: timelineElement.scrollHeight,
         scrollTop: currentTop,
       };
+      const programmaticActive = isProgrammaticNavActive?.() ?? false;
       const elapsed = performance.now() - activeReturnAnchor.jumpedAtMs;
-      const movedBackTowardOrigin = currentTop > lastScrollTopRef.current + 4;
+      const movingTowardOrigin =
+        activeReturnAnchor.direction === "up"
+          ? currentTop > lastScrollTopRef.current + 4
+          : currentTop < lastScrollTopRef.current - 4;
       lastScrollTopRef.current = currentTop;
 
       if (checkHasLeftOriginZone(metrics)) {
@@ -305,8 +483,10 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
       }
 
       if (
+        !programmaticActive &&
         leftOriginZoneRef.current &&
-        (elapsed >= SMOOTH_JUMP_SETTLE_GUARD_MS || movedBackTowardOrigin)
+        (elapsed >= SMOOTH_JUMP_SETTLE_GUARD_MS ||
+          (userInteractedSinceJumpRef.current && movingTowardOrigin))
       ) {
         settledFromJumpRef.current = true;
       }
@@ -315,6 +495,7 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
         shouldAutoDismissReturnAnchor(activeReturnAnchor, metrics, {
           hasLeftOriginZone: leftOriginZoneRef.current,
           hasSettledFromJump: settledFromJumpRef.current,
+          programmaticNavActive: programmaticActive,
           userInteracted: userInteractedSinceJumpRef.current,
         })
       ) {
@@ -336,7 +517,7 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
       timelineElement.removeEventListener("touchstart", markUserInput);
       timelineElement.removeEventListener("pointerdown", markUserInput);
     };
-  }, [activeReturnAnchor, timelineElement]);
+  }, [activeReturnAnchor, isProgrammaticNavActive, timelineElement]);
 
   const capturePreviousFocus = useCallback(() => {
     const active = document.activeElement;
@@ -349,19 +530,14 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
     (options?: { readonly restoreFocus?: boolean }) => {
       clearHoverTimers();
       setOpenMode({ kind: "closed" });
-      if (options?.restoreFocus && previousFocusRef.current?.isConnected) {
-        const target = previousFocusRef.current;
-        window.requestAnimationFrame(() => {
-          if (target.isConnected) {
-            target.focus({ preventScroll: true });
-          }
-        });
+      if (options?.restoreFocus) {
+        restorePreviousFocus(previousFocusRef.current);
       }
     },
     [clearHoverTimers],
   );
 
-  const openWithKeyboardOrClick = useCallback(
+  const openWithSource = useCallback(
     (source: "keyboard" | "click" | "sheet") => {
       clearHoverTimers();
       capturePreviousFocus();
@@ -371,82 +547,141 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
     [activeInViewId, capturePreviousFocus, clearHoverTimers, entries],
   );
 
-  // Register Room keyboard shortcut (Cmd/Ctrl+Alt+H, or Alt+J outside editable fields).
+  // Room keyboard shortcut (Cmd/Ctrl+Alt+P, or Alt+J outside editable fields).
+  // Pure state transitions: side effects run directly in the event handler,
+  // never inside a React state updater function.
   useEffect(() => {
     if (entries.length < HISTORY_RAIL_MIN_PROMPTS) return;
 
     function onKeyDown(event: KeyboardEvent) {
-      if (!isHistoryRailShortcut(event)) return;
+      if (
+        !isHistoryRailShortcut(event, {
+          ownOverlay: overlayRef.current,
+          timelineElement,
+        })
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
-      setOpenMode((current) => {
-        if (current.kind !== "closed") {
-          clearHoverTimers();
-          if (previousFocusRef.current?.isConnected) {
-            const target = previousFocusRef.current;
-            window.requestAnimationFrame(() => {
-              if (target.isConnected) target.focus({ preventScroll: true });
-            });
-          }
-          return { kind: "closed" };
-        }
-        capturePreviousFocus();
-        setHighlightedId(activeInViewId ?? entries.at(-1)?.id ?? null);
-        return {
-          kind: "pinned",
-          source: isNarrowViewport() ? "sheet" : "keyboard",
-        };
+
+      if (openModeRef.current.kind !== "closed") {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+        restorePreviousFocus(previousFocusRef.current);
+        return;
+      }
+
+      if (!isTimelineSurfaceActive(timelineElement, overlayRef.current)) {
+        return;
+      }
+
+      clearHoverTimers();
+      capturePreviousFocus();
+      setHighlightedId(activeInViewId ?? entries.at(-1)?.id ?? null);
+      setOpenMode({
+        kind: "pinned",
+        source: readNarrowViewport() ? "sheet" : "keyboard",
       });
     }
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [activeInViewId, capturePreviousFocus, clearHoverTimers, entries]);
+  }, [
+    activeInViewId,
+    capturePreviousFocus,
+    clearHoverTimers,
+    entries,
+    timelineElement,
+  ]);
 
   const handleSelectPrompt = useCallback(
     (messageId: string) => {
-      // Preserve the original reading anchor across multi-hop explorations.
-      if (!activeReturnAnchor && timelineElement) {
-        const metrics = {
-          clientHeight: timelineElement.clientHeight,
-          scrollHeight: timelineElement.scrollHeight,
-          scrollTop: timelineElement.scrollTop,
-        };
-        const hasScrollableGeometry =
-          metrics.scrollHeight > metrics.clientHeight;
-        const wasAtBottom = hasScrollableGeometry
-          ? isNearBottomMetrics(metrics)
-          : activeInViewId === entries.at(-1)?.id;
-        const shouldCaptureAnchor =
-          messageId !== activeInViewId || wasAtBottom || metrics.scrollTop > 0;
+      const originSnapshot =
+        !activeReturnAnchor && timelineElement
+          ? captureTimelineReadingPosition(
+              timelineElement,
+              isAutoFollowingBottom,
+            )
+          : null;
 
-        if (shouldCaptureAnchor) {
-          userInteractedSinceJumpRef.current = false;
-          settledFromJumpRef.current = !hasScrollableGeometry;
-          leftOriginZoneRef.current = !hasScrollableGeometry;
-          lastScrollTopRef.current = metrics.scrollTop;
+      const result = onJumpToMessage(messageId);
+      closePopover({ restoreFocus: false });
+
+      if (!result.jumped || !result.moved) {
+        return;
+      }
+
+      setActiveInViewId(messageId);
+      const nextHopId = hopCounterRef.current + 1;
+      hopCounterRef.current = nextHopId;
+
+      if (timelineElement) {
+        const hasScrollableGeometry =
+          timelineElement.scrollHeight > timelineElement.clientHeight;
+        userInteractedSinceJumpRef.current = false;
+        settledFromJumpRef.current = !hasScrollableGeometry;
+        leftOriginZoneRef.current = !hasScrollableGeometry;
+        lastScrollTopRef.current = timelineElement.scrollTop;
+
+        if (activeReturnAnchor) {
+          const backAtOrigin =
+            hasScrollableGeometry &&
+            (activeReturnAnchor.wasAtBottom
+              ? isNearBottomMetrics({
+                  clientHeight: timelineElement.clientHeight,
+                  scrollHeight: timelineElement.scrollHeight,
+                  scrollTop: result.targetScrollTop,
+                })
+              : Math.abs(
+                  result.targetScrollTop - activeReturnAnchor.originScrollTop,
+                ) < MIN_RETURN_DISPLACEMENT_PX);
+          if (backAtOrigin) {
+            setReturnAnchor(null);
+            return;
+          }
+          // Multi-hop exploration: preserve original reading anchor while
+          // resetting hop tracking so rapid consecutive hops never self-dismiss.
           setReturnAnchor({
             roomId,
             snapshot: {
-              anchorMessageId: findVisibleAnchorMessageId(timelineElement),
+              ...activeReturnAnchor,
+              direction:
+                result.targetScrollTop <= activeReturnAnchor.originScrollTop
+                  ? "up"
+                  : "down",
+              hopId: nextHopId,
               jumpedAtMs: performance.now(),
-              originScrollTop: metrics.scrollTop,
               targetMessageId: messageId,
-              wasAtBottom,
+              targetScrollTop: result.targetScrollTop,
+            },
+          });
+        } else if (originSnapshot) {
+          setReturnAnchor({
+            roomId,
+            snapshot: {
+              anchorMessageId: originSnapshot.anchorMessageId,
+              anchorOffset: originSnapshot.anchorOffset,
+              direction:
+                result.targetScrollTop <= originSnapshot.originScrollTop
+                  ? "up"
+                  : "down",
+              followIntent: originSnapshot.followIntent,
+              hopId: nextHopId,
+              jumpedAtMs: performance.now(),
+              originScrollTop: originSnapshot.originScrollTop,
+              targetMessageId: messageId,
+              targetScrollTop: result.targetScrollTop,
+              wasAtBottom: originSnapshot.wasAtBottom,
             },
           });
         }
       }
-
-      onJumpToMessage(messageId);
-      setActiveInViewId(messageId);
-      closePopover({ restoreFocus: false });
     },
     [
-      activeInViewId,
       activeReturnAnchor,
       closePopover,
-      entries,
+      isAutoFollowingBottom,
       onJumpToMessage,
       roomId,
       timelineElement,
@@ -465,36 +700,41 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
       window.clearTimeout(hoverCloseTimerRef.current);
       hoverCloseTimerRef.current = null;
     }
-    if (openMode.kind !== "closed" || hoverOpenTimerRef.current !== null) {
+    if (
+      openModeRef.current.kind !== "closed" ||
+      hoverOpenTimerRef.current !== null
+    ) {
       return;
     }
     hoverOpenTimerRef.current = window.setTimeout(() => {
       hoverOpenTimerRef.current = null;
+      if (openModeRef.current.kind !== "closed") return;
       capturePreviousFocus();
       setHighlightedId(
         (current) => current ?? activeInViewId ?? entries.at(-1)?.id ?? null,
       );
-      setOpenMode((current) =>
-        current.kind === "closed" ? { kind: "hover" } : current,
-      );
+      setOpenMode({ kind: "hover" });
     }, HOVER_OPEN_DELAY_MS);
-  }, [activeInViewId, capturePreviousFocus, entries, openMode.kind]);
+  }, [activeInViewId, capturePreviousFocus, entries]);
 
   const handleHoverLeave = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
       window.clearTimeout(hoverOpenTimerRef.current);
       hoverOpenTimerRef.current = null;
     }
-    if (openMode.kind !== "hover" || hoverCloseTimerRef.current !== null) {
+    if (
+      openModeRef.current.kind !== "hover" ||
+      hoverCloseTimerRef.current !== null
+    ) {
       return;
     }
     hoverCloseTimerRef.current = window.setTimeout(() => {
       hoverCloseTimerRef.current = null;
-      setOpenMode((current) =>
-        current.kind === "hover" ? { kind: "closed" } : current,
-      );
+      if (openModeRef.current.kind === "hover") {
+        setOpenMode({ kind: "closed" });
+      }
     }, HOVER_CLOSE_DELAY_MS);
-  }, [openMode.kind]);
+  }, []);
 
   const handlePopoverPointerEnter = useCallback(() => {
     if (hoverCloseTimerRef.current !== null) {
@@ -505,14 +745,14 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
 
   const handleSearchFocus = useCallback(() => {
     clearHoverTimers();
-    setOpenMode((current) =>
-      current.kind === "hover" ? { kind: "pinned", source: "click" } : current,
-    );
+    if (openModeRef.current.kind === "hover") {
+      setOpenMode({ kind: "pinned", source: "click" });
+    }
   }, [clearHoverTimers]);
 
   const handleRailWheel = useCallback(
-    (event: ReactWheelEvent<HTMLDivElement>) => {
-      if (openMode.kind === "closed" || entries.length === 0) return;
+    (event: ReactWheelEvent<HTMLElement>) => {
+      if (openModeRef.current.kind === "closed" || entries.length === 0) return;
       if (Math.abs(event.deltaY) < 4) return;
       event.preventDefault();
       const currentIdx = entries.findIndex(
@@ -526,7 +766,14 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
       const next = entries[nextIdx];
       if (next) setHighlightedId(next.id);
     },
-    [activeInViewId, entries, highlightedId, openMode.kind],
+    [activeInViewId, entries, highlightedId],
+  );
+
+  const handleOverlayElementChange = useCallback(
+    (element: HTMLElement | null) => {
+      overlayRef.current = element;
+    },
+    [],
   );
 
   if (entries.length < HISTORY_RAIL_MIN_PROMPTS) {
@@ -534,150 +781,80 @@ export const ChatHistoryRail = memo(function ChatHistoryRail({
   }
 
   const isOpen = openMode.kind !== "closed";
-  const isMobileSheet =
-    openMode.kind === "pinned" && openMode.source === "sheet";
-  const popoverVariant = isMobileSheet ? "sheet" : "popover";
-
-  const mobileTriggerButton = (
-    <button
-      aria-expanded={isOpen}
-      aria-haspopup="dialog"
-      aria-label={t(m.openButtonAria, { count: entries.length })}
-      className={cn(
-        "inline-flex items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-        mobileHeaderSlot
-          ? "size-8 border-0 bg-transparent"
-          : "h-7 gap-1 rounded-full border border-border bg-popover/95 px-2.5 text-2xs font-medium text-foreground shadow-sm",
-      )}
-      data-testid="chat-history-rail-mobile-trigger"
-      onClick={() => openWithKeyboardOrClick("sheet")}
-      title={t(m.heading)}
-      type="button"
-    >
-      <Icon
-        icon={LeftToRightListBulletIcon}
-        size={mobileHeaderSlot ? 16 : 13}
-      />
-      {mobileHeaderSlot ? null : <span>{t(m.heading)}</span>}
-    </button>
-  );
+  const isNarrowDesktopPane =
+    !isNarrowViewport &&
+    paneWidth > 0 &&
+    paneWidth < NARROW_DESKTOP_PANE_WIDTH_PX;
+  const showSheet =
+    isOpen &&
+    isNarrowViewport &&
+    openMode.kind === "pinned" &&
+    openMode.source === "sheet";
+  const showDesktopPopover = isOpen && !isNarrowViewport;
 
   return (
     <>
-      {/* Desktop quiet right-edge tick rail (>= 768px) */}
-      <div
-        aria-label={t(m.railAriaLabel)}
-        className="pointer-events-auto absolute top-1/2 right-3 z-20 hidden max-h-[52%] w-6 -translate-y-1/2 flex-col items-end justify-center py-2 md:flex"
-        data-open={isOpen}
-        data-testid="chat-history-rail"
-        onMouseEnter={handleRailPointerEnter}
-        onMouseLeave={handleHoverLeave}
-        onPointerEnter={handleRailPointerEnter}
-        onPointerLeave={handleHoverLeave}
-        onWheel={handleRailWheel}
-        ref={railRef}
-        role="navigation"
-      >
-        <div
-          className={cn(
-            "flex flex-col items-end rounded-full py-1.5 pr-1 pl-1.5 transition-opacity duration-150 motion-reduce:transition-none",
-            ticks.length > 18 ? "gap-1" : "gap-1.5",
-            isOpen ? "opacity-100" : "opacity-75 hover:opacity-100",
-          )}
-        >
-          {ticks.map((tick) => {
-            const isHighlightedTick =
-              isOpen && highlightedId === tick.targetMessageId;
-            return (
-              <button
-                aria-current={tick.isActive ? "location" : undefined}
-                aria-label={t(m.jumpToPromptAria, {
-                  index: tick.targetIndex,
-                  preview: tick.preview,
-                })}
-                className="group flex h-2 w-5 cursor-pointer items-center justify-end border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                data-active={tick.isActive}
-                data-tick-message-id={tick.targetMessageId}
-                key={tick.key}
-                onClick={() => handleSelectPrompt(tick.targetMessageId)}
-                onMouseEnter={() => setHighlightedId(tick.targetMessageId)}
-                title={t(m.openButtonTooltip, { shortcut: shortcutLabel })}
-                type="button"
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "rounded-full transition-all duration-150 motion-reduce:transition-none",
-                    tick.isActive
-                      ? "h-0.5 w-3.5 bg-foreground/80"
-                      : isHighlightedTick
-                        ? "h-0.5 w-3 bg-foreground/55"
-                        : "h-0.5 w-2 bg-foreground/20 group-hover:w-3 group-hover:bg-foreground/45",
-                  )}
-                />
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      {!isNarrowViewport && !isNarrowDesktopPane ? (
+        <HistoryRailTickStrip
+          highlightedId={highlightedId}
+          isOpen={isOpen}
+          onHoverTick={setHighlightedId}
+          onPointerEnter={handleRailPointerEnter}
+          onPointerLeave={handleHoverLeave}
+          onSelectPrompt={handleSelectPrompt}
+          onWheel={handleRailWheel}
+          railRef={railRef}
+          shortcutLabel={shortcutLabel}
+          ticks={ticks}
+        />
+      ) : null}
 
-      {/* Mobile / narrow (< 768px) lightweight trigger */}
-      {mobileHeaderSlot ? (
-        createPortal(mobileTriggerButton, mobileHeaderSlot)
-      ) : (
-        <div className="pointer-events-auto absolute top-2 right-3 z-20 md:hidden">
-          {mobileTriggerButton}
-        </div>
-      )}
+      {isNarrowViewport || isNarrowDesktopPane ? (
+        <HistoryRailCompactTrigger
+          compactTriggerMode={isNarrowViewport ? "mobile" : "narrow-pane"}
+          count={entries.length}
+          isOpen={isOpen}
+          mobileHeaderSlot={portalSlots.mobileHeader}
+          onOpen={() => openWithSource(isNarrowViewport ? "sheet" : "click")}
+        />
+      ) : null}
 
-      {/* Floating quick-preview popover (desktop) or bottom sheet (mobile) */}
-      {isOpen ? (
+      {showSheet || showDesktopPopover ? (
         <ChatHistoryRailPopover
           activeInViewId={activeInViewId}
           anchorRef={railRef}
           autoFocusSearch={
             openMode.kind === "pinned" &&
-            (openMode.source === "keyboard" || openMode.source === "sheet")
+            (openMode.source === "keyboard" ||
+              openMode.source === "sheet" ||
+              isNarrowDesktopPane)
           }
           entries={entries}
           highlightedId={highlightedId}
           onClose={closePopover}
           onHighlightChange={setHighlightedId}
+          onOverlayElementChange={handleOverlayElementChange}
           onPointerEnter={handlePopoverPointerEnter}
           onPointerLeave={handleHoverLeave}
           onSearchFocus={handleSearchFocus}
           onSelectEntry={handleSelectPrompt}
-          variant={popoverVariant}
+          variant={showSheet ? "sheet" : "popover"}
         />
       ) : null}
 
-      {/* Quiet return capsule ("Back to where you were") */}
       {activeReturnAnchor ? (
-        <button
-          aria-label={t(m.returnToPreviousAria)}
-          className={cn(
-            "app-floating-enter absolute z-20 inline-flex max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs font-medium text-foreground shadow-md transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-            awayFromLatest
-              ? "right-3 bottom-14 md:right-5 md:bottom-3"
-              : "right-3 bottom-3 md:right-5",
-          )}
-          data-testid="chat-history-rail-return"
-          onClick={handleReturnClick}
-          style={{
-            WebkitBackdropFilter: "blur(14px) saturate(1.2)",
-            backdropFilter: "blur(14px) saturate(1.2)",
-            backgroundColor: "hsl(var(--town-popover) / 0.94)",
-          }}
-          type="button"
-        >
-          <Icon
-            className="shrink-0 text-muted-foreground"
-            icon={ArrowTurnBackwardIcon}
-            size={13}
-          />
-          <span className="truncate">{t(m.returnToPrevious)}</span>
-        </button>
+        <HistoryRailReturnCapsule
+          awayFromLatest={awayFromLatest}
+          onReturn={handleReturnClick}
+          returnSlot={portalSlots.returnFooter}
+          showUnreadJump={showUnreadJump}
+        />
       ) : null}
     </>
   );
-});
+}
+
+export const ChatHistoryRail = memo(
+  ChatHistoryRailImpl,
+  areHistoryRailPropsEqual,
+);

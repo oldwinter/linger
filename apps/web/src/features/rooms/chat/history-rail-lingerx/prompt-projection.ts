@@ -30,6 +30,11 @@ export interface PromptHistoryEntry {
   readonly kind: PromptEntryKind;
 }
 
+export interface HighlightSegment {
+  readonly matched: boolean;
+  readonly text: string;
+}
+
 export interface RailTickSlot {
   readonly key: string;
   readonly targetMessageId: string;
@@ -47,8 +52,155 @@ interface CollectedAttachment {
 
 export interface ExtractPromptEntriesOptions {
   readonly documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
+  readonly language?: string;
   readonly presentations?: Readonly<Record<string, TeamHubMessagePresentation>>;
   readonly t: Translate;
+}
+
+interface CachedBasePrompt {
+  readonly createdAtMs: number;
+  readonly docMetaSig: string;
+  readonly kind: PromptEntryKind;
+  readonly language: string;
+  readonly presentation: TeamHubMessagePresentation | undefined;
+  readonly preview: string;
+  readonly searchText: string;
+}
+
+const promptEntryCache = new WeakMap<TeamHubMessage, CachedBasePrompt>();
+const messageStaticDocIdsCache = new WeakMap<
+  TeamHubMessage,
+  readonly string[]
+>();
+const EMPTY_DOC_IDS: readonly string[] = [];
+
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+/**
+ * Truncates text safely along grapheme / Unicode code-point boundaries so
+ * UTF-16 surrogate pairs (emoji) and combining sequences are never split.
+ */
+export function truncatePromptPreview(
+  text: string,
+  maxUnits = MAX_PREVIEW_CHARS,
+): string {
+  if (maxUnits <= 0) return "";
+  // Fast path: UTF-16 length <= maxUnits means grapheme count is also <= maxUnits.
+  if (text.length <= maxUnits) return text;
+
+  if (GRAPHEME_SEGMENTER) {
+    const kept: string[] = [];
+    let count = 0;
+    for (const part of GRAPHEME_SEGMENTER.segment(text)) {
+      count += 1;
+      if (count <= maxUnits - 1) {
+        kept.push(part.segment);
+      } else if (count > maxUnits) {
+        return `${kept.join("").trimEnd()}\u2026`;
+      }
+    }
+    return text;
+  }
+
+  const codePoints = Array.from(text);
+  if (codePoints.length <= maxUnits) return text;
+  return `${codePoints
+    .slice(0, maxUnits - 1)
+    .join("")
+    .trimEnd()}\u2026`;
+}
+
+/**
+ * Splits `text` into matched/unmatched segments for case-insensitive keyword
+ * highlighting while mapping lowered code units back to exact original UTF-16
+ * code-point boundaries (prevents index drift on characters like Turkish `İ`
+ * whose `.toLocaleLowerCase()` expands from 1 code unit to 2, and never splits
+ * emoji surrogate pairs).
+ */
+export function splitHighlightedSegments(
+  text: string | null | undefined,
+  query: string | null | undefined,
+): readonly HighlightSegment[] {
+  const safeText = typeof text === "string" ? text : "";
+  const safeQuery = typeof query === "string" ? query : "";
+  const terms = safeQuery.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+  if (terms.length === 0 || safeText.length === 0) {
+    return safeText ? [{ matched: false, text: safeText }] : [];
+  }
+
+  // Build lowered string alongside exact original code-point boundary maps.
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  let lowered = "";
+  for (let i = 0; i < safeText.length; ) {
+    const cp = safeText.codePointAt(i)!;
+    const width = cp > 0xffff ? 2 : 1;
+    const chunk = safeText.slice(i, i + width);
+    const low = chunk.toLocaleLowerCase();
+    for (let j = 0; j < low.length; j += 1) {
+      origStarts.push(i);
+      origEnds.push(i + width);
+    }
+    lowered += low;
+    i += width;
+  }
+
+  // Collect all matches in lowered space and map back to original UTF-16 ranges.
+  const rawRanges: Array<[number, number]> = [];
+  let cursor = 0;
+  while (cursor < lowered.length) {
+    let best: { index: number; length: number } | undefined;
+    for (const term of terms) {
+      const idx = lowered.indexOf(term, cursor);
+      if (idx < 0) continue;
+      if (
+        !best ||
+        idx < best.index ||
+        (idx === best.index && term.length > best.length)
+      ) {
+        best = { index: idx, length: term.length };
+      }
+    }
+    if (!best) break;
+    const startOrig = origStarts[best.index]!;
+    const endOrig = origEnds[best.index + best.length - 1]!;
+    rawRanges.push([startOrig, endOrig]);
+    cursor = best.index + best.length;
+  }
+
+  if (rawRanges.length === 0) {
+    return [{ matched: false, text: safeText }];
+  }
+
+  // Merge overlapping or touching original ranges.
+  rawRanges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [rawRanges[0]!];
+  for (let i = 1; i < rawRanges.length; i += 1) {
+    const [start, end] = rawRanges[i]!;
+    const prev = merged.at(-1)!;
+    if (start <= prev[1]) {
+      if (end > prev[1]) prev[1] = end;
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  const segments: HighlightSegment[] = [];
+  let pos = 0;
+  for (const [start, end] of merged) {
+    if (start > pos) {
+      segments.push({ matched: false, text: safeText.slice(pos, start) });
+    }
+    segments.push({ matched: true, text: safeText.slice(start, end) });
+    pos = end;
+  }
+  if (pos < safeText.length) {
+    segments.push({ matched: false, text: safeText.slice(pos) });
+  }
+  return segments;
 }
 
 /**
@@ -63,6 +215,66 @@ export function isUserPromptMessage(
   if (message.message_kind === "room_notice") return false;
   if (message.card) return false;
   return message.author?.kind === "human";
+}
+
+function collectReferencedDocumentIds(
+  message: TeamHubMessage,
+  presentation: TeamHubMessagePresentation | undefined,
+): string[] {
+  const ids: string[] = [];
+  if (Array.isArray(message.attachments)) {
+    for (const att of message.attachments) {
+      if (att?.document_id) ids.push(att.document_id);
+    }
+  }
+  if (Array.isArray(presentation?.attachments)) {
+    for (const att of presentation.attachments) {
+      if (att?.document?.id) ids.push(att.document.id);
+    }
+  }
+  if (Array.isArray(message.segments)) {
+    for (const seg of message.segments) {
+      if (
+        seg &&
+        (seg.type === "file" ||
+          (seg.type === "document" && isDocumentCardSegment(seg))) &&
+        seg.document_id
+      ) {
+        ids.push(seg.document_id);
+      }
+    }
+  }
+  return ids;
+}
+
+function getCachedMessageDocIds(
+  message: TeamHubMessage,
+  presentation: TeamHubMessagePresentation | undefined,
+): readonly string[] {
+  if (!presentation?.attachments?.length) {
+    const cached = messageStaticDocIdsCache.get(message);
+    if (cached !== undefined) return cached;
+    const ids = collectReferencedDocumentIds(message, undefined);
+    const result = ids.length === 0 ? EMPTY_DOC_IDS : ids;
+    messageStaticDocIdsCache.set(message, result);
+    return result;
+  }
+  return collectReferencedDocumentIds(message, presentation);
+}
+
+function docMetadataSignature(
+  docIds: readonly string[],
+  documentMetadata: Readonly<Record<string, DocumentCardMetadata>> | undefined,
+): string {
+  if (!documentMetadata || docIds.length === 0) return "";
+  let sig = "";
+  for (let i = 0; i < docIds.length; i += 1) {
+    const id = docIds[i]!;
+    const meta = documentMetadata[id];
+    if (!meta) continue;
+    sig += `${id}:${meta.version?.filename ?? ""}:${meta.title ?? ""}:${meta.version?.media_type ?? ""}|`;
+  }
+  return sig;
 }
 
 function isImageMedia(
@@ -206,26 +418,47 @@ function normalizePromptText(raw: string): string {
   return plain.replace(/\s+/gu, " ").trim();
 }
 
-function truncatePromptPreview(text: string): string {
-  if (text.length <= MAX_PREVIEW_CHARS) return text;
-  return `${text.slice(0, MAX_PREVIEW_CHARS - 1).trimEnd()}…`;
-}
-
 /**
  * Extracts a single lightweight prompt summary from a human message, ensuring
- * pure-image and attachment-only turns never produce blank rows.
+ * pure-image and attachment-only turns never produce blank rows. Caches base
+ * extraction per immutable message object in a WeakMap keyed on its own
+ * presentation, document metadata signature, and locale so assistant churn
+ * never re-parses existing human prompts.
  */
 export function extractPromptEntry(
   message: TeamHubMessage,
   index: number,
   options: ExtractPromptEntriesOptions,
 ): PromptHistoryEntry {
+  const presentation = options.presentations?.[message.id];
+  const language = options.language ?? "";
+  const docIds = collectReferencedDocumentIds(message, presentation);
+  const docMetaSig = docMetadataSignature(docIds, options.documentMetadata);
+
+  const cached = promptEntryCache.get(message);
+  if (
+    cached &&
+    cached.language === language &&
+    cached.presentation === presentation &&
+    cached.docMetaSig === docMetaSig
+  ) {
+    return {
+      createdAt: message.created_at,
+      createdAtMs: cached.createdAtMs,
+      id: message.id,
+      index,
+      kind: cached.kind,
+      preview: cached.preview,
+      searchText: cached.searchText,
+    };
+  }
+
   const { t } = options;
   const normalizedText = normalizePromptText(extractRawPromptText(message));
   const attachments = collectMessageAttachments(message, options);
-  const attachmentNames = attachments
-    .map((item) => item.filename)
-    .filter(Boolean);
+  const attachmentNames = attachments.flatMap((item) =>
+    item.filename ? [item.filename] : [],
+  );
 
   let preview: string;
   let kind: PromptEntryKind;
@@ -266,32 +499,213 @@ export function extractPromptEntry(
     Boolean,
   );
   const parsedTime = Date.parse(message.created_at);
+  const createdAtMs = Number.isFinite(parsedTime) ? parsedTime : 0;
+  const searchText = searchPieces.join(" ").toLocaleLowerCase();
+
+  promptEntryCache.set(message, {
+    createdAtMs,
+    docMetaSig,
+    kind,
+    language,
+    presentation,
+    preview,
+    searchText,
+  });
 
   return {
     createdAt: message.created_at,
-    createdAtMs: Number.isFinite(parsedTime) ? parsedTime : 0,
+    createdAtMs,
     id: message.id,
     index,
     kind,
     preview,
-    searchText: searchPieces.join(" ").toLocaleLowerCase(),
+    searchText,
   };
 }
 
 /**
- * Projects an ordered list of user prompt messages into lightweight entries.
+ * Projects an ordered list of messages into lightweight user prompt entries.
  */
 export function extractPromptEntries(
-  userPromptMessages: readonly TeamHubMessage[],
+  messages: readonly TeamHubMessage[],
   options: ExtractPromptEntriesOptions,
 ): readonly PromptHistoryEntry[] {
   const entries: PromptHistoryEntry[] = [];
-  for (let i = 0; i < userPromptMessages.length; i += 1) {
-    const message = userPromptMessages[i];
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i];
     if (!isUserPromptMessage(message)) continue;
     entries.push(extractPromptEntry(message, entries.length + 1, options));
   }
   return entries;
+}
+
+/**
+ * Compares two message/presentation/metadata snapshots for History Rail
+ * relevance without touching `author` on unchanged message object references.
+ * Returns `true` when only assistant messages, assistant presentations, or
+ * unrelated document metadata changed (zero re-render & zero re-projection).
+ */
+export function arePromptInputsEquivalent(
+  prev: {
+    readonly documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
+    readonly messages: readonly TeamHubMessage[];
+    readonly presentations?: Readonly<
+      Record<string, TeamHubMessagePresentation>
+    >;
+  },
+  next: {
+    readonly documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
+    readonly messages: readonly TeamHubMessage[];
+    readonly presentations?: Readonly<
+      Record<string, TeamHubMessagePresentation>
+    >;
+  },
+): boolean {
+  const prevMsgs = prev.messages;
+  const nextMsgs = next.messages;
+
+  // Step 1: Compare message arrays touching ONLY slots whose reference changed.
+  if (prevMsgs !== nextMsgs) {
+    if (prevMsgs.length === nextMsgs.length) {
+      for (let i = 0; i < prevMsgs.length; i += 1) {
+        const a = prevMsgs[i];
+        const b = nextMsgs[i];
+        if (a === b) continue;
+        // Reference changed at slot i: check whether either side is a human prompt.
+        const aHuman = isUserPromptMessage(a);
+        const bHuman = isUserPromptMessage(b);
+        if (aHuman || bHuman) {
+          if (
+            !aHuman ||
+            !bHuman ||
+            a.id !== b.id ||
+            a.created_at !== b.created_at ||
+            a.raw_message !== b.raw_message ||
+            a.segments !== b.segments ||
+            a.attachments !== b.attachments
+          ) {
+            return false;
+          }
+        }
+      }
+    } else if (
+      nextMsgs.length > prevMsgs.length &&
+      prefixReferencesEqual(prevMsgs, nextMsgs)
+    ) {
+      // Common append fast path (e.g. new assistant reply appended at tail).
+      for (let i = prevMsgs.length; i < nextMsgs.length; i += 1) {
+        if (isUserPromptMessage(nextMsgs[i])) return false;
+      }
+    } else if (
+      prevMsgs.length > nextMsgs.length &&
+      prefixReferencesEqual(nextMsgs, prevMsgs)
+    ) {
+      // Common tail-removal fast path.
+      for (let i = nextMsgs.length; i < prevMsgs.length; i += 1) {
+        if (isUserPromptMessage(prevMsgs[i])) return false;
+      }
+    } else {
+      // Structural shift (e.g. older page prepended): compare human prompt sequence.
+      let pi = 0;
+      let ni = 0;
+      while (pi < prevMsgs.length || ni < nextMsgs.length) {
+        while (pi < prevMsgs.length && !isUserPromptMessage(prevMsgs[pi])) {
+          pi += 1;
+        }
+        while (ni < nextMsgs.length && !isUserPromptMessage(nextMsgs[ni])) {
+          ni += 1;
+        }
+        const a = prevMsgs[pi];
+        const b = nextMsgs[ni];
+        if (!a && !b) break;
+        if (!a || !b) return false;
+        if (
+          a !== b &&
+          (a.id !== b.id ||
+            a.created_at !== b.created_at ||
+            a.raw_message !== b.raw_message ||
+            a.segments !== b.segments ||
+            a.attachments !== b.attachments)
+        ) {
+          return false;
+        }
+        pi += 1;
+        ni += 1;
+      }
+    }
+  }
+
+  // Step 2: Ignore assistant-only presentation updates.
+  if (prev.presentations !== next.presentations) {
+    const prevPres = prev.presentations;
+    const nextPres = next.presentations;
+    // Check only changed keys and see whether any changed key belongs to a human prompt.
+    const changedIds = new Set<string>();
+    if (prevPres) {
+      for (const key of Object.keys(prevPres)) {
+        if (prevPres[key] !== nextPres?.[key]) changedIds.add(key);
+      }
+    }
+    if (nextPres) {
+      for (const key of Object.keys(nextPres)) {
+        if (prevPres?.[key] !== nextPres[key]) changedIds.add(key);
+      }
+    }
+    if (changedIds.size > 0) {
+      for (let i = nextMsgs.length - 1; i >= 0; i -= 1) {
+        const msg = nextMsgs[i];
+        if (msg && changedIds.has(msg.id) && isUserPromptMessage(msg)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Step 3: Ignore documentMetadata updates not referenced by any human prompt.
+  if (prev.documentMetadata !== next.documentMetadata) {
+    const prevMeta = prev.documentMetadata;
+    const nextMeta = next.documentMetadata;
+    const changedDocIds = new Set<string>();
+    if (prevMeta) {
+      for (const key of Object.keys(prevMeta)) {
+        if (prevMeta[key] !== nextMeta?.[key]) changedDocIds.add(key);
+      }
+    }
+    if (nextMeta) {
+      for (const key of Object.keys(nextMeta)) {
+        if (prevMeta?.[key] !== nextMeta[key]) changedDocIds.add(key);
+      }
+    }
+    if (changedDocIds.size > 0) {
+      for (let i = 0; i < nextMsgs.length; i += 1) {
+        const msg = nextMsgs[i];
+        if (!msg) continue;
+        const docIds = getCachedMessageDocIds(
+          msg,
+          next.presentations?.[msg.id],
+        );
+        if (
+          docIds.length > 0 &&
+          docIds.some((id) => changedDocIds.has(id)) &&
+          isUserPromptMessage(msg)
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+function prefixReferencesEqual(
+  shorter: readonly TeamHubMessage[],
+  longer: readonly TeamHubMessage[],
+): boolean {
+  for (let i = 0; i < shorter.length; i += 1) {
+    if (shorter[i] !== longer[i]) return false;
+  }
+  return true;
 }
 
 /**

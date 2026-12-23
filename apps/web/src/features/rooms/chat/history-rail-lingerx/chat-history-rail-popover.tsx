@@ -1,9 +1,4 @@
-import {
-  Attachment01Icon,
-  Cancel01Icon,
-  Image01Icon,
-  Search01Icon,
-} from "@hugeicons/core-free-icons";
+import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   memo,
@@ -19,17 +14,16 @@ import {
 import { createPortal } from "react-dom";
 
 import { Icon } from "@/components/ui/icon";
-import { HighlightedText } from "@/features/search/search-highlight";
 import { useTranslation } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 
 import { chatHistoryRailMessages as m } from "./chat-history-rail.messages";
+import { HistoryRailList } from "./chat-history-rail-list";
 import {
   filterPromptEntries,
-  formatPromptRelativeTime,
   type PromptHistoryEntry,
 } from "./prompt-projection";
 import {
+  HISTORY_RAIL_OVERLAY_ATTR,
   historyRailShortcutLabel,
   stepHighlightedIndex,
 } from "./rail-navigation-state";
@@ -42,6 +36,7 @@ export interface ChatHistoryRailPopoverProps {
   readonly highlightedId: string | null;
   readonly onClose: (options?: { readonly restoreFocus?: boolean }) => void;
   readonly onHighlightChange: (messageId: string | null) => void;
+  readonly onOverlayElementChange?: (element: HTMLElement | null) => void;
   readonly onPointerEnter?: () => void;
   readonly onPointerLeave?: () => void;
   readonly onSearchFocus?: () => void;
@@ -53,14 +48,24 @@ const POPOVER_WIDTH_PX = 304;
 const POPOVER_GAP_PX = 10;
 const VIEWPORT_MARGIN_PX = 12;
 const TOP_SAFE_MARGIN_PX = 64;
+const OVERLAY_ATTR = { [HISTORY_RAIL_OVERLAY_ATTR]: "true" } as const;
+
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
 
 function isImeComposingEvent(event: ReactKeyboardEvent): boolean {
   return Boolean(event.nativeEvent.isComposing || event.keyCode === 229);
 }
 
 /**
- * Raycast-restrained floating quick-preview popover (desktop) and responsive
- * bottom sheet drawer (narrow/mobile < 768px) sharing one keyboard/search list.
+ * Raycast-restrained floating quick-preview popover (desktop) and modal bottom
+ * sheet drawer (narrow/mobile < 768px) sharing one keyboard/search list.
  */
 export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   activeInViewId,
@@ -70,6 +75,7 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   highlightedId,
   onClose,
   onHighlightChange,
+  onOverlayElementChange,
   onPointerEnter,
   onPointerLeave,
   onSearchFocus,
@@ -80,18 +86,48 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   const { t } = translation;
   const listboxId = useId();
   const headingId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const shortcutLabel = useMemo(() => historyRailShortcutLabel(), []);
 
-  // Keep relative timestamps fresh while the popover remains open.
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    onOverlayElementChange?.(dialogRef.current);
+    return () => onOverlayElementChange?.(null);
+  }, [onOverlayElementChange, variant]);
+
+  // Open mobile bottom sheet via native `<dialog>.showModal()` (with graceful
+  // fallback for test environments where showModal is absent).
+  useLayoutEffect(() => {
+    if (variant !== "sheet") return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute("open", "");
+        }
+      }
+    } else {
+      dialog.setAttribute("open", "");
+    }
+    return () => {
+      if (dialog.open && typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
+    };
+  }, [variant]);
 
   const filteredEntries = useMemo(
     () => filterPromptEntries(entries, query),
@@ -128,11 +164,11 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   // Position desktop popover cleanly to the left of the right-edge tick rail.
   useLayoutEffect(() => {
     if (variant !== "popover") return;
-    const panel = panelRef.current;
+    const panel = dialogRef.current;
     if (!panel) return;
 
     function updatePosition() {
-      const currentPanel = panelRef.current;
+      const currentPanel = dialogRef.current;
       if (!currentPanel) return;
       const viewportWidth = window.innerWidth;
       const viewportHeight = window.innerHeight;
@@ -187,7 +223,6 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     };
   }, [anchorRef, filteredEntries.length, variant]);
 
-  // Focus search input when opened via keyboard shortcut or mobile sheet.
   useEffect(() => {
     if (!autoFocusSearch && variant !== "sheet") return;
     const frame = window.requestAnimationFrame(() => {
@@ -196,7 +231,6 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     return () => window.cancelAnimationFrame(frame);
   }, [autoFocusSearch, variant]);
 
-  // Keep keyboard-selected row scrolled into view inside the popover list.
   useEffect(() => {
     if (!effectiveHighlightedId || !listRef.current) return;
     const row = listRef.current.querySelector<HTMLElement>(
@@ -207,12 +241,20 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     }
   }, [effectiveHighlightedId]);
 
-  // Close on outside click or global Escape while open.
+  // Outside pointer dismissal + mobile backdrop dismissal + Escape / Arrow /
+  // mobile Tab focus containment. Intentionally NEVER hijacks Enter at document
+  // level so focused buttons (Clear filter, prompt rows) activate natively.
   useEffect(() => {
     function onPointerDown(event: PointerEvent) {
       const target = event.target;
       if (!(target instanceof Node)) return;
-      if (panelRef.current?.contains(target)) return;
+      if (variant === "sheet") {
+        if (target === dialogRef.current) {
+          onClose({ restoreFocus: true });
+        }
+        return;
+      }
+      if (dialogRef.current?.contains(target)) return;
       if (anchorRef.current?.contains(target)) return;
       onClose({ restoreFocus: false });
     }
@@ -231,12 +273,32 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         onClose({ restoreFocus: true });
         return;
       }
+      if (variant === "sheet" && event.key === "Tab") {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = [
+          ...dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ];
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        // Handle arrows when popover is hovered/open even before search input
-        // receives focus, unless focus sits inside another unrelated input.
         const target = event.target;
         const inOwnPanel =
-          target instanceof Node && Boolean(panelRef.current?.contains(target));
+          target instanceof Node &&
+          Boolean(dialogRef.current?.contains(target));
         const inOtherField =
           !inOwnPanel &&
           target instanceof HTMLElement &&
@@ -255,18 +317,6 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         if (nextEntry) {
           onHighlightChange(nextEntry.id);
         }
-        return;
-      }
-      if (event.key === "Enter") {
-        const target = event.target;
-        const inOwnPanel =
-          target instanceof Node && Boolean(panelRef.current?.contains(target));
-        if (!inOwnPanel) return;
-        if (effectiveHighlightedId) {
-          event.preventDefault();
-          event.stopPropagation();
-          onSelectEntry(effectiveHighlightedId);
-        }
       }
     }
 
@@ -278,12 +328,11 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     };
   }, [
     anchorRef,
-    effectiveHighlightedId,
     filteredEntries,
     highlightedIndex,
     onClose,
     onHighlightChange,
-    onSelectEntry,
+    variant,
   ]);
 
   const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -317,7 +366,6 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   const handleListWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     const list = listRef.current;
     if (!list || filteredEntries.length <= 1) return;
-    // When the list fits without a scrollbar, wheeling steps the active highlight.
     if (
       list.scrollHeight <= list.clientHeight + 2 &&
       Math.abs(event.deltaY) >= 4
@@ -369,6 +417,7 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
           <button
             aria-label={t(m.closeButtonAria)}
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            data-voice-close
             onClick={() => onClose({ restoreFocus: true })}
             type="button"
           >
@@ -386,10 +435,12 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
           />
           <input
             aria-activedescendant={activeOptionDomId}
+            aria-autocomplete="list"
             aria-controls={listboxId}
+            aria-expanded="true"
             aria-label={t(m.searchAriaLabel)}
             autoComplete="off"
-            className="h-8 w-full rounded-lg border border-border bg-muted/50 py-1 pr-7 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:bg-background focus:outline-none"
+            className="h-8 w-full rounded-lg border border-border bg-muted/50 py-1 pr-7 pl-7 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:bg-background focus:outline-none"
             data-testid="chat-history-rail-search"
             onChange={(event) => {
               setQuery(event.target.value);
@@ -400,8 +451,6 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
             placeholder={t(m.searchPlaceholder)}
             ref={searchInputRef}
             role="combobox"
-            aria-expanded="true"
-            aria-autocomplete="list"
             spellCheck={false}
             type="text"
             value={query}
@@ -409,7 +458,8 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
           {query.length > 0 ? (
             <button
               aria-label={t(m.clearSearchAria)}
-              className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground motion-reduce:transition-none"
+              className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+              data-testid="chat-history-rail-clear"
               onClick={() => {
                 setQuery("");
                 searchInputRef.current?.focus({ preventScroll: true });
@@ -422,106 +472,20 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         </div>
       </div>
 
-      <div
-        aria-labelledby={headingId}
-        className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-2"
-        id={listboxId}
+      <HistoryRailList
+        activeInViewId={activeInViewId}
+        effectiveHighlightedId={effectiveHighlightedId}
+        filteredEntries={filteredEntries}
+        headingId={headingId}
+        listboxId={listboxId}
+        listRef={listRef}
+        nowMs={nowMs}
+        onHighlightChange={onHighlightChange}
+        onSelectEntry={onSelectEntry}
         onWheel={handleListWheel}
-        ref={listRef}
-        role="listbox"
-      >
-        {filteredEntries.length === 0 ? (
-          <div
-            className="flex flex-col items-center justify-center gap-1 px-3 py-6 text-center"
-            data-testid="chat-history-rail-empty"
-          >
-            <p className="text-xs font-medium text-foreground">
-              {t(m.emptyMatches)}
-            </p>
-            <p className="text-2xs text-muted-foreground">
-              {t(m.emptyMatchesHint)}
-            </p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-0.5">
-            {filteredEntries.map((entry) => {
-              const isHighlighted = entry.id === effectiveHighlightedId;
-              const isInView = entry.id === activeInViewId;
-              const relativeTime = isHighlighted
-                ? formatPromptRelativeTime(entry.createdAt, nowMs, translation)
-                : "";
-              return (
-                <button
-                  aria-label={t(m.jumpToPromptAria, {
-                    index: entry.index,
-                    preview: entry.preview,
-                  })}
-                  aria-selected={isHighlighted}
-                  className={cn(
-                    "group flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                    isHighlighted
-                      ? "bg-accent text-foreground"
-                      : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
-                  )}
-                  data-active-in-view={isInView}
-                  data-highlighted={isHighlighted}
-                  data-prompt-id={entry.id}
-                  id={`${listboxId}-opt-${entry.id}`}
-                  key={entry.id}
-                  onClick={() => onSelectEntry(entry.id)}
-                  onMouseEnter={() => onHighlightChange(entry.id)}
-                  role="option"
-                  type="button"
-                >
-                  <span className="mt-1 flex w-4 shrink-0 items-center justify-center">
-                    {isInView ? (
-                      <span
-                        aria-label={t(m.currentInViewLabel)}
-                        className="size-1.5 rounded-full bg-foreground/80"
-                        data-testid="chat-history-rail-in-view-dot"
-                      />
-                    ) : (
-                      <span className="text-2xs leading-none text-muted-foreground tabular-nums">
-                        {entry.index}
-                      </span>
-                    )}
-                  </span>
-
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-start justify-between gap-2">
-                      <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-5 break-words">
-                        {entry.kind === "image" ? (
-                          <Icon
-                            className="mr-1 inline-block align-[-2px] text-muted-foreground"
-                            icon={Image01Icon}
-                            size={12}
-                          />
-                        ) : entry.kind === "attachment" ? (
-                          <Icon
-                            className="mr-1 inline-block align-[-2px] text-muted-foreground"
-                            icon={Attachment01Icon}
-                            size={12}
-                          />
-                        ) : null}
-                        <HighlightedText query={query} text={entry.preview} />
-                      </span>
-                      {relativeTime ? (
-                        <time
-                          className="mt-0.5 shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums"
-                          data-testid="chat-history-rail-timestamp"
-                          dateTime={entry.createdAt}
-                        >
-                          {relativeTime}
-                        </time>
-                      ) : null}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+        query={query}
+        translation={translation}
+      />
     </>
   );
 
@@ -531,27 +495,25 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
 
   if (variant === "sheet") {
     return createPortal(
-      <div
-        className="fixed inset-0 z-50 flex flex-col justify-end md:hidden"
-        data-testid="chat-history-rail-sheet-backdrop"
+      <dialog
+        {...OVERLAY_ATTR}
+        aria-labelledby={headingId}
+        aria-modal="true"
+        className="fixed inset-0 z-50 m-0 flex size-full max-h-none max-w-none flex-col justify-end border-0 bg-transparent p-0 backdrop:bg-black/35 backdrop:backdrop-blur-xs"
+        data-testid="chat-history-rail-sheet-dialog"
+        onCancel={(event) => {
+          event.preventDefault();
+          onClose({ restoreFocus: true });
+        }}
+        ref={dialogRef}
       >
         <div
-          aria-hidden="true"
-          className="absolute inset-0 bg-black/35 backdrop-blur-xs"
-          onClick={() => onClose({ restoreFocus: true })}
-        />
-        <div
-          aria-labelledby={headingId}
-          aria-modal="true"
-          className="relative z-10 flex max-h-[72dvh] w-full flex-col rounded-t-2xl border-t border-border text-foreground shadow-xl outline-none"
+          className="relative flex max-h-[72dvh] w-full flex-col rounded-t-2xl border-t border-border text-foreground shadow-xl outline-none"
           data-testid="chat-history-rail-sheet"
-          ref={panelRef}
-          role="dialog"
           style={{
             backgroundColor: "hsl(var(--town-popover) / 0.98)",
             paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))",
           }}
-          tabIndex={-1}
         >
           <div
             aria-hidden="true"
@@ -559,22 +521,23 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
           />
           {content}
         </div>
-      </div>,
+      </dialog>,
       document.body,
     );
   }
 
   return createPortal(
-    <div
+    <dialog
+      {...OVERLAY_ATTR}
       aria-labelledby={headingId}
-      className="app-floating-enter fixed z-50 flex flex-col rounded-xl border border-border text-foreground shadow-xl outline-none"
+      className="app-floating-enter fixed z-50 m-0 flex flex-col rounded-xl border border-border p-0 text-foreground shadow-xl outline-none"
       data-testid="chat-history-rail-popover"
       onMouseEnter={onPointerEnter}
       onMouseLeave={onPointerLeave}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
-      ref={panelRef}
-      role="dialog"
+      open
+      ref={dialogRef}
       style={{
         WebkitBackdropFilter: "blur(18px) saturate(1.25)",
         backdropFilter: "blur(18px) saturate(1.25)",
@@ -591,7 +554,7 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         onPointerEnter={onPointerEnter}
       />
       {content}
-    </div>,
+    </dialog>,
     document.body,
   );
 });
