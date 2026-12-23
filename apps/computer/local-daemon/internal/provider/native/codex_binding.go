@@ -362,16 +362,18 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 		resumedProvider != expectedProvider
 	if method == "thread/resume" {
 		op.recordResume(ctx, sent, err == nil && thread.Thread.ID == spec.ResumeID && !providerMismatch)
-		// Missing configuration leaves the thread intact. Reporting it as
-		// session_not_found would ask Agent Service to replace the session.
 		// A missing rollout can have the same RPC code without this tag.
 		var refused *codexRPCError
 		if errors.As(err, &refused) || providerMismatch {
 			op.mu.Lock()
-			op.failureCode = "session_not_found"
 			if refused != nil && refused.Code == -32600 && refused.dataType == "modelProviderNotConfigured" {
-				op.failureCode = "model_unavailable"
+				// Keep the thread and model. session_not_found triggers a
+				// new session and model_unavailable rejects the model for
+				// every Context on the Computer.
+				op.failureCode = "execution_failed"
 				op.resumeProviderMissing = true
+			} else {
+				op.failureCode = "session_not_found"
 			}
 			op.mu.Unlock()
 		}

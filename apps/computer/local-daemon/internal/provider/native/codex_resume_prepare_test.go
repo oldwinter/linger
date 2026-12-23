@@ -1,7 +1,6 @@
 package native
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +47,7 @@ func TestCodexResumeProviderRefusal(t *testing.T) {
 			err = <-result
 			want := "session_not_found"
 			if tc.missing {
-				want = "model_unavailable"
+				want = "execution_failed"
 			}
 			if err == nil || !strings.Contains(err.Error(), "restore the provider") || strings.Contains(err.Error(), "synthetic") ||
 				op.failureCode != want || op.resumeProviderMissing != tc.missing {
@@ -60,10 +59,8 @@ func TestCodexResumeProviderRefusal(t *testing.T) {
 
 func TestCodexResumePrepareCooldown(t *testing.T) {
 	now := time.Now()
-	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("reply", "pong", nil)}}}, nil)
-	profile := Profile{Env: fake.env, Program: fake.program}
-	spec := fake.spec()
-	spec.ResumeID, spec.PrepareOnly = "original", true
+	profile := Profile{Env: map[string]string{"CODEX_HOME": t.TempDir()}}
+	spec := RunSpec{ResumeID: "original", PrepareOnly: true}
 	begin := func(p Profile, s RunSpec) *codexResumePrepare {
 		t.Helper()
 		entry, err := beginCodexResumePrepare(p, s, now)
@@ -102,20 +99,95 @@ func TestCodexResumePrepareCooldown(t *testing.T) {
 	begin(profile, spec).finish(true, now)
 	profile.CodexConfigArgs = []string{"-c", `model_provider="synthetic"`}
 	begin(profile, spec).finish(false, now)
+}
 
-	now = time.Now()
-	begin(Profile{Env: fake.env, Program: fake.program}, spec).finish(true, now)
+func TestCodexResumePrepareRuntime(t *testing.T) {
+	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("reply", "pong", nil)}}},
+		map[string]string{"FAKE_MODES": "missing_resume_provider"})
+	spec := fake.spec()
+	spec.ResumeID, spec.PrepareOnly = "original", true
 	rt := fake.runtime(nil)
-	if _, err := rt.Start(context.Background(), "", spec); !errors.Is(err, ErrProviderPrepareNotEligible) || fake.launchCount() != 0 {
+	out, _ := codexDrain(t, rt, "", spec)
+	if out.Status != statusFailed || out.FailureCode != "execution_failed" || fake.count("thread/resume") != 1 || fake.count("turn/start") != 0 {
+		t.Fatalf("prepare = %+v, methods = %v", out, fake.methods())
+	}
+	if _, err := rt.Start(t.Context(), "", spec); !errors.Is(err, ErrProviderPrepareNotEligible) || fake.launchCount() != 1 {
 		t.Fatalf("prepare err = %v, launches = %d", err, fake.launchCount())
 	}
+	// Restore only the server response. The explicit Run must bypass
+	// cooldown even though the projected configuration has not changed.
+	delete(fake.env, "FAKE_MODES")
 	spec.PrepareOnly = false
-	out, _ := codexDrain(t, rt, "ping", spec)
-	if out.Status != statusCompleted || out.SessionID != spec.ResumeID || out.Output != "pong" || fake.count("thread/start") != 0 || fake.count("thread/resume") != 1 {
+	out, _ = codexDrain(t, fake.runtime(nil), "ping", spec)
+	if out.Status != statusCompleted || out.SessionID != spec.ResumeID || out.Output != "pong" || fake.count("thread/start") != 0 || fake.count("thread/resume") != 2 {
 		t.Fatalf("outcome = %+v, methods = %v", out, fake.methods())
 	}
+	if _, err := StopCodexHomeForMaintenance(fake.home); err != nil {
+		t.Fatal(err)
+	}
 	spec.PrepareOnly = true
-	begin(Profile{Env: fake.env, Program: fake.program}, spec).finish(false, now)
+	out, _ = codexDrain(t, fake.runtime(nil), "", spec)
+	if out.Status != statusCompleted || fake.count("thread/resume") != 3 {
+		t.Fatalf("prepare after recovery = %+v, methods = %v", out, fake.methods())
+	}
+}
+
+func TestCodexResumePrepareRetry(t *testing.T) {
+	for _, mode := range []string{"exit_on_resume", "reject_resume"} {
+		t.Run(mode, func(t *testing.T) {
+			fake := newCodexFake(t, nil, map[string]string{"FAKE_MODES": mode})
+			spec := fake.spec()
+			spec.ResumeID, spec.PrepareOnly = "original", true
+			out, _ := codexDrain(t, fake.runtime(nil), "", spec)
+			if out.Status != statusFailed || (out.FailureCode == "session_not_found") != (mode == "reject_resume") {
+				t.Fatalf("first prepare = %+v", out)
+			}
+			delete(fake.env, "FAKE_MODES")
+			out, _ = codexDrain(t, fake.runtime(nil), "", spec)
+			if out.Status != statusCompleted || fake.launchCount() != 2 || fake.count("thread/resume") != 2 {
+				t.Fatalf("retry = %+v, methods = %v", out, fake.methods())
+			}
+		})
+	}
+}
+
+func TestCodexResumePrepareCapacity(t *testing.T) {
+	codexResumePrepares.Lock()
+	saved := codexResumePrepares.entries
+	entries := make(map[codexResumeScope]*codexResumePrepare)
+	codexResumePrepares.entries = entries
+	codexResumePrepares.Unlock()
+	defer func() {
+		codexResumePrepares.Lock()
+		codexResumePrepares.entries = saved
+		codexResumePrepares.Unlock()
+	}()
+
+	now := time.Now()
+	profile := Profile{Env: map[string]string{"CODEX_HOME": t.TempDir()}}
+	begin := func(i int) *codexResumePrepare {
+		t.Helper()
+		spec := RunSpec{ResumeID: fmt.Sprint(i), PrepareOnly: true}
+		p, err := beginCodexResumePrepare(profile, spec, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldest, newer := begin(0), begin(1)
+	for i := 2; i < codexThreadProviderLimit; i++ {
+		if begin(i) == nil {
+			t.Fatalf("untracked below capacity at %d", i)
+		}
+	}
+	if begin(codexThreadProviderLimit) != nil || len(entries) != codexThreadProviderLimit {
+		t.Fatal("overflow must proceed untracked without evicting any in-flight entry")
+	}
+	oldest.finish(true, now)
+	newer.finish(true, now.Add(time.Second))
+	if begin(codexThreadProviderLimit) == nil || len(entries) != codexThreadProviderLimit || entries[oldest.scope] != nil || entries[newer.scope] != newer {
+		t.Fatal("overflow should evict only the earliest retry")
+	}
 }
 
 func TestCodexResumePrepareConcurrency(t *testing.T) {
