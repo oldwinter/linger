@@ -91,17 +91,31 @@ export type TrackedDispatchedTurn =
       readonly committedMessageId: string | null;
       readonly dispatchedAtMs: number;
       readonly observedNewRunId: string | null;
+      /**
+       * Same-server causal floor (`Date.parse(message.created_at) - 100`) when
+       * TeamHub returned `message.created_at`. Eliminates cross-clock comparison
+       * against browser `Date.now()`.
+       */
+      readonly serverCausalFloorMs?: number | null;
     };
+
+export interface LocalQueueObservedRunRef {
+  readonly createdAtMs: number;
+  readonly runId: string;
+}
 
 export interface LocalQueueDispatchPriorAttempt {
   readonly attemptStartedAtMs: number;
   readonly baselineRunIds: readonly string[];
+  readonly observedNewRunCreatedAtMs: number | null;
   readonly observedNewRunId: string | null;
 }
 
 export interface LocalQueueDispatchAttemptRecord {
   readonly attemptStartedAtMs: number;
   readonly baselineRunIds: readonly string[];
+  readonly baselineRuns: readonly LocalQueueObservedRunRef[];
+  readonly observedNewRunCreatedAtMs: number | null;
   readonly observedNewRunId: string | null;
   readonly observingActiveSend: boolean;
   readonly priorAttempt: LocalQueueDispatchPriorAttempt | null;

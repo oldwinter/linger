@@ -924,6 +924,7 @@ export function RoomChatComposerSection({
           setPendingHighRiskSend({
             ...options,
             channel,
+            clearComposerDraft: options?.clearComposerDraft === true,
             composition,
             preview,
           });
@@ -951,7 +952,7 @@ export function RoomChatComposerSection({
           : pending.composition,
         pending.bypassLocalQueueRouting,
       );
-      if (pending.clearComposerDraft !== false && result !== false) {
+      if (pending.clearComposerDraft === true && result !== false) {
         interactions.composerRef.current?.clearDraft();
       }
     } catch {

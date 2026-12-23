@@ -2801,4 +2801,464 @@ describe("LocalQueueBar", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("preserves Attempt 1 baseline across visibility retry even when observedNewRunId was null so A appearing at +1.5s during pause is not excluded (R8 P1-3)", async () => {
+    const baseNow = Date.parse("2026-12-24T04:00:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      const addedA = enqueueLocalQueueItem(SCOPE, {
+        body: "Item A saved before drop",
+      });
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item B waits for paused-arrival A",
+      });
+      if (!addedA.ok) throw new Error("expected ok");
+      const keyA = addedA.item.idempotencyKey;
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectDrop!: (error: Error) => void;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A saved before drop") {
+          return new Promise<void>((_resolve, reject) => {
+            rejectDrop = reject;
+          });
+        }
+        composition.onCommitted?.(
+          "msg-B-after-p1-3",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; A is persisted by TeamHub at +50ms, but HTTP response drops at +1s before any SSE arrives.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual(["Item A saved before drop"]),
+      );
+
+      currentNow = baseNow + 1_000;
+      await act(async () => {
+        rejectDrop(new Error("HTTP response dropped after server write"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA],
+      ).toEqual(
+        expect.objectContaining({
+          observedNewRunId: null,
+          observingActiveSend: false,
+        }),
+      );
+
+      // t = +1.5s: A's active run FIRST arrives while observingActiveSend === false (not latched!).
+      currentNow = baseNow + 1_500;
+      const runACreatedIso = new Date(currentNow).toISOString();
+      const runAActive = makeRunStatus({
+        created_at: runACreatedIso,
+        id: "rs-p1-3-a",
+        replied: false,
+        run_id: "run-A-arrived-paused",
+        status: "active",
+        updated_at: runACreatedIso,
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runAActive]}
+          scope={SCOPE}
+        />,
+      );
+      expect(
+        getLocalQueueRuntimeState(SCOPE).dispatchAttemptsByKey[keyA]
+          ?.observedNewRunId,
+      ).toBeNull();
+
+      // t = +60s: real visibility retry starts while run-A-arrived-paused is visible -> MUST retain Attempt 1 baseline!
+      currentNow = baseNow + 60_000;
+      act(() => {
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: keyA,
+          kind: "retry_started",
+          roomId: SCOPE.roomId,
+        });
+      });
+
+      // t = +61s: server deduplicates idempotencyKey and returns original message A (created_at = +50ms).
+      currentNow = baseNow + 61_000;
+      act(() => {
+        notifyCommittedIdempotencyKey({
+          createdAt: new Date(baseNow + 50).toISOString(),
+          idempotencyKey: keyA,
+          messageId: "msg-A-original-50ms",
+          roomId: SCOPE.roomId,
+        });
+      });
+      expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+        "Item B waits for paused-arrival A",
+      ]);
+      expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual(
+        expect.objectContaining({
+          baselineRunIds: [],
+          kind: "dispatched_item",
+          observedNewRunId: "run-A-arrived-paused",
+        }),
+      );
+
+      // t = +62s: Resume while run-A-arrived-paused is still active -> holds B (0 premature sends)!
+      currentNow = baseNow + 62_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      expect(sentBodies).toEqual(["Item A saved before drop"]);
+
+      // t = +70s: run-A-arrived-paused finishes -> B dispatches ONCE!
+      currentNow = baseNow + 70_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              finished_at: new Date(currentNow).toISOString(),
+              id: "rs-p1-3-a",
+              replied: true,
+              revision: 2,
+              run_id: "run-A-arrived-paused",
+              status: "completed",
+              updated_at: new Date(currentNow).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A saved before drop",
+          "Item B waits for paused-arrival A",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("advances [A, A, B] cleanly on a fast 900ms Resume idempotent replay using pure server-vs-server causality (R8 P1-4a)", async () => {
+    const baseNow = Date.parse("2026-12-24T04:05:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, { body: "Item A fast 900ms replay" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B after 900ms replay" });
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectDrop!: (error: Error) => void;
+      let aCalls = 0;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A fast 900ms replay") {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectDrop = reject;
+            });
+          }
+          // Server deduplicates and returns original message A (created_at = +50ms) at t = +900ms!
+          composition.onCommitted?.(
+            "msg-A-50ms",
+            new Date(baseNow + 50).toISOString(),
+          );
+          return Promise.resolve();
+        }
+        composition.onCommitted?.(
+          "msg-B-900ms",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; +200ms: A active; +300ms: drop; +600ms: A completes; +900ms: Resume replay!
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual(["Item A fast 900ms replay"]),
+      );
+
+      currentNow = baseNow + 200;
+      const runACreatedIso = new Date(currentNow).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              id: "rs-fast-900-a",
+              replied: false,
+              run_id: "run-A-fast-900",
+              status: "active",
+              updated_at: runACreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      currentNow = baseNow + 300;
+      await act(async () => {
+        rejectDrop(new Error("brief drop"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      currentNow = baseNow + 600;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              finished_at: new Date(currentNow).toISOString(),
+              id: "rs-fast-900-a",
+              replied: true,
+              revision: 2,
+              run_id: "run-A-fast-900",
+              status: "completed",
+              updated_at: new Date(currentNow).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +900ms (< 1s after t=0!): pure server causality recognizes +200ms >= +50ms - 100ms -> advances B!
+      currentNow = baseNow + 900;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A fast 900ms replay",
+          "Item A fast 900ms replay",
+          "Item B after 900ms replay",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("discards concurrent other-device run U even when TeamHub server clock trails browser clock by 2 seconds (R8 P1-4b)", async () => {
+    const baseBrowserNow = Date.parse("2026-12-24T04:10:00.000Z");
+    const serverClockOffsetMs = -2_000; // TeamHub server clock is 2s SLOWER than browser!
+    let currentBrowserNow = baseBrowserNow;
+    const nowSpy = vi
+      .spyOn(Date, "now")
+      .mockImplementation(() => currentBrowserNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, { body: "Item A 2s clock skew" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B waits under 2s skew" });
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectDrop!: (error: Error) => void;
+      let aCalls = 0;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A 2s clock skew") {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectDrop = reject;
+            });
+          }
+          // At browser +60.05s, TeamHub (2s slower) FIRST creates message A at server +58.05s!
+          composition.onCommitted?.(
+            "msg-A-server-58s",
+            new Date(
+              baseBrowserNow + 60_050 + serverClockOffsetMs,
+            ).toISOString(),
+          );
+          return Promise.resolve();
+        }
+        composition.onCommitted?.(
+          "msg-B-skew",
+          new Date(currentBrowserNow + serverClockOffsetMs).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Browser t = 0: dispatch A; server +200ms: concurrent other-device U starts and gets latched.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(sentBodies).toEqual(["Item A 2s clock skew"]));
+
+      currentBrowserNow = baseBrowserNow + 200;
+      const runUCreatedIso = new Date(baseBrowserNow + 200).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runUCreatedIso,
+              id: "rs-skew-u",
+              replied: false,
+              run_id: "run-U-skew",
+              status: "active",
+              updated_at: runUCreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Browser +1s: Attempt 1 fails before reaching server; server +9s: U completes.
+      currentBrowserNow = baseBrowserNow + 1_000;
+      await act(async () => {
+        rejectDrop(new Error("failed before server"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      currentBrowserNow = baseBrowserNow + 9_000;
+      const runUCompleted = makeRunStatus({
+        created_at: runUCreatedIso,
+        finished_at: new Date(baseBrowserNow + 9_000).toISOString(),
+        id: "rs-skew-u",
+        replied: true,
+        revision: 2,
+        run_id: "run-U-skew",
+        status: "completed",
+        updated_at: new Date(baseBrowserNow + 9_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Browser +60s: Resume creates A for the FIRST time at server +58.05s!
+      // Pure server causality sees U (+0.2s) < +57.95s -> MUST discard U and hold B!
+      currentBrowserNow = baseBrowserNow + 60_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A 2s clock skew",
+          "Item A 2s clock skew",
+        ]),
+      );
+
+      currentBrowserNow = baseBrowserNow + 61_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompleted]}
+          scope={SCOPE}
+        />,
+      );
+      expect(sentBodies).toEqual([
+        "Item A 2s clock skew",
+        "Item A 2s clock skew",
+      ]);
+
+      // Only once A's own server-stamped post-+58.05s run finishes does B dispatch!
+      currentBrowserNow = baseBrowserNow + 64_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            runUCompleted,
+            makeRunStatus({
+              created_at: new Date(baseBrowserNow + 58_200).toISOString(),
+              finished_at: new Date(baseBrowserNow + 62_000).toISOString(),
+              id: "rs-skew-a-real",
+              replied: true,
+              revision: 2,
+              run_id: "run-A-skew-real",
+              status: "completed",
+              updated_at: new Date(baseBrowserNow + 62_000).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A 2s clock skew",
+          "Item A 2s clock skew",
+          "Item B waits under 2s skew",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

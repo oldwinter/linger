@@ -17,7 +17,10 @@ import {
   clearAllLocalQueuedPrompts,
   enqueueLocalQueueItem,
 } from "../model-recovery-lingerx/local-queue-storage";
-import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
+import {
+  createVoiceModeSessionEngine,
+  voiceModeExitCeilingMs,
+} from "./voice-mode-session-engine";
 import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
@@ -1816,6 +1819,111 @@ describe("Voice Mode session engine live mode", () => {
       clearAllVoiceCallSummaries();
       clearAllLocalQueuedPrompts();
       window.localStorage.clear();
+    }
+  });
+
+  it("never lets a delayed Room A dictation send pollute Room B fallback summary after switchingToMeeting or exit timeout (R8 P1-1)", async () => {
+    for (const exitKind of ["switching_to_meeting", "exit_timeout"] as const) {
+      window.localStorage.clear();
+      clearAllLocalQueuedPrompts();
+      clearAllVoiceCallSummaries();
+      sender.sendVoiceTurnToRoom.mockClear();
+
+      if (exitKind === "exit_timeout") {
+        vi.useFakeTimers();
+      }
+
+      let resolveRoomAPost!: () => void;
+      sender.sendVoiceTurnToRoom.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRoomAPost = resolve;
+          }),
+      );
+
+      const queryClient = new QueryClient();
+      const targetA = {
+        ...target,
+        roomId: `room-a-${exitKind}`,
+        roomName: "Room A",
+      };
+      const targetB = {
+        ...target,
+        roomId: `room-b-${exitKind}`,
+        roomName: "Room B",
+      };
+      queryClient.setQueryData(
+        roomMessagesQueryKey(targetA.tenantId, targetA.roomId),
+        { pageParams: [undefined], pages: [{ items: [] }] },
+      );
+      queryClient.setQueryData(
+        roomMessagesQueryKey(targetB.tenantId, targetB.roomId),
+        { pageParams: [undefined], pages: [{ items: [] }] },
+      );
+
+      let session: VoiceModeSession | undefined;
+      const engine = createVoiceModeSessionEngine({
+        bindings: new Map(),
+        deps: () => ({
+          hardware: null,
+          queryClient,
+          runtime: {
+            client: {},
+            composition: { kind: "plain" },
+          } as unknown as TeamHubRuntime,
+        }),
+        publish: (next) => {
+          session = next;
+        },
+        publishLevel: vi.fn(),
+      });
+
+      try {
+        engine.start(targetA, prefix, { dictation: true, live: false });
+        await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+        // Send a turn in Room A whose POST hangs.
+        dictation.opened!.receive({
+          endOffsetMs: 1,
+          id: `turn-only-a-${exitKind}`,
+          kind: "turn",
+          text: "Only A",
+        });
+        await vi.waitFor(() =>
+          expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1),
+        );
+
+        // Exit Room A via switchingToMeeting OR exit ceiling timeout while Room A POST is still pending!
+        if (exitKind === "switching_to_meeting") {
+          await engine.exit({ switchingToMeeting: true });
+        } else {
+          const exiting = engine.exit();
+          await vi.advanceTimersByTimeAsync(voiceModeExitCeilingMs + 100);
+          await exiting;
+        }
+        expect(session).toBeUndefined();
+
+        // Start a brand-new silent dictation session in Room B.
+        engine.start(targetB, prefix, { dictation: true, live: false });
+        await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+        // Now Room A's delayed POST finally settles while Room B is active!
+        resolveRoomAPost();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Exit Room B without speaking anything -> Room B fallback summary MUST stay empty (0 summaries)!
+        await engine.exit();
+        expect(
+          getRoomVoiceCallSummaries(targetB.tenantId, targetB.roomId),
+        ).toEqual([]);
+      } finally {
+        engine.dispose();
+        vi.useRealTimers();
+        clearAllVoiceCallSummaries();
+        clearAllLocalQueuedPrompts();
+        window.localStorage.clear();
+      }
     }
   });
 });

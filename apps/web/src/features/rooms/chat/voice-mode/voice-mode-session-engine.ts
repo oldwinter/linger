@@ -166,6 +166,7 @@ export function runVoiceModeSession({
       });
     };
   };
+  let stopped = false;
   let mode: "live" | "dictation" = modes.live ? "live" : "dictation";
   let arbiter: VoiceLiveArbiter | undefined;
   let connection: VoiceLiveConnection | undefined;
@@ -354,12 +355,13 @@ export function runVoiceModeSession({
     let speechCanceled = false;
     let recorded = false;
     const cancelSpeechOnce = () => {
-      if (speechCanceled) return;
+      if (stopped || speechCanceled) return;
       speechCanceled = true;
       dictationConnection?.cancelReplySpeech?.("user_turn");
       cancelSystemReplySpeech();
     };
     const recordSentOnce = () => {
+      if (stopped) return;
       cancelSpeechOnce();
       if (recorded) return;
       recorded = true;
@@ -587,6 +589,7 @@ export function runVoiceModeSession({
   window.addEventListener("pagehide", depart);
   void controller.start();
   return () => {
+    stopped = true;
     unregisterReadAloudExclusiveAudio();
     unsubscribeReadAloud();
     onSyncHardwareMute?.(undefined);
@@ -795,6 +798,7 @@ export function createVoiceModeSessionEngine({
           snapshot();
         },
         onDictationTurnSent: (entry) => {
+          if (run !== current) return;
           if (dictationUserTurns.some((existing) => existing.id === entry.id)) {
             return;
           }
