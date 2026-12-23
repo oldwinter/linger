@@ -1,6 +1,7 @@
 import {
   type ComponentProps,
   lazy,
+  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
@@ -89,6 +90,34 @@ const LazySkillReferenceModal = lazy(
   () => import("@/features/skills/skill-reference-modal"),
 );
 
+const LazyChatHistoryRail = lazy(async () => ({
+  default: (await import("./history-rail-lingerx/chat-history-rail"))
+    .ChatHistoryRail,
+}));
+
+const HISTORY_RAIL_THRESHOLD = 3;
+
+function hasEnoughHistoryRailPrompts(
+  messages: readonly TeamHubMessage[],
+): boolean {
+  let count = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (
+      message &&
+      !message.card_context_message_id &&
+      message.message_kind !== "agent_runtime" &&
+      message.message_kind !== "room_notice" &&
+      !message.card &&
+      message.author?.kind === "human"
+    ) {
+      count += 1;
+      if (count >= HISTORY_RAIL_THRESHOLD) return true;
+    }
+  }
+  return false;
+}
+
 interface RoomChatTimelineSectionProps {
   canStart: boolean;
   actions: RoomChatTimelineActions;
@@ -156,6 +185,19 @@ export function RoomChatTimelineSection({
   } = state;
   const isChannelRoom = Boolean(room.channel);
   const [asOf, setAsOf] = useState<string>();
+  const [railSpotlight, setRailSpotlight] = useState<{
+    readonly linkedKey: string;
+    readonly messageId: string;
+    readonly nonce: number;
+    readonly roomId: string;
+  } | null>(null);
+  const currentLinkedKey = `${linkedMessageId ?? ""}:${navigation.linkedJumpNonce ?? ""}`;
+  const activeRailSpotlight =
+    railSpotlight &&
+    railSpotlight.roomId === room.id &&
+    railSpotlight.linkedKey === currentLinkedKey
+      ? railSpotlight
+      : null;
   const [workItemInspection, setWorkItemInspection] = useState<{
     item: TeamHubWorkItem;
     roomId: string;
@@ -322,12 +364,45 @@ export function RoomChatTimelineSection({
         : undefined,
     [asOf, earlierEnd],
   );
-  const { recordTimelineScroll, scrollToLatest } = timeline;
+  const {
+    recordTimelineScroll,
+    scrollToLatest,
+    scrollToMessageId,
+    scrollToPosition,
+  } = timeline;
   const { loadOlderNearTop } = actions;
   const onJumpToLatest = useCallback(() => {
     setAsOf(undefined);
     scrollToLatest();
   }, [scrollToLatest]);
+  const onJumpToHistoryPrompt = useCallback(
+    (messageId: string): boolean => {
+      setAsOf(undefined);
+      const jumped = scrollToMessageId(messageId);
+      setRailSpotlight((current) => ({
+        linkedKey: currentLinkedKey,
+        messageId,
+        nonce: (current?.nonce ?? 0) + 1,
+        roomId: room.id,
+      }));
+      return jumped;
+    },
+    [currentLinkedKey, room.id, scrollToMessageId],
+  );
+  const onReturnFromHistoryPrompt = useCallback(
+    (anchor: {
+      readonly anchorMessageId: string | null;
+      readonly originScrollTop: number;
+      readonly wasAtBottom: boolean;
+    }) => {
+      scrollToPosition(anchor);
+    },
+    [scrollToPosition],
+  );
+  const showHistoryRail = useMemo(
+    () => hasEnoughHistoryRailPrompts(visibleMessages),
+    [visibleMessages],
+  );
   const { composerRef, holdReply } = interactions;
   const { cancelMessage, sendMessage: deliverMessage } = delivery;
   // Route one-click Continue directly through delivery.sendMessage so it
@@ -605,13 +680,44 @@ export function RoomChatTimelineSection({
           selectedContextMessageIds={selectedContextMessageIds}
           tenantId={tenantId}
           workspaceAgentIds={actions.workspaceAgentIds}
-          focusedMessageId={linkedInTimeline ? linkedMessageId : undefined}
-          focusedMessageHighlight={
-            linkedInTimeline ? navigation.linkedMessageHighlight : undefined
+          focusedMessageId={
+            activeRailSpotlight
+              ? activeRailSpotlight.messageId
+              : linkedInTimeline
+                ? linkedMessageId
+                : undefined
           }
-          focusedMessageNonce={navigation.linkedJumpNonce}
+          focusedMessageHighlight={
+            activeRailSpotlight
+              ? undefined
+              : linkedInTimeline
+                ? navigation.linkedMessageHighlight
+                : undefined
+          }
+          focusedMessageNonce={
+            activeRailSpotlight
+              ? activeRailSpotlight.nonce
+              : navigation.linkedJumpNonce
+          }
           linkedSourceHighlight={
             !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
+          }
+          historyRail={
+            showHistoryRail ? (
+              <Suspense fallback={null}>
+                <LazyChatHistoryRail
+                  awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
+                  documentMetadata={documentMetadata}
+                  key={room.id}
+                  messages={visibleMessages}
+                  onJumpToMessage={onJumpToHistoryPrompt}
+                  onReturnToPosition={onReturnFromHistoryPrompt}
+                  presentations={actions.resolvedPresentations}
+                  roomId={room.id}
+                  timelineElement={timeline.timelineElement}
+                />
+              </Suspense>
+            ) : null
           }
           onJumpToUnread={timeline.jumpToUnreadDivider}
           showUnreadJump={shouldShowRoomUnreadJump({
@@ -704,6 +810,7 @@ export function RoomChatTimelineSection({
 type RoomTimelineViewportProps = ComponentProps<typeof MessageTimeline> & {
   agentWorking: boolean;
   awayFromLatest: boolean;
+  historyRail?: ReactNode;
   initialScrollReady: boolean;
   onJumpToLatest: () => void;
   onJumpToUnread: () => void;
@@ -717,6 +824,7 @@ type RoomTimelineViewportProps = ComponentProps<typeof MessageTimeline> & {
 function RoomTimelineViewport({
   agentWorking,
   awayFromLatest,
+  historyRail,
   initialScrollReady,
   onJumpToLatest,
   onJumpToUnread,
@@ -783,6 +891,7 @@ function RoomTimelineViewport({
           </div>
         ) : null}
       </div>
+      {historyRail}
       {showUnreadJump ? (
         <RoomUnreadJump aboveLatest={awayFromLatest} onJump={onJumpToUnread} />
       ) : null}

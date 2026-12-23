@@ -849,6 +849,139 @@ export function useRoomTimelineScroll({
     divider.scrollIntoView({ block: "center", inline: "nearest" });
   }, [timelineElement]);
 
+  /** Smoothly scrolls an in-timeline Message into upper-center view while
+   * disengaging bottom follow and stay-at-prompt anchoring. */
+  const scrollToMessageId = useCallback(
+    (
+      messageId: string,
+      options?: { readonly behavior?: ScrollBehavior },
+    ): boolean => {
+      const timeline = timelineElement;
+      if (!timeline) return false;
+      const target = findTimelineMessageElement(timeline, messageId);
+      if (!target) return false;
+
+      pinnedJumpTargetRef.current = null;
+      pendingPromptAnchorRef.current = null;
+      explicitBottomFollowRef.current = false;
+      programmaticScrollTopRef.current = null;
+      shouldAutoFollowRef.current = false;
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
+
+      const wantsSmooth =
+        (options?.behavior ?? "smooth") === "smooth" &&
+        canSmoothGlide(timeline);
+      const timelineRect = timeline.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const maxScrollTop = Math.max(
+        0,
+        timeline.scrollHeight - timeline.clientHeight,
+      );
+
+      if (timelineRect.height > 0 && targetRect.height > 0) {
+        const targetTopInScroll =
+          timeline.scrollTop + (targetRect.top - timelineRect.top);
+        const topLead = Math.max(
+          PROMPT_ANCHOR_TOP_MARGIN_PX + 8,
+          Math.round(timelineRect.height * 0.24),
+        );
+        const desiredTop = Math.max(
+          0,
+          Math.min(maxScrollTop, targetTopInScroll - topLead),
+        );
+        if (wantsSmooth) {
+          timeline.scrollTo({ behavior: "smooth", top: desiredTop });
+        } else {
+          timeline.scrollTop = desiredTop;
+          lastScrollTopRef.current = timeline.scrollTop;
+          programmaticScrollTopRef.current = timeline.scrollTop;
+        }
+        setAwayFromLatest(maxScrollTop - desiredTop > 80);
+        return true;
+      }
+
+      if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({
+          behavior: wantsSmooth ? "smooth" : "auto",
+          block: "center",
+          inline: "nearest",
+        });
+      }
+      setAwayFromLatest(!isNearTimelineBottom(timeline));
+      return true;
+    },
+    [timelineElement],
+  );
+
+  /** Smoothly returns to a saved reading offset (or bottom in follow_bottom mode). */
+  const scrollToPosition = useCallback(
+    (options: {
+      readonly anchorMessageId?: string | null;
+      readonly behavior?: ScrollBehavior;
+      readonly originScrollTop: number;
+      readonly wasAtBottom: boolean;
+    }): void => {
+      const timeline = timelineElement;
+      if (!timeline) return;
+
+      pinnedJumpTargetRef.current = null;
+      pendingPromptAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
+
+      const maxScrollTop = Math.max(
+        0,
+        timeline.scrollHeight - timeline.clientHeight,
+      );
+      const wantsSmooth =
+        (options.behavior ?? "smooth") === "smooth" && canSmoothGlide(timeline);
+      const resumeBottom =
+        options.wasAtBottom &&
+        streamingScrollModeRef.current === "follow_bottom";
+
+      let desiredTop = Math.max(
+        0,
+        Math.min(maxScrollTop, options.originScrollTop),
+      );
+      if (options.wasAtBottom) {
+        desiredTop = maxScrollTop;
+      } else if (options.anchorMessageId) {
+        const anchorEl = findTimelineMessageElement(
+          timeline,
+          options.anchorMessageId,
+        );
+        if (anchorEl) {
+          const timelineRect = timeline.getBoundingClientRect();
+          const anchorRect = anchorEl.getBoundingClientRect();
+          if (timelineRect.height > 0 && anchorRect.height > 0) {
+            desiredTop = Math.max(
+              0,
+              Math.min(
+                maxScrollTop,
+                timeline.scrollTop + (anchorRect.top - timelineRect.top),
+              ),
+            );
+          }
+        }
+      }
+
+      explicitBottomFollowRef.current = resumeBottom;
+      shouldAutoFollowRef.current = resumeBottom;
+
+      if (wantsSmooth) {
+        timeline.scrollTo({ behavior: "smooth", top: desiredTop });
+      } else {
+        timeline.scrollTop = desiredTop;
+        lastScrollTopRef.current = timeline.scrollTop;
+        programmaticScrollTopRef.current = timeline.scrollTop;
+      }
+      setAwayFromLatest(maxScrollTop - desiredTop > 80);
+    },
+    [timelineElement],
+  );
+
   const scrollToLatest = useCallback(() => {
     const timeline = timelineElement;
     if (!timeline) {
@@ -889,6 +1022,8 @@ export function useRoomTimelineScroll({
     recordTimelineScroll,
     scrollAfterSend,
     scrollToLatest,
+    scrollToMessageId,
+    scrollToPosition,
     timelineElement,
     timelineRef: setTimelineElement,
     unreadDividerRef,
