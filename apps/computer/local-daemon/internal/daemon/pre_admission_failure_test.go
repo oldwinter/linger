@@ -22,6 +22,18 @@ type preAdmissionFailingResolver struct {
 	err error
 }
 
+func TestPreAdmissionRuntimeExecutableReasons(t *testing.T) {
+	for err, want := range map[error]string{
+		provider.ErrRuntimeExecutableChanged:                     "runtime_executable_changed",
+		provider.ErrRuntimeExecutableUnavailable:                 "runtime_executable_unavailable",
+		errors.New(provider.ErrRuntimeExecutableChanged.Error()): "resolve_failed",
+	} {
+		if got := preAdmissionFailureReason(fmt.Errorf("private path: %w", err), "resolve_failed"); got != want {
+			t.Fatalf("reason = %q, want %q", got, want)
+		}
+	}
+}
+
 func (r preAdmissionFailingResolver) Resolve(context.Context, protocol.Command, json.RawMessage) (provider.OperationSpec, error) {
 	return provider.OperationSpec{}, r.err
 }

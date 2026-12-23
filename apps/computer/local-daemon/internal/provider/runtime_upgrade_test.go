@@ -115,3 +115,80 @@ func TestClaudeUpgradeKeepsVersionProtocolAndAuthenticationFailuresDistinct(t *t
 		})
 	}
 }
+
+func TestRuntimeMonitorReprobesRetargetedCodexWhileBusy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable fixture")
+	}
+	for _, version := range []string{"0.180.0", "0.0.1"} {
+		t.Run(version, func(t *testing.T) {
+			root := t.TempDir()
+			entry := filepath.Join(root, "codex")
+			oldPath, newPath := filepath.Join(root, "old"), filepath.Join(root, "new")
+			writeFakeCodexScript(t, oldPath, "0.179.0")
+			writeFakeCodexScript(t, newPath, version)
+			if err := os.Symlink(oldPath, entry); err != nil {
+				t.Fatal(err)
+			}
+			options := DiscoveryOptions{
+				Runtimes: []string{"codex"}, ConfiguredPaths: map[string]string{"codex": entry},
+				Environment: map[string]string{"HOME": root, "PATH": root}, Timeout: 10 * time.Second,
+			}
+			initial := discoverResolved(t.Context(), options)
+			old := initial.Installations["codex"]
+			if old.Status != "ready" || old.Version != "codex-cli 0.179.0" {
+				t.Fatalf("initial discovery: %+v", initial)
+			}
+			// Keep the old binary on disk, as a versioned installer does.
+			if err := os.Symlink(newPath, entry+".next"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(entry+".next", entry); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateRuntimeExecutable(old.EntryPath, old.ExecutablePath); err == nil {
+				t.Fatal("cached executable accepted after entry changed")
+			}
+			sibling := RuntimeDiagnostic{Type: "claude", Status: "ready", Version: "unchanged"}
+			initial = MergeRuntimeDiagnostics(initial.Diagnostics, []RuntimeDiagnostic{sibling})
+			options.Runtimes = []string{"codex", "claude"}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			probes := 0
+			err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+				Initial: initial, Discovery: options, RefreshInterval: 10 * time.Millisecond,
+				FullRefreshEveryTicks: 4, ReadyRefreshInterval: 15 * time.Minute,
+				FullRefreshAllowed: func() bool { return false },
+				RuntimeBusy:        func() bool { return true },
+				Discover: func(ctx context.Context, opts DiscoveryOptions) (DiscoveryResult, error) {
+					probes++
+					if len(opts.Runtimes) != 1 || opts.Runtimes[0] != "codex" {
+						t.Fatalf("unexpected probe scope: %v", opts.Runtimes)
+					}
+					return discoverResolved(ctx, opts), nil
+				},
+				OnChanged: func(next DiscoveryResult) error {
+					defer cancel()
+					if other := findRuntimeDiagnostic(next.Diagnostics, "claude"); other == nil || other.Version != sibling.Version {
+						t.Fatal("unrelated Runtime changed")
+					}
+					got, installed := next.Installations["codex"]
+					if version == "0.0.1" {
+						if diag := findRuntimeDiagnostic(next.Diagnostics, "codex"); installed || diag == nil || diag.Status != "incompatible" {
+							t.Fatalf("unvalidated replacement: %+v", next)
+						}
+						return nil
+					}
+					if !installed || got.Status != "ready" || got.Version != "codex-cli "+version || got.EntryPath != entry ||
+						got.ExecutablePath == old.ExecutablePath || ValidateRuntimeExecutable(entry, got.ExecutablePath) != nil {
+						t.Fatalf("replacement not validated: %+v", got)
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, context.Canceled) || probes != 1 {
+				t.Fatalf("expected one targeted discovery while busy, got %d: %v", probes, err)
+			}
+		})
+	}
+}
