@@ -1868,7 +1868,7 @@ function RoomHeader({
             />
           </Button>
         ) : null}
-        <span className="contents md:hidden" data-history-rail-header-slot="" />
+        <span className="contents" data-history-rail-header-slot="" />
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
           conversationActions={conversationActions}

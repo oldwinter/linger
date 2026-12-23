@@ -58,6 +58,7 @@ export interface ExtractPromptEntriesOptions {
 }
 
 interface CachedBasePrompt {
+  readonly attachmentSig: string;
   readonly attachments: TeamHubMessage["attachments"];
   readonly createdAt: string;
   readonly createdAtMs: number;
@@ -68,16 +69,74 @@ interface CachedBasePrompt {
   readonly preview: string;
   readonly rawMessage: string;
   readonly searchText: string;
+  readonly segmentSig: string;
   readonly segments: TeamHubMessage["segments"];
   readonly t: Translate;
+}
+
+interface CachedMessageDocIds {
+  readonly attachmentRefs: readonly unknown[];
+  readonly attachments: TeamHubMessage["attachments"];
+  readonly docIds: readonly string[];
+  readonly segmentRefs: readonly unknown[];
+  readonly segments: TeamHubMessage["segments"];
+  readonly sig: string;
 }
 
 const promptEntryCache = new WeakMap<TeamHubMessage, CachedBasePrompt>();
 const messageStaticDocIdsCache = new WeakMap<
   TeamHubMessage,
-  readonly string[]
+  CachedMessageDocIds
 >();
 const EMPTY_DOC_IDS: readonly string[] = [];
+const EMPTY_REFS: readonly unknown[] = [];
+
+function messageAttachmentsSignature(message: TeamHubMessage): string {
+  const atts = message.attachments;
+  if (!Array.isArray(atts) || atts.length === 0) return "";
+  let sig = "";
+  for (let i = 0; i < atts.length; i += 1) {
+    const att = atts[i];
+    sig += `${att?.id ?? ""}:${att?.document_id ?? ""}:${att?.filename ?? ""}:${att?.media_type ?? ""}|`;
+  }
+  return sig;
+}
+
+function messageSegmentsSignature(message: TeamHubMessage): string {
+  const segs = message.segments;
+  if (!Array.isArray(segs) || segs.length === 0) return "";
+  let sig = "";
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (!seg) continue;
+    const textPart =
+      seg.type === "text" && typeof seg.content === "string" ? seg.content : "";
+    const docId =
+      "document_id" in seg && typeof seg.document_id === "string"
+        ? seg.document_id
+        : "";
+    const fileName =
+      "filename" in seg && typeof seg.filename === "string" ? seg.filename : "";
+    const mediaType =
+      "media_type" in seg && typeof seg.media_type === "string"
+        ? seg.media_type
+        : "";
+    sig += `${seg.type}:${docId}:${fileName}:${mediaType}:${textPart.length}:${textPart.slice(0, 24)}|`;
+  }
+  return sig;
+}
+
+function refsEqual(
+  cached: readonly unknown[],
+  live: readonly unknown[] | undefined,
+): boolean {
+  const len = Array.isArray(live) ? live.length : 0;
+  if (cached.length !== len) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (cached[i] !== live![i]) return false;
+  }
+  return true;
+}
 
 const GRAPHEME_EXTEND_RE =
   /[\p{Mark}\p{Variation_Selector}\p{Emoji_Modifier}\u{E0020}-\u{E007F}\u200C]/u;
@@ -314,11 +373,32 @@ function getCachedMessageDocIds(
 ): readonly string[] {
   if (!presentation?.attachments?.length) {
     const cached = messageStaticDocIdsCache.get(message);
-    if (cached !== undefined) return cached;
+    const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
+    if (
+      cached !== undefined &&
+      cached.attachments === message.attachments &&
+      cached.segments === message.segments &&
+      cached.sig === sig &&
+      refsEqual(cached.attachmentRefs, message.attachments) &&
+      refsEqual(cached.segmentRefs, message.segments)
+    ) {
+      return cached.docIds;
+    }
     const ids = collectReferencedDocumentIds(message, undefined);
-    const result = ids.length === 0 ? EMPTY_DOC_IDS : ids;
-    messageStaticDocIdsCache.set(message, result);
-    return result;
+    const docIds = ids.length === 0 ? EMPTY_DOC_IDS : ids;
+    messageStaticDocIdsCache.set(message, {
+      attachmentRefs: Array.isArray(message.attachments)
+        ? [...message.attachments]
+        : EMPTY_REFS,
+      attachments: message.attachments,
+      docIds,
+      segmentRefs: Array.isArray(message.segments)
+        ? [...message.segments]
+        : EMPTY_REFS,
+      segments: message.segments,
+      sig,
+    });
+    return docIds;
   }
   return collectReferencedDocumentIds(message, presentation);
 }
@@ -495,6 +575,8 @@ export function extractPromptEntry(
   const language = options.language ?? "";
   const docIds = collectReferencedDocumentIds(message, presentation);
   const docMetaSig = docMetadataSignature(docIds, options.documentMetadata);
+  const attachmentSig = messageAttachmentsSignature(message);
+  const segmentSig = messageSegmentsSignature(message);
 
   const cached = promptEntryCache.get(message);
   if (
@@ -503,6 +585,8 @@ export function extractPromptEntry(
     cached.language === language &&
     cached.presentation === presentation &&
     cached.docMetaSig === docMetaSig &&
+    cached.attachmentSig === attachmentSig &&
+    cached.segmentSig === segmentSig &&
     cached.rawMessage === message.raw_message &&
     cached.segments === message.segments &&
     cached.attachments === message.attachments &&
@@ -569,6 +653,7 @@ export function extractPromptEntry(
   const searchText = searchPieces.join(" ").toLocaleLowerCase();
 
   promptEntryCache.set(message, {
+    attachmentSig,
     attachments: message.attachments,
     createdAt: message.created_at,
     createdAtMs,
@@ -579,6 +664,7 @@ export function extractPromptEntry(
     preview,
     rawMessage: message.raw_message,
     searchText,
+    segmentSig,
     segments: message.segments,
     t,
   });

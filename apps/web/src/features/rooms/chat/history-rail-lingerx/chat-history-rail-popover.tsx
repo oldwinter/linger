@@ -23,7 +23,9 @@ import {
   type PromptHistoryEntry,
 } from "./prompt-projection";
 import {
+  COMPETING_SURFACE_SELECTOR,
   HISTORY_RAIL_OVERLAY_ATTR,
+  HISTORY_RAIL_OWNER_ATTR,
   historyRailShortcutLabel,
   stepHighlightedIndex,
 } from "./rail-navigation-state";
@@ -41,6 +43,9 @@ export interface ChatHistoryRailPopoverProps {
   readonly onPointerLeave?: () => void;
   readonly onSearchFocus?: () => void;
   readonly onSelectEntry: (messageId: string) => void;
+  readonly openedByHover?: boolean;
+  readonly ownerId?: string;
+  readonly ownerTimeline?: HTMLElement | null;
   readonly variant: "popover" | "sheet";
 }
 
@@ -80,6 +85,9 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
   onPointerLeave,
   onSearchFocus,
   onSelectEntry,
+  openedByHover = false,
+  ownerId,
+  ownerTimeline = null,
   variant,
 }: ChatHistoryRailPopoverProps) {
   const translation = useTranslation();
@@ -295,16 +303,47 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         return;
       }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        const target = event.target;
-        const inOwnPanel =
-          target instanceof Node &&
-          Boolean(dialogRef.current?.contains(target));
-        const inOtherField =
-          !inOwnPanel &&
-          target instanceof HTMLElement &&
-          (target.isContentEditable ||
-            Boolean(target.closest("input, textarea, select, .xterm")));
-        if (inOtherField) return;
+        const focusEl = document.activeElement;
+        const inOwnPanel = Boolean(
+          (event.target instanceof Node &&
+            dialogRef.current?.contains(event.target)) ||
+          (focusEl instanceof Node && dialogRef.current?.contains(focusEl)),
+        );
+        if (!inOwnPanel) {
+          const eventEl =
+            event.target instanceof HTMLElement &&
+            event.target !== document.body &&
+            event.target !== document.documentElement
+              ? event.target
+              : null;
+          const el =
+            eventEl ?? (focusEl instanceof HTMLElement ? focusEl : null);
+          if (el) {
+            if (
+              el.isContentEditable ||
+              el.closest("input, textarea, select, .xterm") ||
+              el.closest(COMPETING_SURFACE_SELECTOR)
+            ) {
+              return;
+            }
+            const ownColumn =
+              ownerTimeline?.closest(".room-chat-column") ?? ownerTimeline;
+            const targetColumn = el.closest(".room-chat-column");
+            if (targetColumn && ownColumn && targetColumn !== ownColumn) {
+              return;
+            }
+            const inAnchor = Boolean(anchorRef.current?.contains(el));
+            if (
+              openedByHover &&
+              !inAnchor &&
+              el !== document.body &&
+              el !== document.documentElement &&
+              el.matches(FOCUSABLE_SELECTOR)
+            ) {
+              return;
+            }
+          }
+        }
         event.preventDefault();
         event.stopPropagation();
         const delta = event.key === "ArrowDown" ? 1 : -1;
@@ -317,9 +356,9 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         if (nextEntry) {
           onHighlightChange(nextEntry.id);
           // Keep roving focus synchronized with visual highlight when focus is
-          // outside the combobox search input (e.g., on a prompt row button) so
+          // inside the prompt list (outside the combobox search input) so
           // pressing Enter always activates the highlighted row.
-          if (document.activeElement !== searchInputRef.current) {
+          if (inOwnPanel && document.activeElement !== searchInputRef.current) {
             const nextRow = listRef.current?.querySelector<HTMLElement>(
               `[data-prompt-id="${CSS.escape(nextEntry.id)}"]`,
             );
@@ -341,6 +380,8 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     highlightedIndex,
     onClose,
     onHighlightChange,
+    openedByHover,
+    ownerTimeline,
     variant,
   ]);
 
@@ -502,10 +543,14 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
     return null;
   }
 
+  const ownerAttrs = ownerId
+    ? { ...OVERLAY_ATTR, [HISTORY_RAIL_OWNER_ATTR]: ownerId }
+    : OVERLAY_ATTR;
+
   if (variant === "sheet") {
     return createPortal(
       <dialog
-        {...OVERLAY_ATTR}
+        {...ownerAttrs}
         aria-labelledby={headingId}
         aria-modal="true"
         className="fixed inset-0 z-50 m-0 flex size-full max-h-none max-w-none flex-col justify-end border-0 bg-transparent p-0 backdrop:bg-black/35 backdrop:backdrop-blur-xs"
@@ -537,7 +582,7 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
 
   return createPortal(
     <dialog
-      {...OVERLAY_ATTR}
+      {...ownerAttrs}
       aria-labelledby={headingId}
       className="app-floating-enter fixed z-50 m-0 flex flex-col rounded-xl border border-border p-0 text-foreground shadow-xl outline-none"
       data-testid="chat-history-rail-popover"

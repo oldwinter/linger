@@ -110,11 +110,13 @@ interface HistoryRailTriggerProps {
   readonly isOpen: boolean;
   readonly mobileHeaderSlot: Element | null;
   readonly onOpen: () => void;
+  readonly topFallbackSlot?: Element | null;
 }
 
 /**
- * Lightweight trigger rendered in the Room header on mobile (< 768px) or
- * compactly at top-right when a desktop chat pane is squeezed narrow.
+ * Lightweight trigger portaled into the Room header on mobile (< 768px) or
+ * narrow desktop panes (< 768px), falling back to a dedicated non-overlapping
+ * top bar slot when no Room header exists so message rows are never covered.
  */
 export const HistoryRailCompactTrigger = memo(
   function HistoryRailCompactTrigger({
@@ -123,10 +125,16 @@ export const HistoryRailCompactTrigger = memo(
     isOpen,
     mobileHeaderSlot,
     onOpen,
+    topFallbackSlot = null,
   }: HistoryRailTriggerProps) {
     const t = useT();
-    const useHeaderPortal =
-      compactTriggerMode === "mobile" && Boolean(mobileHeaderSlot?.isConnected);
+    const connectedHeaderSlot = mobileHeaderSlot?.isConnected
+      ? mobileHeaderSlot
+      : null;
+    const connectedTopSlot = topFallbackSlot?.isConnected
+      ? topFallbackSlot
+      : null;
+    const useHeaderPortal = Boolean(connectedHeaderSlot);
 
     const triggerButton = (
       <button
@@ -137,8 +145,9 @@ export const HistoryRailCompactTrigger = memo(
           "inline-flex items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
           useHeaderPortal
             ? "size-8 border-0 bg-transparent"
-            : "h-7 gap-1 rounded-full border border-border bg-popover/95 px-2.5 text-2xs font-medium text-foreground shadow-sm",
+            : "h-7 gap-1 rounded-full border border-border bg-popover/95 px-2.5 text-2xs font-medium text-foreground shadow-xs",
         )}
+        data-compact-mode={compactTriggerMode}
         data-testid="chat-history-rail-mobile-trigger"
         onClick={onOpen}
         title={t(m.heading)}
@@ -152,12 +161,21 @@ export const HistoryRailCompactTrigger = memo(
       </button>
     );
 
-    if (useHeaderPortal && mobileHeaderSlot) {
-      return createPortal(triggerButton, mobileHeaderSlot);
+    if (connectedHeaderSlot) {
+      return createPortal(triggerButton, connectedHeaderSlot);
+    }
+
+    if (connectedTopSlot) {
+      return createPortal(
+        <div className="flex w-full items-center justify-end px-4 pt-1.5 pb-1">
+          {triggerButton}
+        </div>,
+        connectedTopSlot,
+      );
     }
 
     return (
-      <div className="pointer-events-auto absolute top-2.5 right-4 z-20">
+      <div className="flex w-full justify-end px-4 pt-1.5 pb-1">
         {triggerButton}
       </div>
     );

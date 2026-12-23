@@ -8,10 +8,11 @@ const OPEN_OVERLAY_SELECTOR =
 const EDITABLE_FIELD_SELECTOR =
   "input, textarea, select, .xterm, [contenteditable='true']";
 
-const COMPETING_SURFACE_SELECTOR =
+export const COMPETING_SURFACE_SELECTOR =
   ".app-navigation, .panel-sidebar, .room-profile-panel, [data-testid='btw-side-cabin']";
 
 export const HISTORY_RAIL_OVERLAY_ATTR = "data-history-rail-overlay";
+export const HISTORY_RAIL_OWNER_ATTR = "data-history-rail-owner";
 export const MIN_RETURN_DISPLACEMENT_PX = 64;
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const ORIGIN_RETURN_TOLERANCE_PX = 40;
@@ -79,9 +80,56 @@ interface RegisteredRail {
   readonly token: symbol;
 }
 
+interface HeaderSlotRecord {
+  readonly candidates: Map<symbol, boolean>;
+  readonly listeners: Set<() => void>;
+  owner: symbol | null;
+}
+
 let activationClock = 0;
 const registeredRails = new Map<symbol, RegisteredRail>();
-const headerSlotOwners = new WeakMap<Element, symbol>();
+const headerSlotRecords = new WeakMap<Element, HeaderSlotRecord>();
+const activeHeaderSlots = new Set<Element>();
+
+function getOrCreateSlotRecord(slot: Element): HeaderSlotRecord {
+  let record = headerSlotRecords.get(slot);
+  if (!record) {
+    record = { candidates: new Map(), listeners: new Set(), owner: null };
+    headerSlotRecords.set(slot, record);
+  }
+  return record;
+}
+
+function reconcileHeaderPortalSlot(slot: Element): void {
+  const record = headerSlotRecords.get(slot);
+  if (!record) return;
+  if (!slot.isConnected) {
+    activeHeaderSlots.delete(slot);
+    if (record.owner !== null) {
+      record.owner = null;
+      for (const listener of record.listeners) listener();
+    }
+    return;
+  }
+  let bestToken: symbol | null = null;
+  let bestTime = -1;
+  for (const [token, eligible] of record.candidates) {
+    if (!eligible) continue;
+    const entry = registeredRails.get(token);
+    if (!entry || !isElementVisibleInDom(entry.getTimeline())) continue;
+    if (entry.lastActivatedAt > bestTime) {
+      bestTime = entry.lastActivatedAt;
+      bestToken = token;
+    }
+  }
+  if (record.owner !== bestToken) {
+    record.owner = bestToken;
+    for (const listener of record.listeners) listener();
+  }
+  if (record.candidates.size === 0 && record.listeners.size === 0) {
+    activeHeaderSlots.delete(slot);
+  }
+}
 
 export function registerRailInstance(
   token: symbol,
@@ -97,6 +145,12 @@ export function registerRailInstance(
 
 export function unregisterRailInstance(token: symbol): void {
   registeredRails.delete(token);
+  for (const slot of [...activeHeaderSlots]) {
+    const record = headerSlotRecords.get(slot);
+    if (record?.candidates.delete(token)) {
+      reconcileHeaderPortalSlot(slot);
+    }
+  }
 }
 
 export function markRailActivated(token: symbol): void {
@@ -104,11 +158,40 @@ export function markRailActivated(token: symbol): void {
   if (!entry) return;
   activationClock += 1;
   entry.lastActivatedAt = activationClock;
+  for (const slot of [...activeHeaderSlots]) {
+    reconcileHeaderPortalSlot(slot);
+  }
+}
+
+/**
+ * Reactively subscribes to ownership changes for a shared Room header slot so
+ * when a newly active rail claims the slot, the previous owner immediately
+ * unmounts its portal (guaranteeing at most one trigger button per header).
+ */
+export function subscribeHeaderPortalSlot(
+  slot: Element | null,
+  listener: () => void,
+): () => void {
+  if (!slot) return () => undefined;
+  const record = getOrCreateSlotRecord(slot);
+  record.listeners.add(listener);
+  activeHeaderSlots.add(slot);
+  return () => {
+    record.listeners.delete(listener);
+    if (record.candidates.size === 0 && record.listeners.size === 0) {
+      activeHeaderSlots.delete(slot);
+    }
+  };
+}
+
+export function getHeaderPortalSlotOwner(slot: Element | null): symbol | null {
+  if (!slot || !slot.isConnected) return null;
+  return headerSlotRecords.get(slot)?.owner ?? null;
 }
 
 /**
  * Ensures at most one visible rail portals a compact trigger into a shared
- * Room header slot at any time.
+ * Room header slot at any time, notifying prior owners synchronously on handoff.
  */
 export function claimHeaderPortalSlot(
   slot: Element | null,
@@ -116,35 +199,26 @@ export function claimHeaderPortalSlot(
   eligible: boolean,
 ): boolean {
   if (!slot || !slot.isConnected) return false;
-  const currentOwner = headerSlotOwners.get(slot);
-  if (!eligible) {
-    if (currentOwner === token) headerSlotOwners.delete(slot);
-    return false;
+  const record = getOrCreateSlotRecord(slot);
+  activeHeaderSlots.add(slot);
+  if (eligible) {
+    record.candidates.set(token, true);
+  } else {
+    record.candidates.delete(token);
   }
-  if (!currentOwner || currentOwner === token) {
-    headerSlotOwners.set(slot, token);
-    return true;
-  }
-  const ownerEntry = registeredRails.get(currentOwner);
-  if (!ownerEntry || !isElementVisibleInDom(ownerEntry.getTimeline())) {
-    headerSlotOwners.set(slot, token);
-    return true;
-  }
-  const myEntry = registeredRails.get(token);
-  if (myEntry && myEntry.lastActivatedAt > ownerEntry.lastActivatedAt) {
-    headerSlotOwners.set(slot, token);
-    return true;
-  }
-  return false;
+  reconcileHeaderPortalSlot(slot);
+  return record.owner === token;
 }
 
 export function releaseHeaderPortalSlot(
   slot: Element | null,
   token: symbol,
 ): void {
-  if (slot && headerSlotOwners.get(slot) === token) {
-    headerSlotOwners.delete(slot);
-  }
+  if (!slot) return;
+  const record = headerSlotRecords.get(slot);
+  if (!record) return;
+  record.candidates.delete(token);
+  reconcileHeaderPortalSlot(slot);
 }
 
 /**
@@ -157,6 +231,7 @@ export function isTimelineSurfaceActive(
   timelineElement: HTMLElement | null,
   ownOverlay?: HTMLElement | null,
   ownerToken?: symbol,
+  ownerId?: string,
 ): boolean {
   if (typeof document === "undefined") return false;
   if (document.visibilityState === "hidden") return false;
@@ -167,7 +242,12 @@ export function isTimelineSurfaceActive(
     active instanceof HTMLElement &&
     Boolean(
       (ownOverlay && ownOverlay.contains(active)) ||
-      active.closest(`[${HISTORY_RAIL_OVERLAY_ATTR}="true"]`),
+      (ownerId
+        ? active.closest(
+            `[${HISTORY_RAIL_OWNER_ATTR}="${CSS.escape(ownerId)}"]`,
+          )
+        : !ownOverlay &&
+          active.closest(`[${HISTORY_RAIL_OVERLAY_ATTR}="true"]`)),
     );
 
   if (inOwnOverlay) {
@@ -242,7 +322,10 @@ export function isTimelineSurfaceActive(
   return true;
 }
 
-function hasCompetingOverlayOpen(ownOverlay?: HTMLElement | null): boolean {
+function hasCompetingOverlayOpen(
+  ownOverlay?: HTMLElement | null,
+  ownerId?: string,
+): boolean {
   const overlays = document.querySelectorAll(OPEN_OVERLAY_SELECTOR);
   for (const overlay of overlays) {
     if (
@@ -251,12 +334,22 @@ function hasCompetingOverlayOpen(ownOverlay?: HTMLElement | null): boolean {
     ) {
       continue;
     }
-    if (
-      overlay instanceof HTMLElement &&
-      (overlay.getAttribute(HISTORY_RAIL_OVERLAY_ATTR) === "true" ||
-        overlay.closest(`[${HISTORY_RAIL_OVERLAY_ATTR}="true"]`))
-    ) {
-      continue;
+    if (overlay instanceof HTMLElement) {
+      if (ownerId) {
+        const overlayOwner =
+          overlay.getAttribute(HISTORY_RAIL_OWNER_ATTR) ??
+          overlay
+            .closest(`[${HISTORY_RAIL_OWNER_ATTR}]`)
+            ?.getAttribute(HISTORY_RAIL_OWNER_ATTR);
+        if (overlayOwner === ownerId) {
+          continue;
+        }
+      } else if (
+        overlay.getAttribute(HISTORY_RAIL_OVERLAY_ATTR) === "true" ||
+        overlay.closest(`[${HISTORY_RAIL_OVERLAY_ATTR}="true"]`)
+      ) {
+        continue;
+      }
     }
     return true;
   }
@@ -266,20 +359,40 @@ function hasCompetingOverlayOpen(ownOverlay?: HTMLElement | null): boolean {
 /**
  * Matches the Prompt History toggle shortcut without hijacking macOS system
  * shortcuts (`⌘⌥H` Hide Others), Chrome macOS Page Setup (`⌘⌥P`), DevTools
- * (`⌘⌥I/J/C/U`), Firefox Console (`⌘⌥K`), or text editing:
+ * (`⌘⌥I/J/C/U`), Firefox Console (`⌘⌥K`), international `AltGraph` typing
+ * (`Ctrl+Alt+KeyO` -> `ó`), or text editing:
  * - `Cmd/Ctrl+Alt+O` anywhere in an active Room (checks chord FIRST before any
- *   DOM scan, and exempts our own rail dialog so a second press toggles closed).
+ *   DOM scan, and exempts ONLY this rail instance's own dialog so a second
+ *   press toggles closed without opening a sibling rail).
  * - `Alt+J` when focus is outside editable fields.
  */
 export function isHistoryRailShortcut(
   event: KeyboardEvent,
   options?: {
     readonly ownOverlay?: HTMLElement | null;
+    readonly ownerId?: string;
     readonly ownerToken?: symbol;
     readonly timelineElement?: HTMLElement | null;
   },
 ): boolean {
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.getModifierState?.("AltGraph")
+  ) {
+    return false;
+  }
+
+  // Never swallow Windows/Linux AltGr printable characters (e.g. Polish/Spanish
+  // AltGr+O -> "ó" which reports ctrlKey + altKey + code "KeyO").
+  const isAltGraphPrintable =
+    event.ctrlKey &&
+    event.altKey &&
+    !event.metaKey &&
+    event.key.length === 1 &&
+    event.key.toLowerCase() !== "o";
+  if (isAltGraphPrintable) {
     return false;
   }
 
@@ -307,7 +420,7 @@ export function isHistoryRailShortcut(
   }
 
   // Step 2: Verify no unrelated modal/menu is open and our timeline is active.
-  if (hasCompetingOverlayOpen(options?.ownOverlay)) {
+  if (hasCompetingOverlayOpen(options?.ownOverlay, options?.ownerId)) {
     return false;
   }
   if (
@@ -316,6 +429,7 @@ export function isHistoryRailShortcut(
       options.timelineElement,
       options.ownOverlay,
       options.ownerToken,
+      options.ownerId,
     )
   ) {
     return false;
@@ -446,17 +560,32 @@ export function shouldAutoDismissReturnAnchor(
   if (options.programmaticNavActive) {
     return false;
   }
+  const hasScrollableRange = metrics.scrollHeight > metrics.clientHeight;
+  const nearBottom = hasScrollableRange && isNearBottomMetrics(metrics);
+
+  // If the reader intervened/reversed and is already within the origin zone
+  // (e.g. canceled a smooth jump 30px from bottom), clear the chip immediately
+  // even if the viewport never left the origin zone.
+  if (options.userInteracted) {
+    if (anchor.wasAtBottom && nearBottom) {
+      return true;
+    }
+    if (
+      !anchor.wasAtBottom &&
+      Math.abs(metrics.scrollTop - anchor.originScrollTop) <=
+        ORIGIN_RETURN_TOLERANCE_PX
+    ) {
+      return true;
+    }
+  }
+
   if (!options.hasLeftOriginZone) {
     return false;
   }
   if (!options.hasSettledFromJump && !options.userInteracted) {
     return false;
   }
-  if (
-    anchor.wasAtBottom &&
-    metrics.scrollHeight > metrics.clientHeight &&
-    isNearBottomMetrics(metrics)
-  ) {
+  if (anchor.wasAtBottom && nearBottom) {
     return true;
   }
   if (!anchor.wasAtBottom) {
@@ -470,6 +599,9 @@ export function shouldAutoDismissReturnAnchor(
       anchor.direction === "down" &&
       metrics.scrollTop <= anchor.originScrollTop + ORIGIN_RETURN_TOLERANCE_PX
     ) {
+      return true;
+    }
+    if (options.userInteracted && nearBottom) {
       return true;
     }
   }
