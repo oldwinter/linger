@@ -370,6 +370,32 @@ class BotWorkspaceTest {
         assertEquals(target.id, selected?.id)
     }
 
+    @Test fun aLateInstallerTapCannotRestoreARevokedOrDifferentCall() {
+        val pending = PendingVoiceResume(group.id, 1000L)
+        assertEquals(group.id, pending.authorizedRoom(null, 1001L))
+        assertEquals(group.id, pending.authorizedRoom(group.id, 1001L))
+        assertNull(null.authorizedRoom(group.id, 1001L))
+        assertNull(pending.authorizedRoom(dm.id, 1001L))
+        assertNull(pending.authorizedRoom(group.id, 1001L + VOICE_PACK_RESUME_TTL_MS))
+    }
+
+    @Test fun voiceResumeRejectsLockAndEveryChangeOfOwnerOrCall() {
+        val chat = AppRoute.RoomChat(group.id)
+        val open = state.copy(core = core.copy(online = true), route = chat)
+        assertTrue(open.canResumeVoice(open, group.id))
+        val locked = open.copy(core = open.core.copy(biometricLocked = true))
+        assertFalse(locked.canResumeVoice(open, group.id))
+        assertFalse(locked.canWriteRoom(group.id))
+        assertFalse(open.copy(core = open.core.copy(suspended = true)).canResumeVoice(open, group.id))
+        assertFalse(open.copy(core = open.core.copy(activeHost = host.copy(id = "other"))).canResumeVoice(open, group.id))
+        assertFalse(open.copy(core = open.core.copy(identity = null)).canResumeVoice(open, group.id))
+        assertFalse(open.copy(route = chat.copy()).canResumeVoice(open, group.id))
+        assertFalse(open.canResumeVoice(open, dm.id))
+        val next = open.copy(activeVoiceSession = VoicePreparedSessionDto(allowed = true, roomId = group.id))
+        assertFalse(next.canResumeVoice(open, group.id))
+        assertFalse(open.copy(minimizedVoice = MinimizedVoiceCall(group.id, "", "", "")).canResumeVoice(open, group.id))
+    }
+
     @Test fun voiceResumeRequiresAnAccessibleCurrentRoom() {
         assertEquals(group, listOf(group, dm).eligibleVoiceResumeRoom(group.id))
         assertNull(listOf(group.copy(archivedAt = "2026-12-24T00:00:00Z")).eligibleVoiceResumeRoom(group.id))

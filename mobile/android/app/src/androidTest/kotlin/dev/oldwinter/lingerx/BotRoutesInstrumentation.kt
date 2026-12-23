@@ -53,6 +53,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             when (scenario) {
                 "cache" -> checkCachedReading()
                 "blocked" -> checkBlockedCall()
+                "lockedVoice" -> checkLockedVoice()
                 "lock" -> checkLock()
                 "create" -> checkCreateAndReturn()
                 "helpers" -> checkMoreHelpers()
@@ -177,6 +178,31 @@ class BotRoutesInstrumentation : Instrumentation() {
         val chat = vm.uiState.value.route as AppRoute.RoomChat
         check(chat.sourceTab == RootTab.FEED && chat.botId == "act_scout")
         return chat
+    }
+
+    private fun checkLockedVoice() {
+        val chat = openOfflineVoiceSource()
+        runOnMainSync { vm.openVoice(chat.roomId) }
+        await("local preview before lock") { vm.voiceController.state.value.connected }
+        frame("beforeLock")
+        runOnMainSync {
+            vm.settings.reportBiometricLocked(true)
+            check(vm.uiState.value.core.biometricLocked)
+            vm.handleVoicePackResume(chat.roomId)
+            vm.openVoice(chat.roomId)
+        }
+        visible(targetContext.getString(R.string.settings_lock_title))
+        frame("voiceLock")
+        fun stopped() {
+            val state = vm.uiState.value
+            check(state.route == chat && state.activeVoiceSession == null && state.minimizedVoice == null)
+            check(vm.voiceController.state.value.phase == VoiceSessionPhase.IDLE)
+        }
+        stopped()
+        runOnMainSync { vm.settings.reportBiometricLocked(false) }
+        visible("Original message")
+        frame("voiceUnlock")
+        stopped()
     }
 
     private fun checkPendingVoiceExit() {

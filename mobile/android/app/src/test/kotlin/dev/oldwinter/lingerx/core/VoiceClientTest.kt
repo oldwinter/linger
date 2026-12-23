@@ -34,6 +34,41 @@ class VoiceClientTest {
         assertFalse(call.hasVoiceSurface(session.copy(roomId = "other")))
     }
 
+    @Test fun lockingDuringPreparationRevokesResumeEvenAfterTheSameRouteUnlocks() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            val prepared = CountDownLatch(1)
+            val finish = CountDownLatch(1)
+            val released = CountDownLatch(1)
+            val events = Collections.synchronizedList(mutableListOf<String>())
+            val client = VoiceClient({ events.add("disconnect") }, {
+                events.add("release")
+                released.countDown()
+            }, main)
+            val epoch = withContext(main) {
+                val attempt = checkNotNull(client.begin())
+                client.prepare(attempt, origin, {
+                    prepared.countDown()
+                    finish.reached()
+                    session
+                }) { events.add("unexpected connection"); true }
+                client.generation
+            }
+            prepared.reached()
+            withContext(main) {
+                client.endCall()
+                assertFalse(client.current(epoch))
+            }
+            finish.countDown()
+            released.reached()
+            withContext(main) {
+                assertFalse(client.current(epoch))
+                assertTrue(client.begin() != null)
+                client.close {}
+            }.join()
+            assertEquals(listOf("disconnect", "release", "disconnect"), events)
+        }
+    }
+
     @Test fun changingClientDuringPrepareReleasesBeforeSwitchAndRejectsCallsUntilItReturns() = runBlocking {
         Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
             val events = Collections.synchronizedList(mutableListOf<String>())

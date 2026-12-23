@@ -30,7 +30,8 @@ internal class VoiceClient(
     private data class Lease(val attempt: Long, val owner: LingerUiState)
     private var lease: Lease? = null // only under client, on IO
 
-    @Volatile private var generation = 0L
+    @Volatile var generation = 0L
+        private set
     @Volatile private var closed = false
     private var changes = 0
 

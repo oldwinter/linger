@@ -22,6 +22,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 
+internal fun PendingVoiceResume?.authorizedRoom(explicitRoomId: String?, nowEpochMs: Long): String? {
+    if (this == null || !isFresh(nowEpochMs)) return null
+    val target = roomId.trim()
+    if (explicitRoomId != null && explicitRoomId.trim() != target) return null
+    return target.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
+}
+
 /**
  * Manages the on-demand Android `voice_pack` Split APK (LiveKit WebRTC native libraries).
  *
@@ -51,9 +58,6 @@ class VoicePackManager(
     @Volatile
     private var stagedSourceHost: String = "github.com"
 
-    @Volatile
-    private var pendingAutoResumeRoomId: String? = null
-
     init {
         VoicePackInstallBus.setListener { operation, status, message ->
             handleInstallResult(operation, status, message)
@@ -69,33 +73,24 @@ class VoicePackManager(
     // It does revoke its permission to bring the old room back on completion.
     internal fun forgetPendingCall() {
         synchronized(resumeLock) {
-            pendingAutoResumeRoomId = null
             _state.update { it.copy(pendingRoomId = null) }
             VoicePackPrefs.clearPendingResume(appContext)
             VoicePackInstallReceiver.cancelResumeNotification(appContext)
         }
     }
 
-    /** Records an intent-delivered room ID or consumes a persisted post-install resume marker. */
+    /** A late notification cannot recreate permission revoked by leaving, locking or switching. */
     fun resolveAutoResumeRoom(
         explicitRoomId: String? = null,
         isReadyForCall: Boolean,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): String? {
+        if (!isReadyForCall) return null
+        val pending = VoicePackPrefs.readPendingResume(appContext) ?: return null
         refreshStatus()
-        val explicit = explicitRoomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
-        if (explicit != null) pendingAutoResumeRoomId = explicit
-        val candidate = (pendingAutoResumeRoomId ?: consumePendingVoiceResume(nowEpochMs))
-            ?.trim()
-            ?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
-            ?: return null
         if (!isReady()) return null
-        if (!isReadyForCall) {
-            pendingAutoResumeRoomId = candidate
-            return null
-        }
-        pendingAutoResumeRoomId = null
-        VoicePackInstallReceiver.cancelResumeNotification(appContext)
+        val candidate = pending.authorizedRoom(explicitRoomId, nowEpochMs)
+        forgetPendingCall()
         return candidate
     }
 
@@ -175,16 +170,6 @@ class VoicePackManager(
         } else {
             _state.update { it.copy(cachedApkBytes = cachedBytes) }
         }
-    }
-
-    /**
-     * Consumes any fresh pending voice room resume marker recorded before a `MODE_INHERIT_EXISTING`
-     * split install restarted the process.
-     */
-    fun consumePendingVoiceResume(nowEpochMs: Long = System.currentTimeMillis()): String? {
-        val pending = VoicePackPrefs.readPendingResume(appContext) ?: return null
-        VoicePackPrefs.clearPendingResume(appContext)
-        return if (isReady() && pending.isFresh(nowEpochMs)) pending.roomId else null
     }
 
     /**

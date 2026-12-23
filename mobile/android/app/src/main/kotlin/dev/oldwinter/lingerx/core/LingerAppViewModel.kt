@@ -176,6 +176,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         changeClient = voiceClient::change,
         onSignedOut = { clearPerHostCaches(clearPersistedDrafts = true); resetToConnect() },
         onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
+        onBiometricLocked = voiceClient::endCall,
         onBiometricUnlocked = { deepLinks.flushPendingIfReady() },
     )
 
@@ -564,7 +565,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     prev.core.hasWorkspaceOwner() != next.core.hasWorkspaceOwner()
                 val lostVoice = prev.activeVoiceSession?.let { !next.canWriteRoom(it.roomId) } == true ||
                     (prev.route as? AppRoute.Voice)?.let { !next.canWriteRoom(it.roomId) } == true
-                if (changed || lostVoice) {
+                val locking = !prev.core.biometricLocked && next.core.biometricLocked
+                if (changed || lostVoice || locking) {
                     // Publish ownership changes on the same dispatcher as media.
                     // Main never enters snapshotLock or waits on native calls.
                     val committed = runBlocking(Dispatchers.Main.immediate) {
@@ -816,6 +818,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openVoice(roomId: String) {
         val state = _uiState.value
+        if (state.core.biometricLocked) return
         val cleanRoomId = roomId.trim()
         if (state.core.suspended || !VoicePackInstallReceiver.isValidResumeRoomId(cleanRoomId) ||
             !state.canWriteRoom(cleanRoomId) ||
@@ -861,7 +864,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             _uiState.update { if (it.acceptsPreparation(state, voice)) it.copy(activeVoiceSession = session) else it }
             val owner = _uiState.value
-            if (!owner.ownsVoiceSession(session) || !owner.hasVoiceSurface(session)) {
+            if (owner.core.biometricLocked || !owner.ownsVoiceSession(session) || !owner.hasVoiceSurface(session)) {
                 if (owner.ownsVoiceSession(session)) voiceClient.endCall()
                 return false
             }
@@ -884,6 +887,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         var response: ActionResponseDto? = null
         voiceClient.prepare(attempt, state, request = {
+            val latest = _uiState.value
+            if (latest.core.suspended || !latest.acceptsPreparation(state, voice) || !latest.canWriteRoom(cleanRoomId)) {
+                return@prepare null
+            }
             val resp = CoreBridge.dispatch("voice.prepareSession", buildJsonObject {
                 put("room_id", cleanRoomId)
                 put("purpose", "live")
@@ -2354,7 +2361,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setSuspended(suspended: Boolean) {
         val state = _uiState.value
-        if (suspended && (state.route is AppRoute.Voice || state.activeVoiceSession != null)) {
+        if (suspended && (state.core.prefs.biometricLock || state.route is AppRoute.Voice || state.activeVoiceSession != null)) {
             voiceClient.endCall()
         }
         _uiState.update { st ->
@@ -2410,21 +2417,27 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun handleVoicePackResume(roomId: String? = null) {
+        val epoch = voiceClient.generation
         val current = _uiState.value
         if (current.core.biometricLocked) return
+        if (current.core.suspended || current.core.demoMode || !current.canUseBotOperations() ||
+            current.activeVoiceSession != null || current.minimizedVoice != null) return
         val safeRoomId = roomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
         if (roomId != null && safeRoomId == null) return
-        val target = voicePack.resolveAutoResumeRoom(safeRoomId, current.canUseBotOperations()) ?: return
-        if (current.roomsScope.rooms.eligibleVoiceResumeRoom(target) == null) {
-            voicePack.forgetPendingCall()
-            return
-        }
         viewModelScope.launch {
-            if (!sameOrigin(current) || _uiState.value.activeVoiceSession != null) return@launch
-            if (current.route is AppRoute.Voice && current.route.roomId != target) return@launch
+            // Lock followed by unlock can restore exactly the same route and identity.
+            // It must not restore permission to act on an earlier installation.
+            val latest = _uiState.value
+            if (latest.core.biometricLocked || !voiceClient.current(epoch) || !sameOrigin(current)) return@launch
+            val target = voicePack.resolveAutoResumeRoom(safeRoomId, latest.canUseBotOperations()) ?: return@launch
+            if (!voiceClient.current(epoch) || !_uiState.value.canResumeVoice(current, target)) {
+                voicePack.forgetPendingCall()
+                return@launch
+            }
             openVoice(target)
         }
     }
+
     override fun onCleared() {
         runCatching { onDevice.close() }
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release()

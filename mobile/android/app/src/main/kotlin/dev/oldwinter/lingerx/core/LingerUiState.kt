@@ -136,6 +136,14 @@ internal fun LingerUiState.chatFor(id: String): AppRoute.RoomChat? = when (route
 internal fun LingerUiState.acceptsPreparation(origin: LingerUiState, voice: AppRoute.Voice) =
     route === voice && activeVoiceSession == null && !core.biometricLocked && identityKey() == origin.identityKey()
 
+internal fun LingerUiState.canResumeVoice(origin: LingerUiState, roomId: String): Boolean =
+    !core.biometricLocked && !core.suspended && !core.demoMode && canUseBotOperations() &&
+        route === origin.route && identityKey() == origin.identityKey() &&
+        activeVoiceSession == null && minimizedVoice == null &&
+        (route !is AppRoute.Voice || route.roomId == roomId) &&
+        (route !is AppRoute.RoomChat || route.roomId == roomId) &&
+        canWriteRoom(roomId) && roomsScope.rooms.eligibleVoiceResumeRoom(roomId) != null
+
 internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {
     val ended = previous.activeVoiceSession ?: return false
     return nativeCoreActive && !core.demoMode && !ended.demo && !ended.sessionId.isNullOrBlank() &&
