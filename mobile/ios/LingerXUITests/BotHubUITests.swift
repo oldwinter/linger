@@ -98,8 +98,10 @@ final class BotHubUITests: XCTestCase {
         capture("more")
     }
 
-    func testSearchAndDraftSurviveClosingATab() {
-        launch(["--draft", "Keep"], language: "en")
+    func testSearchAndDraftSurviveClosingATab() throws {
+        // A nonempty seed overrides any persisted demo draft. An IME may initially
+        // place the caret on either side, so verify the exact typed value on return.
+        launch(["--draft", " "], language: "en")
         tap("home.bots")
         let query = app.textFields["hub.search"]
         XCTAssertTrue(query.waitForExistence(timeout: 6))
@@ -112,19 +114,19 @@ final class BotHubUITests: XCTestCase {
         tap("bot.chat")
         let draft = app.descendants(matching: .any)["chat.draft"].firstMatch
         XCTAssertTrue(draft.waitForExistence(timeout: 6))
-        XCTAssertEqual(draft.value as? String, "Keep")
+        XCTAssertEqual(draft.value as? String, " ")
         draft.tap()
-        draft.typeKey(.rightArrow, modifierFlags: .command)
-        draft.typeText(" this draft")
-        XCTAssertEqual(draft.value as? String, "Keep this draft")
+        draft.typeText("Keep this draft")
+        let typed = try XCTUnwrap(draft.value as? String)
+        XCTAssertEqual(typed.trimmingCharacters(in: .whitespaces), "Keep this draft")
         capture("draft")
         tap("chat.sessions")
         tap("drawer.close.room_weekly_report")
-        XCTAssertNotEqual(draft.value as? String, "Keep this draft")
+        XCTAssertNotEqual(draft.value as? String, typed)
         back()
         tap("bot.chat")
         XCTAssertTrue(draft.waitForExistence(timeout: 6))
-        XCTAssertEqual(draft.value as? String, "Keep this draft")
+        XCTAssertEqual(draft.value as? String, typed)
         capture("restored")
     }
 
