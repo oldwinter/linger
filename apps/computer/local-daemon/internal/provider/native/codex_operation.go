@@ -160,6 +160,8 @@ type codexOperation struct {
 	setupMethod      string
 	setupSentAt      time.Time
 	boundFingerprint string
+	// Only a structured thread/resume refusal can delay a later prepare.
+	resumeProviderMissing bool
 }
 
 func newCodexOperation(proc *codexProcess, profile Profile, spec RunSpec, prompt string, attempt int, fresh, reused bool, logger *slog.Logger) *codexOperation {

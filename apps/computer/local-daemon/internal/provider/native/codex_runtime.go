@@ -39,9 +39,14 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 			return run, nil
 		}
 	}
+	prepare, err := beginCodexResumePrepare(r.profile, spec, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	overall, cancel := budgetContext(ctx, spec.Budget)
 	first, err := r.startAttempt(overall, prompt, spec, 1)
 	if err != nil {
+		prepare.finish(false, time.Now())
 		cancel()
 		return nil, err
 	}
@@ -82,6 +87,7 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 		mu.Lock()
 		finished = true
 		mu.Unlock()
+		prepare.finish(current.op.resumeProviderMissing && overall.Err() == nil, time.Now())
 		out.retrySafe = false
 		close(events)
 		outcomes <- out
