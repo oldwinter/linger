@@ -1020,7 +1020,7 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 	if op.manager.computerAutomationDisabled.Load() {
 		return nil, errors.New("computer-automation core module is disabled")
 	}
-	// Close any replaced window-share watcher after releasing cuaMu so its
+	// Close a session-owned window-share watcher after releasing cuaMu so its
 	// readLoop callback cannot deadlock with StopComputerUseApp/StopAllComputerUse.
 	var oldWatcher *windowShareWatcher
 	defer func() {
@@ -1060,7 +1060,10 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 	}
 	if previous := op.cua; previous != nil {
 		previous.unregisterSelfPID()
-		oldWatcher = previous.windowShare
+		// The Manager's shared watcher keeps this operation's watches across replacements.
+		if !previous.windowShareShared {
+			oldWatcher = previous.windowShare
+		}
 		// A session replacing one whose driver stopped keeps the app it
 		// brought forward, so a user who switched apps meanwhile has still
 		// taken over.
