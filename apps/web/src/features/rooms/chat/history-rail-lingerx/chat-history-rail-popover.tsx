@@ -316,6 +316,15 @@ export const ChatHistoryRailPopover = memo(function ChatHistoryRailPopover({
         const nextEntry = filteredEntries[nextIdx];
         if (nextEntry) {
           onHighlightChange(nextEntry.id);
+          // Keep roving focus synchronized with visual highlight when focus is
+          // outside the combobox search input (e.g., on a prompt row button) so
+          // pressing Enter always activates the highlighted row.
+          if (document.activeElement !== searchInputRef.current) {
+            const nextRow = listRef.current?.querySelector<HTMLElement>(
+              `[data-prompt-id="${CSS.escape(nextEntry.id)}"]`,
+            );
+            nextRow?.focus({ preventScroll: true });
+          }
         }
       }
     }

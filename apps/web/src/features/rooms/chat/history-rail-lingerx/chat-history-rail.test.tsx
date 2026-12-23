@@ -8,10 +8,11 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { lazy, Suspense, useRef } from "react";
+import { Suspense, useRef } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { installVitePreloadRecovery } from "@/app/vite-preload-recovery";
 import {
   type TeamHubMessagePresentation,
   TeamHubRuntimeProvider,
@@ -29,7 +30,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { MessageTimeline } from "../message-timeline";
 import { RoomChat } from "../room-chat";
 import { TestRoomChrome } from "../room-chat.fixtures";
-import { ResilientHistoryRail } from "../room-chat-timeline-section";
+import { DeferredChatHistoryRail } from "../room-chat-timeline-section";
 import {
   resetRoomTimelineReadingPositionsForTest,
   type ScrollToMessageResult,
@@ -42,11 +43,15 @@ import {
   filterPromptEntries,
   formatPromptRelativeTime,
   MAX_VISIBLE_RAIL_TICKS,
+  segmentGraphemesFallback,
   splitHighlightedSegments,
   truncatePromptPreview,
 } from "./prompt-projection";
 import {
   isHistoryRailShortcut,
+  MIN_RETURN_DISPLACEMENT_PX,
+  resolvePromptJumpScrollTop,
+  resolveReturnAnchorScrollTop,
   shouldAutoDismissReturnAnchor,
   stepHighlightedIndex,
 } from "./rail-navigation-state";
@@ -477,6 +482,66 @@ describe("prompt projection, media fallbacks, filtering, Unicode safety, and rel
     for (const seg of segments) {
       expect(hasLoneSurrogate(seg.text)).toBe(false);
     }
+
+    // Fallback grapheme splitter keeps ZWJ family emoji, flag pairs, and combining marks intact
+    const zwjFamily = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+    const cnFlag = "\u{1F1E8}\u{1F1F3}";
+    const accentedE = "e\u0301";
+    const clusters = segmentGraphemesFallback(
+      `ab${zwjFamily}${cnFlag}${accentedE}z`,
+    );
+    expect(clusters).toEqual(["a", "b", zwjFamily, cnFlag, accentedE, "z"]);
+    const fallbackTruncated = truncatePromptPreview(
+      `${"a".repeat(8)}${zwjFamily}${cnFlag}end`,
+      10,
+      { forceFallbackSegmenter: true },
+    );
+    expect(fallbackTruncated).toBe(`${"a".repeat(8)}${zwjFamily}\u2026`);
+    expect(hasLoneSurrogate(fallbackTruncated)).toBe(false);
+  });
+
+  it("invalidates WeakMap prompt cache when translate function changes without language prop or message fields mutate", () => {
+    const imgMsg = makeMessage({
+      attachments: [
+        {
+          available: true,
+          document_id: "doc-cache-1",
+          document_version_id: "ver-cache-1",
+          filename: "pic.png",
+          id: "att-cache-1",
+          media_type: "image/png",
+          sha256: "9".repeat(64),
+          size_bytes: 100,
+        },
+      ],
+      id: "cache-img",
+      raw_message: "",
+      segments: [],
+    });
+    expect(extractPromptEntries([imgMsg], { t: translate })[0]!.preview).toBe(
+      "[Image]",
+    );
+    // Same object ref + omitted `language`, but switched translator `t` -> must NOT return stale English!
+    expect(
+      extractPromptEntries([imgMsg], { t: makeZhTranslation().t })[0]!.preview,
+    ).toBe(ZH_IMAGE_FALLBACK);
+
+    // Mutated text fields on the same message object invalidate cache cleanly
+    const mutableMsg = makeMessage({
+      id: "cache-mut",
+      raw_message: "Initial text",
+      segments: [{ content: "Initial text", type: "text" }],
+    });
+    expect(
+      extractPromptEntries([mutableMsg], { t: translate })[0]!.preview,
+    ).toBe("Initial text");
+    (mutableMsg as { raw_message: string }).raw_message = "Updated text";
+    (
+      mutableMsg as { segments: Array<{ content: string; type: "text" }> }
+    ).segments = [{ content: "Updated text", type: "text" }];
+    expect(
+      extractPromptEntries([mutableMsg], { t: translate })[0]!.preview,
+    ).toBe("Updated text");
   });
 
   it("filters both zh-CN and English prompts case-insensitively and by attachment filename", () => {
@@ -667,11 +732,11 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       const rail = await screen.findByTestId("chat-history-rail");
       expect(rail.querySelectorAll("[data-tick-message-id]")).toHaveLength(4);
 
-      // Open via Cmd+Alt+P, click first prompt -> spotlight activates + return capsule portals to footer slot!
+      // Open via Cmd+Alt+O, click first prompt -> spotlight activates + return capsule portals to footer slot!
       fireEvent.keyDown(window, {
         altKey: true,
-        code: "KeyP",
-        key: "p",
+        code: "KeyO",
+        key: "o",
         metaKey: true,
       });
       const popover = await screen.findByTestId("chat-history-rail-popover");
@@ -699,33 +764,81 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
     }
   });
 
-  it("isolates lazy chunk load failure via ResilientHistoryRail so the chat timeline never crashes", async () => {
-    const consoleErrorSpy = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
-    const FailingChunk = lazy(() =>
-      Promise.reject(new Error("Failed to fetch dynamically imported module")),
-    );
+  it("recovers from rejected lazy chunk loads on online without poisoning loader or triggering vite:preloadError reload", async () => {
+    installViewportMatchMedia(1280);
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const stopPreloadRecovery = installVitePreloadRecovery({
+      buildId: "build-rail-test",
+      eventTarget: window,
+      reload,
+      storage: window.sessionStorage,
+    });
 
-    render(
-      <div data-testid="timeline-shell">
-        <article data-testid="message-content">Timeline stays alive</article>
-        <ResilientHistoryRail roomId="room-offline">
-          <FailingChunk />
-        </ResilientHistoryRail>
-      </div>,
-    );
+    const messages = makeConversationTurns(4);
+    const timeline = createTimelineElement(messages);
+    let attempts = 0;
+    const mockLoader = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("Failed to fetch dynamically imported module");
+        const preloadEvt = Object.assign(
+          new Event("vite:preloadError", { cancelable: true }),
+          { payload: err },
+        );
+        window.dispatchEvent(preloadEvt);
+        throw err;
+      }
+      return { ChatHistoryRail };
+    });
 
-    await waitFor(() => {
+    try {
+      render(
+        <div data-testid="timeline-shell">
+          <article data-testid="message-content">Timeline stays alive</article>
+          <DeferredChatHistoryRail
+            awayFromLatest={false}
+            loader={mockLoader}
+            messages={messages}
+            onJumpToMessage={() => makeJumpResult()}
+            onReturnToPosition={() => undefined}
+            roomId="room-offline"
+            timelineElement={timeline}
+          />
+        </div>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        vi.advanceTimersByTime(50);
+      });
+
+      // Attempt 1 failed: timeline stays alive, rail is null, AND vite:preloadError did NOT reload the page!
+      expect(mockLoader).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
       expect(screen.getByTestId("message-content")).toHaveTextContent(
         "Timeline stays alive",
       );
-    });
-    expect(screen.queryByTestId("chat-history-rail")).toBeNull();
-    consoleErrorSpy.mockRestore();
+      expect(screen.queryByTestId("chat-history-rail")).toBeNull();
+
+      // Browser comes back online -> invokes loader fresh (not poisoned!) and mounts real rail!
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(mockLoader).toHaveBeenCalledTimes(2);
+      expect(reload).not.toHaveBeenCalled();
+      expect(screen.getByTestId("chat-history-rail")).toBeInTheDocument();
+    } finally {
+      stopPreloadRecovery();
+      vi.useRealTimers();
+    }
   });
 
-  it("keeps rail focusedMessageNonce isolated from out-of-page LinkedSourceMessagePanel focusNonce", () => {
+  it("keeps rail focusedMessageNonce isolated from out-of-page LinkedSourceMessagePanel focusNonce including null", () => {
     const messages = makeConversationTurns(3);
     const linkedOutOfPage = makeMessage({
       authorKind: "human",
@@ -745,7 +858,7 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       focusedMessageId: "user-1",
       focusedMessageNonce: 1,
       linkedSource: { kind: "ready" as const, message: linkedOutOfPage },
-      linkedSourceNonce: 1,
+      linkedSourceNonce: null as number | null,
       loadingDocumentIds: new Set<string>(),
       loadingOlder: false,
       memoryRevisions: [],
@@ -793,35 +906,50 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
         <MessageTimeline {...baseProps} />
       </QueryClientProvider>,
     );
-    const linkedArticleBefore = screen
+    const linkedArticleNullBefore = screen
       .getAllByRole("article")
       .find((el) => el.dataset.messageId === "old-linked-msg");
     const railTargetBefore = screen
       .getAllByRole("article")
       .find((el) => el.dataset.messageId === "user-1");
-    expect(linkedArticleBefore).toHaveAttribute("data-focus-pulse", "odd");
+    expect(linkedArticleNullBefore).not.toHaveAttribute("data-focus-pulse");
     expect(railTargetBefore).toHaveAttribute("data-focus-pulse", "odd");
 
-    // Rail jump bumps focusedMessageNonce 1 -> 2, while linkedSourceNonce stays 1
+    // Rail jump bumps focusedMessageNonce 1 -> 2 while linkedSourceNonce is null -> must NOT inherit rail nonce!
     rerender(
       <QueryClientProvider client={queryClient}>
         <MessageTimeline {...baseProps} focusedMessageNonce={2} />
       </QueryClientProvider>,
     );
-    const linkedArticleAfter = screen
+    const linkedArticleNullAfter = screen
       .getAllByRole("article")
       .find((el) => el.dataset.messageId === "old-linked-msg");
     const railTargetAfter = screen
       .getAllByRole("article")
       .find((el) => el.dataset.messageId === "user-1");
     expect(railTargetAfter).toHaveAttribute("data-focus-pulse", "even");
-    expect(linkedArticleAfter).toHaveAttribute("data-focus-pulse", "odd");
+    expect(linkedArticleNullAfter).not.toHaveAttribute("data-focus-pulse");
+
+    // With explicit linkedSourceNonce = 1, rail bumping focusedMessageNonce 2 -> 3 keeps linked at "odd"
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MessageTimeline
+          {...baseProps}
+          focusedMessageNonce={3}
+          linkedSourceNonce={1}
+        />
+      </QueryClientProvider>,
+    );
+    const linkedArticleNum = screen
+      .getAllByRole("article")
+      .find((el) => el.dataset.messageId === "old-linked-msg");
+    expect(linkedArticleNum).toHaveAttribute("data-focus-pulse", "odd");
     queryClient.clear();
   });
 });
 
-describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, focus safety, and popover Enter handling", () => {
-  it("ignores macOS Hide Others Cmd+Alt+H, checks key chord before DOM scan, toggles closed on second press, and respects competing dialogs/surfaces", async () => {
+describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+O), profile/multi-rail scoping, focus safety, and Arrow roving focus", () => {
+  it("ignores macOS Hide Others Cmd+Alt+H and Chrome Page Setup Cmd+Alt+P with zero DOM scan, blocks profile panel, and toggles closed on second Cmd+Alt+O", async () => {
     installViewportMatchMedia(1280);
     const messages = [
       makeMessage({ id: "u1", raw_message: ZH_PROMPT_A }),
@@ -845,6 +973,11 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
             Nav
           </button>
         </aside>
+        <aside className="room-profile-panel">
+          <button data-testid="profile-btn" type="button">
+            Human Profile
+          </button>
+        </aside>
         <div className="room-chat-column" data-testid="other-room">
           <textarea data-testid="other-room-input" />
         </div>
@@ -861,10 +994,9 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
         </div>
       </div>,
     );
-    // Attach timeline inside the active room column
     screen.getByTestId("active-room").appendChild(timeline);
 
-    // Ordinary keypresses & Cmd+Alt+H MUST NOT touch the DOM at all
+    // Ordinary keys, Cmd+Alt+H (macOS Hide Others), and Cmd+Alt+P (Chrome Page Setup) MUST NOT touch the DOM!
     const qsaSpy = vi.spyOn(document, "querySelectorAll");
     expect(
       isHistoryRailShortcut(
@@ -883,49 +1015,53 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
         { timelineElement: timeline },
       ),
     ).toBe(false);
+    expect(
+      isHistoryRailShortcut(
+        new KeyboardEvent("keydown", {
+          altKey: true,
+          code: "KeyP",
+          key: "p",
+          metaKey: true,
+        }),
+        { timelineElement: timeline },
+      ),
+    ).toBe(false);
     expect(qsaSpy).not.toHaveBeenCalled();
     qsaSpy.mockRestore();
 
-    // Focus in sidebar navigation or another room column must NOT steal Cmd+Alt+P
-    screen.getByTestId("nav-btn").focus();
-    fireEvent.keyDown(window, {
-      altKey: true,
-      code: "KeyP",
-      key: "p",
-      metaKey: true,
-    });
-    expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
+    // Focus in sidebar navigation, human profile panel, or another room column must NOT steal Cmd+Alt+O
+    for (const testId of ["nav-btn", "profile-btn", "other-room-input"]) {
+      screen.getByTestId(testId).focus();
+      fireEvent.keyDown(window, {
+        altKey: true,
+        code: "KeyO",
+        key: "o",
+        metaKey: true,
+      });
+      expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
+    }
 
-    screen.getByTestId("other-room-input").focus();
-    fireEvent.keyDown(window, {
-      altKey: true,
-      code: "KeyP",
-      key: "p",
-      metaKey: true,
-    });
-    expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
-
-    // Hidden room must NOT claim Cmd+Alt+P
+    // Hidden room must NOT claim Cmd+Alt+O
     const composer = screen.getByTestId("mock-composer");
     composer.focus();
     timeline.style.display = "none";
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
     timeline.style.display = "";
 
-    // Unrelated open modal blocks Cmd+Alt+P
+    // Unrelated open modal blocks Cmd+Alt+O
     const unrelatedDialog = document.createElement("dialog");
     unrelatedDialog.setAttribute("open", "");
     document.body.appendChild(unrelatedDialog);
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
@@ -944,33 +1080,33 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
       isHistoryRailShortcut(altJInsideComposer, { timelineElement: timeline }),
     ).toBe(false);
 
-    // Cmd+Alt+P opens cleanly from active composer
+    // Cmd+Alt+O opens cleanly from active composer
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     await screen.findByTestId("chat-history-rail-popover");
     const searchInput = screen.getByTestId("chat-history-rail-search");
     await waitFor(() => expect(document.activeElement).toBe(searchInput));
 
-    // Pressing Cmd+Alt+P a SECOND time while our own dialog is open toggles it CLOSED and restores focus!
+    // Pressing Cmd+Alt+O a SECOND time while our own dialog is open toggles it CLOSED and restores focus!
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
     await waitFor(() => expect(document.activeElement).toBe(composer));
 
-    // Re-open with Ctrl+Alt+P, filter, navigate arrows, test Esc and Enter in search input
+    // Re-open with Ctrl+Alt+O, filter, navigate arrows, test Esc and Enter in search input
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
+      code: "KeyO",
       ctrlKey: true,
-      key: "p",
+      key: "o",
     });
     const popover2 = await screen.findByTestId("chat-history-rail-popover");
     const searchInput2 = screen.getByTestId("chat-history-rail-search");
@@ -1000,9 +1136,9 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
 
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
+      code: "KeyO",
       ctrlKey: true,
-      key: "p",
+      key: "o",
     });
     const searchInput3 = await screen.findByTestId("chat-history-rail-search");
     fireEvent.change(searchInput3, { target: { value: "keyboard" } });
@@ -1011,7 +1147,7 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
     expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
   });
 
-  it("never hijacks Enter on focused Clear button or focused prompt row buttons", async () => {
+  it("never hijacks Enter on Clear button and keeps DOM focus locked to ArrowUp/ArrowDown when navigating prompt rows", async () => {
     installViewportMatchMedia(1280);
     const messages = makeConversationTurns(5);
     const timeline = createTimelineElement(messages);
@@ -1030,14 +1166,13 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
 
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     const searchInput = await screen.findByTestId("chat-history-rail-search");
     fireEvent.change(searchInput, { target: { value: "release" } });
 
-    // Tab to Clear filter button and press Enter -> must NOT jump to a prompt!
     const clearBtn = screen.getByTestId("chat-history-rail-clear");
     clearBtn.focus();
     const enterOnClear = new KeyboardEvent("keydown", {
@@ -1049,29 +1184,107 @@ describe("keyboard shortcuts (conflict-free Cmd/Ctrl+Alt+P), surface scoping, fo
     expect(enterOnClear.defaultPrevented).toBe(false);
     expect(onJump).not.toHaveBeenCalled();
 
-    // Clicking clear resets filter cleanly
     fireEvent.click(clearBtn);
     expect((searchInput as HTMLInputElement).value).toBe("");
 
-    // Hover/highlight last row, then focus first row button -> focusing syncs highlight and clicking activates first row!
+    // Focus row 0 via keyboard, then press ArrowDown -> BOTH highlight AND DOM activeElement move to row 1!
     const options = screen
       .getByTestId("chat-history-rail-popover")
       .querySelectorAll<HTMLButtonElement>('[role="option"]');
-    fireEvent.mouseEnter(options[4]!);
-    expect(options[4]!.getAttribute("data-highlighted")).toBe("true");
-
-    fireEvent.focus(options[0]!);
-    expect(options[0]!.tagName).toBe("BUTTON");
-    expect(options[0]!.getAttribute("data-highlighted")).toBe("true");
-    const enterOnRow = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Enter",
+    act(() => {
+      options[0]!.focus();
     });
-    options[0]!.dispatchEvent(enterOnRow);
-    expect(enterOnRow.defaultPrevented).toBe(false);
-    fireEvent.click(options[0]!);
-    expect(onJump).toHaveBeenCalledWith("user-1");
+    expect(options[0]!.getAttribute("data-highlighted")).toBe("true");
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    expect(options[1]!.getAttribute("data-highlighted")).toBe("true");
+    expect(document.activeElement).toBe(options[1]);
+
+    // Activating the focused row activates user-2 (never a stale different row)
+    fireEvent.click(document.activeElement!);
+    expect(onJump).toHaveBeenCalledWith("user-2");
+  });
+
+  it("prevents multiple mounted rails from opening duplicate popovers or duplicating mobile header portals", async () => {
+    const viewport = installViewportMatchMedia(390);
+    const msgsA = makeConversationTurns(4);
+    const msgsB = makeConversationTurns(4);
+
+    const surface = document.createElement("div");
+    surface.className = "app-room-surface";
+    const headerSlot = document.createElement("span");
+    headerSlot.setAttribute("data-history-rail-header-slot", "");
+    surface.appendChild(headerSlot);
+
+    const colHidden = document.createElement("div");
+    colHidden.className = "room-chat-column";
+    colHidden.style.display = "none";
+    const tlHidden = createTimelineElement(msgsA, { clientWidth: 390 });
+    colHidden.appendChild(tlHidden);
+
+    const colVisible = document.createElement("div");
+    colVisible.className = "room-chat-column";
+    const tlVisible = createTimelineElement(msgsB, { clientWidth: 390 });
+    colVisible.appendChild(tlVisible);
+
+    surface.appendChild(colHidden);
+    surface.appendChild(colVisible);
+    document.body.appendChild(surface);
+
+    render(
+      <>
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsA}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-hidden"
+          timelineElement={tlHidden}
+        />
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsB}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-visible"
+          timelineElement={tlVisible}
+        />
+      </>,
+    );
+
+    // Hidden column MUST NOT duplicate the mobile header trigger!
+    await waitFor(() => {
+      expect(
+        headerSlot.querySelectorAll(
+          '[data-testid="chat-history-rail-mobile-trigger"]',
+        ),
+      ).toHaveLength(1);
+    });
+
+    // Switch to desktop and make both columns visible with neutral document.body focus -> only 1 popover opens!
+    colHidden.style.display = "";
+    Object.defineProperty(tlHidden, "clientWidth", {
+      configurable: true,
+      get: () => 960,
+    });
+    Object.defineProperty(tlVisible, "clientWidth", {
+      configurable: true,
+      get: () => 960,
+    });
+    act(() => {
+      viewport.setWidth(1280);
+    });
+    document.body.focus();
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId("chat-history-rail-popover")).toHaveLength(
+        1,
+      );
+    });
   });
 
   it("opens after hover-intent delay and stays open across the pointer bridge", () => {
@@ -1179,10 +1392,11 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
     });
     const onReturn = vi.fn();
 
-    render(
+    const { rerender } = render(
       <ChatHistoryRail
         awayFromLatest
         isProgrammaticNavActive={() => programmaticActive}
+        latestJumpNonce={0}
         messages={messages}
         onJumpToMessage={onJump}
         onReturnToPosition={onReturn}
@@ -1218,7 +1432,28 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
     fireEvent.scroll(timeline);
     expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
 
-    // 3. Rapid consecutive hop DOWN to user-4 while downward scroll events animate -> must NOT self-dismiss
+    // 3. Canceled 2nd hop aimed near origin (user-5 -> targetScrollTop 2380) must KEEP return capsule intact!
+    onJump.mockImplementationOnce(() => {
+      programmaticActive = true;
+      return {
+        jumped: true,
+        moved: true,
+        startScrollTop: 100,
+        targetScrollTop: 2380,
+      };
+    });
+    const tick5 = screen
+      .getByTestId("chat-history-rail")
+      .querySelector('[data-tick-message-id="user-5"]')!;
+    fireEvent.click(tick5);
+    // User interrupts mid-flight at 500 -> capsule MUST stay visible pointing to 2400!
+    fireEvent.wheel(timeline);
+    timeline.scrollTop = 500;
+    programmaticActive = false;
+    fireEvent.scroll(timeline);
+    expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
+
+    // 4. Rapid consecutive hop DOWN to user-4 while downward scroll events animate -> must NOT self-dismiss
     const tick4 = screen
       .getByTestId("chat-history-rail")
       .querySelector('[data-tick-message-id="user-4"]')!;
@@ -1230,7 +1465,7 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
     fireEvent.scroll(timeline);
     expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
 
-    // 4. Clicking return restores original pre-hop-1 reading anchor (2400)
+    // 5. Clicking return restores original pre-hop-1 reading anchor (2400)
     fireEvent.click(screen.getByTestId("chat-history-rail-return"));
     expect(onReturn).toHaveBeenCalledTimes(1);
     expect(onReturn.mock.calls[0]![0]).toMatchObject({
@@ -1239,7 +1474,7 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
     });
     expect(screen.queryByTestId("chat-history-rail-return")).toBeNull();
 
-    // 5. Jump again, then manually scroll back to bottom -> auto-dismisses
+    // 6. Quick Jump-to-Latest click immediately after jump (before 650ms guard) dismisses return capsule!
     timeline.scrollTop = 2400;
     fireEvent.click(tick1);
     expect(
@@ -1248,8 +1483,32 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
     timeline.scrollTop = 100;
     programmaticActive = false;
     fireEvent.scroll(timeline);
-    fireEvent.wheel(timeline);
-    timeline.scrollTop = 2380;
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        isProgrammaticNavActive={() => false}
+        latestJumpNonce={1}
+        messages={messages}
+        onJumpToMessage={onJump}
+        onReturnToPosition={onReturn}
+        roomId="room-hops"
+        showUnreadJump={false}
+        timelineElement={timeline}
+      />,
+    );
+    expect(screen.queryByTestId("chat-history-rail-return")).toBeNull();
+
+    // 7. Jump again, leave origin zone, then rapidly press End + arrive at bottom -> auto-dismisses immediately!
+    timeline.scrollTop = 2400;
+    fireEvent.click(tick1);
+    expect(
+      await screen.findByTestId("chat-history-rail-return"),
+    ).toBeInTheDocument();
+    timeline.scrollTop = 100;
+    programmaticActive = false;
+    fireEvent.scroll(timeline);
+    fireEvent.keyDown(timeline, { key: "End" });
+    timeline.scrollTop = 2400;
     fireEvent.scroll(timeline);
     await waitFor(() =>
       expect(screen.queryByTestId("chat-history-rail-return")).toBeNull(),
@@ -1316,29 +1575,39 @@ describe("return anchor capsule lifecycle, hop stability, and non-overlapping pl
   });
 });
 
-describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression, and exact signed offset return", () => {
-  it("prevents smooth-scroll frames from fighting stay-at-prompt streaming, suppresses top pagination, chases moving bottom, and restores exact mid-row reading position", () => {
+describe("smooth scrolling (2->1->0 pagination guard, pending prepend isolation, resume persistence), stay-at-prompt streaming, and exact signed offset return", () => {
+  it("keeps pagination suppressed through 2->1->0, blocks pending prepends from clobbering jumps, persists room resume scrollTop, chases moving bottom, and restores exact mid-row offset", () => {
     const messages = makeConversationTurns(6);
     let scrollApi: ReturnType<typeof useRoomTimelineScroll> | undefined;
     let currentScrollHeight = 4000;
     let currentScrollTop = 3400;
     let extraHeightAboveRow4 = 0;
     const smoothTargets: number[] = [];
+    const roomScope = {
+      accountId: "acc-1",
+      roomId: "room-smooth-1",
+      tenantId: "tenant-1",
+      threadId: "main",
+    };
 
     function Harness({
+      firstMessageId = "user-1",
       messageCount,
       progressVersion,
       streamingScrollMode,
     }: {
+      readonly firstMessageId?: string;
       readonly messageCount: number;
       readonly progressVersion: string;
       readonly streamingScrollMode: "follow_bottom" | "stay_at_prompt";
     }) {
       const timeline = useRoomTimelineScroll({
+        firstMessageId,
         linkedMessageId: null,
         messageCount,
         pendingMessageCount: 0,
         progressVersion,
+        scope: roomScope,
         streamingScrollMode,
       });
       scrollApi = timeline;
@@ -1373,7 +1642,6 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
                   arg !== null &&
                   typeof arg.top === "number"
                 ) {
-                  // Simulate async browser smooth scroll: record target without snapping immediately
                   smoothTargets.push(arg.top);
                 }
               });
@@ -1400,7 +1668,6 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
               ref={(el) => {
                 if (!el) return;
                 el.getBoundingClientRect = () => {
-                  // Place rows at deterministic document positions relative to currentScrollTop
                   const docTop =
                     idx === 6
                       ? 1500 + extraHeightAboveRow4
@@ -1427,7 +1694,32 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
       );
     }
 
-    const { rerender } = render(
+    const jumpTo = (messageId: string, behavior: ScrollBehavior = "smooth") =>
+      scrollApi!.navigateProgrammatically({
+        behavior,
+        followBottom: false,
+        minDisplacementPx: MIN_RETURN_DISPLACEMENT_PX,
+        resolveTop: (tl) => resolvePromptJumpScrollTop(tl, messageId),
+      });
+
+    const returnTo = (opts: {
+      anchorMessageId?: string | null;
+      anchorOffset?: number | null;
+      behavior?: ScrollBehavior;
+      followIntent: "follow_bottom" | "manual";
+      originScrollTop: number;
+    }) =>
+      scrollApi!.navigateProgrammatically({
+        behavior: opts.behavior ?? "auto",
+        followBottom: opts.followIntent === "follow_bottom",
+        resolveTop: (tl) =>
+          resolveReturnAnchorScrollTop(tl, {
+            ...opts,
+            followIntent: "manual",
+          }),
+      });
+
+    const { rerender, unmount } = render(
       <Harness
         messageCount={messages.length}
         progressVersion="v0"
@@ -1439,69 +1731,81 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
       throw new Error("Expected HTMLDivElement viewport");
     }
 
-    // 1. P1 #1: Smooth jump in stay_at_prompt from 3400 -> early frame 3360 + streaming growth to 4110
+    // 1. P1 #1: Pending older-page prepend MUST NOT clobber a newer programmatic jump!
     currentScrollTop = 3400;
+    act(() => {
+      scrollApi!.prepareForOlderMessages();
+    });
     let jumpRes!: ScrollToMessageResult;
     act(() => {
-      jumpRes = scrollApi!.scrollToMessageId("user-1", { behavior: "smooth" });
+      jumpRes = jumpTo("user-1", "smooth");
     });
     expect(jumpRes.jumped).toBe(true);
     expect(jumpRes.moved).toBe(true);
     expect(scrollApi!.isProgrammaticNavActive()).toBe(true);
 
-    // Early smooth-scroll animation frame moves 3400 -> 3360 (still within 80px of bottom)
+    // Older page arrives mid-jump (firstMessageId changes & scrollHeight grows by 500px) -> MUST NOT snap to 3900!
     currentScrollTop = 3360;
+    currentScrollHeight = 4500;
+    rerender(
+      <Harness
+        firstMessageId="older-0"
+        messageCount={messages.length + 2}
+        progressVersion="v0"
+        streamingScrollMode="stay_at_prompt"
+      />,
+    );
+    expect(currentScrollTop).toBe(3360);
+
+    // Early smooth-scroll animation frame (3360) + streaming growth under stay_at_prompt -> must NOT snap back!
     let userScrolled = true;
     act(() => {
       userScrolled = scrollApi!.recordTimelineScroll(viewport);
     });
     expect(userScrolled).toBe(false);
-
-    // Streaming grows timeline by 110px (maxScrollTop becomes 3510) -> must NOT snap back to 3510!
-    currentScrollHeight = 4110;
+    currentScrollHeight = 4610;
     rerender(
       <Harness
-        messageCount={messages.length}
+        firstMessageId="older-0"
+        messageCount={messages.length + 2}
         progressVersion="v1"
         streamingScrollMode="stay_at_prompt"
       />,
     );
     expect(currentScrollTop).toBe(3360);
 
-    // Smooth scroll nears top (120px, then 0px) -> recordTimelineScroll MUST return false (suppressing fetchNextPage!)
-    currentScrollTop = 120;
-    act(() => {
-      userScrolled = scrollApi!.recordTimelineScroll(viewport);
-    });
-    expect(userScrolled).toBe(false);
+    // Final smooth-scroll frames near top: 120 -> 2 -> 1 -> 0 MUST ALL stay suppressed (no premature 2->1->0 release!)
+    for (const frameTop of [120, 2, 1, 0]) {
+      currentScrollTop = frameTop;
+      act(() => {
+        userScrolled = scrollApi!.recordTimelineScroll(viewport);
+      });
+      expect(userScrolled).toBe(false);
+      expect(scrollApi!.isProgrammaticNavActive()).toBe(true);
+    }
 
-    currentScrollTop = 0;
+    // scrollend settles programmatic nav and persists room resume scrollTop = 0!
     act(() => {
-      userScrolled = scrollApi!.recordTimelineScroll(viewport);
+      viewport.dispatchEvent(new Event("scrollend"));
     });
-    expect(userScrolled).toBe(false);
     expect(scrollApi!.isProgrammaticNavActive()).toBe(false);
 
-    // Even a trailing scroll event at 0 right after completion must stay suppressed
+    // Even a trailing scroll event at 0 right after scrollend stays suppressed
     act(() => {
       userScrolled = scrollApi!.recordTimelineScroll(viewport);
     });
     expect(userScrolled).toBe(false);
 
     // 2. P1 #3: Stationary / tiny 44px jump returns { jumped: false, moved: false }
-    currentScrollTop = 180;
+    currentScrollTop = 412;
     act(() => {
-      // user-2 is at docTop = 600 -> desiredTop = 600 - 144 = 456 (moved = true);
-      // set scrollTop = 412 so displacement is 44px < 64px!
-      currentScrollTop = 412;
-      jumpRes = scrollApi!.scrollToMessageId("user-2", { behavior: "smooth" });
+      jumpRes = jumpTo("user-2", "smooth");
     });
     expect(jumpRes.jumped).toBe(false);
     expect(jumpRes.moved).toBe(false);
 
-    // Missing target returns { jumped: false, moved: false }
     act(() => {
-      jumpRes = scrollApi!.scrollToMessageId("missing-id");
+      jumpRes = jumpTo("missing-id", "smooth");
     });
     expect(jumpRes.jumped).toBe(false);
     expect(jumpRes.moved).toBe(false);
@@ -1511,34 +1815,31 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
     currentScrollTop = 1780;
     extraHeightAboveRow4 = 0;
     act(() => {
-      scrollApi!.scrollToMessageId("user-1", { behavior: "auto" });
+      jumpTo("user-1", "auto");
     });
     expect(currentScrollTop).toBe(0);
 
-    // Return with anchorMessageId="user-4" (idx=6, docTop=1500), anchorOffset=-280 -> lands at exact 1780 (NOT 1500!)
     act(() => {
-      scrollApi!.scrollToPosition({
+      returnTo({
         anchorMessageId: "user-4",
         anchorOffset: -280,
         behavior: "auto",
         followIntent: "manual",
         originScrollTop: 1780,
-        wasAtBottom: false,
       });
     });
     expect(currentScrollTop).toBe(1780);
 
-    // Even if 120px of earlier content grew above row 4 while away, return adjusts to 1780 + 120 = 1900!
+    // Even if 120px of earlier content grew above row 4 while away -> adjusts to 1780 + 120 = 1900!
     extraHeightAboveRow4 = 120;
     currentScrollTop = 0;
     act(() => {
-      scrollApi!.scrollToPosition({
+      returnTo({
         anchorMessageId: "user-4",
         anchorOffset: -280,
         behavior: "auto",
         followIntent: "manual",
         originScrollTop: 1780,
-        wasAtBottom: false,
       });
     });
     expect(currentScrollTop).toBe(1900);
@@ -1547,13 +1848,12 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
     currentScrollHeight = 5000;
     currentScrollTop = 0;
     act(() => {
-      scrollApi!.scrollToPosition({
+      returnTo({
         anchorMessageId: null,
         anchorOffset: null,
         behavior: "auto",
-        followIntent: "manual",
+        followIntent: "follow_bottom",
         originScrollTop: 3350,
-        wasAtBottom: true,
       });
     });
     expect(currentScrollTop).toBe(3350);
@@ -1562,7 +1862,8 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
     // 5. P1 #1: Returning to a moving bottom in follow_bottom mode chases streaming growth and re-engages follow
     rerender(
       <Harness
-        messageCount={messages.length}
+        firstMessageId="older-0"
+        messageCount={messages.length + 2}
         progressVersion="v2"
         streamingScrollMode="follow_bottom"
       />,
@@ -1571,27 +1872,25 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
     currentScrollTop = 100;
     smoothTargets.length = 0;
     act(() => {
-      scrollApi!.scrollToPosition({
+      returnTo({
         anchorMessageId: null,
         anchorOffset: null,
         behavior: "smooth",
         followIntent: "follow_bottom",
         originScrollTop: 3400,
-        wasAtBottom: true,
       });
     });
     expect(smoothTargets.at(-1)).toBe(3400);
-    // Streaming grows bottom while smooth return is in flight (4000 -> 4600, maxScrollTop = 4000)
     currentScrollHeight = 4600;
     rerender(
       <Harness
-        messageCount={messages.length}
+        firstMessageId="older-0"
+        messageCount={messages.length + 2}
         progressVersion="v3"
         streamingScrollMode="follow_bottom"
       />,
     );
     expect(smoothTargets.at(-1)).toBe(4000);
-    // Smooth return completes via scrollend -> snaps to live bottom 4000 and re-engages auto-follow!
     currentScrollTop = 3850;
     act(() => {
       viewport.dispatchEvent(new Event("scrollend"));
@@ -1599,16 +1898,31 @@ describe("smooth scrolling, stay-at-prompt streaming, top-pagination suppression
     expect(currentScrollTop).toBe(4000);
     expect(scrollApi!.isFollowingLatest()).toBe(true);
 
-    // 6. Genuine user wheel interrupts programmatic navigation immediately
+    // 6. P2 #6: Programmatic jump + wheel interruption persists exact settled scrollTop across room reopen!
     currentScrollTop = 3400;
     act(() => {
-      scrollApi!.scrollToMessageId("user-1", { behavior: "smooth" });
+      jumpTo("user-1", "smooth");
     });
     expect(scrollApi!.isProgrammaticNavActive()).toBe(true);
+    currentScrollTop = 900;
     act(() => {
       fireEvent.wheel(viewport);
     });
     expect(scrollApi!.isProgrammaticNavActive()).toBe(false);
+
+    // Unmount and remount same room scope -> restores exact saved 900 (not stale bottom 4000!)
+    unmount();
+    currentScrollTop = 0;
+    render(
+      <Harness
+        firstMessageId="older-0"
+        messageCount={messages.length + 2}
+        progressVersion="v3"
+        streamingScrollMode="follow_bottom"
+      />,
+    );
+    expect(currentScrollTop).toBe(900);
+    expect(scrollApi!.isFollowingLatest()).toBe(false);
   });
 });
 
@@ -1810,12 +2124,12 @@ describe("responsive breakpoints, mobile sheet focus containment, narrow desktop
     expect(arrowAfterResize.defaultPrevented).toBe(false);
   });
 
-  it("collapses right-edge ticks into a compact trigger when a desktop pane is squeezed below 720px", async () => {
+  it("collapses right-edge ticks below 768px (aligning 720px-768px band cleanly), recovers from detached header portals, and syncs active tick on new prompts without scroll", async () => {
     installViewportMatchMedia(1280);
     const messages = makeConversationTurns(4);
-    const timeline = createTimelineElement(messages, { clientWidth: 640 });
+    const timeline = createTimelineElement(messages, { clientWidth: 740 });
 
-    render(
+    const { rerender, unmount } = render(
       <ChatHistoryRail
         awayFromLatest={false}
         messages={messages}
@@ -1826,11 +2140,92 @@ describe("responsive breakpoints, mobile sheet focus containment, narrow desktop
       />,
     );
 
+    // 740px pane (< 768px) collapses into compact trigger (no ticks overlapping 640px lane)
     await waitFor(() => {
       expect(screen.queryByTestId("chat-history-rail")).toBeNull();
       expect(
         screen.getByTestId("chat-history-rail-mobile-trigger"),
       ).toBeInTheDocument();
+    });
+
+    // Widening pane to 768px mounts right-edge tick rail cleanly
+    Object.defineProperty(timeline, "clientWidth", {
+      configurable: true,
+      get: () => 768,
+    });
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-history-rail")).toBeInTheDocument();
+    });
+
+    // Appending a 5th prompt updates active tick cleanly without waiting for a manual scroll event
+    const fiveTurns = makeConversationTurns(5);
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={fiveTurns}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-narrow-pane"
+        timelineElement={timeline}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen
+          .getByTestId("chat-history-rail")
+          .querySelector('[data-tick-message-id="user-5"]'),
+      ).toHaveAttribute("data-active", "true");
+    });
+    unmount();
+
+    // Detached/remounted mobile header portal recovery
+    installViewportMatchMedia(390);
+    const surface = document.createElement("div");
+    surface.className = "app-room-surface";
+    const oldSlot = document.createElement("span");
+    oldSlot.setAttribute("data-history-rail-header-slot", "");
+    surface.appendChild(oldSlot);
+    const mobileTimeline = createTimelineElement(messages, {
+      clientWidth: 390,
+    });
+    surface.appendChild(mobileTimeline);
+    document.body.appendChild(surface);
+
+    render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-slot-recovery"
+        timelineElement={mobileTimeline}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        oldSlot.querySelector(
+          '[data-testid="chat-history-rail-mobile-trigger"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    // Detach old slot and mount a replacement header slot -> rail recovers and portals into the new slot!
+    const newSlot = document.createElement("span");
+    newSlot.setAttribute("data-history-rail-header-slot", "");
+    act(() => {
+      oldSlot.remove();
+      surface.prepend(newSlot);
+    });
+    await waitFor(() => {
+      expect(
+        newSlot.querySelector(
+          '[data-testid="chat-history-rail-mobile-trigger"]',
+        ),
+      ).not.toBeNull();
     });
   });
 
@@ -1853,8 +2248,8 @@ describe("responsive breakpoints, mobile sheet focus containment, narrow desktop
 
     fireEvent.keyDown(window, {
       altKey: true,
-      code: "KeyP",
-      key: "p",
+      code: "KeyO",
+      key: "o",
       metaKey: true,
     });
     const search = await screen.findByTestId("chat-history-rail-search");

@@ -49,7 +49,7 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
   return (
     <nav
       aria-label={t(m.railAriaLabel)}
-      className="pointer-events-auto absolute top-1/2 right-2.5 z-20 hidden max-h-[52%] w-6 -translate-y-1/2 flex-col items-end justify-center py-2 md:flex"
+      className="pointer-events-auto absolute top-1/2 right-2.5 z-20 flex max-h-[52%] w-6 -translate-y-1/2 flex-col items-end justify-center py-2"
       data-open={isOpen}
       data-testid="chat-history-rail"
       onMouseEnter={onPointerEnter}
@@ -126,7 +126,7 @@ export const HistoryRailCompactTrigger = memo(
   }: HistoryRailTriggerProps) {
     const t = useT();
     const useHeaderPortal =
-      compactTriggerMode === "mobile" && mobileHeaderSlot !== null;
+      compactTriggerMode === "mobile" && Boolean(mobileHeaderSlot?.isConnected);
 
     const triggerButton = (
       <button
@@ -152,17 +152,12 @@ export const HistoryRailCompactTrigger = memo(
       </button>
     );
 
-    if (useHeaderPortal) {
+    if (useHeaderPortal && mobileHeaderSlot) {
       return createPortal(triggerButton, mobileHeaderSlot);
     }
 
     return (
-      <div
-        className={cn(
-          "pointer-events-auto absolute top-2 right-3 z-20",
-          compactTriggerMode === "mobile" ? "md:hidden" : "",
-        )}
-      >
+      <div className="pointer-events-auto absolute top-2.5 right-4 z-20">
         {triggerButton}
       </div>
     );
@@ -189,12 +184,14 @@ export const HistoryRailReturnCapsule = memo(function HistoryRailReturnCapsule({
 }: HistoryRailReturnCapsuleProps) {
   const t = useT();
 
+  const connectedReturnSlot = returnSlot?.isConnected ? returnSlot : null;
+
   const pillButton = (
     <button
       aria-label={t(m.returnToPreviousAria)}
       className={cn(
         "app-floating-enter inline-flex max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-        returnSlot
+        connectedReturnSlot
           ? ""
           : cn(
               "absolute right-3 z-20 md:right-5",
@@ -223,12 +220,12 @@ export const HistoryRailReturnCapsule = memo(function HistoryRailReturnCapsule({
     </button>
   );
 
-  if (returnSlot) {
+  if (connectedReturnSlot) {
     return createPortal(
       <div className="flex w-full items-center justify-end px-4 pt-1 pb-1.5 md:px-6">
         {pillButton}
       </div>,
-      returnSlot,
+      connectedReturnSlot,
     );
   }
 

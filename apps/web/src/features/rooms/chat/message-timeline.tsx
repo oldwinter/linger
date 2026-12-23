@@ -822,7 +822,11 @@ export function MessageTimeline({
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
           focusHighlight={linkedSourceHighlight}
-          focusNonce={linkedSourceNonce ?? focusedMessageNonce}
+          focusNonce={
+            linkedSourceNonce !== undefined
+              ? linkedSourceNonce
+              : focusedMessageNonce
+          }
           loadingDocumentIds={loadingDocumentIds}
           linkedSource={linkedSource}
           messageFilePreview={messageFilePreview}

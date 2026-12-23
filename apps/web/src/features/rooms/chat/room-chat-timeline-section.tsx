@@ -1,6 +1,6 @@
 import {
-  Component,
   type ComponentProps,
+  type ComponentType,
   lazy,
   type ReactNode,
   Suspense,
@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
   TeamHubActorRef,
@@ -49,11 +50,8 @@ import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meet
 import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/reply-telemetry-persisted-sync";
 import { withDirectRoomWireBody } from "./direct-room-message";
 import type { MessageComposition } from "./message-composer";
-import type {
-  ReadingFollowIntent,
-  ScrollToMessageResult,
-} from "./use-room-timeline-scroll";
 import { TruncationContinueRoomBridge } from "./truncation-continue-lingerx/truncation-continue-bridge";
+import type { ChatHistoryRailProps } from "./history-rail-lingerx/chat-history-rail";
 
 const LazyVoiceCallSummaryCard = lazy(async () => ({
   default: (await import("./voice-mode/voice-call-summary-card"))
@@ -95,74 +93,58 @@ const LazySkillReferenceModal = lazy(
   () => import("@/features/skills/skill-reference-modal"),
 );
 
-const LazyChatHistoryRail = lazy(async () => ({
-  default: (await import("./history-rail-lingerx/chat-history-rail"))
-    .ChatHistoryRail,
-}));
+type HistoryRailComponent = ComponentType<ChatHistoryRailProps>;
+type HistoryRailLoader = () => Promise<{
+  readonly ChatHistoryRail: HistoryRailComponent;
+}>;
+const loadDefaultHistoryRail: HistoryRailLoader = () =>
+  import("./history-rail-lingerx/chat-history-rail");
 
-const HISTORY_RAIL_THRESHOLD = 3;
-
-/** Isolates lazy chunk load failures so chat timeline never crashes offline. */
-class HistoryRailErrorBoundary extends Component<
-  { readonly children: ReactNode; readonly onFail?: () => void },
-  { readonly failed: boolean }
-> {
-  override state = { failed: false };
-  static getDerivedStateFromError = () => ({ failed: true });
-  override componentDidCatch() {
-    this.props.onFail?.();
-  }
-  override render() {
-    return this.state.failed ? null : this.props.children;
-  }
-}
-
-export function ResilientHistoryRail({
-  children,
-  roomId,
-}: {
-  readonly children: ReactNode;
-  readonly roomId: string;
-}) {
-  const [retryEpoch, setRetryEpoch] = useState(0);
-  const [failed, setFailed] = useState(false);
+/** Loads ChatHistoryRail lazily without poisoning retries or reloading on vite:preloadError. */
+export function DeferredChatHistoryRail({
+  loader = loadDefaultHistoryRail,
+  ...props
+}: ChatHistoryRailProps & { readonly loader?: HistoryRailLoader }) {
+  const [Rail, setRail] = useState<HistoryRailComponent | null>(null);
 
   useEffect(() => {
-    if (!failed) return;
-    const onOnline = () => {
-      setFailed(false);
-      setRetryEpoch((n) => n + 1);
+    if (Rail) return;
+    let active = true;
+    const load = () => {
+      void withLocalPreloadRetry(loader)
+        .then((mod) => {
+          if (active) setRail(() => mod.ChatHistoryRail);
+        })
+        .catch(() => undefined);
     };
-    window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
-  }, [failed]);
+    load();
+    window.addEventListener("online", load);
+    return () => {
+      active = false;
+      window.removeEventListener("online", load);
+    };
+  }, [Rail, loader]);
 
-  return (
-    <HistoryRailErrorBoundary
-      key={`${roomId}:${retryEpoch}`}
-      onFail={() => setFailed(true)}
-    >
-      <Suspense fallback={null}>{children}</Suspense>
-    </HistoryRailErrorBoundary>
-  );
+  return Rail ? <Rail {...props} /> : null;
 }
+
+const HISTORY_RAIL_THRESHOLD = 3;
 
 function hasEnoughHistoryRailPrompts(
   messages: readonly TeamHubMessage[],
 ): boolean {
   let count = 0;
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
+  for (const message of messages) {
     if (
       message &&
       !message.card_context_message_id &&
+      !message.card &&
       message.message_kind !== "agent_runtime" &&
       message.message_kind !== "room_notice" &&
-      !message.card &&
-      message.author?.kind === "human"
+      message.author?.kind === "human" &&
+      ++count >= HISTORY_RAIL_THRESHOLD
     ) {
-      count += 1;
-      if (count >= HISTORY_RAIL_THRESHOLD) return true;
+      return true;
     }
   }
   return false;
@@ -235,19 +217,15 @@ export function RoomChatTimelineSection({
   } = state;
   const isChannelRoom = Boolean(room.channel);
   const [asOf, setAsOf] = useState<string>();
+  const [latestJumpNonce, setLatestJumpNonce] = useState(0);
   const [railSpotlight, setRailSpotlight] = useState<{
-    readonly linkedKey: string;
-    readonly messageId: string;
-    readonly nonce: number;
-    readonly roomId: string;
+    readonly id: string;
+    readonly key: string;
+    readonly n: number;
   } | null>(null);
-  const currentLinkedKey = `${linkedMessageId ?? ""}:${navigation.linkedJumpNonce ?? ""}`;
+  const spotlightKey = `${room.id}:${linkedMessageId ?? ""}:${navigation.linkedJumpNonce ?? ""}`;
   const activeRailSpotlight =
-    railSpotlight &&
-    railSpotlight.roomId === room.id &&
-    railSpotlight.linkedKey === currentLinkedKey
-      ? railSpotlight
-      : null;
+    railSpotlight?.key === spotlightKey ? railSpotlight : null;
   const [workItemInspection, setWorkItemInspection] = useState<{
     item: TeamHubWorkItem;
     roomId: string;
@@ -414,14 +392,7 @@ export function RoomChatTimelineSection({
         : undefined,
     [asOf, earlierEnd],
   );
-  const {
-    isAutoFollowingBottom,
-    isProgrammaticNavActive,
-    recordTimelineScroll,
-    scrollToLatest,
-    scrollToMessageId,
-    scrollToPosition,
-  } = timeline;
+  const { recordTimelineScroll, scrollToLatest } = timeline;
   const showUnreadJump = shouldShowRoomUnreadJump({
     awayFromLatest: timeline.awayFromLatest,
     dividerVisible: timeline.unreadDividerVisible,
@@ -431,35 +402,19 @@ export function RoomChatTimelineSection({
   const { loadOlderNearTop } = actions;
   const onJumpToLatest = useCallback(() => {
     setAsOf(undefined);
+    setLatestJumpNonce((n) => n + 1);
     scrollToLatest();
   }, [scrollToLatest]);
-  const onJumpToHistoryPrompt = useCallback(
-    (messageId: string): ScrollToMessageResult => {
+  const onRailSpotlightMessage = useCallback(
+    (id: string) => {
       setAsOf(undefined);
-      const result = scrollToMessageId(messageId);
-      if (result.jumped && result.moved) {
-        setRailSpotlight((current) => ({
-          linkedKey: currentLinkedKey,
-          messageId,
-          nonce: (current?.nonce ?? 0) + 1,
-          roomId: room.id,
-        }));
-      }
-      return result;
+      setRailSpotlight((cur) => ({
+        id,
+        key: spotlightKey,
+        n: (cur?.n ?? 0) + 1,
+      }));
     },
-    [currentLinkedKey, room.id, scrollToMessageId],
-  );
-  const onReturnFromHistoryPrompt = useCallback(
-    (anchor: {
-      readonly anchorMessageId: string | null;
-      readonly anchorOffset: number | null;
-      readonly followIntent: ReadingFollowIntent;
-      readonly originScrollTop: number;
-      readonly wasAtBottom: boolean;
-    }) => {
-      scrollToPosition(anchor);
-    },
-    [scrollToPosition],
+    [spotlightKey],
   );
   const showHistoryRail = useMemo(
     () => hasEnoughHistoryRailPrompts(visibleMessages),
@@ -744,7 +699,7 @@ export function RoomChatTimelineSection({
           workspaceAgentIds={actions.workspaceAgentIds}
           focusedMessageId={
             activeRailSpotlight
-              ? activeRailSpotlight.messageId
+              ? activeRailSpotlight.id
               : linkedInTimeline
                 ? linkedMessageId
                 : undefined
@@ -758,30 +713,26 @@ export function RoomChatTimelineSection({
           }
           focusedMessageNonce={
             activeRailSpotlight
-              ? activeRailSpotlight.nonce
+              ? activeRailSpotlight.n
               : navigation.linkedJumpNonce
           }
           linkedSourceHighlight={
             !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
           }
-          linkedSourceNonce={navigation.linkedJumpNonce}
+          linkedSourceNonce={navigation.linkedJumpNonce ?? null}
           historyRail={
             showHistoryRail ? (
-              <ResilientHistoryRail roomId={room.id}>
-                <LazyChatHistoryRail
-                  awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
-                  documentMetadata={documentMetadata}
-                  isAutoFollowingBottom={isAutoFollowingBottom}
-                  isProgrammaticNavActive={isProgrammaticNavActive}
-                  messages={visibleMessages}
-                  onJumpToMessage={onJumpToHistoryPrompt}
-                  onReturnToPosition={onReturnFromHistoryPrompt}
-                  presentations={actions.resolvedPresentations}
-                  roomId={room.id}
-                  showUnreadJump={showUnreadJump}
-                  timelineElement={timeline.timelineElement}
-                />
-              </ResilientHistoryRail>
+              <DeferredChatHistoryRail
+                awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
+                documentMetadata={documentMetadata}
+                latestJumpNonce={latestJumpNonce}
+                messages={visibleMessages}
+                onSpotlightMessage={onRailSpotlightMessage}
+                presentations={actions.resolvedPresentations}
+                roomId={room.id}
+                showUnreadJump={showUnreadJump}
+                timeline={timeline}
+              />
             ) : null
           }
           onJumpToUnread={timeline.jumpToUnreadDivider}

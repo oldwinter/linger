@@ -58,13 +58,18 @@ export interface ExtractPromptEntriesOptions {
 }
 
 interface CachedBasePrompt {
+  readonly attachments: TeamHubMessage["attachments"];
+  readonly createdAt: string;
   readonly createdAtMs: number;
   readonly docMetaSig: string;
   readonly kind: PromptEntryKind;
   readonly language: string;
   readonly presentation: TeamHubMessagePresentation | undefined;
   readonly preview: string;
+  readonly rawMessage: string;
   readonly searchText: string;
+  readonly segments: TeamHubMessage["segments"];
+  readonly t: Translate;
 }
 
 const promptEntryCache = new WeakMap<TeamHubMessage, CachedBasePrompt>();
@@ -74,6 +79,60 @@ const messageStaticDocIdsCache = new WeakMap<
 >();
 const EMPTY_DOC_IDS: readonly string[] = [];
 
+const GRAPHEME_EXTEND_RE =
+  /[\p{Mark}\p{Variation_Selector}\p{Emoji_Modifier}\u{E0020}-\u{E007F}\u200C]/u;
+
+function isRegionalIndicator(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+/**
+ * Fallback grapheme cluster splitter when `Intl.Segmenter` is unavailable.
+ * Keeps ZWJ emoji sequences, variation selectors, skin-tone modifiers,
+ * combining marks, and regional-indicator flag pairs intact.
+ */
+export function segmentGraphemesFallback(text: string): string[] {
+  const codePoints = Array.from(text);
+  const clusters: string[] = [];
+  let i = 0;
+  while (i < codePoints.length) {
+    let cluster = codePoints[i]!;
+    const firstCp = cluster.codePointAt(0)!;
+    i += 1;
+
+    if (
+      isRegionalIndicator(firstCp) &&
+      i < codePoints.length &&
+      isRegionalIndicator(codePoints[i]!.codePointAt(0)!)
+    ) {
+      cluster += codePoints[i]!;
+      i += 1;
+    }
+
+    while (i < codePoints.length) {
+      const next = codePoints[i]!;
+      if (next === "\u200d") {
+        cluster += next;
+        i += 1;
+        if (i < codePoints.length) {
+          cluster += codePoints[i]!;
+          i += 1;
+        }
+        continue;
+      }
+      if (GRAPHEME_EXTEND_RE.test(next)) {
+        cluster += next;
+        i += 1;
+        continue;
+      }
+      break;
+    }
+
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
 const GRAPHEME_SEGMENTER =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
@@ -81,17 +140,19 @@ const GRAPHEME_SEGMENTER =
 
 /**
  * Truncates text safely along grapheme / Unicode code-point boundaries so
- * UTF-16 surrogate pairs (emoji) and combining sequences are never split.
+ * UTF-16 surrogate pairs (emoji), ZWJ families, and combining sequences are
+ * never split.
  */
 export function truncatePromptPreview(
   text: string,
   maxUnits = MAX_PREVIEW_CHARS,
+  options?: { readonly forceFallbackSegmenter?: boolean },
 ): string {
   if (maxUnits <= 0) return "";
   // Fast path: UTF-16 length <= maxUnits means grapheme count is also <= maxUnits.
   if (text.length <= maxUnits) return text;
 
-  if (GRAPHEME_SEGMENTER) {
+  if (GRAPHEME_SEGMENTER && !options?.forceFallbackSegmenter) {
     const kept: string[] = [];
     let count = 0;
     for (const part of GRAPHEME_SEGMENTER.segment(text)) {
@@ -105,9 +166,9 @@ export function truncatePromptPreview(
     return text;
   }
 
-  const codePoints = Array.from(text);
-  if (codePoints.length <= maxUnits) return text;
-  return `${codePoints
+  const clusters = segmentGraphemesFallback(text);
+  if (clusters.length <= maxUnits) return text;
+  return `${clusters
     .slice(0, maxUnits - 1)
     .join("")
     .trimEnd()}\u2026`;
@@ -438,9 +499,14 @@ export function extractPromptEntry(
   const cached = promptEntryCache.get(message);
   if (
     cached &&
+    cached.t === options.t &&
     cached.language === language &&
     cached.presentation === presentation &&
-    cached.docMetaSig === docMetaSig
+    cached.docMetaSig === docMetaSig &&
+    cached.rawMessage === message.raw_message &&
+    cached.segments === message.segments &&
+    cached.attachments === message.attachments &&
+    cached.createdAt === message.created_at
   ) {
     return {
       createdAt: message.created_at,
@@ -503,13 +569,18 @@ export function extractPromptEntry(
   const searchText = searchPieces.join(" ").toLocaleLowerCase();
 
   promptEntryCache.set(message, {
+    attachments: message.attachments,
+    createdAt: message.created_at,
     createdAtMs,
     docMetaSig,
     kind,
     language,
     presentation,
     preview,
+    rawMessage: message.raw_message,
     searchText,
+    segments: message.segments,
+    t,
   });
 
   return {
