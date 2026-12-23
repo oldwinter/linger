@@ -24,6 +24,7 @@ import {
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
 } from "./room-message-outbox";
+import { notifyCommittedIdempotencyKey } from "../room-drafts";
 import { appendRoomMessage } from "./room-projection";
 import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
@@ -65,6 +66,7 @@ export function useRoomMessageDelivery({
   onMessageCommitted?: (message: {
     body: string;
     contextMessageIds: readonly string[];
+    idempotencyKey: string;
     messageId: string;
     mentions: readonly import("@/features/teamhub/teamhub-types").TeamHubActorRef[];
   }) => void;
@@ -189,10 +191,10 @@ export function useRoomMessageDelivery({
   async function commitOutgoing(
     current: OutgoingMessage,
     onAccepted?: () => void,
-    onCommitted?: (messageId: string) => void,
-  ) {
+    onCommitted?: (messageId: string, createdAt?: string) => void,
+  ): Promise<boolean> {
     if (abortControllersRef.current.has(current.clientId)) {
-      return;
+      return false;
     }
 
     const previousDelivery = deliveryTailRef.current;
@@ -204,6 +206,8 @@ export function useRoomMessageDelivery({
     abortControllersRef.current.set(current.clientId, controller);
     const sending = sendingIntent(current);
     replaceOutgoing(sending);
+    let retryStarted = false;
+    let didCommit = false;
 
     try {
       try {
@@ -220,7 +224,15 @@ export function useRoomMessageDelivery({
       onAccepted?.();
       await previousDelivery;
       if (controller.signal.aborted) {
-        return;
+        return false;
+      }
+      if (!onCommitted) {
+        retryStarted = true;
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_started",
+          roomId,
+        });
       }
       const attempt = (attemptsRef.current.get(current.clientId) ?? 0) + 1;
       attemptsRef.current.set(current.clientId, attempt);
@@ -292,10 +304,18 @@ export function useRoomMessageDelivery({
         items.filter((item) => item.clientId !== sending.clientId),
       );
       appendRoomMessage(queryClient, messagesQueryKey, result.message);
-      onCommitted?.(result.message.id);
+      didCommit = true;
+      onCommitted?.(result.message.id, result.message.created_at);
+      notifyCommittedIdempotencyKey({
+        createdAt: result.message.created_at,
+        idempotencyKey: sending.idempotencyKey,
+        messageId: result.message.id,
+        roomId,
+      });
       onMessageCommitted?.({
         body: sending.body,
         contextMessageIds: sending.contextMessages.map((message) => message.id),
+        idempotencyKey: sending.idempotencyKey,
         messageId: result.message.id,
         mentions: sending.mentions,
       });
@@ -313,6 +333,7 @@ export function useRoomMessageDelivery({
         );
         throw new RoomMessageOutboxPersistenceError(error);
       }
+      return true;
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
     } catch (error) {
@@ -331,7 +352,15 @@ export function useRoomMessageDelivery({
         }
         throw error;
       }
+      return false;
     } finally {
+      if (retryStarted && !didCommit) {
+        notifyCommittedIdempotencyKey({
+          idempotencyKey: sending.idempotencyKey,
+          kind: "retry_ended",
+          roomId,
+        });
+      }
       await previousDelivery;
       releaseDelivery();
       if (abortControllersRef.current.get(current.clientId) === controller) {
@@ -428,7 +457,17 @@ export function useRoomMessageDelivery({
       current,
     ]);
     try {
-      await commitOutgoing(current, onAccepted, value.onCommitted);
+      const committed = await commitOutgoing(
+        current,
+        onAccepted,
+        value.onCommitted,
+      );
+      if (!committed) {
+        return {
+          error: new Error("Message delivery was not confirmed."),
+          ok: false as const,
+        };
+      }
       return { ok: true as const };
     } catch (error) {
       return { error, ok: false as const };

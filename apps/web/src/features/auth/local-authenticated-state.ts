@@ -12,7 +12,10 @@ import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetr
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
-import { clearRoomDrafts } from "@/features/rooms/room-drafts";
+import {
+  clearLocalQueuedPromptsStorage,
+  clearRoomDrafts,
+} from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
@@ -35,6 +38,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllWikiDisplayState();
   clearAllChatNoticeDismissals();
   clearChatUxPreferences();
+  clearLocalQueuedPromptsStorage();
   clearReplyTelemetryVisibility();
   purgeMessageReplyTelemetry();
   stopReadAloud();

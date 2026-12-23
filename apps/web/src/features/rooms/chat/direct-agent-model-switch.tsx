@@ -1,6 +1,16 @@
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
+import {
+  lazy,
+  type MutableRefObject,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -24,6 +34,13 @@ import {
   tenantAgentsQueryKey,
 } from "../room-queries";
 import { ThinkingEffortPopover } from "./chat-ux-lingerx/thinking-effort-popover";
+import {
+  bumpModelSwitchEpoch,
+  isModelSwitchInFlight,
+  releaseModelSwitchLock,
+  subscribeModelRecoveryTurnStore,
+  tryAcquireModelSwitchLock,
+} from "./model-recovery-lingerx/model-recovery-turn-store";
 import "./direct-agent-model-switch.css";
 
 const loadEditAgentRuntimeDialog = () =>
@@ -41,8 +58,11 @@ const ModelSwitchCheckupDot = lazy(() =>
 interface Props {
   client: TeamHubClient;
   currentActorId?: string;
+  externalOpenNonce?: number;
+  modelSwitchLockScopeKey?: string;
   registration: TeamHubTenantAgent;
   roomId?: string;
+  sharedUpdateInFlightRef?: MutableRefObject<boolean>;
   tenantId: string;
   busy?: boolean;
 }
@@ -56,8 +76,11 @@ export function DirectAgentModelSwitch(props: Props) {
 
 function RuntimeSettingsEntry({
   client,
+  externalOpenNonce = 0,
+  modelSwitchLockScopeKey,
   registration,
   roomId,
+  sharedUpdateInFlightRef,
   tenantId,
   busy,
 }: Props) {
@@ -157,7 +180,21 @@ function RuntimeSettingsEntry({
     }
   }
 
-  const updateInFlightRef = useRef(false);
+  const localUpdateInFlightRef = useRef(false);
+  const updateInFlightRef = sharedUpdateInFlightRef ?? localUpdateInFlightRef;
+  const getScopeSwitchInFlight = useCallback(
+    () =>
+      modelSwitchLockScopeKey
+        ? isModelSwitchInFlight(modelSwitchLockScopeKey)
+        : false,
+    [modelSwitchLockScopeKey],
+  );
+  const scopeSwitchInFlight = useSyncExternalStore(
+    subscribeModelRecoveryTurnStore,
+    getScopeSwitchInFlight,
+    getScopeSwitchInFlight,
+  );
+  const lastHandledOpenNonceRef = useRef(externalOpenNonce);
   const update = useMutation({
     mutationFn: (input: AgentRuntimeUpdateInput) =>
       teamHubData(
@@ -218,10 +255,29 @@ function RuntimeSettingsEntry({
       }
       setOpen(false);
     },
-    onSettled: () => {
-      updateInFlightRef.current = false;
-    },
   });
+
+  const openDialogRef = useRef(() => {
+    update.reset();
+    preloadDialog();
+    setOpen(true);
+  });
+  useLayoutEffect(() => {
+    openDialogRef.current = () => {
+      update.reset();
+      preloadDialog();
+      setOpen(true);
+    };
+  });
+  useEffect(() => {
+    if (
+      externalOpenNonce > 0 &&
+      externalOpenNonce !== lastHandledOpenNonceRef.current
+    ) {
+      lastHandledOpenNonceRef.current = externalOpenNonce;
+      openDialogRef.current();
+    }
+  }, [externalOpenNonce]);
 
   return (
     <div className="agent-model-switch flex-wrap gap-1">
@@ -263,7 +319,8 @@ function RuntimeSettingsEntry({
       <ThinkingEffortPopover
         busy={busy}
         client={client}
-        externalPending={update.isPending}
+        externalPending={update.isPending || scopeSwitchInFlight}
+        modelSwitchLockScopeKey={modelSwitchLockScopeKey}
         onOpenFullSettings={() => {
           update.reset();
           preloadDialog();
@@ -292,15 +349,38 @@ function RuntimeSettingsEntry({
             registration={effectiveRegistration}
             tenantId={tenantId}
             busy={busy}
-            isPending={update.isPending || quickEffortPending}
+            isPending={
+              update.isPending || quickEffortPending || scopeSwitchInFlight
+            }
             error={update.error?.message}
             onClose={() => {
-              if (!update.isPending) setOpen(false);
+              if (!update.isPending && !scopeSwitchInFlight) setOpen(false);
             }}
             onSave={(input) => {
               if (updateInFlightRef.current) return;
+              const lockScopeKey = modelSwitchLockScopeKey;
+              const lockToken = lockScopeKey
+                ? tryAcquireModelSwitchLock(lockScopeKey)
+                : null;
+              if (lockScopeKey && !lockToken) return;
               updateInFlightRef.current = true;
-              update.mutate(input);
+              void update
+                .mutateAsync(input)
+                .then(
+                  () => {
+                    if (lockScopeKey) bumpModelSwitchEpoch(lockScopeKey);
+                  },
+                  () => undefined,
+                )
+                .finally(() => {
+                  if (lockScopeKey && lockToken) {
+                    if (releaseModelSwitchLock(lockScopeKey, lockToken)) {
+                      updateInFlightRef.current = false;
+                    }
+                  } else {
+                    updateInFlightRef.current = false;
+                  }
+                });
             }}
           />
         </Suspense>

@@ -161,6 +161,40 @@ describe("Run status transport", () => {
     await vi.waitFor(() => expect(collections.at(-1)?.[0]?.revision).toBe(5));
   });
 
+  it("fires onInitialSnapshotLoaded only after the initial snapshot resolves, not on an earlier partial SSE event (P1-8)", async () => {
+    let releaseSnapshot!: () => void;
+    const harness = createHarness([run("run-fg-active", 2)], async () => {
+      await new Promise<void>((resolve) => {
+        releaseSnapshot = resolve;
+      });
+    });
+    const collections: TeamHubRunStatus[][] = [];
+    const onInitialSnapshotLoaded = vi.fn();
+    harness.transport.subscribe({
+      onCollection: (items) => collections.push(items),
+      onInitialSnapshotLoaded,
+      onSessionExpired: vi.fn(),
+      roomId: "room-1",
+    });
+
+    await vi.waitFor(() => expect(harness.list).toHaveBeenCalledOnce());
+    // Partial SSE arrives while initial listRoomRunStatuses is still in flight.
+    await harness.announce(published("run-bg-1", 1, "completed"));
+    expect(collections).toHaveLength(1);
+    expect(onInitialSnapshotLoaded).not.toHaveBeenCalled();
+
+    // Once initial full snapshot finishes, onInitialSnapshotLoaded fires once.
+    releaseSnapshot();
+    await vi.waitFor(() =>
+      expect(onInitialSnapshotLoaded).toHaveBeenCalledOnce(),
+    );
+    expect(collections).toHaveLength(2);
+    expect(collections[1]?.map((item) => item.id).sort()).toEqual([
+      "run-bg-1",
+      "run-fg-active",
+    ]);
+  });
+
   it("rereads the snapshot when a Room it does not follow by cursor changes", async () => {
     const harness = createHarness([run("run-1", 1)]);
     const collections = harness.subscribe();

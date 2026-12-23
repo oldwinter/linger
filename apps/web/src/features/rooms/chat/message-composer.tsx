@@ -159,7 +159,7 @@ export interface MessageComposition {
   mentionTokens?: Record<string, string>;
   skillReferences?: TeamHubMessageSkillReference[];
   /** Runs once the server message is appended to the Room message query. */
-  onCommitted?: (messageId: string) => void;
+  onCommitted?: (messageId: string, createdAt?: string) => void;
 }
 
 /**

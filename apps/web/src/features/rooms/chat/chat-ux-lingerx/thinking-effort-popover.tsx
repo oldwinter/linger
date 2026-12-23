@@ -17,6 +17,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
 
@@ -44,6 +45,13 @@ import {
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
 } from "../../room-queries";
+import {
+  bumpModelSwitchEpoch,
+  isModelSwitchInFlight,
+  releaseModelSwitchLock,
+  subscribeModelRecoveryTurnStore,
+  tryAcquireModelSwitchLock,
+} from "../model-recovery-lingerx/model-recovery-turn-store";
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
 
 const POPOVER_MAX_WIDTH_PX = 240;
@@ -57,6 +65,7 @@ export interface ThinkingEffortPopoverProps {
   readonly busy?: boolean;
   readonly client: TeamHubClient;
   readonly externalPending?: boolean;
+  readonly modelSwitchLockScopeKey?: string;
   readonly onOpenFullSettings: () => void;
   readonly onPendingChange?: (pending: boolean) => void;
   readonly onUpdated?: (updated: TeamHubTenantAgent) => void;
@@ -634,6 +643,7 @@ export function ThinkingEffortPopover({
   busy = false,
   client,
   externalPending = false,
+  modelSwitchLockScopeKey,
   onOpenFullSettings,
   onPendingChange,
   onUpdated,
@@ -721,9 +731,23 @@ export function ThinkingEffortPopover({
     triggerRef,
   });
 
+  const getScopeSwitchInFlight = useCallback(
+    () =>
+      modelSwitchLockScopeKey
+        ? isModelSwitchInFlight(modelSwitchLockScopeKey)
+        : false,
+    [modelSwitchLockScopeKey],
+  );
+  const scopeSwitchInFlight = useSyncExternalStore(
+    subscribeModelRecoveryTurnStore,
+    getScopeSwitchInFlight,
+    getScopeSwitchInFlight,
+  );
+
   if (!resolved) return null;
 
-  const isPending = updateEffort.isPending || externalPending;
+  const isPending =
+    updateEffort.isPending || externalPending || scopeSwitchInFlight;
   const optimisticEffort =
     pendingOverride?.revisionKey === revisionKey
       ? pendingOverride.effort
@@ -769,6 +793,12 @@ export function ThinkingEffortPopover({
       typeof pendingOverride.confirmedRevision === "number"
         ? pendingOverride.confirmedRevision
         : serverRevision;
+    const lockScopeKey = modelSwitchLockScopeKey;
+    const lockToken = lockScopeKey
+      ? tryAcquireModelSwitchLock(lockScopeKey)
+      : null;
+    if (lockScopeKey && !lockToken) return;
+
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
     const capturedRevisionKey = revisionKey;
@@ -800,6 +830,7 @@ export function ThinkingEffortPopover({
         workspaceGrantId: resolved.workspaceGrantId,
       });
 
+      if (lockScopeKey) bumpModelSwitchEpoch(lockScopeKey);
       onUpdated?.(updated);
 
       if (
@@ -841,8 +872,14 @@ export function ThinkingEffortPopover({
         showToast({ message, tone: "danger" });
       }
     } finally {
+      const releasedLock =
+        lockScopeKey && lockToken
+          ? releaseModelSwitchLock(lockScopeKey, lockToken)
+          : true;
       if (requestSeqRef.current === seq) {
-        updateInFlightRef.current = false;
+        if (releasedLock || !lockScopeKey) {
+          updateInFlightRef.current = false;
+        }
         onPendingChange?.(false);
       }
     }

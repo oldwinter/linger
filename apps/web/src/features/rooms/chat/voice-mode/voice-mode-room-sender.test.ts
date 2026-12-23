@@ -22,6 +22,10 @@ import {
   writeRoomComposerDraft,
 } from "../../room-drafts";
 import {
+  clearAllLocalQueuedPrompts,
+  enqueueLocalQueueItem,
+} from "../model-recovery-lingerx/local-queue-storage";
+import {
   keepUnsentVoiceText,
   sendVoiceTurnToRoom,
 } from "./voice-mode-room-sender";
@@ -51,6 +55,7 @@ beforeEach(() => {
     configurable: true,
     value: createTestStorage(),
   });
+  clearAllLocalQueuedPrompts();
 });
 
 function sentMessage(): TeamHubMessage {
@@ -157,6 +162,106 @@ describe("sendVoiceTurnToRoom", () => {
   it("returns unsent words to the Room draft after the prefix", () => {
     keepUnsentVoiceText(target, { ...prefix, body: "@Plan" }, "and then");
     expect(readRoomComposerDraft(scope).body).toBe("@Plan\nand then");
+  });
+
+  it("blocks off-screen voice POST when the same Account and Room hold a non-empty local queue, while allowing other rooms or accounts (P1-9)", async () => {
+    const createMessage = vi.fn<TestRouteHandler>(() => sentMessage());
+    const { client } = messageClient(createMessage);
+
+    // Same account + room non-empty local queue -> MUST reject with 0 POSTs.
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: target.accountId,
+          roomId: target.roomId,
+          sideChatId: null,
+          tenantId: target.tenantId,
+        },
+        { body: "Wait for me first" },
+      ).ok,
+    ).toBe(true);
+    await expect(
+      sendVoiceTurnToRoom({
+        composition: roomMessageSender(client),
+        eventId: "turn-blocked-1",
+        prefix,
+        queryClient: undefined,
+        target,
+        text: "Do not jump ahead",
+      }),
+    ).rejects.toThrow(/queued/iu);
+    expect(createMessage).not.toHaveBeenCalled();
+
+    // Side-chat scope targeting the same roomId -> ALSO blocked with 0 POSTs.
+    clearAllLocalQueuedPrompts();
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: target.accountId,
+          roomId: "parent-room",
+          sideChatId: target.roomId,
+          tenantId: target.tenantId,
+        },
+        { body: "Queued in side chat" },
+      ).ok,
+    ).toBe(true);
+    await expect(
+      sendVoiceTurnToRoom({
+        composition: roomMessageSender(client),
+        eventId: "turn-blocked-sidechat",
+        prefix,
+        queryClient: undefined,
+        target,
+        text: "Still blocked",
+      }),
+    ).rejects.toThrow(/queued/iu);
+    expect(createMessage).not.toHaveBeenCalled();
+
+    // Different room -> allowed normally!
+    clearAllLocalQueuedPrompts();
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: target.accountId,
+          roomId: "room-other",
+          sideChatId: null,
+          tenantId: target.tenantId,
+        },
+        { body: "Other room item" },
+      ).ok,
+    ).toBe(true);
+    await sendVoiceTurnToRoom({
+      composition: roomMessageSender(client),
+      eventId: "turn-allowed-other-room",
+      prefix,
+      queryClient: undefined,
+      target,
+      text: "Allowed in voice room",
+    });
+    expect(createMessage).toHaveBeenCalledTimes(1);
+
+    // Different account -> foreign owner residue must NOT block current user!
+    clearAllLocalQueuedPrompts();
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: "account-other",
+          roomId: target.roomId,
+          sideChatId: null,
+          tenantId: target.tenantId,
+        },
+        { body: "Other account item" },
+      ).ok,
+    ).toBe(true);
+    await sendVoiceTurnToRoom({
+      composition: roomMessageSender(client),
+      eventId: "turn-allowed-other-account",
+      prefix,
+      queryClient: undefined,
+      target,
+      text: "Allowed for account-1",
+    });
+    expect(createMessage).toHaveBeenCalledTimes(2);
   });
 });
 

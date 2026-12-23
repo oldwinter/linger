@@ -20,6 +20,8 @@ import {
 } from "./voice-mode-controller";
 import { watchDictationRoomReplies } from "./voice-dictation-reply-watcher";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
+import { hasPendingLocalQueueForVoiceRoom } from "../model-recovery-lingerx/local-queue-storage";
+import { modelRecoveryLingerxMessages } from "../model-recovery-lingerx/model-recovery-lingerx.messages";
 import {
   keepUnsentVoiceText,
   sendVoiceTurnToRoom,
@@ -140,6 +142,16 @@ export function runVoiceModeSession({
     let first: { voiceLiveTurn?: Parameters<VoiceModeTurnSend>[0] } | undefined;
     return (voiceLiveTurn, onQueued, onCommitted) => {
       first ??= { voiceLiveTurn };
+      // Run the exact same main-room + side-chat + owner-matched queue check
+      // as `sendVoiceTurnToRoom` BEFORE calling `onQueued` so blocked turns
+      // never flash a `sending` snapshot or invoke `POST`.
+      if (hasPendingLocalQueueForVoiceRoom(target)) {
+        return Promise.reject(
+          new Error(
+            translate(modelRecoveryLingerxMessages.queueMixedOrderBlockedError),
+          ),
+        );
+      }
       // Without a composer here no live words are shown in this Room.
       onQueued?.();
       return sendVoiceTurnToRoom({
@@ -154,6 +166,7 @@ export function runVoiceModeSession({
       });
     };
   };
+  let stopped = false;
   let mode: "live" | "dictation" = modes.live ? "live" : "dictation";
   let arbiter: VoiceLiveArbiter | undefined;
   let connection: VoiceLiveConnection | undefined;
@@ -339,27 +352,50 @@ export function runVoiceModeSession({
   ) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text, continuationOf);
     const send = prepareMessage(text, eventId);
+    let speechCanceled = false;
+    let recorded = false;
+    const cancelSpeechOnce = () => {
+      if (stopped || speechCanceled) return;
+      speechCanceled = true;
+      dictationConnection?.cancelReplySpeech?.("user_turn");
+      cancelSystemReplySpeech();
+    };
+    const recordSentOnce = () => {
+      if (stopped) return;
+      cancelSpeechOnce();
+      if (recorded) return;
+      recorded = true;
+      const trimmed = text.trim();
+      if (trimmed) {
+        onDictationTurnSent?.({
+          id: eventId,
+          speaker: "user",
+          speakerName: translate(voiceCallMessages.recapSpeakerYou),
+          text: trimmed,
+          timestampMs: Date.now(),
+        });
+      }
+    };
     // Keep the live draft visible until the outbox shows this turn synchronously,
-    // avoiding an empty-frame collapse before PendingMessageRow mounts.
+    // avoiding an empty-frame collapse before PendingMessageRow mounts. Always
+    // defer `sendingImmediately` when a local queue exists (regardless of
+    // composer mount state) so blocked turns never flash `sending: true`, and
+    // record fallback transcript entries only after delivery succeeds.
     return Object.assign(
-      (onQueued?: () => void, onCommitted?: (messageId: string) => void) => {
-        dictationConnection?.cancelReplySpeech?.("user_turn");
-        cancelSystemReplySpeech();
-        const trimmed = text.trim();
-        if (trimmed) {
-          onDictationTurnSent?.({
-            id: eventId,
-            speaker: "user",
-            speakerName: translate(voiceCallMessages.recapSpeakerYou),
-            text: trimmed,
-            timestampMs: Date.now(),
-          });
-        }
-        return send(undefined, onQueued, onCommitted);
-      },
+      (onQueued?: () => void, onCommitted?: (messageId: string) => void) =>
+        send(
+          undefined,
+          () => {
+            cancelSpeechOnce();
+            onQueued?.();
+          },
+          onCommitted,
+        ).then(() => {
+          recordSentOnce();
+        }),
       {
         keepsText: true,
-        sendingImmediately: true,
+        sendingImmediately: () => !hasPendingLocalQueueForVoiceRoom(target),
       },
     );
   };
@@ -553,6 +589,7 @@ export function runVoiceModeSession({
   window.addEventListener("pagehide", depart);
   void controller.start();
   return () => {
+    stopped = true;
     unregisterReadAloudExclusiveAudio();
     unsubscribeReadAloud();
     onSyncHardwareMute?.(undefined);
@@ -761,6 +798,10 @@ export function createVoiceModeSessionEngine({
           snapshot();
         },
         onDictationTurnSent: (entry) => {
+          if (run !== current) return;
+          if (dictationUserTurns.some((existing) => existing.id === entry.id)) {
+            return;
+          }
           dictationUserTurns = [...dictationUserTurns, entry];
         },
         onLevel: publishLevel,

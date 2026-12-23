@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+import { translate } from "@/i18n/language";
 import type { TeamHubMessageDocumentReference } from "@/features/teamhub/teamhub-message-content";
 import type { RoomMessageSender } from "../room-message-sender";
 import type {
@@ -14,6 +15,8 @@ import {
   readRoomComposerDraft,
   writeRoomComposerDraft,
 } from "../../room-drafts";
+import { hasPendingLocalQueueForVoiceRoom } from "../model-recovery-lingerx/local-queue-storage";
+import { modelRecoveryLingerxMessages } from "../model-recovery-lingerx/model-recovery-lingerx.messages";
 import { composeDirectRoomMessage } from "../direct-room-message";
 import { formatMentionToken } from "../message-mentions";
 import { appendRoomMessage } from "../room-projection";
@@ -58,6 +61,11 @@ export async function sendVoiceTurnToRoom({
     roomId: target.roomId,
     tenantId: target.tenantId,
   };
+  if (hasPendingLocalQueueForVoiceRoom(scope)) {
+    throw new Error(
+      translate(modelRecoveryLingerxMessages.queueMixedOrderBlockedError),
+    );
+  }
   const materials = (readRoomComposerDraft(scope).voiceMaterials ?? []).filter(
     (item) => item.messageId,
   );
