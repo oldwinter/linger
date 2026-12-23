@@ -72,7 +72,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "multimodal-hub-hardware-fit-v013";
+const DEFAULT_SELECTED_NODE_ID = "model-storage-v014";
 
 interface DesktopVersionHost {
   readonly version?: string;
@@ -121,7 +121,7 @@ type PendingScrollTarget =
 /**
  * LingerX Evolution Atlas (`/t/:tenantId/evolution`):
  * Native, lazy-loaded Orbital Strata map charting LingerX's evolution from
- * `simplexai-labs/linger @ edc9f5de` through v0.13.0 and the dashed Horizon.
+ * `simplexai-labs/linger @ edc9f5de` through the latest release and the dashed Horizon.
  * Opens with the desktop Specimen Inspector collapsed for an unobstructed
  * 6-column panoramic view, expanding smoothly on card click or pin toggle.
  */

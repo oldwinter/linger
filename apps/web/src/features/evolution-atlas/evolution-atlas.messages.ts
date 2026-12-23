@@ -757,6 +757,57 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Tap once on any reply to listen with local-first speech and a compact bar, watch the published v0.12.0 Atlas film, and enjoy semantic spine ticks plus smoother Briefing, Skill, and Live Center polish.",
 });
 
+// New milestones live in the fork catalog, separate from the original atlas namespace.
+export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
+  node_model_storage_v014_title: "Move models and use Trash",
+  node_model_storage_v014_summary:
+    "Move the models folder to a different drive from the desktop app. LingerX checks the copies before switching locations.",
+  node_model_storage_v014_before:
+    "Moving a large model collection meant managing files by hand. Removing a model could delete its files permanently.",
+  node_model_storage_v014_after:
+    "Removing a model on this computer tries the system Trash by default. On Windows or if Trash is unavailable, it stops. Permanent deletion requires a separate choice.",
+  node_model_recovery_v014_title: "Reload after an unexpected exit",
+  node_model_recovery_v014_summary:
+    "LingerX can reload a previously running model after a temporary failure. An interrupted reply still needs a new request.",
+  node_model_recovery_v014_before:
+    "Even a brief interruption could leave you needing to reload the model yourself.",
+  node_model_recovery_v014_after:
+    "By default, LingerX tries up to three times in ten minutes. It skips retries if you unloaded the model, memory ran out or a model file is missing.",
+  node_chat_controls_v014_title: "Read replies at your own pace",
+  node_chat_controls_v014_summary:
+    "Follow the latest line of a reply or stay at your question and read from the top.",
+  node_chat_controls_v014_before:
+    "As a reply grew, the first lines could scroll out of view before you finished reading them.",
+  node_chat_controls_v014_after:
+    "Switch scrolling modes in chat and drag the message box to resize it. Supported direct chats also let you change thinking effort here.",
+  node_offline_math_v014_title: "Offline math in messages",
+  node_offline_math_v014_summary:
+    "Read equations alongside the explanation, even without internet access.",
+  node_offline_math_v014_before:
+    "Fractions and other expressions could appear as raw formatting instructions in the middle of a reply.",
+  node_offline_math_v014_after:
+    "Inline and display equations render locally. Examples in code blocks stay as written.",
+  node_codex_follow_up_v014_title: "Follow up after a Codex update",
+  node_codex_follow_up_v014_summary:
+    "LingerX checks for the new Codex installation even when another task is running.",
+  node_codex_follow_up_v014_before:
+    "If an update changed where Codex launched from, a follow-up could fail while LingerX waited for other work to finish.",
+  node_codex_follow_up_v014_after:
+    "The current turn keeps running. Once the new location is verified, your next message can use it.",
+  node_mobile_outbox_v014_title: "Keep unsent messages queued",
+  node_mobile_outbox_v014_summary:
+    "On Android, a connection change stops the old connection from sending the next queued message.",
+  node_mobile_outbox_v014_before:
+    "If the network dropped mid-queue, the old connection could still try to send the next message.",
+  node_mobile_outbox_v014_after:
+    "Messages that have yet to be sent keep their place and their remaining retries, even after a quick reconnect.",
+});
+
+const nodeMessages: Record<string, Message<string>> = {
+  ...evolutionAtlasMessages,
+  ...atlasMilestoneMessages,
+};
+
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;
 export type EvolutionAtlasMessageKey = keyof EvolutionAtlasMessageMap;
 
@@ -837,14 +888,10 @@ export interface NodeMessageGroup {
 
 export function getNodeMessages(nodeId: string): NodeMessageGroup {
   const prefix = nodeKeyPrefix(nodeId);
-  const map = evolutionAtlasMessages as unknown as Record<
-    string,
-    Message<string>
-  >;
   return {
-    title: map[`${prefix}_title`]!,
-    summary: map[`${prefix}_summary`]!,
-    before: map[`${prefix}_before`]!,
-    after: map[`${prefix}_after`]!,
+    title: nodeMessages[`${prefix}_title`]!,
+    summary: nodeMessages[`${prefix}_summary`]!,
+    before: nodeMessages[`${prefix}_before`]!,
+    after: nodeMessages[`${prefix}_after`]!,
   };
 }
