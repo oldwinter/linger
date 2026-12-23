@@ -181,6 +181,13 @@ function mergeObservedRunRefs(
   let changed = false;
   for (const ref of incoming) {
     const prev = byId.get(ref.runId);
+    // A terminal `succeeded` runId never legitimately regresses to `working`;
+    // seeing `working` after `succeeded` on the same `runId` is always a stale
+    // lower-revision snapshot (e.g., query-key switch). Preserve `succeeded`
+    // and its provenance.
+    if (prev?.outcome === "succeeded" && ref.outcome === "working") {
+      continue;
+    }
     const nextCreatedAtMs = Number.isFinite(ref.createdAtMs)
       ? ref.createdAtMs
       : (prev?.createdAtMs ?? Number.NaN);
@@ -306,15 +313,19 @@ function collectActiveWindowObservedRefs(
   return visibleRunRefs.filter(
     (ref) =>
       !baselineSet.has(ref.runId) &&
-      !(ref.outcome === "succeeded" && pauseOnlyIds.has(ref.runId)),
+      !(
+        pauseOnlyIds.has(ref.runId) &&
+        (ref.outcome === "succeeded" || ref.outcome === "working")
+      ),
   );
 }
 
 /**
- * R11 P2 + R12 P1-1 + R13 P1-1: updates replay candidates (`runId ∉ preFirstBaseline`)
- * during an active retry window, stamping `observedDuringActiveSend: true`
- * ONLY when a run is NOT already proven pause-only terminal `succeeded` before
- * this active window.
+ * R11 P2 + R12 P1-1 + R13 P1-1 + R14 P1: updates replay candidates
+ * (`runId ∉ preFirstBaseline`) during an active retry window, stamping
+ * `observedDuringActiveSend: true` ONLY when a run is NOT already proven
+ * pause-only terminal `succeeded` before this active window (and never
+ * letting a stale `working` revision clear that pause-only provenance).
  */
 function collectActiveWindowReplayRefs(
   attempt: LocalQueueDispatchAttemptRecord,
@@ -328,7 +339,8 @@ function collectActiveWindowReplayRefs(
   for (const ref of visibleRunRefs) {
     if (preFirstSet.has(ref.runId)) continue;
     const isPauseOnlyTerminalSucceeded =
-      ref.outcome === "succeeded" && pauseOnlyIds.has(ref.runId);
+      pauseOnlyIds.has(ref.runId) &&
+      (ref.outcome === "succeeded" || ref.outcome === "working");
     results.push(
       isPauseOnlyTerminalSucceeded
         ? { ...ref, observedDuringActiveSend: false }
@@ -729,6 +741,7 @@ function finalizeCommittedTracker(input: {
   readonly chosenCandidate: LocalQueueObservedRunRef | null;
   readonly committedMessageId: string | null;
   readonly dispatchedAtMs: number;
+  readonly pauseOnlyTerminalSucceededIds: ReadonlySet<string>;
   readonly serverCausalFloorMs: number | null;
 }): ResolvedCommittedAttemptTracker {
   const {
@@ -736,6 +749,7 @@ function finalizeCommittedTracker(input: {
     chosenCandidate,
     committedMessageId,
     dispatchedAtMs,
+    pauseOnlyTerminalSucceededIds,
     serverCausalFloorMs,
   } = input;
 
@@ -785,10 +799,15 @@ function finalizeCommittedTracker(input: {
     };
   }
 
+  // R14 P2: mark `unverifiedPauseCompletion` ONLY for runs proven pause-only
+  // terminal `succeeded` (`pauseOnlyTerminalSucceededIds`) — NEVER for runs
+  // already observed in Attempt 1's active send window (`prior.observedRuns`)
+  // that later completed during pause and briefly disappeared across a gap.
   const isUnverifiedPauseCompletion = Boolean(
     chosenCandidate &&
     chosenCandidate.outcome === "succeeded" &&
-    chosenCandidate.observedDuringActiveSend !== true,
+    chosenCandidate.observedDuringActiveSend !== true &&
+    pauseOnlyTerminalSucceededIds.has(chosenCandidate.runId),
   );
 
   return {
@@ -912,6 +931,7 @@ function resolveCommittedAttemptTracker(input: {
           chosenCandidate,
           committedMessageId,
           dispatchedAtMs: committedCreatedMs,
+          pauseOnlyTerminalSucceededIds,
           serverCausalFloorMs,
         });
       }
@@ -961,6 +981,7 @@ function resolveCommittedAttemptTracker(input: {
       chosenCandidate,
       committedMessageId,
       dispatchedAtMs: committedCreatedMs,
+      pauseOnlyTerminalSucceededIds,
       serverCausalFloorMs,
     });
   }
@@ -992,6 +1013,7 @@ function resolveCommittedAttemptTracker(input: {
       chosenCandidate,
       committedMessageId,
       dispatchedAtMs: prior.attemptStartedAtMs,
+      pauseOnlyTerminalSucceededIds,
       serverCausalFloorMs: null,
     });
   }
@@ -1021,6 +1043,7 @@ function resolveCommittedAttemptTracker(input: {
       chosenCandidate,
       committedMessageId,
       dispatchedAtMs: savedAttempt.attemptStartedAtMs,
+      pauseOnlyTerminalSucceededIds,
       serverCausalFloorMs: null,
     });
   }
@@ -1051,6 +1074,7 @@ function resolveCommittedAttemptTracker(input: {
     chosenCandidate: earliestLiveActive,
     committedMessageId,
     dispatchedAtMs,
+    pauseOnlyTerminalSucceededIds,
     serverCausalFloorMs: null,
   });
 }
@@ -2070,10 +2094,19 @@ export function LocalQueueBar({
       const nextObservedCreatedAtMs = Number.isFinite(postRunCreatedAtMs)
         ? postRunCreatedAtMs
         : null;
+      // R14 P1: `unverifiedPauseCompletion` is monotonically sticky on the SAME
+      // `observedNewRunId` — a query-key flip or stale lower-revision SSE
+      // briefly re-exposing that same run as `active` MUST NOT clear it; only
+      // preemption by an earlier causal run (`earlierRun.run_id !== U`) resets it.
+      const keepUnverifiedPauseCompletion = Boolean(
+        trackedTurn.unverifiedPauseCompletion &&
+        trackedTurn.observedNewRunId === postDispatchRun.run_id,
+      );
       if (
         trackedTurn.observedNewRunId !== postDispatchRun.run_id ||
         trackedTurn.observedNewRunCreatedAtMs !== nextObservedCreatedAtMs ||
-        trackedTurn.unverifiedPauseCompletion
+        Boolean(trackedTurn.unverifiedPauseCompletion) !==
+          keepUnverifiedPauseCompletion
       ) {
         updateLocalQueueRuntimeState(scope, (current) =>
           isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn) &&
@@ -2090,6 +2123,9 @@ export function LocalQueueBar({
                   observedNewRunId: postDispatchRun.run_id,
                   serverCausalFloorMs:
                     current.trackedDispatchedTurn.serverCausalFloorMs,
+                  ...(keepUnverifiedPauseCompletion
+                    ? { unverifiedPauseCompletion: true }
+                    : {}),
                 },
               }
             : current,

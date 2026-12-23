@@ -7180,4 +7180,413 @@ describe("LocalQueueBar", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("keeps unverifiedPauseCompletion monotonically sticky on the same observedNewRunId across a stale rev 1 active flash and rev 2 completed replay until failed A arrives (R14 P1)", async () => {
+    const baseNow = Date.parse("2026-12-24T07:00:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item A R14 sticky unverifiedPauseCompletion",
+      });
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item B must hold across stale rev 1 U flash",
+      });
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectDrop!: (error: Error) => void;
+      let commitAttempt2!: (messageId: string, createdAt: string) => void;
+      let resolveAttempt2!: () => void;
+      let aCalls = 0;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (
+          composition.body === "Item A R14 sticky unverifiedPauseCompletion"
+        ) {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectDrop = reject;
+            });
+          }
+          return new Promise<void>((resolve) => {
+            commitAttempt2 = (id, createdAt) =>
+              composition.onCommitted?.(id, createdAt);
+            resolveAttempt2 = resolve;
+          });
+        }
+        composition.onCommitted?.(
+          "msg-B-should-not-send",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; server persists A at +50ms (A runs +200ms..+3s and FAILS, absent from feed); +1s drop -> paused.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A R14 sticky unverifiedPauseCompletion",
+        ]),
+      );
+      currentNow = baseNow + 1_000;
+      await act(async () => {
+        rejectDrop(new Error("response dropped after persist"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      // +25s: unrelated U active rev 1 during pause; +30s: shadowed by completed rev 2 through +61s receipt!
+      currentNow = baseNow + 25_000;
+      const runUCreatedIso = new Date(baseNow + 25_000).toISOString();
+      const runUActiveRev1 = makeRunStatus({
+        created_at: runUCreatedIso,
+        id: "rs-r14-p1-u",
+        replied: false,
+        revision: 1,
+        run_id: "run-U-r14-sticky",
+        status: "active",
+        updated_at: runUCreatedIso,
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUActiveRev1]}
+          scope={SCOPE}
+        />,
+      );
+
+      currentNow = baseNow + 30_000;
+      const runUCompletedRev2 = makeRunStatus({
+        created_at: runUCreatedIso,
+        finished_at: new Date(baseNow + 30_000).toISOString(),
+        id: "rs-r14-p1-u",
+        replied: true,
+        revision: 2,
+        run_id: "run-U-r14-sticky",
+        status: "completed",
+        updated_at: new Date(baseNow + 30_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompletedRev2]}
+          scope={SCOPE}
+        />,
+      );
+
+      // +60.0s: Resume starts same-key retry while U rev 2 remains visible; +61.0s: original receipt (+50ms) arrives!
+      currentNow = baseNow + 60_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A R14 sticky unverifiedPauseCompletion",
+          "Item A R14 sticky unverifiedPauseCompletion",
+        ]),
+      );
+
+      currentNow = baseNow + 61_000;
+      await act(async () => {
+        commitAttempt2(
+          "msg-A-orig-r14-p1",
+          new Date(baseNow + 50).toISOString(),
+        );
+        resolveAttempt2();
+      });
+      expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual(
+        expect.objectContaining({
+          kind: "dispatched_item",
+          observedNewRunId: "run-U-r14-sticky",
+          serverCausalFloorMs: baseNow + 50,
+          unverifiedPauseCompletion: true,
+        }),
+      );
+      expect(sentBodies).toEqual([
+        "Item A R14 sticky unverifiedPauseCompletion",
+        "Item A R14 sticky unverifiedPauseCompletion",
+      ]);
+
+      // +61.05s: query-key flip briefly exposes stale live U active rev 1 -> MUST keep `unverifiedPauseCompletion: true`!
+      currentNow = baseNow + 61_050;
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUActiveRev1]}
+          scope={SCOPE}
+        />,
+      );
+      expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual(
+        expect.objectContaining({
+          kind: "dispatched_item",
+          observedNewRunId: "run-U-r14-sticky",
+          serverCausalFloorMs: baseNow + 50,
+          unverifiedPauseCompletion: true,
+        }),
+      );
+      expect(sentBodies).toEqual([
+        "Item A R14 sticky unverifiedPauseCompletion",
+        "Item A R14 sticky unverifiedPauseCompletion",
+      ]);
+
+      // +61.1s: SSE delivers same U completed rev 2 again -> MUST remain held with `unverifiedPauseCompletion: true` and 0 B!
+      currentNow = baseNow + 61_100;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runUCompletedRev2]}
+          scope={SCOPE}
+        />,
+      );
+      expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual(
+        expect.objectContaining({
+          kind: "dispatched_item",
+          observedNewRunId: "run-U-r14-sticky",
+          serverCausalFloorMs: baseNow + 50,
+          unverifiedPauseCompletion: true,
+        }),
+      );
+      expect(sentBodies).toEqual([
+        "Item A R14 sticky unverifiedPauseCompletion",
+        "Item A R14 sticky unverifiedPauseCompletion",
+      ]);
+
+      // +61.25s: failed A (+200ms) backfills alongside U -> immediately pauses `reply_failed` with 0 sends of B!
+      currentNow = baseNow + 61_250;
+      const runAFailed = makeRunStatus({
+        created_at: new Date(baseNow + 200).toISOString(),
+        failure: { code: "model_unavailable" },
+        finished_at: new Date(baseNow + 3_000).toISOString(),
+        id: "rs-r14-p1-a",
+        replied: false,
+        revision: 2,
+        run_id: "run-A-failed-r14-p1",
+        status: "aborted",
+        updated_at: new Date(baseNow + 3_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runAFailed, runUCompletedRev2]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(getLocalQueueSnapshot(SCOPE).pauseReason).toBe("reply_failed"),
+      );
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      );
+      expect(sentBodies).toEqual([
+        "Item A R14 sticky unverifiedPauseCompletion",
+        "Item A R14 sticky unverifiedPauseCompletion",
+      ]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("never flags Attempt 1 active-window run A as unverifiedPauseCompletion across a +59.9s empty gap so +61.25s completed A advances [A, A, B] cleanly (R14 P2)", async () => {
+    const baseNow = Date.parse("2026-12-24T07:05:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item A R14 R6-gap active-latched",
+      });
+      enqueueLocalQueueItem(SCOPE, {
+        body: "Item B advances after R6-gap A recovers",
+      });
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      let rejectDrop!: (error: Error) => void;
+      let aCalls = 0;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        if (composition.body === "Item A R14 R6-gap active-latched") {
+          aCalls += 1;
+          if (aCalls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectDrop = reject;
+            });
+          }
+          composition.onCommitted?.(
+            "msg-A-orig-r14-p2",
+            new Date(baseNow + 50).toISOString(),
+          );
+          return Promise.resolve();
+        }
+        composition.onCommitted?.(
+          "msg-B-r14-p2",
+          new Date(currentNow).toISOString(),
+        );
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A; +200ms: A observed active in Attempt 1 active send window (`priorAttempt.observedRuns`)!
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual(["Item A R14 R6-gap active-latched"]),
+      );
+
+      currentNow = baseNow + 200;
+      const runACreatedIso = new Date(baseNow + 200).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              id: "rs-r14-p2-a",
+              replied: false,
+              run_id: "run-A-r14-p2-latched",
+              status: "active",
+              updated_at: runACreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // +1s: HTTP response drops -> paused.
+      currentNow = baseNow + 1_000;
+      await act(async () => {
+        rejectDrop(new Error("response socket dropped"));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      // +9s: A completes during pause -> recorded in `pauseObservedRuns`.
+      currentNow = baseNow + 9_000;
+      const runACompleted = makeRunStatus({
+        created_at: runACreatedIso,
+        finished_at: new Date(baseNow + 9_000).toISOString(),
+        id: "rs-r14-p2-a",
+        replied: true,
+        revision: 2,
+        run_id: "run-A-r14-p2-latched",
+        status: "completed",
+        updated_at: new Date(baseNow + 9_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runACompleted]}
+          scope={SCOPE}
+        />,
+      );
+
+      // +59.9s: transient empty feed before +60s Resume retry!
+      currentNow = baseNow + 59_900;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // +60.0s: same-key Resume retry receives original +50ms receipt on empty feed ->
+      // A was in `priorAttempt.observedRuns`, so `unverifiedPauseCompletion` MUST be false/omitted!
+      currentNow = baseNow + 60_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A R14 R6-gap active-latched",
+          "Item A R14 R6-gap active-latched",
+        ]),
+      );
+      const trackedAfterCommit =
+        getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn;
+      expect(trackedAfterCommit).toEqual(
+        expect.objectContaining({
+          kind: "dispatched_item",
+          observedNewRunId: "run-A-r14-p2-latched",
+          serverCausalFloorMs: baseNow + 50,
+        }),
+      );
+      expect(
+        trackedAfterCommit?.kind === "dispatched_item" &&
+          Boolean(trackedAfterCommit.unverifiedPauseCompletion),
+      ).toBe(false);
+
+      // +61.25s: feed restores completed A -> advances cleanly to [A, A, B] without deadlocking!
+      currentNow = baseNow + 61_250;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[runACompleted]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A R14 R6-gap active-latched",
+          "Item A R14 R6-gap active-latched",
+          "Item B advances after R6-gap A recovers",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
