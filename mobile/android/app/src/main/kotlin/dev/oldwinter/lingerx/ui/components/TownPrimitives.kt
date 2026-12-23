@@ -207,6 +207,25 @@ private val BottomTabs = rootDestinations.map { tab ->
 }
 
 @Composable
+private fun NavigationIcon(spec: BottomTabSpec, tint: Color, needsYouCount: Int, waitingBots: Int, unreadRooms: Int) {
+    val badge = when (spec.tab) {
+        RootTab.FEED -> needsYouCount
+        RootTab.BOTS -> waitingBots
+        RootTab.ACTIVITY -> unreadRooms
+        else -> 0
+    }
+    Box(Modifier.heightIn(min = 28.dp), contentAlignment = Alignment.Center) {
+        TownIcon(spec.iconRes, null, 23.dp, tint)
+        if (badge > 0) {
+            Text(badge.toString(), fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp)
+                    .background(Color(0xFFCF2934), CircleShape).padding(horizontal = 4.dp, vertical = 1.dp))
+        }
+    }
+}
+
+@Composable
 fun TownBottomBar(
     activeTab: RootTab,
     unreadRooms: Int,
@@ -223,12 +242,6 @@ fun TownBottomBar(
             BottomTabs.forEach { spec ->
                 val selected = spec.tab == activeTab.navigationTab
                 val tint = if (selected) colors.ink else colors.inkSubtle
-                val badge = when (spec.tab) {
-                    RootTab.FEED -> needsYouCount
-                    RootTab.BOTS -> waitingBots
-                    RootTab.ACTIVITY -> unreadRooms
-                    else -> 0
-                }
                 Column(
                     Modifier.weight(1f).heightIn(min = 59.dp).semantics { this.selected = selected }
                         .clickable(role = Role.Tab) {
@@ -238,15 +251,7 @@ fun TownBottomBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Box(Modifier.heightIn(min = 28.dp), contentAlignment = Alignment.Center) {
-                        TownIcon(spec.iconRes, null, 23.dp, tint)
-                        if (badge > 0) {
-                            Text(badge.toString(), fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp)
-                                    .background(Color(0xFFCF2934), CircleShape).padding(horizontal = 4.dp, vertical = 1.dp))
-                        }
-                    }
+                    NavigationIcon(spec, tint, needsYouCount, waitingBots, unreadRooms)
                     Text(stringResource(spec.labelRes), fontSize = 11.sp, lineHeight = 14.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -265,8 +270,9 @@ fun TownBottomBar(
 @Composable
 fun TownNavigationRail(
     activeTab: RootTab,
-    unreadRooms: Long,
+    unreadRooms: Int,
     needsYouCount: Int,
+    waitingBots: Int,
     online: Boolean,
     isDemo: Boolean,
     onSelect: (RootTab) -> Unit,
@@ -356,18 +362,12 @@ fun TownNavigationRail(
                         animationSpec = tween(durationMillis = 140),
                         label = "rail_tab_bg_${spec.tab.name}",
                     )
-                    val showDotPip = when (spec.tab) {
-                        RootTab.ACTIVITY -> unreadRooms > 0L
-                        RootTab.FEED -> needsYouCount > 0
-                        else -> false
-                    }
-                    val pipColor = colors.dangerDot
-                    val cutout = if (selected) tileBg else colors.sidebar
                     val tileShape = RoundedCornerShape(9.dp)
 
                     Column(
                         modifier = Modifier
                             .width(54.dp)
+                            .semantics { this.selected = selected }
                             .heightIn(min = 50.dp)
                             .clip(tileShape)
                             .background(tileBg)
@@ -393,27 +393,7 @@ fun TownNavigationRail(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            TownIcon(
-                                resId = spec.iconRes,
-                                contentDescription = stringResource(spec.labelRes),
-                                size = 20.dp,
-                                tint = contentColor,
-                            )
-                            if (showDotPip) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 5.dp, y = (-2).dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(cutout)
-                                        .padding(1.2.dp)
-                                        .clip(CircleShape)
-                                        .background(pipColor),
-                                )
-                            }
-                        }
+                        NavigationIcon(spec, contentColor, needsYouCount, waitingBots, unreadRooms)
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = stringResource(spec.labelRes),

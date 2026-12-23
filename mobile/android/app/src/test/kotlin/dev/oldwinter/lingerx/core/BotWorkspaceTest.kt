@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -129,5 +130,89 @@ class BotWorkspaceTest {
         assertEquals("New", index.byId["fresh"]?.name)
         assertNull(index.byId["other"])
         assertTrue(index.byId.getValue("fresh").rooms.isEmpty())
+    }
+
+    @Test fun lateHydrationWinsAcrossBootPairingAndOverlappingAccountChanges() {
+        val targetHost = host.copy(id = "host-b", accountId = "B")
+        val target = core.copy(activeHost = targetHost,
+            identity = CurrentIdentityDto(listOf(owner.copy(id = "actor-b")), AccountRefDto("B")))
+        val old = state.copy(route = AppRoute.RoomChat(dm.id), activeRoomDetail = RoomDetailScopeDto(dm.id, draft = "A"))
+        val starting = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1,
+            data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(target.copy(identity = null, phase = "connecting")))),
+            old.identityKey())
+        // Both requests captured the old key before the connecting response committed.
+        val hydrated = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 2, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement(target),
+            "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(dm))),
+            "room:dm" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(dm.id, dm, draft = "B")),
+            "room:group" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(group.id, group, draft = "private")),
+        )), old.identityKey())
+        val connecting = requireNotNull(starting.merge(old))
+        assertTrue(connecting.roomsScope.rooms.isEmpty())
+        assertNull(connecting.activeRoomDetail)
+        val ready = requireNotNull(hydrated.merge(connecting))
+        assertEquals(2L, ready.lastRev)
+        assertEquals(target, ready.core)
+        assertEquals(listOf(bot.id), ready.botWorkspace().bots.map { it.id })
+        assertEquals(listOf("B"), hydrated.details(ready).values.map { it.draft })
+        assertNull(starting.merge(ready))
+        assertNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3,
+            data = mapOf("rooms" to CoreBridgeJson.encodeToJsonElement(old.roomsScope))), old.identityKey()).merge(ready))
+        val cold = LingerUiState().copy(nativeCoreActive = true)
+        assertEquals(target, hydrated.merge(cold)?.core)
+        assertEquals(ready.roomsScope, hydrated.merge(ready)?.roomsScope)
+    }
+
+    @Test fun malformedCoreAndOtherTenantsCannotRepopulateChatOrDrafts() {
+        val current = state.copy(route = AppRoute.RoomChat(dm.id))
+        val broken = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement("broken"),
+        )), state.identityKey())
+        assertNull(broken.merge(current))
+        val foreign = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "room:dm" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(dm.id,
+                dm.copy(tenantId = "other"), draft = "private")),
+        )), state.identityKey())
+        assertTrue(foreign.details(current).isEmpty())
+        assertNull(foreign.merge(current)?.activeRoomDetail)
+    }
+
+    @Test fun twoRequestsFromOneBotHaveTwoTargetsAndOneBotBadge() {
+        listOf(dm, group).forEach { room ->
+            val next = pending.copy(roomId = room.id, messageId = "second", card = pending.card.copy(decisionId = "d2"))
+            val both = listOf(pending, next)
+            val scoped = state.copy(roomsScope = state.roomsScope.copy(pendingDecisions = both),
+                liveScope = state.liveScope.copy(pendingDecisions = both.reversed()))
+            val index = scoped.botWorkspace()
+            assertEquals(2, index.needsYou)
+            assertEquals(1, index.waitingBots)
+            assertEquals(1, index.unread)
+            assertEquals(setOf(pending.source(), next.source()), index.byId.getValue(bot.id).requests.map { it.source() }.toSet())
+            index.requests.forEach {
+                assertNull(it.source().unavailableReason(scoped))
+                assertEquals(bot.id, index.botFor(it.roomId, it.messageId)?.id)
+            }
+            val read = scoped.copy(roomsScope = scoped.roomsScope.copy(rooms = listOf(dm, group.copy(unreadMessageCount = 0))))
+            assertEquals(0, read.botWorkspace().unread)
+            assertEquals(2, read.botWorkspace().needsYou)
+            assertEquals(1, read.botWorkspace().waitingBots)
+        }
+    }
+
+    @Test fun deviceDisclosureRequiresExplicitChooserAndNeverIncludesDemoOrLock() {
+        val same = host.copy(id = "another")
+        val different = host.copy(id = "separate", accountId = "new")
+        val saved = state.copy(settingsScope = SettingsScopeDto(hosts = listOf(host, same, different, same)))
+        assertEquals(listOf(same), saved.switchableHosts())
+        assertEquals(listOf(same, different), saved.switchableHosts(includeOtherAccounts = true))
+        assertTrue(saved.copy(core = core.copy(demoMode = true)).switchableHosts(true).isEmpty())
+        assertTrue(saved.copy(core = core.copy(biometricLocked = true)).switchableHosts(true).isEmpty())
+    }
+
+    @Test fun latestRunComparesInstantsInsteadOfFormattedTimestamps() {
+        val first = RoomRunStatusDto(runId = "1", updatedAt = "2026-12-23T10:00:00Z")
+        val second = first.copy(runId = "2", updatedAt = "2026-12-23T10:00:00.500Z")
+        val active = first.copy(status = RunStatus.ACTIVE, updatedAt = "2026-12-23T11:00:00Z")
+        assertEquals(second, listOf(first, second, active, first.copy(updatedAt = "bad")).latestFinishedRun())
     }
 }

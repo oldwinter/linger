@@ -83,4 +83,7 @@
     <string name="bot_open">待开始</string>
     <string name="bot_settings_hint">当前连接无法获取此 Bot 的配置。</string>
     <string name="bot_no_progress">没有进行中的会话</string>
+    <string name="bot_leave_demo">退出离线演示</string>
+    <string name="bot_leave_demo_hint">返回连接页。已保存的设备和草稿将保留在这台手机上。</string>
+    <string name="bot_other_accounts">其他已保存的设备</string>
 </resources>

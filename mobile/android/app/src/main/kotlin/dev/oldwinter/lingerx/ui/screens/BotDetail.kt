@@ -35,10 +35,16 @@ internal fun BotDetail(
     var settings by rememberSaveable(bot.id) { mutableStateOf(false) }
     val segmentState = rememberSaveable(bot.id) { mutableIntStateOf(0) }
     fun back() { if (settings) settings = false else onClose() }
+    // A same-room navigation keeps the chat composition alive. Close its
+    // overlay explicitly, while a profile opened from a list stays on its stack.
+    fun leaveChatOverlay() { if (state.route is AppRoute.RoomChat) onClose() }
     Dialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        BotDetailContent(bot, state, vm, ops, opsUi, segmentState, settings, { settings = it }, ::back)
+        BotDetailContent(bot, state, vm, ops, opsUi, segmentState, settings, { settings = it }, ::back, ::leaveChatOverlay)
         if (state.core.demoMode || state.core.isConnected && state.core.online) {
-            AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
+            AgentSheets(opsUi, ops) { id, name ->
+                leaveChatOverlay()
+                vm.openDirectRoomWithAgent(id, name)
+            }
         }
     }
 }
@@ -47,7 +53,7 @@ internal fun BotDetail(
 private fun BotDetailContent(
     bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel,
     ops: OpsController, opsUi: OpsUiState, segmentState: MutableIntState, settings: Boolean,
-    setSettings: (Boolean) -> Unit, back: () -> Unit,
+    setSettings: (Boolean) -> Unit, back: () -> Unit, leaveChatOverlay: () -> Unit,
 ) {
     val colors = TownTheme.colors
     var segment by segmentState
@@ -108,22 +114,25 @@ private fun BotDetailContent(
         } else {
             BotSegments(listOf(R.string.bot_tasks, R.string.bot_messages, R.string.bot_files), segment) { segment = it }
             when (segment) {
-                0 -> BotTasks(bot, state, vm, work, workUi, routines, online)
-                1 -> BotChats(bot, state, vm)
-                else -> BotFiles(bot, state, vm, helper)
+                0 -> BotTasks(bot, state, vm, work, workUi, routines, online, leaveChatOverlay)
+                1 -> BotChats(bot, state, vm, leaveChatOverlay)
+                else -> BotFiles(bot, state, vm, helper, leaveChatOverlay)
             }
         }
     }
 }
 
 @Composable
-private fun BotChats(bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel) {
+private fun BotChats(
+    bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel, leaveChatOverlay: () -> Unit,
+) {
     var creating by remember { mutableStateOf(false) }
     val index = LocalBotWorkspace.current
     LazyColumn {
         item {
             BotRow(stringResource(R.string.bot_direct, bot.name), leading = { BotFace(bot.id, 40.dp, false) },
                 trailing = { TownIcon(R.drawable.ic_town_rooms, null, tint = TownTheme.colors.info) }) {
+                leaveChatOverlay()
                 vm.openDirectRoomWithAgent(bot.id, bot.name)
             }
             BotRow(stringResource(R.string.bot_new_session), leading = { TownIcon(R.drawable.ic_town_plus, null) }) {
@@ -136,7 +145,10 @@ private fun BotChats(bot: BotProfile, state: LingerUiState, vm: LingerAppViewMod
                 bot.requests.any { it.roomId == room.id } -> R.string.bot_waiting
                 room.id in index.working -> R.string.bot_working
                 else -> R.string.bot_other
-            }) { vm.openRoom(room.id, botId = bot.id) }
+            }) {
+                leaveChatOverlay()
+                vm.openRoom(room.id, botId = bot.id)
+            }
         }
     }
     if (creating) CreateRoomSheet({ creating = false }) { name, description ->
@@ -146,7 +158,9 @@ private fun BotChats(bot: BotProfile, state: LingerUiState, vm: LingerAppViewMod
 }
 
 @Composable
-private fun BotFiles(bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel, helper: HelperDto?) {
+private fun BotFiles(
+    bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel, helper: HelperDto?, leaveChatOverlay: () -> Unit,
+) {
     val documents = helper?.sources.orEmpty().filter { it.documentId.isNotBlank() }
     val messages = vm.loadedBotFiles(bot, state)
     LazyColumn {
@@ -160,6 +174,7 @@ private fun BotFiles(bot: BotProfile, state: LingerUiState, vm: LingerAppViewMod
             message.attachments.forEach { file ->
                 BotRow(file.filename.ifBlank { stringResource(R.string.bot_file) }, time = message.createdAt,
                     leading = { TownIcon(R.drawable.ic_town_folder, null) }) {
+                    leaveChatOverlay()
                     vm.openSource(MessageSource(message.roomId, message.id, bot.actor.tenantId), state)
                 }
             }
@@ -170,7 +185,7 @@ private fun BotFiles(bot: BotProfile, state: LingerUiState, vm: LingerAppViewMod
 @Composable
 private fun BotTasks(
     bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel, work: WorkController,
-    ui: WorkUiState, routines: List<RoutineRecordDto>, online: Boolean,
+    ui: WorkUiState, routines: List<RoutineRecordDto>, online: Boolean, leaveChatOverlay: () -> Unit,
 ) {
     val colors = TownTheme.colors
     val issues = ui.issues.filter { item ->
@@ -193,7 +208,7 @@ private fun BotTasks(
             item { BotSection(stringResource(R.string.bot_waiting), bot.requests.size, R.string.bot_waiting !in collapsed) {
                 toggle(R.string.bot_waiting)
             } }
-            if (R.string.bot_waiting !in collapsed) items(bot.requests) { RequestRow(it, state, vm) }
+            if (R.string.bot_waiting !in collapsed) items(bot.requests) { RequestRow(it, state, vm, leaveChatOverlay) }
         }
         if (issues.isEmpty() && bot.requests.isEmpty() && !ui.issuesLoading) item { BotEmpty(R.string.bot_no_task) }
         listOf(R.string.bot_waiting_approval, R.string.bot_working, R.string.bot_open, R.string.bot_done).forEach { id ->
@@ -238,12 +253,12 @@ private fun BotTasks(
     val detail = ui.detail
     if (detail != null && detail.item?.id == ui.selectedIssueId && issues.any { it.id == ui.selectedIssueId }) {
         WorkIssueDetailSheet(
-            onSource = { vm.openSource(it, state) }, detail = detail, loading = ui.detailLoading,
+            onSource = { leaveChatOverlay(); vm.openSource(it, state) }, detail = detail, loading = ui.detailLoading,
             actionBusy = ui.detailActionBusy, commentBusy = ui.commentBusy, error = ui.detailError,
             pendingArchiveUndo = ui.pendingArchiveUndo, currentActorId = state.core.currentActorId(),
             availableActors = state.libraryScope.actors.filter { it.tenantId == bot.actor.tenantId },
             actorAvatars = LocalBotWorkspace.current.avatars, controller = work, onDismiss = work::closeIssueDetail,
-            onOpenRoom = { work.closeIssueDetail(); vm.openRoom(it, botId = bot.id) },
+            onOpenRoom = { work.closeIssueDetail(); leaveChatOverlay(); vm.openRoom(it, botId = bot.id) },
         )
     }
 }
@@ -293,7 +308,7 @@ private fun BotSettings(
                 if (agent != null) SettingsLine(R.string.bot_instructions,
                     stringResource(if (agent.instructions.isBlank()) R.string.bot_not_set else R.string.bot_configured), edit)
                 if (helper != null) {
-                    TownHairline(startInset = 15.dp)
+                    if (agent != null) TownHairline(startInset = 15.dp)
                     SettingsLine(R.string.bot_memory, helper.confirmedLessons.size.toString()) { vm.openHelperDetail(helper.id) }
                 }
             }

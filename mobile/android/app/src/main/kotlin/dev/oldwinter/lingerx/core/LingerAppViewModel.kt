@@ -99,7 +99,25 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val localMessages = ConcurrentHashMap<String, List<MessageDto>>()
     private val localDemoRooms = ConcurrentHashMap<String, RoomListItemDto>()
-    private val roomDetailsCache = ConcurrentHashMap<String, RoomDetailScopeDto>()
+    private class RoomCache(val owner: WorkIdentityScopeKey) {
+        val rooms = ConcurrentHashMap<String, RoomDetailScopeDto>()
+    }
+
+    private val cacheLock = Any()
+    private var cache = RoomCache(_uiState.value.identityKey())
+
+    // Rotating the map also isolates a reader holding a reference to the old
+    // cache. The native bridge activation flag does not identify a different user.
+    private fun cacheFor(state: LingerUiState): ConcurrentHashMap<String, RoomDetailScopeDto> = synchronized(cacheLock) {
+        val owner = WorkIdentityScopeKey.from(true, state.core)
+        if (owner != cache.owner) {
+            if (owner != WorkIdentityScopeKey.from(true, _uiState.value.core)) return@synchronized ConcurrentHashMap()
+            cache = RoomCache(owner)
+        }
+        cache.rooms
+    }
+
+    private val roomDetailsCache get() = cacheFor(_uiState.value)
     private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
     private val previousWorkStatuses = ConcurrentHashMap<String, String>()
 
@@ -224,6 +242,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
+        val roomDetailsCache = synchronized(cacheLock) {
+            RoomCache(WorkIdentityScopeKey.from(true, seed.core)).also { cache = it }.rooms
+        }
         localMessages.clear()
         localMessages.putAll(msgsByRoom)
         roomDetailsCache.clear()
@@ -247,7 +268,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun loadedBotFiles(bot: BotProfile, origin: LingerUiState): List<MessageDto> {
         if (origin.identityKey() != _uiState.value.identityKey() || origin.core.biometricLocked) return emptyList()
         return bot.rooms.flatMap { room ->
-            roomDetailsCache[room.id]?.messages.orEmpty().filter {
+            cacheFor(origin)[room.id]?.messages.orEmpty().filter {
                 it.roomId == room.id && (it.tenantId.isBlank() || it.tenantId == room.tenantId) &&
                     it.author.kind == "agent" && it.author.id == bot.id && it.attachments.isNotEmpty()
             }
@@ -263,7 +284,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val summary = state.roomsScope.rooms.firstOrNull { it.id == roomId }
             ?: localDemoRooms[roomId]
         val mergedAvatars = state.libraryScope.actorAvatars + state.roomsScope.actorAvatars
-        val cached = roomDetailsCache[roomId]
+        val cached = cacheFor(state)[roomId]
         if (cached != null) {
             return cached.copy(
                 room = summary ?: cached.room,
@@ -467,155 +488,35 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // Snapshot revisions can be shared by several updates while Go coalesces
+    // events. Serialize the local JNI read and commit, including equal revisions.
+    private val snapshotLock = Any()
+
     internal fun refreshScopes(scopes: List<String>) {
-        val identity = _uiState.value.identityKey()
-        val resp = CoreBridge.snapshot(scopes = scopes)
-        if (!resp.ok || resp.unchanged) return
+        synchronized(snapshotLock) {
+            val requested = _uiState.value.identityKey()
+            val resp = CoreBridge.snapshot(scopes = if ("core" in scopes) scopes else scopes + "core")
+            val snapshot = WorkspaceSnapshot(resp, requested, localDemoRooms, demoUnreadOverrides)
+            while (true) {
+                val prev = _uiState.value
+                val next = snapshot.merge(prev) ?: return
+                if (!_uiState.compareAndSet(prev, next)) continue
 
-        val decodedRoomDetails = mutableMapOf<String, RoomDetailScopeDto>()
-        resp.data.forEach { (key, el) ->
-            if (key.startsWith("room:")) {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomDetailScopeDto>(el) }
-                    .onSuccess { detail ->
-                        val resolvedId = detail.roomId.ifBlank { key.removePrefix("room:") }
-                        if (resolvedId.isNotBlank() && !isLocalDemoRoom(resolvedId)) {
-                            val normalized = detail.copy(roomId = resolvedId)
-                            decodedRoomDetails[resolvedId] = normalized
-                        }
-                    }
-            }
-        }
-
-        _uiState.update { prev ->
-            // Concurrent snapshot.changed fan-outs can complete out of order; a
-            // stale revision must never overwrite a newer one (#620 item 4).
-            if (resp.rev < prev.lastRev || prev.identityKey() != identity) return@update prev
-            var next = prev.copy(lastRev = resp.rev)
-            resp.data["core"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(el) }
-                    .onSuccess { core ->
-                        if (prev.core.demoMode && !core.demoMode) {
-                            clearDemoRuntimeCaches()
-                        }
-                        val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
-                        val resolvedBanner = resolveBannerErrorOnCoreSnapshot(
-                            previousBannerError = prev.bannerError,
-                            previousCoreError = prev.lastCoreTransientError,
-                            incomingCoreError = sanitizedCoreErr,
-                        )
-                        val relayTransition = resolveRelayApprovalTransition(
-                            isOnConnectRoute = prev.route is AppRoute.Connect,
-                            wasAwaitingRelayApproval = prev.awaitingRelayApproval,
-                            previousRelayPendingCode = prev.core.relayPendingCode,
-                            incomingRelayPendingCode = core.relayPendingCode,
-                            incomingPhase = core.phase,
-                            incomingDemoMode = core.demoMode,
-                        )
-                        val relayJustApproved = relayTransition.shouldEnterWorkspace
-                        next = next.withWorkspaceCore(core)
-                        if (prev.identityKey() != next.identityKey()) roomDetailsCache.clear()
-                        next = next.copy(
-                            lastCoreTransientError = sanitizedCoreErr,
-                            awaitingRelayApproval = relayTransition.awaitingRelayApproval,
-                            bannerError = if (relayJustApproved) null else resolvedBanner,
-                            route = if (relayJustApproved) AppRoute.Main(RootTab.FEED) else next.route,
-                            connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
-                        )
-                    }
-            }
-            roomDetailsCache.putAll(decodedRoomDetails)
-            resp.data["discovered"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
-                    .onSuccess { list -> next = next.copy(discovered = list) }
-            }
-            resp.data["library"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
-                    .onSuccess { scope ->
-                        next = next.copy(libraryScope = scope)
-                        if (scope.documents.isNotEmpty()) {
-                            next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
-                        } else if (!next.core.demoMode) {
-                            next = next.copy(libraryDocs = emptyList())
-                        }
-                    }
-            }
-            resp.data["rooms"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<RoomsScopeDto>(el) }
-                    .onSuccess { scope ->
-                        val mergedRooms = if (next.core.demoMode) {
-                            val extras = localDemoRooms.values.filter { local ->
-                                scope.rooms.none { it.id == local.id }
-                            }
-                            (extras + scope.rooms).map { rm ->
-                                val overrideUnread = demoUnreadOverrides[rm.id]
-                                if (overrideUnread != null) {
-                                    rm.copy(
-                                        unreadMessageCount = overrideUnread,
-                                        readThroughRoomSeq = (rm.latestRoomSeq - overrideUnread).coerceAtLeast(0L),
-                                    )
-                                } else {
-                                    rm
-                                }
-                            }
-                        } else {
-                            scope.rooms
-                        }
-                        val mergedScope = scope.copy(
-                            rooms = mergedRooms,
-                            actorAvatars = next.libraryScope.actorAvatars + scope.actorAvatars,
-                        )
-                        val totalUnread = mergedRooms.sumOf { it.unreadMessageCount }
-                        next = next.copy(
-                            roomsScope = mergedScope,
-                            core = if (next.core.demoMode && demoUnreadOverrides.isNotEmpty()) {
-                                next.core.copy(unreadRoomTotal = totalUnread)
-                            } else {
-                                next.core
-                            },
-                        )
-                        mergedRooms.forEach { rm ->
-                            roomDetailsCache[rm.id]?.let { existing ->
-                                roomDetailsCache[rm.id] = existing.copy(
-                                    room = rm,
-                                    actorAvatars = mergedScope.actorAvatars + existing.actorAvatars,
-                                )
-                            }
-                        }
-                    }
-            }
-            resp.data["live"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
-                    .onSuccess { scope -> next = next.copy(liveScope = scope) }
-            }
-            resp.data["work"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
-                    .onSuccess { scope ->
-                        val actorNames = buildMap {
-                            next.libraryScope.actors.forEach { put(it.id, it.displayName) }
-                            next.libraryScope.agents.forEach { put(it.actor.id, it.actor.displayName) }
-                        }
-                        if (!scope.isEmpty) {
-                            next = next.copy(workItems = scope.toUiWorkItems(actorNames))
-                        } else if (!next.core.demoMode) {
-                            next = next.copy(workItems = emptyList())
-                        }
-                    }
-            }
-            resp.data["settings"]?.let { el ->
-                runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
-                    .onSuccess { scope -> next = next.copy(settingsScope = scope) }
-            }
-            applyHelpersSnapshotElement(resp.data["helpers"])
-            val openRoomId = (next.route as? AppRoute.RoomChat)?.roomId
-            if (openRoomId != null) {
-                decodedRoomDetails[openRoomId]?.let { detail ->
-                    val mergedAvatars = next.roomsScope.actorAvatars + detail.actorAvatars
-                    val updated = detail.copy(actorAvatars = mergedAvatars)
-                    roomDetailsCache[openRoomId] = updated
-                    next = next.copy(activeRoomDetail = updated)
+                if (prev.core.demoMode && !next.core.demoMode) clearDemoRuntimeCaches()
+                if (prev.identityKey() != next.identityKey()) {
+                    helpers.resetForHostSwitch()
+                    toolReturn = null
                 }
+                val cache = cacheFor(next)
+                cache.putAll(snapshot.details(next))
+                if ("rooms" in resp.data) next.roomsScope.rooms.forEach { room ->
+                    cache.computeIfPresent(room.id) { _, existing ->
+                        existing.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + existing.actorAvatars)
+                    }
+                }
+                applyHelpersSnapshotElement(resp.data["helpers"])
+                break
             }
-            next
         }
         deepLinks.flushPendingIfReady()
     }
@@ -703,10 +604,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         return@launch
                     }
                     val loaded = detail.copy(room = room, actorAvatars = origin.roomsScope.actorAvatars + detail.actorAvatars)
-                    roomDetailsCache[roomId] = loaded
+                    cacheFor(origin)[roomId] = loaded
                     val chat = AppRoute.RoomChat(roomId, focusMessageId = target.messageId,
                         sourceTab = tab, focusRequest = token)
-                    _uiState.update { it.copy(route = chat, activeRoomDetail = loaded) }
+                    _uiState.update { if (it.identityKey() == identity && it.route === origin.route)
+                        it.copy(route = chat, activeRoomDetail = loaded) else it }
+                    if (_uiState.value.route !== chat) return@launch
                     if (fromCore) chatActions.loadPins(roomId)
                     if (room.unreadMessageCount > 0) markRoomRead(roomId)
                     return@launch
@@ -740,7 +643,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val seededDetail = buildCachedOrFallbackDetail(roomId, state)
-        roomDetailsCache[roomId] = seededDetail
+        cacheFor(state)[roomId] = seededDetail
         demoUnreadOverrides.remove(roomId)
 
         val targetRoute = AppRoute.RoomChat(
@@ -754,17 +657,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         if (!state.nativeCoreActive || isLocalDemoRoom(roomId)) {
             _uiState.update {
+                if (it.identityKey() != state.identityKey()) return@update it
                 it.copy(
                     route = targetRoute,
                     activeRoomDetail = seededDetail,
                     minimizedVoice = preservedMinimized,
                 )
             }
-            markRoomRead(roomId)
+            if (_uiState.value.route === targetRoute) markRoomRead(roomId)
             return
         }
 
         _uiState.update {
+            if (it.identityKey() != state.identityKey()) return@update it
             it.copy(
                 route = targetRoute,
                 activeRoomDetail = seededDetail,
@@ -2109,14 +2014,39 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // Leaving the offline demo must not disconnect a saved host or erase
+    // encrypted drafts belonging to real accounts.
+    internal fun leaveDemo(origin: LingerUiState) {
+        if (!origin.core.demoMode || !sameOrigin(origin)) return
+        if (!origin.nativeCoreActive) {
+            clearPerHostCaches()
+            resetToConnect()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!sameOrigin(origin)) return@launch
+            if (!CoreBridge.dispatch("demo.disable").ok) {
+                showToast(appString(R.string.settings_action_failed), isError = true)
+                return@launch
+            }
+            clearPerHostCaches()
+            refreshScopes(listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings"))
+            _uiState.update { current ->
+                if (current.route !== origin.route || current.core.demoMode) current
+                else current.copy(route = AppRoute.Connect, connectReturnRoute = null)
+            }
+        }
+    }
+
     fun disconnectHost() {
+        val origin = _uiState.value
+        if (origin.core.demoMode) return leaveDemo(origin)
         clearPerHostCaches(clearPersistedDrafts = true)
         if (!_uiState.value.nativeCoreActive) {
             resetToConnect()
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            CoreBridge.dispatch("demo.disable")
             CoreBridge.dispatch("host.disconnect")
             resetToConnect()
             refreshScopes(

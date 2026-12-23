@@ -58,7 +58,9 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
         }
     } else {
         pages.SaveableStateProvider("list") {
-            Column(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush).statusBarsPadding().imePadding()) {
+            Column(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush).statusBarsPadding()
+                .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
+                .imePadding()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     val title = when (tab) {
@@ -90,7 +92,7 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
                 if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     14, requestOrange, lines = 3)
                 when (tab) {
-                    RootTab.FEED -> BotFeed(state, vm, { selected = it.id }, { create = true }, { devices = true })
+                    RootTab.FEED -> BotFeed(state, vm, !create && !devices, { selected = it.id }, { create = true }, { devices = true })
                     RootTab.BOTS -> BotDirectory(state, vm) { selected = it.id }
                     RootTab.SESSIONS -> SessionList(state, vm) { create = true }
                     RootTab.ACTIVITY -> ActivityList(state, vm)
@@ -109,7 +111,7 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
 
 @Composable
 private fun ColumnScope.BotFeed(
-    state: LingerUiState, vm: LingerAppViewModel, showBot: (BotProfile) -> Unit,
+    state: LingerUiState, vm: LingerAppViewModel, canPrompt: Boolean, showBot: (BotProfile) -> Unit,
     create: () -> Unit, devices: () -> Unit,
 ) {
     val index = LocalBotWorkspace.current
@@ -118,8 +120,10 @@ private fun ColumnScope.BotFeed(
     var showRequests by rememberSaveable { mutableStateOf(false) }
     var showRuns by rememberSaveable { mutableStateOf(false) }
     var disconnected by rememberSaveable { mutableStateOf(false) }
-    val others = state.otherHosts()
-    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
+    val others = state.switchableHosts()
+    val list = rememberLazyListState()
+    ModeInvitation(canPrompt && !list.isScrollInProgress)
+    LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
         item("avatars") {
             if (index.bots.isEmpty()) BotEmpty(R.string.bot_no_bots)
             else LazyRow(contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)) {
@@ -197,24 +201,38 @@ private fun ColumnScope.BotFeed(
     }
 }
 
-private fun LingerUiState.otherHosts() = settingsScope.hosts.filter {
-    it.id.isNotBlank() && it.id != core.activeHost?.id &&
-        (it.accountId.isNullOrBlank() || it.accountId == identityKey().accountId)
-}.distinctBy { it.id }
-
 @Composable
 private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
     var target by remember { mutableStateOf<HostProfileDto?>(null) }
     val host = target
-    if (host == null) {
+    var leavingDemo by remember { mutableStateOf(false) }
+    var showOtherAccounts by remember { mutableStateOf(false) }
+    val saved = state.switchableHosts(includeOtherAccounts = true)
+    val own = state.switchableHosts()
+    if (leavingDemo) {
+        TownConfirmSheet(stringResource(R.string.bot_leave_demo), stringResource(R.string.bot_leave_demo_hint),
+            stringResource(R.string.bot_confirm), { leavingDemo = false }, {
+                close()
+                vm.leaveDemo(state)
+            })
+    } else if (host == null) {
         TownModalSheet(close, title = stringResource(R.string.bot_devices), scrollable = true) {
             state.core.activeHost?.let {
                 BotRow(it.name, stringResource(R.string.bot_all_devices),
                     trailing = { TownIcon(R.drawable.ic_town_check, null) })
             }
-            state.otherHosts().forEach { other ->
+            if (saved.size > own.size) {
+                BotSection(stringResource(R.string.bot_other_accounts), saved.size - own.size, showOtherAccounts) {
+                    showOtherAccounts = !showOtherAccounts
+                }
+                if (showOtherAccounts) (saved - own.toSet()).forEach { other ->
+                    BotRow(other.name, stringResource(R.string.bot_other_accounts)) { target = other }
+                }
+            }
+            own.forEach { other ->
                 BotRow(other.name, stringResource(R.string.bot_disconnected)) { target = other }
             }
+            if (state.core.demoMode) BotRow(stringResource(R.string.bot_leave_demo), click = { leavingDemo = true })
             BotRow(stringResource(R.string.bot_pair), leading = { TownIcon(R.drawable.ic_town_plus, null) }) {
                 close()
                 vm.openConnect(state.route)
@@ -224,7 +242,10 @@ private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: (
         TownConfirmSheet(stringResource(R.string.bot_switch, host.name), stringResource(R.string.bot_switch_body),
             stringResource(R.string.bot_confirm), { target = null }, {
                 close()
-                if (host in state.otherHosts() && state.identityKey() == vm.uiState.value.identityKey()) vm.settings.switchHost(host)
+                val current = vm.uiState.value
+                if (state.identityKey() == current.identityKey() &&
+                    host in current.switchableHosts(includeOtherAccounts = true)
+                ) vm.settings.switchHost(host)
             })
     }
 }

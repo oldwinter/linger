@@ -162,6 +162,12 @@ class TownAdaptiveTest {
 
     @Test
     fun foldableShellKindAndRailTab_routeAllDestinationsConsistently() {
+        listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.PREFERENCES).forEach {
+            assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(AppRoute.Main(it), true))
+            assertEquals(it, resolveNavigationRailTab(AppRoute.Main(it), RootTab.MORE))
+        }
+        assertEquals(RootTab.FEED,
+            resolveNavigationRailTab(AppRoute.TerminalDetail("term", returnTab = RootTab.FEED), RootTab.MORE))
         assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Connect, true))
         assertEquals(FoldableShellKind.IMMERSIVE, resolveFoldableShellKind(AppRoute.Voice("r1", "Room", "a1"), true))
         assertEquals(FoldableShellKind.ROOMS_TWO_PANE, resolveFoldableShellKind(AppRoute.Main(RootTab.ROOMS), true))

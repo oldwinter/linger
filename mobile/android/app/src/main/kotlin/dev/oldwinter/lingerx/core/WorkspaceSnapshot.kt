@@ -1,0 +1,146 @@
+package dev.oldwinter.lingerx.core
+
+import kotlinx.serialization.json.decodeFromJsonElement
+
+// A single Go snapshot is authoritative for all the scopes it contains. A
+// response without core may only augment the identity it was requested for.
+internal class WorkspaceSnapshot(
+    private val resp: SnapshotResponseDto,
+    private val requested: WorkIdentityScopeKey,
+    private val localDemoRooms: Map<String, RoomListItemDto> = emptyMap(),
+    private val demoUnreadOverrides: Map<String, Long> = emptyMap(),
+) {
+    private val incoming = resp.data["core"]?.let {
+        runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
+    }
+    private val decoded = resp.data.entries.mapNotNull { (key, value) ->
+        if (!key.startsWith("room:")) return@mapNotNull null
+        val id = key.removePrefix("room:")
+        val detail = runCatching { CoreBridgeJson.decodeFromJsonElement<RoomDetailScopeDto>(value) }
+            .getOrNull() ?: return@mapNotNull null
+        if (id.isBlank() || (detail.roomId.isNotBlank() && detail.roomId != id)) return@mapNotNull null
+        id to detail.copy(roomId = id)
+    }.toMap()
+
+    fun details(next: LingerUiState): Map<String, RoomDetailScopeDto> {
+        if (decoded.isEmpty() || next.core.biometricLocked) return emptyMap()
+        val scope = next.identityKey()
+        if (scope.hostId == null || scope.actorId == null || scope.tenantId == null) return emptyMap()
+        return next.roomsScope.rooms.mapNotNull { room ->
+            val detail = decoded[room.id] ?: return@mapNotNull null
+            if (room.isLeft || room.tenantId != scope.tenantId || (next.core.demoMode && room.id in localDemoRooms) ||
+                detail.room?.let { it.id != room.id || it.tenantId != room.tenantId } == true ||
+                detail.messages.any { it.roomId != room.id || it.tenantId.isNotBlank() && it.tenantId != scope.tenantId }
+            ) return@mapNotNull null
+            room.id to detail.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + detail.actorAvatars)
+        }.toMap()
+    }
+
+    // This may be retried by StateFlow. Do not mutate caches or controllers here.
+    fun merge(prev: LingerUiState): LingerUiState? {
+        if (!resp.ok || resp.unchanged || resp.rev < prev.lastRev) return null
+        if (incoming == null && ("core" in resp.data || prev.identityKey() != requested)) return null
+        var next = prev.copy(lastRev = resp.rev)
+        incoming?.let { core ->
+            val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
+            val resolvedBanner = resolveBannerErrorOnCoreSnapshot(
+                previousBannerError = prev.bannerError,
+                previousCoreError = prev.lastCoreTransientError,
+                incomingCoreError = sanitizedCoreErr,
+            )
+            val relayTransition = resolveRelayApprovalTransition(
+                isOnConnectRoute = prev.route is AppRoute.Connect,
+                wasAwaitingRelayApproval = prev.awaitingRelayApproval,
+                previousRelayPendingCode = prev.core.relayPendingCode,
+                incomingRelayPendingCode = core.relayPendingCode,
+                incomingPhase = core.phase,
+                incomingDemoMode = core.demoMode,
+            )
+            val relayJustApproved = relayTransition.shouldEnterWorkspace
+            next = next.withWorkspaceCore(core)
+            next = next.copy(
+                lastCoreTransientError = sanitizedCoreErr,
+                awaitingRelayApproval = relayTransition.awaitingRelayApproval,
+                bannerError = if (relayJustApproved) null else resolvedBanner,
+                route = if (relayJustApproved) AppRoute.Main(RootTab.FEED) else next.route,
+                connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
+            )
+        }
+        resp.data["discovered"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
+                .onSuccess { list -> next = next.copy(discovered = list) }
+        }
+        resp.data["library"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
+                .onSuccess { scope ->
+                    next = next.copy(libraryScope = scope)
+                    if (scope.documents.isNotEmpty()) {
+                        next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
+                    } else if (!next.core.demoMode) {
+                        next = next.copy(libraryDocs = emptyList())
+                    }
+                }
+        }
+        resp.data["rooms"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<RoomsScopeDto>(el) }
+                .onSuccess { scope ->
+                    val mergedRooms = if (next.core.demoMode) {
+                        val extras = localDemoRooms.values.filter { local ->
+                            scope.rooms.none { it.id == local.id }
+                        }
+                        (extras + scope.rooms).map { rm ->
+                            val overrideUnread = demoUnreadOverrides[rm.id]
+                            if (overrideUnread != null) {
+                                rm.copy(
+                                    unreadMessageCount = overrideUnread,
+                                    readThroughRoomSeq = (rm.latestRoomSeq - overrideUnread).coerceAtLeast(0L),
+                                )
+                            } else {
+                                rm
+                            }
+                        }
+                    } else {
+                        scope.rooms
+                    }
+                    val mergedScope = scope.copy(
+                        rooms = mergedRooms,
+                        actorAvatars = next.libraryScope.actorAvatars + scope.actorAvatars,
+                    )
+                    val totalUnread = mergedRooms.sumOf { it.unreadMessageCount }
+                    next = next.copy(
+                        roomsScope = mergedScope,
+                        core = if (next.core.demoMode && demoUnreadOverrides.isNotEmpty()) {
+                            next.core.copy(unreadRoomTotal = totalUnread)
+                        } else {
+                            next.core
+                        },
+                    )
+                }
+        }
+        resp.data["live"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
+                .onSuccess { scope -> next = next.copy(liveScope = scope) }
+        }
+        resp.data["work"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
+                .onSuccess { scope ->
+                    val actorNames = buildMap {
+                        next.libraryScope.actors.forEach { put(it.id, it.displayName) }
+                        next.libraryScope.agents.forEach { put(it.actor.id, it.actor.displayName) }
+                    }
+                    if (!scope.isEmpty) {
+                        next = next.copy(workItems = scope.toUiWorkItems(actorNames))
+                    } else if (!next.core.demoMode) {
+                        next = next.copy(workItems = emptyList())
+                    }
+                }
+        }
+        resp.data["settings"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
+                .onSuccess { scope -> next = next.copy(settingsScope = scope) }
+        }
+        val openRoom = (next.route as? AppRoute.RoomChat)?.roomId
+        val detail = openRoom?.let { details(next)[it] }
+        return if (detail != null) next.copy(activeRoomDetail = detail) else next
+    }
+}

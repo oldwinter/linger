@@ -1061,8 +1061,9 @@ private fun FoldableWorkspaceRouter(
     Row(modifier = Modifier.fillMaxSize()) {
         TownNavigationRail(
             activeTab = railTab,
-            unreadRooms = LocalBotWorkspace.current.unread.toLong(),
+            unreadRooms = LocalBotWorkspace.current.unread,
             needsYouCount = LocalBotWorkspace.current.needsYou,
+            waitingBots = LocalBotWorkspace.current.waitingBots,
             online = state.core.online,
             isDemo = state.core.demoMode,
             onSelect = { viewModel.selectTab(it) },

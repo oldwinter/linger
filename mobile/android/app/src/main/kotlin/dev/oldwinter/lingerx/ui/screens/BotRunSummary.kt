@@ -15,7 +15,7 @@ import java.time.Instant
 
 @Composable
 internal fun BotRunSummary(runs: List<RoomRunStatusDto>, open: (String) -> Unit) {
-    val last = runs.filter { !it.isActive && it.runId.isNotBlank() }.maxByOrNull { it.updatedAt } ?: return
+    val last = runs.latestFinishedRun() ?: return
     val elapsed = runCatching {
         Duration.between(Instant.parse(last.createdAt), Instant.parse(last.finishedAt)).seconds.takeIf { it >= 0 }
     }.getOrNull()

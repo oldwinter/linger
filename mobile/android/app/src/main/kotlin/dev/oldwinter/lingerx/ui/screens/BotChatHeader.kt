@@ -97,7 +97,7 @@ internal fun BotChatHeader(
         }
         val hiddenCount = rooms.size - tabs.size
         SessionDrawer(peer, title, status, tabs, detail.roomId, hiddenCount, dismiss = { drawer = false },
-            tasks = { profile = true }, switch = ::switch, restore = { closed.remove(key) },
+            tasks = { drawer = false; profile = true }, switch = ::switch, restore = { closed.remove(key) },
             create = { drawer = false; create = true },
             close = { tab ->
                 closed[key] = hidden + tab.id

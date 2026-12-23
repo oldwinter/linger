@@ -146,12 +146,17 @@ internal fun BotRow(
 }
 
 @Composable
-internal fun RequestRow(request: PendingDecisionDto, state: LingerUiState, vm: LingerAppViewModel) {
+internal fun RequestRow(
+    request: PendingDecisionDto, state: LingerUiState, vm: LingerAppViewModel, beforeOpen: () -> Unit = {},
+) {
     val who = request.card.requester
     val author = who.displayName.ifBlank { LocalBotWorkspace.current.byId[who.id]?.name.orEmpty() }
     BotRow(request.card.title.ifBlank { stringResource(R.string.bot_pending) },
         listOf(author, request.roomName).filter(String::isNotBlank).distinct().joinToString(" · "), request.createdAt,
-        leading = { BotFace(who.id) }) { vm.openSource(request.source(), state) }
+        leading = { BotFace(who.id) }) {
+        beforeOpen()
+        vm.openSource(request.source(), state)
+    }
 }
 
 @Composable

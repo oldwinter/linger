@@ -48,6 +48,22 @@ internal data class BotWorkspace(
     }
 }
 
+// The dashboard only lists this account. The explicit chooser can reveal other
+// saved profiles, except while the demo or the app lock is active.
+internal fun LingerUiState.switchableHosts(includeOtherAccounts: Boolean = false): List<HostProfileDto> {
+    if (!nativeCoreActive || core.demoMode || core.biometricLocked) return emptyList()
+    val account = identityKey().accountId
+    return settingsScope.hosts.filter {
+        it.id.isNotBlank() && it.id != core.activeHost?.id &&
+            (includeOtherAccounts || !account.isNullOrBlank() && it.accountId == account)
+    }.distinctBy { it.id }
+}
+
+internal fun List<RoomRunStatusDto>.latestFinishedRun() =
+    filter { !it.isActive && it.runId.isNotBlank() }.maxByOrNull {
+        runCatching { Instant.parse(it.updatedAt) }.getOrDefault(Instant.MIN)
+    }
+
 private fun String.eventTime(): Long = runCatching { Instant.parse(this).toEpochMilli() }.getOrDefault(0)
 
 internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
@@ -151,9 +167,10 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
 internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiState {
     val next = copy(core = incoming)
     val oldKey = identityKey()
-    if (oldKey.hostId == null || oldKey == next.identityKey()) return next
+    if (oldKey == next.identityKey()) return next
     return next.copy(
         roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
+        settingsScope = settingsScope.copy(hosts = emptyList(), activeHost = null),
         workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null,
         activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null,
         route = if (route is AppRoute.Connect || route is AppRoute.Main) route else AppRoute.Main(),
