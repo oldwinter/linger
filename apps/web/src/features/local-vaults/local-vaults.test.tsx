@@ -332,6 +332,43 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     await waitFor(() => expect(dialog).toHaveTextContent("Vault not found."));
   });
 
+  it("groups each mounted vault's heading, counts and actions under its accessible name", async () => {
+    const inbox = {
+      ...SAMPLE_VAULT,
+      vault_id: "lvlt_inbox_demo",
+      label: "",
+      vault_name: "Field Notes",
+      access_mode: "append_inbox",
+      writable_subpath: "Inbox/Research",
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: async () => [{ ...SAMPLE_VAULT, label: "Archive" }, inbox],
+      },
+    };
+    renderWithProviders(<LocalVaultsPanel tenantId="ten_1" />);
+
+    for (const [name, access] of [
+      ["Archive", "Read-only"],
+      ["Field Notes", "Controlled inbox: Inbox/Research"],
+    ] as const) {
+      const card = within(await screen.findByRole("article", { name }));
+      const heading = card.getByRole("heading", { name, level: 3 });
+      expect(heading.querySelector("svg")).toHaveAttribute(
+        "aria-hidden",
+        "true",
+      );
+      expect(card.getByText(access)).toBeVisible();
+      expect(card.getByText("Indexed")).toBeVisible();
+      for (const count of ["3,042 notes", "615 wikilinks", "48 tags"]) {
+        expect(card.getByText(count, { exact: true })).toBeVisible();
+      }
+      for (const action of ["Reindex", "Access policy", "Unmount vault"]) {
+        expect(card.getByRole("button", { name: action })).toBeEnabled();
+      }
+    }
+  });
+
   it("renders Obsidian vault mount card and executes live CJK+EN instant search", async () => {
     const openInObsidian = vi.fn(async () => ({ ok: true }));
     const revealFile = vi.fn(async () => ({ ok: true }));
