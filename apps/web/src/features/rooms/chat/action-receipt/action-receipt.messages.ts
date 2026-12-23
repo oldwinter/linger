@@ -5,8 +5,10 @@ export const receiptNetworkMessages = defineMessages("receiptNetwork", {
   proxySummary: "Destination unknown",
   unknown: "The destination is unknown.",
   otherUnknown: "Another destination is unknown.",
-  proxyOnly:
-    "Only the local proxy was observed. The final destination is unknown.",
+  received: "Received {traffic}",
+  receivedUnknown: "Received {traffic} · Route unknown",
+  hosts: "Hosts: {hosts}",
+  proxyObserved: "The local proxy's final destination is unknown.",
   proxyDetails:
     "{sent} reached the local proxy. The final destination is unknown.",
   proxyEstimate:

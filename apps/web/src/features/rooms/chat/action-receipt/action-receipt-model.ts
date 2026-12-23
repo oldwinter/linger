@@ -433,7 +433,8 @@ export function deriveRoomActionReceipts(
     let observedLocal = false;
     let unknownDestination = false;
     let proxy: MessageActionReceipt["proxy"];
-    const outboundTargets: string[] = [];
+    // One host can appear in separate connection, send and receive samples.
+    const sentByHost = new Map<string, boolean>();
     const selection = { room: roomId, turn: runStatus.run_id };
 
     for (const event of distinctSamples(networkEvents, selection)) {
@@ -458,16 +459,16 @@ export function deriveRoomActionReceipts(
       if (
         host &&
         host !== "…" &&
-        outboundTargets.length < MAX_OUTBOUND_TARGETS &&
-        !outboundTargets.includes(host)
+        (sentByHost.size < MAX_OUTBOUND_TARGETS || sentByHost.has(host))
       ) {
-        outboundTargets.push(host);
+        sentByHost.set(host, event.sent > 0 || sentByHost.get(host) === true);
       }
     }
 
     // An active monitor with no samples for this turn cannot establish zero.
     const measured =
-      (matchedTurnNetwork || (networkObserved && observedLocal)) &&
+      networkObserved &&
+      (matchedTurnNetwork || observedLocal) &&
       !unknownDestination &&
       !proxy;
     const outboundBytes = outboundSum > 0 || measured ? outboundSum : null;
@@ -479,7 +480,7 @@ export function deriveRoomActionReceipts(
       totalSteps >= 2 ||
       externalAppBuckets.size > 0 ||
       hasCrossBoundaryOrSideEffect ||
-      (totalSteps >= 1 && (outboundSum > 0 || (proxy?.sent ?? 0) > 0));
+      (totalSteps >= 1 && (matchedTurnNetwork || proxy || unknownDestination));
     if (!shouldDisplay) continue;
 
     const readItems: ActionReceiptReadItem[] = [];
@@ -520,8 +521,15 @@ export function deriveRoomActionReceipts(
     if (!writeBuckets.has("files")) untouched.push("local_files");
     if (!sentExternalMessage) untouched.push("external_messages");
     if (!ranSystemCommand) untouched.push("system_commands");
-    if (outboundBytes === 0) untouched.push("off_device");
+    if (
+      outboundBytes === 0 &&
+      !matchedTurnNetwork &&
+      !externalAppActions.length
+    ) {
+      untouched.push("off_device");
+    }
 
+    const outboundTargets = [...sentByHost.keys()];
     receipts.push({
       externalAppActions,
       inboundBytes,
@@ -529,6 +537,7 @@ export function deriveRoomActionReceipts(
       outboundBytes,
       outboundEstimated,
       outboundTargets,
+      sentTargets: outboundTargets.filter((host) => sentByHost.get(host)),
       proxy,
       unknownDestination,
       readItems,
