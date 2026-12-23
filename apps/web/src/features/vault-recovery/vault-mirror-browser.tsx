@@ -685,7 +685,7 @@ export function VaultMirrorBrowser({
             {t(m.expertPolicyTitle)}
           </h3>
           <form
-            className="mt-3 grid grid-cols-1 gap-3 @sm:grid-cols-2 @xl:grid-cols-3 @4xl:grid-cols-[max-content_repeat(4,minmax(0,1fr))_auto]"
+            className="mt-3 grid grid-cols-1 gap-3 @sm:grid-cols-2 @xl:grid-cols-3 @4xl:grid-cols-[max-content_repeat(4,minmax(0,1fr))_auto] @4xl:gap-x-2"
             onSubmit={(e) => void handlePolicySubmit(e)}
           >
             <label className="flex items-center gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-ink">
