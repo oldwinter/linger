@@ -354,7 +354,7 @@ public extension LingerAppStore {
     func currentLiveActivityContentState() -> PocketHandoffContentState {
         let activeRuns = liveScope.activeRuns.count
         let pending = totalPendingCount
-        let topDecision = liveScope.pendingDecisions.first
+        let topDecision = viewerLiveScope.pendingDecisions.first
         let topRoomId = topDecision?.roomId ?? liveScope.activeRuns.first?.roomId ?? Wave3DemoFixtures.weeklyRoomId
         let hostId = activeHostProfile?.id ?? "host_studio_mac"
         let firstRun = liveScope.activeRuns.first
@@ -410,7 +410,7 @@ public extension LingerAppStore {
     }
 
     func buildWorkspaceWidgetSnapshot() -> WidgetWorkspaceSnapshot {
-        let topDecision = liveScope.pendingDecisions.first
+        let topDecision = viewerLiveScope.pendingDecisions.first
         let tasks: [WidgetWorkspaceTaskItem] = liveScope.activeRuns.prefix(3).map { run in
             let titleCandidate = run.visibilityTitle ?? (run.agent.displayName.isEmpty ? run.roomId : run.agent.displayName)
             return WidgetWorkspaceTaskItem(

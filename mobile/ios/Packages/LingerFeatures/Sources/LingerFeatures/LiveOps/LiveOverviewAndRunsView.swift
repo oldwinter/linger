@@ -480,7 +480,7 @@ public struct LiveOverviewView: View {
     private func overviewDecisionRow(pending: PendingDecisionDTO, anchorId: String) -> some View {
         let decoded = pending.card.decodeTyped()
         let title = decisionCardDisplayTitle(decoded: decoded, language: language)
-        let requester = pending.card.requester?.displayName ?? "Scout"
+        let requester = decisionRequesterName(decoded: decoded, botName: store.hub.requester(for: pending)?.name)
         let source = MessageSource(roomId: pending.roomId, messageId: pending.messageId)
 
         return HStack(alignment: .center, spacing: 11) {
@@ -602,9 +602,11 @@ public struct LiveNeedsYouView: View {
     }
 
     public var body: some View {
-        let pending = store.liveScope.pendingDecisions
-        let terminals = store.liveScope.blockedTerminals
-        let snoozed = store.liveScope.snoozedDecisions
+        let visible = store.viewerLiveScope
+        let pending = visible.pendingDecisions
+        let terminals = visible.blockedTerminals
+        let snoozed = visible.snoozedDecisions
+        let hub = store.hub
         let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
         let isEmpty = pending.isEmpty && terminals.isEmpty && snoozed.isEmpty
 
@@ -626,6 +628,8 @@ public struct LiveNeedsYouView: View {
                         )
 
                         ForEach(pending) { item in
+                            let bot = hub.requester(for: item)
+                            let preview = HubRequestPreview(item: item, bot: bot, language: language)
                             let attempt = OutboundAttempt(
                                 scope: scope,
                                 roomId: item.roomId,
@@ -638,11 +642,11 @@ public struct LiveNeedsYouView: View {
                                     TownAgentAvatarView(
                                         spec: store.avatarSpec(
                                             forActorId: item.card.requester?.id ?? item.roomId,
-                                            fallbackSeed: item.card.requester?.displayName ?? item.roomName
+                                            fallbackSeed: preview.requester
                                         ),
                                         size: 24
                                     )
-                                    Text("\(item.card.requester?.displayName ?? "Scout") · \(item.roomName)")
+                                    Text("\(preview.requester) · \(preview.room)")
                                         .font(TownTypography.meta.weight(.medium))
                                         .foregroundStyle(colors.inkSecondary)
                                         .lineLimit(1)
@@ -671,6 +675,7 @@ public struct LiveNeedsYouView: View {
                                     roomId: item.roomId,
                                     card: item.card,
                                     currentActorId: store.effectiveActorIdForDecisions,
+                                    requesterBotName: bot?.name,
                                     online: store.effectiveOnline,
                                     defaultExpanded: false,
                                     hidePendingStatusBadge: true,

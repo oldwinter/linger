@@ -8,12 +8,22 @@ import LingerDomain
 extension LingerAppStore {
     // MARK: - Computed Live Ops Overview & Tab Badge Counts (1:1 with Android PR #1386 & #1802)
 
+    // Keep the raw snapshot so a core-only identity update can restore the viewer's requests.
+    var viewerLiveScope: LiveScopeDTO {
+        let viewer = effectiveActorIdForDecisions
+        let tenant = decisionTenantId
+        var scope = liveScope
+        scope.pendingDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
+        scope.snoozedDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
+        return scope
+    }
+
     public var liveRoomNamesMap: [String: String] {
         var map: [String: String] = [:]
         for room in roomsScope.rooms where !room.id.isEmpty {
             map[room.id] = room.name
         }
-        for dec in liveScope.pendingDecisions where !dec.roomId.isEmpty && !dec.roomName.isEmpty {
+        for dec in viewerLiveScope.pendingDecisions where !dec.roomId.isEmpty && !dec.roomName.isEmpty {
             if map[dec.roomId] == nil { map[dec.roomId] = dec.roomName }
         }
         for term in liveScope.blockedTerminals {
@@ -25,26 +35,24 @@ extension LingerAppStore {
     }
 
     public var liveOverviewSnapshot: LiveOverviewSnapshot {
-        LiveOverviewEngine.project(scope: liveScope, filters: liveFilterState)
+        LiveOverviewEngine.project(scope: viewerLiveScope, filters: liveFilterState)
     }
 
     public var liveUnfilteredOverviewCount: Int {
-        LiveOverviewEngine.project(scope: liveScope, filters: LiveOpsFilterState()).totalVisibleCount
+        LiveOverviewEngine.project(scope: viewerLiveScope, filters: LiveOpsFilterState()).totalVisibleCount
     }
 
     public var liveAvailableRooms: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableRooms(scope: liveScope, roomNames: liveRoomNamesMap)
+        LiveOverviewEngine.availableRooms(scope: viewerLiveScope, roomNames: liveRoomNamesMap)
     }
 
     public var liveAvailableAssistants: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableAgents(scope: liveScope)
+        LiveOverviewEngine.availableAgents(scope: viewerLiveScope)
     }
 
     public var liveNeedsYouCount: Int {
-        max(
-            LiveRunsOrdering.needsYouCount(liveScope),
-            core.pendingDecisionCount + core.blockedTerminalCount
-        )
+        // The core aggregate includes other owners and has no actor metadata.
+        LiveRunsOrdering.needsYouCount(viewerLiveScope, blockedTerminalCount: core.blockedTerminalCount)
     }
 
     public var liveRunsBadgeCount: Int {
@@ -140,7 +148,9 @@ extension LingerAppStore {
         liveRoundTripFocusCount &+= 1
 
         // Preload room detail & locate message across up to 3 history pages if needed.
+        let generation = hubGeneration
         await ensureSourceMessageLoaded(roomId: roomId, messageId: messageId)
+        guard generation == hubGeneration else { return false }
 
         let destination = LiveNavDestination.sourceChat(roomId: roomId)
         if liveNavigationPath.last != destination {
@@ -260,35 +270,35 @@ extension LingerAppStore {
     /// Pops the top Live navigation screen, restoring Live Ops with intact filters and scroll anchor.
     public func popLiveNavigation() {
         guard !liveNavigationPath.isEmpty else { return }
-        liveNavigationPath.removeLast()
-        if liveNavigationPath.isEmpty {
+        updateLiveNavigation(Array(liveNavigationPath.dropLast()))
+    }
+
+    /// The navigation stack also calls this setter on an interactive back gesture.
+    public func updateLiveNavigation(_ path: [LiveNavDestination]) {
+        guard path != liveNavigationPath else { return }
+        liveNavigationPath = path
+        if path.isEmpty {
             liveLastReturnedItemId = liveScrollAnchorId
         }
     }
 
-    internal func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
-        await refreshRoomDetail(roomId: roomId)
-        guard !core.demoMode else { return }
-        var attempts = 0
-        while attempts < 3 {
-            let detail = roomDetailsById[roomId]
-            if detail?.messages.contains(where: { $0.id == messageId }) == true {
-                return
-            }
-            guard detail?.hasMore == true, let oldestId = detail?.messages.first?.id, !oldestId.isEmpty else {
-                return
-            }
-            let resp = await bridge.dispatch(
-                type: "rooms.loadOlder",
-                payload: .object([
-                    "room_id": .string(roomId),
-                    "before_message_id": .string(oldestId),
-                ])
-            )
-            if !resp.ok { return }
-            await refreshRoomDetail(roomId: roomId)
-            attempts += 1
+    @discardableResult
+    internal func ensureSourceMessageLoaded(roomId: String, messageId: String, pageLoaded: Bool = false) async -> Bool {
+        let generation = hubGeneration
+        if !pageLoaded && roomDetailsById[roomId]?.messages.contains(where: { $0.id == messageId }) != true {
+            await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         }
+        // The bridge owns the cursor. Reuse the manual history path and stop on a stalled page.
+        var visited = Set<String>()
+        for _ in 0..<3 {
+            guard generation == hubGeneration, !Task.isCancelled,
+                  let detail = roomDetailsById[roomId], detail.hasMore,
+                  !detail.messages.contains(where: { $0.id == messageId }),
+                  let oldest = detail.messages.first?.id, !oldest.isEmpty,
+                  visited.insert(oldest).inserted else { break }
+            guard await loadEarlierMessages(roomId: roomId) else { return false }
+        }
+        return generation == hubGeneration && !Task.isCancelled
     }
 
     // MARK: - Live Inbox & Run Operations (Real Go CoreBridge Dispatches)

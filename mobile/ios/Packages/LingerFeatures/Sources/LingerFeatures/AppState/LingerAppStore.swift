@@ -80,8 +80,30 @@ public final class LingerAppStore {
     public var activeShowcaseSheet: Wave1ShowcaseSection
 
     // Wave 3 Rooms & Chat state
-    public var chatNavigationPath: [String] = []
-    public var selectedRoomId: String?
+    public var homeTab: HomeTab = .feed
+    public var chatNavigationPath: [HubDestination] = []
+    var hubGeneration: UInt64 = 0
+    private var hostSwitchSequence: UInt64 = 0
+    private var connectingHost = false
+    var returnToBotTasks: String?
+
+    // Local reads can outlive the network connection, never the reconciled account.
+    var hubLoadGeneration: UInt64? {
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return nil }
+        if core.demoMode { return hubGeneration }
+        guard core.isConnected || core.phase == "reconnecting",
+              let scope = helpersController.scopeKey, scope.boundaryKey == isolation.activeScope?.boundaryKey,
+              let host = core.activeHost, scope.hostId == host.id,
+              let account = scope.accountId, let tenant = scope.tenantId,
+              host.accountId == nil || host.accountId == account,
+              host.tenantId == nil || host.tenantId == tenant,
+              scope.boundaryKey == core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive).boundaryKey
+        else { return nil }
+        return hubGeneration
+    }
+    var closedSessions: [String: Set<String>] = [:]
+    var draftReplies: [String: MessageDTO] = [:]
+    var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:]
     public var roomInspectById: [String: RoomInspectDTO] = [:]
     public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
@@ -229,7 +251,9 @@ public final class LingerAppStore {
     private var lastCoreTransientError: String?
     private var eventTask: Task<Void, Never>?
     internal var simulatedExtraHosts: [HostProfileDTO] = []
-    internal var simulatedActiveHostOverride: HostProfileDTO?
+    internal var simulatedActiveHostOverride: HostProfileDTO? {
+        didSet { helpersController.usePrimaryDemoFixtures = simulatedActiveHostOverride == nil }
+    }
     internal var simulatedOfflineOverride: Bool = false
     private var simulatedRelayPendingCode: String?
 
@@ -403,6 +427,10 @@ public final class LingerAppStore {
         )
         self.helpersController = HelpersController(
             bridge: bridge,
+            canLoadList: { [weak self] refresh in
+                guard let self, self.hubLoadGeneration != nil else { return false }
+                return !refresh || self.core.demoMode || (self.core.isConnected && self.effectiveOnline)
+            },
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
             isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
@@ -491,7 +519,10 @@ public final class LingerAppStore {
         )
         self.workspaceController = WorkspaceController(
             bridge: bridge,
-            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            isOffline: { [weak self] in
+                guard let self else { return true }
+                return self.isEffectivelyOffline || self.simulatedActiveHostOverride != nil || self.connectingHost
+            },
             onRecordWorkspaces: { [weak self] ids in
                 self?.isolation.recordDevToolsState(workspaceIDs: ids)
             }
@@ -768,10 +799,7 @@ public final class LingerAppStore {
     }
 
     public var totalPendingCount: Int {
-        max(
-            core.pendingDecisionCount + core.blockedTerminalCount,
-            liveScope.pendingDecisions.count + liveScope.blockedTerminals.count
-        )
+        liveNeedsYouCount
     }
 
     public func avatarSpec(forActorId actorId: String, fallbackSeed: String) -> TownAvatarSpec {
@@ -965,13 +993,26 @@ public final class LingerAppStore {
         }
     }
 
-    public func refreshAllScopes(scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"]) async {
+    public func refreshAllScopes(
+        scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"],
+        willLoadHelpers: Bool = false
+    ) async {
+        guard !connectingHost else { return }
+        let generation = hubGeneration
         let resp = await bridge.snapshot(scopes: scopes)
+        guard generation == hubGeneration else { return }
+        var reloadHelpers = false
         if resp.ok && resp.unchanged != true && resp.rev >= lastSnapshotRev {
             lastSnapshotRev = resp.rev
             if let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") {
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
+                let connectionChanged = core.isConnected != decodedCore.isConnected || core.online != decodedCore.online
+                if connectionChanged || decodedCore.biometricLocked {
+                    // A core-only snapshot can arrive before the native dirty notification.
+                    reloadHelpers = connectionChanged && !willLoadHelpers && (helpersController.loaded || helpersController.loading)
+                    helpersController.invalidateReads()
+                }
                 core = decodedCore
 
                 if let prefTheme = AppThemePreference(rawValue: decodedCore.prefs.theme),
@@ -1010,6 +1051,7 @@ public final class LingerAppStore {
                 }
 
                 if prevDemo && !decodedCore.demoMode {
+                    simulatedActiveHostOverride = nil
                     isolation.reset(reason: .demoModeToggled)
                     clearWave3TransientChatState()
                     clearWave8VoiceAndCompanionState()
@@ -1043,13 +1085,14 @@ public final class LingerAppStore {
             if let decodedDiscovered = resp.decodeScope([DiscoveredHostDTO].self, forKey: "discovered") {
                 coreDiscoveredHosts = decodedDiscovered
             }
-            if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
+            // An extra demo host has no bridge snapshot of its own.
+            if simulatedActiveHostOverride == nil, let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
                 roomsScope = enrichedRoomsScope(decodedRooms)
             }
-            if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
+            if simulatedActiveHostOverride == nil, let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
                 liveScope = enrichedLiveScope(decodedLive)
             }
-            if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
+            if simulatedActiveHostOverride == nil, let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
                 libraryScope = enrichedLibraryScope(decodedLibrary)
             }
             if let decodedSettings = resp.decodeScope(SettingsScopeDTO.self, forKey: "settings") {
@@ -1059,6 +1102,9 @@ public final class LingerAppStore {
                     settingsScope.companionDevices = existingDevices
                 }
             }
+        }
+        if reloadHelpers, generation == hubLoadGeneration {
+            await helpersController.loadHelpers()
         }
         diagnostics = await bridge.diagnostics()
     }
@@ -1203,6 +1249,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1240,6 +1288,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1319,6 +1369,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             pinProbe = nil
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
@@ -1354,6 +1406,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1386,9 +1440,12 @@ public final class LingerAppStore {
     // MARK: - Multi-Host Switching, Diagnostics & Isolation
 
     public func switchHost(_ host: HostProfileDTO) async {
+        // Reconciliation may legitimately advance hubGeneration again for the new identity.
+        hostSwitchSequence &+= 1
+        let sequence = hostSwitchSequence
         isBusy = true
         bannerError = nil
-        defer { isBusy = false }
+        defer { if sequence == hostSwitchSequence { isBusy = false } }
 
         // Atomic anti-leak barrier BEFORE activating the target host.
         isolation.reset(reason: .hostSwitched)
@@ -1399,25 +1456,33 @@ public final class LingerAppStore {
         simulatedOfflineOverride = false
 
         // Demo multi-host fixture switch (Simulator walkthrough / QA)
-        if simulatedExtraHosts.contains(where: { $0.id == host.id }) {
+        if core.demoMode && simulatedExtraHosts.contains(where: { $0.id == host.id }) {
             simulatedActiveHostOverride = host
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             rebindModeSession()
             return
         }
-        if core.demoMode && host.id == "host_studio_mac" {
+        if core.demoMode && (host.id == core.activeHost?.id || host.id == "host_studio_mac") {
             simulatedActiveHostOverride = nil
+            await refreshHub()
+            guard sequence == hostSwitchSequence, core.demoMode else { return }
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             rebindModeSession()
             return
         }
 
+        // Dirty events can arrive before the bridge has left the previous computer.
+        connectingHost = true
         let resp = await bridge.dispatch(
             type: "host.connect",
             payload: .object(["host_id": .string(host.id)])
         )
+        guard sequence == hostSwitchSequence else { return }
+        connectingHost = false
         await refreshAllScopes()
+        guard sequence == hostSwitchSequence, !core.biometricLocked, !lockController.isLocked else { return }
         if resp.ok {
+            guard core.activeHost?.id == host.id else { return }
             simulatedActiveHostOverride = nil
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             route = .main(activeTab)
@@ -1560,7 +1625,10 @@ public final class LingerAppStore {
                 simulatedActiveHostOverride = nil
             }
             isolation.reset(reason: .hostUnpaired(host.id))
-            if wasActive { clearWave8VoiceAndCompanionState() }
+            if wasActive {
+                clearWave3TransientChatState()
+                clearWave8VoiceAndCompanionState()
+            }
             showToast(TownL10n.string("settings_toast_unpaired", language: languagePreference))
             return
         }
@@ -1571,7 +1639,10 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostUnpaired(host.id))
-            if wasActive { clearWave8VoiceAndCompanionState() }
+            if wasActive {
+                clearWave3TransientChatState()
+                clearWave8VoiceAndCompanionState()
+            }
             showToast(TownL10n.string("settings_toast_unpaired", language: languagePreference))
         } else {
             showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("settings_action_failed", language: languagePreference), isError: true)
@@ -1583,6 +1654,8 @@ public final class LingerAppStore {
     }
 
     public func disconnectHost() async {
+        hostSwitchSequence &+= 1
+        connectingHost = false
         isBusy = true
         defer { isBusy = false }
         isolation.reset(reason: .disconnected)
@@ -1597,12 +1670,15 @@ public final class LingerAppStore {
     }
 
     public func reconnectActiveHost() async {
+        guard !connectingHost, !isRefreshing, !core.biometricLocked, !lockController.isLocked else { return }
+        let generation = hubGeneration
         isRefreshing = true
         bannerError = nil
         defer { isRefreshing = false }
 
         if simulatedOfflineOverride {
             simulatedOfflineOverride = false
+            await helpersController.loadHelpers()
             showToast(TownL10n.string("more_refreshed_toast", language: languagePreference))
             return
         }
@@ -1612,6 +1688,8 @@ public final class LingerAppStore {
                 type: "host.connect",
                 payload: .object(["host_id": .string(hostId)])
             )
+            guard generation == hubGeneration, activeHostProfile?.id == hostId,
+                  !core.biometricLocked, !lockController.isLocked else { return }
             if !resp.ok {
                 bannerError = CoreErrorSanitizer.friendlyPairingMessage(
                     code: resp.code,
@@ -1622,7 +1700,11 @@ public final class LingerAppStore {
         } else {
             _ = await bridge.dispatch(type: "host.refresh")
         }
-        await refreshAllScopes()
+        guard generation == hubGeneration else { return }
+        await refreshAllScopes(willLoadHelpers: true)
+        guard generation == hubLoadGeneration else { return }
+        // host.connect already refreshed the native snapshot. Read its local projection only.
+        await helpersController.loadHelpers()
     }
 
     public func refreshCompanionDevices() async {
@@ -1787,6 +1869,7 @@ public final class LingerAppStore {
     }
 
     public func triggerLockNow() async {
+        helpersController.invalidateReads()
         lockController.lockNow()
         core.prefs.biometricLock = true
         core.biometricLocked = true
@@ -1802,6 +1885,7 @@ public final class LingerAppStore {
 
     public func handleScenePhase(_ phase: ScenePhase) async {
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
+        if lockController.isLocked { helpersController.invalidateReads() }
         switch phase {
         case .background:
             if lockController.isLocked {
@@ -2045,14 +2129,23 @@ public final class LingerAppStore {
                 if Task.isCancelled { break }
                 switch envelope.type {
                 case "snapshot.changed":
-                    let dirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
-                    await self.refreshAllScopes()
+                    let generation = self.hubGeneration
+                    let legacyDirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                    let helpersDirty = envelope.dirty?.contains("helpers") == true || legacyDirty.contains("helpers")
+                    await self.refreshAllScopes(willLoadHelpers: helpersDirty)
+                    guard generation == self.hubGeneration else { continue }
+                    // Native OnNotify invalidates many scopes together. helpers.detail can
+                    // fetch messages and notify again, so only reread the local list here.
+                    if helpersDirty {
+                        await self.helpersController.loadHelpers()
+                    }
+                    guard generation == self.hubGeneration else { continue }
                     if let activeRoom = self.activeOpenRoomId {
                         await self.refreshRoomDetail(roomId: activeRoom)
                     }
-                    await self.handleWave5DirtyScopes(dirty)
-                    await self.handleWave6DirtyScopes(dirty)
-                    await self.handleWave7DirtyScopes(dirty)
+                    await self.handleWave5DirtyScopes(legacyDirty)
+                    await self.handleWave6DirtyScopes(legacyDirty.filter { $0 != "helpers" })
+                    await self.handleWave7DirtyScopes(legacyDirty)
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
                 case "route.changed":

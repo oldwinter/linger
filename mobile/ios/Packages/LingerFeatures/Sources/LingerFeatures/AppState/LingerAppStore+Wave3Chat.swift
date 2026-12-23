@@ -7,7 +7,7 @@ import SwiftUI
 extension LingerAppStore {
     /// Currently open room in the chat navigation stack or split-view detail column.
     public var activeOpenRoomId: String? {
-        chatNavigationPath.last ?? selectedRoomId
+        chatNavigationPath.last?.roomID
     }
 
     // MARK: - Demo Scope Enrichment
@@ -61,8 +61,23 @@ extension LingerAppStore {
             task.cancel()
         }
         demoStreamTasksByRoom.removeAll()
+        // Explicit resets can leave isolation.activeScope nil until the next snapshot.
+        // The outgoing host's room, run and avatar data must not remain visible in between.
+        roomsScope = RoomsScopeDTO()
+        liveScope = LiveScopeDTO()
+        libraryScope = LibraryScopeDTO()
         chatNavigationPath.removeAll()
-        selectedRoomId = nil
+        returnToBotTasks = nil
+        hubGeneration &+= 1
+        dismissToast()
+        homeTab = .feed
+        closedSessions.removeAll()
+        draftReplies.removeAll()
+        newSessionActorID = nil
+        roomsInitialSearchQuery = ""
+        showRoomCreateSheet = false
+        showRoomOrganizeSheet = false
+        isLoadingEarlierByRoom.removeAll()
         roomDetailsById.removeAll()
         roomInspectById.removeAll()
         pinnedMessageIdsByRoom.removeAll()
@@ -96,7 +111,14 @@ extension LingerAppStore {
         switch launchConfig.wave3Destination {
         case .none:
             break
+        case .botProfile(let id):
+            guard core.demoMode else { return }
+            route = .main(.rooms)
+            activeTab = .rooms
+            homeTab = .bots
+            chatNavigationPath = [.profile(id)]
         case .roomsSearch(let q):
+            homeTab = .sessions
             route = .main(.rooms)
             activeTab = .rooms
             roomsSearchOpen = true
@@ -106,6 +128,7 @@ extension LingerAppStore {
             activeTab = .rooms
             showRoomCreateSheet = true
         case .roomsOrganize:
+            homeTab = .sessions
             route = .main(.rooms)
             activeTab = .rooms
             showRoomOrganizeSheet = true
@@ -161,7 +184,9 @@ extension LingerAppStore {
         let key = draftStorageKey(for: roomId)
         isolation.scopedDrafts.edit(key: key, text: text)
         draftRevision &+= 1
+        let generation = hubGeneration
         Task {
+            guard generation == hubGeneration else { return }
             _ = await bridge.dispatch(
                 type: "rooms.setDraft",
                 payload: .object([
@@ -196,11 +221,14 @@ extension LingerAppStore {
 
     // MARK: - Room Navigation, Focus Anchors & History Pagination
 
-    public func openRoom(_ roomId: String, focusMessageId: String? = nil) async {
+    public func openRoom(_ roomId: String, focusMessageId: String? = nil,
+                         botID: String? = nil, replacing: Bool = false) async {
+        let generation = hubGeneration
         guard !roomId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        selectedRoomId = roomId
-        if chatNavigationPath.last != roomId {
-            chatNavigationPath.append(roomId)
+        if let botID { closedSessions[botID]?.remove(roomId) }
+        if activeOpenRoomId != roomId {
+            if replacing && activeOpenRoomId != nil { chatNavigationPath.removeLast() }
+            chatNavigationPath.append(.chat(roomId, bot: botID))
         }
         if let focusMessageId, !focusMessageId.isEmpty {
             _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
@@ -211,7 +239,19 @@ extension LingerAppStore {
         if !savedAttachments.isEmpty && uploadsByRoom[roomId] == nil {
             uploadsByRoom[roomId] = savedAttachments
         }
-        await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+        let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+        guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
+        if let focusMessageId, !focusMessageId.isEmpty,
+           !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
+            let pageLoaded = await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId, pageLoaded: true)
+            guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
+            if pageLoaded, focusCoordinator.activeRequest?.messageId == focusMessageId,
+               !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
+                showToast(loadError ?? TownL10n.string("graphite_missing", language: languagePreference),
+                          isError: loadError != nil)
+            }
+        }
+        guard generation == hubGeneration else { return }
         await refreshPinnedMessages(roomId: roomId)
     }
 
@@ -223,7 +263,6 @@ extension LingerAppStore {
         if !chatNavigationPath.isEmpty {
             chatNavigationPath.removeLast()
         }
-        selectedRoomId = chatNavigationPath.last
     }
 
     public func roomDetail(for roomId: String) -> RoomDetailScopeDTO {
@@ -269,7 +308,9 @@ extension LingerAppStore {
         )
     }
 
-    public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async {
+    @discardableResult
+    public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async -> String? {
+        let generation = hubGeneration
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             var detail = Wave3DemoFixtures.makeWeeklyRoomDetail(
                 language: languagePreference,
@@ -299,7 +340,7 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
-            return
+            return nil
         }
 
         if core.demoMode && roomId == Wave4DemoFixtures.galleryRoomId {
@@ -314,17 +355,24 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
-            return
+            return nil
         }
 
+        var loadError: String?
         if loadFromServer {
-            _ = await bridge.dispatch(
+            let response = await bridge.dispatch(
                 type: "rooms.loadMessages",
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)])
             )
+            guard generation == hubGeneration else { return nil }
+            if !response.ok {
+                loadError = CoreErrorSanitizer.sanitize(response.message)
+                    ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
+            }
         }
         let scopeKey = "room:\(roomId)"
         let snap = await bridge.snapshot(scopes: [scopeKey], roomId: roomId, runId: nil, sinceRev: 0)
+        guard generation == hubGeneration else { return nil }
         if snap.ok, var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey) {
             // Preserve local failed messages so user can retry without them vanishing on refresh.
             if let existing = roomDetailsById[roomId] {
@@ -340,39 +388,59 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+            return loadError
         }
+        return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
     }
 
-    public func loadEarlierMessages(roomId: String) async {
-        guard isLoadingEarlierByRoom[roomId] != true else { return }
+    @discardableResult
+    public func loadEarlierMessages(roomId: String) async -> Bool {
+        let generation = hubGeneration
+        guard isLoadingEarlierByRoom[roomId] != true else { return false }
         isLoadingEarlierByRoom[roomId] = true
-        defer { isLoadingEarlierByRoom[roomId] = false }
+        defer { if generation == hubGeneration { isLoadingEarlierByRoom[roomId] = false } }
 
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
-            guard !demoWeeklyLoadedEarlier else { return }
+            guard !demoWeeklyLoadedEarlier else { return true }
             demoWeeklyLoadedEarlier = true
             await refreshRoomDetail(roomId: roomId)
-            return
+            return generation == hubGeneration
         }
 
         let resp = await bridge.dispatch(
             type: "rooms.loadMessages",
             payload: .object(["room_id": .string(roomId), "older": .bool(true)])
         )
-        if resp.ok {
-            await refreshRoomDetail(roomId: roomId)
-        } else if let err = CoreErrorSanitizer.sanitize(resp.message) {
-            showToast(err, isError: true)
+        guard generation == hubGeneration else { return false }
+        let error = resp.ok ? await refreshRoomDetail(roomId: roomId) :
+            CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
+        guard generation == hubGeneration else { return false }
+        if let error {
+            showToast(error, isError: true)
+            return false
         }
+        return true
     }
 
     // MARK: - Sending, Retrying, Streaming & Stopping
+
+    /// Only a known, active conversation in the authenticated scope can opt into the native outbox.
+    public func canQueueOfflineMessage(in room: RoomListItemDTO?) -> Bool {
+        guard let room, !core.demoMode, !core.online, !simulatedOfflineOverride,
+              !lockController.isLocked, !core.biometricLocked,
+              core.phase == "reconnecting" || core.phase == "connected",
+              let host = core.activeHost, !host.id.isEmpty,
+              !core.currentActorId().isEmpty, !room.tenantId.isEmpty, room.tenantId == core.tenantId
+        else { return false }
+        return !room.isArchived && !room.isLeft
+    }
 
     public func sendMessage(
         roomId: String,
         text: String,
         replyToId: String? = nil
     ) async {
+        let generation = hubGeneration
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentUploads = pendingUploads(for: roomId)
         guard isComposerSendEnabled(draft: trimmed, uploads: currentUploads) else { return }
@@ -411,6 +479,7 @@ extension LingerAppStore {
             demoLocalSentMessagesByRoom[roomId, default: []].append(sent)
             finishSend(true)
             await refreshRoomDetail(roomId: roomId)
+            guard generation == hubGeneration else { return }
             startDemoStreamingReply(roomId: roomId, promptText: trimmed)
             return
         }
@@ -428,12 +497,18 @@ extension LingerAppStore {
         }
 
         let resp = await bridge.dispatch(type: "rooms.sendMessage", payload: .object(payload))
+        guard generation == hubGeneration else { return }
         if resp.ok {
             finishSend(true)
             await refreshRoomDetail(roomId: roomId)
+            guard generation == hubGeneration else { return }
             await refreshAllScopes(scopes: ["core", "rooms"])
+            guard generation == hubGeneration else { return }
             if core.demoMode {
                 startDemoStreamingReply(roomId: roomId, promptText: trimmed)
+            } else if resp.data?.objectValue?["message"]?.objectValue?["id"]?.stringValue == "" {
+                // Only an explicit zero-value message acknowledges the native outbox.
+                showToast(TownL10n.string("helpers_detail_queued_offline_toast", language: languagePreference))
             }
         } else {
             finishSend(false)
@@ -617,6 +692,7 @@ extension LingerAppStore {
     }
 
     private func performUpload(roomId: String, item: ComposerUploadItem) async {
+        let generation = hubGeneration
         let resp = await bridge.dispatch(
             type: "rooms.uploadAttachment",
             payload: .object([
@@ -627,6 +703,7 @@ extension LingerAppStore {
                 "idempotency_key": .string(item.idempotencyKey),
             ])
         )
+        guard generation == hubGeneration else { return }
         var list = pendingUploads(for: roomId)
         guard let idx = list.firstIndex(where: { $0.localId == item.localId }) else { return }
         if resp.ok, let decoded = try? resp.data?.decode(UploadAttachmentResponseDTO.self), !decoded.upload.id.isEmpty {
@@ -697,6 +774,7 @@ extension LingerAppStore {
     }
 
     public func refreshPinnedMessages(roomId: String) async {
+        let generation = hubGeneration
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             if pinnedMessageIdsByRoom[roomId] == nil {
                 pinnedMessageIdsByRoom[roomId] = [Wave3DemoFixtures.weeklyPinnedMessageId]
@@ -707,6 +785,7 @@ extension LingerAppStore {
             type: "rooms.listPins",
             payload: .object(["room_id": .string(roomId)])
         )
+        guard generation == hubGeneration else { return }
         if resp.ok, let decoded = try? resp.data?.decode(ListPinsResponseDTO.self) {
             pinnedMessageIdsByRoom[roomId] = Set(decoded.messages.map(\.id))
         }
@@ -845,6 +924,7 @@ extension LingerAppStore {
     // MARK: - Rooms Home Actions (Create, Direct, Pin, Unread, Mute, Leave, Archive, Organize, Inspector)
 
     public func createGroupRoom(name: String, description: String, memberIds: [String]) async {
+        let generation = hubGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let resp = await bridge.dispatch(
@@ -855,8 +935,10 @@ extension LingerAppStore {
                 "member_ids": .array(memberIds.map { .string($0) }),
             ])
         )
+        guard generation == hubGeneration else { return }
         if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
             await refreshAllScopes(scopes: ["core", "rooms"])
+            guard generation == hubGeneration else { return }
             await openRoom(room.id)
         } else if core.demoMode {
             let selectedMembers = libraryScope.agents
@@ -880,18 +962,37 @@ extension LingerAppStore {
         }
     }
 
-    public func openDirectConversation(with peer: ActorRefDTO) async {
-        if let existing = roomsScope.rooms.first(where: { $0.isDirect && $0.directPeer?.id == peer.id }) {
-            await openRoom(existing.id)
+    public func openDirectConversation(with peer: ActorRefDTO, botID: String? = nil) async {
+        let generation = hubGeneration
+        let tenant = core.tenantId ?? activeHostProfile?.tenantId ?? ""
+        func allowed(_ id: String) -> Bool { id.isEmpty || tenant.isEmpty || id == tenant }
+        func matches(_ room: RoomListItemDTO) -> Bool {
+            guard room.isDirect, !room.isArchived, !room.isLeft, allowed(room.tenantId),
+                  let other = room.directPeer else { return false }
+            return other.id == peer.id && other.kind == peer.kind && allowed(other.tenantId)
+        }
+        guard !peer.id.isEmpty, allowed(peer.tenantId) else { return }
+        if let existing = roomsScope.rooms.first(where: matches) {
+            await openRoom(existing.id, botID: botID)
             return
         }
+        guard !isEffectivelyOffline else { return }
         let resp = await bridge.dispatch(
             type: "rooms.openDirect",
             payload: .object(["peer_actor_id": .string(peer.id)])
         )
-        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
+        guard generation == hubGeneration else { return }
+        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self),
+           room.isDirect, !room.id.isEmpty, !room.isArchived, !room.isLeft, allowed(room.tenantId),
+           room.directPeer == nil || matches(room) {
             await refreshAllScopes(scopes: ["core", "rooms"])
-            await openRoom(room.id)
+            guard generation == hubGeneration else { return }
+            // Older bridges may return the room without its direct peer. Confirm it in the refreshed list.
+            guard matches(roomsScope.rooms.first { $0.id == room.id } ?? room) else {
+                showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
+                return
+            }
+            await openRoom(room.id, botID: botID)
         } else if core.demoMode {
             let created = RoomListItemDTO(
                 id: "room_dm_\(peer.id)",
@@ -904,18 +1005,20 @@ extension LingerAppStore {
             )
             demoExtraRooms.insert(created, at: 0)
             roomsScope = enrichedRoomsScope(roomsScope)
-            await openRoom(created.id)
+            await openRoom(created.id, botID: botID)
         } else {
             showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
         }
     }
 
     public func toggleRoomPin(_ room: RoomListItemDTO) async {
+        let generation = hubGeneration
         let nextPinned = !room.isPinned
         let resp = await bridge.dispatch(
             type: "rooms.togglePin",
             payload: .object(["room_id": .string(room.id), "pinned": .bool(nextPinned)])
         )
+        guard generation == hubGeneration else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].pinnedAt = nextPinned ? ISO8601DateFormatter().string(from: Date()) : nil
         }
@@ -926,9 +1029,11 @@ extension LingerAppStore {
     }
 
     public func toggleRoomUnread(_ room: RoomListItemDTO) async {
+        let generation = hubGeneration
         let prevUnread = room.unreadMessageCount
         if prevUnread > 0 {
             _ = await bridge.dispatch(type: "rooms.markRead", payload: .object(["room_id": .string(room.id)]))
+            guard generation == hubGeneration else { return }
             if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
                 roomsScope.rooms[idx].unreadMessageCount = 0
             }
@@ -936,7 +1041,7 @@ extension LingerAppStore {
                 TownL10n.string("rooms_marked_read_toast", language: languagePreference),
                 actionLabel: TownL10n.string("common_undo", language: languagePreference)
             ) { [weak self] in
-                guard let self else { return }
+                guard let self, generation == self.hubGeneration else { return }
                 if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
                     self.roomsScope.rooms[idx].unreadMessageCount = prevUnread
                 }
@@ -949,13 +1054,16 @@ extension LingerAppStore {
             showToast(TownL10n.string("rooms_marked_unread_toast", language: languagePreference))
         }
         await refreshAllScopes(scopes: ["core", "rooms"])
+        guard generation == hubGeneration else { return }
     }
 
     public func markAllRoomsRead() async {
+        let generation = hubGeneration
         let prevCounts = Dictionary(
             uniqueKeysWithValues: roomsScope.rooms.filter { $0.unreadMessageCount > 0 }.map { ($0.id, $0.unreadMessageCount) }
         )
         _ = await bridge.dispatch(type: "rooms.markAllRead")
+        guard generation == hubGeneration else { return }
         for idx in roomsScope.rooms.indices {
             roomsScope.rooms[idx].unreadMessageCount = 0
         }
@@ -963,7 +1071,7 @@ extension LingerAppStore {
             TownL10n.string("rooms_marked_all_read_toast", language: languagePreference),
             actionLabel: prevCounts.isEmpty ? nil : TownL10n.string("common_undo", language: languagePreference)
         ) { [weak self] in
-            guard let self else { return }
+            guard let self, generation == self.hubGeneration else { return }
             for (rid, count) in prevCounts {
                 if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == rid }) {
                     self.roomsScope.rooms[idx].unreadMessageCount = count
@@ -972,6 +1080,7 @@ extension LingerAppStore {
             self.dismissToast()
         }
         await refreshAllScopes(scopes: ["core", "rooms"])
+        guard generation == hubGeneration else { return }
     }
 
     public func toggleRoomMute(_ room: RoomListItemDTO) {
@@ -985,10 +1094,12 @@ extension LingerAppStore {
     }
 
     public func setRoomParticipation(_ room: RoomListItemDTO, status: String) async {
+        let generation = hubGeneration
         _ = await bridge.dispatch(
             type: "rooms.setParticipation",
             payload: .object(["room_id": .string(room.id), "status": .string(status)])
         )
+        guard generation == hubGeneration else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].participation = status
         }
@@ -997,7 +1108,7 @@ extension LingerAppStore {
                 TownL10n.format("participation_left_toast", language: languagePreference, room.name),
                 actionLabel: TownL10n.string("common_undo", language: languagePreference)
             ) { [weak self] in
-                guard let self else { return }
+                guard let self, generation == self.hubGeneration else { return }
                 Task { await self.setRoomParticipation(room, status: "joined") }
             }
         } else {
@@ -1007,10 +1118,12 @@ extension LingerAppStore {
     }
 
     public func setRoomArchive(_ room: RoomListItemDTO, archived: Bool) async {
+        let generation = hubGeneration
         let resp = await bridge.dispatch(
             type: "rooms.archive",
             payload: .object(["room_id": .string(room.id), "archived": .bool(archived)])
         )
+        guard generation == hubGeneration else { return }
         if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
             roomsScope.rooms[idx].archivedAt = archived ? ISO8601DateFormatter().string(from: Date()) : nil
         }
@@ -1023,6 +1136,7 @@ extension LingerAppStore {
     }
 
     public func setRoomSortMode(_ mode: RoomSortMode, unpinnedOrder: [String]) async {
+        let generation = hubGeneration
         _ = await bridge.dispatch(
             type: "rooms.setSortMode",
             payload: .object([
@@ -1030,6 +1144,7 @@ extension LingerAppStore {
                 "current_unpinned_order": .array(unpinnedOrder.map { .string($0) }),
             ])
         )
+        guard generation == hubGeneration else { return }
         roomsScope.organization.sortMode = mode.rawValue
         await refreshAllScopes(scopes: ["rooms"])
     }

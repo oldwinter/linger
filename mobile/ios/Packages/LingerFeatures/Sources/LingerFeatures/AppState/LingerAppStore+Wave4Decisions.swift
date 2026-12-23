@@ -37,6 +37,7 @@ extension LingerAppStore {
         card: DecisionCardDTO,
         submission: DecisionSubmission
     ) async -> (ok: Bool, error: String?) {
+        let generation = hubGeneration
         let actorId = effectiveActorIdForDecisions
         let decoded = card.decodeTyped()
         guard let sanitized = submission.sanitizedFor(decoded: decoded, currentActorId: actorId) else {
@@ -96,6 +97,7 @@ extension LingerAppStore {
 
             let payload = sanitized.toCoreBridgePayload(roomId: roomId, decisionId: card.decisionId)
             let resp = await bridge.dispatch(type: "rooms.decideCard", payload: payload)
+            guard generation == hubGeneration else { return (false, nil) }
 
             // Ensure identity scope didn't switch while request was in flight.
             let afterScope = core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
@@ -104,7 +106,9 @@ extension LingerAppStore {
             }
 
             await refreshAllScopes(scopes: ["core", "rooms", "live"])
+            guard generation == hubGeneration else { return (false, nil) }
             await refreshRoomDetail(roomId: roomId)
+            guard generation == hubGeneration else { return (false, nil) }
 
             if resp.code == "PAYLOAD_DIGEST_MISMATCH" || resp.code == "VERSION_CONFLICT" {
                 outboundDeliveryTracker.cancelUnlaunchedAttempt(attempt)
@@ -126,9 +130,12 @@ extension LingerAppStore {
         // Non-outbound decision card submission via real Go CoreBridge.
         let payload = sanitized.toCoreBridgePayload(roomId: roomId, decisionId: card.decisionId)
         let resp = await bridge.dispatch(type: "rooms.decideCard", payload: payload)
+        guard generation == hubGeneration else { return (false, nil) }
         if resp.ok {
             await refreshAllScopes(scopes: ["core", "rooms", "live"])
+            guard generation == hubGeneration else { return (false, nil) }
             await refreshRoomDetail(roomId: roomId)
+            guard generation == hubGeneration else { return (false, nil) }
             let isDeny = sanitized.decision == DecisionVerb.deny || sanitized.decision == DecisionVerb.skipped
             showToast(TownL10n.string(isDeny ? "chat_approval_skipped_toast" : "chat_approval_approved_toast", language: languagePreference))
             return (true, nil)
@@ -249,9 +256,16 @@ extension LingerAppStore {
         return (true, nil)
     }
 
+    var decisionTenantId: String? {
+        core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive).tenantId
+    }
+
     public var effectiveActorIdForDecisions: String {
-        let id = core.currentActorId()
-        return id.isEmpty && core.demoMode ? "act_alex" : id
+        guard simulatedActiveHostOverride == nil else { return "" }
+        if core.demoMode { return core.currentActorId() }
+        // Never take the first actor from a different tenant while the core reconnects.
+        guard let tenant = decisionTenantId else { return "" }
+        return core.identity?.actors.first { $0.tenantId == tenant }?.id ?? ""
     }
 
     // MARK: - Supporting CoreBridge Decision Actions

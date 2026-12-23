@@ -334,21 +334,16 @@ public struct MoreShellView: View {
         sectionEyebrow(TownL10n.string("graphite_common", language: language))
 
         VStack(spacing: 0) {
-            helpersEntryRow
-            TownHairline(startInset: 38)
-
-            if store.isSimpleMode {
-                workspaceRow(
-                    icon: .townLive,
-                    title: TownL10n.string("mode_live", language: language),
-                    detail: store.totalPendingCount > 0
-                        ? TownL10n.format("mode_pending", language: language, Int64(store.totalPendingCount))
-                        : nil
-                ) {
-                    store.selectTab(.live)
-                }
-                TownHairline(startInset: 38)
+            workspaceRow(
+                icon: .townLive,
+                title: TownL10n.string("mode_live", language: language),
+                detail: store.totalPendingCount > 0
+                    ? TownL10n.format("mode_pending", language: language, Int64(store.totalPendingCount))
+                    : nil
+            ) {
+                store.selectTab(.live)
             }
+            TownHairline(startInset: 38)
 
             workspaceRow(
                 icon: .townWork,
@@ -361,15 +356,13 @@ public struct MoreShellView: View {
             }
             TownHairline(startInset: 38)
 
-            if store.isSimpleMode {
-                workspaceRow(
-                    icon: .townLibrary,
-                    title: TownL10n.string("tab_library", language: language)
-                ) {
-                    store.selectTab(.library)
-                }
-                TownHairline(startInset: 38)
+            workspaceRow(
+                icon: .townLibrary,
+                title: TownL10n.string("tab_library", language: language)
+            ) {
+                store.selectTab(.library)
             }
+            TownHairline(startInset: 38)
 
             workspaceRow(
                 icon: .townWaveform,
@@ -488,52 +481,6 @@ public struct MoreShellView: View {
     }
 
     // MARK: - Page 2: CONNECTION & DIAGNOSTICS
-
-    private var helpersEntryRow: some View {
-        let activeCount = store.helpersActiveCount
-        let archivedCount = store.helpersArchivedCount
-        let faces = store.helpersLeadingPreviewFaces
-        let subtitle: String = {
-            if activeCount > 0 && archivedCount > 0 {
-                return TownL10n.format("helpers_entry_count_with_archived", language: language, activeCount, archivedCount)
-            } else if activeCount > 0 {
-                return TownL10n.format("helpers_entry_count", language: language, activeCount)
-            } else {
-                return TownL10n.string("helpers_entry_subtitle", language: language)
-            }
-        }()
-
-        return Button {
-            store.openHelpers()
-        } label: {
-            HStack(spacing: 12) {
-                if faces.isEmpty {
-                    TownIcon(.townSparkles, size: 19, tint: colors.inkSecondary)
-                        .frame(width: 24)
-                } else {
-                    HelperFacesStrip(
-                        helpers: faces,
-                        avatars: store.helpersController.actorAvatars,
-                        size: 24
-                    )
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(TownL10n.string("helpers_title", language: language))
-                        .font(TownTypography.rowTitle)
-                        .foregroundStyle(colors.ink)
-                    Text(subtitle)
-                        .font(TownTypography.badge)
-                        .foregroundStyle(colors.inkMuted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 6)
-                TownIcon(.townChevronRight, size: 14, tint: colors.inkSubtle)
-            }
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
 
     @ViewBuilder
     private var connectionPageContent: some View {

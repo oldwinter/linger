@@ -64,8 +64,9 @@ public struct HelperDetailView: View {
 
                         headerSummaryCard(helper: helper)
 
-                        if !helper.pendingDecisions.isEmpty {
-                            pendingDecisionsSection(helper: helper)
+                        let pending = helper.visibleDecisions(in: store.hub.pending)
+                        if !pending.isEmpty {
+                            pendingDecisionsSection(pending)
                         }
 
                         goalsSection(helper: helper)
@@ -81,7 +82,7 @@ public struct HelperDetailView: View {
                     .padding(16)
                 }
                 .refreshable {
-                    await ctrl.loadDetail(helperId: helperId, refresh: true)
+                    await ctrl.loadDetail(helperId: helperId, refresh: store.core.isConnected && store.effectiveOnline)
                 }
 
                 TownHairline()
@@ -364,20 +365,22 @@ public struct HelperDetailView: View {
         }
     }
 
-    private func pendingDecisionsSection(helper: HelperDTO) -> some View {
+    private func pendingDecisionsSection(_ pending: [PendingDecisionDTO]) -> some View {
         TownCard(background: colors.warnSoft, borderColor: colors.warn.opacity(0.35)) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(TownL10n.string("helpers_detail_decisions_section", language: lang))
                     .font(TownTypography.eyebrow)
                     .foregroundStyle(colors.warnText)
-                ForEach(helper.pendingDecisions) { dec in
+                ForEach(pending) { dec in
+                    let preview = HubRequestPreview(item: dec, bot: nil, language: lang)
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(dec.title)
+                            Text(preview.title)
                                 .font(TownTypography.cardTitle)
                                 .foregroundStyle(colors.ink)
-                            if !dec.summary.isEmpty {
-                                Text(dec.summary)
+                            if !preview.requester.isEmpty {
+                                Text(preview.room.isEmpty || preview.requester == preview.room
+                                     ? preview.requester : "\(preview.requester) · \(preview.room)")
                                     .font(TownTypography.meta)
                                     .foregroundStyle(colors.inkSecondary)
                                     .lineLimit(2)
@@ -388,10 +391,9 @@ public struct HelperDetailView: View {
                             label: TownL10n.string("helpers_detail_open_decision", language: lang),
                             primary: true
                         ) {
-                            let targetRoom = dec.roomId.isEmpty ? helper.roomId : dec.roomId
                             Task {
                                 await store.openRoomFromHelper(
-                                    roomId: targetRoom,
+                                    roomId: dec.roomId,
                                     focusMessageId: dec.messageId.isEmpty ? nil : dec.messageId
                                 )
                             }

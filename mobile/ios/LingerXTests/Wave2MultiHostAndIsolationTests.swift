@@ -199,6 +199,28 @@ final class Wave2MultiHostAndIsolationTests: XCTestCase {
         XCTAssertFalse(plainState.canTryLanUpgrade)
     }
 
+    func testOfflineQueueRequiresAScopedActiveRoomAndAnUnlockedAccount() async throws {
+        let store = LingerAppStore(
+            bridge: MockCoreBridge(), launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
+            lockAuthenticator: MockBiometricAuthenticator(), lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+        await store.ensureStarted(systemDark: true)
+        let room = try XCTUnwrap(store.roomsScope.rooms.first)
+        XCTAssertFalse(store.canQueueOfflineMessage(in: room))
+        store.core.online = false
+        store.core.phase = "reconnecting"
+        XCTAssertTrue(store.canQueueOfflineMessage(in: room))
+        XCTAssertFalse(store.canQueueOfflineMessage(in: nil))
+        XCTAssertFalse(store.canQueueOfflineMessage(in: RoomListItemDTO(id: room.id, tenantId: "another", name: "Other")))
+        store.core.biometricLocked = true
+        XCTAssertFalse(store.canQueueOfflineMessage(in: room))
+        store.core.biometricLocked = false
+        store.core.phase = "expired"
+        XCTAssertFalse(store.canQueueOfflineMessage(in: room))
+    }
+
     func testAppStoreMultiHostLifecycleSwitchRenameProbeUpgradeOfflineAndUnpair() async {
         let mockBridge = MockCoreBridge()
         let draftSecrets = InMemorySecretStore()
@@ -223,7 +245,10 @@ final class Wave2MultiHostAndIsolationTests: XCTestCase {
 
         // Switch to Office Mac Mini (Relay) -> caches purged & rooms refreshed.
         let workHost = store.savedHosts.first { $0.id == "host_work_mini" }!
+        store.route = .connect
         await store.switchHost(workHost)
+        XCTAssertEqual(store.route, .main(store.activeTab))
+        XCTAssertTrue(store.toastMessage?.contains(workHost.name) == true)
         XCTAssertEqual(store.activeHostProfile?.id, "host_work_mini")
         XCTAssertEqual(store.roomsScope.rooms.first?.id, "room_work_1")
         XCTAssertTrue(store.isolation.roomMessagesCache.isEmpty)

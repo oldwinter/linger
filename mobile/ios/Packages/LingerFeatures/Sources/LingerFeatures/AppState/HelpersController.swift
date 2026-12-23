@@ -11,6 +11,8 @@ public final class HelpersController {
     // Scope & identity isolation
     public private(set) var scopeKey: WorkIdentityScopeKey?
     private var scopeGeneration: UInt64 = 0
+    private var listRequest: UInt64 = 0
+    private var detailRequest: UInt64 = 0
     private var completionPreviewSeq: UInt64 = 0
 
     // Main Helpers list & detail state
@@ -33,6 +35,7 @@ public final class HelpersController {
 
     // Dependencies
     private let bridge: any CoreBridgeClient
+    private let canLoadList: (Bool) -> Bool
     private let isDemoMode: () -> Bool
     private let isOffline: () -> Bool
     private let languageProvider: () -> AppLanguagePreference
@@ -40,12 +43,14 @@ public final class HelpersController {
     private let onRefreshScopes: ([String]) async -> Void
     private let onRecordIsolation: ([String]) -> Void
 
+    var usePrimaryDemoFixtures = true
     private var demoSeedLanguage: AppLanguagePreference?
     private var demoMutated: Bool = false
     private var localSeq: Int = 100
 
     public init(
         bridge: any CoreBridgeClient,
+        canLoadList: @escaping (Bool) -> Bool = { _ in true },
         isDemoMode: @escaping () -> Bool,
         isOffline: @escaping () -> Bool,
         languageProvider: @escaping () -> AppLanguagePreference,
@@ -54,6 +59,7 @@ public final class HelpersController {
         onRecordIsolation: @escaping ([String]) -> Void
     ) {
         self.bridge = bridge
+        self.canLoadList = canLoadList
         self.isDemoMode = isDemoMode
         self.isOffline = isOffline
         self.languageProvider = languageProvider
@@ -97,6 +103,7 @@ public final class HelpersController {
     }
 
     public func resetAllState() {
+        scopeKey = nil
         scopeGeneration &+= 1
         completionPreviewSeq &+= 1
         helpers = []
@@ -125,10 +132,10 @@ public final class HelpersController {
 
     private func seedDemo(language: AppLanguagePreference) {
         demoSeedLanguage = language
-        let seeded = Wave6DemoFixtures.demoHelpers(language: language)
+        let seeded = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoHelpers(language: language) : []
         helpers = seeded
         recoveredDrafts = seeded.flatMap(\.recoveredDrafts)
-        actorAvatars = Wave6DemoFixtures.demoActorAvatars()
+        actorAvatars = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoActorAvatars() : [:]
         offline = isOffline()
         loaded = true
         loading = false
@@ -146,29 +153,51 @@ public final class HelpersController {
 
     // MARK: - List & Detail
 
+    func invalidateReads() {
+        listRequest &+= 1
+        detailRequest &+= 1
+        loading = false
+        detailLoading = false
+    }
+
     public func loadHelpers(refresh: Bool = false) async {
+        guard canLoadList(refresh) else { return }
         let gen = scopeGeneration
         if isDemoMode() {
             seedDemoIfNeeded(language: languageProvider())
             offline = isOffline()
             return
         }
+        listRequest &+= 1
+        let request = listRequest
         loading = true
         error = nil
         let resp = await bridge.dispatch(
             type: "helpers.list",
             payload: .object(["refresh": .bool(refresh)])
         )
-        guard gen == scopeGeneration else { return }
+        guard gen == scopeGeneration, request == listRequest else { return }
         loading = false
-        loaded = true
+        guard canLoadList(refresh) else { return }
         if resp.ok, let data = resp.data,
            let decoded = try? data.decode(HelpersScopeDTO.self)
         {
+            if let scopeKey {
+                guard scopeKey.hostId == decoded.hostId, scopeKey.tenantId == decoded.tenantId else { return }
+            }
+            loaded = true
             helpers = decoded.helpers
             recoveredDrafts = decoded.recoveredDrafts
             actorAvatars = decoded.actorAvatars
             offline = decoded.offline || isOffline()
+            if let id = activeDetail?.helper.id {
+                if let current = helpers.first(where: { $0.id == id }) {
+                    syncActiveDetailIfMatching(current)
+                    activeDetail?.offline = offline
+                } else {
+                    activeDetail = nil
+                }
+            }
             error = nil
             onRecordIsolation(decoded.helpers.map(\.id))
         } else {
@@ -180,7 +209,7 @@ public final class HelpersController {
     public func loadDetail(helperId: String, refresh: Bool = false, preserveError: Bool = false) async {
         let gen = scopeGeneration
         let cleanId = helperId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return }
+        guard !cleanId.isEmpty, canLoadList(refresh) else { return }
 
         if isDemoMode() {
             seedDemoIfNeeded(language: languageProvider())
@@ -212,6 +241,14 @@ public final class HelpersController {
             return
         }
 
+        // Even refresh=false may fetch overview, messages and documents in Go.
+        // Offline, only the list is a local read. Both detail screens can use it.
+        guard canLoadList(true) else {
+            await loadHelpers()
+            return
+        }
+        detailRequest &+= 1
+        let request = detailRequest
         detailLoading = true
         if !preserveError { error = nil }
         let resp = await bridge.dispatch(
@@ -221,11 +258,14 @@ public final class HelpersController {
                 "refresh": .bool(refresh),
             ])
         )
-        guard gen == scopeGeneration else { return }
+        guard gen == scopeGeneration, request == detailRequest else { return }
         detailLoading = false
+        guard canLoadList(true) else { return }
         if resp.ok, let data = resp.data,
            let decoded = try? data.decode(HelperDetailDTO.self)
         {
+            guard decoded.helper.id == cleanId,
+                  decoded.helper.tenantId.isEmpty || decoded.helper.tenantId == scopeKey?.tenantId else { return }
             activeDetail = decoded
             for (k, v) in decoded.actorAvatars {
                 actorAvatars[k] = v

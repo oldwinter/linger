@@ -3,9 +3,6 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-/// Scoped floating composer matching Scheme A Graphite Workbench & Android `RoomChatComposer.kt`:
-/// reply/quote bar, multi-attachment upload strip, inline `@Mention` & `/Skill` strips,
-/// multi-line auto-growing field, coral `#FF7262` voice button, Send button, and Stop button.
 public struct ChatComposerView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -19,6 +16,7 @@ public struct ChatComposerView: View {
     public let replyTarget: MessageDTO?
     public let isStreaming: Bool
     @Binding public var draft: String
+    @State private var queueGeneration: UInt64?
     public let onDraftChange: (String) -> Void
     public let onClearReply: () -> Void
     public let onOpenAttach: () -> Void
@@ -109,11 +107,11 @@ public struct ChatComposerView: View {
                 inlineSkillStrip(query: slashQ, matches: matchedSkills)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 3) {
                 Button(action: onOpenAttach) {
                     TownIcon(.townPlus, size: 17, tint: colors.ink)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.muted))
+                        .background(Circle().fill(colors.hubDetail))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                 }
                 .buttonStyle(.plain)
@@ -131,28 +129,21 @@ public struct ChatComposerView: View {
                     axis: .vertical
                 )
                 .lineLimit(1 ... 5)
-                .font(TownTypography.body)
+                .font(.body)
                 .foregroundStyle(colors.ink)
-                .tint(colors.focus)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
-                .frame(minHeight: TownSpacing.touchTarget)
-                .background(
-                    RoundedRectangle(cornerRadius: TownRadius.composer, style: .continuous)
-                        .fill(colors.muted)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: TownRadius.composer, style: .continuous)
-                                .stroke(colors.borderHairline, lineWidth: 0.75)
-                        )
-                )
+                .tint(.blue)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("chat.draft")
 
                 primaryActionButton
             }
+            .padding(4)
+            .background(colors.hubPanel, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, 12)
-            .padding(.top, 4)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
         }
-        .background(colors.canvasChat)
+        .background(colors.hubDetail)
     }
 
     private var primaryActionButton: some View {
@@ -169,25 +160,55 @@ public struct ChatComposerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(TownL10n.string("ios_chat_stop_a11y", language: language))
             } else if canSend {
-                Button(action: onSend) {
-                    TownIcon(.townSendUp, size: 17, tint: colors.onPrimary)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.ink))
-                        .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(TownL10n.string("chat_send_a11y", language: language))
+                sendButton
             } else {
                 Button(action: onStartVoice) {
-                    TownIcon(.townWaveform, size: 18, tint: Color(sRGBHex: 0x221513))
+                    TownIcon(.townWaveform, size: 18, tint: colors.ink)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.voiceAction))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(TownL10n.string("chat_voice_a11y", language: language))
             }
         }
+    }
+
+    private var sendButton: some View {
+        let offline = store.isEffectivelyOffline
+        let canQueue = offline && store.canQueueOfflineMessage(in: room)
+        let disabled = offline && !canQueue
+        let queueTitle = store.hubText("queue")
+        return Button {
+            if canQueue { queueGeneration = store.hubGeneration }
+            else if !store.isEffectivelyOffline { onSend() }
+        } label: {
+            Group {
+                if canQueue {
+                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.white)
+                } else {
+                    TownIcon(.townSendUp, size: 17, tint: disabled ? colors.hubHint : .white)
+                }
+            }
+            .frame(width: 40, height: 40)
+            .background(Circle().fill(disabled ? colors.hubDetail : .blue))
+            .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityIdentifier("chat.send")
+        .accessibilityLabel(canQueue ? queueTitle : TownL10n.string("chat_send_a11y", language: language))
+        .accessibilityHint(disabled ? TownL10n.string("ios_chat_offline_bar", language: language) : "")
+        .confirmationDialog(queueTitle, isPresented: Binding(
+            get: { queueGeneration != nil },
+            set: { if !$0 { queueGeneration = nil } }
+        ), titleVisibility: .visible) {
+            Button(queueTitle) {
+                guard queueGeneration == store.hubGeneration, store.canQueueOfflineMessage(in: room),
+                      room?.id == roomId, canSend else { return }
+                onSend()
+            }
+            Button(TownL10n.string("common_cancel", language: language), role: .cancel) {}
+        } message: { Text(store.hubText("queueHint")) }
     }
 
     private func replyPreviewBanner(_ target: MessageDTO) -> some View {

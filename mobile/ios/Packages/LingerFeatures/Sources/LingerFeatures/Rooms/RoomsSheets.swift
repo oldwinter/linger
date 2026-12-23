@@ -25,6 +25,9 @@ public struct CreateRoomSheet: View {
 
     public init(store: LingerAppStore) {
         self.store = store
+        if let id = store.newSessionActorID, store.libraryScope.agents.contains(where: { $0.actor.id == id }) {
+            _selectedAgentIds = State(initialValue: [id])
+        }
     }
 
     private var availableAssistants: [TenantAgentDTO] {
