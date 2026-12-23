@@ -1,6 +1,8 @@
 package dev.oldwinter.lingerx.ui.components
 
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
@@ -70,6 +72,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.rootDestinations
+import dev.oldwinter.lingerx.ui.theme.TownColors
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.time.Duration
@@ -209,20 +212,32 @@ private val BottomTabs = rootDestinations.map { tab ->
 @Composable
 private fun NavigationIcon(spec: BottomTabSpec, tint: Color, needsYouCount: Int, waitingBots: Int, unreadRooms: Int) {
     val badge = when (spec.tab) {
-        RootTab.FEED -> needsYouCount
         RootTab.BOTS -> waitingBots
         RootTab.ACTIVITY -> unreadRooms
         else -> 0
     }
-    Box(Modifier.heightIn(min = 28.dp), contentAlignment = Alignment.Center) {
+    val status = when (spec.tab) {
+        RootTab.FEED -> stringResource(R.string.bot_waiting_count, needsYouCount)
+        RootTab.BOTS -> stringResource(R.string.bot_waiting_count, waitingBots)
+        RootTab.ACTIVITY -> "${stringResource(R.string.bot_unread)} $unreadRooms"
+        else -> ""
+    }
+    Box(Modifier.heightIn(min = 28.dp).semantics { if (status.isNotEmpty()) stateDescription = status },
+        contentAlignment = Alignment.Center) {
         TownIcon(spec.iconRes, null, 23.dp, tint)
         if (badge > 0) {
-            Text(badge.toString(), fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
+            Text(if (badge > 99) "99+" else badge.toString(), maxLines = 1, fontSize = 10.sp, lineHeight = 13.sp, color = Color.White,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp)
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-2).dp).clearAndSetSemantics {}
                     .background(Color(0xFFCF2934), CircleShape).padding(horizontal = 4.dp, vertical = 1.dp))
         }
     }
+}
+
+internal fun TownColors.bottomTabLabel(selected: Boolean): Color = when {
+    selected -> ink
+    isDark -> inkSubtle
+    else -> inkMuted
 }
 
 @Composable
@@ -254,7 +269,7 @@ fun TownBottomBar(
                     NavigationIcon(spec, tint, needsYouCount, waitingBots, unreadRooms)
                     Text(stringResource(spec.labelRes), fontSize = 11.sp, lineHeight = 14.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        color = colors.bottomTabLabel(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

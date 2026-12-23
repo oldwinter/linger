@@ -9,10 +9,13 @@ internal data class BotProfile(
     val requests: List<PendingDecisionDto>,
     val working: Boolean,
     val online: Boolean,
+    val knownIdentity: Boolean = false,
 ) {
     val id get() = actor.id
     val name get() = actor.displayName
-    val direct get() = rooms.firstOrNull { it.isDirect }
+    val direct get() = rooms.firstOrNull { room ->
+        room.isDirect && (room.directPeer ?: room.memberPreview.singleOrNull { it.kind == "agent" })?.id == id
+    }
 }
 
 internal data class BotEvent(
@@ -41,6 +44,10 @@ internal data class BotWorkspace(
 
     // Never use the first member of a multi-agent room as the owner of a message.
     fun botFor(roomId: String, messageId: String?): BotProfile? {
+        if (messageId != null) {
+            bots.singleOrNull { bot -> bot.requests.any { it.roomId == roomId && it.messageId == messageId } }
+                ?.let { return it }
+        }
         val author = activity.firstOrNull { it.room.id == roomId && it.source.messageId == messageId }
         val bot = byId[author?.authorId]
         if (bot != null && bot.rooms.any { it.id == roomId }) return bot
@@ -63,6 +70,30 @@ internal fun List<RoomRunStatusDto>.latestFinishedRun() =
     filter { !it.isActive && it.runId.isNotBlank() }.maxByOrNull {
         runCatching { Instant.parse(it.updatedAt) }.getOrDefault(Instant.MIN)
     }
+
+// Privileged account, tool and access prompts keep the confirmation as the headline.
+// A card cannot establish its own identity or substitute a different display name.
+internal fun DecisionCardDto.headlineBot(bot: BotProfile?): String? {
+    if (bot == null || !bot.knownIdentity || requester.kind != "agent" || bot.id != requester.id ||
+        requester.displayName.isNotBlank() && requester.displayName != bot.name ||
+        kind != "question" && kind != "runtime_permission" ||
+        agentChange != null || browserConnection != null || cliActionConfirmation != null ||
+        computerPermission != null || connectionAuth != null || connectorWrite != null ||
+        externalAccessRequest != null || profileSetup != null || providerKey != null ||
+        roomCreation != null || searchKey != null
+    ) return null
+    return bot.name
+}
+
+internal fun MessageDto.sourceBotId(tenantId: String): String? {
+    if (this.tenantId.isNotBlank() && this.tenantId != tenantId) return null
+    val requester = card?.requester
+    if (requester != null && requester.id.isNotBlank()) return requester.id.takeIf { requester.kind == "agent" }
+    return author.id.takeIf { it.isNotBlank() && author.kind == "agent" && author.tenantId == tenantId }
+}
+
+internal fun LingerUiState.canUseBotOperations(): Boolean =
+    nativeCoreActive && !core.biometricLocked && (core.demoMode || core.isConnected && core.online)
 
 private fun String.eventTime(): Long = runCatching { Instant.parse(this).toEpochMilli() }.getOrDefault(0)
 
@@ -117,11 +148,12 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
             room.latestMessage?.author?.let { register(it, room) }
         }
     }
+    val known = actors.keys.toSet()
     requests.forEach { decision ->
         val room = roomById.getValue(decision.roomId)
         val actor = decision.card.requester
-        if (!room.isDirect && actor.kind == "agent") {
-            register(ActorRefDto(actor.id, tenant, actor.kind, actor.displayName), room)
+        if (actor.kind == "agent" && actor.id.isNotBlank()) {
+            register(ActorRefDto(actor.id, tenant, actor.kind, actor.displayName), room.takeUnless { it.isDirect })
         }
     }
     val active = liveScope.activeRuns.filter { it.isActive && it.roomId in roomById }
@@ -135,11 +167,12 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
         val savedRooms = membership[actor.id].orEmpty().mapNotNull { roomById[it] }
         BotProfile(
             actor, agents[actor.id]?.description.orEmpty(), savedRooms,
-            requests.filter { it.card.requester.id == actor.id && it.roomId in membership[actor.id].orEmpty() },
-            actor.id in explicitWorkers || savedRooms.any { it.isDirect && it.id in working } ||
+            requests.filter { it.card.requester.kind == "agent" && it.card.requester.id == actor.id },
+            actor.id in explicitWorkers || savedRooms.any { it.isDirect && it.directPeer?.id == actor.id && it.id in working } ||
                 (availability?.activeTaskCount ?: 0L) > 0,
-            core.online && core.isConnected && (savedRooms.any { it.isDirect && it.directPeerActive == true } ||
+            core.online && core.isConnected && (savedRooms.any { it.directPeer?.id == actor.id && it.directPeerActive == true } ||
                 availability?.status in setOf("ready", "busy", "working")),
+            knownIdentity = actor.id in known,
         )
     }.sortedWith(compareByDescending<BotProfile> { it.requests.size }.thenByDescending { it.working })
     val decisions = requests.associateBy { it.roomId to it.messageId }
@@ -170,9 +203,10 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
     if (oldKey == next.identityKey()) return next
     return next.copy(
         roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
-        settingsScope = settingsScope.copy(hosts = emptyList(), activeHost = null),
-        workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null,
-        activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null,
+        settingsScope = SettingsScopeDto(prefs = incoming.prefs, activeLocale = incoming.activeLocale),
+        workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null, discovered = emptyList(),
+        pendingPairConfirmation = null, bannerError = null, lastCoreTransientError = null, pinProbe = null, pinProbeBusy = false,
+        activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null, profile = null,
         route = if (route is AppRoute.Connect || route is AppRoute.Main) route else AppRoute.Main(),
     )
 }

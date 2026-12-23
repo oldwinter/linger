@@ -177,6 +177,85 @@ class BotWorkspaceTest {
         assertNull(foreign.merge(current)?.activeRoomDetail)
     }
 
+    @Test fun delegatedDecisionBelongsToItsRequesterWithoutGrantingDirectRoomMembership() {
+        val delegate = MessageCardActorRefDto(other.id, "agent", other.displayName)
+        val delegated = pending.copy(roomId = dm.id, card = pending.card.copy(requester = delegate))
+        val scoped = state.copy(roomsScope = RoomsScopeDto(rooms = listOf(dm), pendingDecisions = listOf(delegated)),
+            liveScope = LiveScopeDto(pendingDecisions = listOf(delegated)))
+        val index = scoped.botWorkspace()
+        assertEquals(1, index.needsYou)
+        assertEquals(1, index.waitingBots)
+        val profile = index.byId.getValue(other.id)
+        assertEquals(listOf(delegated), profile.requests)
+        assertNull(profile.direct)
+        assertTrue(profile.rooms.isEmpty())
+        assertNull(delegated.card.headlineBot(profile))
+        assertEquals(other.id, index.botFor(dm.id, delegated.messageId)?.id)
+        assertEquals(bot.id, index.botFor(dm.id, null)?.id)
+        assertTrue(index.byId.getValue(bot.id).requests.isEmpty())
+        val ambiguous = dm.copy(directPeer = null, memberPreview = listOf(other, bot))
+        val unknown = scoped.copy(roomsScope = scoped.roomsScope.copy(rooms = listOf(ambiguous))).botWorkspace()
+        assertEquals(1, unknown.waitingBots)
+        assertNull(unknown.botFor(dm.id, null))
+    }
+
+    @Test fun onlyKnownMatchingRequestersCanHeadlineOrdinaryRequests() {
+        val profile = state.botWorkspace().byId.getValue(bot.id)
+        assertEquals(bot.displayName, pending.card.headlineBot(profile))
+        assertNull(pending.card.copy(kind = "connection_auth").headlineBot(profile))
+        assertNull(pending.card.copy(connectorWrite = CoreBridgeJson.encodeToJsonElement(1)).headlineBot(profile))
+        assertNull(pending.card.copy(requester = pending.card.requester.copy(displayName = "Wrong")).headlineBot(profile))
+        assertNull(pending.card.copy(requester = pending.card.requester.copy(kind = "human")).headlineBot(profile))
+        assertNull(pending.card.headlineBot(null))
+        assertNull(pending.card.headlineBot(profile.copy(knownIdentity = false)))
+    }
+
+    @Test fun aSharedChatKeepsTheOriginalBotEvenAfterTheDecisionLeavesTheFeed() {
+        val msg = MessageDto(id = pending.messageId, tenantId = group.tenantId, roomId = group.id,
+            author = other, card = pending.card.copy(status = "closed"))
+        assertEquals(bot.id, msg.sourceBotId("t"))
+        assertEquals(other.id, msg.copy(card = null).sourceBotId("t"))
+        assertNull(msg.copy(card = null, author = other.copy(tenantId = "foreign")).sourceBotId("t"))
+        assertNull(msg.sourceBotId("foreign"))
+        assertNull(msg.copy(card = pending.card.copy(requester = MessageCardActorRefDto("me", "human"))).sourceBotId("t"))
+    }
+
+    @Test fun aPartialIdentityChangeRequiresOneLocalHydrationAndDropsAllPreviousOverlays() {
+        val old = state.copy(profile = RootTab.FEED to bot.id,
+            activeVoiceSession = VoicePreparedSessionDto(roomId = dm.id),
+            minimizedVoice = MinimizedVoiceCall(dm.id, "room", bot.id, bot.displayName),
+            settingsScope = SettingsScopeDto(hosts = listOf(host)), bannerError = "old")
+        val nextHost = core.copy(activeHost = host.copy(id = "new"))
+        fun snapshot(incoming: CoreScopeDto) = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1,
+            data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(incoming))), old.identityKey())
+        val scopes = listOf("core", "room:dm")
+        assertNull(snapshot(core.copy(online = false)).hydrationScopes(scopes))
+        val change = snapshot(nextHost)
+        assertEquals(workspaceScopes + "room:dm", change.hydrationScopes(scopes))
+        assertNull(change.hydrationScopes(workspaceScopes))
+        val clean = requireNotNull(change.merge(old))
+        assertNull(clean.activeVoiceSession)
+        assertNull(clean.minimizedVoice)
+        assertNull(clean.profile)
+        assertNull(clean.bannerError)
+        assertTrue(clean.settingsScope.hosts.isEmpty())
+        assertTrue(clean.roomsScope.rooms.isEmpty())
+    }
+
+    @Test fun aLateUnlockedSnapshotCannotRevealTheWorkspaceOrReenableOfflineOperations() {
+        val online = core.copy(online = true)
+        val locked = state.copy(core = online.copy(biometricLocked = true))
+        val late = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1,
+            data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(online))), locked.identityKey())
+        val stillLocked = requireNotNull(late.merge(locked))
+        assertTrue(stillLocked.core.biometricLocked)
+        assertFalse(stillLocked.canUseBotOperations())
+        assertTrue(stillLocked.botWorkspace().bots.isEmpty())
+        assertFalse(state.copy(core = online.copy(online = false)).canUseBotOperations())
+        assertTrue(state.copy(core = online).canUseBotOperations())
+        assertFalse(state.copy(core = online.copy(demoMode = true, biometricLocked = true)).canUseBotOperations())
+    }
+
     @Test fun twoRequestsFromOneBotHaveTwoTargetsAndOneBotBadge() {
         listOf(dm, group).forEach { room ->
             val next = pending.copy(roomId = room.id, messageId = "second", card = pending.card.copy(decisionId = "d2"))

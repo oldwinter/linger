@@ -163,7 +163,7 @@ private sealed interface TopLevelDestination {
     data class Helpers(val route: AppRoute) : TopLevelDestination
 }
 
-private data class ActiveToastPayload(
+internal data class ActiveToastPayload(
     val message: String,
     val isError: Boolean,
     val actionLabel: String?,
@@ -234,7 +234,7 @@ class MainActivity : FragmentActivity() {
                 is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
                 else -> true
             }
-            BackHandler(enabled = interceptBack) {
+            BackHandler(enabled = interceptBack && !state.core.biometricLocked) {
                 viewModel.navigateBack()
             }
 
@@ -246,19 +246,46 @@ class MainActivity : FragmentActivity() {
                     adaptive = adaptive,
                 ) {
                     val colors = TownTheme.colors
+                    // A Compose sheet owns a separate window. Remove the entire workspace
+                    // while locked so no sheet, navigation target or toast survives above it.
+                    val locked = state.core.biometricLocked
+                    val lockTitle = stringResource(R.string.settings_lock_title)
+                    val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
+                    LaunchedEffect(locked, biometricAvailable) {
+                        if (!locked) {
+                            biometricError = null
+                        } else if (biometricAvailable) {
+                            promptUnlock(lockTitle, lockSubtitle)
+                        }
+                    }
+                    if (locked) {
+                        BiometricLockScreen(
+                            onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
+                            biometricAvailable = biometricAvailable,
+                            errorMessage = biometricError,
+                            onDismissError = { biometricError = null },
+                            onOpenSecuritySettings = { openSecuritySettings() },
+                            onDisableLockAndUnlock = {
+                                biometricError = null
+                                viewModel.settings.setBiometricLock(false)
+                                viewModel.settings.reportBiometricLocked(false)
+                            },
+                        )
+                        return@TownTheme
+                    }
                     val showNavRail = adaptive.useNavRail &&
                         state.route !is AppRoute.Connect &&
                         state.route !is AppRoute.Voice &&
                         !((state.route as? AppRoute.LocalChat)?.returnRoute is AppRoute.Connect) &&
                         !((state.route as? AppRoute.OnDeviceSettings)?.returnRoute is AppRoute.Connect)
                     val showMinimizedVoice = state.minimizedVoice != null && state.route !is AppRoute.Voice
-                    var lastMinimizedVoice by remember { mutableStateOf(state.minimizedVoice) }
+                    var lastMinimizedVoice by remember(state.identityKey()) { mutableStateOf(state.minimizedVoice) }
                     if (state.minimizedVoice != null) {
                         lastMinimizedVoice = state.minimizedVoice
                     }
 
                     val activeToast = rememberActiveToast(state = state, viewModel = viewModel)
-                    var lastToast by remember { mutableStateOf(activeToast) }
+                    var lastToast by remember(state.identityKey()) { mutableStateOf(activeToast) }
                     if (activeToast != null) {
                         lastToast = activeToast
                     }
@@ -403,40 +430,14 @@ class MainActivity : FragmentActivity() {
                             onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
                         )
 
-                        // App Lock cover: the Go core sets biometric_locked on cold start
-                        // and on suspend while prefs.biometric_lock is on.
-                        val locked = state.core.biometricLocked && state.core.prefs.biometricLock
                         val pendingPair = state.pendingPairConfirmation
-                        if (!locked && !state.core.biometricLocked && pendingPair != null) {
+                        if (pendingPair != null) {
                             DeepLinkPairConfirmSheet(
                                 pending = pendingPair,
                                 activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
                                 busy = state.busy,
                                 onConfirm = { viewModel.confirmPendingPair() },
                                 onDismiss = { viewModel.cancelPendingPair() },
-                            )
-                        }
-                        val lockTitle = stringResource(R.string.settings_lock_title)
-                        val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
-                        LaunchedEffect(locked, biometricAvailable) {
-                            if (!locked) {
-                                biometricError = null
-                            } else if (biometricAvailable) {
-                                promptUnlock(lockTitle, lockSubtitle)
-                            }
-                        }
-                        if (locked) {
-                            BiometricLockScreen(
-                                onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
-                                biometricAvailable = biometricAvailable,
-                                errorMessage = biometricError,
-                                onDismissError = { biometricError = null },
-                                onOpenSecuritySettings = { openSecuritySettings() },
-                                onDisableLockAndUnlock = {
-                                    biometricError = null
-                                    viewModel.settings.setBiometricLock(false)
-                                    viewModel.settings.reportBiometricLocked(false)
-                                },
                             )
                         }
                     }
@@ -574,7 +575,7 @@ private fun LocalizedContextProvider(
 }
 
 @Composable
-private fun rememberActiveToast(
+internal fun rememberActiveToast(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
 ): ActiveToastPayload? {
@@ -680,7 +681,9 @@ private fun LingerRootRouter(
         LocalTabStates provides holder,
         LocalReviewEdits provides viewModel.reviewEdits.session(state),
     ) {
-        WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+        androidx.compose.runtime.key(state.identityKey()) {
+            WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+        }
     }
 }
 

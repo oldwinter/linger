@@ -25,13 +25,20 @@ import dev.oldwinter.lingerx.ui.theme.TownTheme
 internal val LocalBotOperations = staticCompositionLocalOf<OpsController> { error("Missing bot operations") }
 
 @Composable
-internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel): OpsController =
-    key(state.identityKey()) {
+internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel): OpsController {
+    val owner = state.identityKey()
+    val available = state.canUseBotOperations()
+    return key(owner, available) {
         val scope = rememberCoroutineScope()
-        val ops = remember { OpsController(scope, opsCoreGateway(state.nativeCoreActive), onToast = { vm.showToast(it) }) }
+        val ops = remember {
+            val gateway = object : OpsCoreGateway {
+                override val isActive get() = vm.uiState.value.let { it.identityKey() == owner && it.canUseBotOperations() }
+                override fun dispatch(type: String, payload: kotlinx.serialization.json.JsonElement?) =
+                    if (isActive) CoreBridge.dispatch(type, payload) else ActionResponseDto(ok = false)
+            }
+            OpsController(scope, gateway, onToast = { if (gateway.isActive) vm.showToast(it) })
+        }
         val tab = (state.route as? AppRoute.Main)?.tab
-        val available = !state.core.biometricLocked && state.nativeCoreActive &&
-            (state.core.demoMode || state.core.isConnected && state.core.online)
         LaunchedEffect(tab, available) {
             if (available && (tab == RootTab.BOTS || tab == RootTab.FEED && !ops.state.value.agentsLoaded)) {
                 ops.refreshAgents(silent = tab == RootTab.FEED)
@@ -39,11 +46,12 @@ internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel)
         }
         ops
     }
+}
 
 @Composable
 internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel) {
     val index = LocalBotWorkspace.current
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = state.profile?.takeIf { it.first == tab }?.second
     var create by rememberSaveable { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
     val pages = rememberSaveableStateHolder()
@@ -54,50 +62,12 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     val offline = stringResource(R.string.graphite_offline)
     if (bot != null) {
         pages.SaveableStateProvider("profile:${bot.id}") {
-            BotDetail(bot, state, vm) { selected = null }
+            BotDetail(bot, state, vm) { vm.showBotProfile(tab, null) }
         }
     } else {
-        pages.SaveableStateProvider("list") {
-            Column(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush).statusBarsPadding()
-                .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
-                .imePadding()) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    val title = when (tab) {
-                        RootTab.BOTS -> R.string.bot_bots
-                        RootTab.SESSIONS -> R.string.bot_sessions
-                        RootTab.ACTIVITY -> R.string.bot_activity
-                        else -> R.string.bot_feed
-                    }
-                    BotText(stringResource(title), Modifier.weight(1f).semantics { heading() }, 22, weight = FontWeight.Bold)
-                    when (tab) {
-                        RootTab.FEED -> BotButton(R.drawable.ic_town_settings, R.string.graphite_settings) {
-                            vm.selectTab(RootTab.PREFERENCES)
-                        }
-                        RootTab.BOTS -> BotButton(R.drawable.ic_town_plus, R.string.bot_new_bot) {
-                            if (online && state.nativeCoreActive) ops.openCreateAgent() else vm.showToast(offline)
-                        }
-                        RootTab.SESSIONS -> {
-                            Row(Modifier.widthIn(max = 155.dp).heightIn(min = 48.dp).clickable { devices = true },
-                                verticalAlignment = Alignment.CenterVertically) {
-                                BotText(state.core.activeHost?.name.orEmpty().ifBlank { stringResource(R.string.bot_devices) },
-                                    Modifier.weight(1f, fill = false), 14, TownTheme.colors.inkSecondary)
-                                TownIcon(R.drawable.ic_town_chevron_down, null, 16.dp)
-                            }
-                            BotButton(R.drawable.ic_town_more_horiz, R.string.bot_manage) { vm.selectTab(RootTab.ROOMS) }
-                        }
-                        else -> Unit
-                    }
-                }
-                if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    14, requestOrange, lines = 3)
-                when (tab) {
-                    RootTab.FEED -> BotFeed(state, vm, !create && !devices, { selected = it.id }, { create = true }, { devices = true })
-                    RootTab.BOTS -> BotDirectory(state, vm) { selected = it.id }
-                    RootTab.SESSIONS -> SessionList(state, vm) { create = true }
-                    RootTab.ACTIVITY -> ActivityList(state, vm)
-                    else -> Unit
-                }
+        TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
+            pages.SaveableStateProvider("list") {
+                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, { create = true }, !create && !devices)
             }
         }
     }
@@ -107,6 +77,57 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     }
     if (devices) DeviceChooser(state, vm) { devices = false }
     if (online && bot == null && tab == RootTab.BOTS) AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
+}
+
+@Composable
+private fun BotListContent(
+    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String, ops: OpsController,
+    devices: () -> Unit, create: () -> Unit, canPrompt: Boolean,
+) {
+    Column(Modifier.fillMaxSize().statusBarsPadding()
+        .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
+        .imePadding()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val title = when (tab) {
+                RootTab.BOTS -> R.string.bot_bots
+                RootTab.SESSIONS -> R.string.bot_sessions
+                RootTab.ACTIVITY -> R.string.bot_activity
+                else -> R.string.bot_feed
+            }
+            BotText(stringResource(title), Modifier.weight(1f).semantics { heading() }, 22, weight = FontWeight.Bold)
+            when (tab) {
+                RootTab.FEED -> BotButton(R.drawable.ic_town_settings, R.string.graphite_settings) {
+                    vm.selectTab(RootTab.PREFERENCES)
+                }
+                RootTab.BOTS -> BotButton(R.drawable.ic_town_plus, R.string.bot_new_bot) {
+                    if (online && state.nativeCoreActive) ops.openCreateAgent() else vm.showToast(offline)
+                }
+                RootTab.SESSIONS -> {
+                    val deviceLabel = stringResource(R.string.bot_devices)
+                    Row(Modifier.widthIn(max = 155.dp).heightIn(min = 48.dp)
+                        .semantics { contentDescription = deviceLabel }
+                        .clickable(role = Role.Button, onClick = devices),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        BotText(state.core.activeHost?.name.orEmpty().ifBlank { stringResource(R.string.bot_devices) },
+                            Modifier.weight(1f, fill = false), 14, TownTheme.colors.inkSecondary)
+                        TownIcon(R.drawable.ic_town_chevron_down, null, 16.dp)
+                    }
+                    BotButton(R.drawable.ic_town_more_horiz, R.string.bot_manage) { vm.selectTab(RootTab.ROOMS) }
+                }
+                else -> Unit
+            }
+        }
+        if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            14, requestOrange, lines = 3)
+        when (tab) {
+            RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
+            RootTab.BOTS -> BotDirectory(state, vm) { vm.showBotProfile(tab, it.id) }
+            RootTab.SESSIONS -> SessionList(state, vm, create)
+            RootTab.ACTIVITY -> ActivityList(state, vm)
+            else -> Unit
+        }
+    }
 }
 
 @Composable
@@ -137,7 +158,7 @@ private fun ColumnScope.BotFeed(
                 }
             }
         }
-        item("requests") { BotSection(stringResource(R.string.bot_waiting), index.needsYou) }
+        item("requests") { BotSection(stringResource(R.string.bot_waiting), index.needsYou, total = true) }
         if (index.needsYou == 0) item { BotEmpty(R.string.bot_no_wait) }
         val limit = if (showRequests) index.needsYou else 3
         items(index.requests.take(limit), key = { "decision:${it.roomId}:${it.card.decisionId}" }) {
@@ -270,12 +291,7 @@ private fun ColumnScope.BotDirectory(state: LingerUiState, vm: LingerAppViewMode
         if (waiting.isNotEmpty()) {
             item { BotSection(stringResource(R.string.bot_waiting), waiting.size) }
             items(waiting, key = { "pending:${it.id}" }) { bot ->
-                val request = bot.requests.first()
-                BotRow(bot.name, request.card.title, request.createdAt,
-                    leading = { BotFace(bot.id, 48.dp, modifier = Modifier.clickable { show(bot) }) },
-                    trailing = { BotText(bot.requests.size.toString(), size = 14, color = requestOrange) }) {
-                    vm.openSource(request.source(), state)
-                }
+                RequestRow(bot.requests.first(), state, vm, showBot = show)
             }
         }
         groups.forEach { (room, members) ->

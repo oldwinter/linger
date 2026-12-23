@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,17 +35,26 @@ internal fun BotChatHeader(
     val index = LocalBotWorkspace.current
     val route = (state.route as? AppRoute.RoomChat)?.takeIf { it.roomId == detail.roomId }
     val room = index.rooms.singleOrNull { it.id == detail.roomId }
-    val who = index.byId[route?.botId]?.takeIf { candidate -> candidate.rooms.any { it.id == detail.roomId } }
-        ?: index.botFor(detail.roomId, route?.focusMessageId)
+    val who = if (route?.botId != null) {
+        index.byId[route.botId]?.takeIf { candidate ->
+            candidate.rooms.any { it.id == detail.roomId } ||
+                detail.messages.any { it.id == route.focusMessageId && it.roomId == detail.roomId &&
+                    room != null && it.sourceBotId(room.tenantId) == candidate.id }
+        }
+    } else index.botFor(detail.roomId, route?.focusMessageId)
     val peer = who?.takeIf { room != null }
-    val rooms = peer?.rooms ?: listOfNotNull(room)
+    val rooms = (listOfNotNull(room) + peer?.rooms.orEmpty()).distinctBy { it.id }
     val colors = TownTheme.colors
     val closed = LocalClosedTabs.current
     val key = peer?.id.orEmpty()
     val hidden = closed[key].orEmpty() - detail.roomId
     val tabs = rooms.filterNot { it.id in hidden }
     var drawer by remember { mutableStateOf(false) }
-    var profile by remember { mutableStateOf(false) }
+    var profileId by rememberSaveable { mutableStateOf<String?>(null) }
+    val profile = profileId != null && peer?.id == profileId
+    LaunchedEffect(route, peer?.id) {
+        if (route != null && peer?.id != profileId) profileId = null
+    }
     var create by remember { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
@@ -69,13 +79,13 @@ internal fun BotChatHeader(
         if (showBack) BotButton(R.drawable.ic_town_back, R.string.chat_back_a11y) { vm.navigateBack() }
         BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button) {
-            if (peer == null) vm.openRoomInspector(detail.roomId) else profile = true
+            if (peer == null) vm.openRoomInspector(detail.roomId) else profileId = peer.id
         }.padding(horizontal = 3.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
             BotText(peer?.name ?: title, size = 17, weight = FontWeight.SemiBold)
             BotText(subtitle, size = 13, color = colors.inkMuted)
         }
-        if (showBack) Spacer(Modifier.width(48.dp))
+        if (showBack && !TownTheme.adaptive.isNarrowCover) Spacer(Modifier.width(48.dp))
         if (tabs.isNotEmpty()) {
             val label = stringResource(R.string.bot_open_sessions, tabs.size)
             Box(Modifier.size(48.dp).focusRequester(focus).clip(CircleShape)
@@ -89,15 +99,15 @@ internal fun BotChatHeader(
         }
     }
     if (profile && peer != null) {
-        BotDetail(peer, state, vm) { profile = false }
+        BotDetail(peer, state, vm) { profileId = null }
     } else if (drawer && tabs.isNotEmpty()) {
         fun switch(target: RoomListItemDto) {
             drawer = false
             if (target.id != detail.roomId) vm.openRoom(target.id, botId = peer?.id)
         }
         val hiddenCount = rooms.size - tabs.size
-        SessionDrawer(peer, title, status, tabs, detail.roomId, hiddenCount, dismiss = { drawer = false },
-            tasks = { drawer = false; profile = true }, switch = ::switch, restore = { closed.remove(key) },
+        SessionDrawer(state, vm, peer, title, status, tabs, detail.roomId, hiddenCount, dismiss = { drawer = false },
+            tasks = { drawer = false; profileId = peer?.id }, switch = ::switch, restore = { closed.remove(key) },
             create = { drawer = false; create = true },
             close = { tab ->
                 closed[key] = hidden + tab.id
@@ -112,6 +122,7 @@ internal fun BotChatHeader(
 
 @Composable
 private fun SessionDrawer(
+    state: LingerUiState, vm: LingerAppViewModel,
     bot: BotProfile?, title: String, status: String, tabs: List<RoomListItemDto>, current: String,
     hiddenCount: Int, dismiss: () -> Unit, tasks: () -> Unit, switch: (RoomListItemDto) -> Unit,
     restore: () -> Unit, create: () -> Unit, close: (RoomListItemDto) -> Unit,
@@ -121,12 +132,14 @@ private fun SessionDrawer(
     val panelTitle = stringResource(R.string.bot_sessions)
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false, dismissOnBackPress = true)) {
-        Row(Modifier.fillMaxSize()) {
-            Spacer(Modifier.fillMaxHeight().weight(.18f).clickable(onClick = dismiss))
-            Column(Modifier.fillMaxHeight().weight(.82f).background(colors.canvasChat)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val width = (maxWidth * .82f).coerceAtMost(400.dp)
+            Spacer(Modifier.fillMaxHeight().width(maxWidth - width).clickable(onClickLabel = stringResource(R.string.common_close),
+                role = Role.Button, onClick = dismiss))
+            Column(Modifier.align(Alignment.CenterEnd).width(width).fillMaxHeight().background(colors.canvasChat)
                 .windowInsetsPadding(WindowInsets.safeDrawing).semantics { paneTitle = panelTitle }) {
                 BotRow(bot?.name ?: title, status, leading = { if (bot != null) BotFace(bot.id, 44.dp) },
-                    trailing = { BotButton(R.drawable.ic_town_close, R.string.chat_back_a11y, action = dismiss) })
+                    trailing = { BotButton(R.drawable.ic_town_close, R.string.common_close, action = dismiss) })
                 if (bot != null) BotRow(stringResource(R.string.bot_tasks), leading = { TownIcon(R.drawable.ic_town_work, null) },
                     trailing = { TownIcon(R.drawable.ic_town_chevron_right, null, 16.dp, colors.inkMuted) }, click = tasks)
                 TownHairline(color = colors.dividerInset)
@@ -157,9 +170,16 @@ private fun SessionDrawer(
                     }
                     if (hiddenCount > 0) item { BotRow(stringResource(R.string.bot_restore, hiddenCount), click = restore) }
                 }
-                BotRow(stringResource(R.string.bot_new_session), leading = { TownIcon(R.drawable.ic_town_plus, null) },
-                    click = create)
+                Row(Modifier.align(Alignment.End).padding(horizontal = 14.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(50)).background(actionBlue).heightIn(min = 48.dp)
+                    .clickable(role = Role.Button, onClick = create).padding(horizontal = 17.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    TownIcon(R.drawable.ic_town_plus, null, 21.dp, Color.White)
+                    BotText(stringResource(R.string.bot_new_session), color = Color.White, size = 15,
+                        weight = FontWeight.SemiBold, lines = Int.MAX_VALUE)
+                }
             }
+            DialogFeedback(state, vm)
         }
     }
 }

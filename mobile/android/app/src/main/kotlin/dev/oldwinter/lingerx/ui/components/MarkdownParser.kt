@@ -125,10 +125,33 @@ object MarkdownParser {
     }
 
     private val tableDivider = Regex(":?-{3,}:?")
-    private val cellBoundary = Regex("(?<!\\\\)\\|")
-
-    private fun tableCells(line: String) = line.trim().removePrefix("|").removeSuffix("|")
-        .split(cellBoundary).map { it.trim().replace("\\|", "|") }
+    private fun tableCells(line: String): List<String> {
+        val text = line.trim().removePrefix("|")
+        val cells = mutableListOf<String>()
+        val cell = StringBuilder()
+        var ticks = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i++]
+            when {
+                c == '\\' && text.getOrNull(i) == '|' -> cell.append(text[i++])
+                c == '\\' && text.getOrNull(i) == '\\' -> cell.append(c).append(text[i++])
+                c == '`' -> {
+                    val start = i - 1
+                    while (text.getOrNull(i) == c) i++
+                    if (ticks == 0) ticks = i - start else if (ticks == i - start) ticks = 0
+                    cell.append(text, start, i)
+                }
+                c == '|' && ticks == 0 -> {
+                    cells += cell.toString().trim()
+                    cell.clear()
+                }
+                else -> cell.append(c)
+            }
+        }
+        if (cell.isNotEmpty()) cells += cell.toString().trim()
+        return cells
+    }
 
     private fun tableWidth(lines: List<String>, start: Int): Int {
         val header = lines[start]

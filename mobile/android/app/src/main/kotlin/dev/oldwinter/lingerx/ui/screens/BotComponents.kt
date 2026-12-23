@@ -101,15 +101,20 @@ internal fun BotFace(id: String, size: Dp = 42.dp, ring: Boolean = true, modifie
 }
 
 @Composable
-internal fun BotSection(title: String, count: Int, open: Boolean = true, toggle: (() -> Unit)? = null) {
+internal fun BotSection(title: String, count: Int, open: Boolean = true, total: Boolean = false, toggle: (() -> Unit)? = null) {
     val colors = TownTheme.colors
     val state = stringResource(if (open) R.string.bot_expanded else R.string.bot_collapsed)
     Row(Modifier.fillMaxWidth().then(if (toggle != null) Modifier.semantics { stateDescription = state }
         .clickable(role = Role.Button, onClick = toggle) else Modifier)
         .heightIn(min = 48.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        BotText(title, Modifier.weight(1f, fill = false).semantics { heading() }, 16, colors.ink, FontWeight.SemiBold)
-        BotText(count.toString(), size = 14, color = colors.inkMuted)
+        BotText(title, Modifier.weight(1f, fill = total).semantics { heading() }, 16, colors.ink, FontWeight.SemiBold)
+        if (total && count > 0) {
+            Box(Modifier.defaultMinSize(22.dp, 22.dp).background(Color(0xFFCF2934), CircleShape)
+                .padding(horizontal = 6.dp, vertical = 1.dp), contentAlignment = Alignment.Center) {
+                BotText(count.toString(), size = 13, color = Color.White, weight = FontWeight.Bold)
+            }
+        } else BotText(count.toString(), size = 14, color = colors.inkMuted)
         if (toggle != null) TownIcon(if (open) R.drawable.ic_town_chevron_down else R.drawable.ic_town_chevron_right,
             null, 15.dp, colors.inkMuted)
     }
@@ -129,6 +134,7 @@ internal fun BotRow(
     modifier: Modifier = Modifier,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
+    contextLine: String = "",
     click: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
@@ -139,6 +145,7 @@ internal fun BotRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             BotText(title, weight = FontWeight.Medium)
             if (subtitle.isNotBlank()) BotText(subtitle, size = 14, color = colors.inkMuted)
+            if (contextLine.isNotBlank()) BotText(contextLine, size = 12, color = colors.inkMuted)
         }
         trailing?.invoke()
         if (time.isNotBlank()) BotText(formatCompactTimestamp(time), Modifier.widthIn(max = 78.dp), 12, colors.inkMuted)
@@ -147,15 +154,25 @@ internal fun BotRow(
 
 @Composable
 internal fun RequestRow(
-    request: PendingDecisionDto, state: LingerUiState, vm: LingerAppViewModel, beforeOpen: () -> Unit = {},
+    request: PendingDecisionDto, state: LingerUiState, vm: LingerAppViewModel,
+    onOpened: () -> Unit = {}, showBot: ((BotProfile) -> Unit)? = null, preferBot: Boolean = true,
 ) {
     val who = request.card.requester
-    val author = who.displayName.ifBlank { LocalBotWorkspace.current.byId[who.id]?.name.orEmpty() }
-    BotRow(request.card.title.ifBlank { stringResource(R.string.bot_pending) },
-        listOf(author, request.roomName).filter(String::isNotBlank).distinct().joinToString(" · "), request.createdAt,
-        leading = { BotFace(who.id) }) {
-        beforeOpen()
-        vm.openSource(request.source(), state)
+    val index = LocalBotWorkspace.current
+    val bot = index.byId[who.id]?.takeIf { who.kind == "agent" }
+    val headline = request.card.headlineBot(bot).takeIf { preferBot }
+    val author = who.displayName.ifBlank { bot?.name.orEmpty().ifBlank { who.id } }
+    val summary = request.card.title.ifBlank { stringResource(R.string.bot_pending) }
+    val room = request.roomName.ifBlank { index.rooms.firstOrNull { it.id == request.roomId }?.title().orEmpty() }
+    BotRow(headline ?: summary, if (headline != null) summary else author, request.createdAt,
+        leading = {
+            if (showBot != null && bot != null) BotFace(bot.id, 48.dp, modifier = Modifier
+                .semantics { contentDescription = bot.name }.clickable(role = Role.Button) { showBot(bot) })
+            else BotFace(who.id)
+        }, trailing = if (showBot == null || bot == null) null else {
+            { BotText(bot.requests.size.toString(), size = 14, color = requestOrange) }
+        }, contextLine = room.takeUnless { it == (headline ?: author) }.orEmpty()) {
+        vm.openSource(request.source(), state, onOpened)
     }
 }
 

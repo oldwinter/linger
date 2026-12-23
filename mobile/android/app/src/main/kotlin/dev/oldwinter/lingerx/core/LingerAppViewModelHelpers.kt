@@ -18,10 +18,10 @@ fun LingerAppViewModel.openHelpers() {
     helpers.loadHelpers(refresh = false)
 }
 
-fun LingerAppViewModel.openHelperDetail(helperId: String, fromArchived: Boolean = false) {
+fun LingerAppViewModel.openHelperDetail(helperId: String, fromArchived: Boolean = false, returnRoute: AppRoute? = null) {
     val clean = helperId.trim()
     if (clean.isEmpty()) return
-    setRoute(AppRoute.HelperDetail(helperId = clean, fromArchived = fromArchived))
+    setRoute(AppRoute.HelperDetail(helperId = clean, fromArchived = fromArchived, returnRoute = returnRoute))
     helpers.loadDetail(clean, refresh = false)
 }
 
@@ -49,7 +49,7 @@ internal fun LingerAppViewModel.routeDeepLinkUri(uri: String) {
 
 internal fun LingerAppViewModel.navigateBackFromHelpersRoute(route: AppRoute): Boolean = when (route) {
     is AppRoute.HelperDetail -> {
-        setRoute(if (route.fromArchived) AppRoute.ArchivedHelpers else AppRoute.Helpers)
+        setRoute(route.returnRoute ?: if (route.fromArchived) AppRoute.ArchivedHelpers else AppRoute.Helpers)
         true
     }
     is AppRoute.ArchivedHelpers -> {

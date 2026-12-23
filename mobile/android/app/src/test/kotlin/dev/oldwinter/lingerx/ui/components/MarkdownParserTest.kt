@@ -7,6 +7,13 @@ import org.junit.Test
 
 class MarkdownParserTest {
 
+    @Test
+    fun tableKeepsEscapedTrailingPipesAndPipesInsideInlineCode() {
+        val table = MarkdownParser.parse("Label | Value\n--- | ---\nA | value\\|\nB | `a | b` |").single() as MdBlock.Table
+        assertEquals("value|", table.rows[1][1].single().text)
+        assertEquals(MdRun("a | b", code = true), table.rows[2][1].single())
+    }
+
     private fun inline(text: String) = MarkdownParser.parseInline(text)
 
     @Test

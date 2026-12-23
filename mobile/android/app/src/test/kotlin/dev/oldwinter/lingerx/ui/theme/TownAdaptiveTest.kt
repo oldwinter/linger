@@ -8,6 +8,7 @@ import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.resolveFoldableShellKind
 import dev.oldwinter.lingerx.resolveNavigationRailTab
+import dev.oldwinter.lingerx.ui.components.bottomTabLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -145,6 +146,18 @@ class TownAdaptiveTest {
     }
 
     @Test
+    fun bottomTabLabelsMeetNormalTextContrastOnBothCanvases() {
+        for (colors in listOf(TownLightColors, TownDarkColors)) {
+            for (selected in listOf(false, true)) {
+                val text = colors.bottomTabLabel(selected)
+                val ratio = BotBubbleTheme.contrastRatio(text, colors.canvasFlush)
+                assertTrue("$text on ${colors.canvasFlush} has contrast $ratio", ratio >= 4.5)
+            }
+        }
+        assertEquals(TownDarkColors.inkSubtle, TownDarkColors.bottomTabLabel(false))
+    }
+
+    @Test
     fun darkInkAndControlsMeetContrastOnTheirSurfaces() {
         with(TownDarkColors) {
             for (background in listOf(canvas, sidebar, surface, surfaceElevated, selectedRow)) {
@@ -158,6 +171,24 @@ class TownAdaptiveTest {
             assertTrue(BotBubbleTheme.contrastRatio(bubbleOwnInk, bubbleOwn) >= 4.5)
             assertTrue(BotBubbleTheme.contrastRatio(ink, bubblePeer) >= 4.5)
         }
+    }
+
+    @Test
+    fun botEntryPointsPreserveTheirOwnRailTabAndBackAffordanceOnTablets() {
+        for (tab in listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY)) {
+            val chat = AppRoute.RoomChat("shared", sourceTab = tab, botId = "own")
+            val routes = listOf(chat, AppRoute.RoomInspector("shared", chat),
+                AppRoute.RunWatch("shared", "run", true, chat), AppRoute.HelperDetail("h", returnRoute = chat),
+                AppRoute.HelperDetail("h", returnRoute = AppRoute.Main(tab)))
+            for (route in routes) {
+                assertEquals(tab, resolveNavigationRailTab(route, RootTab.ROOMS))
+                assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(route, true))
+            }
+        }
+        val settings = AppRoute.SettingsDetail(SettingsDetailSection.RULES, RootTab.PREFERENCES)
+        assertEquals(RootTab.PREFERENCES, resolveNavigationRailTab(settings, RootTab.MORE))
+        assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(settings, true))
+        assertEquals(RootTab.FEED, resolveNavigationRailTab(AppRoute.LocalChat(AppRoute.Main()), RootTab.ROOMS))
     }
 
     @Test

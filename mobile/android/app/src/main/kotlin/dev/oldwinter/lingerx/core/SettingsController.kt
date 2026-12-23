@@ -49,6 +49,7 @@ class SettingsController(
     private val onSignedOut: () -> Unit,
     private val onHostUnpaired: (hostId: String) -> Unit = {},
     private val onBiometricUnlocked: () -> Unit = {},
+    private val beforeHostChange: () -> Unit = {},
     private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
         CoreBridge.dispatch(type, payload)
     },
@@ -62,6 +63,7 @@ class SettingsController(
     fun switchHost(host: HostProfileDto) {
         run(
             busy = SettingsBusy.SWITCH_HOST,
+            changingHost = true,
             type = "host.connect",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
@@ -86,6 +88,7 @@ class SettingsController(
         val wasActive = currentState().core.activeHost?.id == host.id
         run(
             busy = SettingsBusy.UNPAIR,
+            changingHost = wasActive,
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
@@ -250,6 +253,7 @@ class SettingsController(
         scopes: List<String>,
         onOk: () -> Unit,
         afterRefresh: (ok: Boolean) -> Unit = {},
+        changingHost: Boolean = false,
     ) {
         if (!nativeActive) {
             showMessage(strings(R.string.settings_core_unavailable), true)
@@ -259,6 +263,7 @@ class SettingsController(
         _ui.update { it.copy(busy = busy) }
         scope.launch(ioDispatcher) {
             try {
+                if (changingHost) beforeHostChange()
                 val resp = dispatch(type, payload)
                 if (resp.ok) {
                     onOk()
@@ -274,6 +279,6 @@ class SettingsController(
     }
 
     private companion object {
-        val HOST_SCOPES = listOf("core", "hosts", "rooms", "live", "work", "library", "settings")
+        val HOST_SCOPES = workspaceScopes + "hosts"
     }
 }

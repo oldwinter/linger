@@ -4,6 +4,8 @@ import kotlinx.serialization.json.decodeFromJsonElement
 
 // A single Go snapshot is authoritative for all the scopes it contains. A
 // response without core may only augment the identity it was requested for.
+internal val workspaceScopes = listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
+
 internal class WorkspaceSnapshot(
     private val resp: SnapshotResponseDto,
     private val requested: WorkIdentityScopeKey,
@@ -13,6 +15,13 @@ internal class WorkspaceSnapshot(
     private val incoming = resp.data["core"]?.let {
         runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
     }
+    fun hydrationScopes(request: List<String>): List<String>? {
+        val core = incoming ?: return null
+        if (!resp.ok || resp.unchanged || WorkIdentityScopeKey.from(requested.nativeCoreActive, core) == requested ||
+            request.containsAll(workspaceScopes)) return null
+        return (workspaceScopes + request).distinct()
+    }
+
     private val decoded = resp.data.entries.mapNotNull { (key, value) ->
         if (!key.startsWith("room:")) return@mapNotNull null
         val id = key.removePrefix("room:")
@@ -43,7 +52,8 @@ internal class WorkspaceSnapshot(
         var next = prev.copy(lastRev = resp.rev)
         incoming?.let { core ->
             val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
-            val resolvedBanner = resolveBannerErrorOnCoreSnapshot(
+            val resolvedBanner = if (WorkIdentityScopeKey.from(prev.nativeCoreActive, core) != prev.identityKey())
+                sanitizedCoreErr else resolveBannerErrorOnCoreSnapshot(
                 previousBannerError = prev.bannerError,
                 previousCoreError = prev.lastCoreTransientError,
                 incomingCoreError = sanitizedCoreErr,
@@ -57,7 +67,9 @@ internal class WorkspaceSnapshot(
                 incomingDemoMode = core.demoMode,
             )
             val relayJustApproved = relayTransition.shouldEnterWorkspace
-            next = next.withWorkspaceCore(core)
+            // A late response predating suspension must not expose the workspace.
+            // Only the explicit unlock handler releases a locally held lock.
+            next = next.withWorkspaceCore(if (prev.core.biometricLocked) core.copy(biometricLocked = true) else core)
             next = next.copy(
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,

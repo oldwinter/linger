@@ -11,6 +11,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
@@ -21,6 +22,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.rememberActiveToast
 import dev.oldwinter.lingerx.core.*
 import dev.oldwinter.lingerx.ui.components.*
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -39,13 +41,25 @@ internal fun BotDetail(
     // overlay explicitly, while a profile opened from a list stays on its stack.
     fun leaveChatOverlay() { if (state.route is AppRoute.RoomChat) onClose() }
     Dialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        BotDetailContent(bot, state, vm, ops, opsUi, segmentState, settings, { settings = it }, ::back, ::leaveChatOverlay)
+        TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasChat)) {
+            BotDetailContent(bot, state, vm, ops, opsUi, segmentState, settings, { settings = it }, ::back, ::leaveChatOverlay)
+            DialogFeedback(state, vm)
+        }
         if (state.core.demoMode || state.core.isConnected && state.core.online) {
             AgentSheets(opsUi, ops) { id, name ->
                 leaveChatOverlay()
                 vm.openDirectRoomWithAgent(id, name)
             }
         }
+    }
+}
+
+@Composable
+internal fun BoxScope.DialogFeedback(state: LingerUiState, vm: LingerAppViewModel) {
+    rememberActiveToast(state, vm)?.let { toast ->
+        TownToastBar(toast.message, Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
+            .imePadding().padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            toast.isError, toast.actionLabel, toast.onAction, toast.onDismiss)
     }
 }
 
@@ -174,10 +188,28 @@ private fun BotFiles(
             message.attachments.forEach { file ->
                 BotRow(file.filename.ifBlank { stringResource(R.string.bot_file) }, time = message.createdAt,
                     leading = { TownIcon(R.drawable.ic_town_folder, null) }) {
-                    leaveChatOverlay()
-                    vm.openSource(MessageSource(message.roomId, message.id, bot.actor.tenantId), state)
+                    vm.openSource(MessageSource(message.roomId, message.id, bot.actor.tenantId), state, leaveChatOverlay)
                 }
             }
+        }
+    }
+}
+
+// Keep grouped lists lazy. Only the outside corners of the first and last
+// rows are rounded, so long task lists do not compose off-screen items.
+private val botPanel: Color
+    @Composable get() = if (TownTheme.colors.isDark) Color(0xFF212121) else TownTheme.colors.surface
+
+private fun <T> LazyListScope.taskGroup(
+    rows: List<T>, id: (T) -> String, content: @Composable (T) -> Unit,
+) {
+    itemsIndexed(rows, key = { _, row -> id(row) }) { index, row ->
+        val top = if (index == 0) 16.dp else 0.dp
+        val bottom = if (index == rows.lastIndex) 16.dp else 0.dp
+        Column(Modifier.padding(horizontal = 15.dp).fillMaxWidth()
+            .clip(RoundedCornerShape(top, top, bottom, bottom)).background(botPanel)) {
+            if (index > 0) TownHairline(startInset = 15.dp, color = TownTheme.colors.dividerInset)
+            content(row)
         }
     }
 }
@@ -201,20 +233,22 @@ private fun BotTasks(
         }
     }
     var collapsed by rememberSaveable { mutableStateOf(emptyList<Int>()) }
-    var change by remember { mutableStateOf<RoutineRecordDto?>(null) }
+    var change by remember(online) { mutableStateOf<RoutineRecordDto?>(null) }
     fun toggle(id: Int) { collapsed = if (id in collapsed) collapsed - id else collapsed + id }
     LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
         if (bot.requests.isNotEmpty()) {
             item { BotSection(stringResource(R.string.bot_waiting), bot.requests.size, R.string.bot_waiting !in collapsed) {
                 toggle(R.string.bot_waiting)
             } }
-            if (R.string.bot_waiting !in collapsed) items(bot.requests) { RequestRow(it, state, vm, leaveChatOverlay) }
+            if (R.string.bot_waiting !in collapsed) taskGroup(bot.requests, { "request:${it.roomId}:${it.messageId}" }) {
+                RequestRow(it, state, vm, leaveChatOverlay, preferBot = false)
+            }
         }
         if (issues.isEmpty() && bot.requests.isEmpty() && !ui.issuesLoading) item { BotEmpty(R.string.bot_no_task) }
         listOf(R.string.bot_waiting_approval, R.string.bot_working, R.string.bot_open, R.string.bot_done).forEach { id ->
             val items = groups[id] ?: return@forEach
             item { BotSection(stringResource(id), items.size, id !in collapsed) { toggle(id) } }
-            if (id !in collapsed) items(items, key = { it.id }) { task ->
+            if (id !in collapsed) taskGroup(items, { "task:${it.id}" }) { task ->
                 BotRow(task.title, task.description, task.updatedAt, leading = {
                     TownIcon(if (id == R.string.bot_done) R.drawable.ic_town_check else R.drawable.ic_town_work,
                         null, tint = if (task.isWaiting) requestOrange else colors.inkMuted)
@@ -226,7 +260,7 @@ private fun BotTasks(
                 toggle(R.string.bot_routines)
             }
         }
-        if (R.string.bot_routines !in collapsed) items(routines, key = { "routine:${it.id}" }) { routine ->
+        if (R.string.bot_routines !in collapsed) taskGroup(routines, { "routine:${it.id}" }) { routine ->
             val enabled = online && !ui.routinesOffline && ui.routineBusyId == null && !routine.nameRedactedLocked
             val label = stringResource(if (routine.enabled) R.string.bot_enabled else R.string.bot_disabled)
             BotRow(routine.name, label, trailing = {
@@ -253,7 +287,7 @@ private fun BotTasks(
     val detail = ui.detail
     if (detail != null && detail.item?.id == ui.selectedIssueId && issues.any { it.id == ui.selectedIssueId }) {
         WorkIssueDetailSheet(
-            onSource = { leaveChatOverlay(); vm.openSource(it, state) }, detail = detail, loading = ui.detailLoading,
+            onSource = { work.closeIssueDetail(); vm.openSource(it, state, leaveChatOverlay) }, detail = detail, loading = ui.detailLoading,
             actionBusy = ui.detailActionBusy, commentBusy = ui.commentBusy, error = ui.detailError,
             pendingArchiveUndo = ui.pendingArchiveUndo, currentActorId = state.core.currentActorId(),
             availableActors = state.libraryScope.actors.filter { it.tenantId == bot.actor.tenantId },
@@ -268,12 +302,11 @@ private fun BotSettings(
     bot: BotProfile, location: String, agent: OpsAgentDto?, helper: HelperDto?, routineCount: Int,
     online: Boolean, ops: OpsController, vm: LingerAppViewModel, tasks: () -> Unit,
 ) {
-    val colors = TownTheme.colors
     val edit: (() -> Unit)? = if (agent != null && online) ({ ops.openAgentDetail(agent) }) else null
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 15.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)) {
         item {
-            Column(Modifier.background(colors.surface, RoundedCornerShape(17.dp))) {
+            Column(Modifier.background(botPanel, RoundedCornerShape(17.dp))) {
                 BotRow(agent?.displayName ?: bot.name, agent?.description ?: bot.description,
                     leading = { BotFace(bot.id, 51.dp, false) },
                     trailing = { if (edit != null) TownIcon(R.drawable.ic_town_compose, stringResource(R.string.bot_edit)) },
@@ -309,7 +342,7 @@ private fun BotSettings(
                     stringResource(if (agent.instructions.isBlank()) R.string.bot_not_set else R.string.bot_configured), edit)
                 if (helper != null) {
                     if (agent != null) TownHairline(startInset = 15.dp)
-                    SettingsLine(R.string.bot_memory, helper.confirmedLessons.size.toString()) { vm.openHelperDetail(helper.id) }
+                    SettingsLine(R.string.bot_memory, helper.confirmedLessons.size.toString()) { vm.openHelperDetail(helper.id, returnRoute = vm.uiState.value.route) }
                 }
             }
         }
@@ -323,7 +356,7 @@ private fun BotSettings(
 private fun SettingsGroup(label: Int, content: @Composable ColumnScope.() -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         BotText(stringResource(label), Modifier.padding(start = 5.dp).semantics { heading() }, 13, TownTheme.colors.inkMuted)
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(TownTheme.colors.surface), content = content)
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(botPanel), content = content)
     }
 }
 

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
@@ -21,8 +22,10 @@ class BotRoutesInstrumentation : Instrumentation() {
     private lateinit var vm: LingerAppViewModel
 
     private var record = false
+    private var scenario: String? = null
 
     override fun onCreate(arguments: Bundle?) {
+        scenario = arguments?.getString("scenario")
         record = arguments?.getString("record") == "true"
         super.onCreate(arguments)
         start()
@@ -41,8 +44,22 @@ class BotRoutesInstrumentation : Instrumentation() {
             check(initial.core.demoMode || (initial.core.activeHost == null && initial.settingsScope.hosts.isEmpty()))
             if (!initial.core.demoMode) runOnMainSync { vm.enableDemoAndEnter() }
             await("demo") { vm.uiState.value.core.demoMode && node("Feed") != null }
-            checkRoutes()
-            checkFiles()
+            when (scenario) {
+                "lock" -> checkLock()
+                "feedback" -> checkFeedback()
+                "routes" -> {
+                    checkRoutes()
+                    checkFiles()
+                }
+                else -> {
+                    checkRoutes()
+                    checkFiles()
+                    back()
+                    checkReturns()
+                    checkFeedback()
+                    checkLock()
+                }
+            }
         }
         val status = if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED
         finish(status, Bundle().apply {
@@ -55,6 +72,136 @@ class BotRoutesInstrumentation : Instrumentation() {
         check(vm.uiState.value.core.demoMode)
         sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "frame=$name\n") })
         SystemClock.sleep(2_000L)
+    }
+
+    private fun checkReturns() {
+        visible("Feed")
+        tap("Settings")
+        await("settings list") { vm.uiState.value.route == AppRoute.Main(RootTab.PREFERENCES) }
+        runOnMainSync { vm.openSettingsDetail(SettingsDetailSection.RULES) }
+        visible("My Rules")
+        uiAutomation.waitForIdle(450L, 5_000L)
+        back()
+        await("return to preferences") { vm.uiState.value.route == AppRoute.Main(RootTab.PREFERENCES) &&
+            node("Search settings") != null }
+        back()
+        visible("Pair a device")
+        tap("Run mobile unit tests")
+        visible("Original message")
+        val initial = vm.uiState.value.route as AppRoute.RoomChat
+        check(initial.botId == "act_scout" && initial.sourceTab == RootTab.FEED)
+        runOnMainSync { vm.openRoomInspector(initial.roomId) }
+        await("room inspector") { vm.uiState.value.route is AppRoute.RoomInspector && node("Original message") == null }
+        uiAutomation.waitForIdle(450L, 5_000L)
+        back()
+        await("return to the message") { vm.uiState.value.route == initial && node("Original message") != null }
+        runOnMainSync {
+            vm.openRunWatch(initial.roomId, "demo-test")
+            vm.switchRunWatch(initial.roomId, "demo-next")
+            check(vm.navigateBack())
+        }
+        check(vm.uiState.value.route == initial)
+        visible("Original message")
+        back()
+        visible("Pair a device")
+    }
+
+    private fun checkFeedback() {
+        tap("Scout")
+        visible("Tasks")
+        if (node("Automations") == null) tap("Tasks")
+        visible("Automations")
+        runOnMainSync { vm.showToast("Demo request unavailable", isError = true) }
+        frame("feedback")
+        visible("Demo request unavailable")
+        runOnMainSync { vm.dismissToast() }
+        back()
+        visible("Feed")
+    }
+
+    // Test the native locked/unlocked state contract only. No fingerprint,
+    // device credential, real account or biometric enrollment is involved.
+    private fun checkLock() {
+        val title = targetContext.getString(R.string.settings_lock_title)
+        val create = targetContext.getString(R.string.ops_agents_create_title)
+        val info = uiAutomation.serviceInfo
+        val flags = info.flags
+        info.flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        uiAutomation.serviceInfo = info
+        check(vm.uiState.value.core.demoMode)
+        val original = vm.uiState.value.core.prefs.biometricLock
+        fun setLocked(locked: Boolean) {
+            runOnMainSync { vm.settings.reportBiometricLocked(locked) }
+            uiAutomation.waitForIdle(500L, 5_000L)
+        }
+        fun assertLock() {
+            visible(title)
+            val windows = uiAutomation.windows.mapNotNull { it.root }
+                .filter { it.packageName == targetContext.packageName }
+            check(windows.size == 1 && find(windows.single(), title) != null)
+            val hidden = listOf("Feed", "Bots", "New bot", create, "Scout", "Tasks", "Files",
+                "Other sessions", "New session", "Original message", "Run mobile unit tests")
+            check(hidden.none { find(windows.single(), it) != null })
+            val route = vm.uiState.value.route
+            runOnMainSync { check(!vm.navigateBack()) }
+            check(vm.uiState.value.route == route)
+        }
+        try {
+            runOnMainSync { vm.settings.setBiometricLock(true) }
+            tap("Bots")
+            tap("New bot")
+            visible(create)
+            frame("agentSheet")
+            setLocked(true)
+            frame("locked")
+            assertLock()
+            setLocked(false)
+            visible("New bot")
+            check(node(create) == null)
+            frame("unlocked")
+            tap("New bot")
+            visible(create)
+            back()
+            tap("Feed")
+            // The outgoing Bots list has a request with the same visible title.
+            await("Feed request list") { vm.uiState.value.route == AppRoute.Main(RootTab.FEED) &&
+                node("Pair a device") != null && node("New bot") == null }
+            tap("Run mobile unit tests")
+            visible("Original message")
+            tap("Sessions (2)")
+            visible("New session")
+            tap("New session")
+            visible("New room")
+            frame("newRoom")
+            back()
+            tap("Sessions (2)")
+            visible("Other sessions")
+            setLocked(true)
+            assertLock()
+            setLocked(false)
+            visible("Original message")
+            check(node("Other sessions") == null)
+            tap("Scout")
+            visible("Automations")
+            setLocked(true)
+            assertLock()
+            setLocked(false)
+            visible("Original message")
+            check(node("Files") == null)
+            frame("resumed")
+            back()
+            visible("Feed")
+            check(vm.uiState.value.roomsScope.pendingDecisions.isNotEmpty() ||
+                vm.uiState.value.liveScope.pendingDecisions.isNotEmpty())
+        } finally {
+            if (vm.uiState.value.core.demoMode) {
+                setLocked(false)
+                runOnMainSync { vm.settings.setBiometricLock(original) }
+                uiAutomation.waitForIdle(500L, 5_000L)
+            }
+            info.flags = flags
+            uiAutomation.serviceInfo = info
+        }
     }
 
     private fun checkRoutes() {
@@ -92,7 +239,13 @@ class BotRoutesInstrumentation : Instrumentation() {
         tap("Scout")
         tap("Chats")
         tap("Message Scout")
-        await("switch to direct") { (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == "room_scout" }
+        await("switch to direct") {
+            val state = vm.uiState.value
+            (state.route as? AppRoute.RoomChat)?.roomId == "room_scout" &&
+                state.activeRoomDetail?.roomId == "room_scout" && node("Offline demo") != null &&
+                node("Pending") == null && node("Chats") == null
+        }
+        uiAutomation.waitForIdle(500L, 5_000L)
         tap("Scout")
         tap("Chats")
         tap("Message Scout")
@@ -150,6 +303,23 @@ class BotRoutesInstrumentation : Instrumentation() {
         visible(scout)
         check(node(ops) == null)
         frame("returnFiles")
+        tap("Bot settings")
+        visible("Memory")
+        frame("memoryEntry")
+        tap("Memory")
+        await("linked helper") {
+            vm.uiState.value.route is AppRoute.HelperDetail && node("Materials & citations") != null &&
+                node("Bot settings") == null
+        }
+        uiAutomation.waitForIdle(500L, 5_000L)
+        frame("memoryHelper")
+        back()
+        await("original bot settings") {
+            vm.uiState.value.route == AppRoute.Main(RootTab.FEED) && node("Memory") != null
+        }
+        frame("memoryReturn")
+        back()
+        visible(scout)
     }
 
     private fun await(label: String, condition: () -> Boolean) {
@@ -160,22 +330,25 @@ class BotRoutesInstrumentation : Instrumentation() {
         }
     }
 
-    private fun node(label: String): AccessibilityNodeInfo? {
-        fun find(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-            if (n == null) return null
-            if (n.isVisibleToUser && (n.text?.toString() == label || n.contentDescription?.toString() == label)) return n
-            for (i in 0 until n.childCount) find(n.getChild(i))?.let { return it }
-            return null
+    private fun node(label: String) = find(uiAutomation.rootInActiveWindow, label)
+
+    private fun find(n: AccessibilityNodeInfo?, label: String, actionable: Boolean = false): AccessibilityNodeInfo? {
+        if (n == null) return null
+        if (n.isVisibleToUser && (n.text?.toString() == label || n.contentDescription?.toString() == label)) {
+            if (!actionable) return n
+            var target: AccessibilityNodeInfo? = n
+            while (target != null && !target.isClickable) target = target.parent
+            if (target != null) return target
         }
-        return find(uiAutomation.rootInActiveWindow)
+        for (i in 0 until n.childCount) find(n.getChild(i), label, actionable)?.let { return it }
+        return null
     }
 
     private fun visible(label: String) = await(label) { node(label) != null }
 
     private fun tap(label: String) {
         await("tap $label") {
-            var target = node(label)
-            while (target != null && !target.isClickable) target = target.parent
+            val target = find(uiAutomation.rootInActiveWindow, label, actionable = true)
             target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
         }
         uiAutomation.waitForIdle(450L, 5_000L)

@@ -33,9 +33,9 @@ sealed interface AppRoute {
         val focusRequest: Long = 0,
         val botId: String? = null,
     ) : AppRoute
-    data class RoomInspector(val roomId: String) : AppRoute
-    data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
-    data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
+    data class RoomInspector(val roomId: String, val returnChat: RoomChat? = null) : AppRoute
+    data class Voice(val roomId: String, val roomName: String, val agentId: String, val returnChat: RoomChat? = null) : AppRoute
+    data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false, val returnChat: RoomChat? = null) : AppRoute
     data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
     data class DocumentReader(
         val docId: String,
@@ -54,11 +54,11 @@ sealed interface AppRoute {
     ) : AppRoute
     data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
-    data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
+    data class SettingsDetail(val section: SettingsDetailSection, val returnTab: RootTab = RootTab.MORE) : AppRoute
     data class LocalChat(val returnRoute: AppRoute? = null) : AppRoute
     data class OnDeviceSettings(val returnRoute: AppRoute? = null) : AppRoute
     data object Helpers : AppRoute
-    data class HelperDetail(val helperId: String, val fromArchived: Boolean = false) : AppRoute
+    data class HelperDetail(val helperId: String, val fromArchived: Boolean = false, val returnRoute: AppRoute? = null) : AppRoute
     data object ArchivedHelpers : AppRoute
 }
 
@@ -67,6 +67,7 @@ data class MinimizedVoiceCall(
     val roomName: String,
     val agentId: String,
     val agentName: String,
+    val returnChat: AppRoute.RoomChat? = null,
 )
 
 data class TownToast(
@@ -102,6 +103,7 @@ data class LingerUiState(
     val pinProbe: PairProbeDto? = null,
     val pinProbeBusy: Boolean = false,
     val pendingPairConfirmation: PendingPairConfirmation? = null,
+    val profile: Pair<RootTab, String>? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
         "light" -> false

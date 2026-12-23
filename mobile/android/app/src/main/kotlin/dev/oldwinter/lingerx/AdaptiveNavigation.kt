@@ -5,16 +5,21 @@ import dev.oldwinter.lingerx.core.RootTab
 
 internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): RootTab = when (route) {
     is AppRoute.Main -> route.tab
-    is AppRoute.RoomChat, is AppRoute.RoomInspector, is AppRoute.LocalChat, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> RootTab.ROOMS
-    is AppRoute.RunWatch -> if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
+    is AppRoute.RoomChat -> route.sourceTab ?: RootTab.ROOMS
+    is AppRoute.RoomInspector -> route.returnChat?.sourceTab ?: RootTab.ROOMS
+    is AppRoute.LocalChat -> (route.returnRoute as? AppRoute.Main)?.tab ?: RootTab.FEED
+    is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> RootTab.ROOMS
+    is AppRoute.HelperDetail -> route.returnRoute?.let { resolveNavigationRailTab(it, fallbackTab) } ?: RootTab.ROOMS
+    is AppRoute.RunWatch -> route.returnChat?.sourceTab ?: if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
     is AppRoute.Terminals -> if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
     is AppRoute.TerminalDetail -> route.returnTab ?: if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
     is AppRoute.DocumentReader -> when (val ret = route.returnRoute) {
         is AppRoute.Main -> ret.tab
-        is AppRoute.RoomInspector, is AppRoute.RoomChat -> RootTab.ROOMS
+        is AppRoute.RoomInspector, is AppRoute.RoomChat -> resolveNavigationRailTab(ret, fallbackTab)
         else -> RootTab.LIBRARY
     }
-    is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
+    is AppRoute.SettingsDetail -> route.returnTab
+    is AppRoute.OnDeviceSettings, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
     is AppRoute.Search -> route.returnTab
     is AppRoute.Connect, is AppRoute.Voice -> fallbackTab
 }
@@ -38,6 +43,16 @@ internal fun resolveFoldableShellKind(route: AppRoute, supportsTwoPane: Boolean)
         return if (fromConnect) FoldableShellKind.IMMERSIVE else FoldableShellKind.SINGLE_PANE
     }
     if (!supportsTwoPane) return FoldableShellKind.SINGLE_PANE
+    val chat = when (route) {
+        is AppRoute.RoomChat -> route
+        is AppRoute.RoomInspector -> route.returnChat
+        is AppRoute.RunWatch -> route.returnChat
+        else -> null
+    }
+    if (chat?.sourceTab != null && chat.sourceTab != RootTab.ROOMS ||
+        route is AppRoute.SettingsDetail && route.returnTab == RootTab.PREFERENCES ||
+        route is AppRoute.HelperDetail && route.returnRoute != null
+    ) return FoldableShellKind.SINGLE_PANE
     return when (route) {
         is AppRoute.Main -> when (route.tab) {
             RootTab.ROOMS -> FoldableShellKind.ROOMS_TWO_PANE

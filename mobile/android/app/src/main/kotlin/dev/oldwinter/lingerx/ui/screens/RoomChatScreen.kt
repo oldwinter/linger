@@ -565,11 +565,16 @@ fun RoomChatScreen(
                                         val original = detail.messages[target]
                                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                             .background(colors.muted, TownTheme.shapes.control)
-                                            .clickable { coroutineScope.launch { listState.scrollToItem(target) } }
+                                            .clickable(role = Role.Button) { coroutineScope.launch { listState.scrollToItem(target) } }
                                             .padding(horizontal = 12.dp, vertical = 6.dp)) {
                                             BotText(original.author.displayName, size = 13, color = colors.info)
-                                            BotText(original.rawMessage, size = 14, color = colors.inkMuted, lines = 2)
+                                            val preview = original.rawMessage.ifBlank { original.card?.title.orEmpty() }
+                                                .ifBlank { original.cardTitle.orEmpty() }
+                                                .ifBlank { original.attachments.firstOrNull()?.filename.orEmpty() }
+                                            BotText(preview.ifBlank { stringResource(R.string.bot_file) },
+                                                size = 14, color = colors.inkMuted, lines = 2)
                                         }
+                                        Spacer(Modifier.height(5.dp))
                                     }
                                 }
                                 val prev = detail.messages.getOrNull(index - 1)

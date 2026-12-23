@@ -14,6 +14,33 @@ import org.junit.Test
 import java.io.File
 
 class SettingsModelsTest {
+    @Test
+    fun changingTheActiveHostClosesVoiceBeforeConnectingAndReloadsTheEntireWorkspace() {
+        val events = mutableListOf<String>()
+        val current = HostProfileDto(id = "current")
+        val target = HostProfileDto(id = "target")
+        val state = LingerUiState(nativeCoreActive = true, core = CoreScopeDto(activeHost = current))
+        val settings = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = { scopes ->
+                assertTrue(scopes.containsAll(workspaceScopes))
+                events.add("refresh")
+            },
+            showMessage = { _, _ -> }, strings = { "%s" },
+            beforeHostChange = { events.add("endVoice") },
+            onHostSwitched = { events.add("reset") }, onSignedOut = {},
+            dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = true) },
+        )
+        settings.switchHost(target)
+        assertEquals(listOf("endVoice", "host.connect", "reset", "refresh"), events)
+        events.clear()
+        settings.unpair(target)
+        assertEquals(listOf("host.unpair", "refresh"), events)
+        events.clear()
+        settings.unpair(current)
+        assertEquals(listOf("endVoice", "host.unpair", "refresh"), events)
+    }
+
 
     @Test
     fun `settings scope decodes Go updater and cache keys plus devices`() {
