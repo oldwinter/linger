@@ -72,9 +72,12 @@ internal fun LingerUiState.switchableHosts(includeOtherAccounts: Boolean = false
     }.distinctBy { it.id }
 }
 
+internal fun List<RoomListItemDto>.eligibleVoiceResumeRoom(roomId: String): RoomListItemDto? =
+    firstOrNull { it.id == roomId }?.takeUnless { it.isLeft || it.isArchived }
+
 internal fun List<RoomRunStatusDto>.latestFinishedRun() =
     filter { !it.isActive && it.runId.isNotBlank() }.maxByOrNull {
-        runCatching { Instant.parse(it.updatedAt) }.getOrDefault(Instant.MIN)
+        parseDecisionInstant(it.updatedAt) ?: Instant.MIN
     }
 
 // Privileged account, tool and access prompts keep the confirmation as the headline.
@@ -101,7 +104,7 @@ internal fun MessageDto.sourceBotId(tenantId: String): String? {
 internal fun LingerUiState.canUseBotOperations(): Boolean =
     nativeCoreActive && !core.biometricLocked && (core.demoMode || core.isConnected && core.online)
 
-private fun String.eventTime(): Long = runCatching { Instant.parse(this).toEpochMilli() }.getOrDefault(0)
+private fun String.eventTime(): Long = parseDecisionInstant(this)?.toEpochMilli() ?: 0L
 
 internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
     val key = identityKey()

@@ -263,9 +263,11 @@ private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: (
             stringResource(R.string.bot_confirm), { target = null }, {
                 close()
                 val current = vm.uiState.value
-                if (state.identityKey() == current.identityKey() &&
-                    host in current.switchableHosts(includeOtherAccounts = true)
-                ) vm.settings.switchHost(host)
+                if (state.identityKey() == current.identityKey()) {
+                    current.switchableHosts(includeOtherAccounts = true)
+                    .firstOrNull { it.id == host.id }
+                    ?.let(vm.settings::switchHost)
+                }
             })
     }
 }

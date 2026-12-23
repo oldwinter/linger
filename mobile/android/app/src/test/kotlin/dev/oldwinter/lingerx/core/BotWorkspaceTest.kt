@@ -288,11 +288,28 @@ class BotWorkspaceTest {
         assertTrue(saved.copy(core = core.copy(biometricLocked = true)).switchableHosts(true).isEmpty())
     }
 
+    @Test fun hostChoiceRemainsIdentifiableWhenTelemetryChanges() {
+        val target = host.copy(id = "target")
+        val saved = state.copy(settingsScope = SettingsScopeDto(hosts = listOf(target)))
+        val refreshed = target.copy(lastRttMs = 42, preferredRoute = "relay", desktopVersion = "new")
+        val selected = saved.switchableHosts(includeOtherAccounts = true)
+            .firstOrNull { it.id == refreshed.id }
+        assertEquals(target.id, selected?.id)
+    }
+
+    @Test fun voiceResumeRequiresAnAccessibleCurrentRoom() {
+        assertEquals(group, listOf(group, dm).eligibleVoiceResumeRoom(group.id))
+        assertNull(listOf(group.copy(archivedAt = "2026-12-24T00:00:00Z")).eligibleVoiceResumeRoom(group.id))
+        assertNull(listOf(group.copy(participation = RoomParticipation.LEFT)).eligibleVoiceResumeRoom(group.id))
+        assertNull(listOf(group).eligibleVoiceResumeRoom("missing"))
+    }
+
     @Test fun latestRunComparesInstantsInsteadOfFormattedTimestamps() {
         val first = RoomRunStatusDto(runId = "1", updatedAt = "2026-12-23T10:00:00Z")
         val second = first.copy(runId = "2", updatedAt = "2026-12-23T10:00:00.500Z")
+        val offset = first.copy(runId = "offset", updatedAt = "2026-12-23T19:00:00+08:00")
         val active = first.copy(status = RunStatus.ACTIVE, updatedAt = "2026-12-23T11:00:00Z")
-        assertEquals(second, listOf(first, second, active, first.copy(updatedAt = "bad")).latestFinishedRun())
+        assertEquals(offset, listOf(first, second, offset, active, first.copy(updatedAt = "bad")).latestFinishedRun())
     }
 
     @Test fun progressNeedsOneUnambiguousWorkerFromTheRoom() {

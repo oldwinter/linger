@@ -11,13 +11,14 @@ import dev.oldwinter.lingerx.core.*
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import java.time.Duration
-import java.time.Instant
 
 @Composable
 internal fun BotRunSummary(runs: List<RoomRunStatusDto>, open: (String) -> Unit) {
     val last = runs.latestFinishedRun() ?: return
     val elapsed = runCatching {
-        Duration.between(Instant.parse(last.createdAt), Instant.parse(last.finishedAt)).seconds.takeIf { it >= 0 }
+        val created = parseDecisionInstant(last.createdAt) ?: return@runCatching null
+        val finished = parseDecisionInstant(last.finishedAt) ?: return@runCatching null
+        Duration.between(created, finished).seconds.takeIf { it >= 0 }
     }.getOrNull()
     val summary = listOfNotNull(
         last.agent.displayName.takeIf(String::isNotBlank),

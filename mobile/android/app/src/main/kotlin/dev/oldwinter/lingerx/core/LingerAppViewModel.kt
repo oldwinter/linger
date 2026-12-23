@@ -798,6 +798,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val attempt = voiceGeneration.incrementAndGet()
         val voice = AppRoute.Voice(cleanRoomId, roomName, agentId, chat, attempt)
         fun current() = attempt == voiceGeneration.get() && _uiState.value.acceptsPreparation(state, voice)
+        fun releaseStale(session: VoicePreparedSessionDto) {
+            if (!session.demo && !session.sessionId.isNullOrBlank()) {
+                releaseVoiceAsync(state.copy(activeVoiceSession = session), epoch)
+            }
+        }
         _uiState.update {
             if (it.route !== state.route || it.identityKey() != state.identityKey() || it.core.biometricLocked) it
             else it.copy(route = voice, activeVoiceSession = null, minimizedVoice = null)
@@ -809,9 +814,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         fun connect(session: VoicePreparedSessionDto) {
-            if (session.roomId != cleanRoomId) return
+            if (session.roomId != cleanRoomId) {
+                releaseStale(session)
+                return
+            }
             synchronized(snapshotLock) {
-                if (!current()) return
+                if (!current()) {
+                    releaseStale(session)
+                    return
+                }
                 _uiState.update { if (it.acceptsPreparation(state, voice)) it.copy(activeVoiceSession = session) else it }
                 if (_uiState.value.ownsVoiceSession(session)) voiceController.connect(session)
             }
@@ -838,7 +849,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     put("purpose", "live")
                 })
             } ?: return@launch
-            if (!current()) return@launch
+            if (!current()) {
+                if (resp.ok && resp.data != null) {
+                    runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(resp.data) }
+                        .onSuccess(::releaseStale)
+                }
+                if (_uiState.value.route === voice && _uiState.value.core.biometricLocked) {
+                    voiceController.reportPreparationError("PREPARATION_INTERRUPTED", null)
+                }
+                return@launch
+            }
             if (resp.ok && resp.data != null) {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(resp.data) }
                     .onSuccess(::connect)
@@ -2085,6 +2105,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         chatController = null
         voiceClientEpoch.incrementAndGet()
         voiceGeneration.incrementAndGet()
+        voicePack.forgetPendingCall()
         voiceController.disconnect()
         docs.clearCaches()
         wikiMemory.reset()
@@ -2281,6 +2302,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setSuspended(suspended: Boolean) {
+        val cancelPreparation = suspended &&
+            _uiState.value.core.prefs.biometricLock &&
+            _uiState.value.route is AppRoute.Voice &&
+            _uiState.value.activeVoiceSession == null
         _uiState.update { st ->
             val lockNow = suspended && st.core.prefs.biometricLock
             st.copy(
@@ -2289,6 +2314,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     biometricLocked = if (lockNow) true else st.core.biometricLocked,
                 ),
             )
+        }
+        if (cancelPreparation) {
+            cancelVoicePreparation()
+            _uiState.update { st ->
+                val voice = st.route as? AppRoute.Voice
+                if (voice != null && st.activeVoiceSession == null) {
+                    st.copy(route = voice.returnChat ?: AppRoute.RoomChat(voice.roomId))
+                } else {
+                    st
+                }
+            }
         }
         dispatchAsync("lifecycle.setSuspended", buildJsonObject { put("suspended", suspended) })
     }
@@ -2337,6 +2373,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val safeRoomId = roomId?.trim()?.takeIf { VoicePackInstallReceiver.isValidResumeRoomId(it) }
         if (roomId != null && safeRoomId == null) return
         val target = voicePack.resolveAutoResumeRoom(safeRoomId, current.nativeCoreActive && current.core.isConnected) ?: return
+        if (current.roomsScope.rooms.eligibleVoiceResumeRoom(target) == null) {
+            voicePack.forgetPendingCall()
+            return
+        }
         viewModelScope.launch {
             if (!sameOrigin(current) || _uiState.value.activeVoiceSession != null) return@launch
             if (current.route is AppRoute.Voice && current.route.roomId != target) return@launch
