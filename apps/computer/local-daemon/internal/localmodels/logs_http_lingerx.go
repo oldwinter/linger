@@ -74,16 +74,31 @@ var allowlistedEngineLogSources = []allowlistedLogSource{
 	{id: "local-daemon", label: "Local Daemon"},
 }
 
-var (
-	logURLUserinfoPattern = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@"'<>]+:[^\s/@"'<>]*@`)
-	logURLQueryPattern    = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'\)\]}]+)\?[^\s"'<>)\]}]*`)
-	logAuthBearerPattern  = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	logJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	logKVSecretPattern    = regexp.MustCompile(`(?i)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|authorization|cookie|set-cookie))\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;\}\]]+)`)
+const (
+	logHomeAtom = `[^\s\\/"':;,=<>()[\]{}]+`
+	logHomeWord = `(?:` + logHomeAtom + `(?:'` + logHomeAtom + `)*|\([^()\\/"\r\n]+\))`
+	logMailbox  = `[\pL\pM\pN._%+!#$&~-]+(?:'[\pL\pM\pN._%+!#$&~-]+)*(?:@|\\+u0040)`
 )
 
-// RedactEngineLogLine scrubs credentials, bearer tokens, JWTs, URL userinfo
-// and query parameters, and secret key-value pairs before exposing any log line.
+var (
+	logURLUserinfoPattern = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@"'<>]+:[^\s/@"'<>]*@`)
+	logURLQueryPattern    = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'\)\]}]+)\?(?:\[REDACTED\]|[^\s"'<>)\]}])*`)
+	logAuthBearerPattern  = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	logJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	logKVSecretPattern    = regexp.MustCompile(`(?i)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|authorization|cookie|set-cookie))\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\[REDACTED\][^\s,;\}\]]*|[^\s,;\}\]]+)`)
+
+	// Match roots at token boundaries. Allow spaces within the first
+	// component up to a separator, closing quote or end of line.
+	logHomePattern = regexp.MustCompile(`(^|[\s"'=:(\[{,;<>]|file:///?)(?:\\?/(?:Users|home)\\?/|[a-zA-Z]:[\\/]+(?i:users)[\\/]+)` +
+		logHomeWord + `(?:(?:\\* +` + logHomeWord + `)*([\\/]+|["']|\r?\n?$))?`)
+	// Explicit email fields can contain local domains or a partially written
+	// address. Require a dotted domain in prose to spare package versions.
+	logAccountEmailPattern = regexp.MustCompile(`(?i)(\b(?:account[_-]?)?email\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)` + logMailbox + `[\pL\pM\pN.-]*`)
+	logEmailPattern        = regexp.MustCompile(logMailbox + `(?:[\pL\pM\pN-]+\.)+[\pL]{2,}`)
+)
+
+// RedactEngineLogLine scrubs credentials, personal email addresses and home
+// directory prefixes before exposing any log line.
 func RedactEngineLogLine(line string) string {
 	if line == "" {
 		return ""
@@ -94,6 +109,13 @@ func RedactEngineLogLine(line string) string {
 	scrubbed = logAuthBearerPattern.ReplaceAllString(scrubbed, "${1} [REDACTED]")
 	scrubbed = logJWTPattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	scrubbed = logKVSecretPattern.ReplaceAllString(scrubbed, "${1}${2}[REDACTED]")
+	if strings.ContainsAny(scrubbed, `/\`) {
+		scrubbed = logHomePattern.ReplaceAllString(scrubbed, "${1}~${2}")
+	}
+	if strings.Contains(scrubbed, "@") || strings.Contains(scrubbed, `\u0040`) {
+		scrubbed = logAccountEmailPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]")
+		scrubbed = logEmailPattern.ReplaceAllString(scrubbed, "[REDACTED]")
+	}
 	return strings.TrimRight(scrubbed, "\r\n")
 }
 
