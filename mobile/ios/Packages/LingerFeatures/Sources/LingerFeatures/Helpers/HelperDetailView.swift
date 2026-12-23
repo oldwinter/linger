@@ -64,8 +64,9 @@ public struct HelperDetailView: View {
 
                         headerSummaryCard(helper: helper)
 
-                        if !helper.pendingDecisions.isEmpty {
-                            pendingDecisionsSection(helper: helper)
+                        let pending = helper.visibleDecisions(in: store.hub.pending)
+                        if !pending.isEmpty {
+                            pendingDecisionsSection(helper: helper, pending: pending)
                         }
 
                         goalsSection(helper: helper)
@@ -364,13 +365,13 @@ public struct HelperDetailView: View {
         }
     }
 
-    private func pendingDecisionsSection(helper: HelperDTO) -> some View {
+    private func pendingDecisionsSection(helper: HelperDTO, pending: [HelperPendingDecisionDTO]) -> some View {
         TownCard(background: colors.warnSoft, borderColor: colors.warn.opacity(0.35)) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(TownL10n.string("helpers_detail_decisions_section", language: lang))
                     .font(TownTypography.eyebrow)
                     .foregroundStyle(colors.warnText)
-                ForEach(helper.pendingDecisions) { dec in
+                ForEach(pending) { dec in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(dec.title)

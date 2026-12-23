@@ -263,6 +263,13 @@ final class BotHubContractTests: XCTestCase {
         }
         await bridge.base.setPendingDecisions(requests, forHost: host.id)
         await store.refreshAllScopes()
+        let helper = HelperDTO(id: "atlas", roomId: "shared", pendingDecisionCount: 4, pendingDecisions: [
+            HelperPendingDecisionDTO(decisionId: viewer, messageId: viewer),
+            HelperPendingDecisionDTO(decisionId: "another", roomId: "shared", messageId: "another"),
+            HelperPendingDecisionDTO(decisionId: viewer, roomId: "foreign", messageId: viewer),
+            HelperPendingDecisionDTO(decisionId: viewer, roomId: "shared", messageId: "stale")
+        ])
+        XCTAssertEqual(helper.visibleDecisions(in: store.hub.pending).map(\.decisionId), [viewer])
         XCTAssertEqual(store.hub.pending.map(\.messageId), [viewer])
         XCTAssertEqual(store.hub.waitingBots.count, 1)
         XCTAssertEqual(store.liveOverviewSnapshot.pendingDecisions.map(\.messageId), [viewer])
@@ -272,6 +279,7 @@ final class BotHubContractTests: XCTestCase {
             store.core.identity = missing
             XCTAssertTrue(store.effectiveActorIdForDecisions.isEmpty)
             XCTAssertTrue(store.hub.pending.isEmpty)
+            XCTAssertTrue(helper.visibleDecisions(in: store.hub.pending).isEmpty)
             XCTAssertTrue(store.hub.pendingRoomIDs.isEmpty)
             XCTAssertTrue(store.hub.waitingBots.isEmpty)
             XCTAssertTrue(store.liveOverviewSnapshot.pendingDecisions.isEmpty)
