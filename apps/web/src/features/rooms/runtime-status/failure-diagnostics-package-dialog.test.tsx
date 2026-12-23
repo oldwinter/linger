@@ -54,6 +54,27 @@ describe("FailureDiagnosticsPackageDialog", () => {
     }
   });
 
+  it.each(["altKey", "ctrlKey", "metaKey"])(
+    "leaves %s with Tab or Shift+Tab to the host at both focus boundaries",
+    (modifier) => {
+      render(button());
+      fireEvent.click(screen.getByTestId("open-failure-diagnostics-package"));
+      const close = screen.getByRole("dialog").querySelector("header button")!;
+      const last = screen.getByTestId("export-failure-diagnostics");
+      for (const target of [close, last]) {
+        target.focus();
+        expect(
+          fireEvent.keyDown(target, {
+            key: "Tab",
+            shiftKey: target === close,
+            [modifier]: true,
+          }),
+        ).toBe(true);
+        expect(target).toHaveFocus();
+      }
+    },
+  );
+
   it.each(["composition", "229", "handled", "upper dialog"])(
     "leaves Escape to %s",
     (owner) => {
@@ -65,6 +86,8 @@ describe("FailureDiagnosticsPackageDialog", () => {
         document.body.append(upper);
         upper.open = true;
       }
+      const bubbleSpy = vi.fn();
+      document.body.addEventListener("keydown", bubbleSpy);
       try {
         const escape = new KeyboardEvent("keydown", {
           key: "Escape",
@@ -80,7 +103,9 @@ describe("FailureDiagnosticsPackageDialog", () => {
         );
         expect(dialog).toBeInTheDocument();
         expect(escape.defaultPrevented).toBe(owner === "handled");
+        expect(bubbleSpy).toHaveBeenCalledWith(escape);
       } finally {
+        document.body.removeEventListener("keydown", bubbleSpy);
         upper.remove();
       }
     },

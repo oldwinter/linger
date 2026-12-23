@@ -61,12 +61,17 @@ function contentText(
   content: readonly { content: string; label?: string }[] | undefined,
 ): string | undefined {
   const text = content
-    ?.map((block) =>
-      block.label ? `${block.label}: ${block.content}` : block.content,
-    )
+    ?.map((block) => {
+      // Keep each field's line boundaries until after redaction. The label
+      // itself can also be the key for the following value.
+      const body = redactDiagnosticText(block.content);
+      if (!block.label) return body;
+      const label = redactDiagnosticText(block.label);
+      return redactDiagnosticText(`${label}: ${body}`);
+    })
     .join(" · ")
     .trim();
-  return text ? redactDiagnosticText(text) : undefined;
+  return text || undefined;
 }
 
 function activityLabel(kind: string, title: string): string {
@@ -333,7 +338,8 @@ function bindDialogKeys(content: HTMLDivElement | null) {
       event.stopPropagation();
       return;
     }
-    if (event.key !== "Tab") return;
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey)
+      return;
     const buttons = content.querySelectorAll("button");
     const first = buttons[0];
     const last = buttons[buttons.length - 1];

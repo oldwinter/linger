@@ -91,10 +91,15 @@ export function redactCommandCredentials(value: string): string {
         /((?:^|[\s;|&,('"])(?:[A-Za-z][A-Za-z0-9_]{0,40}_)?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:_(?:hex|b64))?[ \t]*=[ \t]*)(?!\[REDACTED\])(?!(?:true|false|null)(?=$|[\s,;&#"']))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&#"')}\]]+)/giu,
         `$1${R}`,
       )
-      // Quoted keys may occur inline. Unquoted YAML keys need a structural
-      // boundary so "Error: invalid token: expired" remains readable.
+      // Shell headers quote the whole field, including spaces in the value.
       .replace(
-        /((?:(["'])|(?:^|[\r\n,;{(])[ \t]*(?:-[ \t]+)?)([A-Za-z0-9_-]{0,42}?)(token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:[_-](?:hex|b64))?\2[ \t]*:[ \t]*)(?!(?:true|false|null)(?=$|[\s,;}\]]))(?:"(?:\\.|[^"\\\r\n])*\\?(")?|'(?:\\.|[^'\\\r\n])*\\?(')?|[^\s,;"'{}[\]]+)/giu,
+        /((["'])(?:[A-Za-z0-9_.-]{1,42}[._-])?(?:api[_-]?key|auth[_-]?token|access[_-]?token|token|password|secret)[ \t]*:[ \t]*)(?:\\.|(?!\2)[^\\\r\n])+/giu,
+        `$1${R}`,
+      )
+      // Quoted keys may occur inline. Unquoted fields need a structural
+      // boundary (including a preceding colon) to preserve ordinary prose.
+      .replace(
+        /((?:(["'])|(?:^|[\r\n,;{(:])[ \t]*(?:-[ \t]+)?)([A-Za-z0-9_.-]{0,42}?)(token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:[_-](?:hex|b64))?\2[ \t]*:[ \t]*)(?!(?:true|false|null)(?=$|[\s,;)}\]]))(?:"(?:\\.|[^"\\\r\n])*\\?(")?|'(?:\\.|[^'\\\r\n])*\\?(')?|[^\s,;"'{}[\])]+)/giu,
         (
           match,
           prefix: string,
@@ -105,7 +110,7 @@ export function redactCommandCredentials(value: string): string {
           singleEnd: string | undefined,
         ) => {
           // Recognize camelCase suffixes, but leave words like "nonsecret" alone.
-          if (namespace && !/[_-]$/u.test(namespace) && !/^[A-Z]/u.test(field))
+          if (namespace && !/[._-]$/u.test(namespace) && !/^[A-Z]/u.test(field))
             return match;
           if (!keyQuote) return prefix + R;
           // Quote masked numbers to keep JSON valid. Do not invent the end

@@ -129,6 +129,70 @@ describe("failure diagnostics package", () => {
     });
   });
 
+  it("redacts labels and content before joining activity blocks for preview and export", () => {
+    const records = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-blocks",
+        kind: "tool",
+        title: "Read sample",
+        content: [
+          { format: "text", label: "Output", content: "api_key: sample-one" },
+          { format: "text", label: "Input", content: "- api_key: sample-two" },
+          { format: "text", content: "step 1" },
+          { format: "text", content: "password: sample-three" },
+          { format: "text", label: "token: sample-four", content: "done" },
+          { format: "text", label: "api_key", content: "sample-five" },
+        ],
+      }),
+    ];
+    const expected = [
+      "Output: api_key: [REDACTED]",
+      "Input: - api_key: [REDACTED]",
+      "step 1",
+      "password: [REDACTED]",
+      "token: [REDACTED]: done",
+      "api_key: [REDACTED]",
+    ].join(" · ");
+    expect(buildFailureDiagnosticTimeline(records)[0]?.detail).toBe(expected);
+    expect(
+      buildFailureDiagnosticPackage(records, {}).timeline?.[0]?.detail,
+    ).toBe(expected);
+  });
+
+  it("keeps quoted headers and dotted fields masked through repeated export passes", () => {
+    const rows = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-request",
+        kind: "command",
+        title: 'curl -H "X-API-Key: sample-header" https://api.example.test',
+        content: [
+          {
+            format: "json",
+            label: "Input",
+            content: '{"auth.token":"sample-json"}',
+          },
+          { format: "text", content: "db.password: sample-text" },
+        ],
+      }),
+    ];
+    const diagnostic = buildFailureDiagnosticPackage(rows, {
+      failure: {
+        code: "execution_failed",
+        detail: "Request failed: api_key: sample-inline",
+      },
+    });
+    expect(diagnostic.timeline?.[0]).toMatchObject({
+      label:
+        'command · curl -H "X-API-Key: [REDACTED]" https://api.example.test',
+      detail: 'Input: {"auth.token":"[REDACTED]"} · db.password: [REDACTED]',
+    });
+    expect(diagnostic.failure?.detail).toBe(
+      "Request failed: api_key: [REDACTED]",
+    );
+  });
+
   it("keeps masked timeline entries stable in the final package and covers incomplete fields", () => {
     const records = [
       record(1, {

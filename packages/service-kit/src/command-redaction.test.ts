@@ -167,6 +167,41 @@ describe("@linger/service-kit/command-redaction", () => {
     );
   });
 
+  it.each([
+    'curl -H "X-API-Key: sample-value" https://api.example.test',
+    "curl -H 'api_key: sample-value' https://api.example.test",
+    'curl --header "X-Auth-Token: sample-value"',
+    "curl --header='X-Access-Token: sample-value'",
+    "curl -H 'X-Session-Token: sample-value'",
+    'curl -H "X-Client-Secret: sample-value"',
+    '{"auth.token":"sample-value"}',
+    "db.password: sample-value",
+    "Request failed: api_key: sample-value",
+    "failed (api_key: sample-value)",
+  ])("masks %s without changing delimiters on subsequent passes", (input) => {
+    const expected = input.replace("sample-value", "[REDACTED]");
+    expect(redactCommandCredentials(input)).toBe(expected);
+    expect(redactCommandText(expected)).toBe(expected);
+  });
+
+  it("masks the entire quoted header while preserving the next argument", () => {
+    const input =
+      'curl -H "X-Api-Key: sample \\"two words\\" tail" -H "Accept: text/plain"';
+    const expected = 'curl -H "X-Api-Key: [REDACTED]" -H "Accept: text/plain"';
+    expect(redactCommandText(input)).toBe(expected);
+    expect(redactCommandText(expected)).toBe(expected);
+  });
+
+  it("preserves parenthesized literals, ordinary headers and error prose", () => {
+    const input = [
+      "(token: true) (api_key: false) (password: null)",
+      'curl -H "Content-Type: application/json" -H "X-Token-Count: 4"',
+      "Error: invalid token: expired",
+      '{"auth.tokenCount":3,"db.nonsecret":"keep"}',
+    ].join("\n");
+    expect(redactCommandText(input)).toBe(input);
+  });
+
   it("masks incomplete quoted values, bare values and prefixed keys without changing unrelated fields", () => {
     const input = [
       '{"api_key":"sample-truncated',
@@ -238,6 +273,8 @@ describe("@linger/service-kit/command-redaction", () => {
   it("stays linear-time on large non-URL and adversarial inputs without ReDoS", () => {
     const samples = [
       "a".repeat(100_000),
+      'curl -H "X-API-Key: ' + "a".repeat(100_000),
+      "x.".repeat(50_000) + "token: sample-value",
       `{"api_key":"${"a".repeat(100_000)}`,
       `${"token:".repeat(10_000)}value`,
       join("-----BEGIN ", "PRIVATE KEY-----\n", "x".repeat(50_000)),
