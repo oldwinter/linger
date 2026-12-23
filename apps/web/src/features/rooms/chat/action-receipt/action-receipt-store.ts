@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 const MAX_ACTION_RECEIPTS = 128;
+export const MAX_OUTBOUND_TARGETS = 4;
 
 export type ActionReceiptReadKind =
   | "files"
@@ -63,6 +64,8 @@ export interface MessageActionReceipt {
   readonly inboundBytes: number | null;
   readonly outboundEstimated: boolean;
   readonly outboundTargets: readonly string[];
+  /** An observed route we could not classify, distinct from missing data. */
+  readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
   readonly proxy?: { readonly sent: number; readonly estimated: boolean };
 }
@@ -149,6 +152,7 @@ function isSameReceipt(
     existing.outboundBytes === next.outboundBytes &&
     existing.inboundBytes === next.inboundBytes &&
     existing.outboundEstimated === next.outboundEstimated &&
+    existing.unknownDestination === next.unknownDestination &&
     existing.proxy?.sent === next.proxy?.sent &&
     existing.proxy?.estimated === next.proxy?.estimated &&
     sameStringList(existing.untouched, next.untouched) &&
@@ -180,18 +184,39 @@ export function upsertMessageActionReceipts(
       existing &&
       existing.roomId === incoming.roomId &&
       existing.runId === incoming.runId &&
-      (existing.proxy || existing.outboundBytes)
+      (existing.proxy || existing.unknownDestination || existing.outboundBytes)
     ) {
-      // The two observations can age out independently. Keep the last
-      // snapshot of each without accumulating repeated polls.
-      const confirmed = incoming.outboundBytes ? incoming : existing;
+      // Completed-turn snapshots overlap. Keep the largest observed totals
+      // independently as older samples fall out, never add polls together.
+      const sent = Math.max(
+        existing.outboundBytes ?? 0,
+        incoming.outboundBytes ?? 0,
+      );
+      const previousProxy = existing.proxy;
+      const nextProxy = incoming.proxy;
       merged = {
         ...incoming,
-        outboundBytes: confirmed.outboundBytes,
-        inboundBytes: confirmed.inboundBytes,
-        outboundEstimated: confirmed.outboundEstimated,
-        outboundTargets: confirmed.outboundTargets,
-        proxy: incoming.proxy ?? existing.proxy,
+        outboundBytes: sent || null,
+        inboundBytes:
+          Math.max(existing.inboundBytes ?? 0, incoming.inboundBytes ?? 0) ||
+          (sent ? 0 : null),
+        outboundEstimated:
+          existing.outboundEstimated || incoming.outboundEstimated,
+        outboundTargets: [
+          ...new Set([
+            ...existing.outboundTargets,
+            ...incoming.outboundTargets,
+          ]),
+        ].slice(0, MAX_OUTBOUND_TARGETS),
+        unknownDestination:
+          existing.unknownDestination || incoming.unknownDestination,
+        proxy:
+          previousProxy && nextProxy
+            ? {
+                sent: Math.max(previousProxy.sent, nextProxy.sent),
+                estimated: previousProxy.estimated || nextProxy.estimated,
+              }
+            : (previousProxy ?? nextProxy),
         untouched: incoming.untouched.filter((item) => item !== "off_device"),
       };
     }
@@ -212,6 +237,24 @@ export function upsertMessageActionReceipts(
   }
 
   if (changed) notify();
+}
+
+/** A manual clear discards all network evidence, including expired totals.
+ * Keep the independent action and connector history intact. */
+export function clearActionReceiptNetwork(): void {
+  for (const [key, receipt] of receiptsByMessageId) {
+    receiptsByMessageId.set(key, {
+      ...receipt,
+      outboundBytes: null,
+      inboundBytes: null,
+      outboundEstimated: false,
+      outboundTargets: [],
+      proxy: undefined,
+      unknownDestination: undefined,
+      untouched: receipt.untouched.filter((item) => item !== "off_device"),
+    });
+  }
+  if (receiptsByMessageId.size) notify();
 }
 
 /** Clears stored receipts (used in tests or room resets). */

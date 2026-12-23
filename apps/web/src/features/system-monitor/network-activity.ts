@@ -2,6 +2,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { clearActionReceiptNetwork } from "@/features/rooms/chat/action-receipt/action-receipt-store";
 import {
   activityPath,
   browserRecords,
@@ -13,6 +14,8 @@ import { TeamHubTransportError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import {
+  distinctSamples,
+  hasEstimatedBytes,
   inTurn,
   offDevice,
   stoppedBeforeSend,
@@ -51,10 +54,10 @@ export function totals(events: ActivityEvent[]) {
   let up = 0,
     down = 0,
     estimate = false;
-  for (const event of validActivityEvents(events)) {
+  for (const event of distinctSamples(validActivityEvents(events))) {
     up += event.sent;
     down += event.received;
-    estimate ||= event.estimated && (event.sent > 0 || event.received > 0);
+    estimate ||= hasEstimatedBytes(event);
   }
   return { up, down, estimate };
 }
@@ -99,13 +102,13 @@ export function activityWindow(
 }
 export function requests(events: ActivityEvent[]) {
   const groups = new Map<string, ActivityEvent>();
-  for (const event of events) {
+  for (const event of distinctSamples(events)) {
     const last = groups.get(event.id);
     groups.set(event.id, {
       ...event,
       sent: (last?.sent ?? 0) + event.sent,
       received: (last?.received ?? 0) + event.received,
-      estimated: Boolean(last?.estimated || event.estimated),
+      estimated: Boolean(last?.estimated || hasEstimatedBytes(event)),
     });
   }
   return [...groups.values()].sort((a, b) => b.at - a.at);
@@ -184,7 +187,7 @@ export type FlowGroup = ReturnType<typeof flowGroups>[number];
 
 export function histogram(events: ActivityEvent[], end: number) {
   const bins = Array.from({ length: 60 }, () => ({ up: 0, down: 0 }));
-  for (const e of events) {
+  for (const e of distinctSamples(events)) {
     const bin = bins[59 - Math.floor((end - e.at) / 1000)];
     if (bin && e.boundary !== "blocked") {
       bin.up += e.sent;
@@ -243,6 +246,10 @@ function sameEventSlice(
   }
   return true;
 }
+
+// All observers share a query cache, but each can have its own disconnect
+// fallback. A late snapshot must not repopulate records after a manual clear.
+const clearedThrough = new WeakMap<ReturnType<typeof useQueryClient>, number>();
 
 export function useActivity(
   client: TeamHubClient,
@@ -303,24 +310,31 @@ export function useActivity(
         last?.client === client && last.tenantId === tenantId && server !== null
           ? last
           : null;
-      const cutoff = Date.now() - 900_000;
+      const cleared = clearedThrough.get(cache);
+      const cutoff = Math.max(Date.now() - 900_000, cleared ?? 0);
+      const current = (events: ActivityEvent[] | undefined) => {
+        const valid = validActivityEvents(events);
+        return cleared === undefined
+          ? valid
+          : valid.filter((e) => e.at > cleared);
+      };
       const keep = (events: ActivityEvent[] | undefined) =>
         validActivityEvents(events).filter((e) => e.at > cutoff);
-      const nextBrowser = validActivityEvents(browserRecords());
+      const nextBrowser = current(browserRecords());
       const nextServer = Array.isArray(server?.events)
-        ? validActivityEvents(server.events)
+        ? current(server.events)
         : keep(prior?.server);
       const nextUpdates =
         server === null
           ? []
           : Array.isArray(shell?.updates)
-            ? validActivityEvents(shell.updates)
+            ? current(shell.updates)
             : keep(prior?.updates);
       const nextDaemon =
         server === null
           ? []
           : Array.isArray(shell?.daemon)
-            ? validActivityEvents(shell.daemon)
+            ? current(shell.daemon)
             : keep(prior?.daemon);
       const eventsUnchanged =
         prior !== null &&
@@ -344,7 +358,10 @@ export function useActivity(
       };
       return {
         events,
-        server,
+        server:
+          server && cleared !== undefined
+            ? { ...server, events: nextServer }
+            : server,
         interrupted: local && (!server || Boolean(desktop && !shell?.daemon)),
         shell: Boolean(server && shell),
         daemon: Boolean(server && shell?.daemon),
@@ -370,7 +387,19 @@ export function useActivity(
   const control = useMutation({
     mutationFn: async (input: Control) => {
       if (input.action === "clear") {
-        await cache.cancelQueries({ queryKey });
+        const activityQueries = { queryKey: ["network-activity"] };
+        clearedThrough.set(cache, Date.now());
+        await cache.cancelQueries(activityQueries);
+        cache.setQueriesData<ActivitySnapshot>(
+          activityQueries,
+          (data) =>
+            data && {
+              ...data,
+              events: [],
+              server: data.server && { ...data.server, events: [] },
+            },
+        );
+        clearActionReceiptNetwork();
         previous.current = null;
         browserRecords(true);
         const clearShell = local && desktop ? desktop(true) : null;

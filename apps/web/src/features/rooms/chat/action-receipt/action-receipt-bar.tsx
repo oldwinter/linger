@@ -152,6 +152,7 @@ function formatUntouchedItem(
 
 interface ActionReceiptDetailsCardProps {
   readonly detailsId: string;
+  readonly uncertain: boolean;
   readonly inRouter: boolean;
   readonly isZeroOutbound: boolean;
   readonly networkPath: string | undefined;
@@ -170,6 +171,7 @@ interface ActionReceiptDetailsCardProps {
 
 function ActionReceiptDetailsCard({
   detailsId,
+  uncertain,
   inRouter,
   isZeroOutbound,
   networkPath,
@@ -208,11 +210,7 @@ function ActionReceiptDetailsCard({
           <div>
             {wroteParts.length > 0
               ? wroteParts.join(sep)
-              : t(
-                  receipt.proxy || receipt.outboundBytes === null
-                    ? m.summaryWroteNone
-                    : m.wroteNone,
-                )}
+              : t(isZeroOutbound ? m.wroteNone : m.summaryWroteNone)}
           </div>
           {wroteSamples.length > 0 ? (
             <p className="mt-0.5 truncate text-[11px] text-app-muted">
@@ -229,11 +227,11 @@ function ActionReceiptDetailsCard({
         </dd>
 
         <dt className="font-medium text-app-muted">
-          {t(receipt.proxy ? network.label : m.labelOutbound)}
+          {t(uncertain ? network.label : m.labelOutbound)}
         </dt>
         <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
           {receipt.outboundBytes === null ? (
-            receipt.proxy ? null : (
+            uncertain ? null : (
               <span className="text-app-muted">
                 {t(m.summaryOutboundUnavailable)}
               </span>
@@ -260,16 +258,27 @@ function ActionReceiptDetailsCard({
               ) : null}
             </div>
           )}
-          {receipt.proxy ? (
+          {receipt.unknownDestination ? (
             <p className="text-app-muted">
               {t(
-                receipt.proxy.estimated
-                  ? network.proxyEstimate
-                  : network.proxyDetails,
-                {
-                  sent: formatReceiptBytes(receipt.proxy.sent),
-                },
+                receipt.outboundBytes || receipt.proxy
+                  ? network.otherUnknown
+                  : network.unknown,
               )}
+            </p>
+          ) : null}
+          {receipt.proxy ? (
+            <p className="text-app-muted">
+              {receipt.proxy.sent === 0
+                ? t(network.proxyOnly)
+                : t(
+                    receipt.proxy.estimated
+                      ? network.proxyEstimate
+                      : network.proxyDetails,
+                    {
+                      sent: formatReceiptBytes(receipt.proxy.sent),
+                    },
+                  )}
             </p>
           ) : null}
         </dd>
@@ -388,15 +397,16 @@ export function ActionReceiptBarView({
       : null;
 
   const isZeroOutbound = receipt.outboundBytes === 0;
+  const uncertain = Boolean(receipt.proxy || receipt.unknownDestination);
   const hasOffDeviceEgress = hasActionReceiptOffDeviceEgress(receipt);
   const outboundSummary =
     receipt.outboundBytes !== null
-      ? t(receipt.proxy ? network.confirmed : m.summaryOutbound, {
+      ? t(uncertain ? network.confirmed : m.summaryOutbound, {
           traffic: `${formatReceiptBytes(receipt.outboundBytes)}${
             receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""
           }`,
         })
-      : t(receipt.proxy ? network.proxySummary : m.summaryOutboundUnavailable);
+      : t(uncertain ? network.proxySummary : m.summaryOutboundUnavailable);
 
   // Keep the 1-line collapsed bar concise (read + wrote + outbound) so desktop
   // and 375px mobile views stay scannable; full untouched scope sits inside the
@@ -535,6 +545,7 @@ export function ActionReceiptBarView({
 
       {expanded ? (
         <ActionReceiptDetailsCard
+          uncertain={uncertain}
           detailsId={detailsId}
           inRouter={inRouter}
           isZeroOutbound={isZeroOutbound}
