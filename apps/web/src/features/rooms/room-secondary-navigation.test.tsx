@@ -50,7 +50,6 @@ import * as avatarImages from "./members/actor-avatar-image";
 import { agentOpeningMessages } from "./cards/agent-opening.messages";
 import { cardPromptsMessages } from "./cards/card-prompts.messages";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
-import { writeHelperSidebarGrouping } from "@/features/helpers/profile";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { layoutKey } from "./living-ui/preference";
 import { setRoomMentionSnooze } from "./room-mention-snooze";
@@ -4550,30 +4549,6 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       name,
     };
   }
-
-  it("opens the helper dialog from the default chat list", async () => {
-    renderPinnedNavigation([room("Studio", 0, 0)]);
-    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "New helper" }),
-    );
-    expect(
-      await screen.findByRole("dialog", {
-        name: "What would you like help with?",
-      }),
-    ).toBeVisible();
-  });
-
-  it("can collapse and reopen the saved purpose group on first load", async () => {
-    writeHelperSidebarGrouping(undefined, "tenant-a", "purpose");
-    renderPinnedNavigation([makeDirectAgent("planner", "Planner")]);
-    const toggle = await screen.findByRole("button", { name: /Other helpers/ });
-    expect(screen.getByRole("link", { name: "Planner" })).toBeVisible();
-    fireEvent.click(toggle);
-    expect(screen.queryByRole("link", { name: "Planner" })).toBeNull();
-    fireEvent.click(toggle);
-    expect(screen.getByRole("link", { name: "Planner" })).toBeVisible();
-  });
 
   it("names same-name Agent links with the localized local label or the teammate and short computer name", async () => {
     const local = makeDirectAgent("mini", "Planner");

@@ -232,17 +232,11 @@ import { useAgentLayout } from "./living-ui/use-agent-layout";
 import { ArchivedRoomsSection } from "./archived-rooms-section";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { groupDirectRoomsByPurpose } from "@/features/helpers/profile";
+import {
+  HelperPurposeSidebarGroups,
+  SidebarHelperDialogsHost,
+} from "@/features/helpers/helper-sidebar-sections";
 import { useSidebarHelpers } from "@/features/helpers/use-sidebar-helpers";
-
-// The default chat list needs neither the optional grouping nor the dialog host.
-const loadHelperSidebar = () =>
-  import("@/features/helpers/helper-sidebar-sections");
-const HelperPurposeSidebarGroups = lazy(async () => ({
-  default: (await loadHelperSidebar()).HelperPurposeSidebarGroups,
-}));
-const SidebarHelperDialogsHost = lazy(async () => ({
-  default: (await loadHelperSidebar()).SidebarHelperDialogsHost,
-}));
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
@@ -2501,22 +2495,18 @@ export function RoomSecondaryNavigation({
                         {t(roomListMessages.sectionEmptyDropHint)}
                       </div>
                     ) : purposeGroups ? (
-                      <Suspense fallback={<Spinner size={16} />}>
-                        <HelperPurposeSidebarGroups
-                          activeRoomId={activeRoomId}
-                          collapsedGroups={
-                            sidebarHelpers.collapsedPurposeGroups
-                          }
-                          effectiveActiveParentRoomId={
-                            effectiveActiveParentRoomId
-                          }
-                          filterAll={filterMode === "all"}
-                          groups={purposeGroups}
-                          onToggleGroup={sidebarHelpers.togglePurposeGroup}
-                          renderRoom={renderSectionRoom}
-                          roomIndexById={sectionRoomIndexById}
-                        />
-                      </Suspense>
+                      <HelperPurposeSidebarGroups
+                        activeRoomId={activeRoomId}
+                        collapsedGroups={sidebarHelpers.collapsedPurposeGroups}
+                        effectiveActiveParentRoomId={
+                          effectiveActiveParentRoomId
+                        }
+                        filterAll={filterMode === "all"}
+                        groups={purposeGroups}
+                        onToggleGroup={sidebarHelpers.togglePurposeGroup}
+                        renderRoom={renderSectionRoom}
+                        roomIndexById={sectionRoomIndexById}
+                      />
                     ) : computerGroups ? (
                       <div className="space-y-1">
                         {computerGroups.map((group) => {
@@ -2634,22 +2624,15 @@ export function RoomSecondaryNavigation({
           </>
         )}
       </div>
-      {sidebarHelpers.helperDialogIntent ||
-      sidebarHelpers.archivedHelpersOpen ||
-      sidebarHelpers.archiveHelperTarget ||
-      sidebarHelpers.restoreHelperTarget ? (
-        <Suspense fallback={null}>
-          <SidebarHelperDialogsHost
-            accountId={accountId}
-            actorId={actorId}
-            archivedChats={archivedChats}
-            canArchiveOrRestoreRoom={canArchiveOrRestoreRoom}
-            onOpenAdvancedTemplates={() => setCreateLocalAgentOpen(true)}
-            state={sidebarHelpers}
-            tenantId={tenant.id}
-          />
-        </Suspense>
-      ) : null}
+      <SidebarHelperDialogsHost
+        accountId={accountId}
+        actorId={actorId}
+        archivedChats={archivedChats}
+        canArchiveOrRestoreRoom={canArchiveOrRestoreRoom}
+        onOpenAdvancedTemplates={() => setCreateLocalAgentOpen(true)}
+        state={sidebarHelpers}
+        tenantId={tenant.id}
+      />
       {deletingRoom
         ? createPortal(
             <Suspense fallback={null}>
