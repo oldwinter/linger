@@ -4567,6 +4567,76 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     );
   });
 
+  it("gives narrow touch actions their own row when an unread Side Chat collapses", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const parent = {
+      ...room("project", 3, 0),
+      name: "Planning the autumn field trip",
+      latest_message: makeDirectAgent(
+        "guide",
+        "Guide",
+        new Date().toISOString(),
+      ).latest_message,
+    };
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+      items: [
+        {
+          created_at: parent.created_at,
+          id: "sc-route",
+          run_state: "idle",
+          side_chat_of_room_id: parent.id,
+          tenant_id: runtime.seed.tenant.id,
+          title: "Alternative route",
+          unread_message_count: 1,
+          updated_at: parent.updated_at,
+        },
+      ],
+    }));
+    renderInDocument(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[parent]}
+              runningRoomIds={[parent.id]}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId("agent-side-chats-toggle-project");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("1");
+    const link = screen.getByRole("link", { name: parent.name });
+    const grid = link.parentElement!;
+    expect(grid).toHaveClass("@container/room-row");
+    expect(grid).not.toContainElement(toggle);
+    const actions = grid.querySelector<HTMLElement>(".room-row-actions")!;
+    expect(within(actions).getAllByRole("button")).toHaveLength(2);
+    // jsdom has no layout. Guard the shared grid placement and its touch query.
+    expect(actions).toHaveClass(
+      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:col-span-full",
+      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:row-start-2",
+    );
+    expect(link).toHaveClass(
+      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview]:flex-wrap",
+      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview>:first-child]:basis-[5ch]",
+    );
+    expect(link).toHaveTextContent(parent.name);
+    const preview = within(link)
+      .getByLabelText("3 unread messages")
+      .closest(".room-row-preview");
+    expect(preview).toHaveTextContent("Latest reply from Guide");
+    expect(preview).toContainElement(
+      within(link).getByRole("img", { name: "Agent working" }),
+    );
+  });
+
   it("omits expand controls when an Agent only has its Home Chat and renders relative reply ages", async () => {
     const fixedNow = Date.parse("2026-12-09T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(fixedNow);

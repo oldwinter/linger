@@ -2839,10 +2839,18 @@ function NavSection({
 }
 
 function roomNavClass() {
-  return "workspace-nav-row col-span-full row-start-1 grid min-h-14 grid-cols-subgrid items-center gap-x-2 rounded-lg px-2 py-2 text-foreground";
+  return cn(
+    "workspace-nav-row col-span-full row-start-1 grid min-h-14 grid-cols-subgrid items-center gap-x-2 rounded-lg px-2 py-2 text-foreground",
+    "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-time]:hidden",
+    "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:pt-2!",
+    // At larger font sizes the unread count and run state may need their own line.
+    "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview]:flex-wrap",
+    "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview>:first-child]:basis-[5ch]",
+  );
 }
 
-/** The link and its sibling actions share the last column, before any badges. */
+/** Measure the space left after badges. When two touch targets would crowd
+ * the title, give them a separate row and reclaim the hidden time column. */
 function NavRow({
   actions,
   active,
@@ -2923,7 +2931,14 @@ function NavRow({
           </span>
         ) : null}
         {children}
-        <div className="room-row-actions z-1 col-start-3 row-start-1 flex items-center self-center justify-self-end">
+        <div
+          className={cn(
+            "room-row-actions z-1 col-start-3 row-start-1 flex items-center self-center justify-self-end",
+            "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:col-span-full",
+            "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:row-start-2",
+            "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&>button]:pt-0!",
+          )}
+        >
           {actions}
         </div>
       </div>
