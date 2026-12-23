@@ -1950,7 +1950,7 @@ export function RoomSecondaryNavigation({
                       roomTasks.length > 0 ||
                       groupFailedRun ||
                       (hasGroupSideChats && groupSideChatRollup) ? (
-                        <div className="flex flex-wrap items-center justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
                           {roomTasks.length > 0 ? (
                             <RoomRunningTasksBadge
                               now={workingClock.now}
@@ -1993,7 +1993,7 @@ export function RoomSecondaryNavigation({
                                       name: room.name,
                                     },
                                   )}
-                                  className="flex size-8 shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-md:size-9"
+                                  className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                   data-testid={`group-new-side-chat-${room.id}`}
                                   disabled={createSideChatMutation.isPending}
                                   onClick={(event) => {
@@ -2088,9 +2088,8 @@ export function RoomSecondaryNavigation({
                                 room.latest_message?.author,
                               )}
                             />
-                            <span className={roomRowHeading}>
+                            <span className="contents">
                               <RoomRowTitle
-                                className="min-w-0 flex-1"
                                 draftName={
                                   draftRoomIds.has(room.id)
                                     ? room.name
@@ -2102,6 +2101,24 @@ export function RoomSecondaryNavigation({
                               >
                                 {room.name}
                               </RoomRowTitle>
+                              <span className={roomRowPreview}>
+                                {room.latest_message ? (
+                                  <span className="min-w-0 grow basis-[5ch] truncate text-xs leading-4 text-muted-foreground">
+                                    {markdownPlainText(
+                                      room.latest_message.raw_message,
+                                    )}
+                                  </span>
+                                ) : null}
+                                <RoomRowStatus
+                                  duration={durationFor(room.id)}
+                                  failed={
+                                    failedRooms.has(room.id) &&
+                                    !failedRoomsByRoomId?.has(room.id)
+                                  }
+                                  room={room}
+                                  working={isGroupWorking}
+                                />
+                              </span>
                             </span>
                             {groupActivityLabel ? (
                               <span
@@ -2112,24 +2129,6 @@ export function RoomSecondaryNavigation({
                                 {groupActivityLabel}
                               </span>
                             ) : null}
-                            <span className={roomRowPreview}>
-                              {room.latest_message ? (
-                                <span className="min-w-0 grow basis-[5ch] truncate text-xs leading-4 text-muted-foreground">
-                                  {markdownPlainText(
-                                    room.latest_message.raw_message,
-                                  )}
-                                </span>
-                              ) : null}
-                              <RoomRowStatus
-                                duration={durationFor(room.id)}
-                                failed={
-                                  failedRooms.has(room.id) &&
-                                  !failedRoomsByRoomId?.has(room.id)
-                                }
-                                room={room}
-                                working={isGroupWorking}
-                              />
-                            </span>
                           </Link>
                         </NavRow>
                         {isGroupSideChatsExpanded ? (
@@ -2237,7 +2236,7 @@ export function RoomSecondaryNavigation({
                     roomTasks.length > 0 ||
                     directFailedRun ||
                     (hasSideChats && sideChatRollup) ? (
-                      <div className="flex flex-wrap items-center justify-end gap-1">
+                      <div className="flex items-center justify-end gap-1 @max-[18rem]/room-item:flex-col @max-[18rem]/room-item:items-end">
                         {roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
@@ -2277,7 +2276,7 @@ export function RoomSecondaryNavigation({
                                 aria-label={t(roomListMessages.newSideChatFor, {
                                   name,
                                 })}
-                                className="flex size-8 shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-md:size-9"
+                                className="flex shrink-0 items-center justify-center rounded-[7px] text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.075] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 data-testid={`agent-new-side-chat-${room.id}`}
                                 disabled={createSideChatMutation.isPending}
                                 onClick={(event) => {
@@ -2825,30 +2824,28 @@ function NavSection({
   );
 }
 
+// The link and the buttons share tracks, so a click between controls still opens
+// the chat. Keep the heading and preview together for the Desktop text styles.
 const roomNavClass = cn(
-  "workspace-nav-row col-span-full row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center gap-0! rounded-lg py-1! pl-2 text-foreground",
+  "workspace-nav-row col-span-full row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center gap-0! rounded-lg py-0! pl-2 text-foreground",
   "[&>:first-child]:row-span-2",
-  "@max-[12rem]/room-row:[&>:first-child]:size-[28px]! @max-[12rem]/room-row:[&>:first-child]:mr-0!",
-  "@max-[12rem]/room-row:row-end-4 [@media(hover:none),(pointer:coarse)]:row-end-4",
-);
-
-const roomRowHeading = cn(
-  "col-start-2 row-start-1 flex min-w-0 flex-wrap items-center gap-x-1.5 px-1.5",
-  "@max-[12rem]/room-row:-col-end-1 [@media(hover:none),(pointer:coarse)]:-col-end-1",
+  "@max-[11rem]/room-row:[&>:first-child]:size-[28px]! @max-[11rem]/room-row:[&>:first-child]:mr-0!",
+  "@max-[10rem]/room-row:row-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-end-4",
 );
 
 const roomRowTime = cn(
-  "room-row-time col-start-3 min-w-0 wrap-anywhere -col-end-1 row-start-1 justify-self-end pr-2 text-2xs leading-4 tabular-nums text-app-muted",
-  "@max-[12rem]/room-row:row-start-3",
-  "[@media(hover:none),(pointer:coarse)]:col-start-1 [@media(hover:none),(pointer:coarse)]:col-end-3 [@media(hover:none),(pointer:coarse)]:row-start-3 [@media(hover:none),(pointer:coarse)]:justify-self-start [@media(hover:none),(pointer:coarse)]:pr-0",
+  "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:is(:hover,:has(:focus-visible),[data-menu-open])]/room:hidden",
+  "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-start pr-2 pt-[13px] text-2xs leading-4 tabular-nums text-app-muted",
+  "@max-[10rem]/room-row:col-start-1 @max-[10rem]/room-row:col-end-4 @max-[10rem]/room-row:row-start-3 @max-[10rem]/room-row:justify-self-start @max-[10rem]/room-row:self-center @max-[10rem]/room-row:pt-0",
+  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-start-3 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:self-center [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pt-0",
 );
 
-const roomRowPreview =
-  "room-row-preview col-start-2 -col-end-1 row-start-2 flex min-w-0 flex-wrap items-center gap-x-1.5 pr-2 pl-1.5 empty:hidden [&>.row-reveal-hide]:max-w-full [&>.row-reveal-hide]:flex-wrap [&>.row-reveal-hide]:justify-end [&>.row-reveal-hide>.flex]:min-w-0";
+const roomRowPreview = cn(
+  "room-row-preview col-start-2 -col-end-1 row-start-2 flex min-w-0 flex-wrap items-center gap-x-1.5 self-start pr-2 pb-2 pl-1.5 empty:hidden @max-[10rem]/room-row:pb-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pb-1",
+  "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
+  "[&>.row-reveal-hide]:max-w-full [&>.row-reveal-hide]:flex-wrap [&>.row-reveal-hide]:justify-end [&>.row-reveal-hide>.flex]:min-w-0",
+);
 
-/** The link spans the button cells so the whole row remains clickable. On
- * touch, time and actions share a separate line. On narrow pointer rows the
- * actions still swap with time, without consuming any of the title width. */
 function NavRow({
   actions,
   active,
@@ -2887,10 +2884,7 @@ function NavRow({
   return (
     <div
       className={cn(
-        "room-nav-item group relative flex flex-wrap items-center rounded-lg",
-        "[@media(hover:hover)_and_(pointer:fine)]:[&:not(:hover,:has(:focus-visible),[data-menu-open])_.room-row-actions>button]:opacity-0",
-        "[@media(hover:hover)_and_(pointer:fine)]:[&:not(:hover,:has(:focus-visible),[data-menu-open])_.room-row-actions>button]:pointer-events-none",
-        "[@media(hover:hover)_and_(pointer:fine)]:[&:is(:hover,:has(:focus-visible),[data-menu-open])_.room-row-time]:opacity-0",
+        "room-nav-item @container/room-item group group/room relative flex flex-wrap items-center rounded-lg",
         active
           ? "bg-muted"
           : parentActive
@@ -2915,7 +2909,10 @@ function NavRow({
         className={cn(
           // Leave space for the compact avatar, two touch targets and gutters.
           // Even a wide rollup can wrap below the link instead of covering it.
-          "@container/room-row relative grid min-h-[56px] min-w-0 flex-1 basis-[calc(100px+1.25rem)] grid-cols-[auto_minmax(0,1fr)_auto_auto]",
+          "@container/room-row relative grid min-h-[56px] min-w-0 flex-1 basis-[calc(100px+1.25rem)] grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]",
+          // An empty preview must not leave a phantom line under the name.
+          "has-[.room-row-preview:empty]:grid-rows-[auto_0] has-[.room-row-preview:empty]:[&_.room-row-heading]:self-center has-[.room-row-preview:empty]:[&_.room-row-heading]:py-0",
+          "[&:has(.room-row-heading+.room-row-preview:empty)_.room-row-actions>button]:self-center",
           draggable && "[&>.workspace-nav-row]:pl-4",
         )}
       >
@@ -2936,21 +2933,24 @@ function NavRow({
         {children}
         <div
           className={cn(
-            // Only the buttons share the time slot. Menu feedback gets its own
-            // full-width tracks even after the pointer leaves the row.
             "room-row-actions contents [&>span]:col-span-full [&>span]:min-w-0 [&>span]:px-2 [&>span]:wrap-anywhere",
-            "[&>button]:z-1 [&>button]:col-start-3 [&>button]:row-start-1 [&>button]:my-[2px] [&>button]:self-center [&>button:last-child]:col-start-4 [&>button:last-child]:mr-1",
-            "@max-[12rem]/room-row:[&>button]:row-start-3 @max-[12rem]/room-row:[&>button]:size-[32px]",
-            "[@media(hover:none),(pointer:coarse)]:[&>button]:row-start-3 [@media(hover:none),(pointer:coarse)]:[&>button]:min-h-[36px] [@media(hover:none),(pointer:coarse)]:[&>button]:min-w-[36px]",
+            "[&>button]:z-1 [&>button]:col-start-4 [&>button]:row-start-1 [&>button]:size-[32px] [&>button]:self-start [&>button:last-child]:col-start-5 [&>button:last-child]:mr-1",
+            // Keep both buttons tabbable without reserving the space at rest.
+            "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:absolute",
+            "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:right-0",
+            "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:pointer-events-none",
+            "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:opacity-0",
+            // Coarse pointers and the smallest columns keep actions visible.
+            "@max-[10rem]/room-row:[&>button]:row-start-3",
+            "[@media(hover:none),(pointer:coarse)]:[&>button]:size-[36px] [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:row-start-3",
+            "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:size-[40px] [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:row-end-3 [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:self-center",
           )}
         >
           {actions}
         </div>
       </div>
       {badge ? (
-        <div className="relative z-10 ml-auto min-w-min max-w-[max(3rem,100%-156px)] shrink-0 pr-1.5">
-          {badge}
-        </div>
+        <div className="relative z-10 ml-auto shrink-0 pr-1.5">{badge}</div>
       ) : null}
       {dropIndicator ? (
         <div
@@ -2987,6 +2987,7 @@ function RoomRowTitle({
   children,
   className,
   draftName,
+  host,
   muted = false,
   pinned,
   snoozed = false,
@@ -2995,6 +2996,7 @@ function RoomRowTitle({
   className?: string;
   /** The Room's name while it holds an unsent draft. */
   draftName?: string;
+  host?: AgentComputerIdentity;
   muted?: boolean;
   pinned: boolean;
   snoozed?: boolean;
@@ -3012,32 +3014,66 @@ function RoomRowTitle({
           title: t(roomListMessages.mentionsSnoozedHint),
         }
       : undefined;
+  // Give text markers and host names the full second line in a narrow
+  // column. Its width must not change when the two buttons replace the time.
+  const hasDetails = draftName || quietHint || host;
   return (
     <span
       className={cn(
-        "flex min-w-0 items-center gap-1 text-sm leading-[18px] font-medium text-foreground",
+        !hasDetails && "room-row-heading",
+        "col-start-2 -col-end-1 row-start-1 grid min-w-0 grid-cols-subgrid self-end pt-[12px] pb-[2px] @max-[10rem]/room-row:pt-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pt-1 text-sm leading-[18px] font-medium text-foreground",
+        "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
         className,
       )}
     >
-      <span className="min-w-0 truncate">{children}</span>
-      {draftName ? (
-        <span
-          aria-label={t(roomListMessages.draftIn, { name: draftName })}
-          className="ml-0.5 flex shrink-0 items-center rounded-full bg-muted px-1.5 text-2xs leading-4 font-medium text-muted-foreground"
-          role="img"
-        >
-          {t(roomListMessages.draft)}
+      <span
+        className={cn(
+          "flex min-w-0 items-center gap-x-1",
+          "@max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full",
+          hasDetails && "@max-[19rem]/room-row:contents",
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full">
+          <span className="min-w-0 truncate">{children}</span>
+          {pinned ? <RoomPinnedMarker /> : null}
         </span>
-      ) : null}
-      {pinned ? <RoomPinnedMarker /> : null}
-      {quietHint ? (
-        <span
-          className="shrink-0 text-2xs font-medium leading-4 text-muted-foreground"
-          title={quietHint.title}
-        >
-          {quietHint.label}
-        </span>
-      ) : null}
+        {hasDetails ? (
+          <span
+            className={cn(
+              "flex min-w-0 items-center gap-x-1 pr-1.5 @max-[19rem]/room-row:mt-[2px] @max-[19rem]/room-row:flex-wrap @max-[19rem]/room-row:col-span-full @max-[19rem]/room-row:pl-1.5",
+              host
+                ? "@min-[19rem]/room-row:max-w-[55%]"
+                : "@min-[19rem]/room-row:shrink-0",
+            )}
+          >
+            {draftName ? (
+              <span
+                aria-label={t(roomListMessages.draftIn, { name: draftName })}
+                className="ml-0.5 flex shrink-0 items-center rounded-full bg-muted px-1.5 text-2xs leading-4 font-medium text-muted-foreground"
+                role="img"
+              >
+                {t(roomListMessages.draft)}
+              </span>
+            ) : null}
+            {quietHint ? (
+              <span
+                className="shrink-0 text-2xs font-medium leading-4 text-muted-foreground"
+                title={quietHint.title}
+              >
+                {quietHint.label}
+              </span>
+            ) : null}
+            {host ? (
+              <AgentHostTag
+                className="max-w-full! [&>span:last-child]:truncate @max-[19rem]/room-row:[&>span:first-child]:hidden"
+                identity={host}
+                variant="quiet"
+                showLocalName
+              />
+            ) : null}
+          </span>
+        ) : null}
+      </span>
     </span>
   );
 }
@@ -3080,17 +3116,22 @@ function DirectRoomLink({
     !inactive && computerIdentity && !computerIdentity.computer.online,
   );
   const hasSecondLine = inactive || Boolean(room.latest_message);
+  const host = showHostTag && !inactive ? computerIdentity : undefined;
   return (
     <Link
       aria-current={active ? "page" : undefined}
       aria-label={
         inactive
           ? t(roomListMessages.deletedChat, { name: displayName })
-          : displayName
+          : host
+            ? `${displayName} · ${host.computer.displayName}`
+            : displayName
       }
       className={cn(roomNavClass, isOfflineComputer && "opacity-60")}
       aria-description={
-        showLocalName ? computerIdentity?.computer.displayName : undefined
+        showLocalName && !host
+          ? computerIdentity?.computer.displayName
+          : undefined
       }
       data-computer-offline={isOfflineComputer ? "true" : undefined}
       draggable={false}
@@ -3108,27 +3149,30 @@ function DirectRoomLink({
         name={displayName}
         size="nav"
       />
-      <span className={roomRowHeading}>
+      <span className="contents">
         <RoomRowTitle
-          className={cn(
-            showHostTag && !inactive && computerIdentity
-              ? "min-w-0"
-              : "min-w-0 flex-1",
-            isOfflineComputer && "text-app-muted",
-          )}
+          className={isOfflineComputer ? "text-app-muted" : undefined}
           draftName={draftName}
+          host={host}
           pinned={Boolean(room.pinned_at)}
         >
           {displayName}
         </RoomRowTitle>
-        {showHostTag && !inactive && computerIdentity ? (
-          <AgentHostTag
-            className="max-w-full! [&>span:last-child]:truncate @max-[15rem]/room-row:sr-only"
-            identity={computerIdentity}
-            variant="quiet"
-            showLocalName={showLocalName}
+        <span className={roomRowPreview}>
+          {hasSecondLine ? (
+            <span className="min-w-0 grow basis-[5ch] truncate text-xs leading-4 text-muted-foreground">
+              {inactive
+                ? t(roomListMessages.deleted)
+                : markdownPlainText(displayRoomLatestMessage(room, t))}
+            </span>
+          ) : null}
+          <RoomRowStatus
+            duration={duration}
+            failed={failed}
+            room={room}
+            working={working}
           />
-        ) : null}
+        </span>
       </span>
       {activityLabel ? (
         <span
@@ -3139,21 +3183,6 @@ function DirectRoomLink({
           {activityLabel}
         </span>
       ) : null}
-      <span className={roomRowPreview}>
-        {hasSecondLine ? (
-          <span className="min-w-0 grow basis-[5ch] truncate text-xs leading-4 text-muted-foreground">
-            {inactive
-              ? t(roomListMessages.deleted)
-              : markdownPlainText(displayRoomLatestMessage(room, t))}
-          </span>
-        ) : null}
-        <RoomRowStatus
-          duration={duration}
-          failed={failed}
-          room={room}
-          working={working}
-        />
-      </span>
     </Link>
   );
 }

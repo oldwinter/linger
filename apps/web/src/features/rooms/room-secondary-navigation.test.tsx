@@ -4673,7 +4673,7 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     }
   });
 
-  it("gives narrow touch actions their own row when an unread Side Chat collapses", async () => {
+  it("keeps the parent chat, time and actions available after collapsing an unread Side Chat", async () => {
     const runtime = createTestTeamHubRuntime();
     const parent = {
       ...room("project", 3, 0),
@@ -4720,25 +4720,22 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(toggle).toHaveTextContent("1");
     const link = screen.getByRole("link", { name: parent.name });
     const grid = link.parentElement!;
-    expect(grid).toHaveClass("@container/room-row");
     expect(grid).not.toContainElement(toggle);
-    const actions = grid.querySelector<HTMLElement>(".room-row-actions")!;
-    expect(within(actions).getAllByRole("button")).toHaveLength(2);
-    // The link spans the touch action line, including the gap before the buttons.
-    expect(link).toHaveClass("[@media(hover:none),(pointer:coarse)]:row-end-4");
-    expect(actions).toHaveClass(
-      "contents",
-      "[@media(hover:none),(pointer:coarse)]:[&>button]:row-start-3",
-    );
+    const create = within(grid).getByTestId("group-new-side-chat-project");
+    const more = within(grid).getByRole("button", {
+      name: `More actions for ${parent.name}`,
+    });
+    expect(link).not.toContainElement(create);
+    expect(link).not.toContainElement(more);
+    expect(within(grid).getAllByRole("button")).toHaveLength(2);
     expect(
       within(link).getByTestId("room-activity-time-project"),
     ).toBeVisible();
-    expect(within(link).getByText("Latest reply from Guide")).toHaveClass(
-      "basis-[5ch]",
-    );
-    expect(
-      within(link).getByText("Latest reply from Guide").parentElement,
-    ).toHaveClass("flex-wrap");
+    fireEvent.click(more);
+    expect(await screen.findByRole("menu")).toBeVisible();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
     expect(link).toHaveTextContent(parent.name);
     const preview = within(link)
       .getByLabelText("3 unread messages")
