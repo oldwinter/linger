@@ -362,14 +362,19 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 		resumedProvider != expectedProvider
 	if method == "thread/resume" {
 		op.recordResume(ctx, sent, err == nil && thread.Thread.ID == spec.ResumeID && !providerMismatch)
-		// Codex answers a resume it cannot serve with a JSON-RPC error;
-		// transport, timeout, and child-exit failures say nothing about the
-		// thread. A thread resumed on a different model_provider than the
-		// active configuration must likewise be replaced with a fresh session.
+		// A missing rollout can have the same RPC code without this tag.
 		var refused *codexRPCError
 		if errors.As(err, &refused) || providerMismatch {
 			op.mu.Lock()
-			op.failureCode = "session_not_found"
+			if refused != nil && refused.Code == -32600 && refused.dataType == "modelProviderNotConfigured" {
+				// Keep the thread and model. session_not_found triggers a
+				// new session and model_unavailable rejects the model for
+				// every Context on the Computer.
+				op.failureCode = "execution_failed"
+				op.resumeProviderMissing = true
+			} else {
+				op.failureCode = "session_not_found"
+			}
 			op.mu.Unlock()
 		}
 	}
