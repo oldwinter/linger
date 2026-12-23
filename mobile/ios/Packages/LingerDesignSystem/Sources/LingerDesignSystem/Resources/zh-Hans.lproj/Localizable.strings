@@ -4278,6 +4278,7 @@
 "ios_hub_permissions" = "模型与权限";
 "ios_hub_planned" = "待办任务";
 "ios_hub_profile" = "Bot";
+"ios_hub_requestsCount" = "%1$lld 条请求";
 "ios_hub_rule" = "规则与偏好";
 "ios_hub_runs" = "正在运行";
 "ios_hub_schedules" = "定时任务";
@@ -4293,5 +4294,6 @@
 "ios_hub_unavailable" = "当前无法访问此 Bot。";
 "ios_hub_visibility" = "可见范围";
 "ios_hub_waiting" = "等待决定";
+"ios_hub_waitingBots" = "待回复的 Bot";
 "ios_hub_working" = "进行中";
 "ios_hub_workspaces" = "工作区";

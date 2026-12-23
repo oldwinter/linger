@@ -4278,6 +4278,7 @@
 "ios_hub_permissions" = "Model and permissions";
 "ios_hub_planned" = "Open tasks";
 "ios_hub_profile" = "Bot";
+"ios_hub_requestsCount" = "%1$lld requests";
 "ios_hub_rule" = "Rules and preferences";
 "ios_hub_runs" = "Active runs";
 "ios_hub_schedules" = "Schedules";
@@ -4293,5 +4294,6 @@
 "ios_hub_unavailable" = "This Bot is no longer available.";
 "ios_hub_visibility" = "Visibility";
 "ios_hub_waiting" = "Waiting for a decision";
+"ios_hub_waitingBots" = "Bots waiting for you";
 "ios_hub_working" = "In progress";
 "ios_hub_workspaces" = "Workspaces";

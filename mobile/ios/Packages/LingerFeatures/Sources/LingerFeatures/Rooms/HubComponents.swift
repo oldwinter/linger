@@ -3,13 +3,6 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-extension BotHub {
-    func requester(for item: PendingDecisionDTO) -> HubBot? {
-        guard let actor = item.card.requester, actor.kind == "agent", !actor.id.isEmpty else { return nil }
-        return bot(in: item.roomId, actorID: actor.id)
-    }
-}
-
 extension TownColors {
     var hubCanvas: Color { isDark ? Color(sRGBHex: 0x0B0B0B) : .white }
     var hubDetail: Color { isDark ? Color(sRGBHex: 0x171717) : Color(uiColor: .systemGroupedBackground) }
@@ -22,7 +15,7 @@ extension LingerAppStore {
     var hub: BotHub {
         BotHub(tenant: core.tenantId ?? activeHostProfile?.tenantId,
                roomScope: roomsScope, live: liveScope, helpers: helpersController.helpers,
-               agents: libraryScope.agents)
+               agents: libraryScope.agents, viewerID: effectiveActorIdForDecisions)
     }
 
     func hubText(_ key: String) -> String {
@@ -91,6 +84,26 @@ extension LingerAppStore {
         }
         if isStreamingOrRunning(roomId: id) { return hubText("working") }
         return headerHostLabel
+    }
+}
+
+struct HubAuthorAvatar: View {
+    let store: LingerAppStore
+    let actor: ActorRefDTO
+    let bot: HubBot?
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let bot {
+                HubAvatar(store: store, bot: bot, size: size, status: false)
+            } else if actor.kind == "agent" {
+                TownAgentAvatarView(spec: store.avatarSpec(forActorId: actor.id, fallbackSeed: actor.id), size: size)
+                    .clipShape(Circle())
+            } else {
+                TownHumanInitialAvatarView(displayName: actor.displayName, seed: actor.id, size: size)
+            }
+        }.accessibilityHidden(true)
     }
 }
 

@@ -14,20 +14,17 @@ struct BotsView: View {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let bots = hub.bots.filter { search.isEmpty || $0.name.localizedStandardContains(search)
             || $0.summary.localizedStandardContains(search) }
-        let waiting = hub.pending.filter { item in
-            guard let bot = hub.requester(for: item) else { return false }
-            return bots.contains { $0.id == bot.id }
-        }
+        let waiting = bots.filter(\.needsYou)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if !waiting.isEmpty {
                     HStack {
-                        Text(store.hubText("needs")).font(.headline)
+                        Text(store.hubText("waitingBots")).font(.headline).accessibilityAddTraits(.isHeader)
                         Spacer()
-                        HubCount(count: waiting.count)
+                        HubCount(count: waiting.count).accessibilityIdentifier("bots.waitingCount")
                     }.padding(.vertical, 9)
-                    ForEach(waiting) { item in
-                        RequestRow(store: store, hub: hub, item: item, large: true)
+                    ForEach(waiting) { bot in
+                        requests(for: bot)
                     }
                 }
                 HStack {
@@ -60,6 +57,34 @@ struct BotsView: View {
                 .padding(.horizontal, 12).padding(.vertical, 8).background(colors.hubCanvas)
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func requests(for bot: HubBot) -> some View {
+        if bot.requests.count == 1, let item = bot.requests.first {
+            RequestRow(store: store, hub: hub, item: item, large: true)
+        } else {
+            Button { store.chatNavigationPath.append(.profile(bot.id)) } label: {
+                HStack(spacing: 11) {
+                    HubAvatar(store: store, bot: bot)
+                    Text(bot.name).font(.callout.weight(.medium)).lineLimit(2)
+                    Spacer(minLength: 0)
+                    Text(TownL10n.format("ios_hub_requestsCount", language: store.languagePreference,
+                                         Int64(bot.requests.count)))
+                        .font(.footnote).foregroundStyle(colors.hubHint).fixedSize(horizontal: false, vertical: true)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.accessibilityIdentifier("bots.requests." + bot.id)
+            ForEach(bot.requests) { item in
+                Button { store.showSource(item, bot: bot) } label: {
+                    HubLines(title: item.card.title.isEmpty ? item.roomName : item.card.title,
+                             summary: item.roomName, date: item.createdAt)
+                        .padding(.leading, 49)
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(colors.hubHint.opacity(0.26)).frame(width: 1).padding(.leading, 19)
+                        }.contentShape(Rectangle())
+                }.accessibilityIdentifier("request." + item.card.decisionId)
+            }
+        }
     }
 
     @ViewBuilder
@@ -148,24 +173,23 @@ struct ActivityView: View {
 
     private func event(_ room: RoomListItemDTO) -> some View {
         let latest = room.latestMessage
-        let author = latest?.author ?? room.directPeer
-        let bot = hub.bot(in: room.id, actorID: author?.id)
+        let author = latest?.author
+        let bot = hub.bot(for: author, in: room.id)
         let unread = room.unreadMessageCount > 0
         return Button {
             store.showChat(room.id, focus: latest?.id, bot: bot)
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 Group {
-                    if let bot {
-                        TownAgentAvatarView(spec: store.hubAvatar(bot), size: 36)
+                    if let author {
+                        HubAuthorAvatar(store: store, actor: author, bot: bot, size: 36)
                     } else {
-                        TownHumanInitialAvatarView(displayName: author?.displayName ?? room.name,
-                                                   seed: author?.id ?? room.id, size: 36)
+                        Image(systemName: "bubble.left").frame(width: 36, height: 36).foregroundStyle(colors.hubHint)
                     }
                 }.padding(.top, 9)
-                HubLines(title: room.name, summary: MarkdownParser.stripMarkdownPreview(latest?.rawMessage ?? ""),
+                HubLines(title: hub.sessionTitle(room), summary: MarkdownParser.stripMarkdownPreview(latest?.rawMessage ?? ""),
                          date: latest?.createdAt ?? room.updatedAt,
-                         source: [author?.displayName, store.headerHostLabel].compactMap { $0 }.joined(separator: " · "),
+                         source: [bot?.name ?? author?.displayName, store.headerHostLabel].compactMap { $0 }.joined(separator: " · "),
                          unread: unread)
             }.contentShape(Rectangle())
         }

@@ -79,7 +79,7 @@ struct BotProfileView: View {
     }
 
     @ViewBuilder private func tasks(_ bot: HubBot, hub: BotHub) -> some View {
-        let requests = hub.pending.filter { hub.requester(for: $0)?.id == bot.id }
+        let requests = bot.requests
         if !requests.isEmpty {
             panel("needs", count: requests.count) {
                 ForEach(requests) { item in RequestRow(store: store, hub: hub, item: item) }

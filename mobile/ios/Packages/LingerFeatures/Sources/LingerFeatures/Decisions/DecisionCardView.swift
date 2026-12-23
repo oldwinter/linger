@@ -17,6 +17,7 @@ public struct DecisionCardView: View {
 
     public let roomId: String
     public let card: DecisionCardDTO
+    private let requesterBotName: String?
     public let currentActorId: String
     public let online: Bool
     public let defaultExpanded: Bool
@@ -48,6 +49,7 @@ public struct DecisionCardView: View {
         roomId: String,
         card: DecisionCardDTO,
         currentActorId: String,
+        requesterBotName: String? = nil,
         online: Bool = true,
         defaultExpanded: Bool = false,
         hidePendingStatusBadge: Bool = false,
@@ -65,6 +67,7 @@ public struct DecisionCardView: View {
     ) {
         self.roomId = roomId
         self.card = card
+        self.requesterBotName = requesterBotName
         self.currentActorId = currentActorId
         self.online = online
         self.defaultExpanded = defaultExpanded
@@ -143,7 +146,11 @@ public struct DecisionCardView: View {
                     .foregroundStyle(colors.ink)
                     .fixedSize(horizontal: false, vertical: true)
 
-                let actorName = dec.safeRequesterDisplayName()
+                let requester = dec.safeRequesterDisplayName()
+                // Keep the actual requester visible when a helper has a different display name.
+                let actorName = if !isCliAction, let requesterBotName, !requester.isEmpty, requesterBotName != requester {
+                    "\(requesterBotName) (\(requester))"
+                } else { requester }
                 if !actorName.isEmpty {
                     let reqPrefix = TownL10n.format("decisions_requested_by", language: language, actorName)
                     let intentPart: String = {
@@ -2083,6 +2090,7 @@ public struct ApproveDenyActionBar: View {
                             )
                         )
                     }
+                    .accessibilityIdentifier("decision.deny." + card.decisionId)
                 } primary: {
                     TownPrimaryButton(
                         label: busyAction == DecisionVerb.approve

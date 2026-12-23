@@ -119,10 +119,10 @@ public struct RoomChatView: View {
         if let botID {
             return hub.bots.first { $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }) }
         }
-        if let single = hub.bot(in: roomId, actorID: room?.directPeer?.id) { return single }
-        let requesting = Set(hub.pending.filter { $0.roomId == roomId }.compactMap { $0.card.requester?.id })
-        guard requesting.count == 1, let actor = requesting.first else { return nil }
-        return hub.bot(in: roomId, actorID: actor)
+        if let peer = room?.directPeer { return hub.bot(for: peer, in: roomId) }
+        if let single = hub.bot(in: roomId) { return single }
+        let requesting = hub.waitingBots.filter { $0.requests.contains { $0.roomId == roomId } }
+        return requesting.count == 1 ? requesting.first : nil
     }
 
     private func openTabs(for bot: HubBot) -> [RoomListItemDTO] {
@@ -149,6 +149,7 @@ public struct RoomChatView: View {
             if let bannerRun = store.chatBannerRun(forRoomId: roomId) {
                 RunWatchChatBanner(
                     run: bannerRun,
+                    botName: store.hub.bot(in: roomId, actorID: bannerRun.agent.id)?.name,
                     busy: store.runWatchBusyByRunId[bannerRun.id] == true,
                     onOpenRunWatch: {
                         store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
@@ -660,9 +661,15 @@ public struct RoomChatView: View {
     }
 
     private var activeRunProgressBanner: some View {
-        let activeName = store.streamingMessageByRoom[roomId]?.author.displayName
-            ?? detail.runStatuses.first(where: \.isActive)?.agent.displayName
-            ?? "Scout"
+        let hub = store.hub
+        let activeName: String
+        if let author = store.streamingMessageByRoom[roomId]?.author {
+            activeName = hub.bot(for: author, in: roomId)?.name ?? author.displayName
+        } else if let actor = detail.runStatuses.first(where: \.isActive)?.agent {
+            activeName = hub.bot(in: roomId, actorID: actor.id)?.name ?? actor.displayName
+        } else {
+            activeName = TownL10n.string("common_default_agent", language: language)
+        }
         return HStack(spacing: 8) {
             ProgressView()
                 .scaleEffect(0.75)
@@ -721,6 +728,7 @@ public struct RoomChatView: View {
     }
 
     private var timelineArea: some View {
+        let hub = store.hub
         let history = detail.runStatuses.filter {
             $0.roomId == roomId && !$0.isActive && $0.sourceMessageId?.isEmpty == false
         }
@@ -761,7 +769,10 @@ public struct RoomChatView: View {
                                 )
                                 let sameAuthorAsPrev = !isDivider
                                     && prev != nil
+                                    && !msg.author.id.isEmpty
                                     && prev?.author.id == msg.author.id
+                                    && prev?.author.kind == msg.author.kind
+                                    && prev?.author.tenantId == msg.author.tenantId
                                     && prev?.card == nil
                                     && msg.card == nil
                                 let isOwn = !currentActorId.isEmpty && msg.author.id == currentActorId
@@ -813,9 +824,10 @@ public struct RoomChatView: View {
                                             initiallyExpanded: store.debugExpandAnswerReceipts
                                         )
                                     } else if let card = msg.card {
-                                        inlineDecisionRow(message: msg, card: card, justNow: justNow)
+                                        inlineDecisionRow(message: msg, card: card, justNow: justNow, hub: hub)
                                     } else if isOwn {
                                         ownMessageRow(
+                                            hub: hub,
                                             message: msg,
                                             quoted: quoted,
                                             showTimestamp: showOwnTimestamp,
@@ -824,6 +836,7 @@ public struct RoomChatView: View {
                                         )
                                     } else {
                                         peerMessageRow(
+                                            hub: hub,
                                             message: msg,
                                             quoted: quoted,
                                             groupedWithPrevious: sameAuthorAsPrev,
@@ -1031,17 +1044,19 @@ public struct RoomChatView: View {
     // MARK: - Message Rows
 
     private func peerMessageRow(
+        hub: BotHub,
         message: MessageDTO,
         quoted: MessageDTO?,
         groupedWithPrevious: Bool,
         justNow: String,
         proxy: ScrollViewProxy
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let speaker = hub.bot(for: message.author, in: roomId)
+        return VStack(alignment: .leading, spacing: 5) {
             if !groupedWithPrevious {
                 HStack(spacing: 6) {
-                    actorAvatar(message.author, size: 21)
-                    Text(message.author.displayName)
+                    HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 21)
+                    Text(speaker?.name ?? message.author.displayName)
                         .font(TownTypography.meta.weight(.medium))
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
@@ -1059,7 +1074,7 @@ public struct RoomChatView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 if let quoted {
-                    quotedMessageBar(quoted, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
+                    quotedMessageBar(quoted, hub: hub, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
                 }
                 if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     TownMarkdownView(
@@ -1102,6 +1117,7 @@ public struct RoomChatView: View {
     }
 
     private func ownMessageRow(
+        hub: BotHub,
         message: MessageDTO,
         quoted: MessageDTO?,
         showTimestamp: Bool,
@@ -1117,7 +1133,7 @@ public struct RoomChatView: View {
             VStack(alignment: .trailing, spacing: 4) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let quoted {
-                        quotedMessageBar(quoted, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)
+                        quotedMessageBar(quoted, hub: hub, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)
                     }
                     if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         TownMarkdownView(
@@ -1186,14 +1202,15 @@ public struct RoomChatView: View {
         }
     }
 
-    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String) -> some View {
+    private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String, hub: BotHub) -> some View {
+        let speaker = hub.bot(for: message.author, in: roomId)
         let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
         let attempt = OutboundAttempt(scope: scope, roomId: roomId, decisionId: card.decisionId, version: card.version)
         return HStack(alignment: .top, spacing: 10) {
-            actorAvatar(message.author, size: 32)
+            HubAuthorAvatar(store: store, actor: message.author, bot: speaker, size: 32)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text(message.author.displayName)
+                    Text(speaker?.name ?? message.author.displayName)
                         .font(TownTypography.meta.weight(.medium))
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
@@ -1208,6 +1225,7 @@ public struct RoomChatView: View {
                     roomId: roomId,
                     card: card,
                     currentActorId: currentActorId,
+                    requesterBotName: hub.bot(for: card.requester, in: roomId)?.name,
                     online: store.effectiveOnline,
                     defaultExpanded: false,
                     hidePendingStatusBadge: false,
@@ -1285,6 +1303,7 @@ public struct RoomChatView: View {
 
     private func quotedMessageBar(
         _ quoted: MessageDTO,
+        hub: BotHub,
         ink: Color,
         muted: Color,
         proxy: ScrollViewProxy
@@ -1298,7 +1317,7 @@ public struct RoomChatView: View {
                     .fill(muted.opacity(0.65))
                     .frame(width: 2.5, height: 24)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(quoted.author.displayName)
+                    Text(hub.bot(for: quoted.author, in: roomId)?.name ?? quoted.author.displayName)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
@@ -1454,19 +1473,6 @@ public struct RoomChatView: View {
     }
 
     // MARK: - Helpers
-
-    private func actorAvatar(_ actor: ActorRefDTO, size: CGFloat) -> some View {
-        Group {
-            if actor.kind.lowercased() == "human" {
-                TownHumanInitialAvatarView(displayName: actor.displayName, seed: actor.id, size: size)
-            } else {
-                TownAgentAvatarView(
-                    spec: store.avatarSpec(forActorId: actor.id, fallbackSeed: actor.displayName.isEmpty ? actor.id : actor.displayName),
-                    size: size
-                )
-            }
-        }
-    }
 
     private func shareAttachment(_ att: MessageAttachmentDTO) {
         if let local = att.localPreviewPath {

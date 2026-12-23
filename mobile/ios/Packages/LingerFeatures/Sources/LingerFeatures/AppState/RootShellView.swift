@@ -815,7 +815,7 @@ public struct RootShellView: View {
                                     .font(.system(size: 21, weight: .medium)).frame(height: 24)
                                     .overlay(alignment: .topTrailing) {
                                         if count > 0 {
-                                            HubCount(count: count).fixedSize().offset(x: 12, y: -5)
+                                            HubCount(count: count).fixedSize().offset(x: 12, y: -5).accessibilityHidden(true)
                                         }
                                     }
                                 Text(TownL10n.string(tab.titleKey, language: store.languagePreference))
@@ -828,6 +828,8 @@ public struct RootShellView: View {
                         .foregroundStyle(selected ? colors.ink : colors.hubHint)
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityLabel(TownL10n.string(tab.titleKey, language: store.languagePreference))
+                        .accessibilityValue(count > 0 ? count.formatted() : "")
                         .accessibilityIdentifier("home." + tab.rawValue)
                     }
                 }.padding(.top, 5)
@@ -851,7 +853,7 @@ public struct RootShellView: View {
 
     private func badgeCount(_ tab: HomeTab, _ hub: BotHub) -> Int {
         switch tab {
-        case .bots: hub.pending.filter { hub.requester(for: $0) != nil }.count
+        case .bots: hub.waitingBots.count
         case .activity: hub.unread
         default: 0
         }

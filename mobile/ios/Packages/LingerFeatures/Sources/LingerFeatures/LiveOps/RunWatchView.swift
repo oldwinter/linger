@@ -581,6 +581,7 @@ public struct RunWatchChatBanner: View {
     @Environment(\.townLanguage) private var language
 
     public let run: RoomRunStatusDTO
+    private let botName: String?
     public let busy: Bool
     public let onOpenRunWatch: () -> Void
     public let onResume: () -> Void
@@ -589,11 +590,13 @@ public struct RunWatchChatBanner: View {
 
     public init(
         run: RoomRunStatusDTO,
+        botName: String? = nil,
         busy: Bool = false,
         onOpenRunWatch: @escaping () -> Void,
         onResume: @escaping () -> Void
     ) {
         self.run = run
+        self.botName = botName
         self.busy = busy
         self.onOpenRunWatch = onOpenRunWatch
         self.onResume = onResume
@@ -602,7 +605,8 @@ public struct RunWatchChatBanner: View {
     public var body: some View {
         let active = run.isActive
         let recovery = RunPresentationFold.recoverySummary(meta: run)
-        let agentName = run.agent.displayName.isEmpty ? "Scout" : run.agent.displayName
+        let agentName = botName ?? (run.agent.displayName.isEmpty
+            ? TownL10n.string("common_default_agent", language: language) : run.agent.displayName)
         let elapsed = RunElapsed.label(for: run.createdAt, language: language, now: now)
         let message: String = {
             if active {

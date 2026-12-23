@@ -35,12 +35,16 @@ public struct HubBot: Identifiable, Sendable {
     public let name: String
     public let avatarKey: String?
     public let rooms: [RoomListItemDTO]
-    public let needsYou: Bool
+    public fileprivate(set) var requests: [PendingDecisionDTO] = []
+    public var needsYou: Bool { !requests.isEmpty }
     public let working: Bool
 
     public var mainRoomID: String? {
         if let id = helper?.roomId, !id.isEmpty { return id }
         return rooms.first { $0.isDirect && $0.directPeer?.id == actor.id }?.id
+    }
+    fileprivate func includes(_ roomID: String) -> Bool {
+        mainRoomID == roomID || rooms.contains { $0.id == roomID }
     }
     public var summary: String {
         if let text = rooms.first?.latestMessage?.rawMessage, !text.isEmpty { return text }
@@ -59,14 +63,17 @@ public struct BotHub: Sendable {
     public let scopedRooms: [RoomListItemDTO]
     public let pendingRoomIDs: Set<String>
     public let bots: [HubBot]
+    public let waitingBots: [HubBot]
     public let pending: [PendingDecisionDTO]
     public let workingIDs: Set<String>
     public let activity: [RoomListItemDTO]
     public let unread: Int
+    private let tenant: String?
     private let byActor: [String: [HubBot]]
 
     public init(tenant: String?, roomScope: RoomsScopeDTO, live: LiveScopeDTO,
-                helpers: [HelperDTO], agents: [TenantAgentDTO]) {
+                helpers: [HelperDTO], agents: [TenantAgentDTO], viewerID: String = "") {
+        self.tenant = tenant
         func allowed(_ id: String) -> Bool {
             id.isEmpty || tenant == nil || tenant == "" || tenant == id
         }
@@ -75,13 +82,18 @@ public struct BotHub: Sendable {
         let active = scoped.filter { !$0.isArchived && !$0.isLeft }
         rooms = active
         let excluded = Set(roomScope.rooms.filter { !allowed($0.tenantId) }.map(\.id))
-        let candidates = roomScope.pendingDecisions + live.pendingDecisions
-        let snoozed = Set((live.snoozedDecisions + candidates.filter { $0.snoozed || !$0.card.isPending }).map(\.id))
+        func inScope(_ item: PendingDecisionDTO) -> Bool {
+            let owner = item.card.decisionOwner
+            return allowed(item.card.requester?.tenantId ?? "") && allowed(owner.tenantId) &&
+                (viewerID.isEmpty || owner.id.isEmpty || viewerID == owner.id)
+        }
+        let candidates = (roomScope.pendingDecisions + live.pendingDecisions).filter(inScope)
+        let hidden = live.snoozedDecisions.filter(inScope) + candidates.filter { $0.snoozed || !$0.card.isPending }
+        let snoozed = Set(hidden.map(\.id))
         var seen = Set<String>()
         let requests = candidates.filter {
             !$0.roomId.isEmpty && !$0.snoozed && !snoozed.contains($0.id) &&
             $0.card.isPending && !excluded.contains($0.roomId) &&
-            allowed($0.card.requester?.tenantId ?? "") && allowed($0.card.decisionOwner.tenantId) &&
             seen.insert($0.id).inserted
         }
         pending = requests
@@ -100,7 +112,7 @@ public struct BotHub: Sendable {
         let grouped = Dictionary(grouping: owned.filter { !$0.agentId.isEmpty }, by: \.agentId)
         var peers = [String: ActorRefDTO]()
         var keys = [String: String]()
-        for agent in agents where allowed(agent.actor.tenantId) {
+        for agent in agents where agent.actor.kind == "agent" && !agent.id.isEmpty && allowed(agent.actor.tenantId) {
             peers[agent.id] = agent.actor
             keys[agent.id] = agent.avatarKey
         }
@@ -125,14 +137,10 @@ public struct BotHub: Sendable {
                 ids.formUnion(memberships[actor.id] ?? [])
             }
             let linked = sorted.filter { ids.contains($0.id) }
-            let needs = requests.contains { item in
-                guard !actor.id.isEmpty, item.card.requester?.id == actor.id else { return false }
-                return grouped[actor.id, default: []].count <= 1 || ids.contains(item.roomId)
-            }
             return HubBot(
                 id: helper.map { "helper:" + $0.id } ?? "actor:" + actor.id,
                 helper: helper, actor: actor, name: helper?.name ?? actor.displayName,
-                avatarKey: keys[actor.id], rooms: linked, needsYou: needs,
+                avatarKey: keys[actor.id], rooms: linked,
                 working: (helper?.runningCount ?? 0) > 0 ||
                     live.activeRuns.contains { $0.isActive && $0.agent.id == actor.id && ids.contains($0.roomId) } ||
                     linked.contains { $0.isDirect && running.contains($0.id) }
@@ -145,19 +153,46 @@ public struct BotHub: Sendable {
         for actor in peers.values where !actor.id.isEmpty && grouped[actor.id] == nil {
             entries.append(entry(actor, nil))
         }
+        // A requester is attributable only if exactly one identity owns this room for this actor.
+        // Both the badge and the individual source links use these same, already deduplicated rows.
+        let indices = Dictionary(grouping: entries.indices, by: { entries[$0].actor.id })
+        for request in requests {
+            guard let actor = request.card.requester, actor.kind == "agent", !actor.id.isEmpty,
+                  let candidates = indices[actor.id] else { continue }
+            let matches = candidates.filter { entries[$0].includes(request.roomId) }
+            if matches.count == 1, let index = matches.first { entries[index].requests.append(request) }
+        }
         bots = entries.sorted {
             if $0.needsYou != $1.needsYou { return $0.needsYou }
             if $0.working != $1.working { return $0.working }
             if $0.timestamp != $1.timestamp { return ($0.timestamp ?? "") > ($1.timestamp ?? "") }
             return $0.id < $1.id
         }
+        waitingBots = bots.filter(\.needsYou)
         byActor = Dictionary(grouping: bots, by: \.actor.id)
     }
 
+    public func sessionTitle(_ room: RoomListItemDTO) -> String {
+        guard room.isDirect, let peer = bot(for: room.directPeer, in: room.id) else { return room.name }
+        return peer.name
+    }
+
+    public func requester(for item: PendingDecisionDTO) -> HubBot? {
+        bot(for: item.card.requester, in: item.roomId)
+    }
+
+    /// A missing author, a person or an agent from another tenant is never the room's default Bot.
+    public func bot(for actor: ActorRefDTO?, in roomID: String) -> HubBot? {
+        guard let actor, actor.kind == "agent", !actor.id.isEmpty,
+              actor.tenantId.isEmpty || tenant == nil || tenant == "" || tenant == actor.tenantId else { return nil }
+        return bot(in: roomID, actorID: actor.id)
+    }
+
     public func bot(in roomID: String, actorID: String? = nil) -> HubBot? {
-        if let actorID, !actorID.isEmpty {
+        if let actorID {
+            guard !actorID.isEmpty else { return nil }
             let matches = byActor[actorID, default: []]
-            let linked = matches.filter { $0.mainRoomID == roomID || $0.rooms.contains { $0.id == roomID } }
+            let linked = matches.filter { $0.includes(roomID) }
             return linked.count == 1 ? linked.first : nil
         }
         let matches = bots.filter { $0.rooms.contains { $0.id == roomID } }

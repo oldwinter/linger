@@ -91,7 +91,7 @@ struct HubSessionRow: View {
     var body: some View {
         let waiting = hub.pendingRoomIDs.contains(room.id)
         let running = hub.workingIDs.contains(room.id)
-        let bot = selectedBot ?? hub.bot(in: room.id, actorID: room.directPeer?.id)
+        let bot = selectedBot ?? (room.isDirect ? hub.bot(for: room.directPeer, in: room.id) : hub.bot(in: room.id))
         let status = store.hubText(waiting ? "needs" : running ? "working" : "completed")
         let summary = MarkdownParser.stripMarkdownPreview(room.latestMessage?.rawMessage ?? room.description ?? "")
         Button {
@@ -101,7 +101,7 @@ struct HubSessionRow: View {
                 Image(systemName: waiting ? "questionmark.circle" : running ? "circle.dotted" : "checkmark.circle")
                     .foregroundStyle(waiting ? Color.orange : running ? .yellow : .green)
                     .accessibilityLabel(status)
-                HubLines(title: room.name, summary: showHost ? store.headerHostLabel : summary)
+                HubLines(title: hub.sessionTitle(room), summary: showHost ? store.headerHostLabel : summary)
                 if room.unreadMessageCount > 0 && !showHost {
                     HubCount(count: Int(room.unreadMessageCount))
                 }

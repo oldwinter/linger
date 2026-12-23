@@ -33,10 +33,23 @@ final class BotHubUITests: XCTestCase {
         button.tap()
     }
 
+    private func assertCounts(requests: Int, bots: Int) {
+        let count = app.staticTexts["feed.requestCount"]
+        if requests == 0 {
+            XCTAssertFalse(count.exists)
+        } else {
+            XCTAssertTrue(count.waitForExistence(timeout: 5))
+            XCTAssertEqual(count.label, String(requests))
+        }
+        let tab = app.buttons["home.bots"]
+        XCTAssertEqual(tab.value as? String ?? "", bots == 0 ? "" : String(bots))
+    }
+
     func testFeedSourceDrawerAndProfile() {
         launch()
         let requestID = "request.dec_w4_weekly_draft"
         XCTAssertTrue(app.buttons[requestID].waitForExistence(timeout: 10))
+        assertCounts(requests: 2, bots: 1)
         capture("feed")
         tap(requestID)
         XCTAssertTrue(app.buttons["chat.sessions"].waitForExistence(timeout: 8))
@@ -66,13 +79,41 @@ final class BotHubUITests: XCTestCase {
         back()
         back()
         XCTAssertTrue(app.buttons[requestID].waitForExistence(timeout: 5))
+        assertCounts(requests: 2, bots: 1)
+        capture("returned")
+        tap("home.bots")
+        XCTAssertEqual(app.staticTexts["bots.waitingCount"].label, "1")
+        let group = app.buttons["bots.requests.helper:hlp_w6_launch"]
+        XCTAssertTrue(group.exists)
+        XCTAssertFalse(group.label.contains("ios_hub_"))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "ios_hub_")).firstMatch.exists)
+        XCTAssertTrue(app.buttons["request.dec_tests"].exists)
+        capture("grouped")
         tap(requestID)
         // The weekly review is a Swift-only, offline demo state machine.
         tap("decision.skip.dec_w4_weekly_draft")
         capture("receipt")
         back()
         XCTAssertTrue(app.buttons[requestID].waitForNonExistence(timeout: 5))
+        capture("one-bot")
+        tap("home.feed")
+        assertCounts(requests: 1, bots: 1)
         capture("resolved")
+        tap("home.bots")
+        tap("request.dec_tests")
+        // The second source belongs to the isolated Go demo. Declining cannot start its run.
+        let deny = app.buttons["decision.deny.dec_tests"]
+        XCTAssertTrue(deny.waitForExistence(timeout: 5))
+        capture("other-source")
+        deny.tap()
+        XCTAssertTrue(deny.waitForNonExistence(timeout: 5))
+        back()
+        XCTAssertFalse(app.staticTexts["bots.waitingCount"].exists)
+        XCTAssertFalse(app.buttons["request.dec_tests"].exists)
+        capture("cleared-bots")
+        tap("home.feed")
+        assertCounts(requests: 0, bots: 0)
+        capture("cleared")
     }
 
     func testListsAndActivityReturn() {

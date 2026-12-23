@@ -111,7 +111,7 @@ struct FeedView: View {
             Text(store.hubText(key)).font(.headline).accessibilityAddTraits(.isHeader)
             Spacer()
             if let count {
-                if alert { HubCount(count: count) }
+                if alert { HubCount(count: count).accessibilityIdentifier("feed.requestCount") }
                 else { Text(count.formatted()).font(.subheadline).foregroundStyle(colors.hubHint) }
             }
         }.padding(.top, 16).padding(.bottom, 5)
