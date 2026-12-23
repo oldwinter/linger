@@ -273,6 +273,7 @@ public final class OpsController {
 
     private let gateway: any OpsCoreGateway
     private let onToast: @MainActor (String, Bool) -> Void
+    private var agentsRequest: UInt64 = 0
     private var computeRequest: Int64 = 0
     private var reloadSettleTask: Task<Void, Never>?
 
@@ -285,6 +286,7 @@ public final class OpsController {
     }
 
     public func resetAll() {
+        agentsRequest &+= 1
         computeRequest &+= 1
         reloadSettleTask?.cancel()
         reloadSettleTask = nil
@@ -314,7 +316,10 @@ public final class OpsController {
             state.agentsLoading = true
             state.agentsError = nil
         }
+        agentsRequest &+= 1
+        let request = agentsRequest
         let resp = await gateway.dispatch(type: "ops.agents.list", payload: nil)
+        guard request == agentsRequest else { return }
         guard resp.ok, let data = resp.data else {
             state.agentsLoading = false
             state.agentsLoaded = true

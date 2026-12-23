@@ -267,10 +267,11 @@ extension LingerAppStore {
     }
 
     internal func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
+        let generation = hubGeneration
         await refreshRoomDetail(roomId: roomId)
         guard !core.demoMode else { return }
         var attempts = 0
-        while attempts < 3 {
+        while attempts < 3 && generation == hubGeneration {
             let detail = roomDetailsById[roomId]
             if detail?.messages.contains(where: { $0.id == messageId }) == true {
                 return
@@ -285,7 +286,7 @@ extension LingerAppStore {
                     "before_message_id": .string(oldestId),
                 ])
             )
-            if !resp.ok { return }
+            guard resp.ok, generation == hubGeneration else { return }
             await refreshRoomDetail(roomId: roomId)
             attempts += 1
         }

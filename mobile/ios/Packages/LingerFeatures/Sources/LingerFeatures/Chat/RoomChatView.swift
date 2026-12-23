@@ -5,10 +5,6 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Full native SwiftUI Room Chat Timeline matching Android `RoomChatScreen.kt` & Scheme A Graphite Workbench:
-/// streaming Markdown + tables + obsidian code plates, inline image thumbnails + zoomable lightbox,
-/// file cards + PhotosPicker / UIDocumentPicker uploads, scoped drafts, @mention & /skill strips,
-/// repeatable focusMessageId jump + highlight, strict bottom-hiding Jump-to-Latest pill, and Draft Automation.
 public struct RoomChatView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -19,6 +15,10 @@ public struct RoomChatView: View {
     public let showBackButton: Bool
     public let onBackOverride: (() -> Void)?
 
+    let botID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AccessibilityFocusState private var countFocused: Bool
+    @State private var drawerOpen = false
     @State private var draftText: String = ""
     @State private var scrollState = ChatScrollState()
     @State private var hasInitialScrolled = false
@@ -61,12 +61,14 @@ public struct RoomChatView: View {
         store: LingerAppStore,
         roomId: String,
         showBackButton: Bool = true,
-        onBackOverride: (() -> Void)? = nil
+        onBackOverride: (() -> Void)? = nil,
+        botID: String? = nil
     ) {
         self.store = store
         self.roomId = roomId
         self.showBackButton = showBackButton
         self.onBackOverride = onBackOverride
+        self.botID = botID
     }
 
     private var detail: RoomDetailScopeDTO {
@@ -112,43 +114,30 @@ public struct RoomChatView: View {
         return combined.filter { !$0.displayName.isEmpty && $0.id != currentActorId }
     }
 
-    private var memberSubtitle: String {
-        if store.isSimpleMode {
-            if let peer = room?.directPeer?.displayName, !peer.isEmpty, peer != room?.name {
-                return peer
-            }
-            let agents = (room?.memberPreview ?? []).filter { $0.kind.lowercased() == "agent" }
-            if agents.count == 1, !agents[0].displayName.isEmpty {
-                return agents[0].displayName
-            }
+    private var currentBot: HubBot? {
+        let hub = store.hub
+        if let botID {
+            return hub.bots.first { $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }) }
         }
-        let count: Int
-        if let rm = room {
-            if !rm.memberPreview.isEmpty {
-                count = rm.memberPreview.count
-            } else if rm.directPeer != nil {
-                count = 2
-            } else {
-                count = 1
-            }
-        } else {
-            count = 1
-        }
-        return formatMemberCountLabel(count: count, language: language)
+        if let single = hub.bot(in: roomId, actorID: room?.directPeer?.id) { return single }
+        let requesting = Set(hub.pending.filter { $0.roomId == roomId }.compactMap { $0.card.requester?.id })
+        guard requesting.count == 1, let actor = requesting.first else { return nil }
+        return hub.bot(in: roomId, actorID: actor)
     }
 
-    private var ownBubblePalette: BotBubblePalette? {
-        let targetAgent = room?.directPeer ?? room?.memberPreview.first(where: { $0.kind.lowercased() == "agent" })
-        guard let targetAgent else { return nil }
-        let spec = store.avatarSpec(forActorId: targetAgent.id, fallbackSeed: targetAgent.displayName)
-        return BotBubbleTheme.computePalette(hexColor: spec.bgHex, isDark: colors.isDark)
+    private func openTabs(for bot: HubBot) -> [RoomListItemDTO] {
+        let closed = store.closedSessions[bot.id, default: []]
+        return bot.rooms.filter { $0.id == roomId || !closed.contains($0.id) }
+    }
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.21)) { drawerOpen = open }
+        if !open { countFocused = true }
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             chatHeader
-            TownHairline(color: colors.borderHairline)
-
             if !store.effectiveOnline {
                 offlineNoticeStrip
             }
@@ -189,7 +178,6 @@ public struct RoomChatView: View {
                     Task { await store.setRoomParticipation(rm, status: "joined") }
                 }
             } else {
-                TownHairline(color: colors.borderHairline)
                 ChatComposerView(
                     store: store,
                     roomId: roomId,
@@ -233,9 +221,20 @@ public struct RoomChatView: View {
                 )
             }
         }
-        .background(colors.canvasChat.ignoresSafeArea())
-        .navigationBarHidden(true)
+        .background(colors.hubDetail.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .accessibilityHidden(drawerOpen)
+        .overlay {
+            if drawerOpen, let bot = currentBot {
+                SessionDrawer(store: store, bot: bot, rooms: openTabs(for: bot), current: roomId) {
+                    setDrawer(false)
+                }
+            }
+        }
+        .onChange(of: currentBot?.id) { _, _ in if drawerOpen { setDrawer(false) } }
+        .onChange(of: replyTarget?.id) { _, _ in store.draftReplies[roomId] = replyTarget }
         .onAppear {
+            replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
         }
         .onChange(of: store.draftRevision) { _, _ in
@@ -503,54 +502,45 @@ public struct RoomChatView: View {
     // MARK: - Header & Banners
 
     private var chatHeader: some View {
-        HStack(spacing: 6) {
+        let bot = currentBot
+        let tabs = bot.map { openTabs(for: $0) } ?? []
+        let hasTabs = !tabs.isEmpty && onBackOverride == nil
+        return HStack(spacing: 0) {
             if showBackButton {
-                TownCompactIconButton(
-                    icon: .townBack,
-                    accessibilityLabel: onBackOverride != nil
-                        ? TownL10n.string("ios_live_return_live_a11y", language: language)
-                        : TownL10n.string("chat_back_a11y", language: language)
-                ) {
-                    if let onBackOverride {
-                        onBackOverride()
-                    } else {
-                        store.popCurrentRoom()
-                        dismiss()
-                    }
-                }
+                HubBackButton(onBack: onBackOverride, drawerOpen: drawerOpen)
             }
-
-            Button {
-                showInspector = true
-            } label: {
-                HStack(spacing: 10) {
-                    if let rm = room {
-                        TownRoomAvatarView(
-                            specs: roomAvatarSpecs(rm),
-                            fallbackSeed: rm.name,
-                            size: 36
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(isThreadView && room == nil
-                            ? TownL10n.string("chat_actions_thread_title", language: language)
-                            : (room?.name ?? roomId))
-                            .font(TownTypography.subScreenTitle)
-                            .foregroundStyle(colors.ink)
-                            .lineLimit(1)
-                        Text(memberSubtitle)
-                            .font(TownTypography.badge)
-                            .monospacedDigit()
-                            .foregroundStyle(colors.inkMuted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
+            Button { showInspector = true } label: {
+                VStack(spacing: 2) {
+                    Text(bot?.name ?? room?.name ?? roomId).font(.callout.weight(.semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    let status = store.hubStatus(roomId)
+                    Text(bot == nil ? status : [room?.name, status].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(colors.hubHint).lineLimit(1).truncationMode(.middle)
                 }
-                .frame(minHeight: TownSpacing.touchTarget)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.leading, hasTabs ? 36 : 0)
                 .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            chatMenu
+            if hasTabs {
+                Button { setDrawer(true) } label: {
+                    Text(tabs.count.formatted()).font(.footnote.weight(.medium))
+                        .frame(minWidth: 22, minHeight: 22)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 1.5))
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityFocused($countFocused)
+                .accessibilityIdentifier("chat.sessions")
+                .accessibilityLabel(store.hubText("sessions"))
+                .accessibilityValue(tabs.count.formatted())
             }
-            .buttonStyle(.plain)
+        }
+        .foregroundStyle(colors.ink).padding(.horizontal, 5).padding(.vertical, 3)
+        .background(colors.hubDetail)
+    }
 
+    private var chatMenu: some View {
             Menu {
                 Button {
                     showInspector = true
@@ -633,11 +623,6 @@ public struct RoomChatView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(TownL10n.string("chat_more_a11y", language: language))
-        }
-        .padding(.leading, showBackButton ? 4 : 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 4)
-        .background(colors.canvasChat)
     }
 
     private var offlineNoticeStrip: some View {
@@ -724,7 +709,22 @@ public struct RoomChatView: View {
 
     // MARK: - Timeline Stream, Pagination, Anchor Highlight & Jump-to-Latest
 
+    private func runSummary(_ run: RoomRunStatusDTO) -> some View {
+        let status = liveRunStatusLabel(run.failure == nil ? run.status : "failed", language: language)
+        let elapsed = run.finishedAt.flatMap { TownTimestampFormatter.parseISO8601($0) }.flatMap {
+            RunElapsed.label(for: run.createdAt, language: language, now: $0)
+        }
+        let parts = [status, elapsed, run.usage?.model].compactMap { $0 }.filter { !$0.isEmpty }
+        return Label(parts.joined(separator: " · "), systemImage: run.failure == nil ? "clock" : "exclamationmark.circle")
+            .font(.caption).foregroundStyle(colors.hubHint)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var timelineArea: some View {
+        let history = detail.runStatuses.filter {
+            $0.roomId == roomId && !$0.isActive && $0.sourceMessageId?.isEmpty == false
+        }
+        let runs = Dictionary(grouping: history, by: { $0.sourceMessageId ?? "" })
         let messages = messagesWithStream
         let justNow = TownL10n.string("common_just_now", language: language)
         let messageMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
@@ -830,6 +830,9 @@ public struct RoomChatView: View {
                                             justNow: justNow,
                                             proxy: proxy
                                         )
+                                    }
+                                    ForEach(runs[msg.id] ?? []) { run in
+                                        runSummary(run)
                                     }
                                 }
                                 .padding(.vertical, isHighlighted ? 4 : 0)
@@ -997,7 +1000,7 @@ public struct RoomChatView: View {
         lastSeenMessageCount = messages.count
         scrollState.observeMessages(count: messages.count, appendedDelta: delta)
         if delta > 0 && scrollState.isAtBottom {
-            withAnimation(.easeOut(duration: 0.20)) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) {
                 proxy.scrollTo(ChatScrollState.bottomAnchorID, anchor: .bottom)
             }
         }
@@ -1018,7 +1021,7 @@ public struct RoomChatView: View {
             scrollState.setAtBottom(true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
                 proxy.scrollTo(isLastMessage ? ChatScrollState.bottomAnchorID : target.messageId, anchor: scrollAnchor)
             }
         }
@@ -1034,80 +1037,68 @@ public struct RoomChatView: View {
         justNow: String,
         proxy: ScrollViewProxy
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            if groupedWithPrevious {
-                Spacer().frame(width: 32)
-            } else {
-                actorAvatar(message.author, size: 32)
+        VStack(alignment: .leading, spacing: 5) {
+            if !groupedWithPrevious {
+                HStack(spacing: 6) {
+                    actorAvatar(message.author, size: 21)
+                    Text(message.author.displayName)
+                        .font(TownTypography.meta.weight(.medium))
+                        .foregroundStyle(colors.inkSecondary)
+                    if !message.createdAt.isEmpty {
+                        Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(colors.inkSubtle)
+                    }
+                }
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                if !groupedWithPrevious {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(message.author.displayName)
-                            .font(TownTypography.meta.weight(.medium))
-                            .foregroundStyle(colors.inkSecondary)
-                        if !message.createdAt.isEmpty {
-                            Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                                .font(.system(size: 11))
-                                .monospacedDigit()
-                                .foregroundStyle(colors.inkSubtle)
+            if let summary = message.thinkingSummary, !summary.isEmpty {
+                thinkingDisclosure(messageId: message.id, summary: summary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let quoted {
+                    quotedMessageBar(quoted, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
+                }
+                if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    TownMarkdownView(
+                        markdown: message.displayText,
+                        style: .peer(colors: colors),
+                        mentions: message.mentionTokens,
+                        onCopyCode: { _ in
+                            store.showToast(TownL10n.string("common_copied", language: language))
                         }
-                    }
-                }
-
-                if let summary = message.thinkingSummary, !summary.isEmpty {
-                    thinkingDisclosure(messageId: message.id, summary: summary)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    if let quoted {
-                        quotedMessageBar(quoted, ink: colors.inkSecondary, muted: colors.inkMuted, proxy: proxy)
-                    }
-                    if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        TownMarkdownView(
-                            markdown: message.displayText,
-                            style: .peer(colors: colors),
-                            mentions: message.mentionTokens,
-                            onCopyCode: { _ in
-                                store.showToast(TownL10n.string("common_copied", language: language))
-                            }
-                        )
-                    }
-                    if !message.attachments.isEmpty {
-                        MessageAttachmentsView(
-                            attachments: message.attachments,
-                            ink: colors.ink,
-                            muted: colors.inkMuted,
-                            tileBackground: colors.muted,
-                            fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
-                            onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
-                            onShareAttachment: { att in shareAttachment(att) }
-                        )
-                    }
-                    MessageDecisionSurfacesView(
-                        message: message,
-                        onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
-                        onOpenHtmlPreview: { target in htmlPreviewTarget = target }
                     )
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: TownRadius.bubble, style: .continuous)
-                        .fill(colors.bubblePeer)
+                if !message.attachments.isEmpty {
+                    MessageAttachmentsView(
+                        attachments: message.attachments,
+                        ink: colors.ink,
+                        muted: colors.inkMuted,
+                        tileBackground: colors.muted,
+                        fetchMedia: { path, force in await store.fetchAuthenticatedMedia(path: path, forceRefresh: force) },
+                        onOpenLightbox: { att, img in lightboxItem = LightboxPayload(attachment: att, initialImage: img) },
+                        onShareAttachment: { att in shareAttachment(att) }
+                    )
+                }
+                MessageDecisionSurfacesView(
+                    message: message,
+                    onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
+                    onOpenHtmlPreview: { target in htmlPreviewTarget = target }
                 )
-                .contextMenu {
-                    messageContextMenuItems(for: message, isOwn: false)
-                }
-                .onLongPressGesture {
-                    actionTarget = message
-                }
-
-                reactionsAndThreadRow(message: message, isOwn: false)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+            .contextMenu {
+                messageContextMenuItems(for: message, isOwn: false)
+            }
+            .onLongPressGesture {
+                actionTarget = message
+            }
+
+            reactionsAndThreadRow(message: message, isOwn: false)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func ownMessageRow(
@@ -1117,10 +1108,9 @@ public struct RoomChatView: View {
         justNow: String,
         proxy: ScrollViewProxy
     ) -> some View {
-        let palette = ownBubblePalette
-        let bubbleBg = palette?.background ?? colors.bubbleOwn
-        let bubbleInk = palette?.ink ?? colors.bubbleOwnInk
-        let isLightSurf = palette?.isLightSurface ?? !colors.isDark
+        let bubbleBg = colors.hubPanel
+        let bubbleInk = colors.ink
+        let isLightSurf = !colors.isDark
 
         return HStack {
             Spacer(minLength: 44)
@@ -1476,16 +1466,6 @@ public struct RoomChatView: View {
                 )
             }
         }
-    }
-
-    private func roomAvatarSpecs(_ room: RoomListItemDTO) -> [TownAvatarSpec] {
-        if let peer = room.directPeer {
-            return [store.avatarSpec(forActorId: peer.id, fallbackSeed: peer.displayName.isEmpty ? room.name : peer.displayName)]
-        }
-        let specs = room.memberPreview.prefix(4).map {
-            store.avatarSpec(forActorId: $0.id, fallbackSeed: $0.displayName.isEmpty ? $0.id : $0.displayName)
-        }
-        return specs.isEmpty ? [TownAvatarSpec.fromSeed(room.name)] : specs
     }
 
     private func shareAttachment(_ att: MessageAttachmentDTO) {

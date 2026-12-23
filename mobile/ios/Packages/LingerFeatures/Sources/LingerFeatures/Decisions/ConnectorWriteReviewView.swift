@@ -645,6 +645,7 @@ public struct ConnectorWriteReviewView: View {
                             ) {
                                 dispatchDeny()
                             }
+                            .accessibilityIdentifier("decision.skip." + card.decisionId)
                         } primary: {
                             if canEditDraft {
                                 TownSecondaryButton(
@@ -678,6 +679,7 @@ public struct ConnectorWriteReviewView: View {
                             ) {
                                 dispatchDeny()
                             }
+                            .accessibilityIdentifier("decision.skip." + card.decisionId)
                         } primary: {
                             if canEditDraft {
                                 TownSecondaryButton(
@@ -722,6 +724,7 @@ public struct ConnectorWriteReviewView: View {
                             ) {
                                 dispatchDeny()
                             }
+                            .accessibilityIdentifier("decision.skip." + card.decisionId)
                         } primary: {
                             TownPrimaryButton(
                                 label: TownL10n.string(

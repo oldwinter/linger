@@ -1,0 +1,175 @@
+import LingerCoreBridge
+import LingerDesignSystem
+import LingerDomain
+import SwiftUI
+
+struct BotsView: View {
+    @Environment(\.townColors) private var colors
+    @Bindable var store: LingerAppStore
+    let hub: BotHub
+    @State private var query = ""
+    @State private var collapsed = Set<HelperKind>()
+
+    var body: some View {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bots = hub.bots.filter { search.isEmpty || $0.name.localizedStandardContains(search)
+            || $0.summary.localizedStandardContains(search) }
+        let waiting = hub.pending.filter { item in
+            guard let bot = hub.requester(for: item) else { return false }
+            return bots.contains { $0.id == bot.id }
+        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if !waiting.isEmpty {
+                    HStack {
+                        Text(store.hubText("needs")).font(.headline)
+                        Spacer()
+                        HubCount(count: waiting.count)
+                    }.padding(.vertical, 9)
+                    ForEach(waiting) { item in
+                        RequestRow(store: store, hub: hub, item: item, large: true)
+                    }
+                }
+                HStack {
+                    Text(store.hubText("allBots")).font(.headline)
+                    Spacer()
+                    Button { store.openHelpers() } label: {
+                        Text(store.hubText("manage")).font(.subheadline).foregroundStyle(colors.hubHint)
+                            .frame(minHeight: 44)
+                    }
+                }.padding(.top, 14)
+                if let error = store.helpersController.error {
+                    Text(error).font(.footnote).foregroundStyle(colors.hubHint)
+                }
+                if store.helpersController.loading && bots.isEmpty { ProgressView() }
+                if bots.isEmpty && !store.helpersController.loading {
+                    Text(store.hubText(search.isEmpty ? "emptyBots" : "empty"))
+                        .font(.subheadline).foregroundStyle(colors.hubHint).padding(.vertical, 12)
+                }
+                ForEach(HelperKind.allCases) { kind in
+                    let members = bots.filter { $0.helper?.parsedKind == kind }
+                    if !members.isEmpty { group(kind, members) }
+                }
+                ForEach(bots.filter { $0.helper == nil }) { bot in row(bot) }
+            }.padding(.horizontal, 16)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await store.refreshHub() }
+        .safeAreaInset(edge: .bottom) {
+            HubSearch(prompt: store.hubText("searchBots"), text: $query)
+                .padding(.horizontal, 12).padding(.vertical, 8).background(colors.hubCanvas)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func group(_ kind: HelperKind, _ members: [HubBot]) -> some View {
+        let expanded = !collapsed.contains(kind)
+        Button {
+            if expanded { collapsed.insert(kind) } else { collapsed.remove(kind) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "square.3.layers.3d").foregroundStyle(.teal)
+                    .frame(width: 34, height: 34).background(.teal.opacity(0.13), in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(HelperUIFormatters.kindTitle(kind, language: store.languagePreference)).font(.callout)
+                    HStack {
+                        Text(TownL10n.format("ios_hub_count", language: store.languagePreference, Int64(members.count)))
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    }.font(.caption).foregroundStyle(colors.hubHint)
+                }
+                Spacer()
+                if !expanded {
+                    HStack(spacing: -7) {
+                        ForEach(members.prefix(3)) { bot in
+                            HubAvatar(store: store, bot: bot, size: 22, status: false)
+                                .overlay(Circle().stroke(colors.hubCanvas, lineWidth: 1))
+                        }
+                    }
+                }
+            }.padding(.vertical, 5).frame(minHeight: 54).contentShape(Rectangle())
+        }.accessibilityIdentifier("bots.group." + kind.rawValue)
+        if expanded {
+            ForEach(members) { bot in
+                row(bot).padding(.leading, 44).overlay(alignment: .leading) {
+                    Rectangle().fill(colors.hubHint.opacity(0.26)).frame(width: 1).padding(.leading, 17)
+                }
+            }
+        }
+    }
+
+    private func row(_ bot: HubBot) -> some View {
+        Button { store.chatNavigationPath.append(.profile(bot.id)) } label: {
+            HStack(spacing: 10) {
+                HubAvatar(store: store, bot: bot)
+                HubLines(title: bot.name, summary: MarkdownParser.stripMarkdownPreview(bot.summary), date: bot.timestamp)
+            }.contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("bot." + bot.id)
+        .accessibilityValue(store.botPresence(bot))
+    }
+}
+
+struct ActivityView: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+    let store: LingerAppStore
+    let hub: BotHub
+    @State private var unreadOnly = false
+
+    var body: some View {
+        let events = hub.activity.filter { !unreadOnly || $0.unreadMessageCount > 0 }
+        VStack(alignment: .leading, spacing: 0) {
+            HubDeviceButton(store: store).padding(.horizontal, 16)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if events.isEmpty {
+                        Text(store.hubText(unreadOnly ? "caughtUp" : "empty"))
+                            .foregroundStyle(colors.hubHint).padding(.vertical)
+                    }
+                    ForEach(events) { room in
+                        event(room)
+                        Divider().padding(.leading, 48)
+                    }
+                }.padding(.horizontal, 16).padding(.bottom, 68)
+            }
+            .refreshable { await store.refreshHub() }
+            .overlay(alignment: .bottomTrailing) {
+                Button { unreadOnly.toggle() } label: {
+                    Text(TownL10n.string(unreadOnly ? "rooms_filter_all" : "rooms_filter_unread", language: language))
+                        .font(.subheadline.weight(.medium)).padding(.horizontal, 18).frame(minHeight: 44)
+                        .foregroundStyle(colors.hubCanvas).background(colors.ink, in: Capsule())
+                }
+                .padding(14).accessibilityIdentifier("activity.filter")
+                .accessibilityAddTraits(unreadOnly ? .isSelected : [])
+            }
+        }.buttonStyle(.plain)
+    }
+
+    private func event(_ room: RoomListItemDTO) -> some View {
+        let latest = room.latestMessage
+        let author = latest?.author ?? room.directPeer
+        let bot = hub.bot(in: room.id, actorID: author?.id)
+        let unread = room.unreadMessageCount > 0
+        return Button {
+            store.showChat(room.id, focus: latest?.id, bot: bot)
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Group {
+                    if let bot {
+                        TownAgentAvatarView(spec: store.hubAvatar(bot), size: 36)
+                    } else {
+                        TownHumanInitialAvatarView(displayName: author?.displayName ?? room.name,
+                                                   seed: author?.id ?? room.id, size: 36)
+                    }
+                }.padding(.top, 9)
+                HubLines(title: room.name, summary: MarkdownParser.stripMarkdownPreview(latest?.rawMessage ?? ""),
+                         date: latest?.createdAt ?? room.updatedAt,
+                         source: [author?.displayName, store.headerHostLabel].compactMap { $0 }.joined(separator: " · "),
+                         unread: unread)
+            }.contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("event." + room.id)
+        .accessibilityValue(unread ? TownL10n.string("rooms_filter_unread", language: language) : "")
+    }
+}

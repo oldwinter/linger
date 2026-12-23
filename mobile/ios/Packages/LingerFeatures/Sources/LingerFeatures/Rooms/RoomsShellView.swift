@@ -3,14 +3,127 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-/// Scheme A Graphite Workbench Rooms Home aligned with Android PR #1802:
-/// - Top bar with computer switcher + side-by-side Search & New Conversation buttons
-/// - Low-frequency list management tucked into native iOS overflow `Menu`
-/// - Status grouping (Needs confirmation / In progress / Completed) + Custom sections & sort modes
-/// - Zero empty placeholder when no pending items exist; deduplicated pending badge
-/// - Pending item tap jumps directly to the exact message anchor (`focusMessageId`)
-/// - Native `.swipeActions` & `.contextMenu` (Pin, Read/Unread w/ Undo, Mute, Archive, Leave/Rejoin)
 public struct RoomsShellView: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+    @Bindable public var store: LingerAppStore
+
+    public init(store: LingerAppStore) { self.store = store }
+
+    public var body: some View {
+        NavigationStack(path: $store.chatNavigationPath) {
+            VStack(spacing: 0) {
+                switch store.homeTab {
+                case .feed:
+                    header {
+                        Button {
+                            store.selectTab(.more)
+                            store.moreSubPage = .settings
+                        } label: {
+                            Image(systemName: "gearshape").frame(width: 44, height: 44)
+                        }.accessibilityLabel(TownL10n.string("graphite_settings", language: language))
+                    }
+                    FeedView(store: store, hub: store.hub)
+                case .bots:
+                    header {
+                        Button { store.helpersShowCreateSheet = true } label: {
+                            Image(systemName: "plus").frame(width: 44, height: 44)
+                        }.accessibilityLabel(store.hubText("createBot")).accessibilityIdentifier("bots.create")
+                    }
+                    BotsView(store: store, hub: store.hub)
+                case .sessions:
+                    SessionsView(store: store, hub: store.hub)
+                case .activity:
+                    header { EmptyView() }
+                    ActivityView(store: store, hub: store.hub)
+                case .more: EmptyView()
+                }
+            }
+            .foregroundStyle(colors.ink)
+            .background(colors.hubCanvas.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: HubDestination.self) { route in
+                switch route {
+                case .chat(let id, let bot):
+                    RoomChatView(store: store, roomId: id, showBackButton: true, botID: bot).id(id)
+                case .profile(let id):
+                    BotProfileView(store: store, botID: id)
+                case .preferences(let id):
+                    BotSettingsView(store: store, botID: id)
+                }
+            }
+        }
+        .task(id: store.hubGeneration) {
+            guard !store.helpersController.loaded, !store.helpersController.loading else { return }
+            await store.helpersController.loadHelpers()
+        }
+        .sheet(isPresented: $store.showRoomCreateSheet, onDismiss: { store.newSessionActorID = nil }) {
+            CreateRoomSheet(store: store)
+        }
+        .sheet(isPresented: $store.helpersShowCreateSheet) {
+            HelperEditorSheet(store: store, editing: nil) { helper in
+                store.helpersShowCreateSheet = false
+                if let helper { store.chatNavigationPath.append(.profile("helper:" + helper.id)) }
+            } onDismiss: { store.helpersShowCreateSheet = false }
+        }
+    }
+
+    private func header<T: View>(@ViewBuilder _ action: () -> T) -> some View {
+        HStack {
+            Text(TownL10n.string(store.homeTab.titleKey, language: language))
+                .font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            Spacer()
+            action()
+        }
+        .padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
+        .buttonStyle(.plain)
+    }
+}
+
+struct HubSessionRow: View {
+    @Environment(\.townColors) private var colors
+    let store: LingerAppStore
+    let hub: BotHub
+    let room: RoomListItemDTO
+    var showHost = false
+    var selectedBot: HubBot?
+
+    var body: some View {
+        let waiting = hub.pendingRoomIDs.contains(room.id)
+        let running = hub.workingIDs.contains(room.id)
+        let bot = selectedBot ?? hub.bot(in: room.id, actorID: room.directPeer?.id)
+        let status = store.hubText(waiting ? "needs" : running ? "working" : "completed")
+        let summary = MarkdownParser.stripMarkdownPreview(room.latestMessage?.rawMessage ?? room.description ?? "")
+        Button {
+            store.showChat(room.id, bot: bot)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: waiting ? "questionmark.circle" : running ? "circle.dotted" : "checkmark.circle")
+                    .foregroundStyle(waiting ? Color.orange : running ? .yellow : .green)
+                    .accessibilityLabel(status)
+                HubLines(title: room.name, summary: showHost ? store.headerHostLabel : summary)
+                if room.unreadMessageCount > 0 && !showHost {
+                    HubCount(count: Int(room.unreadMessageCount))
+                }
+                VStack(spacing: 3) {
+                    if let bot {
+                        HubAvatar(store: store, bot: bot, size: 20, status: false)
+                    } else {
+                        Image(systemName: room.isGroup ? "person.2" : "bubble.left").foregroundStyle(colors.hubHint)
+                    }
+                    HubTime(value: room.latestMessage?.createdAt ?? room.updatedAt)
+                }
+            }.padding(.vertical, 3).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityIdentifier("session." + room.id)
+    }
+}
+
+private struct SessionsView: View {
+    @State private var expanded = Set<String>()
+    @State private var workspaces = false
+    @State private var workspaceQuery = ""
+
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
@@ -22,35 +135,23 @@ public struct RoomsShellView: View {
     @State private var leaveTarget: RoomListItemDTO?
     @State private var moveSectionTarget: RoomListItemDTO?
     @State private var inspectorRoomId: String?
-    @State private var listViewportHeight: CGFloat = 0
-    @State private var rowsBesideVoice: Set<String> = []
 
-    public init(store: LingerAppStore) {
-        self.store = store
-    }
+    let hub: BotHub
 
     private var effectiveFilter: RoomsFilter {
-        store.isSimpleMode ? .all : selectedFilter
+        selectedFilter
     }
 
     private var pendingRoomIds: Set<String> {
-        Set(store.roomsScope.pendingDecisions.filter { $0.card.isPending && !$0.snoozed }.map(\.roomId))
+        hub.pendingRoomIDs
     }
 
     private var partitionedRooms: (active: [RoomListItemDTO], archived: [RoomListItemDTO]) {
-        RoomOrganizationEngine.partitionArchivedRooms(store.roomsScope.rooms)
+        RoomOrganizationEngine.partitionArchivedRooms(hub.scopedRooms)
     }
 
     private var unreadRoomCount: Int {
         partitionedRooms.active.filter { $0.unreadMessageCount > 0 }.count
-    }
-
-    private var topPending: PendingDecisionDTO? {
-        RoomOrganizationEngine.topPendingDecision(
-            from: store.roomsScope.pendingDecisions,
-            searchOpen: store.roomsSearchOpen,
-            filter: effectiveFilter
-        )
     }
 
     private var filteredActiveRooms: [RoomListItemDTO] {
@@ -58,7 +159,7 @@ public struct RoomsShellView: View {
             partitionedRooms.active,
             filter: effectiveFilter,
             query: searchQuery,
-            workingRoomIds: store.roomsScope.workingRoomIds,
+            workingRoomIds: Dictionary(uniqueKeysWithValues: hub.workingIDs.map { ($0, true) }),
             runningTasksByRoom: store.roomsScope.runningTasksByRoom,
             pendingRoomIds: pendingRoomIds
         )
@@ -68,10 +169,10 @@ public struct RoomsShellView: View {
         RoomOrganizationEngine.buildRoomSections(
             rooms: filteredActiveRooms,
             organization: store.roomsScope.organization,
-            workingRoomIds: store.roomsScope.workingRoomIds,
+            workingRoomIds: Dictionary(uniqueKeysWithValues: hub.workingIDs.map { ($0, true) }),
             runningTasksByRoom: store.roomsScope.runningTasksByRoom,
             pendingRoomIds: pendingRoomIds,
-            topPendingRoomId: topPending?.roomId,
+            topPendingRoomId: nil,
             isFiltered: effectiveFilter != .all || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             filterRunningOnly: effectiveFilter == .working
         )
@@ -96,17 +197,14 @@ public struct RoomsShellView: View {
         return []
     }
 
-    private var showFloatingVoice: Bool {
-        store.interfaceMode == .expert && !store.roomsSearchOpen
-    }
-
     public var body: some View {
-        NavigationStack(path: $store.chatNavigationPath) {
-            roomsListBody
-                .navigationBarHidden(true)
-                .navigationDestination(for: String.self) { roomId in
-                    RoomChatView(store: store, roomId: roomId, showBackButton: true)
-                }
+        VStack(spacing: 0) {
+            HStack {
+                Text(store.hubText("sessions")).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !workspaces && !store.isSimpleMode { overflowMenu }
+            }.padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
+            sessions
         }
         .onAppear {
             if !store.roomsInitialSearchQuery.isEmpty && searchQuery.isEmpty {
@@ -117,11 +215,6 @@ public struct RoomsShellView: View {
             if !next.isEmpty {
                 searchQuery = next
             }
-        }
-        .sheet(isPresented: $store.showRoomCreateSheet) {
-            CreateRoomSheet(store: store)
-                .environment(\.townColors, colors)
-                .environment(\.townLanguage, language)
         }
         .sheet(isPresented: $store.showRoomOrganizeSheet) {
             RoomOrganizeSheet(store: store, unpinnedOrder: visibleUnpinnedIds)
@@ -168,114 +261,9 @@ public struct RoomsShellView: View {
         }
     }
 
-    private var roomsListBody: some View {
-        let status = store.headerStatus(colors: colors)
-        return ZStack(alignment: .bottomTrailing) {
-            VStack(spacing: 0) {
-                WorkspaceHeader(
-                    title: TownL10n.string(store.isSimpleMode ? "mode_chats" : "rooms_title", language: language),
-                    hostLabel: store.headerHostLabel,
-                    statusLabel: status.label,
-                    statusDot: status.dot,
-                    onHostTap: { store.showHostSwitcher = true },
-                    actions: {
-                        TownCompactIconButton(
-                            icon: store.roomsSearchOpen ? .townClose : .townSearch,
-                            accessibilityLabel: TownL10n.string(
-                                store.roomsSearchOpen ? "mode_close_search" : "rooms_search_a11y",
-                                language: language
-                            )
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                store.roomsSearchOpen.toggle()
-                                if !store.roomsSearchOpen {
-                                    searchQuery = ""
-                                }
-                            }
-                        }
-                        TownCompactIconButton(
-                            icon: .townCompose,
-                            accessibilityLabel: TownL10n.string("rooms_compose_a11y", language: language)
-                        ) {
-                            store.showRoomCreateSheet = true
-                        }
-                    },
-                    titleActions: {
-                        overflowMenu
-                    }
-                )
-
-                if store.canShowModeInvitation, let reason = store.modeSession.invitation() {
-                    ModeInvitationBanner(
-                        reason: reason,
-                        onStaySimple: { store.setInterfaceMode(.simple) },
-                        onPreviewExpert: { store.previewExpertMode() },
-                        onClose: {
-                            store.modeSession.markInvitationShown()
-                            store.dismissedModeInvitation = true
-                        }
-                    )
-                }
-
-                if store.isSimpleMode && topPending == nil && !store.roomsSearchOpen {
-                    SimpleActivityRow(
-                        pendingCount: store.totalPendingCount,
-                        hasActiveRooms: store.roomsScope.workingRoomIds.values.contains(true)
-                    ) {
-                        store.selectTab(.live)
-                    }
-                }
-
-                if store.roomsSearchOpen {
-                    searchBar
-                }
-
-                if !store.isSimpleMode && (store.roomsSearchOpen || effectiveFilter != .all) {
-                    filterStrip
-                }
-
-                if RoomSortMode.normalize(store.roomsScope.organization.sortMode) != .default && effectiveFilter != .archived {
-                    activeSortBanner
-                }
-
-                roomsNativeList
-            }
-            .background(colors.canvasFlush)
-
-            if showFloatingVoice {
-                FloatingCoralVoiceButton(
-                    accessibilityLabel: TownL10n.string("companion_entry_quicktalk_title", language: language)
-                ) {
-                    store.openQuickTalk(
-                        defaultRoomId: store.roomsScope.rooms.first(where: { !$0.isArchived })?.id ?? ""
-                    )
-                }
-                .padding(.trailing, 18)
-                .padding(.bottom, 16)
-            }
-        }
-    }
-
     private var overflowMenu: some View {
         Menu {
             if !store.isSimpleMode {
-                Section(TownL10n.string("rooms_title", language: language)) {
-                    ForEach(RoomsFilter.allCases) { filter in
-                        if filter != .archived || !partitionedRooms.archived.isEmpty {
-                            Button {
-                                selectedFilter = filter
-                            } label: {
-                                HStack {
-                                    Text(filterMenuLabel(filter))
-                                    if effectiveFilter == filter {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 Section {
                     Button {
                         store.showRoomOrganizeSheet = true
@@ -291,12 +279,6 @@ public struct RoomsShellView: View {
                         }
                     }
                 }
-            }
-
-            Button {
-                store.showRoomCreateSheet = true
-            } label: {
-                Label(TownL10n.string("rooms_create_title", language: language), systemImage: "square.and.pencil")
             }
         } label: {
             TownIcon(.townMoreHoriz, size: 20, tint: colors.ink)
@@ -318,363 +300,157 @@ public struct RoomsShellView: View {
         }
     }
 
-    private var searchBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                TownIcon(.townSearch, size: 16, tint: colors.inkMuted)
-                TextField(
-                    TownL10n.string("rooms_search_placeholder", language: language),
-                    text: $searchQuery
-                )
-                .font(TownTypography.body)
-                .foregroundStyle(colors.ink)
-                .tint(colors.focus)
-                if !searchQuery.isEmpty {
-                    Button {
-                        searchQuery = ""
-                    } label: {
-                        TownIcon(.townClose, size: 14, tint: colors.inkMuted)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(TownL10n.string("common_clear", language: language))
-                }
+    private var sessions: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HubDeviceButton(store: store).padding(.horizontal, 16)
+            Picker(store.hubText("sessions"), selection: $workspaces) {
+                Text(store.hubText("sessions")).tag(false)
+                Text(store.hubText("workspaces")).tag(true)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colors.muted)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(colors.borderHairline, lineWidth: 0.75)
-                    )
-            )
-
-            Button {
-                store.openGlobalSearch(initialQuery: searchQuery, fromLibrary: false)
-            } label: {
-                HStack(spacing: 6) {
-                    TownIcon(.townGlobe, size: 14, tint: colors.info)
-                    Text(TownL10n.string("ios_w7_search_everywhere_action", language: language))
-                        .font(TownTypography.badge.weight(.semibold))
-                        .foregroundStyle(colors.info)
-                    Spacer()
-                    TownIcon(.townChevronRight, size: 13, tint: colors.info)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(colors.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(colors.borderHairline, lineWidth: 0.75)
-                        )
-                )
+            .pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 8)
+            if workspaces {
+                workspaceList
+            } else {
+                roomsNativeList
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
-    }
-
-    private var filterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        .safeAreaInset(edge: .bottom) {
             HStack(spacing: 8) {
-                ForEach(RoomsFilter.allCases) { filter in
-                    if filter != .archived || !partitionedRooms.archived.isEmpty {
-                        let selected = effectiveFilter == filter
-                        Button {
-                            selectedFilter = filter
-                        } label: {
-                            Text(filterMenuLabel(filter))
-                                .font(TownTypography.badge.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? colors.onPrimary : colors.inkSecondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(selected ? colors.ink : colors.muted)
-                                )
+                if !workspaces {
+                    Menu {
+                        ForEach(RoomsFilter.allCases.filter { !store.isSimpleMode || [.all, .unread, .working].contains($0) }) { filter in
+                            Button {
+                                selectedFilter = filter
+                            } label: {
+                                if effectiveFilter == filter {
+                                    Label(filterMenuLabel(filter), systemImage: "checkmark")
+                                } else { Text(filterMenuLabel(filter)) }
+                            }
+                            .accessibilityIdentifier("sessions.filter." + filter.rawValue)
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                            .foregroundStyle(effectiveFilter == .all ? colors.ink : .blue)
+                            .background(colors.hubControl, in: Circle())
                     }
+                    .accessibilityLabel(TownL10n.string("mode_search_filter", language: language))
+                    .accessibilityValue(filterMenuLabel(effectiveFilter))
+                    .accessibilityIdentifier("sessions.filter")
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+                HubSearch(prompt: store.hubText(workspaces ? "searchWorkspaces" : "searchSessions"),
+                          text: workspaces ? $workspaceQuery : $searchQuery)
+                if !workspaces {
+                    HubNewButton(label: store.hubText("newSession"), primary: true) { store.createSession() }
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 8).background(colors.hubCanvas)
         }
     }
 
-    private var activeSortBanner: some View {
-        let mode = RoomSortMode.normalize(store.roomsScope.organization.sortMode)
-        return HStack(spacing: 8) {
-            Text(TownL10n.string(mode.titleKey, language: language))
-                .font(TownTypography.badge.weight(.medium))
-                .foregroundStyle(colors.inkSecondary)
-            Spacer()
-            Button {
-                Task { await store.setRoomSortMode(.default, unpinnedOrder: []) }
-            } label: {
-                Text(TownL10n.string("room_admin_org_reset_sort", language: language))
-                    .font(TownTypography.badge.weight(.semibold))
-                    .foregroundStyle(colors.info)
-            }
-            .buttonStyle(.plain)
+    private var workspaceList: some View {
+        let ctrl = store.workspaceController
+        let matches = ctrl.workspaces.filter { workspaceQuery.isEmpty || $0.name.localizedStandardContains(workspaceQuery) }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if ctrl.loadingWorkspaces { ProgressView() }
+                if !ctrl.loadingWorkspaces && (matches.isEmpty || ctrl.accessState != .ready) {
+                    Text(ctrl.workspacesError ?? TownL10n.string(
+                        ctrl.accessState != .ready ? "status_disconnected" : "workspace_empty_none_title", language: language))
+                        .foregroundStyle(colors.hubHint)
+                } else {
+                    ForEach(matches) { ws in
+                        Button {
+                            let generation = store.hubGeneration
+                            Task {
+                                guard generation == store.hubGeneration else { return }
+                                await ctrl.selectWorkspace(ws.id)
+                                guard generation == store.hubGeneration, ctrl.selectedWorkspaceId == ws.id else { return }
+                                store.openWorkspaceBrowser()
+                            }
+                        } label: {
+                            Label(ws.name, systemImage: "folder")
+                                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+            }.padding(16)
         }
-        .padding(.horizontal, 17)
-        .padding(.vertical, 6)
-        .background(colors.canvas)
+        .task { await ctrl.loadWorkspaces() }
+        .refreshable { await ctrl.loadWorkspaces() }
     }
 
     private var roomsNativeList: some View {
-        let totalActive = visibleSections.reduce(0) { $0 + $1.rooms.count }
-        let isEmpty = totalActive == 0 && visibleArchivedRooms.isEmpty
-        let justNow = TownL10n.string("common_just_now", language: language)
-        let pendingCount = store.roomsScope.pendingDecisions.filter { $0.card.isPending && !$0.snoozed }.count
-
+        let sections = visibleSections
         return List {
-            if let pending = topPending {
-                VStack(alignment: .leading, spacing: 6) {
-                    PendingConfirmationRowCard(
-                        pending: pending,
-                        avatarSpec: store.avatarSpec(
-                            forActorId: pending.card.requester?.id ?? "",
-                            fallbackSeed: pending.roomName
-                        ),
-                        language: language
-                    ) {
-                        Task { await store.openRoom(pending.roomId, focusMessageId: pending.messageId) }
-                    }
-
-                    if pendingCount > 1 {
-                        Button {
-                            store.selectTab(.live)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(TownL10n.format("graphite_all_pending", language: language, Int64(pendingCount)))
-                                    .font(TownTypography.badge.weight(.medium))
-                                    .foregroundStyle(colors.inkSecondary)
-                                TownIcon(.townChevronRight, size: 12, tint: colors.inkSubtle)
-                            }
-                            .padding(.horizontal, 17)
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                .listRowBackground(colors.canvasFlush)
-                .listRowSeparator(.hidden)
+            if sections.isEmpty && visibleArchivedRooms.isEmpty {
+                emptyStateBlock.listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
-
-            if isEmpty {
-                emptyStateBlock
-                    .listRowInsets(EdgeInsets(top: 36, leading: 16, bottom: 36, trailing: 16))
-                    .listRowBackground(colors.canvasFlush)
-                    .listRowSeparator(.hidden)
-            } else {
-                if effectiveFilter != .archived {
-                    if visibleSections.count == 1 && visibleSections.first?.kind == .all && visibleSections.first?.showHeader == false && !store.roomsSearchOpen && effectiveFilter == .all {
-                        ActivityHeading(
-                            TownL10n.string("graphite_recent_chats", language: language),
-                            count: totalActive
-                        )
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(colors.canvasFlush)
-                        .listRowSeparator(.hidden)
-                    }
-
-                    ForEach(visibleSections) { section in
-                        if section.showHeader {
-                            sectionHeaderRow(section)
-                                .listRowInsets(EdgeInsets())
-                                .listRowBackground(colors.canvasFlush)
-                                .listRowSeparator(.hidden)
-                        }
-
-                        if !section.collapsed {
-                            ForEach(Array(section.rooms.enumerated()), id: \.element.id) { idx, room in
-                                let isWorking = store.roomsScope.workingRoomIds[room.id] == true
-                                    || !(store.roomsScope.runningTasksByRoom[room.id]?.isEmpty ?? true)
-                                let dedupPending = RoomOrganizationEngine.shouldDeduplicatePendingTag(
-                                    roomId: room.id,
-                                    latestMessageId: room.latestMessage?.id,
-                                    topPending: topPending
-                                )
-                                let hasPending = pendingRoomIds.contains(room.id) && !dedupPending
-                                let rowKey = "\(section.id):\(room.id)"
-                                let trailingClearance: CGFloat = (showFloatingVoice && rowsBesideVoice.contains(rowKey)) ? 68 : 0
-
-                                VStack(spacing: 0) {
-                                    RoomListRowView(
-                                        room: room,
-                                        specs: roomAvatarSpecs(room),
-                                        isWorking: isWorking,
-                                        hasPending: hasPending,
-                                        hideDuplicatePendingPreview: dedupPending,
-                                        isMuted: store.mutedRoomIds.contains(room.id),
-                                        justNowLabel: justNow,
-                                        language: language
-                                    ) {
-                                        Task { await store.openRoom(room.id) }
-                                    }
-                                    .padding(.trailing, trailingClearance)
-                                    if idx < section.rooms.count - 1 {
-                                        TownHairline(startInset: TownSpacing.roomDividerInset, color: colors.dividerInset)
-                                    }
-                                }
-                                .background(
-                                    GeometryReader { rowGeo in
-                                        let maxY = rowGeo.frame(in: .named("rooms_list_viewport")).maxY
-                                        let overlapsFab = showFloatingVoice && listViewportHeight > 0 && maxY > (listViewportHeight - 82)
-                                        Color.clear
-                                            .onAppear {
-                                                updateBesideVoice(key: rowKey, overlaps: overlapsFab)
-                                            }
-                                            .onChange(of: overlapsFab) { _, next in
-                                                updateBesideVoice(key: rowKey, overlaps: next)
-                                            }
-                                            .onChange(of: listViewportHeight) { _, _ in
-                                                let updated = showFloatingVoice && listViewportHeight > 0 && maxY > (listViewportHeight - 82)
-                                                updateBesideVoice(key: rowKey, overlaps: updated)
-                                            }
-                                    }
-                                )
-                                .listRowInsets(EdgeInsets())
-                                .listRowBackground(colors.canvasFlush)
-                                .listRowSeparator(.hidden)
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        Task { await store.toggleRoomPin(room) }
-                                    } label: {
-                                        Label(
-                                            TownL10n.string(room.isPinned ? "rooms_swipe_unpin" : "rooms_swipe_pin", language: language),
-                                            systemImage: room.isPinned ? "pin.slash" : "pin"
-                                        )
-                                    }
-                                    .tint(colors.swipePin)
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button {
-                                        if room.isLeft {
-                                            Task { await store.setRoomParticipation(room, status: "joined") }
-                                        } else {
-                                            leaveTarget = room
-                                        }
-                                    } label: {
-                                        Label(
-                                            TownL10n.string(room.isLeft ? "participation_swipe_rejoin" : "participation_swipe_leave", language: language),
-                                            systemImage: room.isLeft ? "arrow.uturn.left" : "rectangle.portrait.and.arrow.right"
-                                        )
-                                    }
-                                    .tint(room.isLeft ? colors.swipeOk : colors.swipeDanger)
-
-                                    Button {
-                                        Task { await store.toggleRoomUnread(room) }
-                                    } label: {
-                                        Label(
-                                            TownL10n.string(room.unreadMessageCount > 0 ? "rooms_swipe_read" : "rooms_swipe_unread", language: language),
-                                            systemImage: room.unreadMessageCount > 0 ? "checkmark.circle" : "envelope.badge"
-                                        )
-                                    }
-                                    .tint(colors.swipeRead)
-                                }
-                                .contextMenu {
-                                    roomContextMenu(for: room)
-                                }
-                            }
-                        }
-                    }
+            ForEach(sections) { section in
+                if section.showHeader {
+                    sectionHeaderRow(section)
+                        .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
-
-                if !visibleArchivedRooms.isEmpty {
-                    let expanded = effectiveFilter == .archived || !searchQuery.isEmpty || archivedExpanded
-                    if effectiveFilter != .archived {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                archivedExpanded.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                TownIcon(expanded ? .townChevronDown : .townChevronRight, size: 12, tint: colors.inkSubtle)
-                                Text(TownL10n.string("room_admin_filter_archived", language: language))
-                                    .font(TownTypography.eyebrow)
-                                    .foregroundStyle(colors.inkSecondary)
-                                Text("\(visibleArchivedRooms.count)")
-                                    .font(TownTypography.meta)
-                                    .monospacedDigit()
-                                    .foregroundStyle(colors.inkMuted)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 17)
-                            .padding(.vertical, 10)
-                        }
-                        .buttonStyle(.plain)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(colors.canvasFlush)
-                        .listRowSeparator(.hidden)
+                if !section.collapsed {
+                    let count = section.rooms.count
+                    let limit = expanded.contains(section.id) ? count : 10
+                    ForEach(section.rooms.prefix(limit)) { room in
+                        sessionRow(room, hub: hub)
                     }
-
-                    if expanded {
-                        ForEach(visibleArchivedRooms) { room in
-                            RoomListRowView(
-                                room: room,
-                                specs: roomAvatarSpecs(room),
-                                isWorking: false,
-                                hasPending: false,
-                                hideDuplicatePendingPreview: false,
-                                isMuted: store.mutedRoomIds.contains(room.id),
-                                justNowLabel: justNow,
-                                language: language
-                            ) {
-                                Task { await store.openRoom(room.id) }
-                            }
-                            .opacity(0.75)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(colors.canvasFlush)
-                            .listRowSeparator(.hidden)
-                            .contextMenu {
-                                roomContextMenu(for: room)
-                            }
-                        }
+                    if count > limit {
+                        Button { expanded.insert(section.id) } label: {
+                            Label(TownL10n.format("ios_hub_moreCount", language: language, Int64(count - limit)),
+                                  systemImage: "chevron.down").font(.subheadline).foregroundStyle(colors.hubHint)
+                        }.listRowBackground(Color.clear).listRowSeparator(.hidden)
                     }
                 }
             }
-
-            // Generous bottom scroll clearance so bottom rows scroll cleanly above the coral voice FAB
-            Color.clear
-                .frame(height: showFloatingVoice ? 88 : 24)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(colors.canvasFlush)
-                .listRowSeparator(.hidden)
+            if !visibleArchivedRooms.isEmpty {
+                let show = effectiveFilter == .archived || !searchQuery.isEmpty || archivedExpanded
+                if effectiveFilter != .archived && searchQuery.isEmpty {
+                    HubDisclosure(title: TownL10n.string("room_admin_filter_archived", language: language),
+                                  count: visibleArchivedRooms.count, expanded: show) { archivedExpanded.toggle() }
+                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                }
+                if show {
+                    ForEach(visibleArchivedRooms) { room in sessionRow(room, hub: hub) }
+                }
+            }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(colors.canvasFlush)
-        .coordinateSpace(name: "rooms_list_viewport")
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { listViewportHeight = geo.size.height }
-                    .onChange(of: geo.size.height) { _, next in listViewportHeight = next }
-            }
-        )
-        .refreshable {
-            await store.refreshAllScopes()
-        }
+        .listStyle(.plain).scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await store.refreshHub() }
     }
 
-    private func updateBesideVoice(key: String, overlaps: Bool) {
-        if overlaps {
-            if !rowsBesideVoice.contains(key) {
-                rowsBesideVoice.insert(key)
+    private func sessionRow(_ room: RoomListItemDTO, hub: BotHub) -> some View {
+        HubSessionRow(store: store, hub: hub, room: room)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            .contextMenu { roomContextMenu(for: room) }
+            .swipeActions(edge: .leading) {
+                if !room.isArchived {
+                    Button { Task { await store.toggleRoomPin(room) } } label: {
+                        Label(TownL10n.string(room.isPinned ? "rooms_swipe_unpin" : "rooms_swipe_pin", language: language),
+                              systemImage: room.isPinned ? "pin.slash" : "pin")
+                    }.tint(colors.swipePin)
+                }
             }
-        } else if rowsBesideVoice.contains(key) {
-            rowsBesideVoice.remove(key)
-        }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if !room.isArchived {
+                    Button {
+                        if room.isLeft { Task { await store.setRoomParticipation(room, status: "joined") } }
+                        else { leaveTarget = room }
+                    } label: {
+                        Label(TownL10n.string(room.isLeft ? "participation_swipe_rejoin" : "participation_swipe_leave",
+                                               language: language), systemImage: "rectangle.portrait.and.arrow.right")
+                    }.tint(room.isLeft ? colors.swipeOk : colors.swipeDanger)
+                    Button { Task { await store.toggleRoomUnread(room) } } label: {
+                        Label(TownL10n.string(room.unreadMessageCount > 0 ? "rooms_swipe_read" : "rooms_swipe_unread",
+                                               language: language), systemImage: "envelope.badge")
+                    }.tint(colors.swipeRead)
+                }
+            }
     }
+
 
     private func sectionHeaderRow(_ section: RoomSectionUI) -> some View {
         let title: String
@@ -711,7 +487,7 @@ public struct RoomsShellView: View {
                     Circle().fill(dotColor).frame(width: 7, height: 7)
                 }
                 Text(title)
-                    .font(TownTypography.eyebrow)
+                    .font(.callout.bold())
                     .foregroundStyle(colors.inkSecondary)
                 Text("\(section.rooms.count)")
                     .font(TownTypography.meta)
@@ -730,7 +506,7 @@ public struct RoomsShellView: View {
                 TownIcon(section.collapsed ? .townChevronRight : .townChevronDown, size: 12, tint: colors.inkSubtle)
             }
             .padding(.horizontal, 17)
-            .padding(.vertical, 10)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -846,7 +622,7 @@ public struct RoomsShellView: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
-                    store.showRoomCreateSheet = true
+                    store.createSession()
                 } label: {
                     Text(TownL10n.string("rooms_create_title", language: language))
                         .font(TownTypography.button)
@@ -873,189 +649,5 @@ public struct RoomsShellView: View {
         case .archived: return TownL10n.string("rooms_empty_archived_title", language: language)
         case .all: return TownL10n.string("rooms_empty", language: language)
         }
-    }
-
-    private func roomAvatarSpecs(_ room: RoomListItemDTO) -> [TownAvatarSpec] {
-        if let peer = room.directPeer {
-            return [store.avatarSpec(forActorId: peer.id, fallbackSeed: peer.displayName.isEmpty ? room.name : peer.displayName)]
-        }
-        let specs = room.memberPreview.prefix(4).map { member in
-            store.avatarSpec(forActorId: member.id, fallbackSeed: member.displayName.isEmpty ? member.id : member.displayName)
-        }
-        return specs.isEmpty ? [TownAvatarSpec.fromSeed(room.name)] : specs
-    }
-}
-
-// MARK: - Top Pending Confirmation Banner Card (Click -> Jumps Directly to Message Anchor)
-
-private struct PendingConfirmationRowCard: View {
-    @Environment(\.townColors) private var colors
-
-    let pending: PendingDecisionDTO
-    let avatarSpec: TownAvatarSpec
-    let language: AppLanguagePreference
-    let onReviewTap: () -> Void
-
-    var body: some View {
-        let decoded = pending.card.decodeTyped()
-        let safeTitle = decisionCardDisplayTitle(decoded: decoded, language: language)
-        let safeRequester = decoded.safeRequesterDisplayName()
-        return Button(action: onReviewTap) {
-            HStack(alignment: .center, spacing: 14) {
-                TownAgentAvatarView(spec: avatarSpec, size: 52)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(safeTitle)
-                        .font(TownTypography.subScreenTitle)
-                        .foregroundStyle(colors.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    let subtitle = [safeRequester, pending.roomName]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " · ")
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(TownTypography.meta)
-                            .foregroundStyle(colors.inkSecondary)
-                            .lineLimit(1)
-                    }
-
-                    HStack(spacing: 6) {
-                        Text(TownL10n.string("graphite_review", language: language))
-                            .font(TownTypography.button)
-                            .foregroundStyle(colors.onPrimary)
-                        TownIcon(.townChevronRight, size: 13, tint: colors.onPrimary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(colors.ink))
-                    .padding(.top, 3)
-                }
-                Spacer(minLength: 4)
-                TownIcon(.townAlert, size: 17, tint: colors.warn)
-                    .frame(maxHeight: .infinity, alignment: .top)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                    .fill(colors.attentionSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                            .stroke(colors.borderHairline, lineWidth: 0.75)
-                    )
-            )
-            .padding(.horizontal, 15)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Flush Room List Row
-
-private struct RoomListRowView: View {
-    @Environment(\.townColors) private var colors
-
-    let room: RoomListItemDTO
-    let specs: [TownAvatarSpec]
-    let isWorking: Bool
-    let hasPending: Bool
-    let hideDuplicatePendingPreview: Bool
-    let isMuted: Bool
-    let justNowLabel: String
-    let language: AppLanguagePreference
-    let onTap: () -> Void
-
-    private var previewText: String {
-        if hideDuplicatePendingPreview {
-            return room.description ?? ""
-        }
-        if isWorking && room.latestMessage == nil {
-            return TownL10n.string("rooms_status_working", language: language)
-        }
-        if let latest = room.latestMessage {
-            let clean = MarkdownParser.stripMarkdownPreview(latest.rawMessage)
-            let author = latest.author?.displayName ?? ""
-            if room.isGroup && !author.isEmpty {
-                return "\(author): \(clean)"
-            }
-            return clean
-        }
-        return room.description ?? ""
-    }
-
-    var body: some View {
-        let hasUnread = room.unreadMessageCount > 0
-        let stamp = TownTimestampFormatter.formatCompact(
-            room.latestMessage?.createdAt ?? room.updatedAt,
-            justNowLabel: justNowLabel
-        )
-
-        Button(action: onTap) {
-            HStack(alignment: .center, spacing: 12) {
-                TownRoomAvatarView(
-                    specs: specs,
-                    fallbackSeed: room.name,
-                    size: 46,
-                    presence: hasPending ? .warning : (isWorking ? .working : .none)
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        if room.isPinned {
-                            TownIcon(.townPin, size: 11, tint: colors.inkSubtle)
-                        }
-                        Text(room.name)
-                            .font(hasUnread ? TownTypography.rowTitle.weight(.semibold) : TownTypography.rowTitle)
-                            .foregroundStyle(colors.ink)
-                            .lineLimit(1)
-                        if isMuted {
-                            Image(systemName: "bell.slash.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(colors.inkSubtle)
-                        }
-                        Spacer(minLength: 4)
-                        if !stamp.isEmpty {
-                            Text(stamp)
-                                .font(TownTypography.badge)
-                                .monospacedDigit()
-                                .foregroundStyle(colors.inkSubtle)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        if isWorking {
-                            Circle()
-                                .fill(colors.successDot)
-                                .frame(width: 5.5, height: 5.5)
-                        }
-                        if room.isLeft {
-                            Text(TownL10n.string("participation_left_label", language: language))
-                                .font(TownTypography.badge)
-                                .foregroundStyle(colors.inkSubtle)
-                        }
-                        Text(previewText)
-                            .font(TownTypography.meta)
-                            .foregroundStyle(hasUnread ? colors.inkSecondary : colors.inkMuted)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if hasUnread {
-                            Text(room.unreadMessageCount > 99 ? "99+" : "\(room.unreadMessageCount)")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(hasPending ? colors.onFill : colors.onPrimary)
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(hasPending ? colors.unread : colors.ink))
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }

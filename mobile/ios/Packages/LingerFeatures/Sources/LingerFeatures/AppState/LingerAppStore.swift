@@ -80,8 +80,12 @@ public final class LingerAppStore {
     public var activeShowcaseSheet: Wave1ShowcaseSection
 
     // Wave 3 Rooms & Chat state
-    public var chatNavigationPath: [String] = []
-    public var selectedRoomId: String?
+    public var homeTab: HomeTab = .feed
+    public var chatNavigationPath: [HubDestination] = []
+    var hubGeneration: UInt64 = 0
+    var closedSessions: [String: Set<String>] = [:]
+    var draftReplies: [String: MessageDTO] = [:]
+    var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:]
     public var roomInspectById: [String: RoomInspectDTO] = [:]
     public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
@@ -966,7 +970,9 @@ public final class LingerAppStore {
     }
 
     public func refreshAllScopes(scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"]) async {
+        let generation = hubGeneration
         let resp = await bridge.snapshot(scopes: scopes)
+        guard generation == hubGeneration else { return }
         if resp.ok && resp.unchanged != true && resp.rev >= lastSnapshotRev {
             lastSnapshotRev = resp.rev
             if let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") {
@@ -1203,6 +1209,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1240,6 +1248,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1319,6 +1329,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             pinProbe = nil
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
@@ -1354,6 +1366,8 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostSwitched)
+            clearWave3TransientChatState()
+            clearWave8VoiceAndCompanionState()
             simulatedActiveHostOverride = nil
             simulatedOfflineOverride = false
         }
@@ -1412,11 +1426,14 @@ public final class LingerAppStore {
             return
         }
 
+        let generation = hubGeneration
         let resp = await bridge.dispatch(
             type: "host.connect",
             payload: .object(["host_id": .string(host.id)])
         )
+        guard generation == hubGeneration else { return }
         await refreshAllScopes()
+        guard generation == hubGeneration else { return }
         if resp.ok {
             simulatedActiveHostOverride = nil
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
@@ -1560,7 +1577,10 @@ public final class LingerAppStore {
                 simulatedActiveHostOverride = nil
             }
             isolation.reset(reason: .hostUnpaired(host.id))
-            if wasActive { clearWave8VoiceAndCompanionState() }
+            if wasActive {
+                clearWave3TransientChatState()
+                clearWave8VoiceAndCompanionState()
+            }
             showToast(TownL10n.string("settings_toast_unpaired", language: languagePreference))
             return
         }
@@ -1571,7 +1591,10 @@ public final class LingerAppStore {
         )
         if resp.ok {
             isolation.reset(reason: .hostUnpaired(host.id))
-            if wasActive { clearWave8VoiceAndCompanionState() }
+            if wasActive {
+                clearWave3TransientChatState()
+                clearWave8VoiceAndCompanionState()
+            }
             showToast(TownL10n.string("settings_toast_unpaired", language: languagePreference))
         } else {
             showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("settings_action_failed", language: languagePreference), isError: true)

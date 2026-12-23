@@ -3,9 +3,6 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-/// Scoped floating composer matching Scheme A Graphite Workbench & Android `RoomChatComposer.kt`:
-/// reply/quote bar, multi-attachment upload strip, inline `@Mention` & `/Skill` strips,
-/// multi-line auto-growing field, coral `#FF7262` voice button, Send button, and Stop button.
 public struct ChatComposerView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -109,11 +106,11 @@ public struct ChatComposerView: View {
                 inlineSkillStrip(query: slashQ, matches: matchedSkills)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 3) {
                 Button(action: onOpenAttach) {
                     TownIcon(.townPlus, size: 17, tint: colors.ink)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.muted))
+                        .background(Circle().fill(colors.hubDetail))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                 }
                 .buttonStyle(.plain)
@@ -131,28 +128,21 @@ public struct ChatComposerView: View {
                     axis: .vertical
                 )
                 .lineLimit(1 ... 5)
-                .font(TownTypography.body)
+                .font(.body)
                 .foregroundStyle(colors.ink)
-                .tint(colors.focus)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
-                .frame(minHeight: TownSpacing.touchTarget)
-                .background(
-                    RoundedRectangle(cornerRadius: TownRadius.composer, style: .continuous)
-                        .fill(colors.muted)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: TownRadius.composer, style: .continuous)
-                                .stroke(colors.borderHairline, lineWidth: 0.75)
-                        )
-                )
+                .tint(.blue)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("chat.draft")
 
                 primaryActionButton
             }
+            .padding(4)
+            .background(colors.hubPanel, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .padding(.horizontal, 12)
-            .padding(.top, 4)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
         }
-        .background(colors.canvasChat)
+        .background(colors.hubDetail)
     }
 
     private var primaryActionButton: some View {
@@ -170,18 +160,18 @@ public struct ChatComposerView: View {
                 .accessibilityLabel(TownL10n.string("ios_chat_stop_a11y", language: language))
             } else if canSend {
                 Button(action: onSend) {
-                    TownIcon(.townSendUp, size: 17, tint: colors.onPrimary)
+                    TownIcon(.townSendUp, size: 17, tint: .white)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.ink))
+                        .background(Circle().fill(.blue))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                 }
                 .buttonStyle(.plain)
+                .disabled(store.isEffectivelyOffline)
                 .accessibilityLabel(TownL10n.string("chat_send_a11y", language: language))
             } else {
                 Button(action: onStartVoice) {
-                    TownIcon(.townWaveform, size: 18, tint: Color(sRGBHex: 0x221513))
+                    TownIcon(.townWaveform, size: 18, tint: colors.ink)
                         .frame(width: 40, height: 40)
-                        .background(Circle().fill(colors.voiceAction))
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                 }
                 .buttonStyle(.plain)

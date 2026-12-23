@@ -69,6 +69,21 @@ targets:
     scheme:
       testTargets:
         - LingerXTests
+        - LingerXUITests
+
+  LingerXUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LingerXUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.oldwinter.lingerx.ios.ui-tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: LingerXApp
+    dependencies:
+      - target: LingerXApp
 
   LingerXWidgets:
     type: app-extension
