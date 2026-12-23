@@ -16,9 +16,11 @@ import {
   buildRecoveryModelCandidates,
   classifyModelRecoveryFailure,
   isLocalModelTarget,
+  MAX_TRIGGER_MESSAGE_AGE_MS,
   type ModelRecoveryReasonCategory,
   resolveLatestRecoverableFailedTurn,
   resolveLatestTerminalFailureKey,
+  resolveQueueBlockingRunState,
 } from "./model-recovery-classifier";
 
 const TENANT_ID = "tenant-1";
@@ -517,7 +519,7 @@ describe("resolveLatestRecoverableFailedTurn", () => {
     ).toBeNull();
   });
 
-  it("resolveLatestTerminalFailureKey catches all failure codes for queue fail-safe pause while ignoring cancels", () => {
+  it("resolveLatestTerminalFailureKey and resolveQueueBlockingRunState pause on interrupted, resumable, detail-less stopped, and late failures while ignoring user cancels", () => {
     expect(
       resolveLatestTerminalFailureKey({
         agentId: AGENT_ID,
@@ -525,19 +527,165 @@ describe("resolveLatestRecoverableFailedTurn", () => {
       }),
     ).toContain("execution_failed");
 
+    // P1-7: interrupted / resumable runs MUST pause the follow-up queue.
     expect(
-      resolveLatestTerminalFailureKey({
+      resolveQueueBlockingRunState({
         agentId: AGENT_ID,
-        runStatuses: [makeRun({ failure: { code: "interrupted" } })],
+        runStatuses: [
+          makeRun({
+            failure: { code: "interrupted" },
+            resume_available: true,
+          }),
+        ],
       }),
-    ).toBeNull();
+    ).toMatchObject({
+      kind: "failed_or_unconfirmed",
+      pauseReason: "reply_failed",
+    });
 
+    // P1-7: detail-less aborted/stopped run without replied MUST pause queue.
     expect(
-      resolveLatestTerminalFailureKey({
+      resolveQueueBlockingRunState({
+        agentId: AGENT_ID,
+        runStatuses: [
+          makeRun({
+            failure: undefined,
+            replied: false,
+            status: "aborted",
+            stop_reason: "error",
+          }),
+        ],
+      }),
+    ).toMatchObject({
+      kind: "failed_or_unconfirmed",
+      pauseReason: "reply_failed",
+    });
+
+    // User cancel is classified distinctly as user_canceled (not succeeded).
+    expect(
+      resolveQueueBlockingRunState({
         agentId: AGENT_ID,
         runStatuses: [makeRun({ failure: undefined, stop_reason: "canceled" })],
       }),
+    ).toMatchObject({ kind: "user_canceled" });
+
+    // Only completed + replied + no failure/resume_available is succeeded.
+    expect(
+      resolveQueueBlockingRunState({
+        agentId: AGENT_ID,
+        runStatuses: [
+          makeRun({
+            failure: undefined,
+            replied: true,
+            status: "completed",
+          }),
+        ],
+      }),
+    ).toMatchObject({ kind: "succeeded" });
+  });
+
+  it("ignores background runs, strips duplicate @Agent prefix on resend, and safely degrades to Switch-only when trigger attribution is uncertain (P1-4)", () => {
+    // Background run failure must NEVER trigger the foreground recovery strip.
+    expect(
+      resolveLatestRecoverableFailedTurn({
+        agentWorking: false,
+        currentActorId: HUMAN_ID,
+        directAgentRegistration: makeAgent(),
+        orderedMessages: [makeMessage()],
+        room: makeRoom(),
+        runStatuses: [
+          makeRun({
+            failure: { code: "rate_limited" },
+            visibility_kind: "background_routine",
+          }),
+        ],
+      }),
     ).toBeNull();
+
+    // A message sent even 2 seconds AFTER the failure supersedes it (never mis-attributed).
+    expect(
+      resolveLatestRecoverableFailedTurn({
+        agentWorking: false,
+        currentActorId: HUMAN_ID,
+        directAgentRegistration: makeAgent(),
+        orderedMessages: [
+          makeMessage({
+            created_at: "2026-12-23T12:00:12Z",
+            id: "msg-after-fail",
+            raw_message: "Brand new message sent 2s after fail",
+          }),
+        ],
+        room: makeRoom(),
+        runStatuses: [
+          makeRun({
+            created_at: "2026-12-23T12:00:05Z",
+            failure: { code: "rate_limited" },
+            finished_at: "2026-12-23T12:00:10Z",
+            updated_at: "2026-12-23T12:00:10Z",
+          }),
+        ],
+      }),
+    ).toBeNull();
+
+    // A stale message 1 day old must NOT be attached as resendablePromptText (degrades to Switch-only).
+    const staleDate = new Date(
+      Date.parse("2026-12-23T12:00:05Z") - MAX_TRIGGER_MESSAGE_AGE_MS - 60_000,
+    ).toISOString();
+    const staleTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          created_at: staleDate,
+          id: "msg-yesterday",
+          raw_message: "Yesterday prompt",
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [makeRun({ failure: { code: "rate_limited" } })],
+    });
+    expect(staleTurn).not.toBeNull();
+    expect(staleTurn?.resendablePromptText).toBeUndefined();
+
+    // Direct-room `@Sol hello` strips the leading peer mention to prevent `@Sol @Sol hello`.
+    const prefixedTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          raw_message: "@Sol hello world",
+          segments: [
+            {
+              content: "@Sol",
+              target: AGENT_ID,
+              target_type: "agent",
+              type: "reference",
+            },
+            { content: " hello world", type: "text" },
+          ],
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [makeRun({ failure: { code: "rate_limited" } })],
+    });
+    expect(prefixedTurn?.resendablePromptText).toBe("hello world");
+
+    const plainPrefixedTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          raw_message: "@Sol hello again",
+          segments: [{ content: "@Sol hello again", type: "text" }],
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [makeRun({ failure: { code: "rate_limited" } })],
+    });
+    expect(plainPrefixedTurn?.resendablePromptText).toBe("hello again");
   });
 });
 
@@ -683,17 +831,16 @@ describe("buildRecoveryModelCandidates", () => {
     expect(
       isLocalModelTarget("pi", "localmodels-library/qwen3-coder-30b"),
     ).toBe(true);
-    expect(isLocalModelTarget("pi", "localmodels-lib/qwen3-coder-30b")).toBe(
-      true,
-    );
     expect(
       isLocalModelTarget(
         "pi",
         "localmodels-lib-qwen3-coder-30b/Qwen3-Coder-30B",
       ),
     ).toBe(true);
-    expect(isLocalModelTarget("pi", "localmodels-llm/qwen3-14b")).toBe(true);
-    expect(isLocalModelTarget("pi", "omlx/qwen3-14b")).toBe(true);
+    expect(isLocalModelTarget("pi", "ollama/test", [])).toBe(false);
+    expect(isLocalModelTarget("pi", "ollama/qwen3", [{ id: "qwen3" }])).toBe(
+      true,
+    );
     expect(isLocalModelTarget("pi", "localmodels-byok/openai/gpt-5.4")).toBe(
       false,
     );
@@ -716,6 +863,96 @@ describe("buildRecoveryModelCandidates", () => {
       expect(candidate.isLocal).toBe(false);
       expect(candidate.requiresCloudDisclosure).toBe(true);
       expect(candidate.providerShortName.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("rejects empty catalogs, unverified ollama/test, stale library IDs, and offline computers with cached ready runtimes (P1-1)", () => {
+    const computerWithStaleAndOllama = makeComputer({
+      runtimes: [
+        {
+          models: [
+            { id: "ollama/test", label: "Ollama Test" },
+            { id: "localmodels-library/expired-model", label: "Expired Model" },
+          ],
+          status: "ready",
+          type: "pi",
+        },
+        {
+          models: [{ id: "gpt-5.4", is_default: true, label: "GPT-5.4" }],
+          status: "ready",
+          type: "codex",
+        },
+      ],
+    });
+
+    const emptyCatalogResult = buildRecoveryModelCandidates({
+      computers: [computerWithStaleAndOllama],
+      localModelsView: makeLocalModelsView({}),
+      registration: makeAgent(),
+      strictLocalOnly: true,
+      t: translate,
+    });
+    expect(emptyCatalogResult.candidates).toEqual([]);
+
+    const missingCatalogResult = buildRecoveryModelCandidates({
+      computers: [computerWithStaleAndOllama],
+      localModelsView: undefined,
+      registration: makeAgent(),
+      strictLocalOnly: true,
+      t: translate,
+    });
+    expect(missingCatalogResult.candidates).toEqual([]);
+
+    const offlineComputer = makeComputer({ status: "offline" });
+    const offlineResult = buildRecoveryModelCandidates({
+      computers: [offlineComputer],
+      localModelsView: makeLocalModelsView({
+        "gemma-3-27b": "loaded",
+        "qwen3-coder-30b": "idle",
+      }),
+      registration: makeAgent(),
+      strictLocalOnly: false,
+      t: translate,
+    });
+    expect(offlineResult.candidates).toEqual([]);
+  });
+
+  it("preserves frozen local origin disclosure and excludes original failed model after registration mutates on same turn (P1-3)", () => {
+    const mutatedToCloudRegistration = makeAgent({
+      runtime: {
+        model: "gpt-5.4",
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "codex",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    });
+    const result = buildRecoveryModelCandidates({
+      computers: [makeComputer()],
+      frozenOrigin: {
+        originIsLocal: true,
+        originModelId: "localmodels-library/qwen3-coder-30b",
+        originRuntimeType: "pi",
+      },
+      localModelsView: makeLocalModelsView({
+        "gemma-3-27b": "absent",
+        "qwen3-coder-30b": "loaded",
+      }),
+      registration: mutatedToCloudRegistration,
+      strictLocalOnly: false,
+      t: translate,
+    });
+
+    expect(result.originIsLocal).toBe(true);
+    expect(
+      result.candidates.some((c) => c.modelId.includes("qwen3-coder-30b")),
+    ).toBe(false);
+    const cloudChips = result.candidates.filter((c) => !c.isLocal);
+    expect(cloudChips.length).toBeGreaterThan(0);
+    for (const chip of cloudChips) {
+      expect(chip.requiresCloudDisclosure).toBe(true);
     }
   });
 });

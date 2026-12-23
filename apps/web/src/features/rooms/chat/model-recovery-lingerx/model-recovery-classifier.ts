@@ -2,20 +2,23 @@ import {
   findRuntimeModelMatch,
   managedPiModelSource,
   normalizeLocalPiModel,
+  resolveVerifiedLocalModelMatch,
   sameLocalPiModel,
+  type VerifiedLocalModelCandidate,
 } from "@linger/service-kit/local-pi-model";
 
 import {
   isExternalGatewayPiModel,
   isLocalLibraryPiModel,
-  stripExternalGatewayPiPrefix,
 } from "@/features/local-models/local-gateway-queries";
 import type {
   LocalModel,
   LocalModelsView,
 } from "@/features/local-models/local-models-queries";
 import { isRunWorking } from "@/features/teamhub/run-status";
+import { formatTeamHubMentionToken } from "@/features/teamhub/teamhub-message-content";
 import type {
+  TeamHubActorRef,
   TeamHubAgentReasoningEffort,
   TeamHubLocalRuntimeType,
   TeamHubMessage,
@@ -34,10 +37,12 @@ import {
 import { formatRuntimeModel } from "../../members/runtime-model-label";
 import { localPiBaseName } from "../../members/use-agent-model-selection";
 import {
-  type RuntimeExecutionFailure,
   runtimeStoppedEvent,
+  type RuntimeExecutionFailure,
 } from "../../runtime-status/runtime-presentation-events";
+import { presentDirectRoomMessage } from "../direct-room-message";
 import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
+import type { FrozenFailureOrigin } from "./model-recovery-turn-store";
 
 export type ModelRecoveryReasonCategory =
   | "rate_limited"
@@ -49,22 +54,27 @@ export type ModelRecoveryReasonCategory =
   | "local_engine_unavailable";
 
 export interface ClassifiedModelRecoveryFailure {
-  readonly code: RuntimeExecutionFailure["code"];
   readonly category: ModelRecoveryReasonCategory;
+  readonly code: RuntimeExecutionFailure["code"];
 }
 
 export interface RecoverableFailedTurn {
-  readonly failedRun: TeamHubRunStatus;
-  readonly failure: RuntimeExecutionFailure;
   readonly category: ModelRecoveryReasonCategory;
-  /** Stable identifier for this specific failure instance (used for dismissal). */
+  readonly code: RuntimeExecutionFailure["code"];
+  /** Stable per-turn identity (`id:run_id:created_at`) that survives retry/updated_at ticks. */
+  readonly failureTurnId: string;
+  /** Event-level failure key (`id:run_id:code:finished_at|updated_at`). */
   readonly failureKey: string;
-  /** Latest human conversation prompt text to resend on one-click recovery, if resendable. */
-  readonly resendablePromptText: string | null;
-  readonly resendableMessageId: string | null;
+  readonly runId: string;
+  readonly runStatusId: string;
+  readonly agentId: string;
+  /** Exact user prompt text (de-duplicated of direct-room `@Agent` prefix) when attribution is certain. */
+  readonly resendablePromptText?: string;
+  readonly resendableMessageId?: string;
 }
 
 export interface RecoveryModelCandidate {
+  /** Stable key for React list keys & selection state. */
   readonly key: string;
   readonly computerId: string;
   readonly workspaceGrantId: string;
@@ -81,15 +91,41 @@ export interface RecoveryModelCandidate {
   readonly localLoaded: boolean;
 }
 
+export type QueueBlockingRunState =
+  | { readonly kind: "none" }
+  | {
+      readonly kind: "working";
+      readonly revision: number;
+      readonly runId: string;
+      readonly runKey: string;
+    }
+  | {
+      readonly finishedAtMs: number;
+      readonly kind: "succeeded";
+      readonly revision: number;
+      readonly runId: string;
+      readonly runKey: string;
+    }
+  | {
+      readonly kind: "user_canceled";
+      readonly revision: number;
+      readonly runId: string;
+      readonly runKey: string;
+    }
+  | {
+      readonly kind: "failed_or_unconfirmed";
+      readonly pauseReason: "reply_failed";
+      readonly revision: number;
+      readonly runId: string;
+      readonly runKey: string;
+    };
+
 const MAX_RECOVERY_CHIPS = 3;
-const TURN_CLOCK_SKEW_TOLERANCE_MS = 5_000;
-const EXPLICIT_LOCAL_PREFIXES = [
-  "localmodels-lib/",
-  "localmodels-llm/",
-  "ollama/",
-  "lmstudio/",
-  "omlx/",
-] as const;
+/** Maximum chronological gap between a human prompt and the foreground run it triggered. */
+export const MAX_TRIGGER_MESSAGE_AGE_MS = 5 * 60 * 1_000;
+/** Tight 1s allowance for client/server clock skew on run start vs message timestamp. */
+const RUN_START_SKEW_MS = 1_000;
+const EXPLICIT_LOCAL_PREFIXES = ["ollama/", "lmstudio/"] as const;
 
 const PROVIDER_SHORT_NAME_BY_SLUG: Readonly<Record<string, string>> = {
   anthropic: "Anthropic",
@@ -132,6 +168,12 @@ const RUNTIME_PROVIDER_SHORT_NAME: Readonly<
   opencode: "OpenCode",
   pi: "Cloud",
 };
+
+interface VerifiedLocalEntry extends VerifiedLocalModelCandidate {
+  readonly model: LocalModel;
+  readonly piModel: string;
+  readonly state: "loaded" | "idle";
+}
 
 /**
  * Exhaustive structured classifier over all `AgentRuntimeExecutionFailure["code"]`
@@ -187,24 +229,157 @@ export function classifyModelRecoveryFailure(
 }
 
 /**
- * Returns whether an agent runtime + model selector is strictly a local
- * on-device model (never routes prompts to an external cloud endpoint).
+ * Returns whether a Run is a foreground Room conversation turn (excludes
+ * background callbacks, proactive checks, routines, and runs from other rooms).
+ */
+export function isForegroundRun(
+  run: Pick<TeamHubRunStatus, "room_id" | "visibility_kind">,
+  roomId?: string,
+): boolean {
+  if (roomId && run.room_id && run.room_id !== roomId) return false;
+  if (run.visibility_kind?.startsWith("background_")) return false;
+  return true;
+}
+
+/**
+ * Reports whether an agent's configured runtime + model selector represents an
+ * on-device local model (used for privacy/cloud-disclosure classification of a
+ * failing origin). Unmanaged prefixes (`ollama/`, `lmstudio/`) require a
+ * verified match in `localCatalog` (never blindly trusted against an empty
+ * catalog); managed local Pi library selectors remain conservatively recognized
+ * as local even when the local engine itself is down.
  */
 export function isLocalModelTarget(
   runtimeType: TeamHubLocalRuntimeType | undefined,
   modelId: string | null | undefined,
+  localCatalog: readonly VerifiedLocalModelCandidate[] = [],
+  actorId = "",
 ): boolean {
   if (runtimeType !== "pi") return false;
   const trimmed = (modelId ?? "").trim();
   if (!trimmed) return false;
   if (isExternalGatewayPiModel(trimmed)) return false;
-  if (
-    isLocalLibraryPiModel(trimmed) ||
-    managedPiModelSource(trimmed) === "local"
-  )
-    return true;
+
+  const verified = resolveVerifiedLocalModelMatch({
+    actorId,
+    localModels: localCatalog,
+    modelId: trimmed,
+    runtimeType,
+  });
+  if (verified.isLocal) return true;
+  return isLocalLibraryPiModel(trimmed);
+}
+
+function isLocalCandidateSelector(
+  runtimeType: TeamHubLocalRuntimeType,
+  modelId: string,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  const trimmed = modelId.trim();
+  if (!trimmed || isExternalGatewayPiModel(trimmed)) return false;
+  if (managedPiModelSource(trimmed) === "local") return true;
+  if (isLocalLibraryPiModel(trimmed)) return true;
   const lower = trimmed.toLowerCase();
   return EXPLICIT_LOCAL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+function extractReadyLocalEntries(
+  localModelsView: LocalModelsView | undefined,
+): readonly VerifiedLocalEntry[] {
+  if (!localModelsView?.available || !Array.isArray(localModelsView.models)) {
+    return [];
+  }
+  const entries: VerifiedLocalEntry[] = [];
+  for (const item of localModelsView.models) {
+    const lm = item?.model;
+    if (!lm?.id || !lm.pi_model) continue;
+    if (lm.state !== "loaded" && lm.state !== "idle") continue;
+    const usedByAgentIds = Array.isArray(item.used_by)
+      ? item.used_by
+          .map((ref) =>
+            typeof ref === "string"
+              ? ref
+              : typeof ref?.agent_id === "string"
+                ? ref.agent_id
+                : "",
+          )
+          .filter(Boolean)
+      : [];
+    entries.push({
+      id: lm.id,
+      model: lm,
+      name: lm.name,
+      piModel: lm.pi_model,
+      state: lm.state,
+      usedByAgentIds,
+    });
+  }
+  return entries;
+}
+
+function extractAllCatalogEntries(
+  localModelsView: LocalModelsView | undefined,
+): readonly VerifiedLocalModelCandidate[] {
+  if (!Array.isArray(localModelsView?.models)) return [];
+  const entries: VerifiedLocalModelCandidate[] = [];
+  for (const item of localModelsView.models) {
+    const lm = item?.model;
+    if (!lm?.id) continue;
+    const usedByAgentIds = Array.isArray(item.used_by)
+      ? item.used_by
+          .map((ref) =>
+            typeof ref === "string"
+              ? ref
+              : typeof ref?.agent_id === "string"
+                ? ref.agent_id
+                : "",
+          )
+          .filter(Boolean)
+      : [];
+    entries.push({
+      id: lm.id,
+      name: lm.name,
+      usedByAgentIds,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Strict verified local candidate lookup backed by `resolveVerifiedLocalModelMatch`.
+ * Requires a non-empty ready (`loaded` | `idle`) catalog entry; returns `undefined`
+ * on empty catalogs, unavailable views, stale/expired library IDs, or unverified
+ * `ollama/*` / `lmstudio/*` selectors.
+ */
+function matchVerifiedReadyLocal(
+  runtimeType: TeamHubLocalRuntimeType,
+  modelId: string,
+  registration: TeamHubTenantAgent,
+  readyEntries: readonly VerifiedLocalEntry[],
+): VerifiedLocalEntry | undefined {
+  if (runtimeType !== "pi" || readyEntries.length === 0) return undefined;
+  const trimmed = modelId.trim();
+  if (!trimmed || isExternalGatewayPiModel(trimmed)) return undefined;
+
+  const verified = resolveVerifiedLocalModelMatch({
+    actorId: registration.actor.id,
+    agentManagementId: registration.agent_management_id,
+    localModels: readyEntries,
+    modelId: trimmed,
+    runtimeType,
+  });
+  if (verified.isLocal && verified.matchedLocal) {
+    return verified.matchedLocal;
+  }
+
+  // Exact normalized pi_model match against verified ready library entries
+  // (e.g., `localmodels-library/<id>` matching an active entry's exact `pi_model`).
+  if (isLocalLibraryPiModel(trimmed)) {
+    return readyEntries.find((entry) =>
+      sameLocalPiModel(entry.piModel, trimmed),
+    );
+  }
+  return undefined;
 }
 
 function isUserCanceledRun(
@@ -213,53 +388,180 @@ function isUserCanceledRun(
 ): boolean {
   if (stoppedEvent?.outcome === "canceled") return true;
   const reason = run.stop_reason?.trim().toLowerCase();
-  if (
+  return (
     reason === "canceled" ||
     reason === "cancelled" ||
     reason === "aborted" ||
     reason === "user_canceled" ||
     reason === "user_cancelled"
-  ) {
-    return true;
+  );
+}
+
+function readTriggerMessageId(run: TeamHubRunStatus): string | undefined {
+  const candidate = (run as TeamHubRunStatus & { trigger_message_id?: unknown })
+    .trigger_message_id;
+  return typeof candidate === "string" && candidate.trim().length > 0
+    ? candidate.trim()
+    : undefined;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function stripLeadingDirectPeerMention(
+  text: string,
+  peer: TeamHubActorRef | undefined,
+): string {
+  const trimmed = text.trim();
+  if (!trimmed || !peer) return trimmed;
+  const tokens = new Set<string>([formatTeamHubMentionToken(peer)]);
+  if (peer.display_name?.trim()) {
+    tokens.add(`@${peer.display_name.trim()}`);
   }
-  return false;
+  const peerHandle = (peer as TeamHubActorRef & { handle?: string }).handle;
+  if (typeof peerHandle === "string" && peerHandle.trim()) {
+    const cleanHandle = peerHandle.trim();
+    tokens.add(cleanHandle.startsWith("@") ? cleanHandle : `@${cleanHandle}`);
+  }
+  for (const token of tokens) {
+    if (!token) continue;
+    const re = new RegExp(`^${escapeRegExp(token)}(?:\\s+|$)`, "iu");
+    if (re.test(trimmed)) {
+      const stripped = trimmed.replace(re, "").trim();
+      if (stripped.length > 0) return stripped;
+    }
+  }
+  return trimmed;
+}
+
+function extractResendablePromptText(
+  message: TeamHubMessage,
+  room: Pick<TeamHubRoom, "direct_peer" | "kind">,
+): string | undefined {
+  const presented =
+    room.kind === "direct"
+      ? presentDirectRoomMessage(message, room.direct_peer)
+      : message;
+  const baseText = presented.raw_message.trim();
+  if (!baseText) return undefined;
+  const cleaned =
+    room.kind === "direct"
+      ? stripLeadingDirectPeerMention(baseText, room.direct_peer)
+      : baseText;
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /**
- * Extracts any terminal failure attached to the latest Run (either directly on
- * the Run status or on its stopped runtime presentation event), returning a
- * stable key for failure-triggered queue pause. Covers ALL terminal failures
- * (including non-model execution failures), excluding manual cancellations and
- * already-replied runs.
+ * Decoupled fail-safe queue policy (independent of ModelRecoveryStrip):
+ * classifies the latest FOREGROUND run so the local follow-up queue NEVER
+ * advances past an unconfirmed, interrupted/resumable, detail-less failed, or
+ * late-failing run. Only explicitly confirmed succeeded runs (or explicit user
+ * Resume) release the queue.
+ */
+export function resolveQueueBlockingRunState(input: {
+  readonly agentId?: string;
+  readonly eventsByRunStatusId?: Readonly<
+    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+  >;
+  readonly roomId?: string;
+  readonly runStatuses: readonly TeamHubRunStatus[];
+}): QueueBlockingRunState {
+  const { agentId, eventsByRunStatusId, roomId, runStatuses } = input;
+  if (!Array.isArray(runStatuses) || runStatuses.length === 0) {
+    return { kind: "none" };
+  }
+  let latest: TeamHubRunStatus | undefined;
+  for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
+    const candidate = runStatuses[i];
+    if (!candidate) continue;
+    if (!isForegroundRun(candidate, roomId)) continue;
+    if (agentId && candidate.agent.id !== agentId) continue;
+    latest = candidate;
+    break;
+  }
+  if (!latest) return { kind: "none" };
+
+  const runKey = `${latest.id}:${latest.run_id}:${latest.revision}:${latest.status}:${latest.finished_at ?? latest.updated_at}`;
+  if (isRunWorking(latest)) {
+    return {
+      kind: "working",
+      revision: latest.revision,
+      runId: latest.run_id,
+      runKey,
+    };
+  }
+
+  const stopped = runtimeStoppedEvent(eventsByRunStatusId?.[latest.id]);
+  const failure = latest.failure ?? stopped?.failure;
+
+  // Any structured failure, interrupted/resumable run, failed outcome without
+  // details, or non-user-canceled run that stopped without replying MUST pause
+  // the queue immediately so follow-up prompts never chain-fire.
+  if (
+    failure ||
+    latest.resume_available ||
+    Boolean(latest.recovery_interrupted_cause) ||
+    stopped?.outcome === "failed"
+  ) {
+    return {
+      kind: "failed_or_unconfirmed",
+      pauseReason: "reply_failed",
+      revision: latest.revision,
+      runId: latest.run_id,
+      runKey: `${latest.id}:${latest.run_id}:${failure?.code ?? latest.recovery_interrupted_cause ?? stopped?.outcome ?? "failed"}:${latest.finished_at ?? latest.updated_at}`,
+    };
+  }
+
+  if (isUserCanceledRun(latest, stopped)) {
+    return {
+      kind: "user_canceled",
+      revision: latest.revision,
+      runId: latest.run_id,
+      runKey,
+    };
+  }
+
+  if (!latest.replied) {
+    return {
+      kind: "failed_or_unconfirmed",
+      pauseReason: "reply_failed",
+      revision: latest.revision,
+      runId: latest.run_id,
+      runKey: `${latest.id}:${latest.run_id}:unconfirmed:${latest.finished_at ?? latest.updated_at}`,
+    };
+  }
+
+  const finishedAtMs = Date.parse(latest.finished_at ?? latest.updated_at);
+  return {
+    finishedAtMs: Number.isFinite(finishedAtMs) ? finishedAtMs : 0,
+    kind: "succeeded",
+    revision: latest.revision,
+    runId: latest.run_id,
+    runKey,
+  };
+}
+
+/**
+ * Legacy helper kept for convenience: returns a stable blocking failure key for
+ * queue fail-safe pause, covering ALL non-succeeded foreground terminal states
+ * (including interrupted/resumable and detail-less stopped/failed runs).
  */
 export function resolveLatestTerminalFailureKey(input: {
   readonly agentId?: string;
   readonly eventsByRunStatusId?: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
+  readonly roomId?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
 }): string | null {
-  const { agentId, eventsByRunStatusId, runStatuses } = input;
-  if (!Array.isArray(runStatuses) || runStatuses.length === 0) return null;
-  let latest: TeamHubRunStatus | undefined;
-  for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
-    const candidate = runStatuses[i];
-    if (!candidate) continue;
-    if (agentId && candidate.agent.id !== agentId) continue;
-    latest = candidate;
-    break;
-  }
-  if (!latest || isRunWorking(latest) || latest.replied) return null;
-  const stopped = runtimeStoppedEvent(eventsByRunStatusId?.[latest.id]);
-  if (isUserCanceledRun(latest, stopped)) return null;
-  const failure = latest.failure ?? stopped?.failure;
-  if (!failure || failure.code === "interrupted") return null;
-  return `${latest.id}:${latest.run_id}:${failure.code}:${latest.finished_at ?? latest.updated_at}`;
+  const state = resolveQueueBlockingRunState(input);
+  return state.kind === "failed_or_unconfirmed" ? state.runKey : null;
 }
 
 /**
  * Determines whether the room is currently showing a recoverable latest-turn
- * model/channel failure for an agent the current user has permission to switch.
+ * foreground model/channel failure for an agent the current user owns.
  */
 export function resolveLatestRecoverableFailedTurn(input: {
   readonly agentWorking: boolean;
@@ -280,7 +582,7 @@ export function resolveLatestRecoverableFailedTurn(input: {
     | "direct_peer_archived"
     | "kind"
     | "participation"
-  >;
+  > & { readonly id?: string };
   readonly runStatuses: readonly TeamHubRunStatus[];
 }): RecoverableFailedTurn | null {
   const {
@@ -296,8 +598,6 @@ export function resolveLatestRecoverableFailedTurn(input: {
     runStatuses,
   } = input;
 
-  // Hard room & permission guards: never show on archived, read-only, left,
-  // channel, deleted-peer, active-working, or non-switchable agent chats.
   if (
     agentWorking ||
     room.participation === "left" ||
@@ -322,7 +622,9 @@ export function resolveLatestRecoverableFailedTurn(input: {
   let latestRun: TeamHubRunStatus | undefined;
   for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
     const candidate = runStatuses[i];
-    if (candidate && candidate.agent.id === targetAgentId) {
+    if (!candidate) continue;
+    if (!isForegroundRun(candidate, room.id)) continue;
+    if (candidate.agent.id === targetAgentId) {
       latestRun = candidate;
       break;
     }
@@ -347,139 +649,168 @@ export function resolveLatestRecoverableFailedTurn(input: {
     return null;
   }
 
-  // Ensure the latest turn has not already been superseded by a newer agent
-  // reply or a newer human prompt sent after this failed run finished.
-  const runUpdatedMs = Date.parse(
-    latestRun.finished_at ?? latestRun.updated_at,
-  );
+  const runAnchorMs = Date.parse(latestRun.finished_at ?? latestRun.updated_at);
   const runCreatedMs = Date.parse(latestRun.created_at);
-  let latestHumanPrompt: TeamHubMessage | undefined;
 
+  // Strict zero-slack supersession check: ANY conversation message (human or
+  // agent) strictly newer than this failed run supersedes it immediately.
   for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
     const msg = orderedMessages[i];
     if (!msg || msg.message_kind !== "conversation" || msg.card) continue;
     const msgMs = Date.parse(msg.created_at);
-    if (msg.author.id === targetAgentId) {
-      if (
-        Number.isFinite(msgMs) &&
-        Number.isFinite(runUpdatedMs) &&
-        msgMs > runUpdatedMs + TURN_CLOCK_SKEW_TOLERANCE_MS
-      ) {
-        return null;
-      }
-      // Reached an earlier agent reply before any human prompt for this failed turn.
-      if (!latestHumanPrompt) break;
+    if (
+      Number.isFinite(msgMs) &&
+      Number.isFinite(runAnchorMs) &&
+      msgMs > runAnchorMs
+    ) {
+      return null;
     }
-    if (msg.author.id === currentActorId && !latestHumanPrompt) {
-      // If a newer human message was sent well after the failed run finished,
-      // wait for its own run rather than surfacing an older turn's failure.
-      if (
-        Number.isFinite(msgMs) &&
-        Number.isFinite(runUpdatedMs) &&
-        msgMs > runUpdatedMs + TURN_CLOCK_SKEW_TOLERANCE_MS
-      ) {
-        return null;
+    break;
+  }
+
+  // Exact foreground prompt attribution: prefer explicit trigger_message_id,
+  // otherwise match ONLY the immediately preceding human prompt within a tight
+  // trigger window and with zero intervening agent replies. When attribution is
+  // uncertain, leave resendablePromptText undefined (safe Switch-only degrade).
+  let triggeringHumanPrompt: TeamHubMessage | undefined;
+  const explicitTriggerId = readTriggerMessageId(latestRun);
+  if (explicitTriggerId) {
+    const found = orderedMessages.find(
+      (msg) =>
+        msg.id === explicitTriggerId &&
+        msg.message_kind === "conversation" &&
+        !msg.card &&
+        msg.author.id === currentActorId,
+    );
+    if (found) {
+      triggeringHumanPrompt = found;
+    }
+  } else {
+    for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
+      const msg = orderedMessages[i];
+      if (!msg || msg.message_kind !== "conversation" || msg.card) continue;
+      if (msg.author.id === targetAgentId) {
+        // An agent reply sits after the previous human prompt — cannot attribute.
+        break;
       }
-      if (
-        !Number.isFinite(msgMs) ||
-        !Number.isFinite(runCreatedMs) ||
-        runCreatedMs >= msgMs - TURN_CLOCK_SKEW_TOLERANCE_MS ||
-        runUpdatedMs >= msgMs - TURN_CLOCK_SKEW_TOLERANCE_MS
-      ) {
-        latestHumanPrompt = msg;
+      if (msg.author.id === currentActorId) {
+        const msgMs = Date.parse(msg.created_at);
+        if (
+          Number.isFinite(msgMs) &&
+          Number.isFinite(runCreatedMs) &&
+          msgMs <= runCreatedMs + RUN_START_SKEW_MS &&
+          runCreatedMs - msgMs <= MAX_TRIGGER_MESSAGE_AGE_MS
+        ) {
+          triggeringHumanPrompt = msg;
+        }
+        break;
       }
-      break;
     }
   }
 
+  const failureTurnId = `${latestRun.id}:${latestRun.run_id}:${latestRun.created_at}`;
   const failureKey = `${latestRun.id}:${latestRun.run_id}:${classified.code}:${latestRun.finished_at ?? latestRun.updated_at}`;
   if (dismissedFailureKey && dismissedFailureKey === failureKey) {
     return null;
   }
 
-  const trimmedPrompt =
-    typeof latestHumanPrompt?.raw_message === "string"
-      ? latestHumanPrompt.raw_message.trim()
-      : "";
-  const hasAttachments =
-    Array.isArray(latestHumanPrompt?.attachments) &&
-    latestHumanPrompt.attachments.length > 0;
-  const resendablePromptText =
-    trimmedPrompt.length > 0 && !hasAttachments ? trimmedPrompt : null;
+  const resendablePromptText = triggeringHumanPrompt
+    ? extractResendablePromptText(triggeringHumanPrompt, room)
+    : undefined;
 
   return {
+    agentId: targetAgentId,
     category: classified.category,
-    failedRun: latestRun,
-    failure,
+    code: classified.code,
     failureKey,
-    resendableMessageId: resendablePromptText
-      ? (latestHumanPrompt?.id ?? null)
-      : null,
-    resendablePromptText,
+    failureTurnId,
+    ...(resendablePromptText
+      ? {
+          resendableMessageId: triggeringHumanPrompt?.id,
+          resendablePromptText,
+        }
+      : {}),
+    runId: latestRun.run_id,
+    runStatusId: latestRun.id,
   };
 }
 
+/**
+ * Resolves a concise, user-friendly provider name for a non-local model chip.
+ */
 export function resolveProviderShortName(
   runtimeType: TeamHubLocalRuntimeType,
   modelId: string,
   t: Translate,
 ): string {
-  if (runtimeType !== "pi") {
-    return RUNTIME_PROVIDER_SHORT_NAME[runtimeType];
-  }
   const trimmed = modelId.trim();
-  if (isExternalGatewayPiModel(trimmed)) {
-    const inner = stripExternalGatewayPiPrefix(trimmed);
-    const slash = inner.indexOf("/");
-    if (slash > 0) {
-      const slug = inner.slice(0, slash).toLowerCase();
-      if (Object.hasOwn(PROVIDER_SHORT_NAME_BY_SLUG, slug)) {
-        return PROVIDER_SHORT_NAME_BY_SLUG[slug]!;
+  if (runtimeType === "pi") {
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("localmodels-byok/")) {
+      const rest = trimmed.slice("localmodels-byok/".length);
+      const firstSegment = rest.split("/")[0]?.toLowerCase() ?? "";
+      if (firstSegment && PROVIDER_SHORT_NAME_BY_SLUG[firstSegment]) {
+        return PROVIDER_SHORT_NAME_BY_SLUG[firstSegment];
       }
+      return t(m.providerShortLocalByok);
     }
-    return t(m.providerShortMagpie);
-  }
-  const withoutByok = trimmed.replace(/^localmodels-byok\//i, "");
-  const slash = withoutByok.indexOf("/");
-  if (slash > 0) {
-    const slug = withoutByok.slice(0, slash).toLowerCase();
-    if (Object.hasOwn(PROVIDER_SHORT_NAME_BY_SLUG, slug)) {
-      return PROVIDER_SHORT_NAME_BY_SLUG[slug]!;
+    if (lower.startsWith("magpie/")) {
+      return t(m.providerShortMagpie);
     }
-    return slug.charAt(0).toUpperCase() + slug.slice(1);
+    const slashIdx = trimmed.indexOf("/");
+    if (slashIdx > 0) {
+      const slug = trimmed.slice(0, slashIdx).toLowerCase();
+      if (PROVIDER_SHORT_NAME_BY_SLUG[slug]) {
+        return PROVIDER_SHORT_NAME_BY_SLUG[slug];
+      }
+      return trimmed.slice(0, slashIdx);
+    }
+    return t(m.providerShortLocalByok);
   }
-  return t(m.providerShortLocalByok);
-}
-
-function isSameConfiguredModel(
-  runtime: LocalComputer["runtimes"][number],
-  candidateModelId: string,
-  currentRuntimeType: TeamHubLocalRuntimeType | undefined,
-  currentModelId: string,
-): boolean {
-  if (runtime.type !== currentRuntimeType) return false;
-  if (candidateModelId === currentModelId) return true;
-  if (
-    runtime.type === "pi" &&
-    sameLocalPiModel(candidateModelId, currentModelId)
-  ) {
-    return true;
-  }
-  const matchedCurrent = findRuntimeModelMatch(
-    runtime.models,
-    runtime.type,
-    currentModelId,
-  );
-  return matchedCurrent?.id === candidateModelId;
+  return RUNTIME_PROVIDER_SHORT_NAME[runtimeType] ?? runtimeType;
 }
 
 function isRuntimeHealthyForRecovery(
   runtime: LocalComputer["runtimes"][number],
 ): boolean {
   if (runtime.status !== "ready") return false;
-  if (runtime.health?.overall_state === "failed") return false;
-  if (runtime.health?.model?.state === "failed") return false;
+  const health = runtime.health;
+  if (!health) return true;
+  if (
+    health.overall_state === "failed" ||
+    health.execution?.state === "failed" ||
+    health.communication?.state === "failed" ||
+    health.model?.state === "failed"
+  ) {
+    return false;
+  }
   return true;
+}
+
+function isSameConfiguredModel(
+  runtime: LocalComputer["runtimes"][number],
+  candidateModelId: string,
+  currentRuntimeType: TeamHubLocalRuntimeType | undefined,
+  currentModelId: string | null | undefined,
+): boolean {
+  if (!currentRuntimeType || runtime.type !== currentRuntimeType) return false;
+  const currentTrimmed = (currentModelId ?? "").trim();
+  const candidateTrimmed = candidateModelId.trim();
+  if (!currentTrimmed || !candidateTrimmed) return false;
+  if (currentTrimmed === candidateTrimmed) return true;
+  if (
+    runtime.type === "pi" &&
+    sameLocalPiModel(currentTrimmed, candidateTrimmed)
+  ) {
+    return true;
+  }
+  const matchedCurrent = findRuntimeModelMatch(
+    runtime.models,
+    runtime.type,
+    currentTrimmed,
+  );
+  if (matchedCurrent && matchedCurrent.id === candidateTrimmed) return true;
+  return false;
 }
 
 interface CandidateDraft {
@@ -489,31 +820,35 @@ interface CandidateDraft {
 }
 
 /**
- * Builds up to 3 ranked alternative model chips purely from already-loaded
- * local computer & local models caches (zero extra network requests or polling).
+ * Ranks up to 3 backup model candidates purely from already-loaded computer
+ * and local-model caches (0 extra polling).
  *
- * Ranking rules:
- * 1. Ready on-device local models first (`loaded` before `idle`).
- * 2. Configured & healthy cloud models next (cross-runtime providers first,
- *    diverse across runtimes), STRICTLY OMITTED when `strictLocalOnly` is true.
- * 3. When the failing model was local (`originIsLocal`), every cloud candidate
- *    carries `requiresCloudDisclosure: true` so the UI labels it explicitly
- *    ("Cloud · <Provider>") and never switches silently.
+ * Hard invariants:
+ * - Target computer MUST be online (`status === "online"`) and not upgrade-locked.
+ * - Local candidates on BOTH paths (runtime catalog + library fallback) require
+ *   strict verified `loaded`/`idle` match via `resolveVerifiedLocalModelMatch`
+ *   (empty catalog, stale/expired library IDs, and unverified prefixes yield 0).
+ * - When `strictLocalOnly` (Air-Gap or offline) is true, 0 cloud models are returned.
+ * - When `frozenOrigin` is supplied, its `originIsLocal` disclosure and original
+ *   failed model exclusion remain pinned for the entire failure turn.
  */
 export function buildRecoveryModelCandidates(input: {
   readonly computers: readonly LocalComputer[] | undefined;
-  readonly localModelsView?: LocalModelsView;
+  readonly frozenOrigin?: FrozenFailureOrigin;
+  readonly localModelsView: LocalModelsView | undefined;
   readonly maxCandidates?: number;
   readonly registration: TeamHubTenantAgent;
   readonly strictLocalOnly: boolean;
   readonly t: Translate;
 }): {
   readonly candidates: readonly RecoveryModelCandidate[];
+  readonly computedOrigin: FrozenFailureOrigin;
   readonly originIsLocal: boolean;
   readonly totalAvailableAlternatives: number;
 } {
   const {
     computers,
+    frozenOrigin,
     localModelsView,
     maxCandidates = MAX_RECOVERY_CHIPS,
     registration,
@@ -522,16 +857,15 @@ export function buildRecoveryModelCandidates(input: {
   } = input;
 
   const placement = registration.runtime?.placement;
-  const computerId =
-    placement?.type === "local" ? placement.computer_id : undefined;
   const currentRuntimeType =
     placement?.type === "local" ? placement.runtime_type : undefined;
-  const currentModelId = registration.runtime?.model ?? "";
+  const currentComputerId =
+    placement?.type === "local" ? placement.computer_id : undefined;
+  const currentModelId = registration.runtime?.model;
 
-  const computer: LocalComputer | undefined = Array.isArray(computers)
-    ? computers.find((item: LocalComputer) => item.computer_id === computerId)
+  const computer = currentComputerId
+    ? computers?.find((item) => item.computer_id === currentComputerId)
     : undefined;
-
   const computerRuntimes: readonly LocalComputer["runtimes"][number][] =
     Array.isArray(computer?.runtimes) ? computer.runtimes : [];
   const currentRuntime = computerRuntimes.find(
@@ -545,14 +879,28 @@ export function buildRecoveryModelCandidates(input: {
           currentModelId,
         )?.id ?? currentModelId)
       : currentModelId;
-  const originIsLocal = isLocalModelTarget(
+
+  const allCatalogEntries = extractAllCatalogEntries(localModelsView);
+  const computedOriginIsLocal = isLocalModelTarget(
     currentRuntimeType,
     resolvedCurrentModel,
+    allCatalogEntries,
+    registration.actor.id,
   );
+  const computedOrigin: FrozenFailureOrigin = {
+    originIsLocal: computedOriginIsLocal,
+    originModelId: resolvedCurrentModel,
+    originRuntimeType: currentRuntimeType,
+  };
+  const effectiveOrigin = frozenOrigin ?? computedOrigin;
+  const originIsLocal = effectiveOrigin.originIsLocal;
 
-  if (!computer || computer.upgrade_required) {
+  // Hard online-computer gate: never recommend stale cached runtimes from an
+  // offline or upgrade-blocked Computer.
+  if (!computer || computer.status !== "online" || computer.upgrade_required) {
     return {
       candidates: [],
+      computedOrigin,
       originIsLocal,
       totalAvailableAlternatives: 0,
     };
@@ -571,74 +919,90 @@ export function buildRecoveryModelCandidates(input: {
   if (!grant) {
     return {
       candidates: [],
+      computedOrigin,
       originIsLocal,
       totalAvailableAlternatives: 0,
     };
   }
 
-  const localLibraryByNormalizedPi = new Map<string, LocalModel>();
-  if (localModelsView?.available && Array.isArray(localModelsView.models)) {
-    for (const entry of localModelsView.models) {
-      const piModel = entry?.model?.pi_model;
-      if (!piModel) continue;
-      const normalized = normalizeLocalPiModel(piModel);
-      if (normalized) {
-        localLibraryByNormalizedPi.set(normalized, entry.model);
-      }
-    }
-  }
-
+  const readyLocalEntries = extractReadyLocalEntries(localModelsView);
   const localDrafts: CandidateDraft[] = [];
   const cloudDrafts: CandidateDraft[] = [];
   const seenKeys = new Set<string>();
 
-  const runtimes = computerRuntimes;
-  for (const runtime of runtimes) {
+  const isExcludedModel = (
+    runtime: LocalComputer["runtimes"][number],
+    candidateModelId: string,
+  ): boolean =>
+    isSameConfiguredModel(
+      runtime,
+      candidateModelId,
+      currentRuntimeType,
+      currentModelId,
+    ) ||
+    isSameConfiguredModel(
+      runtime,
+      candidateModelId,
+      effectiveOrigin.originRuntimeType,
+      effectiveOrigin.originModelId,
+    );
+
+  // Path 1: Online computer's healthy runtimes & catalog models.
+  for (const runtime of computerRuntimes) {
     if (!isRuntimeHealthyForRecovery(runtime)) continue;
     const models = Array.isArray(runtime.models) ? runtime.models : [];
 
     for (const model of models) {
       if (!model?.id) continue;
-      if (
-        isSameConfiguredModel(
-          runtime,
+      if (isExcludedModel(runtime, model.id)) continue;
+
+      const claimsLocal = isLocalCandidateSelector(runtime.type, model.id);
+      if (claimsLocal) {
+        // Strict verified ready local match: reject empty/missing catalog,
+        // unverified ollama/lmstudio prefixes, and stale/expired library IDs.
+        const verifiedLocal = matchVerifiedReadyLocal(
+          runtime.type,
           model.id,
-          currentRuntimeType,
-          currentModelId,
-        )
-      ) {
+          registration,
+          readyLocalEntries,
+        );
+        if (!verifiedLocal) continue;
+
+        const dedupeKey = `pi:${normalizeLocalPiModel(verifiedLocal.piModel) ?? verifiedLocal.piModel}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        const reasoningEffort = resolveReasoningEffort(
+          model,
+          runtime.type === currentRuntimeType
+            ? registration.runtime.reasoning_effort
+            : undefined,
+        );
+
+        localDrafts.push({
+          candidate: {
+            computerId: computer.computer_id,
+            isLocal: true,
+            key: dedupeKey,
+            label: localPiBaseName(verifiedLocal.model),
+            localLoaded: verifiedLocal.state === "loaded",
+            modelId: model.id,
+            providerShortName: t(m.localBadge),
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+            requiresCloudDisclosure: false,
+            runtimeType: "pi",
+            workspaceGrantId: grant.grant_id,
+          },
+          isDefault: Boolean(model.is_default),
+          sameRuntimeAsFailed:
+            runtime.type === effectiveOrigin.originRuntimeType,
+        });
         continue;
       }
 
-      const isLocal = isLocalModelTarget(runtime.type, model.id);
-      if (strictLocalOnly && !isLocal) continue;
+      if (strictLocalOnly) continue;
 
-      let localLoaded = false;
-      let displayLabel = formatRuntimeModel(model, t).name;
-
-      if (isLocal) {
-        const normalized = normalizeLocalPiModel(model.id);
-        const libraryModel = normalized
-          ? localLibraryByNormalizedPi.get(normalized)
-          : undefined;
-        if (localModelsView) {
-          if (!localModelsView.available) continue;
-          if (libraryModel) {
-            if (
-              libraryModel.state !== "loaded" &&
-              libraryModel.state !== "idle"
-            ) {
-              continue;
-            }
-            localLoaded = libraryModel.state === "loaded";
-            displayLabel = localPiBaseName(libraryModel);
-          }
-        }
-      }
-
-      const dedupeKey = isLocal
-        ? `pi:${normalizeLocalPiModel(model.id) ?? model.id}`
-        : `${runtime.type}:${model.id}`;
+      const dedupeKey = `${runtime.type}:${model.id}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
@@ -649,60 +1013,47 @@ export function buildRecoveryModelCandidates(input: {
           : undefined,
       );
 
-      const candidate: RecoveryModelCandidate = {
-        computerId: computer.computer_id,
-        isLocal,
-        key: dedupeKey,
-        label: displayLabel,
-        localLoaded,
-        modelId: model.id,
-        providerShortName: isLocal
-          ? t(m.localBadge)
-          : resolveProviderShortName(runtime.type, model.id, t),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        requiresCloudDisclosure: originIsLocal && !isLocal,
-        runtimeType: runtime.type,
-        workspaceGrantId: grant.grant_id,
-      };
-
-      const draft: CandidateDraft = {
-        candidate,
+      cloudDrafts.push({
+        candidate: {
+          computerId: computer.computer_id,
+          isLocal: false,
+          key: dedupeKey,
+          label: formatRuntimeModel(model, t).name,
+          localLoaded: false,
+          modelId: model.id,
+          providerShortName: resolveProviderShortName(
+            runtime.type,
+            model.id,
+            t,
+          ),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          requiresCloudDisclosure: originIsLocal,
+          runtimeType: runtime.type,
+          workspaceGrantId: grant.grant_id,
+        },
         isDefault: Boolean(model.is_default),
-        sameRuntimeAsFailed: runtime.type === currentRuntimeType,
-      };
-      if (isLocal) {
-        localDrafts.push(draft);
-      } else {
-        cloudDrafts.push(draft);
-      }
+        sameRuntimeAsFailed: runtime.type === effectiveOrigin.originRuntimeType,
+      });
     }
   }
 
-  // Also include ready local library models if the Pi runtime is ready even
-  // when its catalog list has not yet reflected the newly downloaded model.
-  const readyPiRuntime = runtimes.find(
+  // Path 2: Verified ready local library fallback when the online Computer's
+  // healthy Pi runtime hasn't yet refreshed its catalog list after a download.
+  const readyPiRuntime = computerRuntimes.find(
     (runtime) => runtime.type === "pi" && isRuntimeHealthyForRecovery(runtime),
   );
-  if (
-    readyPiRuntime &&
-    localModelsView?.available &&
-    Array.isArray(localModelsView.models)
-  ) {
-    for (const entry of localModelsView.models) {
-      const lm = entry?.model;
-      if (!lm?.pi_model) continue;
-      if (lm.state !== "loaded" && lm.state !== "idle") continue;
-      if (
-        isSameConfiguredModel(
-          readyPiRuntime,
-          lm.pi_model,
-          currentRuntimeType,
-          currentModelId,
-        )
-      ) {
-        continue;
-      }
-      const normalized = normalizeLocalPiModel(lm.pi_model) ?? lm.pi_model;
+  if (readyPiRuntime && readyLocalEntries.length > 0) {
+    for (const entry of readyLocalEntries) {
+      if (isExcludedModel(readyPiRuntime, entry.piModel)) continue;
+      const verified = matchVerifiedReadyLocal(
+        "pi",
+        entry.piModel,
+        registration,
+        readyLocalEntries,
+      );
+      if (!verified) continue;
+      const normalized =
+        normalizeLocalPiModel(verified.piModel) ?? verified.piModel;
       const dedupeKey = `pi:${normalized}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
@@ -712,16 +1063,16 @@ export function buildRecoveryModelCandidates(input: {
           computerId: computer.computer_id,
           isLocal: true,
           key: dedupeKey,
-          label: localPiBaseName(lm),
-          localLoaded: lm.state === "loaded",
-          modelId: lm.pi_model,
+          label: localPiBaseName(verified.model),
+          localLoaded: verified.state === "loaded",
+          modelId: verified.piModel,
           providerShortName: t(m.localBadge),
           requiresCloudDisclosure: false,
           runtimeType: "pi",
           workspaceGrantId: grant.grant_id,
         },
         isDefault: false,
-        sameRuntimeAsFailed: currentRuntimeType === "pi",
+        sameRuntimeAsFailed: effectiveOrigin.originRuntimeType === "pi",
       });
     }
   }
@@ -743,8 +1094,6 @@ export function buildRecoveryModelCandidates(input: {
       a.candidate.label.localeCompare(b.candidate.label),
   );
 
-  // Pick diverse providers among cloud candidates first (1 per runtime/provider
-  // pass) so 2-3 chips cover distinct fallbacks rather than duplicating one vendor.
   const selected: RecoveryModelCandidate[] = [];
   for (const draft of localDrafts) {
     if (selected.length >= maxCandidates) break;
@@ -772,6 +1121,7 @@ export function buildRecoveryModelCandidates(input: {
 
   return {
     candidates: selected,
+    computedOrigin,
     originIsLocal,
     totalAvailableAlternatives:
       localDrafts.length + (strictLocalOnly ? 0 : cloudDrafts.length),

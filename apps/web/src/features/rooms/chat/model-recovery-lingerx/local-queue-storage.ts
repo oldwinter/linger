@@ -6,6 +6,8 @@ import type {
 } from "@/features/teamhub/teamhub-message-content";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
+import { clearAllModelRecoveryTurnState } from "./model-recovery-turn-store";
+
 export const LOCAL_QUEUE_STORAGE_PREFIX = "linger.local-queued-prompts.v1:";
 export const LOCAL_QUEUE_OWNER_KEY = "linger.local-queued-prompts-owner.v1";
 export const LOCAL_QUEUE_SCHEMA_VERSION = 1;
@@ -23,7 +25,14 @@ export interface LocalQueueScope {
 export type LocalQueuePauseReason =
   | "reply_failed"
   | "restored_after_reload"
-  | "send_failed";
+  | "send_failed"
+  | "high_risk_blocked";
+
+export type LocalQueueWriteErrorReason =
+  | "empty"
+  | "invalid_scope"
+  | "limit_exceeded"
+  | "storage_error";
 
 export interface LocalQueuedPromptItem {
   readonly id: string;
@@ -51,15 +60,51 @@ export interface LocalQueueSnapshot {
   readonly pauseReason: LocalQueuePauseReason | null;
 }
 
+export interface TrackedDispatchedTurn {
+  readonly baselineRunId: string | null;
+  readonly baselineRunRevision: number;
+  readonly committedMessageId: string | null;
+  readonly dispatchedAtMs: number;
+  readonly observedWorking: boolean;
+}
+
+/**
+ * Per-scope runtime gating state kept outside the React tree so route switches
+ * and remounts preserve unsaved inline edits, in-flight dispatch tracking, and
+ * re-confirmation pause invariants. Cleared on logout and account/tenant switch.
+ */
+export interface LocalQueueRuntimeState {
+  readonly acknowledgedRunKey: string | null;
+  readonly editingDraft: string;
+  readonly editingItemId: string | null;
+  readonly inFlightItemId: string | null;
+  readonly inFlightTrackingKey: string | null;
+  readonly trackedDispatchedTurn: TrackedDispatchedTurn | null;
+}
+
 const EMPTY_SNAPSHOT: LocalQueueSnapshot = Object.freeze({
   items: [],
   pauseReason: null,
 });
 
+const EMPTY_RUNTIME_STATE: LocalQueueRuntimeState = Object.freeze({
+  acknowledgedRunKey: null,
+  editingDraft: "",
+  editingItemId: null,
+  inFlightItemId: null,
+  inFlightTrackingKey: null,
+  trackedDispatchedTurn: null,
+});
+
 type LocalQueueListener = () => void;
 const listenersByKey = new Map<string, Set<LocalQueueListener>>();
 const memorySnapshots = new Map<string, LocalQueueSnapshot>();
+const runtimeStateByKey = new Map<string, LocalQueueRuntimeState>();
 const hydratedKeys = new Set<string>();
+let activeMemoryOwner: {
+  readonly accountId: string;
+  readonly tenantId: string;
+} | null = null;
 
 function resolveStorage(): Storage | undefined {
   try {
@@ -69,10 +114,20 @@ function resolveStorage(): Storage | undefined {
   }
 }
 
+export function isValidLocalQueueScope(scope: LocalQueueScope): boolean {
+  return Boolean(
+    scope.accountId.trim() && scope.tenantId.trim() && scope.roomId.trim(),
+  );
+}
+
 export function normalizeSideChatId(sideChatId?: string | null): string | null {
   if (typeof sideChatId !== "string") return null;
   const trimmed = sideChatId.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+export function normalizeQueuedBody(body: string): string {
+  return body.trim();
 }
 
 export function localQueueStorageKey(scope: LocalQueueScope): string {
@@ -88,16 +143,16 @@ export function localQueueStorageKey(scope: LocalQueueScope): string {
 }
 
 function notifyKey(key: string): void {
-  const set = listenersByKey.get(key);
-  if (!set) return;
-  for (const listener of set) {
+  const listeners = listenersByKey.get(key);
+  if (!listeners) return;
+  for (const listener of listeners) {
     listener();
   }
 }
 
 function notifyAllKeys(): void {
-  for (const set of listenersByKey.values()) {
-    for (const listener of set) {
+  for (const listeners of listenersByKey.values()) {
+    for (const listener of listeners) {
       listener();
     }
   }
@@ -121,8 +176,7 @@ function isDocumentRef(
     isRecord(value) &&
     typeof value.documentId === "string" &&
     value.documentId.length > 0 &&
-    typeof value.token === "string" &&
-    value.token.length > 0
+    typeof value.token === "string"
   );
 }
 
@@ -157,7 +211,8 @@ function parsePauseReason(value: unknown): LocalQueuePauseReason | null {
   if (
     value === "reply_failed" ||
     value === "restored_after_reload" ||
-    value === "send_failed"
+    value === "send_failed" ||
+    value === "high_risk_blocked"
   ) {
     return value;
   }
@@ -174,10 +229,10 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
     return null;
   }
   if (typeof value.body !== "string") return null;
-  const trimmedBody = value.body.trim();
+  const normalizedBody = normalizeQueuedBody(value.body);
   if (
-    trimmedBody.length === 0 ||
-    trimmedBody.length > LOCAL_QUEUE_MAX_ITEM_CHARS
+    normalizedBody.length === 0 ||
+    normalizedBody.length > LOCAL_QUEUE_MAX_ITEM_CHARS
   ) {
     return null;
   }
@@ -191,7 +246,7 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
       : createdAt;
   const mentionTokens = parseMentionTokens(value.mentionTokens);
   return {
-    body: value.body.slice(0, LOCAL_QUEUE_MAX_ITEM_CHARS),
+    body: normalizedBody,
     createdAt,
     documentReferences: Array.isArray(value.documentReferences)
       ? value.documentReferences.filter(isDocumentRef).slice(0, 32)
@@ -208,6 +263,21 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
   };
 }
 
+function utf8ByteLength(value: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(value).byteLength;
+  }
+  return value.length * 2;
+}
+
+function safeRemoveKey(storage: Storage, key: string): void {
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Ignore restricted storage cleanup errors.
+  }
+}
+
 function readPersistedSnapshot(
   scope: LocalQueueScope,
   key: string,
@@ -221,7 +291,8 @@ function readPersistedSnapshot(
     return EMPTY_SNAPSHOT;
   }
   if (!raw) return EMPTY_SNAPSHOT;
-  if (raw.length > LOCAL_QUEUE_MAX_TOTAL_BYTES * 2) {
+  // Enforce the exact same 64,000 UTF-8 byte ceiling on read and write.
+  if (utf8ByteLength(raw) > LOCAL_QUEUE_MAX_TOTAL_BYTES) {
     safeRemoveKey(storage, key);
     return EMPTY_SNAPSHOT;
   }
@@ -271,31 +342,27 @@ function readPersistedSnapshot(
   }
 }
 
-function safeRemoveKey(storage: Storage, key: string): void {
-  try {
-    storage.removeItem(key);
-  } catch {
-    // Ignore restricted storage cleanup errors.
-  }
-}
-
-function utf8ByteLength(value: string): number {
-  if (typeof TextEncoder !== "undefined") {
-    return new TextEncoder().encode(value).byteLength;
-  }
-  return value.length * 2;
-}
-
 function persistSnapshot(
   scope: LocalQueueScope,
   key: string,
   snapshot: LocalQueueSnapshot,
-): boolean {
+):
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "limit_exceeded" | "storage_error";
+    } {
   const storage = resolveStorage();
-  if (!storage) return true;
+  if (!storage) {
+    return { ok: false, reason: "storage_error" };
+  }
   if (snapshot.items.length === 0) {
-    safeRemoveKey(storage, key);
-    return true;
+    try {
+      storage.removeItem(key);
+      return { ok: true };
+    } catch {
+      return { ok: false, reason: "storage_error" };
+    }
   }
   const record: PersistedLocalQueueRecord = {
     accountId: scope.accountId,
@@ -308,7 +375,7 @@ function persistSnapshot(
   };
   const serialized = JSON.stringify(record);
   if (utf8ByteLength(serialized) > LOCAL_QUEUE_MAX_TOTAL_BYTES) {
-    return false;
+    return { ok: false, reason: "limit_exceeded" };
   }
   try {
     storage.setItem(key, serialized);
@@ -320,13 +387,20 @@ function persistSnapshot(
         tenantId: scope.tenantId,
       }),
     );
-    return true;
+    activeMemoryOwner = {
+      accountId: scope.accountId,
+      tenantId: scope.tenantId,
+    };
+    return { ok: true };
   } catch {
-    return false;
+    return { ok: false, reason: "storage_error" };
   }
 }
 
 function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
+  if (!isValidLocalQueueScope(scope)) {
+    return EMPTY_SNAPSHOT;
+  }
   const key = localQueueStorageKey(scope);
   if (hydratedKeys.has(key)) {
     return memorySnapshots.get(key) ?? EMPTY_SNAPSHOT;
@@ -341,61 +415,105 @@ function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
 }
 
 /**
- * Ensures stored local queues belong strictly to the active `(accountId, tenantId)`.
- * When the user switches accounts or tenants, all persisted local queues from
- * the previous owner are immediately purged to prevent cross-account leaks.
+ * Ensures both in-memory and persisted local queues belong strictly to the
+ * active `(accountId, tenantId)`. Purges all state on account/tenant switches
+ * (even when storage is unavailable) and self-heals corrupt owner entries.
  */
 export function reconcileLocalQueueOwner(
   accountId: string,
   tenantId: string,
 ): boolean {
-  if (!accountId || !tenantId) return false;
+  const cleanAccount = accountId.trim();
+  const cleanTenant = tenantId.trim();
+  if (!cleanAccount || !cleanTenant) return false;
+
+  let purged = false;
+  if (
+    activeMemoryOwner &&
+    (activeMemoryOwner.accountId !== cleanAccount ||
+      activeMemoryOwner.tenantId !== cleanTenant)
+  ) {
+    clearAllLocalQueuedPrompts();
+    purged = true;
+  }
+
   const storage = resolveStorage();
-  if (!storage) return false;
+  if (!storage) {
+    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+    return purged;
+  }
+
+  let raw: string | null;
   try {
-    const raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
-    if (raw) {
+    raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+  } catch {
+    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+    return purged;
+  }
+
+  if (raw !== null) {
+    let sameOwner: boolean;
+    try {
       const parsed: unknown = JSON.parse(raw);
-      const sameOwner =
+      sameOwner =
         isRecord(parsed) &&
         parsed.schemaVersion === LOCAL_QUEUE_SCHEMA_VERSION &&
-        parsed.accountId === accountId &&
-        parsed.tenantId === tenantId;
-      if (!sameOwner) {
-        clearAllLocalQueuedPrompts();
-        storage.setItem(
-          LOCAL_QUEUE_OWNER_KEY,
-          JSON.stringify({
-            accountId,
-            schemaVersion: LOCAL_QUEUE_SCHEMA_VERSION,
-            tenantId,
-          }),
-        );
-        return true;
-      }
-      return false;
+        parsed.accountId === cleanAccount &&
+        parsed.tenantId === cleanTenant;
+    } catch {
+      // Corrupt owner record: treat as mismatched and scrub everything.
+      sameOwner = false;
     }
+    if (!sameOwner) {
+      clearAllLocalQueuedPrompts();
+      purged = true;
+    }
+  }
+
+  try {
     storage.setItem(
       LOCAL_QUEUE_OWNER_KEY,
       JSON.stringify({
-        accountId,
+        accountId: cleanAccount,
         schemaVersion: LOCAL_QUEUE_SCHEMA_VERSION,
-        tenantId,
+        tenantId: cleanTenant,
       }),
     );
-    return false;
   } catch {
-    return false;
+    // Ignore write failure in privacy-restricted browser contexts.
   }
+  activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+  return purged;
 }
 
 export function getLocalQueueSnapshot(
   scope: LocalQueueScope,
 ): LocalQueueSnapshot {
-  if (!scope.accountId || !scope.tenantId || !scope.roomId) {
+  if (!isValidLocalQueueScope(scope)) {
     return EMPTY_SNAPSHOT;
   }
   return ensureHydrated(scope);
+}
+
+export function getLocalQueueRuntimeState(
+  scope: LocalQueueScope,
+): LocalQueueRuntimeState {
+  if (!isValidLocalQueueScope(scope)) return EMPTY_RUNTIME_STATE;
+  const key = localQueueStorageKey(scope);
+  return runtimeStateByKey.get(key) ?? EMPTY_RUNTIME_STATE;
+}
+
+export function updateLocalQueueRuntimeState(
+  scope: LocalQueueScope,
+  updater: (current: LocalQueueRuntimeState) => LocalQueueRuntimeState,
+): void {
+  if (!isValidLocalQueueScope(scope)) return;
+  const key = localQueueStorageKey(scope);
+  const current = runtimeStateByKey.get(key) ?? EMPTY_RUNTIME_STATE;
+  const next = updater(current);
+  if (next === current) return;
+  runtimeStateByKey.set(key, next);
+  notifyKey(key);
 }
 
 export function subscribeLocalQueue(
@@ -434,13 +552,16 @@ export function enqueueLocalQueueItem(
   },
 ):
   | { readonly ok: true; readonly item: LocalQueuedPromptItem }
-  | { readonly ok: false; readonly reason: "empty" | "limit_exceeded" } {
+  | { readonly ok: false; readonly reason: LocalQueueWriteErrorReason } {
+  if (!isValidLocalQueueScope(scope)) {
+    return { ok: false, reason: "invalid_scope" };
+  }
   reconcileLocalQueueOwner(scope.accountId, scope.tenantId);
-  const trimmed = input.body.trim();
-  if (!trimmed) {
+  const normalizedBody = normalizeQueuedBody(input.body);
+  if (!normalizedBody) {
     return { ok: false, reason: "empty" };
   }
-  if (trimmed.length > LOCAL_QUEUE_MAX_ITEM_CHARS) {
+  if (normalizedBody.length > LOCAL_QUEUE_MAX_ITEM_CHARS) {
     return { ok: false, reason: "limit_exceeded" };
   }
   const key = localQueueStorageKey(scope);
@@ -450,7 +571,7 @@ export function enqueueLocalQueueItem(
   }
   const now = Date.now();
   const item: LocalQueuedPromptItem = {
-    body: input.body,
+    body: normalizedBody,
     createdAt: now,
     documentReferences: input.documentReferences
       ? [...input.documentReferences]
@@ -467,8 +588,9 @@ export function enqueueLocalQueueItem(
     items: [...current.items, item],
     pauseReason: current.pauseReason,
   };
-  if (!persistSnapshot(scope, key, next)) {
-    return { ok: false, reason: "limit_exceeded" };
+  const persisted = persistSnapshot(scope, key, next);
+  if (!persisted.ok) {
+    return persisted;
   }
   memorySnapshots.set(key, next);
   notifyKey(key);
@@ -479,29 +601,43 @@ export function updateLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
   nextBody: string,
-): boolean {
-  const trimmed = nextBody.trim();
-  if (!trimmed || trimmed.length > LOCAL_QUEUE_MAX_ITEM_CHARS) return false;
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: LocalQueueWriteErrorReason } {
+  if (!isValidLocalQueueScope(scope)) {
+    return { ok: false, reason: "invalid_scope" };
+  }
+  const normalizedBody = normalizeQueuedBody(nextBody);
+  if (!normalizedBody) return { ok: false, reason: "empty" };
+  if (normalizedBody.length > LOCAL_QUEUE_MAX_ITEM_CHARS) {
+    return { ok: false, reason: "limit_exceeded" };
+  }
   const key = localQueueStorageKey(scope);
   const current = ensureHydrated(scope);
-  if (!current.items.some((item) => item.id === itemId)) return false;
+  if (!current.items.some((item) => item.id === itemId)) {
+    return { ok: false, reason: "empty" };
+  }
   const now = Date.now();
   const next: LocalQueueSnapshot = {
     items: current.items.map((item) =>
-      item.id === itemId ? { ...item, body: nextBody, updatedAt: now } : item,
+      item.id === itemId
+        ? { ...item, body: normalizedBody, updatedAt: now }
+        : item,
     ),
     pauseReason: current.pauseReason,
   };
-  if (!persistSnapshot(scope, key, next)) return false;
+  const persisted = persistSnapshot(scope, key, next);
+  if (!persisted.ok) return persisted;
   memorySnapshots.set(key, next);
   notifyKey(key);
-  return true;
+  return { ok: true };
 }
 
 export function removeLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
 ): LocalQueuedPromptItem | undefined {
+  if (!isValidLocalQueueScope(scope)) return undefined;
   const key = localQueueStorageKey(scope);
   const current = ensureHydrated(scope);
   const removed = current.items.find((item) => item.id === itemId);
@@ -513,6 +649,14 @@ export function removeLocalQueueItem(
       : { items: remaining, pauseReason: current.pauseReason };
   persistSnapshot(scope, key, next);
   memorySnapshots.set(key, next);
+  const runtime = runtimeStateByKey.get(key);
+  if (runtime && runtime.editingItemId === itemId) {
+    runtimeStateByKey.set(key, {
+      ...runtime,
+      editingDraft: "",
+      editingItemId: null,
+    });
+  }
   notifyKey(key);
   return removed;
 }
@@ -520,7 +664,8 @@ export function removeLocalQueueItem(
 export function setLocalQueuePauseReason(
   scope: LocalQueueScope,
   pauseReason: LocalQueuePauseReason | null,
-): void {
+): boolean {
+  if (!isValidLocalQueueScope(scope)) return false;
   const key = localQueueStorageKey(scope);
   const current = ensureHydrated(scope);
   if (current.items.length === 0) {
@@ -529,19 +674,26 @@ export function setLocalQueuePauseReason(
       persistSnapshot(scope, key, EMPTY_SNAPSHOT);
       notifyKey(key);
     }
-    return;
+    return true;
   }
-  if (current.pauseReason === pauseReason) return;
+  if (current.pauseReason === pauseReason) return true;
   const next: LocalQueueSnapshot = {
     items: current.items,
     pauseReason,
   };
-  persistSnapshot(scope, key, next);
+  const persisted = persistSnapshot(scope, key, next);
+  // Keep paused state in memory even on storage quota errors (fail-safe), but
+  // never drop a pause on unpause failure without persisting.
+  if (!persisted.ok && pauseReason === null) {
+    return false;
+  }
   memorySnapshots.set(key, next);
   notifyKey(key);
+  return persisted.ok;
 }
 
 export function clearLocalQueueScope(scope: LocalQueueScope): void {
+  if (!isValidLocalQueueScope(scope)) return;
   const key = localQueueStorageKey(scope);
   const storage = resolveStorage();
   if (storage) {
@@ -549,13 +701,15 @@ export function clearLocalQueueScope(scope: LocalQueueScope): void {
   }
   hydratedKeys.add(key);
   memorySnapshots.set(key, EMPTY_SNAPSHOT);
+  runtimeStateByKey.delete(key);
   notifyKey(key);
 }
 
 /**
- * Purges every persisted and in-memory local queued prompt across all rooms
- * and side chats. Invoked automatically on logout (`clearLocalAuthenticatedStorage`)
- * and on account/tenant switches (`reconcileLocalQueueOwner`).
+ * Purges every persisted and in-memory local queued prompt, runtime gating
+ * state, and model recovery turn state across all rooms and side chats. Invoked
+ * automatically on logout (`clearLocalAuthenticatedStorage`) and account/tenant
+ * switches (`reconcileLocalQueueOwner`).
  */
 export function clearAllLocalQueuedPrompts(): void {
   const storage = resolveStorage();
@@ -575,7 +729,10 @@ export function clearAllLocalQueuedPrompts(): void {
     }
   }
   memorySnapshots.clear();
+  runtimeStateByKey.clear();
   hydratedKeys.clear();
+  activeMemoryOwner = null;
+  clearAllModelRecoveryTurnState();
   notifyAllKeys();
 }
 
@@ -585,6 +742,9 @@ export function clearAllLocalQueuedPrompts(): void {
  */
 export function resetLocalQueueMemoryForReloadTest(): void {
   memorySnapshots.clear();
+  runtimeStateByKey.clear();
   hydratedKeys.clear();
+  activeMemoryOwner = null;
+  clearAllModelRecoveryTurnState();
   notifyAllKeys();
 }

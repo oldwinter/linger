@@ -60,6 +60,10 @@ export const modelRecoveryLingerxMessages = defineMessages(
     switchedOnlyToast: "Switched to {model}",
     switchFailedError:
       "Couldn't switch to that model right now. Try another option or retry.",
+    offlineActionBlockedError:
+      "You're offline right now. Reconnect before switching models.",
+    airgapCloudBlockedError:
+      "Air-Gapped Mode blocks cloud models. Pick a local model on this computer.",
     resendFailedAfterSwitchError:
       "Switched to {model}, but resending didn't complete. You can send again from the box below.",
     noOtherModelsHint:
@@ -80,11 +84,15 @@ export const modelRecoveryLingerxMessages = defineMessages(
       other:
         "Restored {count} queued messages after reload — paused until you confirm",
     },
+    queueHighRiskPausedNotice:
+      "Paused because the next queued message needs a privacy check before sending",
     queueEditingNotice:
       "Editing a queued message — auto-send stays held until you save or cancel",
     queueResumeAction: "Resume sending",
     queueResumeDisabledEditingTitle:
       "Save or cancel your current edit before resuming",
+    queueResumeDisabledSwitchingTitle:
+      "Wait for the model switch to finish before resuming",
     queueEditNextAction: "Edit items",
     queueClearAction: "Clear",
     queueSteerNowAction: "Send now",
@@ -98,6 +106,10 @@ export const modelRecoveryLingerxMessages = defineMessages(
     queueEditEmptyHint: "Enter text or remove this queued item",
     queueFullError:
       "The queue is full. Send, edit, or clear an item before adding more.",
+    queueStorageError:
+      "Couldn't save your queued message in this browser. Clear space or send it directly.",
+    queueMixedOrderBlockedError:
+      "Resume or clear your queued messages before queueing attachments or document context.",
     queueSendError:
       "Couldn't send the next queued message. The queue is paused so you can retry or edit.",
   },

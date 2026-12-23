@@ -1,5 +1,6 @@
 import type { MutableRefObject } from "react";
 
+import { showToast } from "@/components/ui/toast-store";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessage,
@@ -8,14 +9,45 @@ import type {
   TeamHubRuntimePresentationEventRecord,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
 
 import type { LocalComputer } from "../../members/agent-move-target";
 import type { MessageComposition } from "../message-composer";
-import { LocalQueueBar, type LocalQueueEnqueueFn } from "./local-queue-bar";
-import type { LocalQueueScope } from "./local-queue-storage";
-import { ModelRecoveryStrip } from "./model-recovery-strip";
+import {
+  LocalQueueBar,
+  type LocalQueueEnqueueFn,
+  type LocalQueueSendResult,
+} from "./local-queue-bar";
+import {
+  enqueueLocalQueueItem,
+  localQueueStorageKey,
+  type LocalQueueScope,
+} from "./local-queue-storage";
+import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
+import {
+  buildLocalModelsCenterHref,
+  ModelRecoveryStrip,
+} from "./model-recovery-strip";
 
-export { enqueueLocalQueueItem } from "./local-queue-storage";
+export { enqueueLocalQueueItem };
+
+export function notifyQueueMixedOrderBlocked(): void {
+  showToast({
+    message: translate(m.queueMixedOrderBlockedError),
+    tone: "neutral",
+  });
+}
+
+export function notifyQueueEnqueueFailure(
+  reason: "empty" | "invalid_scope" | "limit_exceeded" | "storage_error",
+): void {
+  if (reason === "limit_exceeded") {
+    showToast({ message: translate(m.queueFullError), tone: "neutral" });
+  } else if (reason === "storage_error") {
+    showToast({ message: translate(m.queueStorageError), tone: "neutral" });
+  }
+}
+
 export interface ModelRecoveryComposerSlotProps {
   readonly agentWorking: boolean;
   readonly canCompose: boolean;
@@ -30,11 +62,15 @@ export interface ModelRecoveryComposerSlotProps {
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
   readonly onHasLocalQueueItemsChange: (hasItems: boolean) => void;
-  readonly onOpenLocalModels?: () => void;
+  readonly onNavigate?: (href: string) => void;
   readonly onOpenModelSwitcher?: () => void;
-  readonly onSendMessage: (
+  readonly onSendGuardedMessage: (
     composition: MessageComposition,
-  ) => Promise<boolean | void> | boolean | void;
+    options?: {
+      readonly targetIsLocalOverride?: boolean;
+      readonly targetRuntimeLabel?: string;
+    },
+  ) => Promise<LocalQueueSendResult> | LocalQueueSendResult;
   readonly orderedMessages: readonly TeamHubMessage[];
   readonly queueScope: LocalQueueScope;
   readonly room: Pick<
@@ -46,18 +82,19 @@ export interface ModelRecoveryComposerSlotProps {
     | "id"
     | "kind"
     | "participation"
-  >;
+  > & { readonly side_chat_of_room_id?: string | null };
   readonly roomStatus?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
+  readonly runStatusesSynchronized?: boolean;
   readonly sharedUpdateInFlightRef?: MutableRefObject<boolean>;
   readonly tenantId: string;
 }
 
 /**
  * Single React.lazy() entry point rendered above the Room composer only when
- * a failed run or local queued prompts exist. Keeps the entire feature (UI,
- * classifier, local queue persistence, i18n messages, and CSS) out of the
- * Initial JS/CSS and Room Chat static closure budgets.
+ * a current foreground failure or local queued prompts exist. Keeps the entire
+ * feature (UI, classifier, local queue persistence, i18n messages, and turn
+ * store) out of the Initial JS/CSS and Room Chat static closure budgets.
  */
 export function ModelRecoveryComposerSlot({
   agentWorking,
@@ -71,17 +108,19 @@ export function ModelRecoveryComposerSlot({
   enqueueRef,
   eventsByRunStatusId,
   onHasLocalQueueItemsChange,
-  onOpenLocalModels,
+  onNavigate,
   onOpenModelSwitcher,
-  onSendMessage,
+  onSendGuardedMessage,
   orderedMessages,
   queueScope,
   room,
   roomStatus,
   runStatuses,
+  runStatusesSynchronized = true,
   sharedUpdateInFlightRef,
   tenantId,
 }: ModelRecoveryComposerSlotProps) {
+  const scopeKey = localQueueStorageKey(queueScope);
   return (
     <>
       <LocalQueueBar
@@ -91,11 +130,16 @@ export function ModelRecoveryComposerSlot({
         enqueueRef={enqueueRef}
         eventsByRunStatusId={eventsByRunStatusId}
         onHasItemsChange={onHasLocalQueueItemsChange}
-        onSendMessage={onSendMessage}
+        onSendMessage={(composition) => onSendGuardedMessage(composition)}
+        orderedMessages={orderedMessages}
+        roomId={room.id}
         runStatuses={runStatuses}
+        runStatusesSynchronized={runStatusesSynchronized}
         scope={queueScope}
+        sharedUpdateInFlightRef={sharedUpdateInFlightRef}
       />
       <ModelRecoveryStrip
+        accountId={queueScope.accountId}
         agentWorking={agentWorking}
         client={client}
         computers={computers}
@@ -104,19 +148,37 @@ export function ModelRecoveryComposerSlot({
         directPeerDeleted={directPeerDeleted}
         directPeerUnavailable={directPeerUnavailable}
         eventsByRunStatusId={eventsByRunStatusId}
-        onOpenLocalModels={onOpenLocalModels}
+        onOpenLocalModels={(computerId) => {
+          const href = buildLocalModelsCenterHref(tenantId, computerId);
+          if (onNavigate) {
+            onNavigate(href);
+          } else if (typeof window !== "undefined") {
+            window.location.assign(href);
+          }
+        }}
         onOpenModelSwitcher={onOpenModelSwitcher}
-        onResendPrompt={(promptText) =>
-          onSendMessage({
-            body: promptText,
-            files: [],
-            mentions: [],
-          })
+        onResendPrompt={(request) =>
+          onSendGuardedMessage(
+            {
+              body: request.body,
+              contextMessages: [],
+              documentContexts: [],
+              files: [],
+              mentions: [],
+              messageIdempotencyKey: request.messageIdempotencyKey,
+              onCommitted: request.onCommitted,
+            },
+            {
+              targetIsLocalOverride: request.targetIsLocal,
+              targetRuntimeLabel: request.targetRuntimeLabel,
+            },
+          )
         }
         orderedMessages={orderedMessages}
         room={room}
         roomStatus={roomStatus}
         runStatuses={runStatuses}
+        scopeKey={scopeKey}
         sharedUpdateInFlightRef={sharedUpdateInFlightRef}
         tenantId={tenantId}
       />

@@ -184,27 +184,32 @@ export function hasStoredLocalQueue(scope: {
   readonly sideChatId?: string | null;
   readonly tenantId: string;
 }): boolean {
-  if (!scope.accountId || !scope.tenantId || !scope.roomId) return false;
+  if (!scope.accountId.trim() || !scope.tenantId.trim() || !scope.roomId.trim())
+    return false;
   try {
     const storage = resolveLocalStorage();
     if (!storage) return false;
     const ownerRaw = storage.getItem(localQueuedPromptsOwnerKey);
-    if (ownerRaw) {
-      const parsed: unknown = JSON.parse(ownerRaw);
-      if (
-        !isRecord(parsed) ||
-        parsed.accountId !== scope.accountId ||
-        parsed.tenantId !== scope.tenantId
-      ) {
+    if (ownerRaw !== null) {
+      try {
+        const parsed: unknown = JSON.parse(ownerRaw);
+        if (
+          !isRecord(parsed) ||
+          parsed.accountId !== scope.accountId ||
+          parsed.tenantId !== scope.tenantId
+        ) {
+          return true;
+        }
+      } catch {
+        // Corrupt owner record must trigger lazy mount & self-healing cleanup.
         return true;
       }
     }
-    const sideChat = scope.sideChatId?.trim() || "main";
     const key = `${localQueuedPromptsPrefix}${[
       scope.accountId,
       scope.tenantId,
       scope.roomId,
-      sideChat,
+      scope.sideChatId?.trim() || "main",
     ]
       .map(encodeURIComponent)
       .join(":")}`;
@@ -212,6 +217,30 @@ export function hasStoredLocalQueue(scope: {
   } catch {
     return false;
   }
+}
+
+/**
+ * Enforces strict FIFO ordering between client-held text queues and server-side
+ * non-text queued submissions (attachments, document contexts, voice live turns).
+ */
+export function resolveQueuedSubmissionRoute(
+  composition: {
+    readonly deliveryMode?: string;
+    readonly documentContexts?: readonly unknown[];
+    readonly files: readonly unknown[];
+    readonly voiceLiveTurn?: unknown;
+  },
+  hasPendingLocalQueue: boolean,
+): "local_queue" | "block_mixed" | "direct_send" {
+  if (composition.deliveryMode !== "queue") return "direct_send";
+  if (
+    composition.files.length === 0 &&
+    !(composition.documentContexts?.length ?? 0) &&
+    !composition.voiceLiveTurn
+  ) {
+    return "local_queue";
+  }
+  return hasPendingLocalQueue ? "block_mixed" : "direct_send";
 }
 
 /** One snapshot of this tab's saved composer drafts, one entry per storage

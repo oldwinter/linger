@@ -23,7 +23,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubMessage,
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
@@ -34,24 +36,33 @@ import type { MessageComposition } from "../message-composer";
 import {
   clearLocalQueueScope,
   enqueueLocalQueueItem,
+  getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
   type LocalQueuedPromptItem,
   type LocalQueueScope,
+  type LocalQueueWriteErrorReason,
   localQueueStorageKey,
   reconcileLocalQueueOwner,
   removeLocalQueueItem,
   setLocalQueuePauseReason,
   subscribeLocalQueue,
   updateLocalQueueItem,
+  updateLocalQueueRuntimeState,
 } from "./local-queue-storage";
-import { resolveLatestTerminalFailureKey } from "./model-recovery-classifier";
+import { resolveQueueBlockingRunState } from "./model-recovery-classifier";
 import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
+import {
+  isModelSwitchInFlight,
+  subscribeModelRecoveryTurnStore,
+} from "./model-recovery-turn-store";
 
 export type LocalQueueEnqueueFn = (
   composition: MessageComposition,
 ) =>
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "empty" | "limit_exceeded" };
+  | { readonly ok: false; readonly reason: LocalQueueWriteErrorReason };
+
+export type LocalQueueSendResult = boolean | "blocked_high_risk" | void;
 
 export interface LocalQueueBarProps {
   readonly agentWorking: boolean;
@@ -64,22 +75,33 @@ export interface LocalQueueBarProps {
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onSendMessage: (
     composition: MessageComposition,
-  ) => Promise<boolean | void> | boolean | void;
+  ) => Promise<LocalQueueSendResult> | LocalQueueSendResult;
+  readonly orderedMessages?: readonly TeamHubMessage[];
+  readonly roomId?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
+  /** True once live run-status transport has synchronized; false holds auto-dispatch. */
+  readonly runStatusesSynchronized?: boolean;
   readonly scope: LocalQueueScope;
+  readonly sharedUpdateInFlightRef?: MutableRefObject<boolean>;
 }
-
-type DispatchGate = "idle" | "awaiting_run_start" | "awaiting_run_finish";
 
 function summarizeQueueBody(body: string): string {
   return markdownPlainText(body).replace(/\s+/g, " ").trim() || body.trim();
 }
 
 /**
- * Client-held follow-up queue capsule with three safety guarantees:
- * 1. Fail-Safe Pause: any terminal assistant failure immediately pauses the queue.
- * 2. Wait While Editing: inline editing suspends all auto-dispatch until Save or Cancel.
- * 3. Reload-Safe Persistence: persisted prompts restore paused across reloads and clear on logout / account switch.
+ * Client-held follow-up queue capsule with four safety invariants:
+ * 1. Fail-Safe Pause (decoupled from ModelRecoveryStrip): any non-succeeded
+ *    foreground run (failed, interrupted/resumable, detail-less stopped, or
+ *    late-arriving failure) immediately pauses the queue.
+ * 2. Wait While Editing & Remount Safety: inline editing draft, in-flight
+ *    dispatch tracking, and re-confirm pause live in a scope-keyed module store
+ *    so route switches / remounts never lose edits or blind-send.
+ * 3. Server-Confirmed Delivery + Terminal-Only SSE Progress: sends carry a
+ *    stable idempotency key so items stay queued until server confirmation, and
+ *    terminal-only arrivals advance cleanly without deadlock.
+ * 4. Recovery Switch Interlock: auto-dispatch, Resume, and Steer stay locked
+ *    while any model switch PATCH is in flight.
  */
 export function LocalQueueBar({
   agentWorking,
@@ -89,83 +111,103 @@ export function LocalQueueBar({
   eventsByRunStatusId,
   onHasItemsChange,
   onSendMessage,
+  orderedMessages,
+  roomId,
   runStatuses,
+  runStatusesSynchronized = true,
   scope,
+  sharedUpdateInFlightRef,
 }: LocalQueueBarProps) {
   const t = useT();
   const scopeKey = localQueueStorageKey(scope);
+  const effectiveRoomId = roomId ?? scope.sideChatId ?? scope.roomId;
 
   // Enforce cross-account / cross-tenant isolation before reading stored items.
   useEffect(() => {
     reconcileLocalQueueOwner(scope.accountId, scope.tenantId);
   }, [scope.accountId, scope.tenantId]);
 
-  const subscribe = useCallback(
+  const subscribeQueue = useCallback(
     (listener: () => void) => subscribeLocalQueue(scope, listener),
     [scope],
   );
   const getSnapshot = useCallback(() => getLocalQueueSnapshot(scope), [scope]);
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const snapshot = useSyncExternalStore(
+    subscribeQueue,
+    getSnapshot,
+    getSnapshot,
+  );
+
+  const getRuntimeSnapshot = useCallback(
+    () => getLocalQueueRuntimeState(scope),
+    [scope],
+  );
+  const runtimeState = useSyncExternalStore(
+    subscribeQueue,
+    getRuntimeSnapshot,
+    getRuntimeSnapshot,
+  );
+
+  const getSwitchLockedSnapshot = useCallback(
+    () => isModelSwitchInFlight(scopeKey),
+    [scopeKey],
+  );
+  const modelSwitchLocked = useSyncExternalStore(
+    subscribeModelRecoveryTurnStore,
+    getSwitchLockedSnapshot,
+    getSwitchLockedSnapshot,
+  );
 
   const { items, pauseReason } = snapshot;
 
-  const [editingState, setEditingState] = useState<{
-    readonly draft: string;
-    readonly itemId: string;
-    readonly scopeKey: string;
-  } | null>(null);
-  const [dispatchingItemId, setDispatchingItemId] = useState<string | null>(
-    null,
-  );
   const [queueError, setQueueError] = useState<{
     readonly message: string;
     readonly scopeKey: string;
   } | null>(null);
-  const [acknowledgedFailure, setAcknowledgedFailure] = useState<{
-    readonly failureKey: string | null;
-    readonly scopeKey: string;
-  }>(() => ({ failureKey: null, scopeKey }));
 
   const dispatchInFlightRef = useRef(false);
-  const dispatchGateRef = useRef<DispatchGate>(
-    agentWorking ? "awaiting_run_finish" : "idle",
-  );
-  const prevAgentWorkingRef = useRef(agentWorking);
+  const activeScopeRef = useRef(scope);
   const activeScopeKeyRef = useRef(scopeKey);
+  const itemsCountRef = useRef(items.length);
+  const pauseReasonRef = useRef(pauseReason);
   const mountedRef = useRef(true);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
 
+  useLayoutEffect(() => {
+    activeScopeRef.current = scope;
+    activeScopeKeyRef.current = scopeKey;
+    itemsCountRef.current = items.length;
+    pauseReasonRef.current = pauseReason;
+  }, [items.length, pauseReason, scope, scopeKey]);
+
+  // Preserve remount safety: if the user navigates away while queued items
+  // remain armed, pause them so returning requires explicit confirmation and
+  // never surprises them with an immediate blind-send on mount.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (itemsCountRef.current > 0 && pauseReasonRef.current === null) {
+        setLocalQueuePauseReason(
+          activeScopeRef.current,
+          "restored_after_reload",
+        );
+      }
     };
   }, []);
-
-  const latestAgentWorkingRef = useRef(agentWorking);
-  useLayoutEffect(() => {
-    latestAgentWorkingRef.current = agentWorking;
-  }, [agentWorking]);
-
-  useEffect(() => {
-    activeScopeKeyRef.current = scopeKey;
-    dispatchGateRef.current = latestAgentWorkingRef.current
-      ? "awaiting_run_finish"
-      : "idle";
-    prevAgentWorkingRef.current = latestAgentWorkingRef.current;
-  }, [scopeKey]);
 
   useEffect(() => {
     onHasItemsChange?.(items.length > 0);
   }, [items.length, onHasItemsChange]);
 
   const editingItemId =
-    editingState?.scopeKey === scopeKey &&
-    items.some((item) => item.id === editingState.itemId)
-      ? editingState.itemId
+    runtimeState.editingItemId &&
+    items.some((item) => item.id === runtimeState.editingItemId)
+      ? runtimeState.editingItemId
       : null;
-  const editingDraft = editingItemId ? (editingState?.draft ?? "") : "";
+  const editingDraft = editingItemId ? runtimeState.editingDraft : "";
   const isEditing = editingItemId !== null;
+  const dispatchingItemId = runtimeState.inFlightItemId;
 
   useEffect(() => {
     if (editingItemId && editTextareaRef.current) {
@@ -175,24 +217,38 @@ export function LocalQueueBar({
     }
   }, [editingItemId]);
 
-  const latestFailureKey = useMemo(
+  const blockingRunState = useMemo(
     () =>
-      resolveLatestTerminalFailureKey({
+      resolveQueueBlockingRunState({
         agentId: directAgentId,
         eventsByRunStatusId,
+        roomId: effectiveRoomId,
         runStatuses,
       }),
-    [directAgentId, eventsByRunStatusId, runStatuses],
+    [directAgentId, effectiveRoomId, eventsByRunStatusId, runStatuses],
   );
-
-  const effectiveAcknowledgedFailureKey =
-    acknowledgedFailure.scopeKey === scopeKey
-      ? acknowledgedFailure.failureKey
-      : null;
 
   const hasUnacknowledgedFailure = Boolean(
-    latestFailureKey && latestFailureKey !== effectiveAcknowledgedFailureKey,
+    blockingRunState.kind === "failed_or_unconfirmed" &&
+    blockingRunState.runKey !== runtimeState.acknowledgedRunKey,
   );
+
+  const latestAgentMessageMs = useMemo(() => {
+    if (!orderedMessages?.length) return 0;
+    for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
+      const msg = orderedMessages[i];
+      if (!msg || msg.message_kind !== "conversation" || msg.card) continue;
+      if (msg.author.kind !== "agent") continue;
+      if (directAgentId && msg.author.id !== directAgentId) continue;
+      const ms = Date.parse(msg.created_at);
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    return 0;
+  }, [directAgentId, orderedMessages]);
+
+  // Track whether an armed run completed cleanly (handles both normal active ->
+  // completed transitions AND terminal-only SSE arrivals where active was skipped).
+  const trackedTurn = runtimeState.trackedDispatchedTurn;
 
   // Register synchronous enqueue callback for RoomChatComposerSection.
   useEffect(() => {
@@ -212,39 +268,149 @@ export function LocalQueueBar({
             message: t(m.queueFullError),
             scopeKey,
           });
+        } else if (result.reason === "storage_error") {
+          setQueueError({
+            message: t(m.queueStorageError),
+            scopeKey,
+          });
         }
         return result;
       }
-      if (agentWorking) {
-        dispatchGateRef.current = "awaiting_run_finish";
+      // If a run is currently active (or not yet confirmed finished), arm a
+      // tracked turn so we only advance after it confirms completion.
+      if (agentWorking || blockingRunState.kind === "working") {
+        updateLocalQueueRuntimeState(scope, (current) => ({
+          ...current,
+          trackedDispatchedTurn: {
+            baselineRunId:
+              blockingRunState.kind === "none" ? null : blockingRunState.runId,
+            baselineRunRevision:
+              blockingRunState.kind === "none" ? -1 : blockingRunState.revision,
+            committedMessageId: null,
+            dispatchedAtMs: Date.now(),
+            observedWorking: true,
+          },
+        }));
       }
       return { ok: true };
     };
     return () => {
       enqueueRef.current = null;
     };
-  }, [agentWorking, enqueueRef, scope, scopeKey, t]);
+  }, [agentWorking, blockingRunState, enqueueRef, scope, scopeKey, t]);
 
-  // Fail-Safe Pause: whenever a new terminal failure arrives while queued items
-  // exist, immediately pause the queue so follow-up prompts never chain-fail.
+  // Fail-Safe Pause: ANY unacknowledged non-succeeded foreground terminal run
+  // (failure, interrupted/resumable, detail-less stopped, late-arriving failure)
+  // immediately pauses the queue and clears any tracked dispatch gate.
   useEffect(() => {
     if (items.length === 0) {
-      if (latestFailureKey !== effectiveAcknowledgedFailureKey) {
-        setAcknowledgedFailure({ failureKey: latestFailureKey, scopeKey });
+      if (
+        blockingRunState.kind === "failed_or_unconfirmed" &&
+        blockingRunState.runKey !== runtimeState.acknowledgedRunKey
+      ) {
+        updateLocalQueueRuntimeState(scope, (current) => ({
+          ...current,
+          acknowledgedRunKey: blockingRunState.runKey,
+          trackedDispatchedTurn: null,
+        }));
       }
       return;
     }
-    if (hasUnacknowledgedFailure && pauseReason !== "reply_failed") {
-      setLocalQueuePauseReason(scope, "reply_failed");
+    if (hasUnacknowledgedFailure) {
+      if (pauseReason !== "reply_failed") {
+        setLocalQueuePauseReason(scope, "reply_failed");
+      }
+      if (runtimeState.trackedDispatchedTurn !== null) {
+        updateLocalQueueRuntimeState(scope, (current) => ({
+          ...current,
+          trackedDispatchedTurn: null,
+        }));
+      }
     }
   }, [
-    effectiveAcknowledgedFailureKey,
+    blockingRunState,
     hasUnacknowledgedFailure,
     items.length,
-    latestFailureKey,
+    pauseReason,
+    runtimeState.acknowledgedRunKey,
+    runtimeState.trackedDispatchedTurn,
+    scope,
+  ]);
+
+  // Update tracked dispatched turn progression (handles active start, normal
+  // completion, AND terminal-only completion without deadlocking).
+  useEffect(() => {
+    if (!trackedTurn) return;
+
+    const currentlyWorking =
+      agentWorking || blockingRunState.kind === "working";
+    if (currentlyWorking) {
+      if (!trackedTurn.observedWorking) {
+        updateLocalQueueRuntimeState(scope, (current) =>
+          current.trackedDispatchedTurn
+            ? {
+                ...current,
+                trackedDispatchedTurn: {
+                  ...current.trackedDispatchedTurn,
+                  observedWorking: true,
+                },
+              }
+            : current,
+        );
+      }
+      return;
+    }
+
+    if (blockingRunState.kind === "failed_or_unconfirmed") {
+      setLocalQueuePauseReason(scope, "reply_failed");
+      updateLocalQueueRuntimeState(scope, (current) => ({
+        ...current,
+        trackedDispatchedTurn: null,
+      }));
+      return;
+    }
+
+    if (blockingRunState.kind === "user_canceled") {
+      // User explicitly stopped the in-progress turn: pause remaining queued
+      // prompts instead of immediately firing the next item behind their back.
+      if (items.length > 0 && pauseReason === null) {
+        setLocalQueuePauseReason(scope, "reply_failed");
+      }
+      updateLocalQueueRuntimeState(scope, (current) => ({
+        ...current,
+        trackedDispatchedTurn: null,
+      }));
+      return;
+    }
+
+    const isNewSucceededRun =
+      blockingRunState.kind === "succeeded" &&
+      (trackedTurn.observedWorking ||
+        blockingRunState.runId !== trackedTurn.baselineRunId ||
+        blockingRunState.revision > trackedTurn.baselineRunRevision);
+
+    const isNewAgentReplyMessage =
+      latestAgentMessageMs >= trackedTurn.dispatchedAtMs - 1_000;
+
+    // Also allow advancing when the tracked run was observed working and the
+    // caller cleared runStatuses after a clean completion without any failure.
+    const cleanObservedFinish =
+      trackedTurn.observedWorking && blockingRunState.kind === "none";
+
+    if (isNewSucceededRun || isNewAgentReplyMessage || cleanObservedFinish) {
+      updateLocalQueueRuntimeState(scope, (current) => ({
+        ...current,
+        trackedDispatchedTurn: null,
+      }));
+    }
+  }, [
+    agentWorking,
+    blockingRunState,
+    items.length,
+    latestAgentMessageMs,
     pauseReason,
     scope,
-    scopeKey,
+    trackedTurn,
   ]);
 
   const dispatchItem = useCallback(
@@ -252,21 +418,43 @@ export function LocalQueueBar({
       item: LocalQueuedPromptItem,
       mode: "normal" | "steer",
     ): Promise<boolean> => {
-      if (dispatchInFlightRef.current || !canCompose) {
+      if (
+        dispatchInFlightRef.current ||
+        !canCompose ||
+        modelSwitchLocked ||
+        sharedUpdateInFlightRef?.current
+      ) {
         return false;
       }
+      const existingRuntime = getLocalQueueRuntimeState(scope);
+      if (existingRuntime.inFlightItemId !== null) {
+        return false;
+      }
+
       dispatchInFlightRef.current = true;
       const capturedScopeKey = scopeKey;
-      setDispatchingItemId(item.id);
+      const trackingKey = createTeamHubIdempotencyKey();
+      const baselineRunId =
+        blockingRunState.kind === "none" ? null : blockingRunState.runId;
+      const baselineRunRevision =
+        blockingRunState.kind === "none" ? -1 : blockingRunState.revision;
+
+      updateLocalQueueRuntimeState(scope, (current) => ({
+        ...current,
+        inFlightItemId: item.id,
+        inFlightTrackingKey: trackingKey,
+      }));
       setQueueError(null);
-      if (mode === "normal") {
-        dispatchGateRef.current = "awaiting_run_start";
-      }
+
+      let committedMessageId: string | null = null;
+      const dispatchedAtMs = Date.now();
 
       try {
         const outcome = await onSendMessage({
           body: item.body,
+          contextMessages: [],
           ...(mode === "steer" ? { deliveryMode: "steer" as const } : {}),
+          documentContexts: [],
           ...(item.documentReferences.length > 0
             ? { documentReferences: [...item.documentReferences] }
             : {}),
@@ -275,20 +463,90 @@ export function LocalQueueBar({
           ...(item.mentionTokens
             ? { mentionTokens: { ...item.mentionTokens } }
             : {}),
+          messageIdempotencyKey: trackingKey,
+          onCommitted: (messageId) => {
+            committedMessageId = messageId;
+            // Authoritative server confirmation (including deferred high-risk
+            // confirmation): remove item now and arm turn tracking.
+            removeLocalQueueItem(scope, item.id);
+            updateLocalQueueRuntimeState(scope, (current) => ({
+              ...current,
+              inFlightItemId:
+                current.inFlightItemId === item.id
+                  ? null
+                  : current.inFlightItemId,
+              inFlightTrackingKey:
+                current.inFlightTrackingKey === trackingKey
+                  ? null
+                  : current.inFlightTrackingKey,
+              trackedDispatchedTurn:
+                mode === "normal"
+                  ? {
+                      baselineRunId,
+                      baselineRunRevision,
+                      committedMessageId: messageId,
+                      dispatchedAtMs: Date.now(),
+                      observedWorking: false,
+                    }
+                  : current.trackedDispatchedTurn,
+            }));
+          },
           ...(item.skillReferences.length > 0
             ? { skillReferences: [...item.skillReferences] }
             : {}),
         });
-        if (outcome === false) {
-          setLocalQueuePauseReason(scope, "send_failed");
-          dispatchGateRef.current = "idle";
+
+        if (outcome === "blocked_high_risk") {
+          setLocalQueuePauseReason(scope, "high_risk_blocked");
+          updateLocalQueueRuntimeState(scope, (current) => ({
+            ...current,
+            inFlightItemId: null,
+            inFlightTrackingKey: null,
+            trackedDispatchedTurn: null,
+          }));
           return false;
         }
-        removeLocalQueueItem(scope, item.id);
+
+        if (outcome === false) {
+          setLocalQueuePauseReason(scope, "send_failed");
+          updateLocalQueueRuntimeState(scope, (current) => ({
+            ...current,
+            inFlightItemId: null,
+            inFlightTrackingKey: null,
+            trackedDispatchedTurn: null,
+          }));
+          return false;
+        }
+
+        // If the host send handler resolved cleanly without invoking onCommitted
+        // (e.g., simplified test harness), commit item removal & turn tracking here.
+        if (!committedMessageId) {
+          removeLocalQueueItem(scope, item.id);
+          updateLocalQueueRuntimeState(scope, (current) => ({
+            ...current,
+            inFlightItemId: null,
+            inFlightTrackingKey: null,
+            trackedDispatchedTurn:
+              mode === "normal"
+                ? {
+                    baselineRunId,
+                    baselineRunRevision,
+                    committedMessageId: null,
+                    dispatchedAtMs,
+                    observedWorking: false,
+                  }
+                : current.trackedDispatchedTurn,
+          }));
+        }
         return true;
       } catch {
         setLocalQueuePauseReason(scope, "send_failed");
-        dispatchGateRef.current = "idle";
+        updateLocalQueueRuntimeState(scope, (current) => ({
+          ...current,
+          inFlightItemId: null,
+          inFlightTrackingKey: null,
+          trackedDispatchedTurn: null,
+        }));
         if (
           mountedRef.current &&
           activeScopeKeyRef.current === capturedScopeKey
@@ -301,44 +559,41 @@ export function LocalQueueBar({
         return false;
       } finally {
         dispatchInFlightRef.current = false;
-        if (mountedRef.current) {
-          setDispatchingItemId(null);
-        }
       }
     },
-    [canCompose, onSendMessage, scope, scopeKey, t],
+    [
+      blockingRunState,
+      canCompose,
+      modelSwitchLocked,
+      onSendMessage,
+      scope,
+      scopeKey,
+      sharedUpdateInFlightRef,
+      t,
+    ],
   );
 
-  // Track run transitions and auto-dispatch the head item ONLY when:
-  // - queue is armed (pauseReason === null),
-  // - no item is currently being edited (Wait While Editing),
-  // - no unacknowledged reply failure exists (Fail-Safe Pause),
-  // - the active run has completed cleanly (agentWorking === false & gate idle).
+  // Strict auto-dispatch gate: fires head item ONLY when:
+  // - live run statuses have synchronized (prevents route-return false-idle),
+  // - room is not working and tracked previous turn has confirmed completion,
+  // - queue is armed (pauseReason === null) and no unacknowledged failure exists,
+  // - no item is being edited (Wait While Editing),
+  // - no model switch PATCH is in flight (Recovery <-> Queue Interlock).
   useEffect(() => {
-    const wasWorking = prevAgentWorkingRef.current;
-    prevAgentWorkingRef.current = agentWorking;
-
-    if (agentWorking) {
-      if (dispatchGateRef.current === "awaiting_run_start") {
-        dispatchGateRef.current = "awaiting_run_finish";
-      } else if (items.length > 0) {
-        dispatchGateRef.current = "awaiting_run_finish";
-      }
-      return;
-    }
-
-    if (wasWorking && !agentWorking) {
-      dispatchGateRef.current = "idle";
-    }
-
     if (
+      !runStatusesSynchronized ||
       !canCompose ||
+      agentWorking ||
+      blockingRunState.kind === "working" ||
       items.length === 0 ||
       pauseReason !== null ||
       isEditing ||
       hasUnacknowledgedFailure ||
+      modelSwitchLocked ||
+      sharedUpdateInFlightRef?.current ||
       dispatchInFlightRef.current ||
-      dispatchGateRef.current !== "idle"
+      dispatchingItemId !== null ||
+      trackedTurn !== null
     ) {
       return;
     }
@@ -348,12 +603,18 @@ export function LocalQueueBar({
     void dispatchItem(head, "normal");
   }, [
     agentWorking,
+    blockingRunState.kind,
     canCompose,
     dispatchItem,
+    dispatchingItemId,
     hasUnacknowledgedFailure,
     isEditing,
     items,
+    modelSwitchLocked,
     pauseReason,
+    runStatusesSynchronized,
+    sharedUpdateInFlightRef,
+    trackedTurn,
   ]);
 
   const visibleError =
@@ -368,23 +629,36 @@ export function LocalQueueBar({
     pauseReason ?? (hasUnacknowledgedFailure ? "reply_failed" : null);
 
   function startEditing(item: LocalQueuedPromptItem) {
-    setEditingState({
-      draft: item.body,
-      itemId: item.id,
-      scopeKey,
-    });
+    updateLocalQueueRuntimeState(scope, (current) => ({
+      ...current,
+      editingDraft: item.body,
+      editingItemId: item.id,
+    }));
   }
 
   function cancelEditing() {
-    setEditingState(null);
+    updateLocalQueueRuntimeState(scope, (current) => ({
+      ...current,
+      editingDraft: "",
+      editingItemId: null,
+    }));
   }
 
   function saveEditing() {
     if (!editingItemId) return;
     if (!editingDraft.trim()) return;
     const saved = updateLocalQueueItem(scope, editingItemId, editingDraft);
-    if (saved) {
-      setEditingState(null);
+    if (saved.ok) {
+      setQueueError(null);
+      updateLocalQueueRuntimeState(scope, (current) => ({
+        ...current,
+        editingDraft: "",
+        editingItemId: null,
+      }));
+    } else if (saved.reason === "storage_error") {
+      setQueueError({ message: t(m.queueStorageError), scopeKey });
+    } else if (saved.reason === "limit_exceeded") {
+      setQueueError({ message: t(m.queueFullError), scopeKey });
     }
   }
 
@@ -403,15 +677,53 @@ export function LocalQueueBar({
   }
 
   function handleResume() {
-    if (isEditing || dispatchInFlightRef.current || items.length === 0) return;
-    setQueueError(null);
-    setAcknowledgedFailure({ failureKey: latestFailureKey, scopeKey });
-    setLocalQueuePauseReason(scope, null);
-    if (agentWorking) {
-      dispatchGateRef.current = "awaiting_run_finish";
+    if (
+      isEditing ||
+      modelSwitchLocked ||
+      sharedUpdateInFlightRef?.current ||
+      dispatchInFlightRef.current ||
+      dispatchingItemId !== null ||
+      items.length === 0
+    ) {
       return;
     }
-    dispatchGateRef.current = "idle";
+    setQueueError(null);
+    const ackKey =
+      blockingRunState.kind === "failed_or_unconfirmed"
+        ? blockingRunState.runKey
+        : runtimeState.acknowledgedRunKey;
+    const unpaused = setLocalQueuePauseReason(scope, null);
+    if (!unpaused) {
+      setQueueError({ message: t(m.queueStorageError), scopeKey });
+      return;
+    }
+    updateLocalQueueRuntimeState(scope, (current) => ({
+      ...current,
+      acknowledgedRunKey: ackKey,
+      trackedDispatchedTurn:
+        agentWorking || blockingRunState.kind === "working"
+          ? {
+              baselineRunId:
+                blockingRunState.kind === "none"
+                  ? null
+                  : blockingRunState.runId,
+              baselineRunRevision:
+                blockingRunState.kind === "none"
+                  ? -1
+                  : blockingRunState.revision,
+              committedMessageId: null,
+              dispatchedAtMs: Date.now(),
+              observedWorking: true,
+            }
+          : null,
+    }));
+    if (
+      agentWorking ||
+      blockingRunState.kind === "working" ||
+      !runStatusesSynchronized
+    ) {
+      return;
+    }
     const head = items[0];
     if (head) {
       void dispatchItem(head, "normal");
@@ -419,18 +731,13 @@ export function LocalQueueBar({
   }
 
   function handleClearAll() {
-    if (dispatchInFlightRef.current) return;
-    setEditingState(null);
+    if (dispatchInFlightRef.current || dispatchingItemId !== null) return;
     setQueueError(null);
-    dispatchGateRef.current = "idle";
     clearLocalQueueScope(scope);
   }
 
   function handleRemoveItem(itemId: string) {
     if (dispatchingItemId === itemId) return;
-    if (editingItemId === itemId) {
-      setEditingState(null);
-    }
     removeLocalQueueItem(scope, itemId);
   }
 
@@ -438,11 +745,22 @@ export function LocalQueueBar({
     ? t(m.queueEditingNotice)
     : effectivePauseReason === "restored_after_reload"
       ? t(m.queuePausedReloadNotice, { count: items.length })
-      : effectivePauseReason === "send_failed"
-        ? t(m.queueSendError)
-        : effectivePauseReason === "reply_failed"
-          ? t(m.queuePausedFailureNotice)
-          : null;
+      : effectivePauseReason === "high_risk_blocked"
+        ? t(m.queueHighRiskPausedNotice)
+        : effectivePauseReason === "send_failed"
+          ? t(m.queueSendError)
+          : effectivePauseReason === "reply_failed"
+            ? t(m.queuePausedFailureNotice)
+            : null;
+
+  const resumeDisabled =
+    isEditing || modelSwitchLocked || Boolean(dispatchingItemId) || !canCompose;
+
+  const resumeTitle = isEditing
+    ? t(m.queueResumeDisabledEditingTitle)
+    : modelSwitchLocked
+      ? t(m.queueResumeDisabledSwitchingTitle)
+      : t(m.queueResumeAction);
 
   return (
     <section
@@ -501,16 +819,10 @@ export function LocalQueueBar({
                       className="h-6 gap-1 px-2 text-[11px]"
                       data-testid="local-queue-resume"
                       data-voice-risk="never"
-                      disabled={
-                        isEditing || Boolean(dispatchingItemId) || !canCompose
-                      }
+                      disabled={resumeDisabled}
                       onClick={handleResume}
                       size="compact"
-                      title={
-                        isEditing
-                          ? t(m.queueResumeDisabledEditingTitle)
-                          : t(m.queueResumeAction)
-                      }
+                      title={resumeTitle}
                       tone="primary"
                       type="button"
                     >
@@ -584,11 +896,11 @@ export function LocalQueueBar({
                         className="w-full min-h-14 resize-y rounded-lg border border-border bg-card px-2 py-1.5 text-xs leading-5 text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         data-testid="local-queue-edit-textarea"
                         onChange={(event) =>
-                          setEditingState({
-                            draft: event.target.value,
-                            itemId: item.id,
-                            scopeKey,
-                          })
+                          updateLocalQueueRuntimeState(scope, (current) => ({
+                            ...current,
+                            editingDraft: event.target.value,
+                            editingItemId: item.id,
+                          }))
                         }
                         onKeyDown={handleEditKeyDown}
                         ref={editTextareaRef}
@@ -658,7 +970,9 @@ export function LocalQueueBar({
                           className="h-6 gap-1 px-1.5 text-[11px]"
                           data-testid={`local-queue-steer-${item.id}`}
                           data-voice-risk="never"
-                          disabled={Boolean(dispatchingItemId)}
+                          disabled={
+                            Boolean(dispatchingItemId) || modelSwitchLocked
+                          }
                           onClick={() => void dispatchItem(item, "steer")}
                           size="compact"
                           title={t(m.queueSteerNowTitle)}

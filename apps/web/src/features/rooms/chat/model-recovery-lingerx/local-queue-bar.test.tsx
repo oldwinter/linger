@@ -14,9 +14,12 @@ import { LocalQueueBar, type LocalQueueEnqueueFn } from "./local-queue-bar";
 import {
   clearAllLocalQueuedPrompts,
   enqueueLocalQueueItem,
+  getLocalQueueSnapshot,
+  localQueueStorageKey,
   type LocalQueueScope,
   resetLocalQueueMemoryForReloadTest,
 } from "./local-queue-storage";
+import { setModelSwitchInFlight } from "./model-recovery-turn-store";
 
 const SCOPE: LocalQueueScope = {
   accountId: "acct-alice",
@@ -270,5 +273,206 @@ describe("LocalQueueBar", () => {
       clearLocalAuthenticatedStorage();
     });
     expect(screen.queryByTestId("local-queue-bar")).toBeNull();
+  });
+
+  it("isolates draft context, interlocks with model-switch PATCH, and retains item A + pauses on server reject or high-risk block (P1-3, P1-4, P1-5, P1-6)", async () => {
+    const scopeKey = localQueueStorageKey(SCOPE);
+    enqueueLocalQueueItem(SCOPE, { body: "Item A sensitive" });
+    enqueueLocalQueueItem(SCOPE, { body: "Item B follow-up" });
+    resetLocalQueueMemoryForReloadTest();
+
+    // Lock model switch in flight -> Resume must be disabled and blocked.
+    setModelSwitchInFlight(scopeKey, true);
+    const onSendMessage = vi
+      .fn()
+      .mockResolvedValueOnce("blocked_high_risk")
+      .mockRejectedValueOnce(new Error("Server rejected"));
+
+    render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+
+    expect(screen.getByTestId("local-queue-resume")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Release model switch lock -> Resume attempts Item A with explicit empty contextMessages + idempotency key.
+    act(() => {
+      setModelSwitchInFlight(scopeKey, false);
+    });
+    expect(screen.getByTestId("local-queue-resume")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(onSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: "Item A sensitive",
+        contextMessages: [],
+        documentContexts: [],
+        messageIdempotencyKey: expect.any(String),
+      }),
+    );
+
+    // High-risk block keeps Item A at head of queue, pauses with high_risk_blocked, never advances to B.
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-pause-reason",
+        "high_risk_blocked",
+      ),
+    );
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Item A sensitive",
+      "Item B follow-up",
+    ]);
+
+    // Server reject keeps Item A at head of queue, pauses with send_failed, never drops A or sends B.
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-pause-reason",
+        "send_failed",
+      ),
+    );
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Item A sensitive",
+      "Item B follow-up",
+    ]);
+  });
+
+  it("advances without deadlocking when SSE delivers only a terminal completed run, and pauses on interrupted or detail-less stopped runs (P1-6, P1-7)", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    enqueueLocalQueueItem(SCOPE, { body: "First task" });
+    enqueueLocalQueueItem(SCOPE, { body: "Second task" });
+    resetLocalQueueMemoryForReloadTest();
+
+    const { rerender } = render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+
+    // Resume dispatches First task (no intermediate working event occurs).
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+
+    // Terminal-only SSE arrival (skipped active -> directly completed + replied: true) must advance to Second task!
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            finished_at: new Date().toISOString(),
+            id: "rs-terminal-only",
+            replied: true,
+            revision: 5,
+            run_id: "run-terminal-only",
+            status: "completed",
+            updated_at: new Date().toISOString(),
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+    expect(onSendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ body: "Second task" }),
+    );
+
+    // Enqueue a third item while an interrupted/resumable run is present -> MUST pause (P1-7).
+    act(() => {
+      enqueueLocalQueueItem(SCOPE, { body: "Third task" });
+    });
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            failure: { code: "interrupted" },
+            id: "rs-interrupted",
+            replied: false,
+            resume_available: true,
+            revision: 6,
+            run_id: "run-interrupted",
+            status: "aborted",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      ),
+    );
+    expect(onSendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds auto-dispatch until runStatusesSynchronized is true and preserves unsaved inline edit across unmount/remount (P1-8)", () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const added = enqueueLocalQueueItem(SCOPE, { body: "Original unsaved" });
+    if (!added.ok) throw new Error("expected ok");
+
+    // Mount with runStatusesSynchronized=false -> MUST NOT blind-send even when agentWorking=false.
+    const first = render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        runStatusesSynchronized={false}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Start inline editing and type unsaved draft, then simulate route switch (unmount + remount).
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${added.item.id}`));
+    const textarea = screen.getByTestId("local-queue-edit-textarea");
+    fireEvent.change(textarea, {
+      target: { value: "Half-finished edit before route switch" },
+    });
+    first.unmount();
+
+    // Remount with synchronized=true and agentWorking=false -> MUST stay in editing state with unsaved draft and 0 sends!
+    render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        runStatusesSynchronized
+        scope={SCOPE}
+      />,
+    );
+    expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+      "data-queue-editing",
+      "true",
+    );
+    expect(screen.getByTestId("local-queue-edit-textarea")).toHaveValue(
+      "Half-finished edit before route switch",
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
   });
 });

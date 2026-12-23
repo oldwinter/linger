@@ -27,9 +27,14 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { LocalComputer } from "../../members/agent-move-target";
 import { modelRecoveryLingerxMessages } from "./model-recovery-lingerx.messages";
 import {
+  buildLocalModelsCenterHref,
   ModelRecoveryStrip,
   type ModelRecoveryStripProps,
 } from "./model-recovery-strip";
+import {
+  clearAllModelRecoveryTurnState,
+  isModelSwitchInFlight,
+} from "./model-recovery-turn-store";
 
 const TENANT_ID = "tenant-northstar";
 const ROOM_ID = "room-direct-1";
@@ -306,6 +311,8 @@ function renderStrip(options: {
 describe("ModelRecoveryStrip", () => {
   afterEach(() => {
     resetLanguageForTest();
+    clearAllModelRecoveryTurnState();
+    vi.restoreAllMocks();
   });
 
   it("switches model with source_room_id, resends the last prompt, and enforces a synchronous re-entrancy lock on rapid clicks", async () => {
@@ -369,7 +376,11 @@ describe("ModelRecoveryStrip", () => {
 
     await waitFor(() => expect(onResendPrompt).toHaveBeenCalledTimes(1));
     expect(onResendPrompt).toHaveBeenCalledWith(
-      "Draft the Q4 launch checklist",
+      expect.objectContaining({
+        body: "Draft the Q4 launch checklist",
+        messageIdempotencyKey: expect.any(String),
+        targetIsLocal: true,
+      }),
     );
     // Strip collapses automatically after successful switch + resend.
     await waitFor(() =>
@@ -424,10 +435,12 @@ describe("ModelRecoveryStrip", () => {
       expect(
         screen.queryByTestId("model-recovery-chip-gemini:gemini-2.5-pro"),
       ).toBeNull();
+      // P1-2: More models… is strictly hidden in Air-Gap mode to prevent cloud/5s-polling dialog.
+      expect(screen.queryByTestId("model-recovery-more-models")).toBeNull();
       expect(fetchSpy).not.toHaveBeenCalled();
       first.unmount();
 
-      // When Air-Gap has 0 ready local models, offer Open Local Models guidance button.
+      // When Air-Gap has 0 ready local models, offer Open Local Models guidance button with target computerId (P2-4).
       const second = renderStrip({
         airgapEnabled: true,
         localModelState: "absent",
@@ -443,8 +456,12 @@ describe("ModelRecoveryStrip", () => {
         "model-recovery-open-local-models",
       );
       expect(openModelsBtn).toBeVisible();
+      expect(screen.queryByTestId("model-recovery-more-models")).toBeNull();
       fireEvent.click(openModelsBtn);
-      expect(second.onOpenLocalModels).toHaveBeenCalledTimes(1);
+      expect(second.onOpenLocalModels).toHaveBeenCalledWith("comp-1");
+      expect(buildLocalModelsCenterHref(TENANT_ID, "comp-1")).toBe(
+        `/t/${TENANT_ID}/settings/models?tab=local&computer=comp-1`,
+      );
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
@@ -514,5 +531,209 @@ describe("ModelRecoveryStrip", () => {
       expect(text, `zh-CN.${key} no polite you`).not.toContain("\u60a8");
       expect(text, `zh-CN.${key} no ASCII ellipsis`).not.toContain("...");
     }
+  });
+
+  it("blocks PATCH, presence POST, and resend on click when offline and hides More models (P1-2)", async () => {
+    const { onResendPrompt, patchSpy } = renderStrip({
+      localModelState: "loaded",
+      overrides: { roomStatus: "offline" },
+    });
+
+    expect(screen.queryByTestId("model-recovery-more-models")).toBeNull();
+    fireEvent.click(
+      screen.getByTestId(
+        "model-recovery-chip-pi:localmodels-library/qwen3-coder-30b",
+      ),
+    );
+
+    const err = await screen.findByTestId("model-recovery-error");
+    expect(err).toHaveTextContent(/offline/i);
+    expect(patchSpy).not.toHaveBeenCalled();
+    expect(onResendPrompt).not.toHaveBeenCalled();
+  });
+
+  it("freezes local origin across registration changes on same failure turn and keeps strip open when high-risk blocks resend (P1-3)", async () => {
+    const onResendPrompt = vi.fn().mockResolvedValue("blocked_high_risk");
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body }) => ({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
+      }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    seedLocalModels(queryClient, "loaded");
+
+    const localReg = makeAgent({
+      runtime: {
+        model: "localmodels-library/qwen3-coder-30b",
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "pi",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    });
+    const failedRun = makeFailedRun({
+      failure: { code: "local_model_unavailable", runtime_type: "pi" },
+    });
+
+    const baseProps: ModelRecoveryStripProps = {
+      agentWorking: false,
+      client: runtime.client,
+      computers: [makeComputer()],
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: localReg,
+      onResendPrompt,
+      orderedMessages: [makePromptMessage("Send secret token")],
+      room: makeRoom(),
+      runStatuses: [failedRun],
+      tenantId: TENANT_ID,
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          <ModelRecoveryStrip {...baseProps} />
+        </AirgapProvider>
+      </QueryClientProvider>,
+    );
+
+    // Click cloud chip -> resend returns "blocked_high_risk" -> strip must stay visible!
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(onResendPrompt).toHaveBeenCalledTimes(1));
+    expect(onResendPrompt).toHaveBeenCalledWith(
+      expect.objectContaining({ targetIsLocal: false }),
+    );
+    expect(screen.getByTestId("model-recovery-strip")).toBeVisible();
+
+    // Even after registration mutated to GPT-5.4, same failure turn preserves local->cloud disclosure
+    // and keeps original failed local model excluded!
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          <ModelRecoveryStrip
+            {...baseProps}
+            directAgentRegistration={makeAgent({
+              configuration_revision: 8,
+              runtime: {
+                model: "gpt-5.4",
+                placement: {
+                  computer_id: "comp-1",
+                  runtime_type: "codex",
+                  type: "local",
+                  workspace_grant_id: "grant-1",
+                },
+              },
+            })}
+          />
+        </AirgapProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("model-recovery-cloud-disclosure")).toBeVisible();
+    expect(
+      screen.queryByTestId(
+        "model-recovery-chip-pi:localmodels-library/qwen3-coder-30b",
+      ),
+    ).toBeNull();
+    const geminiChip = screen.getByTestId(
+      "model-recovery-chip-gemini:gemini-2.5-pro",
+    );
+    expect(geminiChip).toHaveAttribute("data-cloud-disclosure", "true");
+    expect(geminiChip).toHaveTextContent("Cloud · Gemini");
+  });
+
+  it("cancels stale resend if unmounted or superseded by a newer run while PATCH is in flight, and exposes switch lock (P1-5)", async () => {
+    let resolvePatch!: (value: unknown) => void;
+    const scopeKey = "scope-p1-5";
+    const { onResendPrompt, patchSpy, unmount } = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+    expect(isModelSwitchInFlight(scopeKey)).toBe(true);
+
+    // Unmount (e.g. room switch) before PATCH returns.
+    unmount();
+
+    await act(async () => {
+      resolvePatch({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    expect(onResendPrompt).not.toHaveBeenCalled();
+    expect(isModelSwitchInFlight(scopeKey)).toBe(false);
+  });
+
+  it("persists dismiss per failure turn across remounts and resets mode to Switch & resend on a new failure turn (P2-3)", () => {
+    const scopeKey = "scope-p2-3";
+    const first = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+    });
+
+    // Switch mode to Switch only and dismiss this failure turn.
+    fireEvent.click(screen.getByTestId("model-recovery-mode-only"));
+    expect(screen.getByTestId("model-recovery-mode-only")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("model-recovery-dismiss"));
+    expect(screen.queryByTestId("model-recovery-strip")).toBeNull();
+    first.unmount();
+
+    // Remounting with the SAME failure turn must remain dismissed.
+    const sameTurnRemount = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+    });
+    expect(screen.queryByTestId("model-recovery-strip")).toBeNull();
+    sameTurnRemount.unmount();
+
+    // Mounting with a BRAND NEW failure turn renders again and defaults back to Switch & resend.
+    renderStrip({
+      localModelState: "loaded",
+      overrides: {
+        runStatuses: [
+          makeFailedRun({
+            created_at: "2026-12-23T12:02:00Z",
+            finished_at: "2026-12-23T12:02:05Z",
+            id: "rs-fail-2",
+            run_id: "run-fail-2",
+            updated_at: "2026-12-23T12:02:05Z",
+          }),
+        ],
+        scopeKey,
+      },
+    });
+    expect(screen.getByTestId("model-recovery-strip")).toBeVisible();
+    expect(screen.getByTestId("model-recovery-mode-resend")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 });

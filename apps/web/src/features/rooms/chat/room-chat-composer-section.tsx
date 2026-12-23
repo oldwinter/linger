@@ -66,6 +66,7 @@ import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
 import {
   hasStoredLocalQueue,
   readRoomComposerDraft,
+  resolveQueuedSubmissionRoute,
   writeRoomComposerDraft,
 } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
@@ -132,10 +133,10 @@ const StarterCards = lazy(async () => ({
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
 }));
+const loadModelRecoverySlot = () =>
+  import("./model-recovery-lingerx/model-recovery-composer-slot");
 const ModelRecoveryComposerSlot = lazy(async () => ({
-  default: (
-    await import("./model-recovery-lingerx/model-recovery-composer-slot")
-  ).ModelRecoveryComposerSlot,
+  default: (await loadModelRecoverySlot()).ModelRecoveryComposerSlot,
 }));
 
 const ComposerNetwork = lazy(
@@ -404,11 +405,16 @@ export function RoomChatComposerSection({
     [draftScope.accountId, room.side_chat_of_room_id, roomId, tenantId],
   );
   const localQueueEnqueueRef = useRef<
-    | ((
-        composition: MessageComposition,
-      ) =>
+    | ((composition: MessageComposition) =>
         | { readonly ok: true }
-        | { readonly ok: false; readonly reason: "empty" | "limit_exceeded" })
+        | {
+            readonly ok: false;
+            readonly reason:
+              | "empty"
+              | "invalid_scope"
+              | "limit_exceeded"
+              | "storage_error";
+          })
     | null
   >(null);
   const sharedModelSwitchInFlightRef = useRef(false);
@@ -440,20 +446,43 @@ export function RoomChatComposerSection({
     },
     [localQueueScopeKey],
   );
-  const hasTerminalFailureCandidate = useMemo(
-    () =>
-      agentStreaming.runStatuses.some(
-        (run) =>
-          Boolean(run.failure) ||
-          (!isRunWorking(run) &&
-            !run.replied &&
-            run.stop_reason !== "canceled" &&
-            run.stop_reason !== "cancelled"),
-      ),
-    [agentStreaming.runStatuses],
-  );
+  // Narrow lazy-load trigger: mount only when the LATEST foreground run in this
+  // Room ended in an active (non-superseded) failure, or a local queue exists.
+  const roomRunStatuses = agentStreaming.runStatuses;
+  const hasCurrentForegroundFailure = useMemo(() => {
+    const targetId = directAgentPeer?.id;
+    let latest: (typeof roomRunStatuses)[number] | undefined;
+    for (let i = roomRunStatuses.length - 1; i >= 0; i -= 1) {
+      const run = roomRunStatuses[i];
+      if (!run || run.visibility_kind?.startsWith("background_")) continue;
+      if (targetId && run.agent.id !== targetId) continue;
+      latest = run;
+      break;
+    }
+    if (
+      !latest ||
+      isRunWorking(latest) ||
+      latest.replied ||
+      latest.resume_available ||
+      latest.stop_reason === "canceled" ||
+      latest.stop_reason === "cancelled"
+    ) {
+      return false;
+    }
+    const anchorMs = Date.parse(latest.finished_at ?? latest.updated_at);
+    for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
+      const msg = orderedMessages[i];
+      if (!msg || msg.message_kind !== "conversation" || msg.card) continue;
+      const msgMs = Date.parse(msg.created_at);
+      if (Number.isFinite(msgMs) && Number.isFinite(anchorMs)) {
+        return msgMs <= anchorMs;
+      }
+      break;
+    }
+    return true;
+  }, [directAgentPeer?.id, orderedMessages, roomRunStatuses]);
   const shouldMountModelRecoverySlot =
-    localQueueActivated || hasLocalQueueItems || hasTerminalFailureCandidate;
+    localQueueActivated || hasLocalQueueItems || hasCurrentForegroundFailure;
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -582,6 +611,7 @@ export function RoomChatComposerSection({
     readonly composition: MessageComposition;
     readonly preview: AirlockRedactionPreview;
     readonly channel: PrivacyChannelStatus;
+    readonly clearComposerDraft?: boolean;
   } | null>(null);
   const handleOverviewSync = useCallback(
     (next: PrivacyRouterOverview | undefined) => {
@@ -833,6 +863,83 @@ export function RoomChatComposerSection({
     [roomId, sendMessage, completed],
   );
 
+  const deliverConfirmedComposition = useCallback(
+    (composition: MessageComposition) => {
+      const route = resolveQueuedSubmissionRoute(
+        composition,
+        hasLocalQueueItems || hasStoredLocalQueue(localQueueScope),
+      );
+      if (route === "local_queue") {
+        if (localQueueEnqueueRef.current) {
+          if (!localQueueEnqueueRef.current(composition).ok) return false;
+          setActivatedQueueScopeKey(localQueueScopeKey);
+          return undefined;
+        }
+        return loadModelRecoverySlot().then((mod) => {
+          const res = mod.enqueueLocalQueueItem(localQueueScope, composition);
+          if (!res.ok) {
+            mod.notifyQueueEnqueueFailure(res.reason);
+            return false;
+          }
+          setActivatedQueueScopeKey(localQueueScopeKey);
+          return undefined;
+        });
+      }
+      if (route === "block_mixed") {
+        void loadModelRecoverySlot().then((mod) =>
+          mod.notifyQueueMixedOrderBlocked(),
+        );
+        return false;
+      }
+      return commitSend(composition);
+    },
+    [commitSend, hasLocalQueueItems, localQueueScope, localQueueScopeKey],
+  );
+
+  const sendGuardedMessage = useCallback(
+    (
+      composition: MessageComposition,
+      options?: {
+        readonly clearComposerDraft?: boolean;
+        readonly targetIsLocalOverride?: boolean;
+        readonly targetRuntimeLabel?: string;
+      },
+    ) => {
+      const overview = airlockOverviewRef.current;
+      const channel: PrivacyChannelStatus =
+        options?.targetIsLocalOverride === false
+          ? {
+              kind: "direct",
+              runtimeLabel: options.targetRuntimeLabel ?? "Cloud",
+            }
+          : options?.targetIsLocalOverride === true
+            ? { kind: "local" }
+            : privacyChannelRef.current;
+      const checker = draftCheckerRef.current;
+      if (
+        checker &&
+        overview &&
+        channel.kind !== "local" &&
+        (channel.kind === "direct" || overview.policy?.mode !== "off") &&
+        composition.body.trim().length > 0
+      ) {
+        const preview = checker(composition.body);
+        if (preview.blockedCount > 0) {
+          setPendingHighRiskSend({
+            channel,
+            clearComposerDraft: options?.clearComposerDraft ?? false,
+            composition,
+            preview,
+          });
+          return "blocked_high_risk" as const;
+        }
+      }
+      setPendingHighRiskSend(null);
+      return deliverConfirmedComposition(composition);
+    },
+    [deliverConfirmedComposition],
+  );
+
   const handleSend = useCallback(
     (composition: MessageComposition) => {
       const matched = parseSlashCommandSubmission(
@@ -849,59 +956,12 @@ export function RoomChatComposerSection({
         matched.command.onSelect(matched.remainder);
         return;
       }
-      const snapshotOverview = airlockOverviewRef.current;
-      const snapshotChannel = privacyChannelRef.current;
-
-      const checker = draftCheckerRef.current;
-      if (
-        checker &&
-        snapshotOverview &&
-        snapshotChannel.kind !== "local" &&
-        (snapshotChannel.kind === "direct" ||
-          snapshotOverview.policy?.mode !== "off") &&
-        composition.body.trim().length > 0
-      ) {
-        const preview = checker(composition.body);
-        if (preview.blockedCount > 0) {
-          setPendingHighRiskSend({
-            composition,
-            preview,
-            channel: snapshotChannel,
-          });
-          return false;
-        }
-      }
-      setPendingHighRiskSend(null);
-      if (
-        composition.deliveryMode === "queue" &&
-        composition.files.length === 0 &&
-        !(composition.documentContexts?.length ?? 0) &&
-        !composition.voiceLiveTurn
-      ) {
-        if (localQueueEnqueueRef.current) {
-          const queuedResult = localQueueEnqueueRef.current(composition);
-          if (!queuedResult.ok) return false;
-          setActivatedQueueScopeKey(localQueueScopeKey);
-          return;
-        }
-        return import("./model-recovery-lingerx/model-recovery-composer-slot").then(
-          ({ enqueueLocalQueueItem }) => {
-            const queuedResult = enqueueLocalQueueItem(localQueueScope, {
-              body: composition.body,
-              documentReferences: composition.documentReferences,
-              mentionTokens: composition.mentionTokens,
-              mentions: composition.mentions,
-              skillReferences: composition.skillReferences,
-            });
-            if (!queuedResult.ok) return false;
-            setActivatedQueueScopeKey(localQueueScopeKey);
-            return undefined;
-          },
-        );
-      }
-      return commitSend(composition);
+      const outcome = sendGuardedMessage(composition, {
+        clearComposerDraft: true,
+      });
+      return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [commitSend, localQueueScope, localQueueScopeKey, slashCommands],
+    [sendGuardedMessage, slashCommands],
   );
 
   const handleAutoResumeAfterDecision = useCallback(async () => {
@@ -1187,11 +1247,7 @@ export function RoomChatComposerSection({
             enqueueRef={localQueueEnqueueRef}
             eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
             onHasLocalQueueItemsChange={handleHasLocalQueueItemsChange}
-            onOpenLocalModels={() =>
-              void navigate(
-                `/t/${encodeURIComponent(tenantId)}/settings/models`,
-              )
-            }
+            onNavigate={(href) => void navigate(href)}
             onOpenModelSwitcher={
               directAgentRegistration &&
               currentActorId &&
@@ -1199,12 +1255,13 @@ export function RoomChatComposerSection({
                 ? () => setModelSwitcherOpenNonce((n) => n + 1)
                 : undefined
             }
-            onSendMessage={commitSend}
+            onSendGuardedMessage={sendGuardedMessage}
             orderedMessages={orderedMessages}
             queueScope={localQueueScope}
             room={room}
             roomStatus={status}
             runStatuses={agentStreaming.runStatuses}
+            runStatusesSynchronized={agentStreaming.synchronized}
             sharedUpdateInFlightRef={sharedModelSwitchInFlightRef}
             tenantId={tenantId}
           />
@@ -1231,19 +1288,24 @@ export function RoomChatComposerSection({
               interactions.composerRef.current?.focus();
             }}
             onMaskAndSend={() => {
-              const { composition, preview } = pendingHighRiskSend;
+              const { clearComposerDraft, composition, preview } =
+                pendingHighRiskSend;
               setPendingHighRiskSend(null);
-              interactions.composerRef.current?.clearDraft();
-              void commitSend({
+              const result = deliverConfirmedComposition({
                 ...composition,
                 body: preview.redactedText,
               });
+              if (clearComposerDraft !== false && result !== false) {
+                interactions.composerRef.current?.clearDraft();
+              }
             }}
             onSendOriginal={() => {
-              const { composition } = pendingHighRiskSend;
+              const { clearComposerDraft, composition } = pendingHighRiskSend;
               setPendingHighRiskSend(null);
-              interactions.composerRef.current?.clearDraft();
-              void commitSend(composition);
+              const result = deliverConfirmedComposition(composition);
+              if (clearComposerDraft !== false && result !== false) {
+                interactions.composerRef.current?.clearDraft();
+              }
             }}
             preview={pendingHighRiskSend.preview}
           />
