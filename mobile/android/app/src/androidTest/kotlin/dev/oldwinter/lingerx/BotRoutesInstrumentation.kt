@@ -12,6 +12,9 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.ViewModelProvider
 import dev.oldwinter.lingerx.core.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 /**
  * Run on an empty, English, offline AVD with the debug and androidTest APKs.
@@ -99,16 +102,26 @@ class BotRoutesInstrumentation : Instrumentation() {
 
     private fun checkPendingVoiceExit() {
         val chat = openOfflineVoiceSource()
-        // Exit in the same main-thread turn, before the deferred response can be applied.
-        runOnMainSync {
-            vm.openVoice(chat.roomId)
-            check(vm.uiState.value.route is AppRoute.Voice && vm.uiState.value.activeVoiceSession == null)
-            check(vm.navigateBack())
+        // Nest the view model's Main.immediate launch in an active event loop. This
+        // queues preparation until after Back even when the offline response is instant.
+        // Only the instrumentation thread waits. Failures return to its test report.
+        runBlocking(Dispatchers.Main) {
+            launch(Dispatchers.Main.immediate) {
+                vm.openVoice(chat.roomId)
+                check(vm.uiState.value.route is AppRoute.Voice && vm.uiState.value.activeVoiceSession == null)
+                check(vm.navigateBack())
+            }
         }
         uiAutomation.waitForIdle(600L, 5_000L)
         val returned = vm.uiState.value
-        check(returned.route == chat && returned.activeVoiceSession == null && returned.minimizedVoice == null)
-        check(!vm.voiceController.state.value.connected)
+        check(returned.route == chat && returned.activeVoiceSession == null)
+        // The demo controller can establish an in-memory preview before Back.
+        // In that case Back must retain the exact chat and Bot in its minimized bar.
+        returned.minimizedVoice?.let { minimized ->
+            check(minimized.returnChat == chat && minimized.roomId == chat.roomId)
+            vm.endVoice(returned)
+        }
+        check(vm.uiState.value.minimizedVoice == null && !vm.voiceController.state.value.connected)
         back()
         visible("Pair a device")
     }
@@ -335,11 +348,23 @@ class BotRoutesInstrumentation : Instrumentation() {
     private fun checkLockTransition(before: IntArray, frames: List<IntArray>, locked: IntArray) {
         val prompt = locked.indices.filter { locked[it] - before[it] > 96 }
         val privateUi = locked.indices.filter { before[it] - locked[it] > 96 }
-        check(prompt.isNotEmpty() && privateUi.isNotEmpty() && frames.isNotEmpty())
-        frames.forEach { frame ->
-            val showsPrompt = prompt.count { frame[it] > before[it] + 32 } > prompt.size / 2
+        val background = locked.indices.filter { kotlin.math.abs(locked[it] - before[it]) <= 16 }
+        check(prompt.isNotEmpty() && privateUi.isNotEmpty() && background.isNotEmpty() && frames.isNotEmpty())
+        fun overlaps(frame: IntArray): Boolean {
+            // Android dims the entire room while the outgoing dialog fades. Compare
+            // prompt ink relative to that common shift, keeping the private-ink test absolute.
+            val changes = IntArray(background.size) { i -> frame[background[i]] - before[background[i]] }
+            changes.sort()
+            val shift = changes[changes.size / 2].coerceAtLeast(0)
+            val showsPrompt = prompt.count { frame[it] - shift > before[it] + 32 } > prompt.size / 2
             val showsPrivateUi = privateUi.count { frame[it] > locked[it] + 16 } > privateUi.size / 10
-            check(!showsPrompt || !showsPrivateUi) { "A private window overlaps the lock prompt" }
+            return showsPrompt && showsPrivateUi
+        }
+        // Calibrate against the actual source and lock pixels on this device and theme.
+        check(overlaps(IntArray(before.size) { (before[it] + locked[it]) / 2 })) { "Missed a blended lock frame" }
+        check(!overlaps(IntArray(before.size) { (before[it] + 48).coerceAtMost(255) })) { "Dimming matched the prompt" }
+        frames.forEachIndexed { index, frame ->
+            check(!overlaps(frame)) { "A private window overlaps the lock prompt in sample $index" }
         }
     }
 
