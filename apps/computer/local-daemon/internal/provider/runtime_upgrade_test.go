@@ -146,8 +146,8 @@ func TestRuntimeMonitorReprobesRetargetedCodexWhileBusy(t *testing.T) {
 			if err := os.Rename(entry+".next", entry); err != nil {
 				t.Fatal(err)
 			}
-			if err := ValidateRuntimeExecutable(old.EntryPath, old.ExecutablePath); err == nil {
-				t.Fatal("cached executable accepted after entry changed")
+			if err := ValidateRuntimeExecutable(old.EntryPath, old.ExecutablePath); !errors.Is(err, ErrRuntimeExecutableChanged) {
+				t.Fatalf("expected a changed executable, got %v", err)
 			}
 			sibling := RuntimeDiagnostic{Type: "claude", Status: "ready", Version: "unchanged"}
 			initial = MergeRuntimeDiagnostics(initial.Diagnostics, []RuntimeDiagnostic{sibling})

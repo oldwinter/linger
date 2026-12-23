@@ -22,6 +22,10 @@ type preAdmissionFailingResolver struct {
 	err error
 }
 
+func (r preAdmissionFailingResolver) Resolve(context.Context, protocol.Command, json.RawMessage) (provider.OperationSpec, error) {
+	return provider.OperationSpec{}, r.err
+}
+
 func TestPreAdmissionRuntimeExecutableReasons(t *testing.T) {
 	for err, want := range map[error]string{
 		provider.ErrRuntimeExecutableChanged:                     "runtime_executable_changed",
@@ -32,10 +36,6 @@ func TestPreAdmissionRuntimeExecutableReasons(t *testing.T) {
 			t.Fatalf("reason = %q, want %q", got, want)
 		}
 	}
-}
-
-func (r preAdmissionFailingResolver) Resolve(context.Context, protocol.Command, json.RawMessage) (provider.OperationSpec, error) {
-	return provider.OperationSpec{}, r.err
 }
 
 func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *testing.T) {
