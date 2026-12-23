@@ -123,8 +123,10 @@ export function ComposerSlashMenu({
   const templateButton = templateTarget ? (
     <button
       className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
-      onClick={() => {
+      onClick={(event) => {
         if (templateTarget.isComposing.current) return;
+        // Keep Enter off the underlying Skill while the panel loads.
+        event.currentTarget.focus();
         startTransition(() => templateTarget.setOpen(true));
       }}
       onKeyDown={(event) => {

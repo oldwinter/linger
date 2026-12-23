@@ -81,7 +81,10 @@ describe("Chat fill-in templates", () => {
   it("keeps Room commands first with no Skills, returns on Escape and leaves Enter to the selected command", async () => {
     render(<MessageComposer slashCommands={[command]} onSend={vi.fn()} />);
     const editor = change("/");
-    const first = await openTemplates();
+    editor.focus();
+    fireEvent.click(await screen.findByRole("button", { name: "Templates" }));
+    expect(editor).not.toHaveFocus();
+    const first = await screen.findByRole("button", { name: "Write an email" });
     expect(first).toHaveFocus();
     fireEvent.keyDown(first, { key: "ArrowDown" });
     const second = screen.getByRole("button", { name: "Make a checklist" });
