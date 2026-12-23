@@ -9468,8 +9468,9 @@ func TestCodexSkillRound3BlindReviewRegressions(t *testing.T) {
 			}
 		}
 
-		// 3) 1,999 preserved symlinks pointing to ONE shared empty dir (deduped to 1 BFS dir).
-		sharedEmpty := filepath.Join(user, "shared-empty")
+		// 3) 1,999 preserved symlinks pointing to ONE in-root shared empty dir
+		// (deduped to 1 BFS dir before consuming the 2,000-dir budget).
+		sharedEmpty := filepath.Join(skillsDir, "00-shared-empty")
 		if err := os.MkdirAll(sharedEmpty, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -9479,14 +9480,24 @@ func TestCodexSkillRound3BlindReviewRegressions(t *testing.T) {
 			}
 		}
 
-		// 4) Trailing unreadable preserved dir sorting AFTER linger-local-*:
-		// early stop must succeed without opening it.
-		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-			trailing := filepath.Join(skillsDir, "zz-trailing-unreadable")
-			if err := os.MkdirAll(trailing, 0o000); err != nil {
+		// 4) Safe trailing preserved dir sorting AFTER linger-local-* holding
+		// 12,000 regular files alongside 10,000 files in good-skill (22,000 >
+		// 20,000): security audit inspects it, while reachability BFS stops
+		// once good-skill is reached so safe trailing assets do not false-fail.
+		goodDir := filepath.Join(shared, "skills", "good-skill")
+		for i := 0; i < 10000; i++ {
+			if err := os.WriteFile(filepath.Join(goodDir, fmt.Sprintf("z-%05d", i)), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = os.Chmod(trailing, 0o700) })
+		}
+		trailingSafe := filepath.Join(skillsDir, "zz-trailing-safe")
+		if err := os.MkdirAll(trailingSafe, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 12000; i++ {
+			if err := os.WriteFile(filepath.Join(trailingSafe, fmt.Sprintf("f-%05d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		done := make(chan error, 1)
@@ -9858,6 +9869,727 @@ func TestCodexSkillRound3BlindReviewRegressions(t *testing.T) {
 		}
 		if !errors.Is(sanitized, syscall.EIO) || !errors.Is(sanitized, os.ErrPermission) {
 			t.Fatalf("stripPathError(joined) lost underlying errors.Is chain: %v", sanitized)
+		}
+	})
+}
+
+func TestCodexSkillRound4BlindReviewRegressions(t *testing.T) {
+	t.Parallel()
+
+	// P1-1: plugins/cache final-path failure must fail closed rather than
+	// leaving canonicalPluginsCache empty and skipping containment checks;
+	// BFS skillsDirPath final-path failure must also fail closed.
+	t.Run("P1_1/plugins_cache_and_bfs_final_path_failure_fail_closed", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		pluginsCache := filepath.Join(shared, "plugins", "cache")
+		writeSyntheticCodexSkill(t, filepath.Join(pluginsCache, "mkt", "plug", "v1", "skills", "plug-skill"), "plug-skill", "Plugin skill")
+		cfg := "[plugins.\"plug@mkt\"]\nenabled = true\n"
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1) Inject final-path failure specifically on plugins/cache -> MUST fail closed.
+		_, errCache := PrepareCodexHome(target, CodexHomeOptions{
+			SharedHome: shared,
+			UserHome:   user,
+			testHooks: &codexSkillTestHooks{
+				resolveRealDirPath: func(p string) (string, error) {
+					if filepath.Clean(p) == filepath.Clean(pluginsCache) {
+						return "", errors.New("simulated final-path failure on plugins/cache")
+					}
+					return resolveRealDirPath(p)
+				},
+			},
+		}, slog.New(&captureLogHandler{}))
+		if !errors.Is(errCache, ErrSkillDirectoryUnreadable) {
+			t.Fatalf("PrepareCodexHome(plugins/cache final-path failure) err = %v, want ErrSkillDirectoryUnreadable", errCache)
+		}
+
+		// 2) Inject final-path failure on target/skills during BFS -> MUST fail closed.
+		targetSkills := filepath.Join(target, "skills")
+		_, errBFS := PrepareCodexHome(target, CodexHomeOptions{
+			SharedHome: shared,
+			UserHome:   user,
+			testHooks: &codexSkillTestHooks{
+				resolveRealDirPath: func(p string) (string, error) {
+					if filepath.Clean(p) == filepath.Clean(targetSkills) {
+						return "", errors.New("simulated final-path failure on target/skills")
+					}
+					return resolveRealDirPath(p)
+				},
+			},
+		}, slog.New(&captureLogHandler{}))
+		if !errors.Is(errBFS, ErrSkillDirectoryUnreadable) {
+			t.Fatalf("PrepareCodexHome(target/skills final-path failure) err = %v, want ErrSkillDirectoryUnreadable", errBFS)
+		}
+	})
+
+	// P1-2: APFS NFC 64-rune dir vs NFD 65-rune alias (omitted name:) must
+	// resolve true on-disk directory spelling BEFORE fallback name length check
+	// so valid 64-rune NFC dir is discovered regardless of alias normalization,
+	// and invalid 65-rune NFC dir is rejected regardless of alias spelling.
+	t.Run("P1_2/apfs_nfc_64_rune_vs_nfd_65_rune_alias_resolved_before_length_check", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX normalization-insensitive symlink test")
+		}
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		agents := filepath.Join(user, ".agents", "skills")
+
+		// 63 'a' + U+00E9 = 64 runes (NFC) vs 63 'a' + 'e' + U+0301 = 65 runes (NFD).
+		nfc64 := strings.Repeat("a", 63) + "\u00e9"
+		nfd65 := strings.Repeat("a", 63) + "e\u0301"
+		realDir := filepath.Join(agents, nfc64)
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		infoNFC, err1 := os.Stat(realDir)
+		infoNFD, err2 := os.Stat(filepath.Join(agents, nfd65))
+		if err1 != nil || err2 != nil || !os.SameFile(infoNFC, infoNFD) {
+			t.Skip("filesystem is not normalization-insensitive")
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "SKILL.md"), []byte("---\ndescription: NFC 64-rune fallback\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Alias sorting BEFORE realDir spelled in NFD (65 runes).
+		alias := filepath.Join(agents, "00-alias")
+		if err := os.Symlink(nfd65, alias); err != nil {
+			t.Fatal(err)
+		}
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user, ProjectRootMarkers: []string{}}
+		projNFD, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(NFD-65 alias -> NFC-64 dir) failed: %v", err)
+		}
+		sumNFD := inspectProjectedCodexSkills(t, target)
+		if sumNFD.LinkCount != 1 {
+			t.Fatalf("expected 64-rune NFC skill to be projected despite NFD-65 alias, got %+v", sumNFD)
+		}
+
+		// Switch alias to NFC spelling -> identical SkillDigest and projection.
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(nfc64, alias); err != nil {
+			t.Fatal(err)
+		}
+		projNFC, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(NFC-64 alias -> NFC-64 dir) failed: %v", err)
+		}
+		if projNFC.SkillDigest != projNFD.SkillDigest {
+			t.Fatalf("SkillDigest drifted between NFD-65 (%q) and NFC-64 (%q) alias", projNFD.SkillDigest, projNFC.SkillDigest)
+		}
+
+		// Reverse direction: true on-disk directory name is NFD (65 runes > 64)
+		// while alias spells it in NFC (64 runes <= 64). Must stay unprojected
+		// (rejected) regardless of alias normalization spelling.
+		userRev := t.TempDir()
+		sharedRev := filepath.Join(userRev, "custom-codex")
+		targetRev := filepath.Join(userRev, "context")
+		agentsRev := filepath.Join(userRev, ".agents", "skills")
+		realNFDDir := filepath.Join(agentsRev, nfd65)
+		if err := os.MkdirAll(realNFDDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realNFDDir, "SKILL.md"), []byte("---\ndescription: NFD 65-rune on disk\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sharedRev, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Check whether the filesystem preserved NFD (65 runes) on disk;
+		// HFS+ normalizes filenames to NFD while APFS preserves bytes verbatim.
+		entriesRev, err := os.ReadDir(agentsRev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entriesRev) == 1 && len([]rune(entriesRev[0].Name())) == 65 {
+			aliasRev := filepath.Join(agentsRev, "00-alias")
+			if err := os.Symlink(nfc64, aliasRev); err != nil {
+				t.Fatal(err)
+			}
+			optsRev := CodexHomeOptions{SharedHome: sharedRev, UserHome: userRev, ProjectRootMarkers: []string{}}
+			projRevNFC, err := PrepareCodexHome(targetRev, optsRev, slog.New(&captureLogHandler{}))
+			if err != nil {
+				t.Fatalf("PrepareCodexHome(NFC-64 alias -> NFD-65 on-disk dir) failed: %v", err)
+			}
+			if sum := inspectProjectedCodexSkills(t, targetRev); sum.LinkCount != 0 {
+				t.Fatalf("expected 65-rune NFD on-disk skill to stay unprojected despite NFC-64 alias, got %+v", sum)
+			}
+			if err := os.Remove(aliasRev); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(nfd65, aliasRev); err != nil {
+				t.Fatal(err)
+			}
+			projRevNFD, err := PrepareCodexHome(targetRev, optsRev, slog.New(&captureLogHandler{}))
+			if err != nil {
+				t.Fatalf("PrepareCodexHome(NFD-65 alias -> NFD-65 on-disk dir) failed: %v", err)
+			}
+			if projRevNFD.SkillDigest != projRevNFC.SkillDigest {
+				t.Fatalf("reverse SkillDigest drifted between NFC-64 (%q) and NFD-65 (%q) alias", projRevNFC.SkillDigest, projRevNFD.SkillDigest)
+			}
+		}
+	})
+
+	// P1-3: Exact url 2.5.9 encoding (^ -> %5E), WHATWG Url::join tab error
+	// byte accounting, zero-byte entry-only file symlinks & FIFOs, and skipped
+	// broken symlinks aligned with Codex CLI local_file_system.rs.
+	t.Run("P1_3/url_2_5_9_caret_tab_file_symlink_fifo_broken_symlink_accounting", func(t *testing.T) {
+		t.Parallel()
+
+		// 1) Caret ('^') percent-encoding: 2 skills x 5,000 files with 92 '^'
+		// chars -> raw bytes < 3 MiB, encoded PathUri > 4 MiB -> MUST fail closed.
+		userCaret := t.TempDir()
+		sharedCaret := filepath.Join(userCaret, "s")
+		targetCaret := filepath.Join(userCaret, "c")
+		cA := writeSyntheticCodexSkill(t, filepath.Join(sharedCaret, "skills", "skill-a"), "skill-a", "Caret A")
+		cB := writeSyntheticCodexSkill(t, filepath.Join(sharedCaret, "skills", "skill-b"), "skill-b", "Caret B")
+		caretPad := strings.Repeat("^", 92)
+		for i := 0; i < 5000; i++ {
+			name := fmt.Sprintf("0-%04d-%s", i, caretPad)
+			if err := os.WriteFile(filepath.Join(cA, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cB, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, caretErr := PrepareCodexHome(targetCaret, CodexHomeOptions{SharedHome: sharedCaret, UserHome: userCaret}, slog.New(&captureLogHandler{}))
+		if !errors.Is(caretErr, ErrSkillScanLimitExceeded) || !strings.Contains(caretErr.Error(), "exceeds Codex CLI response byte budget") {
+			t.Fatalf("PrepareCodexHome(caret overflow) err = %v, want response-byte-budget ErrSkillScanLimitExceeded", caretErr)
+		}
+
+		if runtime.GOOS != "windows" {
+			// 2) Tab ('\t') Url::join mismatch error byte accounting:
+			// Verify classifyCodexCLIEntryCost charges stripped URI + ENOENT error bytes,
+			// and 11,500 tab files with 180 'a's exceed 4 MiB byte budget.
+			userTab, mkErr := os.MkdirTemp("", "tb-")
+			if mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(userTab) })
+			sharedTab := filepath.Join(userTab, "s")
+			targetTab := filepath.Join(userTab, "c")
+			tA := writeSyntheticCodexSkill(t, filepath.Join(sharedTab, "skills", "skill-a"), "skill-a", "Tab A")
+			writeSyntheticCodexSkill(t, filepath.Join(sharedTab, "skills", "skill-b"), "skill-b", "Tab B")
+			tabPad := strings.Repeat("a", 180)
+			for i := 0; i < 11500; i++ {
+				if err := os.WriteFile(filepath.Join(tA, fmt.Sprintf("0-\t-%s-%05d", tabPad, i)), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, tabErr := PrepareCodexHome(targetTab, CodexHomeOptions{SharedHome: sharedTab, UserHome: userTab}, slog.New(&captureLogHandler{}))
+			if !errors.Is(tabErr, ErrSkillScanLimitExceeded) || !strings.Contains(tabErr.Error(), "exceeds Codex CLI response byte budget") {
+				t.Fatalf("PrepareCodexHome(tab error-message byte overflow) err = %v, want response-byte-budget ErrSkillScanLimitExceeded", tabErr)
+			}
+
+			// 3) 10,000 file symlinks with 150 '^' chars: entry-only (0 response bytes)
+			// -> MUST pass and match real Codex CLI exact set.
+			userFS, mkErr := os.MkdirTemp("", "fs-")
+			if mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(userFS) })
+			sharedFS := filepath.Join(userFS, "s")
+			targetFS := filepath.Join(userFS, "c")
+			realFile := filepath.Join(userFS, "real.txt")
+			if err := os.WriteFile(realFile, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fsA := writeSyntheticCodexSkill(t, filepath.Join(sharedFS, "skills", "skill-a"), "skill-a", "FileSymlink A")
+			writeSyntheticCodexSkill(t, filepath.Join(sharedFS, "skills", "skill-b"), "skill-b", "FileSymlink B")
+			caret150 := strings.Repeat("^", 150)
+			for i := 0; i < 10000; i++ {
+				if err := os.Symlink(realFile, filepath.Join(fsA, fmt.Sprintf("0-%05d-%s", i, caret150))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, fsErr := PrepareCodexHome(targetFS, CodexHomeOptions{SharedHome: sharedFS, UserHome: userFS, ProjectRootMarkers: []string{}}, slog.New(&captureLogHandler{})); fsErr != nil {
+				t.Fatalf("PrepareCodexHome(10k file symlinks with 150 carets -> 0 response bytes) falsely rejected: %v", fsErr)
+			}
+			if cliSkills, ran := queryRealCodexSkillsWithCwdIfConfigured(t, userFS, targetFS, t.TempDir()); ran {
+				var names []string
+				for _, s := range cliSkills {
+					if s.Enabled {
+						names = append(names, s.Name)
+					}
+				}
+				slices.Sort(names)
+				if !slices.Equal(names, []string{"skill-a", "skill-b"}) {
+					t.Fatalf("real Codex CLI (10k file symlinks) enabled = %v, want [skill-a skill-b]", names)
+				}
+			}
+
+			// 4) 10,000 FIFOs with 150 '^' chars: entry-only (0 response bytes) -> MUST pass.
+			userFIFO, mkErr := os.MkdirTemp("", "ff-")
+			if mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(userFIFO) })
+			sharedFIFO := filepath.Join(userFIFO, "s")
+			targetFIFO := filepath.Join(userFIFO, "c")
+			ffA := writeSyntheticCodexSkill(t, filepath.Join(sharedFIFO, "skills", "skill-a"), "skill-a", "FIFO A")
+			writeSyntheticCodexSkill(t, filepath.Join(sharedFIFO, "skills", "skill-b"), "skill-b", "FIFO B")
+			for i := 0; i < 10000; i++ {
+				if err := createTestFIFO(filepath.Join(ffA, fmt.Sprintf("0-%05d-%s", i, caret150))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, ffErr := PrepareCodexHome(targetFIFO, CodexHomeOptions{SharedHome: sharedFIFO, UserHome: userFIFO, ProjectRootMarkers: []string{}}, slog.New(&captureLogHandler{})); ffErr != nil {
+				t.Fatalf("PrepareCodexHome(10k FIFOs with 150 carets -> 0 response bytes) falsely rejected: %v", ffErr)
+			}
+
+			// 5) 15,000 broken symlinks in skill-a + 6,000 regular files in skill-b:
+			// broken symlinks are skipped by Codex CLI (0 entries, 0 bytes) -> MUST pass
+			// and match real Codex CLI exact set.
+			userBrk, mkErr := os.MkdirTemp("", "bk-")
+			if mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(userBrk) })
+			sharedBrk := filepath.Join(userBrk, "s")
+			targetBrk := filepath.Join(userBrk, "c")
+			bkA := writeSyntheticCodexSkill(t, filepath.Join(sharedBrk, "skills", "skill-a"), "skill-a", "Broken A")
+			bkB := writeSyntheticCodexSkill(t, filepath.Join(sharedBrk, "skills", "skill-b"), "skill-b", "Broken B")
+			for i := 0; i < 15000; i++ {
+				if err := os.Symlink("/nonexistent/broken-target", filepath.Join(bkA, fmt.Sprintf("0-b-%05d", i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 6000; i++ {
+				if err := os.WriteFile(filepath.Join(bkB, fmt.Sprintf("0-r-%05d", i)), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, bkErr := PrepareCodexHome(targetBrk, CodexHomeOptions{SharedHome: sharedBrk, UserHome: userBrk, ProjectRootMarkers: []string{}}, slog.New(&captureLogHandler{})); bkErr != nil {
+				t.Fatalf("PrepareCodexHome(15k broken symlinks + 6k reg files) falsely rejected: %v", bkErr)
+			}
+			if cliSkills, ran := queryRealCodexSkillsWithCwdIfConfigured(t, userBrk, targetBrk, t.TempDir()); ran {
+				var names []string
+				for _, s := range cliSkills {
+					if s.Enabled {
+						names = append(names, s.Name)
+					}
+				}
+				slices.Sort(names)
+				if !slices.Equal(names, []string{"skill-a", "skill-b"}) {
+					t.Fatalf("real Codex CLI (15k broken + 6k reg) enabled = %v, want [skill-a skill-b]", names)
+				}
+			}
+		}
+	})
+
+	// P1-4: Write-less FIFOs actually reaching directory open paths in Codex
+	// plugins/cache/org/example, Claude ~/.claude/skills, and Harness
+	// ~/.agents/skills must return promptly via O_DIRECTORY|O_NONBLOCK without
+	// blocking on os.OpenRoot.
+	t.Run("P1_4/write_less_fifo_on_plugin_claude_and_harness_dir_open_never_blocks", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix FIFO test")
+		}
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		// 1) Codex enabled plugin plugins/cache/org/example is a write-less FIFO.
+		orgDir := filepath.Join(shared, "plugins", "cache", "org")
+		if err := os.MkdirAll(orgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestFIFO(filepath.Join(orgDir, "example")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte("[plugins.\"example@org\"]\nenabled = true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeSyntheticCodexSkill(t, filepath.Join(shared, "skills", "ok-skill"), "ok-skill", "Valid skill")
+
+		// 2) Claude ~/.claude/skills is a write-less FIFO.
+		claudeHome := filepath.Join(user, ".claude")
+		if err := os.MkdirAll(claudeHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestFIFO(filepath.Join(claudeHome, "skills")); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3) Harness ~/.agents/skills is a write-less FIFO.
+		agentsParent := filepath.Join(user, ".agents")
+		if err := os.MkdirAll(agentsParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestFIFO(filepath.Join(agentsParent, "skills")); err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			if _, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user, ProjectRootMarkers: []string{}}, slog.New(&captureLogHandler{})); err != nil {
+				done <- fmt.Errorf("PrepareCodexHome: %w", err)
+				return
+			}
+			if _, err := DiscoverClaudeSkills(claudeHome); err != nil {
+				done <- fmt.Errorf("DiscoverClaudeSkills: %w", err)
+				return
+			}
+			if _, err := DiscoverHarnessSkills("pi", user, filepath.Join(user, ".pi", "agent")); err != nil {
+				done <- fmt.Errorf("DiscoverHarnessSkills: %w", err)
+				return
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("FIFO non-blocking dir open failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("directory open blocked on write-less FIFO (plugins/cache, Claude, or Harness)")
+		}
+	})
+
+	// P1-5: When cwd != HOME and ProjectRootMarkers == [], a repo-local
+	// cwd/.agents/skills symlink pointing to custom shared/skills is scanned
+	// by Codex CLI as scope=repo, so isNativeRoot must merge by physical
+	// directory identity and reject escaping sibling links fail-closed.
+	t.Run("P1_5/cwd_agents_skills_symlinked_to_custom_shared_skills_merges_native", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		cwd := filepath.Join(user, "project-work")
+		outside := filepath.Join(user, "outside-secret")
+		writeSyntheticCodexSkill(t, filepath.Join(shared, "skills", "safe-skill"), "safe-skill", "Safe skill")
+		writeSyntheticCodexSkill(t, outside, "escaped-skill", "Outside secret skill")
+		if err := createTestDirectoryLink(outside, filepath.Join(shared, "skills", "escape-link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(cwd, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := createTestDirectoryLink(filepath.Join(shared, "skills"), filepath.Join(cwd, ".agents", "skills")); err != nil {
+			t.Fatal(err)
+		}
+
+		// With cwd pointing to project-work (markers=[]), cwd/.agents/skills
+		// is repo-visible -> MUST fail closed with ErrCodexNativeVisibilityUnsafe.
+		_, errVisible := PrepareCodexHome(target, CodexHomeOptions{
+			SharedHome:         shared,
+			UserHome:           user,
+			WorkingDirectory:   cwd,
+			ProjectRootMarkers: []string{},
+		}, slog.New(&captureLogHandler{}))
+		if !errors.Is(errVisible, ErrCodexNativeVisibilityUnsafe) {
+			t.Fatalf("PrepareCodexHome(cwd/.agents/skills -> shared/skills with escaping link) err = %v, want ErrCodexNativeVisibilityUnsafe", errVisible)
+		}
+
+		// With neutral cwd, custom shared/skills is NOT repo-visible -> succeeds
+		// projecting only safe-skill.
+		neutralCwd := t.TempDir()
+		if _, errNeutral := PrepareCodexHome(target, CodexHomeOptions{
+			SharedHome:         shared,
+			UserHome:           user,
+			WorkingDirectory:   neutralCwd,
+			ProjectRootMarkers: []string{},
+		}, slog.New(&captureLogHandler{})); errNeutral != nil {
+			t.Fatalf("PrepareCodexHome(neutral cwd) failed: %v", errNeutral)
+		}
+	})
+
+	// P1-6: Preserved non-managed entries sorting after managed links (such as
+	// skills/zz-local/SKILL.md alongside 256 managed skills, or escaping /
+	// unreadable preserved links) must NEVER be bypassed by early BFS stop.
+	t.Run("P1_6/preserved_zz_local_257th_skill_suppressed_and_escape_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		agents := filepath.Join(user, ".agents", "skills")
+		for i := 0; i < 256; i++ {
+			name := fmt.Sprintf("managed-%03d", i)
+			writeSyntheticCodexSkill(t, filepath.Join(agents, name), name, "Managed skill "+name)
+		}
+		if err := os.MkdirAll(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pre-populate preserved non-managed skills/zz-local/SKILL.md sorting
+		// AFTER all linger-local-* links.
+		zzLocal := writeSyntheticCodexSkill(t, filepath.Join(target, "skills", "zz-local"), "zz-local", "Unmanaged 257th skill")
+
+		opts := CodexHomeOptions{SharedHome: shared, UserHome: user, ProjectRootMarkers: []string{}}
+		proj1, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(256 managed + zz-local) failed: %v", err)
+		}
+		// User's zz-local file MUST remain preserved on disk.
+		if _, statErr := os.Stat(filepath.Join(zzLocal, "SKILL.md")); statErr != nil {
+			t.Fatalf("preserved zz-local/SKILL.md was removed: %v", statErr)
+		}
+		// zz-local/SKILL.md MUST be explicitly disabled in config.toml.
+		rules := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rules, filepath.Join(zzLocal, "SKILL.md")) {
+			t.Fatalf("expected enabled=false rule for preserved %q, got rules=%+v", filepath.Join(zzLocal, "SKILL.md"), rules)
+		}
+		// Modifying zz-local/SKILL.md MUST update SkillDigest.
+		if err := os.WriteFile(filepath.Join(zzLocal, "SKILL.md"), []byte("---\nname: zz-local\ndescription: Modified unmanaged 257th skill\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj2, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{}))
+		if err != nil {
+			t.Fatalf("PrepareCodexHome(modified zz-local) failed: %v", err)
+		}
+		if proj2.SkillDigest == proj1.SkillDigest {
+			t.Fatalf("SkillDigest did not track preserved zz-local/SKILL.md modification (%q)", proj1.SkillDigest)
+		}
+		// Real Codex CLI must see EXACTLY 256 enabled skills (zz-local disabled).
+		if cliSkills, ran := queryRealCodexSkillsWithCwdIfConfigured(t, user, target, t.TempDir()); ran {
+			enabledCount := 0
+			for _, s := range cliSkills {
+				if s.Name == "zz-local" && s.Enabled {
+					t.Fatalf("real Codex CLI enabled unmanaged 257th skill zz-local: %+v", s)
+				}
+				if s.Enabled {
+					enabledCount++
+				}
+			}
+			if enabledCount != 256 {
+				t.Fatalf("real Codex CLI enabled count = %d, want 256", enabledCount)
+			}
+		}
+
+		// Preserved escaping symlink sorting after managed links MUST fail closed.
+		outside := filepath.Join(user, "outside-preserved")
+		writeSyntheticCodexSkill(t, outside, "outside-preserved", "Outside preserved")
+		zzEscape := filepath.Join(target, "skills", "zz-escape")
+		if err := createTestDirectoryLink(outside, zzEscape); err != nil {
+			t.Fatal(err)
+		}
+		if _, escErr := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); !errors.Is(escErr, ErrCodexNativeVisibilityUnsafe) {
+			t.Fatalf("PrepareCodexHome(preserved zz-escape link) err = %v, want ErrCodexNativeVisibilityUnsafe", escErr)
+		}
+		_ = os.Remove(zzEscape)
+
+		// Unreadable trailing preserved dir MUST fail closed.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			zzUnreadable := filepath.Join(target, "skills", "zz-unreadable")
+			if err := os.MkdirAll(zzUnreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(zzUnreadable, 0o700) })
+			if _, unErr := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); !errors.Is(unErr, ErrSkillDirectoryUnreadable) {
+				t.Fatalf("PrepareCodexHome(preserved zz-unreadable) err = %v, want ErrSkillDirectoryUnreadable", unErr)
+			}
+		}
+	})
+
+	// P1-7: Grandchild TOCTOU -- if onAfterPhase1 creates P/assets/new-child/SKILL.md
+	// without touching P or P/SKILL.md, Phase 2 must re-stat assets/, invalidate
+	// its cache, discover the new grandchild skill, and suppress it (or fail
+	// closed if an escaping link is added inside the grandchild).
+	t.Run("P1_7/grandchild_addition_after_phase1_caught_by_phase2", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		parentP := writeSyntheticCodexSkill(t, filepath.Join(shared, "skills", "parent-p"), "parent-p", "Depth 1 parent")
+		assetsDir := filepath.Join(parentP, "assets")
+		if err := os.MkdirAll(assetsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Backdate assetsDir so adding new-child guarantees an observable mtime
+		// change even on 1-second filesystem timestamp granularity.
+		past := time.Now().Add(-10 * time.Second)
+		_ = os.Chtimes(assetsDir, past, past)
+
+		newChildDir := filepath.Join(assetsDir, "new-child")
+		swapped := false
+		opts := CodexHomeOptions{
+			SharedHome:         shared,
+			UserHome:           user,
+			ProjectRootMarkers: []string{},
+			testHooks: &codexSkillTestHooks{
+				onAfterPhase1: func() {
+					if swapped {
+						return
+					}
+					swapped = true
+					_ = os.MkdirAll(newChildDir, 0o700)
+					_ = os.WriteFile(filepath.Join(newChildDir, "SKILL.md"), []byte("---\nname: new-child\ndescription: Added after Phase 1\n---\n"), 0o600)
+				},
+			},
+		}
+		if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+			t.Fatalf("PrepareCodexHome(grandchild added after Phase 1) failed: %v", err)
+		}
+		rules := decodeProjectedSkillConfigs(t, target)
+		if !hasDisabledPathRule(rules, filepath.Join(newChildDir, "SKILL.md")) {
+			t.Fatalf("Phase 2 missed grandchild P/assets/new-child/SKILL.md added after Phase 1; rules=%+v", rules)
+		}
+
+		// Now test grandchild escaping link added after Phase 1 -> MUST fail closed.
+		outside := filepath.Join(user, "outside-grandchild")
+		writeSyntheticCodexSkill(t, outside, "outside-gc", "Outside grandchild")
+		_ = os.RemoveAll(newChildDir)
+		_ = os.Chtimes(assetsDir, past, past)
+		swapped = false
+		optsEscape := CodexHomeOptions{
+			SharedHome:         shared,
+			UserHome:           user,
+			ProjectRootMarkers: []string{},
+			testHooks: &codexSkillTestHooks{
+				onAfterPhase1: func() {
+					if swapped {
+						return
+					}
+					swapped = true
+					_ = createTestDirectoryLink(outside, filepath.Join(assetsDir, "escape-gc"))
+				},
+			},
+		}
+		if _, escErr := PrepareCodexHome(target, optsEscape, slog.New(&captureLogHandler{})); !errors.Is(escErr, ErrCodexNativeVisibilityUnsafe) {
+			t.Fatalf("PrepareCodexHome(grandchild escaping link added after Phase 1) err = %v, want ErrCodexNativeVisibilityUnsafe", escErr)
+		}
+	})
+
+	// P2-2: Oversized invalid name: field in frontmatter is never retained in cache.
+	t.Run("P2_2/invalid_long_name_not_retained_in_manifest_cache", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		longName := strings.Repeat("n", 60*1024)
+		raw := "---\nname: " + longName + "\ndescription: valid desc\n---\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cache := make(map[fileIdentityKey][]confinedManifestInspection)
+		insp := inspectConfinedManifestCached(dir, cache, nil)
+		if insp.frontmatterOK || insp.frontmatterName != "" || insp.frontmatterDesc != "" {
+			t.Fatalf("expected invalid long-name manifest to retain empty strings, got ok=%v nameLen=%d descLen=%d",
+				insp.frontmatterOK, len(insp.frontmatterName), len(insp.frontmatterDesc))
+		}
+	})
+
+	// P2-3: Oversized [[skills.config]] (> 4,096 rules) in config.toml fails
+	// immediately at rule compilation without O(N*M) matching.
+	t.Run("P2_3/oversized_config_rules_fail_fast_at_compilation", func(t *testing.T) {
+		t.Parallel()
+
+		user := t.TempDir()
+		shared := filepath.Join(user, "custom-codex")
+		target := filepath.Join(user, "context")
+		writeSyntheticCodexSkill(t, filepath.Join(shared, "skills", "ok-skill"), "ok-skill", "OK")
+		var b strings.Builder
+		for i := 0; i < maxCodexProjectedSkillRules+500; i++ {
+			fmt.Fprintf(&b, "[[skills.config]]\nname = \"bogus-%05d\"\nenabled = false\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := PrepareCodexHome(target, CodexHomeOptions{SharedHome: shared, UserHome: user}, slog.New(&captureLogHandler{}))
+		if !errors.Is(err, ErrCodexConfigLimitExceeded) {
+			t.Fatalf("PrepareCodexHome(4596 [[skills.config]] rules) err = %v, want ErrCodexConfigLimitExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("oversized rule rejection took %v, expected immediate fail-fast", elapsed)
+		}
+	})
+
+	// P2-4: Explicit .git marker follows symlinks via os.Stat (symlink to
+	// regular gitdir file is valid; empty .git dir remains invalid).
+	t.Run("P2_4/git_marker_follows_symlink_to_gitdir_file", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file symlink test")
+		}
+
+		root := t.TempDir()
+		gitdirFile := filepath.Join(root, "real-gitdir-file")
+		if err := os.WriteFile(gitdirFile, []byte("gitdir: /tmp/example\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repoWithLink := filepath.Join(root, "repo-link")
+		if err := os.MkdirAll(repoWithLink, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(gitdirFile, filepath.Join(repoWithLink, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		found, permErr := hasProjectRootMarker(repoWithLink, []string{".git"})
+		if permErr || !found {
+			t.Fatalf("hasProjectRootMarker(.git symlink -> regular gitdir file) = (%v, %v), want (true, false)", found, permErr)
+		}
+
+		emptyGitRepo := filepath.Join(root, "empty-git-dir")
+		if err := os.MkdirAll(filepath.Join(emptyGitRepo, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		foundEmpty, permErrEmpty := hasProjectRootMarker(emptyGitRepo, []string{".git"})
+		if permErrEmpty || foundEmpty {
+			t.Fatalf("hasProjectRootMarker(empty .git dir) = (%v, %v), want (false, false)", foundEmpty, permErrEmpty)
+		}
+	})
+
+	// P2-5: stripPathError recursively sanitizes nested *os.PathError inside
+	// *os.PathError and wrapped errors.Join while preserving all errors.Is branches.
+	t.Run("P2_5/strip_path_error_nested_path_error_and_wrapped_join", func(t *testing.T) {
+		t.Parallel()
+
+		errA := errors.New("sentinel-branch-a")
+		errB := errors.New("sentinel-branch-b")
+		secret1 := "/Users/alice/top-secret-1/skills"
+		secret2 := "/Users/bob/top-secret-2/skills"
+
+		// 1) Nested *os.PathError inside *os.PathError.
+		nested := fmt.Errorf("outer context: %w", &os.PathError{
+			Op:   "open",
+			Path: secret1,
+			Err: &os.PathError{
+				Op:   "stat",
+				Path: secret2,
+				Err:  errA,
+			},
+		})
+		gotNested := stripPathError(nested)
+		if strings.Contains(gotNested.Error(), "alice") || strings.Contains(gotNested.Error(), "bob") ||
+			strings.Contains(gotNested.Error(), "top-secret") {
+			t.Fatalf("stripPathError(nested PathError) leaked host path: %v", gotNested)
+		}
+		if !errors.Is(gotNested, errA) {
+			t.Fatalf("stripPathError(nested PathError) lost errors.Is(errA): %v", gotNested)
+		}
+
+		// 2) Wrapped errors.Join containing two *os.PathError branches.
+		wrappedJoin := fmt.Errorf("cleanup failed: %w", errors.Join(
+			&os.PathError{Op: "remove", Path: secret1, Err: errA},
+			&os.LinkError{Op: "symlink", Old: secret1, New: secret2, Err: errB},
+		))
+		gotJoin := stripPathError(wrappedJoin)
+		if strings.Contains(gotJoin.Error(), "alice") || strings.Contains(gotJoin.Error(), "bob") ||
+			strings.Contains(gotJoin.Error(), "top-secret") {
+			t.Fatalf("stripPathError(wrapped Join) leaked host path: %v", gotJoin)
+		}
+		if !errors.Is(gotJoin, errA) || !errors.Is(gotJoin, errB) {
+			t.Fatalf("stripPathError(wrapped Join) lost errors.Is branches (errA=%v, errB=%v): %v",
+				errors.Is(gotJoin, errA), errors.Is(gotJoin, errB), gotJoin)
 		}
 	})
 }

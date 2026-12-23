@@ -19,11 +19,16 @@ func isLinkFileInfo(info os.FileInfo) bool {
 	return info != nil && info.Mode()&os.ModeSymlink != 0
 }
 
+const (
+	nonBlockOpenFlag        = syscall.O_NONBLOCK
+	codexCLINOENTErrorBytes = len("No such file or directory (os error 2)")
+)
+
 func statFieldToUint64[T ~int32 | ~uint32 | ~int64 | ~uint64](v T) uint64 {
 	return uint64(v)
 }
 
-func platformFileIdentityKey(info os.FileInfo) (uint64, uint64, bool) {
+func platformFileIdentityKey(info os.FileInfo, _ string) (uint64, uint64, bool) {
 	if info == nil {
 		return 0, 0, false
 	}

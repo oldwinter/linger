@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -278,22 +277,6 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 	return meta, true
 }
 
-// parseSkillFrontmatterName extracts a trimmed frontmatter name from a bounded
-// prefix even when the manifest is oversized or missing a valid description.
-func parseSkillFrontmatterName(raw []byte) string {
-	block, ok := extractSkillFrontmatterBlock(raw, false)
-	if !ok || !utf8.ValidString(block) {
-		return ""
-	}
-	var meta struct {
-		Name string
-	}
-	if yaml.Unmarshal([]byte(block), &meta) != nil {
-		return ""
-	}
-	return collapseSkillWhitespace(meta.Name)
-}
-
 // SyncClaudeSkills links inherited Skills into the isolated Claude
 // configuration directory, which the Runtime loads as its `user` setting
 // source. Claude Code identifies a Skill by its directory name, not by the
@@ -342,7 +325,7 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	skillsRoot, err := os.OpenRoot(root)
+	skillsRoot, _, err := openDirRootNonBlocking(root, nil)
 	if err != nil {
 		return nil, stripPathError(err)
 	}

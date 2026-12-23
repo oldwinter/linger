@@ -77,10 +77,47 @@ type fileIdentityKey struct {
 }
 
 func fileIdentityKeyOf(info os.FileInfo, fallbackPath string) fileIdentityKey {
-	if dev, ino, ok := platformFileIdentityKey(info); ok {
+	if dev, ino, ok := platformFileIdentityKey(info, fallbackPath); ok {
 		return fileIdentityKey{dev: dev, ino: ino, useDevIno: true}
 	}
 	return fileIdentityKey{pathFold: strings.ToLower(filepath.Clean(fallbackPath))}
+}
+
+// openDirRootNonBlocking verifies dir is a real directory via a non-blocking
+// directory open (O_DIRECTORY|O_NONBLOCK on Unix) before opening an os.Root
+// handle and confirms the opened root matches both the opened fd and any
+// expected FileInfo. This guarantees write-less FIFOs never block os.OpenRoot
+// and detects concurrent directory swaps.
+func openDirRootNonBlocking(dir string, expectedInfo os.FileInfo) (*os.Root, os.FileInfo, error) {
+	f, err := openDirNonBlocking(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fdInfo.IsDir() {
+		return nil, nil, ErrSkillDirectoryUnreadable
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, fdInfo) {
+		return nil, nil, ErrSkillDirectoryUnreadable
+	}
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	rootInfo, err := dirRoot.Stat(".")
+	if err != nil {
+		_ = dirRoot.Close()
+		return nil, nil, err
+	}
+	if !rootInfo.IsDir() || !os.SameFile(fdInfo, rootInfo) {
+		_ = dirRoot.Close()
+		return nil, nil, ErrSkillDirectoryUnreadable
+	}
+	return dirRoot, rootInfo, nil
 }
 
 func sameDirCacheState(a, b os.FileInfo) bool {

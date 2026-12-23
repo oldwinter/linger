@@ -35,8 +35,38 @@ func isLinkFileInfo(info os.FileInfo) bool {
 	return info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || isWindowsReparsePoint(info)
 }
 
-func platformFileIdentityKey(_ os.FileInfo) (uint64, uint64, bool) {
-	return 0, 0, false
+const (
+	nonBlockOpenFlag        = 0
+	codexCLINOENTErrorBytes = len("The system cannot find the file specified. (os error 2)")
+)
+
+func platformFileIdentityKey(_ os.FileInfo, path string) (uint64, uint64, bool) {
+	if path == "" {
+		return 0, 0, false
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	handle, err := windows.CreateFile(
+		name,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer windows.CloseHandle(handle)
+	var byHandle windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &byHandle); err != nil {
+		return 0, 0, false
+	}
+	fileIndex := (uint64(byHandle.FileIndexHigh) << 32) | uint64(byHandle.FileIndexLow)
+	return uint64(byHandle.VolumeSerialNumber), fileIndex, true
 }
 
 func windowsFinalPath(path string) (string, error) {
@@ -92,7 +122,19 @@ func openDirNonBlocking(dir string) (*os.File, error) {
 	if !info.IsDir() {
 		return nil, syscall.ENOTDIR
 	}
-	return os.Open(dir)
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	fdInfo, statErr := f.Stat()
+	if statErr != nil || !fdInfo.IsDir() || !os.SameFile(info, fdInfo) {
+		_ = f.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, syscall.ENOTDIR
+	}
+	return f, nil
 }
 
 func isNotDirError(err error) bool {

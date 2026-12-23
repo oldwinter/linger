@@ -225,7 +225,7 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 }
 
 func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
-	dirRoot, err := os.OpenRoot(canonicalDir)
+	dirRoot, _, err := openDirRootNonBlocking(canonicalDir, nil)
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err
@@ -243,7 +243,7 @@ func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error)
 	if isLinkFileInfo(info) || !info.Mode().IsRegular() || info.Size() > 64*1024 {
 		return nil, false, nil
 	}
-	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags, 0)
+	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags|nonBlockOpenFlag, 0)
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err
