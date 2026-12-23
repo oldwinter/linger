@@ -51,6 +51,7 @@ internal fun resolveFoldableShellKind(route: AppRoute, supportsTwoPane: Boolean)
     }
     if (chat?.sourceTab != null && chat.sourceTab != RootTab.ROOMS ||
         route is AppRoute.SettingsDetail && route.returnTab == RootTab.PREFERENCES ||
+        route is AppRoute.TerminalDetail && route.returnTab == RootTab.FEED ||
         route is AppRoute.HelperDetail && route.returnRoute != null
     ) return FoldableShellKind.SINGLE_PANE
     return when (route) {

@@ -55,12 +55,12 @@ internal fun BotChatHeader(
     LaunchedEffect(route, peer?.id) {
         if (route != null && peer?.id != profileId) profileId = null
     }
-    var create by remember { mutableStateOf(false) }
+    var create by remember(state.canUseBotOperations()) { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
     val status = stringResource(when {
         state.core.demoMode -> R.string.bot_preview
-        !state.core.online || !state.core.isConnected -> R.string.bot_offline
+        !state.canUseBotOperations() -> R.string.bot_offline
         detail.roomId in index.working -> R.string.bot_working
         else -> R.string.bot_online
     })
@@ -110,13 +110,18 @@ internal fun BotChatHeader(
         val hiddenCount = rooms.size - tabs.size
         SessionDrawer(state, vm, peer, title, status, tabs, detail.roomId, hiddenCount, dismiss = { drawer = false },
             tasks = { drawer = false; profileId = peer?.id }, switch = ::switch, restore = { closed.remove(key) },
-            create = { drawer = false; create = true },
+            create = {
+                if (vm.canStartSession(state)) {
+                    drawer = false
+                    create = true
+                }
+            },
             close = { tab ->
                 closed[key] = hidden + tab.id
                 if (tab.id == detail.roomId) tabs.firstOrNull { it.id != tab.id }?.let { switch(it) }
             })
     }
-    if (create) CreateRoomSheet({ create = false }) { name, description ->
+    if (create && (state.core.demoMode || state.canUseBotOperations())) CreateRoomSheet({ create = false }) { name, description ->
         create = false
         vm.createRoom(name, description, peer, state)
     }

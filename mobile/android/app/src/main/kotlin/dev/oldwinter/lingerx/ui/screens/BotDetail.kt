@@ -45,7 +45,7 @@ internal fun BotDetail(
             BotDetailContent(bot, state, vm, ops, opsUi, segmentState, settings, { settings = it }, ::back, ::leaveChatOverlay)
             DialogFeedback(state, vm)
         }
-        if (state.core.demoMode || state.core.isConnected && state.core.online) {
+        if (state.core.demoMode || state.canUseBotOperations()) {
             AgentSheets(opsUi, ops) { id, name ->
                 leaveChatOverlay()
                 vm.openDirectRoomWithAgent(id, name)
@@ -84,7 +84,7 @@ private fun BotDetailContent(
         )
     }
     val workUi by work.state.collectAsState()
-    val online = state.core.demoMode || state.core.isConnected && state.core.online
+    val online = state.core.demoMode || state.canUseBotOperations()
     LaunchedEffect(online, bot.id) {
         if (online) {
             ops.refreshAgents()
@@ -122,7 +122,7 @@ private fun BotDetailContent(
                 BotButton(R.drawable.ic_town_settings, R.string.bot_settings) { setSettings(true) }
             }
         }
-        if (!online) BotEmpty(R.string.graphite_offline)
+        if (!online) BotEmpty(R.string.bot_cached_history)
         if (settings) {
             BotSettings(bot, location, agent, helper, routines.size, online, ops, vm) { segment = 0; setSettings(false) }
         } else {
@@ -140,7 +140,7 @@ private fun BotDetailContent(
 private fun BotChats(
     bot: BotProfile, state: LingerUiState, vm: LingerAppViewModel, leaveChatOverlay: () -> Unit,
 ) {
-    var creating by remember { mutableStateOf(false) }
+    var creating by remember(state.canUseBotOperations()) { mutableStateOf(false) }
     val index = LocalBotWorkspace.current
     LazyColumn {
         item {
@@ -150,7 +150,7 @@ private fun BotChats(
                 vm.openDirectRoomWithAgent(bot.id, bot.name)
             }
             BotRow(stringResource(R.string.bot_new_session), leading = { TownIcon(R.drawable.ic_town_plus, null) }) {
-                creating = true
+                if (vm.canStartSession(state)) creating = true
             }
             BotSection(stringResource(R.string.bot_sessions), bot.rooms.size)
         }
@@ -165,7 +165,7 @@ private fun BotChats(
             }
         }
     }
-    if (creating) CreateRoomSheet({ creating = false }) { name, description ->
+    if (creating && (state.core.demoMode || state.canUseBotOperations())) CreateRoomSheet({ creating = false }) { name, description ->
         creating = false
         vm.createRoom(name, description, bot, state, onOpened = leaveChatOverlay)
     }

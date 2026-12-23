@@ -68,7 +68,12 @@ class SettingsController(
             type = "host.connect",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = onHostSwitched,
+            before = {
+                val disconnected = dispatch("host.disconnect", null)
+                if (disconnected.ok) onHostSwitched()
+                disconnected
+            },
+            onOk = {},
             afterRefresh = { ok ->
                 if (ok && currentState().core.activeHost?.id == host.id) {
                     showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
@@ -95,7 +100,10 @@ class SettingsController(
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = { onHostUnpaired(host.id) },
+            onOk = {
+                if (wasActive) onHostSwitched()
+                onHostUnpaired(host.id)
+            },
             afterRefresh = { ok ->
                 if (ok) {
                     if (wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
@@ -258,6 +266,7 @@ class SettingsController(
         onOk: () -> Unit,
         afterRefresh: (ok: Boolean) -> Unit = {},
         changingHost: Boolean = false,
+        before: (() -> ActionResponseDto)? = null,
     ) {
         if (!nativeActive) {
             showMessage(strings(R.string.settings_core_unavailable), true)
@@ -268,7 +277,7 @@ class SettingsController(
         scope.launch(ioDispatcher) {
             try {
                 fun execute() {
-                    val resp = dispatch(type, payload)
+                    val resp = before?.invoke()?.takeUnless { it.ok } ?: dispatch(type, payload)
                     if (resp.ok) {
                         onOk()
                     } else {

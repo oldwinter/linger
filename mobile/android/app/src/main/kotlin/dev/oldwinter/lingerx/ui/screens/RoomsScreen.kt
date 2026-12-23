@@ -261,7 +261,6 @@ fun RoomsScreen(
     val pinnedMsg = stringResource(R.string.rooms_pinned_toast)
     val unpinnedMsg = stringResource(R.string.rooms_unpinned_toast)
     val leftToastFmt = stringResource(R.string.participation_left_toast)
-    val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
 
     fun toggleUnreadWithToast(latestRoom: RoomListItemDto) {
         val prevUnread = latestRoom.unreadMessageCount
@@ -285,7 +284,6 @@ fun RoomsScreen(
     fun requestParticipationChange(latestRoom: RoomListItemDto) {
         if (latestRoom.isLeft) {
             onSetParticipation(latestRoom.id, RoomParticipation.JOINED)
-            onShowToast(rejoinedToastFmt.format(latestRoom.name), null, null)
         } else {
             leaveTarget = latestRoom
         }

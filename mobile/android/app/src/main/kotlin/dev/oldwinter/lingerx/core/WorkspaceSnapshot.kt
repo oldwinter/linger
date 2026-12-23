@@ -2,8 +2,8 @@ package dev.oldwinter.lingerx.core
 
 import kotlinx.serialization.json.decodeFromJsonElement
 
-// A single Go snapshot is authoritative for all the scopes it contains. A
-// response without core may only augment the identity it was requested for.
+// Native library, work, avatars, messages and drafts do not carry a host ID.
+// Never infer a clean native store from the arrival of a new identity.
 internal val workspaceScopes = listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
 
 internal class WorkspaceSnapshot(
@@ -11,10 +11,15 @@ internal class WorkspaceSnapshot(
     private val requested: WorkIdentityScopeKey,
     private val localDemoRooms: Map<String, RoomListItemDto> = emptyMap(),
     private val demoUnreadOverrides: Map<String, Long> = emptyMap(),
+    private val cacheOwners: HostCacheOwners? = null,
 ) {
     private val incoming = resp.data["core"]?.let {
         runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
     }
+    private val cacheConflict by lazy(LazyThreadSafetyMode.NONE) {
+        incoming != null && !incoming.demoMode && incoming.hasWorkspaceOwner() && cacheOwners?.accepts(incoming) == false
+    }
+
     fun hydrationScopes(request: List<String>): List<String>? {
         val core = incoming ?: return null
         if (!resp.ok || resp.unchanged || WorkIdentityScopeKey.from(requested.nativeCoreActive, core) == requested ||
@@ -32,7 +37,7 @@ internal class WorkspaceSnapshot(
     }.toMap()
 
     fun details(next: LingerUiState): Map<String, RoomDetailScopeDto> {
-        if (decoded.isEmpty() || next.core.biometricLocked) return emptyMap()
+        if (decoded.isEmpty() || next.workspaceBlocked || next.core.biometricLocked) return emptyMap()
         val scope = next.identityKey()
         val owner = incoming?.let { WorkIdentityScopeKey.from(requested.nativeCoreActive, it) } ?: requested
         if (owner != scope || !next.core.hasWorkspaceOwner() || scope.tenantId == null) return emptyMap()
@@ -45,7 +50,8 @@ internal class WorkspaceSnapshot(
             if ((room.isLeft || next.core.identity == null && !next.core.demoMode) && detail.messages.isEmpty()) {
                 return@mapNotNull null
             }
-            room.id to detail.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + detail.actorAvatars)
+            room.id to detail.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + detail.actorAvatars,
+                draft = if (next.core.demoMode) detail.draft else "")
         }.toMap()
     }
 
@@ -54,7 +60,21 @@ internal class WorkspaceSnapshot(
         if (!resp.ok || resp.unchanged || resp.rev < prev.lastRev) return null
         if (incoming == null && ("core" in resp.data || prev.identityKey() != requested)) return null
         var next = prev.copy(lastRev = resp.rev)
-        incoming?.let { core ->
+        incoming?.let { raw ->
+            val previous = prev.identityKey()
+            val owner = WorkIdentityScopeKey.from(prev.nativeCoreActive, raw)
+            val unexpected = !previous.demoMode && !owner.demoMode && previous.hostId != null &&
+                (previous.hostId != owner.hostId ||
+                    previous.accountId != null && owner.accountId != null && previous.accountId != owner.accountId ||
+                    previous.tenantId != null && owner.tenantId != null && previous.tenantId != owner.tenantId)
+            val blocked = prev.workspaceBlocked || unexpected || cacheConflict
+            val core = when {
+                blocked -> raw.copy(phase = "disconnected", online = false, identity = null, offlineViewingCache = false)
+                // Disconnect clears the store but Go keeps the *saved* active profile.
+                previous.hostId == null && raw.phase == "disconnected" && raw.identity == null &&
+                    !raw.offlineViewingCache -> raw.copy(activeHost = null)
+                else -> raw
+            }
             val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
             val resolvedBanner = if (WorkIdentityScopeKey.from(prev.nativeCoreActive, core) != prev.identityKey())
                 sanitizedCoreErr else resolveBannerErrorOnCoreSnapshot(
@@ -75,6 +95,7 @@ internal class WorkspaceSnapshot(
             // Only the explicit unlock handler releases a locally held lock.
             next = next.withWorkspaceCore(if (prev.core.biometricLocked) core.copy(biometricLocked = true) else core)
             next = next.copy(
+                workspaceBlocked = blocked,
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
@@ -88,14 +109,18 @@ internal class WorkspaceSnapshot(
         }
         resp.data["settings"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
-                .onSuccess { scope -> next = next.copy(settingsScope = scope) }
+                .onSuccess { scope ->
+                    val safe = if (!next.workspaceBlocked) scope else SettingsScopeDto(
+                        prefs = scope.prefs, activeLocale = scope.activeLocale, hosts = scope.hosts,
+                    )
+                    next = next.copy(settingsScope = safe)
+                }
         }
-        if (!next.core.hasWorkspaceOwner()) return next
+        if (next.workspaceBlocked || !next.core.hasWorkspaceOwner()) return next
         val readOnly = !next.core.demoMode && next.core.identity == null
-        resp.data["library"]?.let { el ->
+        if (!readOnly) resp.data["library"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
                 .onSuccess { scope ->
-                    if (readOnly && scope.agents.isEmpty() && scope.documents.isEmpty() && scope.actors.isEmpty()) return@onSuccess
                     next = next.copy(libraryScope = scope)
                     if (scope.documents.isNotEmpty()) {
                         next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
@@ -141,11 +166,11 @@ internal class WorkspaceSnapshot(
                     )
                 }
         }
-        resp.data["live"]?.let { el ->
+        if (!readOnly) resp.data["live"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
                 .onSuccess { scope -> next = next.copy(liveScope = scope) }
         }
-        resp.data["work"]?.let { el ->
+        if (!readOnly) resp.data["work"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
                 .onSuccess { scope ->
                     val actorNames = buildMap {
@@ -161,7 +186,8 @@ internal class WorkspaceSnapshot(
         }
         if (readOnly) {
             next = next.copy(
-                roomsScope = next.roomsScope.copy(pendingDecisions = emptyList()),
+                roomsScope = next.roomsScope.copy(pendingDecisions = emptyList(), runningTasksByRoom = emptyMap(),
+                    workingRoomIds = emptyMap()),
                 liveScope = LiveScopeDto(),
             )
         }

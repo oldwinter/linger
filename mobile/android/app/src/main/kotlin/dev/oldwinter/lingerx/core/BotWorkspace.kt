@@ -111,7 +111,8 @@ internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
     if (demoMode) return currentActorId().isNotBlank()
     if (identity == null) {
         return host.tenantId == tenant && !host.accountId.isNullOrBlank() &&
-            (offlineViewingCache || phase == "connecting" || phase == "reconnecting")
+            (offlineViewingCache || phase == "connecting" || phase == "reconnecting" ||
+                phase == "connected" && sseState == "connected")
     }
     val account = identity.account?.id
     return !account.isNullOrBlank() && (host.accountId.isNullOrBlank() || host.accountId == account) &&
@@ -119,11 +120,11 @@ internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
 }
 
 internal fun LingerUiState.canUseBotOperations(): Boolean =
-    nativeCoreActive && !core.biometricLocked && (core.demoMode ||
+    nativeCoreActive && !workspaceBlocked && !core.biometricLocked && (core.demoMode ||
         core.identity != null && core.hasWorkspaceOwner() && core.isConnected && core.online)
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
-    if (core.biometricLocked) return false
+    if (workspaceBlocked || core.biometricLocked) return false
     if (!core.demoMode && (!nativeCoreActive || core.identity == null || !core.hasWorkspaceOwner())) return false
     val room = roomsScope.rooms.singleOrNull { it.id == id } ?: return false
     return room.tenantId == identityKey().tenantId && !room.isLeft && !room.isArchived
@@ -144,7 +145,7 @@ private fun String.eventTime(): Long = parseDecisionInstant(this)?.toEpochMilli(
 internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
     val key = identityKey()
     val tenant = key.tenantId ?: return BotWorkspace()
-    if (core.biometricLocked || !core.hasWorkspaceOwner() || !key.demoMode && !key.nativeCoreActive) return BotWorkspace()
+    if (workspaceBlocked || core.biometricLocked || !core.hasWorkspaceOwner() || !key.demoMode && !key.nativeCoreActive) return BotWorkspace()
     val readOnly = !core.demoMode && core.identity == null
 
     val rooms = roomsScope.rooms.filter {
@@ -238,8 +239,13 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
 // A core-only snapshot can announce a new identity before its rooms arrive.
 // Drop all former lists immediately, including same-tenant host switches.
 internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiState {
-    val next = copy(core = incoming)
     val oldKey = identityKey()
+    val newKey = WorkIdentityScopeKey.from(nativeCoreActive, incoming)
+    // Transport may recover before Me. Keep displaying the previously verified
+    // local history even if this core snapshot omitted the optional SSE field.
+    val cached = core.identity == null && core.hasWorkspaceOwner() && oldKey == newKey &&
+        incoming.phase == "connected" && incoming.identity == null && !incoming.demoMode
+    val next = copy(core = if (cached) incoming.copy(offlineViewingCache = true) else incoming)
     if (sharesHistoryWith(next)) {
         if (oldKey == next.identityKey()) return next
         val voice = route as? AppRoute.Voice

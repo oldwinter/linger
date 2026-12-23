@@ -87,4 +87,8 @@
     <string name="bot_leave_demo_hint">Return to the connection screen. Saved devices and drafts will stay on this phone.</string>
     <string name="bot_other_accounts">Other saved devices</string>
     <string name="bot_cached_history">Showing messages saved on this phone. Reconnect to reply.</string>
+    <string name="bot_create_offline">Reconnect to this computer to start a new session.</string>
+    <string name="bot_rejoin_offline">Reconnect to this computer to rejoin.</string>
+    <string name="bot_checking_account">Connected. Checking your account before you can reply.</string>
+    <string name="bot_account_unconfirmed">To protect your privacy, saved messages are hidden until we can confirm which account they belong to.</string>
 </resources>

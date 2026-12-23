@@ -408,6 +408,7 @@ internal object VoicePackPrefs {
     private const val KEY_STAGED_BYTES = "staged_bytes"
     private const val KEY_STAGED_HOST = "staged_host"
 
+    private const val KEY_PENDING_OWNER = "pending_resume_owner"
     private const val KEY_PENDING_ROOM_ID = "pending_resume_room_id"
     private const val KEY_PENDING_CREATED_MS = "pending_resume_created_ms"
 
@@ -503,12 +504,12 @@ internal object VoicePackPrefs {
             .apply()
     }
 
-    fun savePendingResume(context: Context, roomId: String, nowMs: Long = System.currentTimeMillis()) {
-        val clean = roomId.trim()
-        if (clean.isEmpty()) return
+    fun savePendingResume(context: Context, pending: PendingVoiceResume) {
+        val owner = pending.owner?.takeIf { it.isNotBlank() } ?: return
         prefs(context).edit()
-            .putString(KEY_PENDING_ROOM_ID, clean)
-            .putLong(KEY_PENDING_CREATED_MS, nowMs)
+            .putString(KEY_PENDING_ROOM_ID, pending.roomId)
+            .putLong(KEY_PENDING_CREATED_MS, pending.createdAtEpochMs)
+            .putString(KEY_PENDING_OWNER, owner)
             .apply()
     }
 
@@ -517,12 +518,14 @@ internal object VoicePackPrefs {
         val roomId = p.getString(KEY_PENDING_ROOM_ID, null)?.trim().orEmpty()
         val created = p.getLong(KEY_PENDING_CREATED_MS, 0L)
         if (roomId.isEmpty() || created <= 0L) return null
-        return PendingVoiceResume(roomId = roomId, createdAtEpochMs = created)
+        val owner = p.getString(KEY_PENDING_OWNER, null)?.takeIf { it.isNotBlank() } ?: return null
+        return PendingVoiceResume(roomId, created, owner)
     }
 
     fun clearPendingResume(context: Context) {
         prefs(context).edit()
             .remove(KEY_PENDING_ROOM_ID)
+            .remove(KEY_PENDING_OWNER)
             .remove(KEY_PENDING_CREATED_MS)
             .apply()
     }

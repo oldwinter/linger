@@ -41,6 +41,13 @@ class BotRoutesInstrumentation : Instrumentation() {
         val result = runCatching {
             check(Build.HARDWARE in setOf("ranchu", "goldfish") && targetContext.packageName.endsWith(".debug"))
             check(Settings.Global.getInt(targetContext.contentResolver, Settings.Global.AIRPLANE_MODE_ON) == 1)
+            val cold = if (scenario == "coldInstall") {
+                check(targetContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_DENIED)
+                check(VoicePackPrefs.readPendingResume(targetContext) == null)
+                PendingVoiceResume("travel", System.currentTimeMillis(), localKey("voice", "studio", "local", "sample", "alex"))
+                    .also { VoicePackPrefs.savePendingResume(targetContext, it) }
+            } else null
             activity = startActivitySync(
                 Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ) as MainActivity
@@ -48,16 +55,40 @@ class BotRoutesInstrumentation : Instrumentation() {
             await("offline core") { vm.uiState.value.nativeCoreActive }
             val initial = vm.uiState.value
             check(initial.core.demoMode || (initial.core.activeHost == null && initial.settingsScope.hosts.isEmpty()))
+            if (cold != null) {
+                check(VoicePackPrefs.readPendingResume(targetContext) == cold)
+                check(initial.activeVoiceSession == null && initial.minimizedVoice == null)
+                check(vm.voicePack.resolveAutoResumeRoom(cold.roomId, false) == null)
+                check(VoicePackPrefs.readPendingResume(targetContext) == cold)
+                runOnMainSync { vm.settings.reportBiometricLocked(true) }
+                check(VoicePackPrefs.readPendingResume(targetContext) == null)
+                runOnMainSync { vm.settings.reportBiometricLocked(false) }
+                return@runCatching
+            }
             if (!initial.core.demoMode) runOnMainSync { vm.enableDemoAndEnter() }
             await("demo") { vm.uiState.value.core.demoMode && node("Feed") != null }
             when (scenario) {
                 "cache" -> checkCachedReading()
+                "sse", "darkSse", "install", "offlineNew", "rejoin", "switch" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
                 "lock" -> checkLock()
                 "create" -> checkCreateAndReturn()
                 "helpers" -> checkMoreHelpers()
                 "wide" -> checkSearchReturn()
+                "wideTerminal" -> {
+                    frame("wideFeed")
+                    tap("android-bridge")
+                    await("opened terminal from Feed") {
+                        (vm.uiState.value.route as? AppRoute.TerminalDetail)?.returnTab == RootTab.FEED
+                    }
+                    frame("wideDetail")
+                    val terminal = vm.uiState.value.route
+                    check(resolveNavigationRailTab(terminal, RootTab.LIVE) == RootTab.FEED)
+                    check(resolveFoldableShellKind(terminal, true) == FoldableShellKind.SINGLE_PANE)
+                    back()
+                    await("returned to Feed") { vm.uiState.value.route == AppRoute.Main(RootTab.FEED) }
+                }
                 "light" -> checkLightLock()
                 "voice" -> checkVoiceReturn()
                 "preparing" -> checkPendingVoiceExit()
@@ -152,6 +183,122 @@ class BotRoutesInstrumentation : Instrumentation() {
             check(state.route === chat && state.activeRoomDetail?.messages == messages)
         }
         visible("The museum opens at ten.")
+    }
+
+    // Only synthetic, same-tenant profiles on the empty offline AVD. No pairing or real installer.
+    @Suppress("UNCHECKED_CAST")
+    private fun checkReview() {
+        check(vm.uiState.value.core.demoMode && !vm.voicePack.isReady())
+        check(targetContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_DENIED)
+        val host = HostProfileDto("studio", "Studio Mac", tenantId = "local", accountId = "sample")
+        val core = CoreScopeDto(activeHost = host, tenantId = "local", phase = "connected",
+            prefs = AppPreferencesDto(theme = if (scenario == "darkSse") "dark" else "light"),
+            identity = CurrentIdentityDto(listOf(ActorDto("alex", "local", "human")), AccountRefDto("sample")))
+        val peer = ActorRefDto("scout", "local", "agent", "Scout")
+        val room = RoomListItemDto(id = "travel", tenantId = "local", kind = "direct",
+            directPeer = peer, name = "Weekend plans")
+        val chat = AppRoute.RoomChat(room.id, sourceTab = RootTab.SESSIONS)
+        val history = RoomDetailScopeDto(room.id, room, listOf(
+            MessageDto("one", "local", room.id, 1, peer, rawMessage = "I saved the train times for Saturday."),
+            MessageDto("two", "local", room.id, 2, peer, rawMessage = "The museum opens at ten.")))
+        val online = LingerUiState(nativeCoreActive = true, core = core, route = chat,
+            roomsScope = RoomsScopeDto(rooms = listOf(room)), activeRoomDetail = history)
+        val offline = online.withWorkspaceCore(core.copy(identity = null, phase = "reconnecting",
+            online = false, offlineViewingCache = true))
+        fun shot(label: String) {
+            if (!record) return
+            sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "frame=$label\n") })
+            SystemClock.sleep(2000L)
+        }
+        when (scenario) {
+            "install" -> {
+                publish(online)
+                visible("The museum opens at ten.")
+                shot("startCall")
+                runOnMainSync { vm.openVoice(room.id) }
+                val field = vm.voicePack.javaClass.getDeclaredField("_state").apply { isAccessible = true }
+                val pack = field.get(vm.voicePack) as MutableStateFlow<VoicePackUiState>
+                pack.value = pack.value.copy(phase = VoicePackPhase.PERMISSION_REQUIRED, pendingRoomId = room.id)
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("permission")
+                runOnMainSync { vm.setSuspended(true) }
+                val pending = pack.value.pendingRoomId
+                check(!vm.voiceController.state.value.connected)
+                runOnMainSync { vm.setSuspended(false) }
+                uiAutomation.waitForIdle(600L, 5000L)
+                shot("installReturn")
+                check(pending == room.id && vm.uiState.value.route is AppRoute.Voice)
+                check(vm.uiState.value.activeVoiceSession == null && !vm.voiceController.state.value.connected)
+                back()
+                check(pack.value.pendingRoomId == null)
+                check(vm.uiState.value.activeVoiceSession == null && vm.uiState.value.minimizedVoice == null)
+            }
+            "rejoin" -> {
+                val left = room.copy(participation = RoomParticipation.LEFT)
+                publish(online.copy(core = core.copy(online = false, phase = "reconnecting"),
+                    roomsScope = RoomsScopeDto(rooms = listOf(left)), activeRoomDetail = history.copy(room = left)))
+                visible("Rejoin")
+                shot("left")
+                tap("Rejoin")
+                val feedback = vm.uiState.value.toast?.message
+                shot("rejoinResult")
+                check(feedback == targetContext.getString(R.string.bot_rejoin_offline))
+                check(vm.uiState.value.activeRoomDetail?.room?.isLeft == true)
+            }
+            "offlineNew" -> {
+                publish(offline)
+                visible("Scout")
+                tap("Scout")
+                tap("Chats")
+                shot("botChats")
+                tap("New session")
+                val message = vm.uiState.value.toast
+                shot("offlineResult")
+                check(node("New room") == null && message?.message == targetContext.getString(R.string.bot_create_offline))
+            }
+            "switch" -> {
+                val directory = LibraryScopeDto(agents = listOf(
+                    TenantAgentDto(ActorDto("pine", "local", "agent", "Studio assistant"))))
+                val studio = online.copy(route = AppRoute.Main(RootTab.BOTS), libraryScope = directory)
+                publish(studio)
+                visible("Studio assistant")
+                shot("studio")
+                val cabin = offline.core.copy(activeHost = host.copy(id = "cabin", accountId = "other", name = "Cabin PC"))
+                val mixed = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(cabin),
+                    "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(room))),
+                    "library" to CoreBridgeJson.encodeToJsonElement(directory),
+                )), studio.identityKey())
+                val result = checkNotNull(mixed.merge(studio))
+                publish(result)
+                shot("cabin")
+                check(result.libraryScope.agents.isEmpty() && result.roomsScope.rooms.isEmpty())
+                await("the old assistant disappears from the accessibility tree") {
+                    if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
+                    node("Studio assistant") == null && node("Scout") == null && node("Bots") != null
+                }
+            }
+            else -> {
+                val sse = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(core.copy(identity = null)),
+                    "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto()),
+                )), offline.identityKey())
+                publish(offline)
+                visible("The museum opens at ten.")
+                shot("cached")
+                val waiting = checkNotNull(sse.merge(offline))
+                publish(waiting)
+                shot("transport")
+                visible(targetContext.getString(R.string.bot_checking_account))
+                check(!waiting.canWriteRoom(room.id) && !waiting.canUseBotOperations())
+                val ready = waiting.withWorkspaceCore(core)
+                publish(ready)
+                shot("verified")
+                check(waiting.route === chat && ready.route === chat && ready.canWriteRoom(room.id))
+                visible("The museum opens at ten.")
+            }
+        }
     }
 
     private fun checkBlockedCall() {

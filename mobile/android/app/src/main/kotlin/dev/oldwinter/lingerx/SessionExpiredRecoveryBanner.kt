@@ -96,7 +96,7 @@ internal fun RenderVoiceDestination(
         voicePackState = voicePackState,
         voicePackActions = viewModel.voicePack.toActions(
             pendingRoomId = roomId,
-            onReady = { viewModel.retryVoice(state) },
+            onReady = { viewModel.handleVoicePackResume(roomId) },
         ),
     )
 }

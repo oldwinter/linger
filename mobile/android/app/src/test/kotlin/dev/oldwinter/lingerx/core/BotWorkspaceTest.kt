@@ -122,6 +122,100 @@ class BotWorkspaceTest {
         assertNull(cached.withWorkspaceCore(connecting.copy(activeHost = host.copy(id = "new"))).activeRoomDetail)
     }
 
+    @Test fun transportReconnectionAloneKeepsVerifiedHistoryButGrantsNoActions() {
+        val route = AppRoute.RoomChat(group.id, sourceTab = RootTab.SESSIONS)
+        val detail = RoomDetailScopeDto(group.id, group, listOf(MessageDto("cached", "t", group.id)))
+        val cached = state.copy(route = route, activeRoomDetail = detail,
+            core = core.copy(identity = null, online = false, phase = "reconnecting", offlineViewingCache = true))
+        val waiting = core.copy(identity = null, online = true, phase = "connected", offlineViewingCache = false)
+        var current = cached
+        for (rev in 2L..3L) {
+            current = requireNotNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = rev, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(waiting),
+                "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto()),
+                "room:group" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(group.id)),
+            )), current.identityKey()).merge(current))
+            assertTrue(current.route === route)
+            assertEquals(detail, current.activeRoomDetail)
+            assertEquals(2, current.botWorkspace().rooms.size)
+            assertFalse(current.canWriteRoom(group.id))
+            assertFalse(current.canUseBotOperations())
+            assertTrue(current.botWorkspace().requests.isEmpty())
+        }
+        val online = current.withWorkspaceCore(core)
+        assertTrue(online.route === route)
+        assertTrue(online.canWriteRoom(group.id))
+        assertNull(current.withWorkspaceCore(waiting.copy(activeHost = host.copy(accountId = "other"))).activeRoomDetail)
+    }
+
+    @Test fun foreignHostCannotClaimStaleNativeFieldsEvenAfterIdentityArrives() {
+        val avatar = mapOf(bot.id to ResolvedAvatarDto(key = "private"))
+        val agent = TenantAgentDto(ActorDto(bot.id, "t", "agent", "Private assistant"))
+        val library = LibraryScopeDto(listOf(agent), listOf(owner), avatar,
+            listOf(RemoteDocumentDto("secret", "Private document")))
+        val work = WorkScopeDto(listOf(RemoteWorkItemDto("private", title = "Private work")))
+        val detail = RoomDetailScopeDto(dm.id, dm, listOf(MessageDto("private", "t", dm.id)),
+            draft = "A only", actorAvatars = avatar)
+        val next = core.copy(activeHost = host.copy(id = "B", accountId = "other"),
+            identity = CurrentIdentityDto(listOf(owner), AccountRefDto("other")))
+        val offline = next.copy(identity = null, phase = "connecting", offlineViewingCache = true)
+        var current = state.copy(route = AppRoute.RoomChat(dm.id), activeRoomDetail = detail)
+        for ((index, incoming) in listOf(offline, next, next, core).withIndex()) {
+            val response = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = index + 1L, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(incoming),
+                "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(dm), actorAvatars = avatar)),
+                "room:dm" to CoreBridgeJson.encodeToJsonElement(detail),
+                "library" to CoreBridgeJson.encodeToJsonElement(library),
+                "work" to CoreBridgeJson.encodeToJsonElement(work),
+            )), current.identityKey())
+            current = requireNotNull(response.merge(current))
+            assertEquals(LibraryScopeDto(), current.libraryScope)
+            assertTrue(current.libraryDocs.isEmpty() && current.workItems.isEmpty())
+            assertTrue(current.roomsScope.actorAvatars.isEmpty() && current.botWorkspace().bots.isEmpty())
+            assertNull(current.activeRoomDetail)
+            assertTrue(response.details(current).isEmpty())
+            assertFalse(current.canWriteRoom(dm.id))
+        }
+    }
+
+    @Test fun disconnectAndReopenPreservesOnlyTheSelectedHostsSameRoomHistory() {
+        val pins = mutableMapOf<String, String>()
+        fun newStore() = HostCacheOwners(pins::get) { key, value -> pins[key] = value; true }
+        val other = core.copy(activeHost = host.copy(id = "desk", accountId = "B"),
+            identity = CurrentIdentityDto(listOf(owner), AccountRefDto("B")))
+        var current = state
+        for ((index, selected) in listOf(core, other, core).withIndex()) {
+            val clean = current.afterNativeDisconnect()
+            assertTrue(clean.roomsScope.rooms.isEmpty() && clean.activeRoomDetail == null)
+            val name = selected.activeHost!!.id
+            val cached = selected.copy(identity = null, phase = "connecting", online = false)
+            val room = dm.copy(name = name)
+            val detail = RoomDetailScopeDto(dm.id, room, listOf(MessageDto(name, "t", dm.id)), draft = "unscoped")
+            val response = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = index + 1L, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(cached),
+                "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(room))),
+                "room:dm" to CoreBridgeJson.encodeToJsonElement(detail),
+                "library" to CoreBridgeJson.encodeToJsonElement(state.libraryScope),
+                "work" to CoreBridgeJson.encodeToJsonElement(WorkScopeDto(listOf(RemoteWorkItemDto("residual")))),
+            )), clean.identityKey(), cacheOwners = newStore())
+            val result = requireNotNull(response.merge(clean))
+            assertEquals(listOf(name), result.roomsScope.rooms.map { it.name })
+            val history = response.details(result).getValue(dm.id)
+            assertEquals(name, history.messages.single().id)
+            assertEquals("", history.draft)
+            assertTrue(result.libraryScope.agents.isEmpty() && result.workItems.isEmpty())
+            assertFalse(result.canUseBotOperations())
+            current = result.withWorkspaceCore(selected)
+            assertTrue(current.canWriteRoom(dm.id))
+        }
+        assertTrue(newStore().accepts(core))
+        assertFalse(newStore().accepts(other.copy(activeHost = host.copy(accountId = "B"))))
+        assertFalse(newStore().accepts(core.copy(tenantId = "foreign")))
+        assertTrue(newStore().accepts(core.copy(activeHost = host.copy(id = "x:y"))))
+        assertFalse(newStore().accepts(core.copy(activeHost = host.copy(id = "x/y"))))
+        assertFalse(HostCacheOwners({ null }) { _, _ -> false }.accepts(core))
+    }
+
     @Test fun leftHistoryIsReadableButNotListedOrResumable() {
         val left = group.copy(participation = RoomParticipation.LEFT)
         val open = state.copy(route = AppRoute.RoomChat(left.id), roomsScope = RoomsScopeDto(rooms = listOf(left)))
@@ -220,14 +314,15 @@ class BotWorkspaceTest {
             "room:dm" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(dm.id, dm, draft = "B")),
             "room:group" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(group.id, group, draft = "private")),
         )), old.identityKey())
-        val connecting = requireNotNull(starting.merge(old))
+        val connecting = requireNotNull(starting.merge(old.afterNativeDisconnect()))
         assertTrue(connecting.roomsScope.rooms.isEmpty())
         assertNull(connecting.activeRoomDetail)
         val ready = requireNotNull(hydrated.merge(connecting))
         assertEquals(2L, ready.lastRev)
         assertEquals(target, ready.core)
         assertEquals(listOf(bot.id), ready.botWorkspace().bots.map { it.id })
-        assertEquals(listOf("B"), hydrated.details(ready).values.map { it.draft })
+        assertEquals(setOf(dm.id), hydrated.details(ready).keys)
+        assertEquals("", hydrated.details(ready).getValue(dm.id).draft)
         assertNull(starting.merge(ready))
         assertNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3,
             data = mapOf("rooms" to CoreBridgeJson.encodeToJsonElement(old.roomsScope))), old.identityKey()).merge(ready))
@@ -371,12 +466,33 @@ class BotWorkspaceTest {
     }
 
     @Test fun aLateInstallerTapCannotRestoreARevokedOrDifferentCall() {
-        val pending = PendingVoiceResume(group.id, 1000L)
-        assertEquals(group.id, pending.authorizedRoom(null, 1001L))
-        assertEquals(group.id, pending.authorizedRoom(group.id, 1001L))
-        assertNull(null.authorizedRoom(group.id, 1001L))
-        assertNull(pending.authorizedRoom(dm.id, 1001L))
-        assertNull(pending.authorizedRoom(group.id, 1001L + VOICE_PACK_RESUME_TTL_MS))
+        val ownerKey = requireNotNull(state.voiceResumeOwner())
+        val pending = PendingVoiceResume(group.id, 1000L, ownerKey)
+        assertEquals(group.id, pending.authorizedRoom(null, 1001L, ownerKey))
+        assertEquals(group.id, pending.authorizedRoom(group.id, 1001L, ownerKey))
+        assertNull(null.authorizedRoom(group.id, 1001L, ownerKey))
+        assertNull(pending.authorizedRoom(dm.id, 1001L, ownerKey))
+        assertNull(pending.authorizedRoom(group.id, 1001L + VOICE_PACK_RESUME_TTL_MS, ownerKey))
+        assertNull(pending.copy(owner = null).authorizedRoom(group.id, 1001L, ownerKey))
+        for (other in listOf(
+            core.copy(activeHost = host.copy(id = "B")),
+            core.copy(activeHost = host.copy(accountId = "other"),
+                identity = CurrentIdentityDto(listOf(owner), AccountRefDto("other"))),
+            core.copy(identity = CurrentIdentityDto(listOf(owner.copy(id = "other")), AccountRefDto("owner"))),
+            core.copy(biometricLocked = true), core.copy(identity = null), core.copy(suspended = true),
+        )) assertNull(pending.authorizedRoom(group.id, 1001L, state.copy(core = other).voiceResumeOwner()))
+    }
+
+    @Test fun voiceInstallerKeepsOnlyIdleSetupAcrossThePermissionScreen() {
+        val pack = VoicePackUiState(phase = VoicePackPhase.PERMISSION_REQUIRED, pendingRoomId = group.id)
+        val call = state.copy(route = AppRoute.Voice(group.id, "", ""))
+        assertTrue(call.awaitingVoiceInstaller(pack))
+        assertTrue(call.awaitingVoiceInstaller(pack.copy(phase = VoicePackPhase.INSTALLING)))
+        assertFalse(call.awaitingVoiceInstaller(pack.copy(phase = VoicePackPhase.ERROR)))
+        assertFalse(call.awaitingVoiceInstaller(pack.copy(pendingRoomId = dm.id)))
+        assertFalse(call.copy(core = core.copy(biometricLocked = true)).awaitingVoiceInstaller(pack))
+        assertFalse(call.copy(core = core.copy(prefs = AppPreferencesDto(biometricLock = true))).awaitingVoiceInstaller(pack))
+        assertFalse(call.copy(activeVoiceSession = VoicePreparedSessionDto(roomId = group.id)).awaitingVoiceInstaller(pack))
     }
 
     @Test fun voiceResumeRejectsLockAndEveryChangeOfOwnerOrCall() {

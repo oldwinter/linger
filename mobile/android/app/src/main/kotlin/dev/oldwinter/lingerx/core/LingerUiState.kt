@@ -87,6 +87,8 @@ data class LingerUiState(
     val lastRev: Long = 0L,
     // Used only to evict cached history if a different actor returns. Never grants access.
     internal val cachedActorId: String? = null,
+    // Unannounced native owner changes remain quarantined until an explicit disconnect.
+    internal val workspaceBlocked: Boolean = false,
     val core: CoreScopeDto = CoreScopeDto(),
     val discovered: List<DiscoveredHostDto> = emptyList(),
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),
@@ -136,12 +138,23 @@ internal fun LingerUiState.chatFor(id: String): AppRoute.RoomChat? = when (route
 internal fun LingerUiState.acceptsPreparation(origin: LingerUiState, voice: AppRoute.Voice) =
     route === voice && activeVoiceSession == null && !core.biometricLocked && identityKey() == origin.identityKey()
 
+// Only the installer handoff may keep its page while backgrounded. There
+// is no media lease here and a pass through the lock must always revoke it.
+internal fun LingerUiState.awaitingVoiceInstaller(pack: VoicePackUiState): Boolean {
+    val voice = route as? AppRoute.Voice ?: return false
+    return !core.prefs.biometricLock && !core.biometricLocked && !core.demoMode &&
+        activeVoiceSession == null && minimizedVoice == null && canWriteRoom(voice.roomId) &&
+        voice.roomId == pack.pendingRoomId && pack.phase in setOf(VoicePackPhase.PERMISSION_REQUIRED,
+            VoicePackPhase.READY_TO_INSTALL, VoicePackPhase.INSTALLING, VoicePackPhase.READY)
+}
+
 internal fun LingerUiState.canResumeVoice(origin: LingerUiState, roomId: String): Boolean =
     !core.biometricLocked && !core.suspended && !core.demoMode && canUseBotOperations() &&
         route === origin.route && identityKey() == origin.identityKey() &&
         activeVoiceSession == null && minimizedVoice == null &&
-        (route !is AppRoute.Voice || route.roomId == roomId) &&
-        (route !is AppRoute.RoomChat || route.roomId == roomId) &&
+        (route is AppRoute.Voice && route.roomId == roomId ||
+            route is AppRoute.RoomChat && route.roomId == roomId ||
+            route is AppRoute.Main && route.tab == RootTab.FEED) &&
         canWriteRoom(roomId) && roomsScope.rooms.eligibleVoiceResumeRoom(roomId) != null
 
 internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {

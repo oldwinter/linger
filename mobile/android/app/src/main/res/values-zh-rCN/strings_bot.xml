@@ -87,4 +87,8 @@
     <string name="bot_leave_demo_hint">返回连接页。已保存的设备和草稿将保留在这台手机上。</string>
     <string name="bot_other_accounts">其他已保存的设备</string>
     <string name="bot_cached_history">当前只显示保存在这台手机上的消息。重新连接后即可回复。</string>
+    <string name="bot_create_offline">重新连接电脑后，即可新建会话。</string>
+    <string name="bot_rejoin_offline">重新连接电脑后，即可重新加入。</string>
+    <string name="bot_checking_account">已连接电脑，确认账号后即可回复。</string>
+    <string name="bot_account_unconfirmed">暂时无法确认消息属于哪个账号。为保护隐私，已隐藏本机保存的消息。</string>
 </resources>

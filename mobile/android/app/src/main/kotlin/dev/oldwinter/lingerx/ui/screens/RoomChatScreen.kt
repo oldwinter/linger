@@ -226,6 +226,7 @@ fun RoomChatScreen(
     onTearOff: ((String, String, dev.oldwinter.lingerx.core.CommuteSettings) -> Unit)? = null,
     rooms: List<RoomListItemDto> = emptyList(),
     currentActorId: String = "",
+    checkingAccount: Boolean = false,
     parentRoomId: String? = null,
     parentRoomName: String? = null,
     onOpenThread: (threadRoomId: String) -> Unit = {},
@@ -311,7 +312,6 @@ fun RoomChatScreen(
     val shareUnavailableToast = stringResource(R.string.chat_actions_share_unavailable)
     val shareFailedToast = stringResource(R.string.chat_actions_share_failed)
     val leftToastFmt = stringResource(R.string.participation_left_toast)
-    val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
     val undoLabel = stringResource(R.string.common_undo)
     val pinNotLoadedToast = stringResource(R.string.room_admin_pins_not_loaded_toast)
     var consumedFocusId by rememberSaveable(detail.roomId) { mutableStateOf<String?>(null) }
@@ -794,7 +794,7 @@ fun RoomChatScreen(
             Column(Modifier.fillMaxWidth().then(if (readOnly) Modifier.navigationBarsPadding() else Modifier)) {
                 when {
                     waitingForIdentity -> TownNoticeBanner(
-                        message = stringResource(R.string.bot_cached_history),
+                        message = stringResource(if (checkingAccount) R.string.bot_checking_account else R.string.bot_cached_history),
                         isError = false,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
@@ -816,7 +816,6 @@ fun RoomChatScreen(
                             actionLabel = stringResource(R.string.participation_swipe_rejoin),
                             onAction = {
                                 onSetParticipation(RoomParticipation.JOINED)
-                                onShowToast(rejoinedToastFmt.format(room.name), null, null)
                             },
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         )
@@ -975,7 +974,6 @@ fun RoomChatScreen(
                 showOptionsSheet = false
                 if (room?.isLeft == true) {
                     onSetParticipation(RoomParticipation.JOINED)
-                    onShowToast(rejoinedToastFmt.format(room.name), null, null)
                 } else {
                     showLeaveConfirm = true
                 }

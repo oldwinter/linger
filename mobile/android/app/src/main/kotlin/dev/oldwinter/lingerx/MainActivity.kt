@@ -538,8 +538,14 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
+        viewModel.setVoiceForeground(true)
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
+    }
+
+    override fun onPause() {
+        viewModel.setVoiceForeground(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -1473,6 +1479,7 @@ private fun RenderRoomChatDestination(
                 viewModel.submitDecision(roomId, decisionId, submission, origin = state, onDone = onDone)
             },
             currentActorId = state.core.currentActorId(),
+            checkingAccount = state.core.isConnected && state.core.online && state.core.identity == null,
             nativeCoreActive = state.nativeCoreActive,
             onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },
             onSetParticipation = { status -> viewModel.setRoomParticipation(roomId, status) },

@@ -35,15 +35,28 @@ class SettingsModelsTest {
             dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = true) },
         )
         settings.switchHost(target)
-        assertEquals(listOf("endVoice", "host.connect", "reset", "refresh"), events)
+        assertEquals(listOf("endVoice", "host.disconnect", "reset", "host.connect", "refresh"), events)
         events.clear()
         settings.unpair(target)
         assertEquals(listOf("host.unpair", "refresh"), events)
         events.clear()
         settings.unpair(current)
-        assertEquals(listOf("endVoice", "host.unpair", "refresh"), events)
+        assertEquals(listOf("endVoice", "host.unpair", "reset", "refresh"), events)
     }
 
+
+    @Test fun disconnectFailureNeverConnectsOrAdoptsAnotherOwner() {
+        val events = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { LingerUiState(nativeCoreActive = true) }, updateState = {}, refresh = { events += "refresh" },
+            strings = { "failed" }, showMessage = { _, failed -> assertTrue(failed); events += "failure" },
+            onHostSwitched = { error("no disconnect") }, onSignedOut = {},
+            dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = false) },
+        )
+        controller.switchHost(HostProfileDto("other"))
+        assertEquals(listOf("host.disconnect", "failure", "refresh"), events)
+    }
 
     @Test
     fun `settings scope decodes Go updater and cache keys plus devices`() {
@@ -329,6 +342,6 @@ class SettingsModelsTest {
         assertEquals(listOf("reset", "refresh", "switch Review"), order)
         order.clear()
         controller.unpair(target)
-        assertEquals(listOf("refresh", "signout", "removed"), order)
+        assertEquals(listOf("reset", "refresh", "signout", "removed"), order)
     }
 }

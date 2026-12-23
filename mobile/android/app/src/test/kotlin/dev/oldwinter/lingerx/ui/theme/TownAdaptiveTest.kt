@@ -16,6 +16,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TownAdaptiveTest {
+    @Test fun terminalOpenedFromFeedKeepsFeedNavigationOnWideScreens() {
+        val feed = AppRoute.TerminalDetail("address", returnTab = RootTab.FEED)
+        assertEquals(RootTab.FEED, resolveNavigationRailTab(feed, RootTab.LIVE))
+        assertEquals(FoldableShellKind.SINGLE_PANE, resolveFoldableShellKind(feed, true))
+        assertEquals(FoldableShellKind.TERMINALS_TWO_PANE, resolveFoldableShellKind(feed.copy(returnTab = RootTab.LIVE), true))
+    }
+
 
     @Test
     fun narrowCoverScreen_usesCompactChromeWithTighterMargins() {

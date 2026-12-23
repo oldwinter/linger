@@ -59,8 +59,12 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     val ops = LocalBotOperations.current
     val opsUi by ops.state.collectAsState()
     val online = state.core.demoMode || state.canUseBotOperations()
-    val offline = stringResource(if (state.core.identity == null && state.core.hasWorkspaceOwner())
-        R.string.bot_cached_history else R.string.graphite_offline)
+    val offline = stringResource(when {
+        state.workspaceBlocked -> R.string.bot_account_unconfirmed
+        state.core.identity == null && state.core.hasWorkspaceOwner() ->
+            if (state.core.isConnected && state.core.online) R.string.bot_checking_account else R.string.bot_cached_history
+        else -> R.string.graphite_offline
+    })
     if (bot != null) {
         pages.SaveableStateProvider("profile:${bot.id}") {
             BotDetail(bot, state, vm) { vm.showBotProfile(tab, null) }
@@ -69,7 +73,7 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
         TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
             pages.SaveableStateProvider("list") {
                 BotListContent(tab, state, vm, online, offline, ops, { devices = true }, {
-                    if (online) create = true else vm.showToast(offline)
+                    if (vm.canStartSession(state)) create = true
                 }, !create && !devices)
             }
         }
@@ -189,7 +193,7 @@ private fun ColumnScope.BotFeed(
         item("devices") {
             BotSection(stringResource(R.string.bot_devices), others.size + if (state.core.activeHost == null) 1 else 2)
             state.core.activeHost?.let { host ->
-                val online = state.core.online && state.core.isConnected && !state.core.demoMode
+                val online = state.canUseBotOperations() && !state.core.demoMode
                 BotRow(host.name, stringResource(when {
                     state.core.demoMode -> R.string.bot_preview
                     online -> R.string.bot_online
