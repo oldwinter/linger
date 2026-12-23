@@ -1641,6 +1641,13 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	b.restartMu.Lock()
 	defer b.restartMu.Unlock()
 
+	// Re-check caller cancellation immediately after acquiring the
+	// shared readiness barrier, before any health probe or lifecycle
+	// state is touched.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	b.mu.Lock()
 	managed := strings.TrimSpace(b.cfg.BinaryPath) != ""
 	unexpected := b.unexpectedExit
@@ -1663,6 +1670,15 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		if err := b.startInternal(ctx, env, gen, true); err != nil {
 			if errors.Is(err, errOMLXGenerationChanged) {
 				return err
+			}
+			if ctx.Err() != nil {
+				b.mu.Lock()
+				deliberateNow := b.deliberateStop
+				b.mu.Unlock()
+				if !deliberateNow {
+					return ctx.Err()
+				}
+				return errOMLXDeliberateStop
 			}
 			b.mu.Lock()
 			b.unexpectedExit = true
@@ -1690,9 +1706,16 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	b.mu.Lock()
 	needsRestart := b.unexpectedExit || b.consecutiveUnhealthy >= 3
 	deliberateNow := b.deliberateStop
+	runningNow := b.running
 	b.mu.Unlock()
 	if deliberateNow {
 		return errOMLXDeliberateStop
+	}
+	if ctx.Err() != nil && runningNow {
+		// Caller cancellation during readiness with a live child:
+		// propagate it directly — never count it as persistent
+		// server failure and never recovery-stop the shared process.
+		return ctx.Err()
 	}
 	if !needsRestart {
 		return errors.New("omlx managed process not ready")
@@ -1853,9 +1876,19 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 		case <-ctx.Done():
 			b.mu.Lock()
 			deliberateNow := b.deliberateStop
+			runningNow := b.running
 			b.mu.Unlock()
 			if deliberateNow {
 				return errOMLXDeliberateStop
+			}
+			if runningNow {
+				// Caller cancellation while the child is alive and
+				// the backend is not stopped: propagate the caller's
+				// cancellation WITHOUT marking persistent failure —
+				// recovery must never kill a healthy shared process
+				// (and its other loaded models) for one caller's
+				// cancelled readiness probe.
+				return ctx.Err()
 			}
 			b.mu.Lock()
 			b.unexpectedExit = true
@@ -1970,6 +2003,13 @@ func (b *OMLXBackend) cancelInflightRequestsLocked() {
 func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
+	}
+	// Caller cancellation BEFORE entry must never be mistaken for a
+	// server health failure: return before touching readiness probes,
+	// failure counters, or process lifecycle state (a shared healthy
+	// child serving other loaded models must survive untouched).
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	b.mu.Lock()
 	managedEntry := strings.TrimSpace(b.cfg.BinaryPath) != ""
