@@ -20,7 +20,11 @@ import {
   useActivity,
 } from "@/features/system-monitor/network-activity";
 import NetworkActivityPanel from "@/features/system-monitor/network-activity-panel";
-import type { ActivityEvent } from "@/features/teamhub/network-observation";
+import {
+  browserRecords,
+  observeBrowser,
+  type ActivityEvent,
+} from "@/features/teamhub/network-observation";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessage,
@@ -728,7 +732,15 @@ describe("Action receipt network evidence", () => {
     );
   });
 
-  it("forgets network details on Clear records even if a stale snapshot returns", async () => {
+  it("forgets network details on Clear records even if a stale snapshot returns", async ({
+    onTestFinished,
+  }) => {
+    // The jsdom worker shares its in-memory browser observations across files.
+    browserRecords(true);
+    onTestFinished(() => {
+      browserRecords(true);
+    });
+    observeBrowser(new URL("http://127.0.0.1"), "sync")("complete", 12);
     const events = [proxy, internet];
     const client = createHttpTeamHubClient({
       baseUrl: "http://127.0.0.1",
@@ -756,13 +768,14 @@ describe("Action receipt network evidence", () => {
     fireEvent.click(screen.getByTestId("action-receipt-toggle"));
     const details = screen.getByTestId("action-receipt-details");
     expect(details).toHaveTextContent("example.org");
-    fireEvent.click(await screen.findByText("idle 2"));
+    fireEvent.click(await screen.findByText("idle 3"));
     await screen.findByText(/success/);
     expect(details).toHaveTextContent("Outbound traffic unavailable");
     expect(details).not.toHaveTextContent(
       /example.org|local proxy|off-device uploads|stayed on this device|1.0 KB/,
     );
     expect(screen.getByText("success 0")).toBeVisible();
+    expect(browserRecords()).toEqual([]);
     act(() => upsertMessageActionReceipts([receiptFor([])]));
     expect(details).toHaveTextContent("Outbound traffic unavailable");
   });
