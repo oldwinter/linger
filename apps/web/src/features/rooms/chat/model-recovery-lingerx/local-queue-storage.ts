@@ -80,10 +80,6 @@ export interface LocalQueueSnapshot {
  *   confirmed completion so pre-dispatch replies, historical runs, or
  *   acknowledged prior failures never mis-trigger advancement or re-pausing.
  */
-export type TrackedDispatchedTurnPhase =
-  | "awaiting_completion"
-  | "completed_pending_next_dispatch";
-
 export type TrackedDispatchedTurn =
   | {
       readonly kind: "existing_active_run";
@@ -97,22 +93,27 @@ export type TrackedDispatchedTurn =
       readonly observedNewRunCreatedAtMs?: number | null;
       readonly observedNewRunId: string | null;
       /**
-       * `"awaiting_completion"` (default): blocks next queued item until the
-       * committed item's run is confirmed `completed + replied`.
-       * `"completed_pending_next_dispatch"`: permits next queued item B to
-       * dispatch once unblocked while keeping `{ baselineRunIds,
-       * serverCausalFloorMs, observedNewRunId, observedNewRunCreatedAtMs }`
-       * alive until B actually dispatches or the queue empties so any
-       * late-backfilled earlier causal failure still pauses B.
-       */
-      readonly phase?: TrackedDispatchedTurnPhase;
-      /**
        * Same-server causal floor (`Date.parse(message.created_at)`, strict 0ms
        * tolerance) when TeamHub returned `message.created_at`. Eliminates
        * cross-clock comparison against browser `Date.now()`.
        */
       readonly serverCausalFloorMs?: number | null;
     };
+
+/**
+ * Orthogonal causal-failure guard retained after a committed item's bound run
+ * confirms `completed + replied` until the next queued item B actually begins
+ * dispatching (or the queue empties / resets / pauses on failure). Kept
+ * separate from `trackedDispatchedTurn` so resuming while another run V is
+ * active (`existing_active_run(V)`) NEVER overwrites or erases the causal floor
+ * protecting B against late-backfilled failures of A.
+ */
+export interface LocalQueueCompletionCausalGuard {
+  readonly baselineRunIds: readonly string[];
+  readonly observedNewRunCreatedAtMs: number | null;
+  readonly observedNewRunId: string | null;
+  readonly serverCausalFloorMs: number;
+}
 
 export type LocalQueueObservedRunOutcome =
   | "working"
@@ -173,6 +174,7 @@ export interface LocalQueueRuntimeState {
   readonly editingItemId: string | null;
   readonly inFlightItemId: string | null;
   readonly inFlightTrackingKey: string | null;
+  readonly pendingCompletionCausalGuard: LocalQueueCompletionCausalGuard | null;
   readonly trackedDispatchedTurn: TrackedDispatchedTurn | null;
 }
 
@@ -197,6 +199,7 @@ const EMPTY_RUNTIME_STATE: LocalQueueRuntimeState = Object.freeze({
   editingItemId: null,
   inFlightItemId: null,
   inFlightTrackingKey: null,
+  pendingCompletionCausalGuard: null,
   trackedDispatchedTurn: null,
 });
 
