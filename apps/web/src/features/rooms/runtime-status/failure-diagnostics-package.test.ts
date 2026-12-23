@@ -129,16 +129,165 @@ describe("failure diagnostics package", () => {
     });
   });
 
-  it("redacts credential-shaped values in exported details", () => {
+  it("redacts labels and content before joining activity blocks for preview and export", () => {
+    const records = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-blocks",
+        kind: "tool",
+        title: "Read sample",
+        content: [
+          { format: "text", label: "Output", content: "api_key: sample-one" },
+          { format: "text", label: "Input", content: "- api_key: sample-two" },
+          { format: "text", content: "step 1" },
+          { format: "text", content: "password: sample-three" },
+          { format: "text", label: "token: sample-four", content: "done" },
+          { format: "text", label: "api_key", content: "sample-five" },
+        ],
+      }),
+    ];
+    const expected = [
+      "Output: api_key: [REDACTED]",
+      "Input: - api_key: [REDACTED]",
+      "step 1",
+      "password: [REDACTED]",
+      "token: [REDACTED]: done",
+      "api_key: [REDACTED]",
+    ].join(" · ");
+    expect(buildFailureDiagnosticTimeline(records)[0]?.detail).toBe(expected);
+    expect(
+      buildFailureDiagnosticPackage(records, {}).timeline?.[0]?.detail,
+    ).toBe(expected);
+  });
+
+  it("keeps quoted headers and dotted fields masked through repeated export passes", () => {
+    const rows = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-request",
+        kind: "command",
+        title: 'curl -H "X-API-Key: sample-header" https://api.example.test',
+        content: [
+          {
+            format: "json",
+            label: "Input",
+            content: '{"auth.token":"sample-json"}',
+          },
+          { format: "text", content: "db.password: sample-text" },
+        ],
+      }),
+    ];
+    const diagnostic = buildFailureDiagnosticPackage(rows, {
+      failure: {
+        code: "execution_failed",
+        detail: "Request failed: api_key: sample-inline",
+      },
+    });
+    expect(diagnostic.timeline?.[0]).toMatchObject({
+      label:
+        'command · curl -H "X-API-Key: [REDACTED]" https://api.example.test',
+      detail: 'Input: {"auth.token":"[REDACTED]"} · db.password: [REDACTED]',
+    });
+    expect(diagnostic.failure?.detail).toBe(
+      "Request failed: api_key: [REDACTED]",
+    );
+  });
+
+  it("keeps masked timeline entries stable in the final package and covers incomplete fields", () => {
+    const records = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-tool",
+        kind: "command",
+        title: "curl -H 'Authorization: Bearer sample-header'",
+      }),
+      record(2, {
+        type: "activity.updated",
+        activity_id: "sample-tool",
+        detail: '- api_key: sample-list\n{"userPassword": 12345678}',
+      }),
+      record(3, {
+        type: "activity.started",
+        activity_id: "sample-list",
+        kind: "tool",
+        title: "- api_key: sample-title",
+      }),
+    ];
+    const diagnostic = buildFailureDiagnosticPackage(records, {
+      failure: {
+        code: "execution_failed",
+        detail: '{"openaiApiKey":"sample-truncated',
+      },
+    });
+    expect(diagnostic.timeline?.[0]).toMatchObject({
+      label: "command · curl -H 'Authorization: Bearer [REDACTED]'",
+      detail: '- api_key: [REDACTED]\n{"userPassword": "[REDACTED]"}',
+    });
+    expect(diagnostic.failure?.detail).toBe('{"openaiApiKey":"[REDACTED]');
+    expect(diagnostic.timeline?.[1]?.label).toBe(
+      "tool · - api_key: [REDACTED]",
+    );
+    expect(JSON.stringify(diagnostic)).not.toContain("[REDACTED]]");
+  });
+
+  it("redacts credential-shaped values in exported details and timeline labels", () => {
+    const join = (...parts: readonly string[]) => parts.join("");
     expect(
       redactDiagnosticText(
-        "Bearer super-secret https://example.test/?api_key=key-value sk-proj-1234567890",
+        join(
+          "Bearer super-secret https://example.test/?api_key=key-value ",
+          "sk-",
+          "proj-1234567890",
+        ),
       ),
     ).toBe(
-      "Bearer [REDACTED] https://example.test/?api_key=[REDACTED] sk-[REDACTED]",
+      "Bearer [REDACTED] https://example.test/?api_key=[REDACTED] [REDACTED]",
     );
     expect(redactDiagnosticText('{"api_key":"secret","password":"pw"}')).toBe(
       '{"api_key":"[REDACTED]","password":"[REDACTED]"}',
+    );
+    expect(
+      redactDiagnosticText(
+        join(
+          "-----BEGIN ",
+          "PRIVATE KEY-----\n",
+          "FAKE_TEST_KEY_PAYLOAD\n",
+          "-----END ",
+          "PRIVATE KEY-----",
+        ),
+      ),
+    ).toBe("[REDACTED]");
+    expect(
+      redactDiagnosticText(
+        join("-----BEGIN ", "PRIVATE KEY-----\n", "FAKE_TEST_KEY_PAYLOAD"),
+      ),
+    ).toBe("[REDACTED]");
+    expect(
+      redactDiagnosticText(
+        join(
+          "https://",
+          "alice:topsecret",
+          "@git.example.com/org/repo Authorization: Basic ",
+          "dXNlcjpw",
+          "YXNz ",
+          "th_run",
+          "_abcdef1234567890 /Users/alice/linger/file.ts",
+        ),
+      ),
+    ).toBe(
+      "https://[REDACTED]@git.example.com/org/repo Authorization: Basic [REDACTED] [REDACTED] ~/linger/file.ts",
+    );
+
+    const rows = buildFailureDiagnosticTimeline([
+      record(1, {
+        type: "activity.started",
+        activity_id: "cmd-1",
+        kind: "command",
+        title: "curl -H 'Authorization: Bearer secret-xyz' https://api.test",
+      }),
+    ]);
+    expect(rows[0]?.label).toBe(
+      "command · curl -H 'Authorization: Bearer [REDACTED]' https://api.test",
     );
   });
 });

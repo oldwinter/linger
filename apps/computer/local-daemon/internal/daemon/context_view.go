@@ -223,6 +223,10 @@ func preAdmissionFailureReason(err error, fallback string) string {
 		return "cli_credential_not_installed"
 	case errors.Is(err, clicredential.ErrRunTokenExchangeFailed):
 		return "run_token_exchange_failed"
+	case errors.Is(err, provider.ErrRuntimeExecutableChanged):
+		return "runtime_executable_changed"
+	case errors.Is(err, provider.ErrRuntimeExecutableUnavailable):
+		return "runtime_executable_unavailable"
 	case errors.Is(err, os.ErrPermission):
 		return "permission_denied"
 	case errors.Is(err, os.ErrNotExist):

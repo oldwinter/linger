@@ -1,4 +1,5 @@
-import { redactDiagnosticText } from "@/features/rooms/runtime-status/failure-diagnostics-package";
+import { redactCommandCredentials } from "@linger/service-kit/command-redaction";
+
 import {
   latestRuntimeUsageEvent,
   runtimeStoppedEvent,
@@ -666,13 +667,19 @@ function redactPlainTraceText(text: string): string {
           ? match
           : `${key}${sep}[REDACTED]`,
     );
-  out = redactDiagnosticText(out);
+  // Trace exports need the complete path here, before any home abbreviation.
+  out = redactCommandCredentials(out);
   out = out
+    // Quoted paths can include spaces in the user or project name.
+    .replace(
+      /(["'`])(?:\/(?:Users|home)\/|[A-Za-z]:[\\/]Users[\\/])(?:(?!\1)[^\r\n])*\1/giu,
+      "$1[REDACTED_PATH]$1",
+    )
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\s"'`<>]*/giu, "[REDACTED_PATH]")
     .replace(
       /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|\/(?:private\/)?tmp|\/private\/var|\/var\/(?:lib|folders))(?:\/[^\s"'`<>]*)?/gu,
       "[REDACTED_PATH]",
-    )
-    .replace(/[A-Za-z]:\\Users\\[^\s"'`<>]*/gu, "[REDACTED_PATH]");
+    );
   return out;
 }
 

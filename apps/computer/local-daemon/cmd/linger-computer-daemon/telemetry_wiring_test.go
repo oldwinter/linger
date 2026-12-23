@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -324,27 +326,37 @@ func TestOMLXSelectedBackendOverridesRecoveredStartupAttachedBackend(t *testing.
 	}
 }
 
+type stalledOMLXHealth struct {
+	t     *testing.T
+	cause error
+	calls atomic.Int32
+}
+
+func (h *stalledOMLXHealth) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx := r.Context()
+	if r.Method != http.MethodGet || r.URL.Path != "/health" || ctx.Err() != nil {
+		h.t.Errorf("expected a live GET /health, got %s %s (ctx=%v)", r.Method, r.URL.Path, ctx.Err())
+	}
+	h.calls.Add(1)
+	<-ctx.Done()
+	if !errors.Is(context.Cause(ctx), h.cause) {
+		h.t.Errorf("expected caller deadline to cancel /health, got %v", context.Cause(ctx))
+	}
+	return nil, ctx.Err()
+}
+
 func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe(t *testing.T) {
-	t.Parallel()
+	// Status looks up unrelated media tools before scraping oMLX. Searching the
+	// Windows runner's PATH can exhaust the deadline before /health starts.
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
 
-	var healthCalls atomic.Int32
-	release := make(chan struct{})
-	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			healthCalls.Add(1)
-		}
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(func() {
-		close(release)
-		stalledSrv.Close()
-	})
-
+	// Stall the real scraper at the HTTP boundary without scheduling a TCP server.
+	health := &stalledOMLXHealth{t: t, cause: errors.New("caller deadline")}
 	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
-		BaseURL:          stalledSrv.URL,
+		BaseURL:          "http://127.0.0.1:8000",
+		BinaryPath:       filepath.Join(binDir, "omlx"),
+		HTTPClient:       &http.Client{Transport: health},
 		TotalMemoryBytes: 24 << 30,
 	})
 	if err != nil {
@@ -354,28 +366,40 @@ func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe
 		StateDirectory: t.TempDir(),
 		Backends:       []localmodels.LocalModelBackend{backend},
 	})
+	t.Cleanup(lib.Close)
 	ctrl := newOMLXRuntimeController(backend, localmodels.OMLXDiscoveryAttached, nil, t.TempDir(), 24<<30)
 	dynamicScraper := ctrl.DynamicEngineTelemetryScraper(lib)
 
+	// A state directory starts the Python multimodal manager before the scrape.
+	// Its cold start can consume the entire deadline without ever probing /health.
 	svc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
-		StateDirectory:          t.TempDir(),
-		OMLXRunningProbe:        ctrl.Running,
-		OMLXRunningProbeContext: ctrl.RunningContext,
-		EngineTelemetryScraper:  dynamicScraper,
+		OMLXRunningProbe: ctrl.Running,
+		OMLXRunningProbeContext: func(ctx context.Context) bool {
+			t.Error("unexpected preliminary oMLX probe with a configured scraper")
+			return ctrl.RunningContext(ctx)
+		},
+		EngineTelemetryScraper: dynamicScraper,
 	})
 	if err != nil {
 		t.Fatalf("NewLocalMediaService: %v", err)
 	}
-	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+	t.Cleanup(func() {
+		if err := svc.Close(context.Background()); err != nil {
+			t.Errorf("close local media: %v", err)
+		}
+	})
 
 	// 1. /local-models status with a 35 ms caller deadline must NOT block for ~600 ms.
-	statusCtx, cancelStatus := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	statusCtx, cancelStatus := context.WithTimeoutCause(t.Context(), 35*time.Millisecond, health.cause)
 	start := time.Now()
 	payload := svc.StatusPayloadContext(statusCtx)
 	statusElapsed := time.Since(start)
 	cancelStatus()
 	if statusElapsed >= 250*time.Millisecond {
 		t.Fatalf("StatusPayloadContext blocked %v on stalled /health with 35ms caller deadline (want <250ms)", statusElapsed)
+	}
+	if calls := health.calls.Swap(0); calls != 1 {
+		t.Fatalf("expected exactly one /health probe from status, got %d", calls)
 	}
 	arb := payload["arbiter"].(mm.ArbiterStatus)
 	if arb.PinnedResidentBytes != nil || arb.PinnedResidentBasis != mm.PinnedResidentBasisUnavailable {
@@ -385,7 +409,6 @@ func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe
 	// 2. Hardware Monitor collector wired via newDaemonTelemetryCollectorWithLocalMedia
 	// with OMLXConfigured=true must skip the redundant preliminary health probe
 	// and honor the 35 ms caller deadline.
-	healthCalls.Store(0)
 	collector, stopCollector := newDaemonTelemetryCollectorWithLocalMedia(
 		func() *wire.LocalModelsSnapshot {
 			return &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}}
@@ -395,13 +418,13 @@ func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe
 		func() *daemon.LocalMediaService { return svc },
 		nil,
 		nil,
-		t.TempDir(),
+		"",
 		"",
 		"",
 	)
 	t.Cleanup(stopCollector)
 
-	monCtx, cancelMon := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	monCtx, cancelMon := context.WithTimeoutCause(t.Context(), 35*time.Millisecond, health.cause)
 	monStart := time.Now()
 	monSnap, monErr := collector.Sample(monCtx)
 	monElapsed := time.Since(monStart)
@@ -415,7 +438,7 @@ func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe
 	if monSnap.Hardware.Memory.PinnedRetrievalBytes != nil || monSnap.Hardware.Memory.PinnedRetrievalSource != "unavailable" {
 		t.Fatalf("expected monitor unavailable on stalled /health deadline, got bytes=%v source=%q", monSnap.Hardware.Memory.PinnedRetrievalBytes, monSnap.Hardware.Memory.PinnedRetrievalSource)
 	}
-	if calls := healthCalls.Load(); calls > 1 {
-		t.Fatalf("expected at most 1 /health probe from Hardware Monitor (no redundant pre-probe), got %d", calls)
+	if calls := health.calls.Load(); calls != 1 {
+		t.Fatalf("expected exactly one /health probe from Hardware Monitor, got %d", calls)
 	}
 }

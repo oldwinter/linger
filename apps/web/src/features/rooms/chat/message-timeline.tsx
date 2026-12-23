@@ -225,6 +225,7 @@ interface MessageTimelineProps {
   focusedMessageHighlight?: string | null;
   focusedMessageNonce?: number | null;
   linkedSourceHighlight?: string | null;
+  linkedSourceNonce?: number | null;
   /** Index of the first unread Message; the divider renders above it. */
   unreadDividerIndex?: number;
   unreadDividerRef?: RefObject<HTMLDivElement | null>;
@@ -300,6 +301,7 @@ export function MessageTimeline({
   focusedMessageHighlight,
   focusedMessageNonce,
   linkedSourceHighlight,
+  linkedSourceNonce,
   unreadDividerIndex,
   unreadDividerRef,
   workItems = EMPTY_WORK_ITEMS,
@@ -820,7 +822,11 @@ export function MessageTimeline({
           documentTitles={referenceTitles}
           documentMetadata={documentMetadata}
           focusHighlight={linkedSourceHighlight}
-          focusNonce={focusedMessageNonce}
+          focusNonce={
+            linkedSourceNonce !== undefined
+              ? linkedSourceNonce
+              : focusedMessageNonce
+          }
           loadingDocumentIds={loadingDocumentIds}
           linkedSource={linkedSource}
           messageFilePreview={messageFilePreview}
