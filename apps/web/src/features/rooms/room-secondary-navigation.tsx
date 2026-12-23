@@ -1946,23 +1946,11 @@ export function RoomSecondaryNavigation({
                     const groupFailedRun = !isGroupWorking
                       ? failedRoomsByRoomId?.get(room.id)
                       : undefined;
-                    const groupTrailingWidthPx =
-                      (roomTasks.length > 0 ? 50 : 0) +
-                      (groupFailedRun ? 24 : 0) +
-                      (hasGroupSideChats
-                        ? isGroupSideChatsExpanded
-                          ? 30
-                          : 46
-                        : 0);
-                    const groupActionsRightPx =
-                      groupTrailingWidthPx > 0 ? groupTrailingWidthPx + 4 : 4;
-                    const groupRevealFadePx =
-                      groupActionsRightPx + (canCreateForGroup ? 64 : 32);
                     const groupTrailingContent =
                       roomTasks.length > 0 ||
                       groupFailedRun ||
                       (hasGroupSideChats && groupSideChatRollup) ? (
-                        <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center justify-end gap-1">
                           {roomTasks.length > 0 ? (
                             <RoomRunningTasksBadge
                               now={workingClock.now}
@@ -2072,10 +2060,8 @@ export function RoomSecondaryNavigation({
                               />
                             </>
                           }
-                          actionsRight={`${groupActionsRightPx}px`}
                           active={room.id === activeRoomId}
                           badge={groupTrailingContent}
-                          fade={`${groupRevealFadePx}px`}
                           menuOpen={isMenuOpen}
                           onContextMenu={(event) =>
                             handleRowContextMenu(event, room.id)
@@ -2102,7 +2088,7 @@ export function RoomSecondaryNavigation({
                                 room.latest_message?.author,
                               )}
                             />
-                            <span className="min-w-0 flex-1 px-1">
+                            <span className="col-span-2 grid min-w-0 grid-cols-subgrid px-1">
                               <span className="flex min-w-0 items-center gap-1.5">
                                 <RoomRowTitle
                                   className="min-w-0 flex-1"
@@ -2117,18 +2103,29 @@ export function RoomSecondaryNavigation({
                                 >
                                   {room.name}
                                 </RoomRowTitle>
-                                {groupActivityLabel ? (
-                                  <span
-                                    className="row-reveal-hide shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
-                                    data-testid={`room-activity-time-${room.id}`}
-                                    title={groupActivityTitle}
-                                  >
-                                    {groupActivityLabel}
-                                  </span>
+                                {!room.latest_message ? (
+                                  <RoomRowStatus
+                                    duration={durationFor(room.id)}
+                                    failed={
+                                      failedRooms.has(room.id) &&
+                                      !failedRoomsByRoomId?.has(room.id)
+                                    }
+                                    room={room}
+                                    working={isGroupWorking}
+                                  />
                                 ) : null}
                               </span>
+                              {groupActivityLabel ? (
+                                <span
+                                  className="room-row-time self-center justify-self-end text-2xs leading-4 tabular-nums text-app-muted"
+                                  data-testid={`room-activity-time-${room.id}`}
+                                  title={groupActivityTitle}
+                                >
+                                  {groupActivityLabel}
+                                </span>
+                              ) : null}
                               {room.latest_message ? (
-                                <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                                <span className="room-row-preview col-span-full mt-0.5 flex min-w-0 items-center gap-1.5">
                                   <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
                                     {markdownPlainText(
                                       room.latest_message.raw_message,
@@ -2146,17 +2143,6 @@ export function RoomSecondaryNavigation({
                                 </span>
                               ) : null}
                             </span>
-                            {!room.latest_message ? (
-                              <RoomRowStatus
-                                duration={durationFor(room.id)}
-                                failed={
-                                  failedRooms.has(room.id) &&
-                                  !failedRoomsByRoomId?.has(room.id)
-                                }
-                                room={room}
-                                working={isGroupWorking}
-                              />
-                            ) : null}
                           </Link>
                         </NavRow>
                         {isGroupSideChatsExpanded ? (
@@ -2260,19 +2246,11 @@ export function RoomSecondaryNavigation({
                   const directFailedRun = !isWorking
                     ? failedRoomsByRoomId?.get(room.id)
                     : undefined;
-                  const trailingWidthPx =
-                    (roomTasks.length > 0 ? 50 : 0) +
-                    (directFailedRun ? 24 : 0) +
-                    (hasSideChats ? (isSideChatsExpanded ? 30 : 46) : 0);
-                  const actionsRightPx =
-                    trailingWidthPx > 0 ? trailingWidthPx + 4 : 4;
-                  const revealFadePx =
-                    actionsRightPx + (canCreateForAgent ? 64 : 32);
                   const trailingContent =
                     roomTasks.length > 0 ||
                     directFailedRun ||
                     (hasSideChats && sideChatRollup) ? (
-                      <div className="flex items-center gap-1">
+                      <div className="flex flex-wrap items-center justify-end gap-1">
                         {roomTasks.length > 0 ? (
                           <RoomRunningTasksBadge
                             now={workingClock.now}
@@ -2402,10 +2380,8 @@ export function RoomSecondaryNavigation({
                             />
                           </>
                         }
-                        actionsRight={`${actionsRightPx}px`}
                         active={room.id === activeRoomId}
                         badge={trailingContent}
-                        fade={`${revealFadePx}px`}
                         menuOpen={isMenuOpen}
                         onContextMenu={(event) =>
                           handleRowContextMenu(event, room.id)
@@ -2863,23 +2839,18 @@ function NavSection({
 }
 
 function roomNavClass() {
-  return "workspace-nav-row flex min-h-14 items-center gap-2 rounded-lg px-2 py-2 text-foreground";
+  return "workspace-nav-row col-span-full row-start-1 grid min-h-14 grid-cols-subgrid items-center gap-x-2 rounded-lg px-2 py-2 text-foreground";
 }
 
-/**
- * The row, not its link, carries the tint, so the title fading out beneath the
- * revealed actions never fades the tint with it.
- */
+/** The link and its sibling actions share the last column, before any badges. */
 function NavRow({
   actions,
-  actionsRight,
   active,
   badge,
   children,
   draggable = false,
   dragging = false,
   dropIndicator = null,
-  fade = "36px",
   menuOpen = false,
   onContextMenu,
   onDragEnd,
@@ -2890,15 +2861,13 @@ function NavRow({
   roomId,
   showGripAlways = false,
 }: {
-  actions?: ReactNode;
-  actionsRight?: string;
+  actions: ReactNode;
   active: boolean;
   badge?: ReactNode;
   children: ReactNode;
   draggable?: boolean;
   dragging?: boolean;
   dropIndicator?: "before" | "after" | null;
-  fade?: string;
   menuOpen?: boolean;
   onContextMenu?: (event: MouseEvent<HTMLDivElement>) => void;
   onDragEnd?: () => void;
@@ -2909,12 +2878,10 @@ function NavRow({
   roomId?: string;
   showGripAlways?: boolean;
 }) {
-  const effectiveFade = actionsRight ? fade : badge ? "80px" : fade;
-  const effectiveActionsRight = actionsRight ?? (badge ? "54px" : undefined);
   return (
     <div
       className={cn(
-        "group relative flex items-center rounded-lg",
+        "room-nav-item group relative flex items-center rounded-lg",
         active
           ? "bg-muted"
           : parentActive
@@ -2934,11 +2901,10 @@ function NavRow({
       onDragOver={onDragOver}
       onDragStart={onDragStart}
       onDrop={onDrop}
-      style={{ "--row-reveal-fade": effectiveFade } as CSSProperties}
     >
       <div
         className={cn(
-          "relative min-w-0 flex-1",
+          "@container/room-row relative grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto]",
           draggable && "[&>.workspace-nav-row]:pl-4",
         )}
       >
@@ -2957,18 +2923,13 @@ function NavRow({
           </span>
         ) : null}
         {children}
+        <div className="room-row-actions z-1 col-start-3 row-start-1 flex items-center self-center justify-self-end">
+          {actions}
+        </div>
       </div>
       {badge ? (
-        <div className="relative z-10 shrink-0 pr-1.5">{badge}</div>
-      ) : null}
-      {actions ? (
-        <div
-          className="row-reveal-action flex items-center gap-0.5"
-          style={
-            effectiveActionsRight ? { right: effectiveActionsRight } : undefined
-          }
-        >
-          {actions}
+        <div className="relative z-10 max-w-[max(3rem,100%-156px)] shrink-0 pr-1.5">
+          {badge}
         </div>
       ) : null}
       {dropIndicator ? (
@@ -3127,7 +3088,7 @@ function DirectRoomLink({
         name={displayName}
         size="nav"
       />
-      <span className="min-w-0 flex-1 px-1">
+      <span className="col-span-2 grid min-w-0 grid-cols-subgrid px-1">
         <span className="flex min-w-0 items-center gap-1.5">
           <RoomRowTitle
             className={cn(
@@ -3143,23 +3104,32 @@ function DirectRoomLink({
           </RoomRowTitle>
           {showHostTag && !inactive && computerIdentity ? (
             <AgentHostTag
+              className="@min-[240px]/room-row:min-w-8 @max-[240px]/room-row:sr-only"
               identity={computerIdentity}
               variant="quiet"
               showLocalName={showLocalName}
             />
           ) : null}
-          {activityLabel ? (
-            <span
-              className="row-reveal-hide ml-auto shrink-0 text-2xs leading-4 tabular-nums text-app-muted"
-              data-testid={`room-activity-time-${room.id}`}
-              title={activityTitle}
-            >
-              {activityLabel}
-            </span>
+          {!hasSecondLine ? (
+            <RoomRowStatus
+              duration={duration}
+              failed={failed}
+              room={room}
+              working={working}
+            />
           ) : null}
         </span>
+        {activityLabel ? (
+          <span
+            className="room-row-time self-center justify-self-end text-2xs leading-4 tabular-nums text-app-muted"
+            data-testid={`room-activity-time-${room.id}`}
+            title={activityTitle}
+          >
+            {activityLabel}
+          </span>
+        ) : null}
         {hasSecondLine ? (
-          <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+          <span className="room-row-preview col-span-full mt-0.5 flex min-w-0 items-center gap-1.5">
             <span className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground">
               {inactive
                 ? t(roomListMessages.deleted)
@@ -3174,14 +3144,6 @@ function DirectRoomLink({
           </span>
         ) : null}
       </span>
-      {!hasSecondLine ? (
-        <RoomRowStatus
-          duration={duration}
-          failed={failed}
-          room={room}
-          working={working}
-        />
-      ) : null}
     </Link>
   );
 }

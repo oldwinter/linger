@@ -4517,6 +4517,56 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     };
   }
 
+  it("keeps Room actions beside the link and unread state in the preview, even without a creation action", () => {
+    const direct = makeDirectAgent("dm-a", "Design", new Date().toISOString());
+    const group = {
+      ...room("project", 3, 0),
+      latest_message: direct.latest_message,
+    };
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[group, direct]}
+          runningRoomIds={[group.id]}
+          tenant={{
+            created_at: group.created_at,
+            id: "tenant-a",
+            name: "Studio",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    for (const { id, name } of [group, direct]) {
+      const link = screen.getByRole("link", { name });
+      const more = screen.getByRole("button", {
+        name: `More actions for ${name}`,
+      });
+      const actions = more.closest(".room-row-actions");
+      expect(actions?.parentElement).toBe(link.parentElement);
+      expect(actions?.querySelectorAll("button")).toHaveLength(1);
+      expect(link).not.toContainElement(more);
+      expect(within(link).getByTestId(`room-activity-time-${id}`)).toHaveClass(
+        "room-row-time",
+      );
+      const row = link.closest("[data-room-row]");
+      expect(row?.querySelector(".row-reveal-action")).toBeNull();
+      fireEvent.click(more);
+      expect(row).toHaveAttribute("data-menu-open", "true");
+      fireEvent.click(more);
+      expect(row).not.toHaveAttribute("data-menu-open");
+    }
+    const preview = screen
+      .getByLabelText("3 unread messages")
+      .closest(".room-row-preview");
+    expect(preview).toHaveTextContent("Latest reply from Design");
+    expect(preview).toContainElement(
+      screen.getByRole("img", { name: "Agent working" }),
+    );
+  });
+
   it("omits expand controls when an Agent only has its Home Chat and renders relative reply ages", async () => {
     const fixedNow = Date.parse("2026-12-09T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(fixedNow);
@@ -4592,6 +4642,17 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(
       screen.queryByTestId("room-activity-time-dm-empty"),
     ).not.toBeInTheDocument();
+    for (const [kind, id] of [
+      ["agent", "dm-ops"],
+      ["group", "room-release"],
+      ["agent", "dm-empty"],
+    ]) {
+      const create = screen.getByTestId(`${kind}-new-side-chat-${id}`);
+      const actions = create.closest(".room-row-actions");
+      expect(actions?.querySelectorAll("button")).toHaveLength(2);
+      expect(actions?.querySelector('[aria-haspopup="menu"]')).not.toBeNull();
+      expect(create.closest("a")).toBeNull();
+    }
   });
 
   it("expands active Side Chats under their parent Agent, collapses with fresher rollup time, and filters by unread/running", async () => {
