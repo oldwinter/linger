@@ -189,7 +189,8 @@ function ActionReceiptDetailsCard({
 }: ActionReceiptDetailsCardProps) {
   const t = useT();
   const hasHosts = receipt.outboundTargets.length > 0;
-  const useHostsLabel = !receipt.outboundBytes || receipt.hasNonSendTarget;
+  const useHostsLabel =
+    receipt.sentTargets.length < receipt.outboundTargets.length;
   return (
     <div
       className="mt-1.5 w-full max-w-xl rounded-lg border border-app-border/80 bg-app-surface px-3 py-2.5 text-xs"
@@ -232,7 +233,7 @@ function ActionReceiptDetailsCard({
 
         <dt className="font-medium text-app-muted">
           {t(
-            uncertain || receiveOnly || receipt.hasNonSendTarget
+            uncertain || receiveOnly || useHostsLabel
               ? network.label
               : m.labelOutbound,
           )}

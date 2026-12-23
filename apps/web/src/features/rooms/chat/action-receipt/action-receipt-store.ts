@@ -65,8 +65,8 @@ export interface MessageActionReceipt {
   readonly inboundBytes: number | null;
   readonly outboundEstimated: boolean;
   readonly outboundTargets: readonly string[];
-  /** Use a neutral label if a snapshot listed a host without a confirmed send. */
-  readonly hasNonSendTarget?: boolean;
+  /** Only the displayed hosts with a confirmed send in this turn. */
+  readonly sentTargets: readonly string[];
   /** An observed route we could not classify, distinct from missing data. */
   readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
@@ -141,15 +141,20 @@ function mergeReceipt(
   ) {
     untouched.push("off_device");
   }
+  const outboundTargets = [
+    ...new Set([...existing.outboundTargets, ...incoming.outboundTargets]),
+  ].slice(0, MAX_OUTBOUND_TARGETS);
+  const sentTargets = new Set([
+    ...existing.sentTargets,
+    ...incoming.sentTargets,
+  ]);
   return {
     ...incoming,
     outboundBytes,
     inboundBytes,
-    hasNonSendTarget: existing.hasNonSendTarget || incoming.hasNonSendTarget,
+    outboundTargets,
+    sentTargets: outboundTargets.filter((host) => sentTargets.has(host)),
     outboundEstimated: existing.outboundEstimated || incoming.outboundEstimated,
-    outboundTargets: [
-      ...new Set([...existing.outboundTargets, ...incoming.outboundTargets]),
-    ].slice(0, MAX_OUTBOUND_TARGETS),
     unknownDestination:
       existing.unknownDestination || incoming.unknownDestination,
     proxy:
@@ -204,7 +209,7 @@ export function clearActionReceiptNetwork(): void {
       inboundBytes: null,
       outboundEstimated: false,
       outboundTargets: [],
-      hasNonSendTarget: undefined,
+      sentTargets: [],
       proxy: undefined,
       unknownDestination: undefined,
       untouched: receipt.untouched.filter((item) => item !== "off_device"),

@@ -480,7 +480,8 @@ export function deriveRoomActionReceipts(
       totalSteps >= 2 ||
       externalAppBuckets.size > 0 ||
       hasCrossBoundaryOrSideEffect ||
-      (totalSteps >= 1 && (outboundSum > 0 || (proxy?.sent ?? 0) > 0));
+      (totalSteps >= 1 &&
+        (outboundSum > 0 || inboundSum > 0 || proxy || unknownDestination));
     if (!shouldDisplay) continue;
 
     const readItems: ActionReceiptReadItem[] = [];
@@ -537,7 +538,7 @@ export function deriveRoomActionReceipts(
       outboundBytes,
       outboundEstimated,
       outboundTargets,
-      hasNonSendTarget: outboundTargets.some((host) => !sentByHost.get(host)),
+      sentTargets: outboundTargets.filter((host) => sentByHost.get(host)),
       proxy,
       unknownDestination,
       readItems,

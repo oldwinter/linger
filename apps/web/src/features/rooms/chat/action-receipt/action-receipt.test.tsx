@@ -154,6 +154,7 @@ function makeLocalReceipt(messageId: string): MessageActionReceipt {
     outboundBytes: 0,
     outboundEstimated: false,
     outboundTargets: [],
+    sentTargets: [],
     readItems: [{ count: 2, kind: "files", samples: ["Q4-budget.csv"] }],
     roomId: "room_1",
     runId: `run_${messageId}`,
@@ -183,6 +184,7 @@ function makeOffDeviceReceipt(messageId: string): MessageActionReceipt {
     outboundBytes: 1229,
     outboundEstimated: false,
     outboundTargets: ["gmail.googleapis.com"],
+    sentTargets: ["gmail.googleapis.com"],
     readItems: [
       { count: 1, kind: "search", samples: ["Q4 release highlights"] },
     ],
@@ -545,6 +547,7 @@ describe("Semantic Action Receipt model", () => {
         outboundBytes: 1229,
         outboundEstimated: false,
         outboundTargets: ["api.openai.com"],
+        sentTargets: ["api.openai.com"],
         readItems: [{ count: 2, kind: "files", samples: ["a.ts", "b.ts"] }],
         roomId: "room_1",
         runId: "run_keep",
@@ -563,6 +566,7 @@ describe("Semantic Action Receipt model", () => {
         outboundBytes: 0,
         outboundEstimated: false,
         outboundTargets: [],
+        sentTargets: [],
         readItems: [{ count: 2, kind: "files", samples: ["a.ts", "b.ts"] }],
         roomId: "room_1",
         runId: "run_keep",
@@ -610,7 +614,11 @@ describe("Action receipt network evidence", () => {
   const incoming = { ...internet, sent: 0, received: 512 };
   const failed = { ...internet, sent: 0, state: "failed" };
 
-  function receiptFor(networkEvents: ActivityEvent[], networkObserved = true) {
+  function receiptFor(
+    networkEvents: ActivityEvent[],
+    networkObserved = true,
+    steps = 2,
+  ) {
     return deriveRoomActionReceipts({
       messages: [agentMessage("reply", "2026-12-15T10:00:08Z")],
       networkEvents,
@@ -618,7 +626,7 @@ describe("Action receipt network evidence", () => {
       roomId: "room_1",
       runStatuses: [completedRun("run_2")],
       runtimePresentationEventsByRunStatusId: {
-        run_2: [1, 2].map((i) =>
+        run_2: [1, 2].slice(0, steps).map((i) =>
           activityEvent(
             "run_2",
             i,
@@ -819,6 +827,46 @@ describe("Action receipt network evidence", () => {
     expect(details).toHaveTextContent("1.0 KB sent · 512 B received");
     expect(details).toHaveTextContent("Hosts: example.org, upload.invalid");
   });
+
+  it.each([incoming, { ...incoming, boundary: "lan" }, zeroProxy, unknown])(
+    "shows a single read with $boundary activity only in always mode",
+    (event) => {
+      const receipt = receiptFor([event], true, 1);
+      expect(receipt).toBeDefined();
+      expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(false);
+      upsertMessageActionReceipts([receipt]);
+      render(<ActionReceiptBar messageId="reply" />);
+      expect(
+        screen.getByTestId("action-receipt-toggle"),
+      ).toHaveAccessibleDescription(
+        offDevice(event) ? "Received 512 B" : "Destination unknown",
+      );
+      expect(receiptFor([local], true, 1)).toBeUndefined();
+      expect(receiptFor([event], true, 0)).toBeUndefined();
+    },
+  );
+
+  it.each(["send first", "receive first"])(
+    "keeps one confirmed destination across partial expiry and late events (%s)",
+    (order) => {
+      const send = { ...internet, at: internet.at - 1000, state: "sent" };
+      const both = receiptFor([send, incoming]);
+      const receive = receiptFor([incoming]);
+      upsertMessageActionReceipts([
+        ...(order === "send first" ? [both, receive] : [receive, both]),
+        receiptFor([]),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("1.0 KB sent · 512 B received");
+      expect(details).toHaveTextContent("Destinations: example.org");
+      act(() => clearActionReceiptNetwork());
+      act(() => upsertMessageActionReceipts([receive]));
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).not.toHaveTextContent("Destinations:");
+    },
+  );
 
   it.each([incoming, failed])(
     "does not attribute a redacted upload to a $state peer with no sends",
