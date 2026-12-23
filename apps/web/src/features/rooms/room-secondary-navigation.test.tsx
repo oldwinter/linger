@@ -15,6 +15,7 @@ import { type ReactElement, type ReactNode, useState } from "react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
+import * as clipboard from "@/lib/clipboard";
 import { setLanguage, translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
@@ -2077,9 +2078,14 @@ describe("Room navigation pins", () => {
       return element!;
     });
     expect(dialog).toHaveClass("porcelain-confirm-dialog");
-    // The strip ignores the pointer whenever the row is not hovered, and a
-    // dialog inheriting that renders but cannot be clicked.
-    expect(dialog.closest(".row-reveal-action")).toBeNull();
+    // A dialog opened by More must remain independently interactive.
+    const actions = screen
+      .getByRole("button", { name: "More actions for Codex", hidden: true })
+      .closest(".room-row-actions");
+    expect(actions).not.toBeNull();
+    expect(actions).not.toContainElement(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
   });
 
   it("preserves cached room participation on rename and avoids seeding uncached room details", async () => {
@@ -4567,6 +4573,106 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     );
   });
 
+  it.each(["Room", "Agent"])(
+    "keeps %s feedback with its row through context menus, retries and Escape",
+    async (kind) => {
+      const peer = makeDirectAgent("dm", "Guide", new Date().toISOString());
+      const target = {
+        ...(kind === "Room" ? room("project", 3, 0) : peer),
+        latest_message: peer.latest_message,
+        read_through_room_seq: 1,
+        unread_message_count: 3,
+      };
+      const server = new TeamHubTestServer()
+        .allowUnhandledRoutes()
+        .on("PUT", "/v0/rooms/{roomId}/read-state", () =>
+          teamHubErrorResponse(503, "unavailable"),
+        );
+      const write = vi
+        .spyOn(clipboard, "writeClipboardText")
+        .mockRejectedValueOnce(new Error("Clipboard denied"))
+        .mockResolvedValue(undefined);
+      renderPinnedNavigation([target], server);
+      const link = screen.getByRole("link", { name: target.name });
+      const row = link.closest<HTMLElement>("[data-room-row]")!;
+      const trigger = within(row).getByRole("button", {
+        name: `More actions for ${target.name}`,
+      });
+      fireEvent.contextMenu(link, { clientX: 100, clientY: 120 });
+      const menu = await screen.findByRole("menu");
+      expect(row).toHaveAttribute("data-menu-open", "true");
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(row).not.toContainElement(menu);
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(row).not.toHaveAttribute("data-menu-open");
+
+      async function select(name: string) {
+        fireEvent.click(trigger);
+        fireEvent.click(await screen.findByRole("menuitem", { name }));
+        expect(row).not.toHaveAttribute("data-menu-open");
+      }
+      const copy = translate(roomSurfaceMessages.copyRoomLink);
+      await select(copy);
+      expect(await within(row).findByRole("alert")).toHaveTextContent(
+        "Copy failed",
+      );
+      await select(translate(roomListMessages.markAsRead));
+      await within(row).findByText(
+        translate(roomListMessages.markAsReadFailed),
+      );
+      expect(within(row).getAllByRole("alert")).toHaveLength(2);
+      await select(copy);
+      expect(await within(row).findByRole("status")).toHaveTextContent(
+        "Copied",
+      );
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(within(row).getByRole("alert")).toHaveTextContent(
+        translate(roomListMessages.markAsReadFailed),
+      );
+      expect(link).toHaveTextContent("Latest reply from Guide");
+      expect(within(link).getByLabelText("3 unread messages")).toBeVisible();
+    },
+  );
+
+  it("keeps unread counts and activity with the Room and Agent when neither has a preview", () => {
+    const group = room("project", 3, 0);
+    const direct = {
+      ...makeDirectAgent("dm-a", "Guide"),
+      unread_message_count: 3,
+      read_through_room_seq: 1,
+    };
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[group, direct]}
+          runningRoomIds={[group.id, direct.id]}
+          tenant={{
+            created_at: group.created_at,
+            id: "tenant-a",
+            name: "Studio",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    for (const item of [group, direct]) {
+      const link = screen.getByRole("link", { name: item.name });
+      const unread = within(link).getByLabelText("3 unread messages");
+      expect(unread.parentElement).toContainElement(
+        within(link).getByRole("img", { name: "Agent working" }),
+      );
+      expect(unread.closest(".room-row-preview")).toBe(
+        unread.parentElement?.parentElement,
+      );
+      expect(unread.closest(".room-row-preview")).not.toContainElement(
+        within(link).getByText(item.name),
+      );
+      expect(link).toHaveAccessibleName(item.name);
+    }
+  });
+
   it("gives narrow touch actions their own row when an unread Side Chat collapses", async () => {
     const runtime = createTestTeamHubRuntime();
     const parent = {
@@ -4618,15 +4724,21 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(grid).not.toContainElement(toggle);
     const actions = grid.querySelector<HTMLElement>(".room-row-actions")!;
     expect(within(actions).getAllByRole("button")).toHaveLength(2);
-    // jsdom has no layout. Guard the shared grid placement and its touch query.
+    // The link spans the touch action line, including the gap before the buttons.
+    expect(link).toHaveClass("[@media(hover:none),(pointer:coarse)]:row-end-4");
     expect(actions).toHaveClass(
-      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:col-span-full",
-      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:row-start-2",
+      "contents",
+      "[@media(hover:none),(pointer:coarse)]:[&>button]:row-start-3",
     );
-    expect(link).toHaveClass(
-      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview]:flex-wrap",
-      "@max-[11.5rem]/room-row:[@media(hover:none),(pointer:coarse)]:[&_.room-row-preview>:first-child]:basis-[5ch]",
+    expect(
+      within(link).getByTestId("room-activity-time-project"),
+    ).toBeVisible();
+    expect(within(link).getByText("Latest reply from Guide")).toHaveClass(
+      "basis-[5ch]",
     );
+    expect(
+      within(link).getByText("Latest reply from Guide").parentElement,
+    ).toHaveClass("flex-wrap");
     expect(link).toHaveTextContent(parent.name);
     const preview = within(link)
       .getByLabelText("3 unread messages")
