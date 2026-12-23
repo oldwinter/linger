@@ -90,6 +90,7 @@ export type TrackedDispatchedTurn =
       readonly baselineRunIds: readonly string[];
       readonly committedMessageId: string | null;
       readonly dispatchedAtMs: number;
+      readonly observedNewRunCreatedAtMs?: number | null;
       readonly observedNewRunId: string | null;
       /**
        * Same-server causal floor (`Date.parse(message.created_at)`, strict 0ms
@@ -128,6 +129,12 @@ export interface LocalQueueDispatchAttemptRecord {
   readonly observedNewRunId: string | null;
   readonly observedRuns: readonly LocalQueueObservedRunRef[];
   readonly observingActiveSend: boolean;
+  /**
+   * Non-preFirst-baseline runs observed passively while this attempt was paused
+   * (`observingActiveSend === false`). Consumed ONLY when a commit receipt
+   * provides an authoritative server `created_at` (never by key-only mocks).
+   */
+  readonly pauseObservedRuns: readonly LocalQueueObservedRunRef[];
   readonly priorAttempt: LocalQueueDispatchPriorAttempt | null;
 }
 

@@ -304,14 +304,19 @@ function buildNextDispatchAttempt(
     if (existing.priorAttempt) {
       // Preserve Attempt 1's earliest pre-first-attempt baseline across
       // chained retries while accumulating all non-baseline runs observed
-      // during earlier send windows or retry baselines.
+      // during earlier send windows, uncertain pause windows, or retry baselines.
       const preFirstSet = new Set(existing.priorAttempt.baselineRunIds);
       const mergedObserved = mergeObservedRunRefs(
         existing.priorAttempt.observedRuns,
         existing.observedRuns.filter((run) => !preFirstSet.has(run.runId)),
       );
       const mergedPostBaseline = mergeObservedRunRefs(
-        existing.priorAttempt.seenPostBaselineRuns,
+        mergeObservedRunRefs(
+          existing.priorAttempt.seenPostBaselineRuns,
+          existing.pauseObservedRuns.filter(
+            (run) => !preFirstSet.has(run.runId),
+          ),
+        ),
         existing.baselineRuns.filter((run) => !preFirstSet.has(run.runId)),
       );
       const earliestPrior = mergedObserved[0] ?? null;
@@ -328,9 +333,11 @@ function buildNextDispatchAttempt(
         seenPostBaselineRuns: mergedPostBaseline,
       };
     } else {
-      // Unconditionally preserve Attempt 1's pre-first-attempt baseline even
-      // when `existing.observedRuns` is empty (e.g. A reached TeamHub before
-      // response dropped and its run first appeared during pause).
+      // Unconditionally preserve Attempt 1's pre-first-attempt baseline and
+      // any runs passively observed during its uncertain pause window even
+      // when `existing.observedRuns` is empty or an empty snapshot began right
+      // before the visibility retry started.
+      const preFirstSet = new Set(existing.baselineRunIds);
       const earliestExisting = existing.observedRuns[0] ?? null;
       priorAttempt = {
         attemptStartedAtMs: existing.attemptStartedAtMs,
@@ -342,7 +349,9 @@ function buildNextDispatchAttempt(
           ? earliestExisting.runId
           : existing.observedNewRunId,
         observedRuns: existing.observedRuns,
-        seenPostBaselineRuns: [],
+        seenPostBaselineRuns: existing.pauseObservedRuns.filter(
+          (run) => !preFirstSet.has(run.runId),
+        ),
       };
     }
   }
@@ -354,6 +363,7 @@ function buildNextDispatchAttempt(
     observedNewRunId: null,
     observedRuns: [],
     observingActiveSend: true,
+    pauseObservedRuns: [],
     priorAttempt,
   };
 }
@@ -370,12 +380,13 @@ function restoreOrOmitRejectedAttempt(
       [key]: {
         attemptStartedAtMs: existing.priorAttempt.attemptStartedAtMs,
         baselineRunIds: existing.priorAttempt.baselineRunIds,
-        baselineRuns: existing.priorAttempt.seenPostBaselineRuns,
+        baselineRuns: [],
         observedNewRunCreatedAtMs:
           existing.priorAttempt.observedNewRunCreatedAtMs,
         observedNewRunId: existing.priorAttempt.observedNewRunId,
         observedRuns: existing.priorAttempt.observedRuns,
         observingActiveSend: false,
+        pauseObservedRuns: existing.priorAttempt.seenPostBaselineRuns,
         priorAttempt: null,
       },
     };
@@ -415,6 +426,7 @@ function selectEarliestCausalCandidate(
 }
 
 interface ResolvedCommittedAttemptTracker {
+  readonly alreadySucceeded: boolean;
   readonly pauseReason: LocalQueuePauseReason | null;
   readonly trackedTurn: TrackedDispatchedTurn | null;
 }
@@ -443,18 +455,35 @@ function finalizeCommittedTracker(input: {
     // or canceled: pause remaining queued items immediately and clear the
     // tracker so a later active or completed unrelated run U can never release B.
     return {
+      alreadySucceeded: false,
       pauseReason: "reply_failed",
       trackedTurn: null,
     };
   }
 
+  if (chosenCandidate && chosenCandidate.outcome === "succeeded") {
+    // Exact earliest causal run was positively observed reaching
+    // `completed + replied` (with no live contradiction or earlier failure):
+    // clear the tracker so live-list pruning of completed runs never deadlocks B.
+    return {
+      alreadySucceeded: true,
+      pauseReason: null,
+      trackedTurn: null,
+    };
+  }
+
   return {
+    alreadySucceeded: false,
     pauseReason: null,
     trackedTurn: {
       baselineRunIds,
       committedMessageId,
       dispatchedAtMs,
       kind: "dispatched_item",
+      observedNewRunCreatedAtMs:
+        chosenCandidate && Number.isFinite(chosenCandidate.createdAtMs)
+          ? chosenCandidate.createdAtMs
+          : null,
       observedNewRunId: chosenCandidate ? chosenCandidate.runId : null,
       serverCausalFloorMs,
     },
@@ -525,8 +554,11 @@ function resolveCommittedAttemptTracker(input: {
       if (earliestPreRetryReplayCandidate !== null) {
         const mergedReplayUnion = mergeObservedRunRefs(
           mergeObservedRunRefs(
-            preRetrySavedCandidates,
-            savedAttempt.observedRuns,
+            mergeObservedRunRefs(
+              preRetrySavedCandidates,
+              savedAttempt.observedRuns,
+            ),
+            savedAttempt.pauseObservedRuns,
           ),
           liveRunRefs,
         );
@@ -570,7 +602,10 @@ function resolveCommittedAttemptTracker(input: {
           );
     const baselineSet = new Set(baselineRunIds);
     const mergedUnion = mergeObservedRunRefs(
-      savedAttempt?.observedRuns ?? [],
+      mergeObservedRunRefs(
+        savedAttempt?.observedRuns ?? [],
+        savedAttempt?.pauseObservedRuns ?? [],
+      ),
       liveRunRefs,
     );
     const chosenCandidate = selectEarliestCausalCandidate(
@@ -1114,12 +1149,14 @@ export function LocalQueueBar({
     scope,
   ]);
 
-  // Pre-receipt observation (Rules 2 & 3): while an attempt's explicit send
-  // call is actively in flight (`observingActiveSend === true`), collect EVERY
-  // non-baseline foreground run — BOTH active AND terminal — with ZERO
-  // browser-clock `attemptStartedAtMs` filtering, continuously updating each
-  // `runId`'s latest outcome. Commit-time resolution then applies pure server
-  // causality (`run.created_at >= message.created_at`) and picks the earliest.
+  // Pre-receipt observation (R9 Rules 2 & 3 + R10 P1-1):
+  // - While `observingActiveSend === true`, collect EVERY non-baseline
+  //   foreground run (active + terminal) into `attempt.observedRuns` with ZERO
+  //   browser-clock filtering, continuously updating each `runId`'s outcome.
+  // - While `observingActiveSend === false` (uncertain pause window), passively
+  //   record non-preFirst-baseline runs into `attempt.pauseObservedRuns`
+  //   WITHOUT touching `observedRuns` or `observedNewRunId`, consumed ONLY when
+  //   a commit receipt carries an authoritative server `created_at`.
   useEffect(() => {
     const attempts = runtimeState.dispatchAttemptsByKey;
     const pendingKeys = Object.keys(attempts);
@@ -1133,62 +1170,85 @@ export function LocalQueueBar({
     );
     if (visibleRunRefs.length === 0) return;
 
-    let updatedAttempts: Record<
-      string,
-      LocalQueueDispatchAttemptRecord
-    > | null = null;
-
+    let hasUpdates = false;
     for (const key of pendingKeys) {
       const attempt = attempts[key];
-      // Observe ONLY while this attempt's explicit send call is actively in
-      // flight; never latch unrelated runs from other devices while paused.
-      if (!attempt || !attempt.observingActiveSend) {
-        continue;
+      if (!attempt) continue;
+      if (attempt.observingActiveSend) {
+        const baselineSet = new Set(attempt.baselineRunIds);
+        const nonBaselineRefs = visibleRunRefs.filter(
+          (ref) => !baselineSet.has(ref.runId),
+        );
+        if (nonBaselineRefs.length === 0) continue;
+        if (
+          mergeObservedRunRefs(attempt.observedRuns, nonBaselineRefs) !==
+          attempt.observedRuns
+        ) {
+          hasUpdates = true;
+          break;
+        }
+      } else {
+        const preFirstBaselineSet = new Set(
+          attempt.priorAttempt?.baselineRunIds ?? attempt.baselineRunIds,
+        );
+        const nonPreFirstRefs = visibleRunRefs.filter(
+          (ref) => !preFirstBaselineSet.has(ref.runId),
+        );
+        if (nonPreFirstRefs.length === 0) continue;
+        if (
+          mergeObservedRunRefs(attempt.pauseObservedRuns, nonPreFirstRefs) !==
+          attempt.pauseObservedRuns
+        ) {
+          hasUpdates = true;
+          break;
+        }
       }
-      const baselineSet = new Set(attempt.baselineRunIds);
-      const nonBaselineRefs = visibleRunRefs.filter(
-        (ref) => !baselineSet.has(ref.runId),
-      );
-      if (nonBaselineRefs.length === 0) continue;
-      const mergedObserved = mergeObservedRunRefs(
-        attempt.observedRuns,
-        nonBaselineRefs,
-      );
-      if (mergedObserved === attempt.observedRuns) continue;
-      const earliest = mergedObserved[0] ?? null;
-      updatedAttempts ??= { ...attempts };
-      updatedAttempts[key] = {
-        ...attempt,
-        observedNewRunCreatedAtMs: earliest ? earliest.createdAtMs : null,
-        observedNewRunId: earliest ? earliest.runId : null,
-        observedRuns: mergedObserved,
-      };
     }
 
-    if (updatedAttempts) {
-      const nextObservedByKey = updatedAttempts;
+    if (hasUpdates) {
       updateLocalQueueRuntimeState(
         scope,
         (current) => {
           let merged: Record<string, LocalQueueDispatchAttemptRecord> | null =
             null;
-          for (const [k, updated] of Object.entries(nextObservedByKey)) {
-            const existing = current.dispatchAttemptsByKey[k];
-            if (!existing || !existing.observingActiveSend) continue;
-            const baselineSet = new Set(existing.baselineRunIds);
-            const nextObserved = mergeObservedRunRefs(
-              existing.observedRuns,
-              updated.observedRuns.filter((ref) => !baselineSet.has(ref.runId)),
-            );
-            if (nextObserved === existing.observedRuns) continue;
-            const earliest = nextObserved[0] ?? null;
-            merged ??= { ...current.dispatchAttemptsByKey };
-            merged[k] = {
-              ...existing,
-              observedNewRunCreatedAtMs: earliest ? earliest.createdAtMs : null,
-              observedNewRunId: earliest ? earliest.runId : null,
-              observedRuns: nextObserved,
-            };
+          for (const [k, existing] of Object.entries(
+            current.dispatchAttemptsByKey,
+          )) {
+            if (existing.observingActiveSend) {
+              const baselineSet = new Set(existing.baselineRunIds);
+              const nextObserved = mergeObservedRunRefs(
+                existing.observedRuns,
+                visibleRunRefs.filter((ref) => !baselineSet.has(ref.runId)),
+              );
+              if (nextObserved === existing.observedRuns) continue;
+              const earliest = nextObserved[0] ?? null;
+              merged ??= { ...current.dispatchAttemptsByKey };
+              merged[k] = {
+                ...existing,
+                observedNewRunCreatedAtMs: earliest
+                  ? earliest.createdAtMs
+                  : null,
+                observedNewRunId: earliest ? earliest.runId : null,
+                observedRuns: nextObserved,
+              };
+            } else {
+              const preFirstBaselineSet = new Set(
+                existing.priorAttempt?.baselineRunIds ??
+                  existing.baselineRunIds,
+              );
+              const nextPauseObserved = mergeObservedRunRefs(
+                existing.pauseObservedRuns,
+                visibleRunRefs.filter(
+                  (ref) => !preFirstBaselineSet.has(ref.runId),
+                ),
+              );
+              if (nextPauseObserved === existing.pauseObservedRuns) continue;
+              merged ??= { ...current.dispatchAttemptsByKey };
+              merged[k] = {
+                ...existing,
+                pauseObservedRuns: nextPauseObserved,
+              };
+            }
           }
           return merged
             ? { ...current, dispatchAttemptsByKey: merged }
@@ -1317,6 +1377,101 @@ export function LocalQueueBar({
     const baselineSet = new Set(trackedTurn.baselineRunIds);
     let postDispatchRun: TeamHubRunStatus | undefined;
     if (trackedTurn.observedNewRunId) {
+      // Priority preemption (R10 P1-2): if history backfill delivers a
+      // non-baseline foreground run satisfying the strict server causal floor
+      // AND strictly earlier than our provisionally locked run, preempt
+      // immediately BEFORE honoring completion of the later locked run U.
+      if (
+        trackedTurn.serverCausalFloorMs != null &&
+        trackedTurn.observedNewRunCreatedAtMs != null &&
+        Number.isFinite(trackedTurn.observedNewRunCreatedAtMs)
+      ) {
+        const earlierByRunId = new Map<
+          string,
+          { readonly createdAtMs: number; readonly run: TeamHubRunStatus }
+        >();
+        for (const candidate of runStatuses) {
+          if (!candidate || !isForegroundRun(candidate, effectiveRoomId))
+            continue;
+          if (directAgentId && candidate.agent.id !== directAgentId) continue;
+          if (candidate.run_id === trackedTurn.observedNewRunId) continue;
+          if (baselineSet.has(candidate.run_id)) continue;
+          const createdAtMs = Date.parse(candidate.created_at);
+          if (
+            !Number.isFinite(createdAtMs) ||
+            createdAtMs < trackedTurn.serverCausalFloorMs ||
+            createdAtMs >= trackedTurn.observedNewRunCreatedAtMs
+          ) {
+            continue;
+          }
+          earlierByRunId.set(candidate.run_id, { createdAtMs, run: candidate });
+        }
+        let earliestEarlier: {
+          readonly createdAtMs: number;
+          readonly run: TeamHubRunStatus;
+        } | null = null;
+        for (const entry of earlierByRunId.values()) {
+          if (
+            !earliestEarlier ||
+            entry.createdAtMs < earliestEarlier.createdAtMs ||
+            (entry.createdAtMs === earliestEarlier.createdAtMs &&
+              entry.run.run_id < earliestEarlier.run.run_id)
+          ) {
+            earliestEarlier = entry;
+          }
+        }
+        if (earliestEarlier) {
+          const earlierRun = earliestEarlier.run;
+          const earlierCreatedAtMs = earliestEarlier.createdAtMs;
+          const earlierState = resolveQueueBlockingRunState({
+            agentId: directAgentId,
+            eventsByRunStatusId,
+            roomId: effectiveRoomId,
+            runStatuses: [earlierRun],
+          });
+          if (earlierState.kind === "working") {
+            updateLocalQueueRuntimeState(scope, (current) =>
+              current.trackedDispatchedTurn?.kind === "dispatched_item"
+                ? {
+                    ...current,
+                    trackedDispatchedTurn: {
+                      ...current.trackedDispatchedTurn,
+                      observedNewRunCreatedAtMs: earlierCreatedAtMs,
+                      observedNewRunId: earlierRun.run_id,
+                    },
+                  }
+                : current,
+            );
+            return;
+          }
+          if (earlierState.kind === "failed_or_unconfirmed") {
+            setLocalQueuePauseReason(scope, "reply_failed");
+            updateLocalQueueRuntimeState(scope, (current) => ({
+              ...current,
+              trackedDispatchedTurn: null,
+            }));
+            return;
+          }
+          if (earlierState.kind === "user_canceled") {
+            if (items.length > 0 && pauseReason === null) {
+              setLocalQueuePauseReason(scope, "reply_failed");
+            }
+            updateLocalQueueRuntimeState(scope, (current) => ({
+              ...current,
+              trackedDispatchedTurn: null,
+            }));
+            return;
+          }
+          if (earlierState.kind === "succeeded") {
+            updateLocalQueueRuntimeState(scope, (current) => ({
+              ...current,
+              trackedDispatchedTurn: null,
+            }));
+            return;
+          }
+        }
+      }
+
       for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
         const candidate = runStatuses[i];
         if (
@@ -1381,13 +1536,21 @@ export function LocalQueueBar({
     });
 
     if (postRunState.kind === "working") {
-      if (trackedTurn.observedNewRunId !== postDispatchRun.run_id) {
+      const postRunCreatedAtMs = Date.parse(postDispatchRun.created_at);
+      const nextObservedCreatedAtMs = Number.isFinite(postRunCreatedAtMs)
+        ? postRunCreatedAtMs
+        : null;
+      if (
+        trackedTurn.observedNewRunId !== postDispatchRun.run_id ||
+        trackedTurn.observedNewRunCreatedAtMs !== nextObservedCreatedAtMs
+      ) {
         updateLocalQueueRuntimeState(scope, (current) =>
           current.trackedDispatchedTurn?.kind === "dispatched_item"
             ? {
                 ...current,
                 trackedDispatchedTurn: {
                   ...current.trackedDispatchedTurn,
+                  observedNewRunCreatedAtMs: nextObservedCreatedAtMs,
                   observedNewRunId: postDispatchRun.run_id,
                 },
               }
