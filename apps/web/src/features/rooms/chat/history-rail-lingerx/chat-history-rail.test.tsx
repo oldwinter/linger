@@ -1936,9 +1936,11 @@ describe("real ChatHistoryRail streaming performance isolation (220+ messages, z
     let humanAuthorReads = 0;
     let humanCreatedAtReads = 0;
     let humanRawMessageReads = 0;
+    let humanAttachmentsReads = 0;
+    let humanSegmentsReads = 0;
     const instrumentedMessages: TeamHubMessage[] = baseMessages.map((msg) => {
       if (msg.author.kind !== "human") return msg;
-      const { author, created_at, raw_message } = msg;
+      const { attachments, author, created_at, raw_message, segments } = msg;
       const copy: TeamHubMessage = { ...msg };
       Object.defineProperty(copy, "author", {
         configurable: true,
@@ -1962,6 +1964,22 @@ describe("real ChatHistoryRail streaming performance isolation (220+ messages, z
         get() {
           humanRawMessageReads += 1;
           return raw_message;
+        },
+      });
+      Object.defineProperty(copy, "attachments", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanAttachmentsReads += 1;
+          return attachments;
+        },
+      });
+      Object.defineProperty(copy, "segments", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanSegmentsReads += 1;
+          return segments;
         },
       });
       return copy;
@@ -1992,6 +2010,8 @@ describe("real ChatHistoryRail streaming performance isolation (220+ messages, z
     humanAuthorReads = 0;
     humanCreatedAtReads = 0;
     humanRawMessageReads = 0;
+    humanAttachmentsReads = 0;
+    humanSegmentsReads = 0;
 
     // 25 assistant tail streaming ticks + assistant presentation updates + unrelated documentMetadata updates
     let current = instrumentedMessages;
@@ -2034,10 +2054,12 @@ describe("real ChatHistoryRail streaming performance isolation (220+ messages, z
       );
     }
 
-    // Real ChatHistoryRail bailed out on all 25 ticks: zero human author/created_at/raw_message reads!
+    // Real ChatHistoryRail bailed out on all 25 ticks: zero human author/created_at/raw_message/attachments/segments reads!
     expect(humanAuthorReads).toBe(0);
     expect(humanCreatedAtReads).toBe(0);
     expect(humanRawMessageReads).toBe(0);
+    expect(humanAttachmentsReads).toBe(0);
+    expect(humanSegmentsReads).toBe(0);
   });
 });
 
@@ -2869,10 +2891,13 @@ describe("Round 3 regression coverage (5 P1 + 6 P2 exact scenarios)", () => {
     });
 
     // P2 #6: 25 streaming <span> insertions inside .room-timeline MUST cause ZERO rail re-renders!
-    const rendersBeforeStreaming = renderCount;
     const lane = document.createElement("div");
     lane.className = "room-readable";
     paneTimeline.appendChild(lane);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 40));
+    });
+    const rendersBeforeStreaming = renderCount;
     for (let i = 0; i < 25; i += 1) {
       const span = document.createElement("span");
       span.textContent = `chunk-${i}`;
@@ -2880,7 +2905,7 @@ describe("Round 3 regression coverage (5 P1 + 6 P2 exact scenarios)", () => {
     }
     await act(async () => {
       await Promise.resolve();
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await new Promise((resolve) => window.setTimeout(resolve, 40));
     });
     expect(renderCount).toBe(rendersBeforeStreaming);
 
@@ -3427,6 +3452,14 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
       .getByTestId("chat-history-rail")
       .querySelectorAll<HTMLButtonElement>("[data-tick-message-id]");
 
+    // Leave initial auto-bottom and position reader genuinely at 1200px
+    act(() => {
+      currentScrollTop = 1200;
+      fireEvent.wheel(viewport);
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    expect(currentScrollTop).toBe(1200);
+
     // Hop #1: 1200 -> 356, settles silently via 180ms timer (NO scrollend event!)
     act(() => {
       fireEvent.click(ticks[0]!);
@@ -3712,9 +3745,13 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
     ).toBeInTheDocument();
 
     // Streaming 25 <span> nodes inside tlA still causes 0 rail re-renders
-    const rendersBefore = railARenders;
+    // (create lane & flush initial post-mount/open rAFs before snapshotting baseline).
     const lane = document.createElement("div");
     tlA.appendChild(lane);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 40));
+    });
+    const rendersBefore = railARenders;
     for (let i = 0; i < 25; i += 1) {
       const span = document.createElement("span");
       span.textContent = `tok-${i}`;
@@ -3722,7 +3759,7 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
     }
     await act(async () => {
       await Promise.resolve();
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await new Promise((resolve) => window.setTimeout(resolve, 40));
     });
     expect(railARenders).toBe(rendersBefore);
   });
@@ -3845,5 +3882,546 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("chat-history-rail-return")).toBeNull();
     });
+  });
+});
+
+describe("Round 5 regression coverage (2 P1 + 4 P2 exact scenarios)", () => {
+  it("P1 #1: keeps return capsule intact at 1200 -> 356 -> 1856 across BOTH native scrollend AND 180ms silence settlement followed by wheel", () => {
+    for (const settlementMode of ["scrollend", "silence"] as const) {
+      cleanup();
+      installViewportMatchMedia(1280);
+      vi.useFakeTimers();
+      resetRoomTimelineReadingPositionsForTest();
+
+      const messages = makeConversationTurns(6);
+      const currentScrollHeight = 3200;
+      let currentScrollTop = 1200;
+
+      // topLead = Math.round(600 * 0.24) = 144 -> user-1 lands at 356, user-6 lands at 1856
+      const docTopById: Record<string, number> = {
+        "user-1": 500,
+        "user-2": 800,
+        "user-3": 1100,
+        "user-4": 1200,
+        "user-5": 1650,
+        "user-6": 2000,
+      };
+
+      function Harness() {
+        const timeline = useRoomTimelineScroll({
+          firstMessageId: "user-1",
+          linkedMessageId: null,
+          messageCount: messages.length,
+          pendingMessageCount: 0,
+          streamingScrollMode: "follow_bottom",
+        });
+        const mountedRef = useRef(false);
+        return (
+          <div className="relative">
+            <div
+              className="room-timeline"
+              data-testid={`r5-p1-1-timeline-${settlementMode}`}
+              ref={(node) => {
+                if (node && !mountedRef.current) {
+                  mountedRef.current = true;
+                  Object.defineProperty(node, "scrollHeight", {
+                    configurable: true,
+                    get: () => currentScrollHeight,
+                  });
+                  Object.defineProperty(node, "clientHeight", {
+                    configurable: true,
+                    get: () => 600,
+                  });
+                  Object.defineProperty(node, "clientWidth", {
+                    configurable: true,
+                    get: () => 960,
+                  });
+                  Object.defineProperty(node, "scrollTop", {
+                    configurable: true,
+                    get: () => currentScrollTop,
+                    set: (value: number) => {
+                      currentScrollTop = Math.max(
+                        0,
+                        Math.min(currentScrollHeight - 600, value),
+                      );
+                    },
+                  });
+                  node.scrollTo = vi.fn((arg?: ScrollToOptions | number) => {
+                    if (
+                      typeof arg === "object" &&
+                      typeof arg?.top === "number"
+                    ) {
+                      currentScrollTop = Math.max(
+                        0,
+                        Math.min(currentScrollHeight - 600, arg.top),
+                      );
+                    }
+                  });
+                  node.getBoundingClientRect = () => ({
+                    bottom: 600,
+                    height: 600,
+                    left: 0,
+                    right: 960,
+                    top: 0,
+                    width: 960,
+                    x: 0,
+                    y: 0,
+                    toJSON: () => ({}),
+                  });
+                }
+                timeline.timelineRef(node);
+              }}
+            >
+              {messages.map((msg, idx) => (
+                <article
+                  data-message-id={msg.id}
+                  key={msg.id}
+                  ref={(el) => {
+                    if (el) {
+                      const docTop = docTopById[msg.id] ?? idx * 200;
+                      el.getBoundingClientRect = () => {
+                        const top = docTop - currentScrollTop;
+                        return {
+                          bottom: top + 100,
+                          height: 100,
+                          left: 0,
+                          right: 760,
+                          top,
+                          width: 760,
+                          x: 0,
+                          y: top,
+                          toJSON: () => ({}),
+                        };
+                      };
+                    }
+                  }}
+                />
+              ))}
+            </div>
+            <ChatHistoryRail
+              awayFromLatest={timeline.awayFromLatest}
+              messages={messages}
+              roomId={`room-r5-p1-1-${settlementMode}`}
+              timeline={timeline}
+            />
+          </div>
+        );
+      }
+
+      render(<Harness />);
+      const viewport = screen.getByTestId(`r5-p1-1-timeline-${settlementMode}`);
+      const ticks = screen
+        .getByTestId("chat-history-rail")
+        .querySelectorAll<HTMLButtonElement>("[data-tick-message-id]");
+
+      // Move reader cleanly off initial auto-bottom to exact reading position 1200px
+      act(() => {
+        currentScrollTop = 1200;
+        fireEvent.wheel(viewport);
+        viewport.dispatchEvent(new Event("scroll"));
+      });
+      expect(currentScrollTop).toBe(1200);
+
+      // Hop #1: 1200 (wasAtBottom=false) -> 356
+      act(() => {
+        fireEvent.click(ticks[0]!);
+        if (settlementMode === "scrollend") {
+          viewport.dispatchEvent(new Event("scroll"));
+          viewport.dispatchEvent(new Event("scrollend"));
+        } else {
+          vi.advanceTimersByTime(190);
+        }
+      });
+      expect(currentScrollTop).toBe(356);
+      expect(
+        screen.getByTestId("chat-history-rail-return"),
+      ).toBeInTheDocument();
+
+      // Hop #2: 356 -> 1856 (crosses origin 1200 from "up" to "down")
+      act(() => {
+        fireEvent.click(ticks[5]!);
+        if (settlementMode === "scrollend") {
+          viewport.dispatchEvent(new Event("scroll"));
+          viewport.dispatchEvent(new Event("scrollend"));
+        } else {
+          vi.advanceTimersByTime(190);
+        }
+      });
+      expect(currentScrollTop).toBe(1856);
+      expect(
+        screen.getByTestId("chat-history-rail-return"),
+      ).toBeInTheDocument();
+
+      // First wheel at 1856 MUST keep the capsule intact!
+      act(() => {
+        fireEvent.wheel(viewport);
+        viewport.dispatchEvent(new Event("scroll"));
+        vi.advanceTimersByTime(32);
+      });
+      expect(
+        screen.getByTestId("chat-history-rail-return"),
+      ).toBeInTheDocument();
+
+      // Scrolling genuinely back up to origin (1210 <= 1200 + 40) dismisses cleanly!
+      currentScrollTop = 1210;
+      act(() => {
+        viewport.dispatchEvent(new Event("scroll"));
+      });
+      expect(screen.queryByTestId("chat-history-rail-return")).toBeNull();
+    }
+  });
+
+  it("P1 #2: guarantees strictly <= 1 DOM overlay at every single instant and mutation record when keyboard-clicking earlier narrow Rail A while later Rail B is open", async () => {
+    installViewportMatchMedia(1280);
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const consoleWarnSpy = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+
+    const msgsA = makeConversationTurns(4);
+    const msgsB = makeConversationTurns(5);
+
+    const colA = document.createElement("div");
+    colA.className = "room-chat-column";
+    // Narrow desktop pane (< 768px) renders compact trigger for Rail A (EARLIER in tree order)
+    const tlA = createTimelineElement(msgsA, { clientWidth: 600 });
+    colA.appendChild(tlA);
+
+    const colB = document.createElement("div");
+    colB.className = "room-chat-column";
+    // Wide desktop pane renders tick rail for Rail B (LATER in tree order)
+    const tlB = createTimelineElement(msgsB, { clientWidth: 960 });
+    colB.appendChild(tlB);
+
+    document.body.appendChild(colA);
+    document.body.appendChild(colB);
+
+    let maxOverlaysObservedDuringDomAppend = 0;
+    let runningMutationCount = 0;
+    let maxOverlaysAcrossMutationRecords = 0;
+
+    const origAppendChild = document.body.appendChild.bind(document.body);
+    const appendSpy = vi
+      .spyOn(document.body, "appendChild")
+      .mockImplementation((node) => {
+        const result = origAppendChild(node);
+        const currentCount = document.querySelectorAll(
+          '[data-history-rail-overlay="true"]',
+        ).length;
+        if (currentCount > maxOverlaysObservedDuringDomAppend) {
+          maxOverlaysObservedDuringDomAppend = currentCount;
+        }
+        return result;
+      });
+
+    const mutationObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (
+            node instanceof HTMLElement &&
+            node.getAttribute("data-history-rail-overlay") === "true"
+          ) {
+            runningMutationCount += 1;
+            if (runningMutationCount > maxOverlaysAcrossMutationRecords) {
+              maxOverlaysAcrossMutationRecords = runningMutationCount;
+            }
+          }
+        }
+        for (const node of record.removedNodes) {
+          if (
+            node instanceof HTMLElement &&
+            node.getAttribute("data-history-rail-overlay") === "true"
+          ) {
+            runningMutationCount -= 1;
+          }
+        }
+      }
+    });
+    mutationObserver.observe(document.body, { childList: true });
+
+    try {
+      render(
+        <>
+          <ChatHistoryRail
+            awayFromLatest={false}
+            messages={msgsA}
+            onJumpToMessage={() => makeJumpResult()}
+            onReturnToPosition={() => undefined}
+            roomId="room-r5-narrow-a"
+            timelineElement={tlA}
+          />
+          <ChatHistoryRail
+            awayFromLatest={false}
+            messages={msgsB}
+            onJumpToMessage={() => makeJumpResult()}
+            onReturnToPosition={() => undefined}
+            roomId="room-r5-wide-b"
+            timelineElement={tlB}
+          />
+        </>,
+      );
+
+      // Open later Rail B pinned via Cmd+Alt+O
+      act(() => {
+        colB.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+        fireEvent.keyDown(window, {
+          altKey: true,
+          code: "KeyO",
+          key: "o",
+          metaKey: true,
+        });
+      });
+      const overlaysAfterB = document.querySelectorAll(
+        '[data-history-rail-overlay="true"]',
+      );
+      expect(overlaysAfterB).toHaveLength(1);
+      const ownerB = overlaysAfterB[0]!.getAttribute("data-history-rail-owner");
+
+      // Keyboard-click earlier narrow Rail A's trigger (click WITHOUT pointerdown!)
+      const triggerA = screen.getByTestId("chat-history-rail-mobile-trigger");
+      act(() => {
+        triggerA.focus();
+        fireEvent.click(triggerA);
+      });
+
+      // Flush MutationObserver microtasks
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const overlaysAfterA = document.querySelectorAll(
+        '[data-history-rail-overlay="true"]',
+      );
+      expect(overlaysAfterA).toHaveLength(1);
+      expect(
+        overlaysAfterA[0]!.getAttribute("data-history-rail-owner"),
+      ).not.toBe(ownerB);
+      expect(maxOverlaysObservedDuringDomAppend).toBe(1);
+      expect(maxOverlaysAcrossMutationRecords).toBe(1);
+
+      // Second Cmd+Alt+O toggles Rail A's overlay cleanly closed to 0
+      act(() => {
+        fireEvent.keyDown(window, {
+          altKey: true,
+          code: "KeyO",
+          key: "o",
+          metaKey: true,
+        });
+      });
+      expect(
+        document.querySelectorAll('[data-history-rail-overlay="true"]'),
+      ).toHaveLength(0);
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+      expect(consoleWarnSpy).not.toHaveBeenCalled();
+    } finally {
+      mutationObserver.disconnect();
+      appendSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+      consoleWarnSpy.mockRestore();
+    }
+  });
+
+  it("P2 #1: preserves fresh previews across popover close/reopen AND refreshes mutations made while popover was closed", async () => {
+    installViewportMatchMedia(1280);
+    const mutableAttachmentMsg = makeMessage({
+      attachments: [
+        {
+          available: true,
+          document_id: "doc-r5-a",
+          document_version_id: "ver-r5-a",
+          filename: "initial-brief.pdf",
+          id: "att-r5-1",
+          media_type: "application/pdf",
+          sha256: "sha-a",
+          size_bytes: 120,
+        },
+      ],
+      id: "user-1",
+      raw_message: "",
+      segments: [],
+    });
+    const mutableSegmentMsg = makeMessage({
+      id: "user-2",
+      raw_message: "",
+      segments: [
+        {
+          content: "Prefix longer than twenty four chars: alpha edition",
+          type: "text",
+        },
+      ],
+    });
+    const thirdMsg = makeMessage({
+      id: "user-3",
+      raw_message: "Third stable prompt for reopen test",
+    });
+    const messages: TeamHubMessage[] = [
+      mutableAttachmentMsg,
+      mutableSegmentMsg,
+      thirdMsg,
+    ];
+    const timeline = createTimelineElement(messages);
+
+    const { rerender } = render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-r5-p2-1"
+        timelineElement={timeline}
+      />,
+    );
+
+    // 1. Open popover -> initial preview
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    expect(
+      await screen.findByTestId("chat-history-rail-popover"),
+    ).toHaveTextContent("initial-brief.pdf");
+
+    // 2. Mutate in place & rerender with same messages array ref -> fresh preview
+    mutableAttachmentMsg.attachments[0]!.filename = "final-brief.pdf";
+    (mutableSegmentMsg.segments[0] as { content: string }).content =
+      "Prefix longer than twenty four chars: omega edition";
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-r5-p2-1"
+        timelineElement={timeline}
+      />,
+    );
+    expect(screen.getByTestId("chat-history-rail-popover")).toHaveTextContent(
+      "final-brief.pdf",
+    );
+
+    // 3. Close popover and REOPEN -> MUST NOT revert to stale "initial-brief.pdf"!
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    const reopened = await screen.findByTestId("chat-history-rail-popover");
+    expect(reopened).toHaveTextContent("final-brief.pdf");
+    expect(reopened).toHaveTextContent("omega edition");
+
+    // 4. Close again, mutate in place WHILE closed (NO parent rerender!), then reopen -> MUST show newest!
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
+    mutableAttachmentMsg.attachments[0]!.filename = "reopened-brief.pdf";
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    expect(
+      await screen.findByTestId("chat-history-rail-popover"),
+    ).toHaveTextContent("reopened-brief.pdf");
+  });
+
+  it("P2 #3: cancels pending hover-open timer when ancestor becomes inert so inert Rail A never steals overlay or blocks visible Rail B shortcut", async () => {
+    installViewportMatchMedia(1280);
+    vi.useFakeTimers();
+
+    const msgsA = makeConversationTurns(4);
+    const msgsB = makeConversationTurns(5);
+
+    const inertWrapperA = document.createElement("div");
+    const colA = document.createElement("div");
+    colA.className = "room-chat-column";
+    const tlA = createTimelineElement(msgsA, { clientWidth: 960 });
+    colA.appendChild(tlA);
+    inertWrapperA.appendChild(colA);
+
+    const colB = document.createElement("div");
+    colB.className = "room-chat-column";
+    const tlB = createTimelineElement(msgsB, { clientWidth: 960 });
+    colB.appendChild(tlB);
+
+    document.body.appendChild(inertWrapperA);
+    document.body.appendChild(colB);
+
+    render(
+      <>
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsA}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-r5-inert-hover-a"
+          timelineElement={tlA}
+        />
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsB}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-r5-inert-hover-b"
+          timelineElement={tlB}
+        />
+      </>,
+    );
+
+    const rails = screen.getAllByTestId("chat-history-rail");
+    expect(rails).toHaveLength(2);
+
+    // Start hovering Rail A (schedules 140ms hover timer while openMode is still closed)
+    act(() => {
+      fireEvent.mouseEnter(rails[0]!);
+      vi.advanceTimersByTime(70);
+    });
+
+    // Ancestor becomes inert MID-TIMER before 140ms elapses!
+    await act(async () => {
+      inertWrapperA.setAttribute("inert", "");
+      await Promise.resolve();
+    });
+
+    // Advance well past 140ms hover delay -> inert Rail A must NOT open or claim overlay!
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(
+      document.querySelectorAll('[data-history-rail-overlay="true"]'),
+    ).toHaveLength(0);
+
+    // Pressing Cmd+Alt+O MUST open visible Rail B cleanly (never blocked by inert Rail A)!
+    act(() => {
+      fireEvent.keyDown(window, {
+        altKey: true,
+        code: "KeyO",
+        key: "o",
+        metaKey: true,
+      });
+    });
+    const overlays = document.querySelectorAll(
+      '[data-history-rail-overlay="true"]',
+    );
+    expect(overlays).toHaveLength(1);
+    expect(screen.getByTestId("chat-history-rail-count")).toHaveTextContent(
+      "5",
+    );
   });
 });

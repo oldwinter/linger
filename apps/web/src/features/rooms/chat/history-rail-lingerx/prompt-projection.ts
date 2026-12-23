@@ -92,6 +92,7 @@ const messageStaticDocIdsCache = new WeakMap<
 >();
 const EMPTY_DOC_IDS: readonly string[] = [];
 const EMPTY_REFS: readonly unknown[] = [];
+let promptMutationEpoch = 0;
 
 function messageAttachmentsSignature(message: TeamHubMessage): string {
   const atts = message.attachments;
@@ -140,13 +141,15 @@ function refsEqual(
   return true;
 }
 
-function hasSameObjectMediaOrSegmentMutation(
+function hasSameObjectPromptMutation(
   message: TeamHubMessage | null | undefined,
 ): boolean {
   if (!message) return false;
   const cached = promptEntryCache.get(message);
   if (!cached) return false;
   return (
+    cached.rawMessage !== message.raw_message ||
+    cached.createdAt !== message.created_at ||
     cached.attachments !== message.attachments ||
     cached.segments !== message.segments ||
     !refsEqual(cached.attachmentRefs, message.attachments) ||
@@ -157,18 +160,34 @@ function hasSameObjectMediaOrSegmentMutation(
 }
 
 /**
- * Checks whether any WeakMap-cached human prompt in `messages` had an
- * attachment or segment replaced/mutated in place on the same object reference.
+ * Checks whether any WeakMap-cached human prompt in `messages` had text,
+ * timestamp, attachment, or segment fields replaced/mutated in place on the
+ * same object reference.
  */
 export function hasAnySameObjectPromptMutation(
   messages: readonly TeamHubMessage[],
 ): boolean {
   for (let i = 0; i < messages.length; i += 1) {
-    if (hasSameObjectMediaOrSegmentMutation(messages[i])) {
+    if (hasSameObjectPromptMutation(messages[i])) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns a stable monotonic projection version for `useMemo` dependency lists:
+ * stays constant across renders when no in-place mutation occurred, and
+ * advances to `promptMutationEpoch + 1` whenever a WeakMap-cached human prompt
+ * mutated in place so `useMemo` recomputes and persists the fresh entries
+ * across subsequent close/reopen renders.
+ */
+export function getPromptProjectionVersion(
+  messages: readonly TeamHubMessage[],
+): number {
+  return hasAnySameObjectPromptMutation(messages)
+    ? promptMutationEpoch + 1
+    : promptMutationEpoch;
 }
 
 const GRAPHEME_EXTEND_RE =
@@ -403,20 +422,26 @@ function collectReferencedDocumentIds(
 function getCachedMessageDocIds(
   message: TeamHubMessage,
   presentation: TeamHubMessagePresentation | undefined,
+  verifyInPlaceMutation = true,
 ): readonly string[] {
   if (!presentation?.attachments?.length) {
     const cached = messageStaticDocIdsCache.get(message);
-    const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
-    if (
-      cached !== undefined &&
-      cached.attachments === message.attachments &&
-      cached.segments === message.segments &&
-      cached.sig === sig &&
-      refsEqual(cached.attachmentRefs, message.attachments) &&
-      refsEqual(cached.segmentRefs, message.segments)
-    ) {
-      return cached.docIds;
+    if (cached !== undefined) {
+      if (!verifyInPlaceMutation) {
+        return cached.docIds;
+      }
+      const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
+      if (
+        cached.attachments === message.attachments &&
+        cached.segments === message.segments &&
+        cached.sig === sig &&
+        refsEqual(cached.attachmentRefs, message.attachments) &&
+        refsEqual(cached.segmentRefs, message.segments)
+      ) {
+        return cached.docIds;
+      }
     }
+    const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
     const ids = collectReferencedDocumentIds(message, undefined);
     const docIds = ids.length === 0 ? EMPTY_DOC_IDS : ids;
     messageStaticDocIdsCache.set(message, {
@@ -687,10 +712,15 @@ export function extractPromptEntry(
   const createdAtMs = Number.isFinite(parsedTime) ? parsedTime : 0;
   const searchText = searchPieces.join(" ").toLocaleLowerCase();
 
+  const attachmentRefs = Array.isArray(message.attachments)
+    ? [...message.attachments]
+    : EMPTY_REFS;
+  const segmentRefs = Array.isArray(message.segments)
+    ? [...message.segments]
+    : EMPTY_REFS;
+
   promptEntryCache.set(message, {
-    attachmentRefs: Array.isArray(message.attachments)
-      ? [...message.attachments]
-      : EMPTY_REFS,
+    attachmentRefs,
     attachmentSig,
     attachments: message.attachments,
     createdAt: message.created_at,
@@ -702,12 +732,25 @@ export function extractPromptEntry(
     preview,
     rawMessage: message.raw_message,
     searchText,
-    segmentRefs: Array.isArray(message.segments)
-      ? [...message.segments]
-      : EMPTY_REFS,
+    segmentRefs,
     segmentSig,
     segments: message.segments,
     t,
+  });
+
+  // Prime static doc-id cache alongside prompt cache so subsequent assistant
+  // streaming ticks with unrelated documentMetadata changes incur zero human
+  // attachment/segment reads.
+  const staticDocIds = presentation?.attachments?.length
+    ? collectReferencedDocumentIds(message, undefined)
+    : docIds;
+  messageStaticDocIdsCache.set(message, {
+    attachmentRefs,
+    attachments: message.attachments,
+    docIds: staticDocIds.length === 0 ? EMPTY_DOC_IDS : staticDocIds,
+    segmentRefs,
+    segments: message.segments,
+    sig: `${attachmentSig}#${segmentSig}`,
   });
 
   return {
@@ -729,19 +772,28 @@ export function extractPromptEntries(
   options: ExtractPromptEntriesOptions,
 ): readonly PromptHistoryEntry[] {
   const entries: PromptHistoryEntry[] = [];
+  let invalidatedExisting = false;
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i];
     if (!isUserPromptMessage(message)) continue;
+    const prevCached = promptEntryCache.get(message);
     entries.push(extractPromptEntry(message, entries.length + 1, options));
+    if (prevCached && promptEntryCache.get(message) !== prevCached) {
+      invalidatedExisting = true;
+    }
+  }
+  if (invalidatedExisting) {
+    promptMutationEpoch += 1;
   }
   return entries;
 }
 
 /**
  * Compares two message/presentation/metadata snapshots for History Rail
- * relevance without touching `author` on unchanged message object references.
- * Returns `true` when only assistant messages, assistant presentations, or
- * unrelated document metadata changed (zero re-render & zero re-projection).
+ * relevance without touching `author`, `attachments`, or `segments` on
+ * unchanged human messages during assistant streaming ticks. Returns `true`
+ * when only assistant messages, assistant presentations, or unrelated document
+ * metadata changed (zero re-render, zero re-projection, zero human scans).
  */
 export function arePromptInputsEquivalent(
   prev: {
@@ -761,25 +813,29 @@ export function arePromptInputsEquivalent(
 ): boolean {
   const prevMsgs = prev.messages;
   const nextMsgs = next.messages;
+  let isAssistantOnlyStreamTick = false;
 
-  // Step 1: Compare message arrays touching ONLY slots whose reference changed,
-  // while checking WeakMap-cached human entries for in-place attachment or
-  // segment mutations (never reading author/created_at/raw_message on unchanged refs).
+  // Step 1: Compare message arrays touching ONLY slots whose reference changed
+  // on assistant streaming ticks (zero human property scans). Fall back to
+  // in-place WeakMap mutation verification only when no slot reference changed
+  // (e.g. same-object mutation on reused or shallow-cloned message arrays).
   if (prevMsgs === nextMsgs) {
-    for (let i = 0; i < nextMsgs.length; i += 1) {
-      if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) {
-        return false;
-      }
+    const assistantPresentationOnly =
+      prev.presentations !== next.presentations &&
+      prev.documentMetadata === next.documentMetadata;
+    if (assistantPresentationOnly) {
+      isAssistantOnlyStreamTick = true;
+    } else if (hasAnySameObjectPromptMutation(nextMsgs)) {
+      return false;
     }
   } else {
     if (prevMsgs.length === nextMsgs.length) {
+      let changedSlots = 0;
       for (let i = 0; i < prevMsgs.length; i += 1) {
         const a = prevMsgs[i];
         const b = nextMsgs[i];
-        if (a === b) {
-          if (hasSameObjectMediaOrSegmentMutation(b)) return false;
-          continue;
-        }
+        if (a === b) continue;
+        changedSlots += 1;
         // Reference changed at slot i: check whether either side is a human prompt.
         const aHuman = isUserPromptMessage(a);
         const bHuman = isUserPromptMessage(b);
@@ -792,34 +848,35 @@ export function arePromptInputsEquivalent(
             a.raw_message !== b.raw_message ||
             a.segments !== b.segments ||
             a.attachments !== b.attachments ||
-            hasSameObjectMediaOrSegmentMutation(b)
+            hasSameObjectPromptMutation(b)
           ) {
             return false;
           }
         }
+      }
+      if (changedSlots > 0) {
+        isAssistantOnlyStreamTick = true;
+      } else if (hasAnySameObjectPromptMutation(nextMsgs)) {
+        return false;
       }
     } else if (
       nextMsgs.length > prevMsgs.length &&
       prefixReferencesEqual(prevMsgs, nextMsgs)
     ) {
       // Common append fast path (e.g. new assistant reply appended at tail).
-      for (let i = 0; i < prevMsgs.length; i += 1) {
-        if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) return false;
-      }
       for (let i = prevMsgs.length; i < nextMsgs.length; i += 1) {
         if (isUserPromptMessage(nextMsgs[i])) return false;
       }
+      isAssistantOnlyStreamTick = true;
     } else if (
       prevMsgs.length > nextMsgs.length &&
       prefixReferencesEqual(nextMsgs, prevMsgs)
     ) {
       // Common tail-removal fast path.
-      for (let i = 0; i < nextMsgs.length; i += 1) {
-        if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) return false;
-      }
       for (let i = nextMsgs.length; i < prevMsgs.length; i += 1) {
         if (isUserPromptMessage(prevMsgs[i])) return false;
       }
+      isAssistantOnlyStreamTick = true;
     } else {
       // Structural shift (e.g. older page prepended): compare human prompt sequence.
       let pi = 0;
@@ -842,7 +899,7 @@ export function arePromptInputsEquivalent(
               a.raw_message !== b.raw_message ||
               a.segments !== b.segments ||
               a.attachments !== b.attachments)) ||
-          hasSameObjectMediaOrSegmentMutation(b)
+          hasSameObjectPromptMutation(b)
         ) {
           return false;
         }
@@ -894,12 +951,14 @@ export function arePromptInputsEquivalent(
       }
     }
     if (changedDocIds.size > 0) {
+      const verifyMutation = !isAssistantOnlyStreamTick;
       for (let i = 0; i < nextMsgs.length; i += 1) {
         const msg = nextMsgs[i];
         if (!msg) continue;
         const docIds = getCachedMessageDocIds(
           msg,
           next.presentations?.[msg.id],
+          verifyMutation,
         );
         if (
           docIds.length > 0 &&

@@ -1,3 +1,5 @@
+import { flushSync } from "react-dom";
+
 import { isMacLikePlatform } from "@/features/search/search-shortcut";
 
 import type { ReadingFollowIntent } from "../use-room-timeline-scroll";
@@ -90,42 +92,100 @@ let activationClock = 0;
 const registeredRails = new Map<symbol, RegisteredRail>();
 const headerSlotRecords = new WeakMap<Element, HeaderSlotRecord>();
 const activeHeaderSlots = new Set<Element>();
+const overlayOwnerListeners = new Set<() => void>();
 let activeOverlayOwner: {
   readonly close: () => void;
+  readonly getTimeline?: () => HTMLElement | null;
   readonly kind: "hover" | "pinned";
   readonly ownerId: string;
 } | null = null;
 
+function notifyOverlayOwnerListeners(): void {
+  for (const listener of overlayOwnerListeners) {
+    listener();
+  }
+}
+
+function flushOverlayClose(close: () => void): void {
+  const run = () => {
+    close();
+    notifyOverlayOwnerListeners();
+  };
+  try {
+    flushSync(run);
+  } catch {
+    run();
+  }
+}
+
+function pruneStaleOverlayOwner(): void {
+  if (!activeOverlayOwner?.getTimeline) return;
+  if (isElementVisibleInDom(activeOverlayOwner.getTimeline())) return;
+  const stale = activeOverlayOwner;
+  activeOverlayOwner = null;
+  flushOverlayClose(stale.close);
+}
+
+/**
+ * Synchronous external-store subscription for the single active overlay owner
+ * across all mounted rail instances (used with `useSyncExternalStore`).
+ */
+export function subscribeHistoryRailOverlayOwner(
+  listener: () => void,
+): () => void {
+  overlayOwnerListeners.add(listener);
+  return () => {
+    overlayOwnerListeners.delete(listener);
+  };
+}
+
+export function getHistoryRailOverlayOwner(): string | null {
+  return activeOverlayOwner?.ownerId ?? null;
+}
+
 /**
  * Enforces strict single-overlay ownership across all mounted rail instances
  * for both hover and keyboard/click triggers:
- * - A hover open is refused whenever another rail already owns an open overlay
- *   or an unrelated modal dialog is open.
- * - An explicit pinned open cleanly closes any prior rail overlay before opening.
+ * - A hover open is refused whenever another visible rail already owns an open
+ *   overlay or an unrelated modal dialog is open.
+ * - An explicit pinned open synchronously flushes and unmounts any prior rail
+ *   overlay BEFORE claiming ownership so two DOM overlays can never coexist
+ *   even mid-commit when an earlier rail in tree order opens while a later
+ *   rail closes.
  */
 export function claimHistoryRailOverlay(
   ownerId: string,
   kind: "hover" | "pinned",
   close: () => void,
+  getTimeline?: () => HTMLElement | null,
 ): boolean {
+  pruneStaleOverlayOwner();
+  if (getTimeline && !isElementVisibleInDom(getTimeline())) {
+    return false;
+  }
   if (activeOverlayOwner && activeOverlayOwner.ownerId !== ownerId) {
     if (kind === "hover") {
       return false;
     }
     const previous = activeOverlayOwner;
     activeOverlayOwner = null;
-    previous.close();
+    flushOverlayClose(previous.close);
   }
   if (kind === "hover" && hasCompetingOverlayOpen(null, ownerId)) {
     return false;
   }
-  activeOverlayOwner = { close, kind, ownerId };
+  const previousId = activeOverlayOwner?.ownerId ?? null;
+  activeOverlayOwner = { close, getTimeline, kind, ownerId };
+  if (previousId !== ownerId) {
+    notifyOverlayOwnerListeners();
+  }
   return true;
 }
 
 export function releaseHistoryRailOverlay(ownerId: string): void {
   if (activeOverlayOwner?.ownerId === ownerId) {
     activeOverlayOwner = null;
+    notifyOverlayOwnerListeners();
   }
 }
 
@@ -463,8 +523,9 @@ export function isHistoryRailShortcut(
     return false;
   }
 
-  // Step 2: Verify no other rail overlay or unrelated modal/menu is open and
-  // our timeline is active.
+  // Step 2: Verify no other visible rail overlay or unrelated modal/menu is
+  // open and our timeline is active.
+  pruneStaleOverlayOwner();
   if (
     activeOverlayOwner &&
     options?.ownerId &&
