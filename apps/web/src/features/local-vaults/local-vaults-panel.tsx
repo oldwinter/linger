@@ -431,6 +431,7 @@ export function LocalVaultsPanel({
                         data-vault-access-badge={vault.access_mode}
                       >
                         <Icon
+                          className="shrink-0"
                           icon={
                             vault.access_mode === "append_inbox"
                               ? PencilEdit01Icon
