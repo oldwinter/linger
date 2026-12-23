@@ -98,6 +98,14 @@ export type TrackedDispatchedTurn =
        * cross-clock comparison against browser `Date.now()`.
        */
       readonly serverCausalFloorMs?: number | null;
+      /**
+       * True when `observedNewRunId` was ONLY observed already terminal
+       * `succeeded` during pause (`!observingActiveSend`) without ever being
+       * observed in an active send window (R13 P1-1 `still-visible`). Keeps
+       * `trackedTurn` held while that pause-only `U` remains visible until an
+       * earlier causal run arrives or fails.
+       */
+      readonly unverifiedPauseCompletion?: boolean;
     };
 
 /**

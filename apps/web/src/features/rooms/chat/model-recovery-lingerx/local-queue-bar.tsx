@@ -215,21 +215,106 @@ function mergeObservedRunRefs(
 
 function markObservedDuringActiveSend(
   refs: readonly LocalQueueObservedRunRef[],
+  excludeSucceededIds?: ReadonlySet<string>,
 ): readonly LocalQueueObservedRunRef[] {
   if (refs.length === 0) return refs;
-  return refs.map((ref) =>
-    ref.observedDuringActiveSend
+  return refs.map((ref) => {
+    if (ref.outcome === "succeeded" && excludeSucceededIds?.has(ref.runId)) {
+      return ref.observedDuringActiveSend === false
+        ? ref
+        : { ...ref, observedDuringActiveSend: false };
+    }
+    return ref.observedDuringActiveSend === true
       ? ref
-      : { ...ref, observedDuringActiveSend: true },
+      : { ...ref, observedDuringActiveSend: true };
+  });
+}
+
+/**
+ * R13 P1-1 global provenance invariant: identifies runs that were ALREADY
+ * observed in terminal `succeeded` state during a pause/pre-retry window
+ * (`observedDuringActiveSend !== true`) and were NEVER observed during Attempt 1's
+ * active send window (or freshly reaching `succeeded` in an active retry window).
+ * Such pause-only terminal runs MUST NEVER be promoted to
+ * `observedDuringActiveSend: true` even if they reappear in `attempt.observedRuns`
+ * after an empty snapshot (`double-gap`) or remain visible in live `runStatuses`
+ * at commit time (`still-visible`).
+ */
+function collectPauseOnlyTerminalSucceededIds(
+  attempt: LocalQueueDispatchAttemptRecord | undefined,
+): ReadonlySet<string> {
+  const pauseOnlyIds = new Set<string>();
+  if (!attempt) return pauseOnlyIds;
+
+  const activeVerifiedIds = new Set<string>();
+  const prior = attempt.priorAttempt;
+  if (prior) {
+    for (const ref of prior.observedRuns) {
+      activeVerifiedIds.add(ref.runId);
+    }
+    for (const ref of prior.seenPostBaselineRuns) {
+      if (
+        ref.outcome === "succeeded" &&
+        ref.observedDuringActiveSend === true
+      ) {
+        activeVerifiedIds.add(ref.runId);
+      }
+    }
+    for (const ref of prior.seenPostBaselineRuns) {
+      if (
+        ref.outcome === "succeeded" &&
+        ref.observedDuringActiveSend !== true &&
+        !activeVerifiedIds.has(ref.runId)
+      ) {
+        pauseOnlyIds.add(ref.runId);
+      }
+    }
+    for (const ref of attempt.baselineRuns) {
+      if (
+        ref.outcome === "succeeded" &&
+        ref.observedDuringActiveSend !== true &&
+        !activeVerifiedIds.has(ref.runId)
+      ) {
+        pauseOnlyIds.add(ref.runId);
+      }
+    }
+  } else {
+    for (const ref of attempt.observedRuns) {
+      activeVerifiedIds.add(ref.runId);
+    }
+  }
+
+  for (const ref of attempt.pauseObservedRuns) {
+    if (
+      ref.outcome === "succeeded" &&
+      ref.observedDuringActiveSend !== true &&
+      !activeVerifiedIds.has(ref.runId)
+    ) {
+      pauseOnlyIds.add(ref.runId);
+    }
+  }
+
+  return pauseOnlyIds;
+}
+
+function collectActiveWindowObservedRefs(
+  attempt: LocalQueueDispatchAttemptRecord,
+  visibleRunRefs: readonly LocalQueueObservedRunRef[],
+): readonly LocalQueueObservedRunRef[] {
+  const baselineSet = new Set(attempt.baselineRunIds);
+  const pauseOnlyIds = collectPauseOnlyTerminalSucceededIds(attempt);
+  return visibleRunRefs.filter(
+    (ref) =>
+      !baselineSet.has(ref.runId) &&
+      !(ref.outcome === "succeeded" && pauseOnlyIds.has(ref.runId)),
   );
 }
 
 /**
- * R11 P2 + R12 P1-1: updates replay candidates (`runId ∉ preFirstBaseline`)
+ * R11 P2 + R12 P1-1 + R13 P1-1: updates replay candidates (`runId ∉ preFirstBaseline`)
  * during an active retry window, stamping `observedDuringActiveSend: true`
- * ONLY when a run freshly reaches `succeeded` inside this active window (from
- * non-`succeeded` or unseen) — NEVER promoting a run that was ALREADY terminal
- * `succeeded` in the retry baseline or pause-period record before retry start.
+ * ONLY when a run is NOT already proven pause-only terminal `succeeded` before
+ * this active window.
  */
 function collectActiveWindowReplayRefs(
   attempt: LocalQueueDispatchAttemptRecord,
@@ -238,29 +323,41 @@ function collectActiveWindowReplayRefs(
   const prior = attempt.priorAttempt;
   if (!prior) return [];
   const preFirstSet = new Set(prior.baselineRunIds);
-  const preRetryBaselineById = new Map(
-    attempt.baselineRuns.map((ref) => [ref.runId, ref]),
-  );
-  const seenPriorById = new Map(
-    prior.seenPostBaselineRuns.map((ref) => [ref.runId, ref]),
-  );
+  const pauseOnlyIds = collectPauseOnlyTerminalSucceededIds(attempt);
   const results: LocalQueueObservedRunRef[] = [];
   for (const ref of visibleRunRefs) {
     if (preFirstSet.has(ref.runId)) continue;
-    const baselineEntry = preRetryBaselineById.get(ref.runId);
-    const priorEntry = seenPriorById.get(ref.runId);
-    const alreadyPreRetrySucceeded =
-      ref.outcome === "succeeded" &&
-      (baselineEntry?.outcome === "succeeded" ||
-        (priorEntry?.outcome === "succeeded" &&
-          priorEntry.observedDuringActiveSend !== true));
+    const isPauseOnlyTerminalSucceeded =
+      ref.outcome === "succeeded" && pauseOnlyIds.has(ref.runId);
     results.push(
-      alreadyPreRetrySucceeded
+      isPauseOnlyTerminalSucceeded
         ? { ...ref, observedDuringActiveSend: false }
         : { ...ref, observedDuringActiveSend: true },
     );
   }
   return results;
+}
+
+function isSameTrackedTurn(
+  live: TrackedDispatchedTurn | null,
+  expected: TrackedDispatchedTurn,
+): boolean {
+  if (!live || live.kind !== expected.kind) return false;
+  if (expected.kind === "existing_active_run") {
+    return (
+      live.kind === "existing_active_run" &&
+      live.targetRunId === expected.targetRunId
+    );
+  }
+  return (
+    live.kind === "dispatched_item" &&
+    live.committedMessageId === expected.committedMessageId &&
+    live.dispatchedAtMs === expected.dispatchedAtMs &&
+    live.observedNewRunId === expected.observedNewRunId &&
+    live.serverCausalFloorMs === expected.serverCausalFloorMs &&
+    Boolean(live.unverifiedPauseCompletion) ===
+      Boolean(expected.unverifiedPauseCompletion)
+  );
 }
 
 function findEarlierCausalRun(input: {
@@ -495,9 +592,17 @@ function buildNextDispatchAttempt(
       // chained retries while accumulating all non-baseline runs observed
       // during earlier send windows, uncertain pause windows, or retry baselines.
       const preFirstSet = new Set(existing.priorAttempt.baselineRunIds);
+      const existingPauseOnlyIds =
+        collectPauseOnlyTerminalSucceededIds(existing);
       const mergedObserved = mergeObservedRunRefs(
         existing.priorAttempt.observedRuns,
-        existing.observedRuns.filter((run) => !preFirstSet.has(run.runId)),
+        existing.observedRuns.filter(
+          (run) =>
+            !preFirstSet.has(run.runId) &&
+            !(
+              run.outcome === "succeeded" && existingPauseOnlyIds.has(run.runId)
+            ),
+        ),
       );
       const mergedPostBaseline = mergeObservedRunRefs(
         mergeObservedRunRefs(
@@ -680,6 +785,12 @@ function finalizeCommittedTracker(input: {
     };
   }
 
+  const isUnverifiedPauseCompletion = Boolean(
+    chosenCandidate &&
+    chosenCandidate.outcome === "succeeded" &&
+    chosenCandidate.observedDuringActiveSend !== true,
+  );
+
   return {
     alreadySucceeded: false,
     completionGuard: null,
@@ -695,6 +806,9 @@ function finalizeCommittedTracker(input: {
           : null,
       observedNewRunId: chosenCandidate ? chosenCandidate.runId : null,
       serverCausalFloorMs,
+      ...(isUnverifiedPauseCompletion
+        ? { unverifiedPauseCompletion: true }
+        : {}),
     },
   };
 }
@@ -740,6 +854,8 @@ function resolveCommittedAttemptTracker(input: {
       : Number.NaN;
   const hasServerCreatedAt = Number.isFinite(committedCreatedMs);
   const serverCausalFloorMs = hasServerCreatedAt ? committedCreatedMs : null;
+  const pauseOnlyTerminalSucceededIds =
+    collectPauseOnlyTerminalSucceededIds(savedAttempt);
   const liveRunRefs = markObservedDuringActiveSend(
     collectForegroundRunRefs(
       liveRunStatuses,
@@ -747,6 +863,7 @@ function resolveCommittedAttemptTracker(input: {
       effectiveRoomId,
       eventsByRunStatusId,
     ),
+    pauseOnlyTerminalSucceededIds,
   );
   const prior = savedAttempt?.priorAttempt ?? null;
 
@@ -758,7 +875,10 @@ function resolveCommittedAttemptTracker(input: {
       // updates to retry-baseline replay candidates).
       const preRetrySavedCandidates = mergeObservedRunRefs(
         mergeObservedRunRefs(
-          markObservedDuringActiveSend(prior.observedRuns),
+          markObservedDuringActiveSend(
+            prior.observedRuns,
+            pauseOnlyTerminalSucceededIds,
+          ),
           savedAttempt.baselineRuns,
         ),
         prior.seenPostBaselineRuns,
@@ -773,7 +893,10 @@ function resolveCommittedAttemptTracker(input: {
           mergeObservedRunRefs(
             mergeObservedRunRefs(
               preRetrySavedCandidates,
-              markObservedDuringActiveSend(savedAttempt.observedRuns),
+              markObservedDuringActiveSend(
+                savedAttempt.observedRuns,
+                pauseOnlyTerminalSucceededIds,
+              ),
             ),
             savedAttempt.pauseObservedRuns,
           ),
@@ -820,7 +943,10 @@ function resolveCommittedAttemptTracker(input: {
     const baselineSet = new Set(baselineRunIds);
     const mergedUnion = mergeObservedRunRefs(
       mergeObservedRunRefs(
-        markObservedDuringActiveSend(savedAttempt?.observedRuns ?? []),
+        markObservedDuringActiveSend(
+          savedAttempt?.observedRuns ?? [],
+          pauseOnlyTerminalSucceededIds,
+        ),
         savedAttempt?.pauseObservedRuns ?? [],
       ),
       liveRunRefs,
@@ -850,7 +976,10 @@ function resolveCommittedAttemptTracker(input: {
     const minCreatedAtMs =
       prior.attemptStartedAtMs - STALE_POST_DISPATCH_RUN_CLOCK_SKEW_MS;
     const mergedUnion = mergeObservedRunRefs(
-      markObservedDuringActiveSend(prior.observedRuns),
+      markObservedDuringActiveSend(
+        prior.observedRuns,
+        pauseOnlyTerminalSucceededIds,
+      ),
       liveRunRefs,
     );
     const chosenCandidate = selectEarliestCausalCandidate(
@@ -876,7 +1005,10 @@ function resolveCommittedAttemptTracker(input: {
     const minCreatedAtMs =
       savedAttempt.attemptStartedAtMs - STALE_POST_DISPATCH_RUN_CLOCK_SKEW_MS;
     const mergedUnion = mergeObservedRunRefs(
-      markObservedDuringActiveSend(savedAttempt.observedRuns),
+      markObservedDuringActiveSend(
+        savedAttempt.observedRuns,
+        pauseOnlyTerminalSucceededIds,
+      ),
       liveRunRefs,
     );
     const chosenCandidate = selectEarliestCausalCandidate(
@@ -1413,21 +1545,22 @@ export function LocalQueueBar({
       const attempt = attempts[key];
       if (!attempt) continue;
       if (attempt.observingActiveSend) {
-        const baselineSet = new Set(attempt.baselineRunIds);
-        const nonBaselineRefs = visibleRunRefs.filter(
-          (ref) => !baselineSet.has(ref.runId),
+        const activeObservedRefs = collectActiveWindowObservedRefs(
+          attempt,
+          visibleRunRefs,
         );
         if (
-          nonBaselineRefs.length > 0 &&
-          mergeObservedRunRefs(attempt.observedRuns, nonBaselineRefs) !==
+          activeObservedRefs.length > 0 &&
+          mergeObservedRunRefs(attempt.observedRuns, activeObservedRefs) !==
             attempt.observedRuns
         ) {
           hasUpdates = true;
           break;
         }
-        // R11 P2 + R12 P1-1: when retrying an uncertain prior attempt, keep
-        // non-preFirst replay candidates updated while NEVER promoting a run
-        // that was ALREADY terminal `succeeded` before this retry started.
+        // R11 P2 + R12 P1-1 + R13 P1-1: when retrying an uncertain prior
+        // attempt, keep non-preFirst replay candidates updated while NEVER
+        // promoting a run that was ALREADY terminal `succeeded` before this
+        // retry started.
         if (attempt.priorAttempt) {
           const replayRefs = collectActiveWindowReplayRefs(
             attempt,
@@ -1472,10 +1605,13 @@ export function LocalQueueBar({
             current.dispatchAttemptsByKey,
           )) {
             if (existing.observingActiveSend) {
-              const baselineSet = new Set(existing.baselineRunIds);
+              const activeObservedRefs = collectActiveWindowObservedRefs(
+                existing,
+                visibleRunRefs,
+              );
               const nextObserved = mergeObservedRunRefs(
                 existing.observedRuns,
-                visibleRunRefs.filter((ref) => !baselineSet.has(ref.runId)),
+                activeObservedRefs,
               );
               let nextPriorAttempt = existing.priorAttempt;
               if (existing.priorAttempt) {
@@ -1648,8 +1784,20 @@ export function LocalQueueBar({
   // - Never releases on empty/missing run lists (active -> empty -> late aborted stays held).
   // - Never mistakes pre-A replies or acknowledged pre-A failures for A's outcome.
   // - Advances cleanly on terminal-only post-A completed+replied arrivals (no deadlock).
+  // - R13 P1-2 CAS guard: synchronously verify live `trackedDispatchedTurn` still
+  //   matches this render's `trackedTurn` before and inside every state update so
+  //   completing `existing_active_run(V)` NEVER wipes a `dispatched_item(A)` that
+  //   `pendingCompletionCausalGuard` just installed in the same React commit.
   useEffect(() => {
     if (!trackedTurn) return;
+    if (
+      !isSameTrackedTurn(
+        getLocalQueueRuntimeState(scope).trackedDispatchedTurn,
+        trackedTurn,
+      )
+    ) {
+      return;
+    }
 
     if (trackedTurn.kind === "existing_active_run") {
       if (trackedTurn.targetRunId !== null) {
@@ -1678,27 +1826,30 @@ export function LocalQueueBar({
         if (targetState.kind === "working") return;
         if (targetState.kind === "failed_or_unconfirmed") {
           setLocalQueuePauseReason(scope, "reply_failed");
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? { ...current, trackedDispatchedTurn: null }
+              : current,
+          );
           return;
         }
         if (targetState.kind === "user_canceled") {
           if (items.length > 0 && pauseReason === null) {
             setLocalQueuePauseReason(scope, "reply_failed");
           }
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? { ...current, trackedDispatchedTurn: null }
+              : current,
+          );
           return;
         }
         if (targetState.kind === "succeeded") {
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? { ...current, trackedDispatchedTurn: null }
+              : current,
+          );
         }
         return;
       }
@@ -1706,7 +1857,7 @@ export function LocalQueueBar({
       if (agentWorking || blockingRunState.kind === "working") {
         if (blockingRunState.kind === "working") {
           updateLocalQueueRuntimeState(scope, (current) =>
-            current.trackedDispatchedTurn?.kind === "existing_active_run"
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
               ? {
                   ...current,
                   trackedDispatchedTurn: {
@@ -1721,27 +1872,30 @@ export function LocalQueueBar({
       }
       if (blockingRunState.kind === "failed_or_unconfirmed") {
         setLocalQueuePauseReason(scope, "reply_failed");
-        updateLocalQueueRuntimeState(scope, (current) => ({
-          ...current,
-          trackedDispatchedTurn: null,
-        }));
+        updateLocalQueueRuntimeState(scope, (current) =>
+          isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+            ? { ...current, trackedDispatchedTurn: null }
+            : current,
+        );
         return;
       }
       if (blockingRunState.kind === "user_canceled") {
         if (items.length > 0 && pauseReason === null) {
           setLocalQueuePauseReason(scope, "reply_failed");
         }
-        updateLocalQueueRuntimeState(scope, (current) => ({
-          ...current,
-          trackedDispatchedTurn: null,
-        }));
+        updateLocalQueueRuntimeState(scope, (current) =>
+          isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+            ? { ...current, trackedDispatchedTurn: null }
+            : current,
+        );
         return;
       }
       if (blockingRunState.kind === "succeeded") {
-        updateLocalQueueRuntimeState(scope, (current) => ({
-          ...current,
-          trackedDispatchedTurn: null,
-        }));
+        updateLocalQueueRuntimeState(scope, (current) =>
+          isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+            ? { ...current, trackedDispatchedTurn: null }
+            : current,
+        );
       }
       // `blockingRunState.kind === "none"` stays held (never release on empty).
       return;
@@ -1775,13 +1929,22 @@ export function LocalQueueBar({
         });
         if (earlierState.kind === "working") {
           updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn) &&
             current.trackedDispatchedTurn?.kind === "dispatched_item"
               ? {
                   ...current,
                   trackedDispatchedTurn: {
-                    ...current.trackedDispatchedTurn,
+                    baselineRunIds:
+                      current.trackedDispatchedTurn.baselineRunIds,
+                    committedMessageId:
+                      current.trackedDispatchedTurn.committedMessageId,
+                    dispatchedAtMs:
+                      current.trackedDispatchedTurn.dispatchedAtMs,
+                    kind: "dispatched_item",
                     observedNewRunCreatedAtMs: earlierCreatedAtMs,
                     observedNewRunId: earlierRun.run_id,
+                    serverCausalFloorMs:
+                      current.trackedDispatchedTurn.serverCausalFloorMs,
                   },
                 }
               : current,
@@ -1790,22 +1953,30 @@ export function LocalQueueBar({
         }
         if (earlierState.kind === "failed_or_unconfirmed") {
           setLocalQueuePauseReason(scope, "reply_failed");
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            pendingCompletionCausalGuard: null,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? {
+                  ...current,
+                  pendingCompletionCausalGuard: null,
+                  trackedDispatchedTurn: null,
+                }
+              : current,
+          );
           return;
         }
         if (earlierState.kind === "user_canceled") {
           if (items.length > 0 && pauseReason === null) {
             setLocalQueuePauseReason(scope, "reply_failed");
           }
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            pendingCompletionCausalGuard: null,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? {
+                  ...current,
+                  pendingCompletionCausalGuard: null,
+                  trackedDispatchedTurn: null,
+                }
+              : current,
+          );
           return;
         }
         if (earlierState.kind === "succeeded") {
@@ -1818,11 +1989,15 @@ export function LocalQueueBar({
                   serverCausalFloorMs: trackedTurn.serverCausalFloorMs,
                 }
               : null;
-          updateLocalQueueRuntimeState(scope, (current) => ({
-            ...current,
-            pendingCompletionCausalGuard: nextGuard,
-            trackedDispatchedTurn: null,
-          }));
+          updateLocalQueueRuntimeState(scope, (current) =>
+            isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+              ? {
+                  ...current,
+                  pendingCompletionCausalGuard: nextGuard,
+                  trackedDispatchedTurn: null,
+                }
+              : current,
+          );
           return;
         }
       }
@@ -1897,16 +2072,24 @@ export function LocalQueueBar({
         : null;
       if (
         trackedTurn.observedNewRunId !== postDispatchRun.run_id ||
-        trackedTurn.observedNewRunCreatedAtMs !== nextObservedCreatedAtMs
+        trackedTurn.observedNewRunCreatedAtMs !== nextObservedCreatedAtMs ||
+        trackedTurn.unverifiedPauseCompletion
       ) {
         updateLocalQueueRuntimeState(scope, (current) =>
+          isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn) &&
           current.trackedDispatchedTurn?.kind === "dispatched_item"
             ? {
                 ...current,
                 trackedDispatchedTurn: {
-                  ...current.trackedDispatchedTurn,
+                  baselineRunIds: current.trackedDispatchedTurn.baselineRunIds,
+                  committedMessageId:
+                    current.trackedDispatchedTurn.committedMessageId,
+                  dispatchedAtMs: current.trackedDispatchedTurn.dispatchedAtMs,
+                  kind: "dispatched_item",
                   observedNewRunCreatedAtMs: nextObservedCreatedAtMs,
                   observedNewRunId: postDispatchRun.run_id,
+                  serverCausalFloorMs:
+                    current.trackedDispatchedTurn.serverCausalFloorMs,
                 },
               }
             : current,
@@ -1917,10 +2100,11 @@ export function LocalQueueBar({
 
     if (postRunState.kind === "failed_or_unconfirmed") {
       setLocalQueuePauseReason(scope, "reply_failed");
-      updateLocalQueueRuntimeState(scope, (current) => ({
-        ...current,
-        trackedDispatchedTurn: null,
-      }));
+      updateLocalQueueRuntimeState(scope, (current) =>
+        isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+          ? { ...current, trackedDispatchedTurn: null }
+          : current,
+      );
       return;
     }
 
@@ -1928,14 +2112,22 @@ export function LocalQueueBar({
       if (items.length > 0 && pauseReason === null) {
         setLocalQueuePauseReason(scope, "reply_failed");
       }
-      updateLocalQueueRuntimeState(scope, (current) => ({
-        ...current,
-        trackedDispatchedTurn: null,
-      }));
+      updateLocalQueueRuntimeState(scope, (current) =>
+        isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+          ? { ...current, trackedDispatchedTurn: null }
+          : current,
+      );
       return;
     }
 
     if (postRunState.kind === "succeeded") {
+      // R13 P1-1 (`still-visible`): if `observedNewRunId` was only seen already
+      // terminal `succeeded` during pause without active-window provenance,
+      // NEVER let its still-visible terminal snapshot release B — keep waiting
+      // for an earlier causal run (e.g. backfilled failed A).
+      if (trackedTurn.unverifiedPauseCompletion) {
+        return;
+      }
       const postRunCreatedAtMs = Date.parse(postDispatchRun.created_at);
       const nextObservedCreatedAtMs = Number.isFinite(postRunCreatedAtMs)
         ? postRunCreatedAtMs
@@ -1949,11 +2141,15 @@ export function LocalQueueBar({
               serverCausalFloorMs: trackedTurn.serverCausalFloorMs,
             }
           : null;
-      updateLocalQueueRuntimeState(scope, (current) => ({
-        ...current,
-        pendingCompletionCausalGuard: nextGuard,
-        trackedDispatchedTurn: null,
-      }));
+      updateLocalQueueRuntimeState(scope, (current) =>
+        isSameTrackedTurn(current.trackedDispatchedTurn, trackedTurn)
+          ? {
+              ...current,
+              pendingCompletionCausalGuard: nextGuard,
+              trackedDispatchedTurn: null,
+            }
+          : current,
+      );
     }
   }, [
     agentWorking,
