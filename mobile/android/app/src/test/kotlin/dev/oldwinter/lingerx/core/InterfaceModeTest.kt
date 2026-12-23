@@ -215,17 +215,14 @@ class InterfaceModeTest {
     }
 
     @Test
-    fun keepsCurrentToolReachableWithoutPinningWorkAfterLeaving() {
-        assertEquals(listOf(RootTab.ROOMS, RootTab.MORE), visibleDestinations(true, RootTab.ROOMS))
+    fun stableDestinationsAndLegacyLinksInBothModes() {
+        assertEquals(listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.MORE), rootDestinations)
+        assertEquals(listOf(RootTab.ROOMS, RootTab.LIVE, RootTab.WORK, RootTab.LIBRARY, RootTab.MORE),
+            (0..4).map { RootTab.fromIndex(it) })
         RootTab.entries.forEach { active ->
-            val simple = visibleDestinations(true, active)
-            assertTrue(active in simple && RootTab.ROOMS in simple && RootTab.MORE in simple)
-            val expert = visibleDestinations(false, active)
-            assertEquals(
-                if (active == RootTab.WORK) RootTab.entries.toList()
-                else listOf(RootTab.ROOMS, RootTab.LIVE, RootTab.LIBRARY, RootTab.MORE),
-                expert,
-            )
+            assertTrue(active.navigationTab in rootDestinations)
+            assertTrue(active.index in 0..4)
         }
+        assertEquals(AppRoute.Main(RootTab.FEED), LingerUiState().route)
     }
 }

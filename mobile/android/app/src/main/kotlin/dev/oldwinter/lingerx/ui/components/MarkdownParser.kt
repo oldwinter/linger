@@ -13,6 +13,7 @@ sealed interface MdBlock {
     data class ListBlock(val ordered: Boolean, val start: Int, val items: List<MdListItem>) : MdBlock
     data class Quote(val blocks: List<MdBlock>) : MdBlock
     data class Code(val language: String, val code: String) : MdBlock
+    data class Table(val rows: List<List<List<MdRun>>>) : MdBlock
     data object Rule : MdBlock
 }
 
@@ -100,14 +101,43 @@ object MarkdownParser {
                 continue
             }
 
+            val columns = tableWidth(lines, i)
+            if (columns > 0) {
+                val rows = mutableListOf(tableCells(line).map(::parseInline))
+                i += 2
+                while (i < lines.size && '|' in lines[i]) {
+                    val cells = tableCells(lines[i])
+                    if (cells.size != columns) break
+                    rows += cells.map(::parseInline)
+                    i++
+                }
+                blocks += MdBlock.Table(rows)
+                continue
+            }
             val para = mutableListOf<String>()
-            while (i < lines.size && lines[i].isNotBlank() && (para.isEmpty() || !startsBlock(lines[i]))) {
+            while (i < lines.size && lines[i].isNotBlank() && (para.isEmpty() || (!startsBlock(lines[i]) && tableWidth(lines, i) == 0))) {
                 para += lines[i].trim()
                 i++
             }
             blocks += MdBlock.Paragraph(parseInline(para.joinToString("\n")))
         }
         return blocks
+    }
+
+    private val tableDivider = Regex(":?-{3,}:?")
+    private val cellBoundary = Regex("(?<!\\\\)\\|")
+
+    private fun tableCells(line: String) = line.trim().removePrefix("|").removeSuffix("|")
+        .split(cellBoundary).map { it.trim().replace("\\|", "|") }
+
+    private fun tableWidth(lines: List<String>, start: Int): Int {
+        val header = lines[start]
+        if ('|' !in header || start + 1 >= lines.size) return 0
+        val divider = lines[start + 1]
+        if ('|' !in divider || "---" !in divider) return 0
+        val widths = tableCells(divider)
+        if (widths.size !in 2..32 || widths.any { !tableDivider.matches(it) }) return 0
+        return if (tableCells(header).size == widths.size) widths.size else 0
     }
 
     private data class ListMarker(val indent: Int, val ordered: Boolean, val number: Int, val contentOffset: Int, val content: String)

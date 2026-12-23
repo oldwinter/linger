@@ -117,6 +117,7 @@ private sealed interface MoreSheet {
  */
 @Composable
 fun MoreScreen(
+    onBackToFeed: (() -> Unit)? = null,
     core: CoreScopeDto,
     settings: SettingsScopeDto,
     library: LibraryScopeDto,
@@ -194,7 +195,7 @@ fun MoreScreen(
     }
 
     val modes = LocalModes.current
-    var page by rememberSaveable { mutableStateOf(if (selectedDetailSection == null) MorePage.HOME else MorePage.SETTINGS) }
+    var page by rememberSaveable { mutableStateOf(if (selectedDetailSection == null && onBackToFeed == null) MorePage.HOME else MorePage.SETTINGS) }
     var search by rememberSaveable { mutableStateOf("") }
     val query = search.trim()
     val home = rememberScrollState()
@@ -214,7 +215,7 @@ fun MoreScreen(
         else if (page == MorePage.CONNECTION && connectionFromSettings) {
             connectionFromSettings = false
             page = MorePage.SETTINGS
-        } else page = MorePage.HOME
+        } else if (onBackToFeed != null) onBackToFeed() else page = MorePage.HOME
     }
     BackHandler(enabled = page != MorePage.HOME && selectedDetailSection == null && sheet == null) { back() }
     val moreRouteBadge = remember(core, settings.routeDiagnostics, host) {
@@ -278,18 +279,14 @@ fun MoreScreen(
                                 TownHairline(startInset = 37.dp)
                             }
                             if (modes != null) {
-                                if (modes.session.simple) {
-                                    WorkspaceRow(R.drawable.ic_town_live, stringResource(R.string.mode_live),
-                                        { modes.tool(RootTab.LIVE) },
-                                        modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) })
-                                    TownHairline(startInset = 37.dp)
-                                }
+                                WorkspaceRow(R.drawable.ic_town_live, stringResource(R.string.mode_live),
+                                    { modes.tool(RootTab.LIVE) },
+                                    modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) })
+                                TownHairline(startInset = 37.dp)
                                 WorkspaceRow(R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) })
                                 TownHairline(startInset = 37.dp)
-                                if (modes.session.simple) {
-                                    WorkspaceRow(R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) })
-                                    TownHairline(startInset = 37.dp)
-                                }
+                                WorkspaceRow(R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) })
+                                TownHairline(startInset = 37.dp)
                             }
                             WorkspaceRow(R.drawable.ic_town_waveform, stringResource(R.string.companion_entry_quicktalk_title),
                                 onOpenQuickTalk, tint = colors.voiceAction)

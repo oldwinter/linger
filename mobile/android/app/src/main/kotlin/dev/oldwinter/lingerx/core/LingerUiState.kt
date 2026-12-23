@@ -5,7 +5,16 @@ enum class RootTab(val index: Int) {
     LIVE(1),
     WORK(2),
     LIBRARY(3),
-    MORE(4);
+    MORE(4),
+    // The native core keeps its stable 0..4 destinations for deep links.
+    FEED(0), BOTS(0), SESSIONS(0), ACTIVITY(0), PREFERENCES(4);
+
+    val navigationTab: RootTab get() = when (this) {
+        ROOMS -> SESSIONS
+        LIVE, WORK, LIBRARY -> MORE
+        PREFERENCES -> FEED
+        else -> this
+    }
 
     companion object {
         fun fromIndex(index: Int): RootTab = entries.firstOrNull { it.index == index } ?: ROOMS
@@ -14,7 +23,7 @@ enum class RootTab(val index: Int) {
 
 sealed interface AppRoute {
     data object Connect : AppRoute
-    data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
+    data class Main(val tab: RootTab = RootTab.FEED) : AppRoute
     data class RoomChat(
         val roomId: String,
         val parentRoomId: String? = null,
@@ -22,6 +31,7 @@ sealed interface AppRoute {
         val focusMessageId: String? = null,
         val sourceTab: RootTab? = null,
         val focusRequest: Long = 0,
+        val botId: String? = null,
     ) : AppRoute
     data class RoomInspector(val roomId: String) : AppRoute
     data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
@@ -40,7 +50,7 @@ sealed interface AppRoute {
     data class TerminalDetail(
         val address: String,
         val computerId: String = "",
-        val returnToLive: Boolean = false,
+        val returnTab: RootTab? = null,
     ) : AppRoute
     data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
@@ -68,7 +78,7 @@ data class TownToast(
 )
 
 data class LingerUiState(
-    val route: AppRoute = AppRoute.Main(RootTab.ROOMS),
+    val route: AppRoute = AppRoute.Main(RootTab.FEED),
     val nativeCoreActive: Boolean = false,
     val lastRev: Long = 0L,
     val core: CoreScopeDto = CoreScopeDto(),

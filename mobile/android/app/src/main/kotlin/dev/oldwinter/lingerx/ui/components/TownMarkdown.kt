@@ -185,6 +185,19 @@ private fun MarkdownBlock(block: MdBlock, style: TownMarkdownStyle, mentions: Li
                 modifier = Modifier.padding(start = 10.dp),
             )
         }
+        is MdBlock.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {
+            block.rows.forEachIndexed { row, cells ->
+                Row(Modifier.width(IntrinsicSize.Max)) {
+                    cells.forEach { runs ->
+                        Box(Modifier.width(145.dp).padding(horizontal = 8.dp, vertical = 7.dp)) {
+                            MarkdownText(runs, style, mentions,
+                                if (row == 0) style.body.copy(fontWeight = FontWeight.SemiBold) else style.body)
+                        }
+                    }
+                }
+                TownHairline(color = style.quoteBar, modifier = Modifier.width((145 * cells.size).dp))
+            }
+        }
         is MdBlock.Code -> MarkdownCodeBlock(block)
         MdBlock.Rule -> TownHairline(color = style.quoteBar, modifier = Modifier.padding(vertical = 4.dp))
     }

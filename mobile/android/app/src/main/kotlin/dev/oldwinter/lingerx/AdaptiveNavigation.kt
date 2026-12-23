@@ -8,7 +8,7 @@ internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): Ro
     is AppRoute.RoomChat, is AppRoute.RoomInspector, is AppRoute.LocalChat, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> RootTab.ROOMS
     is AppRoute.RunWatch -> if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
     is AppRoute.Terminals -> if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
-    is AppRoute.TerminalDetail -> if (route.returnToLive) RootTab.LIVE else if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
+    is AppRoute.TerminalDetail -> route.returnTab ?: if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
     is AppRoute.DocumentReader -> when (val ret = route.returnRoute) {
         is AppRoute.Main -> ret.tab
         is AppRoute.RoomInspector, is AppRoute.RoomChat -> RootTab.ROOMS

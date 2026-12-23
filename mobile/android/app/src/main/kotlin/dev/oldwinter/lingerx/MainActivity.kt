@@ -3,7 +3,6 @@ package dev.oldwinter.lingerx
 import dev.oldwinter.lingerx.ui.components.LocalReviewEdits
 import androidx.compose.runtime.key
 import dev.oldwinter.lingerx.ui.screens.ChatRoutineEditor
-import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.core.canStartRoutine
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
@@ -53,6 +52,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalDensity
+import dev.oldwinter.lingerx.ui.screens.LocalBotOperations
+import dev.oldwinter.lingerx.ui.screens.rememberBotOperations
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -81,6 +84,12 @@ import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.botWorkspace
+import dev.oldwinter.lingerx.core.identityKey
+import dev.oldwinter.lingerx.ui.screens.BotHome
+import dev.oldwinter.lingerx.ui.screens.BotChatHeader
+import dev.oldwinter.lingerx.ui.screens.LocalClosedTabs
+import dev.oldwinter.lingerx.ui.screens.LocalBotWorkspace
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.VoicePackInstallReceiver
 import dev.oldwinter.lingerx.core.WorkIdentityScopeKey
@@ -221,7 +230,7 @@ class MainActivity : FragmentActivity() {
             }
 
             val interceptBack = when (val currentRoute = state.route) {
-                is AppRoute.Main -> currentRoute.tab != RootTab.ROOMS
+                is AppRoute.Main -> currentRoute.tab != RootTab.FEED
                 is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
                 else -> true
             }
@@ -657,8 +666,17 @@ private fun LingerRootRouter(
     biometricAvailable: Boolean,
     onRequestCameraPermission: () -> Unit,
 ) {
-    val holder = rememberSaveableStateHolder()
+    val holder = androidx.compose.runtime.key(state.identityKey()) { rememberSaveableStateHolder() }
+    val operations = rememberBotOperations(state, viewModel)
+    val catalog by operations.state.collectAsState()
+    val workspace = remember(state.identityKey(), state.core, state.roomsScope, state.liveScope, state.libraryScope.agents,
+        state.libraryScope.actorAvatars, catalog.agents, catalog.agentAvailability, catalog.actorAvatars) {
+        state.botWorkspace(catalog)
+    }
     CompositionLocalProvider(
+        LocalBotOperations provides operations,
+        LocalClosedTabs provides remember(state.identityKey()) { androidx.compose.runtime.mutableStateMapOf<String, Set<String>>() },
+        LocalBotWorkspace provides workspace,
         LocalTabStates provides holder,
         LocalReviewEdits provides viewModel.reviewEdits.session(state),
     ) {
@@ -680,7 +698,7 @@ private fun WorkspaceRouter(
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
-    var lastMainTab by remember { mutableStateOf(RootTab.ROOMS) }
+    var lastMainTab by remember { mutableStateOf(RootTab.FEED) }
     val currentMainTab = (state.route as? AppRoute.Main)?.tab
     if (currentMainTab != null) {
         lastMainTab = currentMainTab
@@ -978,12 +996,15 @@ private fun WorkspaceRouter(
                         )
                     }
 
-                    TownBottomBar(
-                        activeTab = activeMainTab,
-                        unreadRooms = state.core.unreadRoomTotal,
-                        needsYouCount = state.pendingCount(),
-                        onSelect = { viewModel.selectTab(it) },
-                    )
+                    if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) {
+                        TownBottomBar(
+                            activeTab = activeMainTab,
+                            unreadRooms = LocalBotWorkspace.current.unread,
+                            needsYouCount = LocalBotWorkspace.current.needsYou,
+                            waitingBots = LocalBotWorkspace.current.waitingBots,
+                            onSelect = { viewModel.selectTab(it) },
+                        )
+                    }
                 }
             }
         }
@@ -1040,8 +1061,8 @@ private fun FoldableWorkspaceRouter(
     Row(modifier = Modifier.fillMaxSize()) {
         TownNavigationRail(
             activeTab = railTab,
-            unreadRooms = state.core.unreadRoomTotal,
-            needsYouCount = state.pendingCount(),
+            unreadRooms = LocalBotWorkspace.current.unread.toLong(),
+            needsYouCount = LocalBotWorkspace.current.needsYou,
             online = state.core.online,
             isDemo = state.core.demoMode,
             onSelect = { viewModel.selectTab(it) },
@@ -1332,6 +1353,9 @@ private fun RenderMainTabContent(
     biometricAvailable: Boolean,
 ) {
     when (tab) {
+        RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY ->
+            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") { BotHome(tab, state, viewModel) }
+        RootTab.PREFERENCES -> RenderMoreDestination(state, viewModel, biometricAvailable, null, true)
         RootTab.ROOMS -> RenderRoomsDestination(state = state, viewModel = viewModel, selectedRoomId = null)
         RootTab.LIVE -> RenderLiveDestination(state = state, viewModel = viewModel)
         RootTab.WORK -> RenderWorkDestination(state = state, viewModel = viewModel)
@@ -1395,6 +1419,7 @@ private fun RenderRoomChatDestination(
         }
         RoomChatScreen(
             detail = detail,
+            header = { options -> BotChatHeader(state, viewModel, detail, showBackButton, options) },
             onDraftRoutine = if (room != null && state.nativeCoreActive) {
                 { routineSource = it }
             } else null,
@@ -1534,7 +1559,7 @@ private fun RenderLiveDestination(
             onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
             onOpenTerminals = { viewModel.openTerminals(RootTab.LIVE) },
             onOpenTerminalDetail = { addr, compId ->
-                viewModel.openTerminalDetail(address = addr, computerId = compId, returnToLive = true)
+                viewModel.openTerminalDetail(address = addr, computerId = compId, returnTab = RootTab.LIVE)
             },
             onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
             roomNames = state.roomsScope.rooms.associate { it.id to it.name },
@@ -1617,11 +1642,13 @@ private fun RenderMoreDestination(
     viewModel: LingerAppViewModel,
     biometricAvailable: Boolean,
     selectedDetailSection: SettingsDetailSection?,
+    preferences: Boolean = false,
 ) {
-    LocalTabStates.current.SaveableStateProvider("more") {
+    LocalTabStates.current.SaveableStateProvider(if (preferences) "preferences" else "more") {
         val settingsUi by viewModel.settings.ui.collectAsState()
         val voicePackState by viewModel.voicePack.state.collectAsState()
         MoreScreen(
+            onBackToFeed = if (preferences) ({ viewModel.selectTab(RootTab.FEED) }) else null,
             core = state.core, library = state.libraryScope, settings = state.settingsScope, settingsUi = settingsUi,
             controller = viewModel.settings, nativeCoreActive = state.nativeCoreActive,
             biometricAvailable = biometricAvailable,
@@ -1752,7 +1779,7 @@ private fun RenderTerminalsDestination(
         controller = viewModel.terminals,
         onBack = { viewModel.navigateBack() },
         onOpenDetail = { address, computerId ->
-            viewModel.openTerminalDetail(address = address, computerId = computerId, returnToLive = false)
+            viewModel.openTerminalDetail(address = address, computerId = computerId)
         },
         onOpenConnect = { viewModel.openConnect() },
         selectedAddress = selectedAddress,

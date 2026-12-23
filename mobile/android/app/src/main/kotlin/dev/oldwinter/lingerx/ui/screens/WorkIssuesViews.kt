@@ -687,7 +687,7 @@ private fun WorkCreateIssueSheet(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun WorkIssueDetailSheet(
+internal fun WorkIssueDetailSheet(
     onSource: (MessageSource) -> Unit,
     detail: WorkItemDetailDto,
     loading: Boolean,

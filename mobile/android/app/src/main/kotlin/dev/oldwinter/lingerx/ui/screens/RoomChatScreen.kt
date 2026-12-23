@@ -123,6 +123,7 @@ import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.StatusAction
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
+import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -243,6 +244,7 @@ fun RoomChatScreen(
     onOpenQuickTalk: (() -> Unit)? = null,
     topBanner: (@Composable () -> Unit)? = null,
     desktopModelUnavailableOverride: Boolean? = null,
+    header: (@Composable (options: () -> Unit) -> Unit)? = null,
 ) {
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
@@ -432,17 +434,6 @@ fun RoomChatScreen(
         },
     )
 
-    val memberCount = remember(room) {
-        when {
-            room == null -> 1
-            room.memberPreview.isNotEmpty() -> room.memberPreview.size
-            room.directPeer != null -> 2
-            else -> 1
-        }
-    }
-    val memberLabel = if (memberCount == 1) stringResource(R.string.graphite_member_one)
-        else stringResource(R.string.chat_members_count, memberCount)
-
     fun copyMessageText(message: MessageDto) {
         val text = message.rawMessage.ifBlank { message.segments.orEmpty().joinToString("") { it.content } }
         if (text.isBlank()) return
@@ -504,85 +495,18 @@ fun RoomChatScreen(
 
     val chatHeaderAndStream: @Composable (Modifier) -> Unit = { containerMod ->
         Column(modifier = containerMod.fillMaxWidth()) {
-            // Flush Desktop-style header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(
-                        start = if (showBackButton) 4.dp else 14.dp,
-                        end = 6.dp,
-                        top = 4.dp,
-                        bottom = 6.dp,
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (showBackButton) {
-                    TownCompactIconButton(
-                        iconRes = R.drawable.ic_town_back,
-                        contentDescription = stringResource(R.string.chat_back_a11y),
-                        onClick = {
-                            haptics?.tick()
-                            onBack()
-                        },
-                    )
+            if (header != null) {
+                header { showOptionsSheet = true }
+            } else {
+                Row(Modifier.statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
+                    if (showBackButton) BotButton(R.drawable.ic_town_back, R.string.chat_back_a11y, action = onBack)
+                    BotText(room?.title().orEmpty(), Modifier.weight(1f), 17)
+                    BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y) { showOptionsSheet = true }
                 }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = TownTheme.spacing.touchTarget)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button) {
-                            haptics?.tick()
-                            onOpenInspector()
-                        }
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (room != null) {
-                        TownRoomAvatar(
-                            room = room,
-                            actorAvatars = detail.actorAvatars,
-                            size = 38.dp,
-                            cutoutColor = colors.canvasChat,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isThreadView && room == null) {
-                                stringResource(R.string.chat_actions_thread_title)
-                            } else {
-                                room?.name ?: detail.roomId
-                            },
-                            style = TownTheme.typography.subScreenTitle,
-                            color = colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (simple) {
-                                room?.directPeer?.displayName?.takeIf { it != room.name }
-                                    ?: room?.memberPreview?.singleOrNull { it.kind == "agent" }?.displayName
-                                    ?: memberLabel
-                            } else memberLabel,
-                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_more_horiz,
-                    contentDescription = stringResource(R.string.chat_more_a11y),
-                    onClick = {
-                        haptics?.tick()
-                        showOptionsSheet = true
-                    },
-                )
             }
-            TownHairline(color = colors.borderHairline)
-            ChatStatus(contextTelemetryItems) { showContextSheet = true }
+            TownHairline(color = colors.dividerInset)
+            if (!simple) ChatStatus(contextTelemetryItems) { showContextSheet = true }
+            BotRunSummary(detail.runStatuses, onOpenRunWatch)
             topBanner?.invoke()
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
@@ -634,6 +558,19 @@ fun RoomChatScreen(
                                             .background(colors.attentionSurface, TownTheme.shapes.control)
                                             .padding(horizontal = 12.dp, vertical = 6.dp),
                                         style = TownTheme.typography.meta, color = colors.inkSecondary)
+                                }
+                                msg.replyToMessageId?.let { reply ->
+                                    val target = detail.messages.indexOfFirst { it.id == reply && it.roomId == msg.roomId }
+                                    if (target >= 0) {
+                                        val original = detail.messages[target]
+                                        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                            .background(colors.muted, TownTheme.shapes.control)
+                                            .clickable { coroutineScope.launch { listState.scrollToItem(target) } }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                            BotText(original.author.displayName, size = 13, color = colors.info)
+                                            BotText(original.rawMessage, size = 14, color = colors.inkMuted, lines = 2)
+                                        }
+                                    }
                                 }
                                 val prev = detail.messages.getOrNull(index - 1)
                                 val next = detail.messages.getOrNull(index + 1)
@@ -919,8 +856,8 @@ fun RoomChatScreen(
                         StatusAction(stringResource(R.string.mode_context_warn)) { showContextSheet = true }
                     }
                 }
-                // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
                 DesktopMinimalComposer(
+                    onStop = rememberRunStop(detail, nativeCoreActive) { onShowToast(it, null, null) },
                     draft = draft,
                     canSend = canSendNow,
                     returnKeySends = returnKeySends,
@@ -1698,14 +1635,15 @@ private fun PeerMessageRow(
     onOpenHtmlPreview: (HtmlPreviewTarget) -> Unit,
 ) {
     val colors = TownTheme.colors
+    val assistant = message.author.kind == "agent"
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (groupedWithPrevious) {
+        if (!assistant && groupedWithPrevious) {
             Spacer(Modifier.width(32.dp))
-        } else {
+        } else if (!assistant) {
             TownActorAvatar(
                 actor = message.author,
                 actorAvatars = actorAvatars,
@@ -1723,7 +1661,11 @@ private fun PeerMessageRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (assistant) TownAgentAvatar(actorAvatars[message.author.id], message.author.id, null, 23.dp, 12.dp)
                     Text(
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         text = message.author.displayName,
                         style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
                         color = colors.inkSecondary,
@@ -1741,12 +1683,10 @@ private fun PeerMessageRow(
                 }
             }
 
-            // Borderless warm stone peer bubble (uniform 12dp radius) with long-press message actions
             Box(
                 modifier = Modifier
-                    .widthIn(max = bubbleMaxWidth)
-                    .clip(TownTheme.shapes.bubble)
-                    .background(colors.bubblePeer)
+                    .then(if (assistant) Modifier.fillMaxWidth() else Modifier.widthIn(max = bubbleMaxWidth)
+                        .clip(TownTheme.shapes.bubble).background(colors.bubblePeer))
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1754,7 +1694,7 @@ private fun PeerMessageRow(
                         onLongClickLabel = longPressHint,
                         onLongClick = onLongPress,
                     )
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = if (assistant) 0.dp else 12.dp, vertical = 6.dp),
             ) {
                 MessageBody(
                     message = message,
