@@ -313,6 +313,70 @@ describe("VaultRecoveryPage", () => {
     expect(within(headerActions).getAllByRole("button")).toHaveLength(5);
   });
 
+  it("lays out mirror policy fields and Save Policy as independent items at card breakpoints", async () => {
+    renderPage({ isExpertOverride: true });
+    const save = await screen.findByRole("button", { name: "Save Policy" });
+    const form = save.closest("form")!;
+    expect(form.parentElement).toHaveClass("@container");
+    expect(form).toHaveClass(
+      "grid",
+      "grid-cols-1",
+      "@sm:grid-cols-2",
+      "@xl:grid-cols-3",
+      "@4xl:grid-cols-[max-content_repeat(4,minmax(0,1fr))_auto]",
+    );
+    const fields = within(form).getAllByRole("spinbutton");
+    const sync = within(form).getByRole("checkbox", {
+      name: "Auto-sync mirror on changes",
+    });
+    expect(sync).toBeChecked();
+    expect([...form.children]).toEqual([
+      ...[sync, ...fields].map((field) => field.closest("label")),
+      save,
+    ]);
+    expect(save).toHaveAttribute("type", "submit");
+    expect(save).toBeEnabled();
+    expect(save.tabIndex).toBe(0);
+    save.focus();
+    expect(save).toHaveFocus();
+  });
+
+  it("validates mirror policy units and saves the edited limits once in bytes", async () => {
+    const { client } = renderPage({ isExpertOverride: true });
+    const save = await screen.findByRole("button", { name: "Save Policy" });
+    for (const [name, initial, min, max, edited] of [
+      ["Coalesce debounce (ms)", 1500, 250, 15000, 750],
+      ["Keep snapshots (days)", 30, 7, 365, 45],
+      ["Max snapshots", 200, 20, 2000, 300],
+      ["Storage cap (MiB)", 100, 10, 1024, 128],
+    ] as const) {
+      const field = screen.getByRole("spinbutton", { name });
+      expect(field).toHaveValue(initial);
+      for (const value of [min - 1, max + 1]) {
+        fireEvent.change(field, { target: { value } });
+        expect(field).toBeInvalid();
+        fireEvent.click(save);
+      }
+      for (const value of [min, max, edited]) {
+        fireEvent.change(field, { target: { value } });
+        expect(field).toBeValid();
+      }
+    }
+    expect(client.updateSettings).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "Auto-sync mirror on changes" }),
+    );
+    fireEvent.click(save);
+    await screen.findByText("Mirror and Time Machine policy updated.");
+    expect(client.updateSettings).toHaveBeenCalledExactlyOnceWith("ten_demo", {
+      auto_sync: false,
+      debounce_ms: 750,
+      retention_days: 45,
+      max_snapshots: 300,
+      max_total_bytes: 128 * 1024 * 1024,
+    });
+  });
+
   it("shows Web-only ZIP download fallback when desktop bridge is absent", async () => {
     const client = makeFakeClient({
       is_local_installation: false,
