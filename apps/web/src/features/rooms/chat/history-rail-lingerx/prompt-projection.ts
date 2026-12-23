@@ -67,6 +67,7 @@ interface CachedBasePrompt {
   readonly kind: PromptEntryKind;
   readonly language: string;
   readonly presentation: TeamHubMessagePresentation | undefined;
+  readonly presentationSig: string;
   readonly preview: string;
   readonly rawMessage: string;
   readonly searchText: string;
@@ -80,16 +81,18 @@ interface CachedMessageDocIds {
   readonly attachmentRefs: readonly unknown[];
   readonly attachments: TeamHubMessage["attachments"];
   readonly docIds: readonly string[];
+  readonly presentation: TeamHubMessagePresentation | undefined;
+  readonly presentationAttachments:
+    | TeamHubMessagePresentation["attachments"]
+    | undefined;
+  readonly presentationSig: string;
   readonly segmentRefs: readonly unknown[];
   readonly segments: TeamHubMessage["segments"];
   readonly sig: string;
 }
 
 const promptEntryCache = new WeakMap<TeamHubMessage, CachedBasePrompt>();
-const messageStaticDocIdsCache = new WeakMap<
-  TeamHubMessage,
-  CachedMessageDocIds
->();
+const messageDocIdsCache = new WeakMap<TeamHubMessage, CachedMessageDocIds>();
 const EMPTY_DOC_IDS: readonly string[] = [];
 const EMPTY_REFS: readonly unknown[] = [];
 let promptMutationEpoch = 0;
@@ -100,7 +103,22 @@ function messageAttachmentsSignature(message: TeamHubMessage): string {
   let sig = "";
   for (let i = 0; i < atts.length; i += 1) {
     const att = atts[i];
-    sig += `${att?.id ?? ""}:${att?.document_id ?? ""}:${att?.filename ?? ""}:${att?.media_type ?? ""}|`;
+    const filename = typeof att?.filename === "string" ? att.filename : "";
+    sig += `${att?.id ?? ""}:${att?.document_id ?? ""}:${att?.document_version_id ?? ""}:${att?.media_type ?? ""}:${filename.length}:${filename}|`;
+  }
+  return sig;
+}
+
+function presentationAttachmentsSignature(
+  presentation: TeamHubMessagePresentation | undefined,
+): string {
+  const atts = presentation?.attachments;
+  if (!Array.isArray(atts) || atts.length === 0) return "";
+  let sig = "";
+  for (let i = 0; i < atts.length; i += 1) {
+    const att = atts[i];
+    const filename = typeof att?.filename === "string" ? att.filename : "";
+    sig += `${att?.id ?? ""}:${att?.document?.id ?? ""}:${att?.mediaType ?? ""}:${filename.length}:${filename}|`;
   }
   return sig;
 }
@@ -112,11 +130,19 @@ function messageSegmentsSignature(message: TeamHubMessage): string {
   for (let i = 0; i < segs.length; i += 1) {
     const seg = segs[i];
     if (!seg) continue;
-    const textPart =
-      seg.type === "text" && typeof seg.content === "string" ? seg.content : "";
+    const content = typeof seg.content === "string" ? seg.content : "";
+    const presentation =
+      "presentation" in seg && typeof seg.presentation === "string"
+        ? seg.presentation
+        : "";
     const docId =
       "document_id" in seg && typeof seg.document_id === "string"
         ? seg.document_id
+        : "";
+    const docVerId =
+      "document_version_id" in seg &&
+      typeof seg.document_version_id === "string"
+        ? seg.document_version_id
         : "";
     const fileName =
       "filename" in seg && typeof seg.filename === "string" ? seg.filename : "";
@@ -124,7 +150,7 @@ function messageSegmentsSignature(message: TeamHubMessage): string {
       "media_type" in seg && typeof seg.media_type === "string"
         ? seg.media_type
         : "";
-    sig += `${seg.type}:${docId}:${fileName}:${mediaType}:${textPart.length}:${textPart}|`;
+    sig += `${seg.type}:${presentation}:${docId}:${docVerId}:${fileName.length}:${fileName}:${mediaType}:${content.length}:${content}|`;
   }
   return sig;
 }
@@ -143,11 +169,12 @@ function refsEqual(
 
 function hasSameObjectPromptMutation(
   message: TeamHubMessage | null | undefined,
+  presentations?: Readonly<Record<string, TeamHubMessagePresentation>>,
 ): boolean {
   if (!message) return false;
   const cached = promptEntryCache.get(message);
   if (!cached) return false;
-  return (
+  if (
     cached.rawMessage !== message.raw_message ||
     cached.createdAt !== message.created_at ||
     cached.attachments !== message.attachments ||
@@ -156,19 +183,32 @@ function hasSameObjectPromptMutation(
     !refsEqual(cached.segmentRefs, message.segments) ||
     cached.attachmentSig !== messageAttachmentsSignature(message) ||
     cached.segmentSig !== messageSegmentsSignature(message)
-  );
+  ) {
+    return true;
+  }
+  if (presentations !== undefined) {
+    const presentation = presentations[message.id];
+    if (
+      cached.presentation !== presentation ||
+      cached.presentationSig !== presentationAttachmentsSignature(presentation)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Checks whether any WeakMap-cached human prompt in `messages` had text,
- * timestamp, attachment, or segment fields replaced/mutated in place on the
- * same object reference.
+ * timestamp, attachment, presentation-attachment, or segment fields
+ * replaced/mutated in place on the same object reference.
  */
 export function hasAnySameObjectPromptMutation(
   messages: readonly TeamHubMessage[],
+  presentations?: Readonly<Record<string, TeamHubMessagePresentation>>,
 ): boolean {
   for (let i = 0; i < messages.length; i += 1) {
-    if (hasSameObjectPromptMutation(messages[i])) {
+    if (hasSameObjectPromptMutation(messages[i], presentations)) {
       return true;
     }
   }
@@ -184,8 +224,9 @@ export function hasAnySameObjectPromptMutation(
  */
 export function getPromptProjectionVersion(
   messages: readonly TeamHubMessage[],
+  presentations?: Readonly<Record<string, TeamHubMessagePresentation>>,
 ): number {
-  return hasAnySameObjectPromptMutation(messages)
+  return hasAnySameObjectPromptMutation(messages, presentations)
     ? promptMutationEpoch + 1
     : promptMutationEpoch;
 }
@@ -424,41 +465,45 @@ function getCachedMessageDocIds(
   presentation: TeamHubMessagePresentation | undefined,
   verifyInPlaceMutation = true,
 ): readonly string[] {
-  if (!presentation?.attachments?.length) {
-    const cached = messageStaticDocIdsCache.get(message);
-    if (cached !== undefined) {
-      if (!verifyInPlaceMutation) {
-        return cached.docIds;
-      }
-      const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
-      if (
-        cached.attachments === message.attachments &&
-        cached.segments === message.segments &&
-        cached.sig === sig &&
-        refsEqual(cached.attachmentRefs, message.attachments) &&
-        refsEqual(cached.segmentRefs, message.segments)
-      ) {
-        return cached.docIds;
-      }
+  const cached = messageDocIdsCache.get(message);
+  if (cached !== undefined && cached.presentation === presentation) {
+    if (!verifyInPlaceMutation) {
+      return cached.docIds;
     }
     const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
-    const ids = collectReferencedDocumentIds(message, undefined);
-    const docIds = ids.length === 0 ? EMPTY_DOC_IDS : ids;
-    messageStaticDocIdsCache.set(message, {
-      attachmentRefs: Array.isArray(message.attachments)
-        ? [...message.attachments]
-        : EMPTY_REFS,
-      attachments: message.attachments,
-      docIds,
-      segmentRefs: Array.isArray(message.segments)
-        ? [...message.segments]
-        : EMPTY_REFS,
-      segments: message.segments,
-      sig,
-    });
-    return docIds;
+    const presentationSig = presentationAttachmentsSignature(presentation);
+    if (
+      cached.presentationAttachments === presentation?.attachments &&
+      cached.presentationSig === presentationSig &&
+      cached.attachments === message.attachments &&
+      cached.segments === message.segments &&
+      cached.sig === sig &&
+      refsEqual(cached.attachmentRefs, message.attachments) &&
+      refsEqual(cached.segmentRefs, message.segments)
+    ) {
+      return cached.docIds;
+    }
   }
-  return collectReferencedDocumentIds(message, presentation);
+  const sig = `${messageAttachmentsSignature(message)}#${messageSegmentsSignature(message)}`;
+  const presentationSig = presentationAttachmentsSignature(presentation);
+  const ids = collectReferencedDocumentIds(message, presentation);
+  const docIds = ids.length === 0 ? EMPTY_DOC_IDS : ids;
+  messageDocIdsCache.set(message, {
+    attachmentRefs: Array.isArray(message.attachments)
+      ? [...message.attachments]
+      : EMPTY_REFS,
+    attachments: message.attachments,
+    docIds,
+    presentation,
+    presentationAttachments: presentation?.attachments,
+    presentationSig,
+    segmentRefs: Array.isArray(message.segments)
+      ? [...message.segments]
+      : EMPTY_REFS,
+    segments: message.segments,
+    sig,
+  });
+  return docIds;
 }
 
 function docMetadataSignature(
@@ -630,6 +675,7 @@ export function extractPromptEntry(
   options: ExtractPromptEntriesOptions,
 ): PromptHistoryEntry {
   const presentation = options.presentations?.[message.id];
+  const presentationSig = presentationAttachmentsSignature(presentation);
   const language = options.language ?? "";
   const docIds = collectReferencedDocumentIds(message, presentation);
   const docMetaSig = docMetadataSignature(docIds, options.documentMetadata);
@@ -642,6 +688,7 @@ export function extractPromptEntry(
     cached.t === options.t &&
     cached.language === language &&
     cached.presentation === presentation &&
+    cached.presentationSig === presentationSig &&
     cached.docMetaSig === docMetaSig &&
     cached.attachmentSig === attachmentSig &&
     cached.segmentSig === segmentSig &&
@@ -729,6 +776,7 @@ export function extractPromptEntry(
     kind,
     language,
     presentation,
+    presentationSig,
     preview,
     rawMessage: message.raw_message,
     searchText,
@@ -738,16 +786,17 @@ export function extractPromptEntry(
     t,
   });
 
-  // Prime static doc-id cache alongside prompt cache so subsequent assistant
-  // streaming ticks with unrelated documentMetadata changes incur zero human
-  // attachment/segment reads.
-  const staticDocIds = presentation?.attachments?.length
-    ? collectReferencedDocumentIds(message, undefined)
-    : docIds;
-  messageStaticDocIdsCache.set(message, {
+  // Prime combined (message, presentation) doc-id cache alongside prompt cache
+  // so subsequent assistant streaming ticks with unrelated documentMetadata
+  // changes incur zero human attachment/segment reads even when a human prompt
+  // has presented attachments.
+  messageDocIdsCache.set(message, {
     attachmentRefs,
     attachments: message.attachments,
-    docIds: staticDocIds.length === 0 ? EMPTY_DOC_IDS : staticDocIds,
+    docIds: docIds.length === 0 ? EMPTY_DOC_IDS : docIds,
+    presentation,
+    presentationAttachments: presentation?.attachments,
+    presentationSig,
     segmentRefs,
     segments: message.segments,
     sig: `${attachmentSig}#${segmentSig}`,
@@ -825,7 +874,7 @@ export function arePromptInputsEquivalent(
       prev.documentMetadata === next.documentMetadata;
     if (assistantPresentationOnly) {
       isAssistantOnlyStreamTick = true;
-    } else if (hasAnySameObjectPromptMutation(nextMsgs)) {
+    } else if (hasAnySameObjectPromptMutation(nextMsgs, next.presentations)) {
       return false;
     }
   } else {
@@ -848,7 +897,7 @@ export function arePromptInputsEquivalent(
             a.raw_message !== b.raw_message ||
             a.segments !== b.segments ||
             a.attachments !== b.attachments ||
-            hasSameObjectPromptMutation(b)
+            hasSameObjectPromptMutation(b, next.presentations)
           ) {
             return false;
           }
@@ -856,7 +905,7 @@ export function arePromptInputsEquivalent(
       }
       if (changedSlots > 0) {
         isAssistantOnlyStreamTick = true;
-      } else if (hasAnySameObjectPromptMutation(nextMsgs)) {
+      } else if (hasAnySameObjectPromptMutation(nextMsgs, next.presentations)) {
         return false;
       }
     } else if (
@@ -899,7 +948,7 @@ export function arePromptInputsEquivalent(
               a.raw_message !== b.raw_message ||
               a.segments !== b.segments ||
               a.attachments !== b.attachments)) ||
-          hasSameObjectPromptMutation(b)
+          hasSameObjectPromptMutation(b, next.presentations)
         ) {
           return false;
         }

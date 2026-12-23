@@ -4425,3 +4425,413 @@ describe("Round 5 regression coverage (2 P1 + 4 P2 exact scenarios)", () => {
     );
   });
 });
+
+describe("Round 6 regression coverage (3 final P2 prompt-projection scenarios)", () => {
+  it("P2 #1: invalidates closed document content changes and inline -> card transitions (draft.pdf -> final.pdf) on popover reopen", async () => {
+    installViewportMatchMedia(1280);
+    const docContentMsg = makeMessage({
+      id: "user-doc-content",
+      raw_message: "",
+      segments: [
+        {
+          content: "draft.pdf",
+          document_id: "doc-r6-content",
+          presentation: "card",
+          type: "document",
+        },
+      ],
+    });
+    const inlineToCardMsg = makeMessage({
+      id: "user-doc-mode",
+      raw_message: "",
+      segments: [
+        {
+          content: "draft.pdf",
+          document_id: "doc-r6-mode",
+          presentation: "inline",
+          type: "document",
+        },
+      ],
+    });
+    const thirdMsg = makeMessage({
+      id: "user-doc-3",
+      raw_message: "Third prompt for rail threshold",
+    });
+    const messages: TeamHubMessage[] = [
+      docContentMsg,
+      inlineToCardMsg,
+      thirdMsg,
+    ];
+    const documentMetadata = {
+      "doc-r6-mode": {
+        title: "final.pdf",
+        version: {
+          filename: "final.pdf",
+          media_type: "application/pdf",
+        },
+      },
+    };
+    const timeline = createTimelineElement(messages);
+
+    render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        documentMetadata={documentMetadata as never}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-r6-p2-1"
+        timelineElement={timeline}
+      />,
+    );
+
+    // Open -> verify both entries initially show draft.pdf
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    const initialPopover = await screen.findByTestId(
+      "chat-history-rail-popover",
+    );
+    expect(
+      initialPopover.querySelector('[data-prompt-id="user-doc-content"]'),
+    ).toHaveTextContent("draft.pdf");
+    expect(
+      initialPopover.querySelector('[data-prompt-id="user-doc-mode"]'),
+    ).toHaveTextContent("draft.pdf");
+
+    // Close popover
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    expect(screen.queryByTestId("chat-history-rail-popover")).toBeNull();
+
+    // Mutate BOTH while closed (no parent rerender):
+    // 1) document segment content draft.pdf -> final.pdf
+    // 2) document segment presentation inline -> card (resolving metadata final.pdf)
+    (docContentMsg.segments[0] as { content: string }).content = "final.pdf";
+    (inlineToCardMsg.segments[0] as { presentation: string }).presentation =
+      "card";
+
+    // Reopen -> both rows MUST immediately show final.pdf!
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    const reopenedPopover = await screen.findByTestId(
+      "chat-history-rail-popover",
+    );
+    expect(
+      reopenedPopover.querySelector('[data-prompt-id="user-doc-content"]'),
+    ).toHaveTextContent("final.pdf");
+    expect(
+      reopenedPopover.querySelector('[data-prompt-id="user-doc-mode"]'),
+    ).toHaveTextContent("final.pdf");
+  });
+
+  it("P2 #2: caches combined (message, presentation) docIds so 220 rows with a presented human attachment incur 0 human reads across 25 assistant streaming + unrelated documentMetadata updates", () => {
+    installViewportMatchMedia(1280);
+    const baseMessages = makeConversationTurns(110); // 220 rows
+    const firstHumanId = baseMessages[0]!.id;
+
+    let humanAuthorReads = 0;
+    let humanCreatedAtReads = 0;
+    let humanRawMessageReads = 0;
+    let humanAttachmentsReads = 0;
+    let humanSegmentsReads = 0;
+
+    const instrumentedMessages: TeamHubMessage[] = baseMessages.map((msg) => {
+      if (msg.author.kind !== "human") return msg;
+      const { attachments, author, created_at, raw_message, segments } = msg;
+      const copy: TeamHubMessage = { ...msg };
+      Object.defineProperty(copy, "author", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanAuthorReads += 1;
+          return author;
+        },
+      });
+      Object.defineProperty(copy, "created_at", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanCreatedAtReads += 1;
+          return created_at;
+        },
+      });
+      Object.defineProperty(copy, "raw_message", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanRawMessageReads += 1;
+          return raw_message;
+        },
+      });
+      Object.defineProperty(copy, "attachments", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanAttachmentsReads += 1;
+          return attachments;
+        },
+      });
+      Object.defineProperty(copy, "segments", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          humanSegmentsReads += 1;
+          return segments;
+        },
+      });
+      return copy;
+    });
+
+    const presentedHumanAttachment = {
+      attachments: [
+        {
+          document: { id: "doc-human-presented" },
+          filename: "roadmap.pdf",
+          id: "pres-att-1",
+          mediaType: "application/pdf",
+        },
+      ],
+      body: "",
+      messageId: firstHumanId,
+    } as unknown as TeamHubMessagePresentation;
+
+    const timeline = createTimelineElement(instrumentedMessages);
+    const onJump = vi.fn(() => makeJumpResult());
+    const onReturn = vi.fn();
+
+    let presentations: Record<string, TeamHubMessagePresentation> = {
+      [firstHumanId]: presentedHumanAttachment,
+    };
+
+    const { rerender } = render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        documentMetadata={{}}
+        messages={instrumentedMessages}
+        onJumpToMessage={onJump}
+        onReturnToPosition={onReturn}
+        presentations={presentations}
+        roomId="room-r6-p2-2"
+        timelineElement={timeline}
+      />,
+    );
+
+    expect(
+      screen.getByTestId("chat-history-rail").querySelectorAll("button"),
+    ).toHaveLength(MAX_VISIBLE_RAIL_TICKS);
+
+    // Reset all human property counters after initial mount
+    humanAuthorReads = 0;
+    humanCreatedAtReads = 0;
+    humanRawMessageReads = 0;
+    humanAttachmentsReads = 0;
+    humanSegmentsReads = 0;
+
+    let current = instrumentedMessages;
+    for (let chunk = 1; chunk <= 25; chunk += 1) {
+      const last = current.at(-1)!;
+      current = [
+        ...current.slice(0, -1),
+        {
+          ...last,
+          raw_message: `${last.raw_message} stream-${chunk}`,
+          segments: [
+            { content: `${last.raw_message} stream-${chunk}`, type: "text" },
+          ],
+        },
+      ];
+      presentations = {
+        ...presentations,
+        [last.id]: {
+          attachments: [],
+          body: `${last.raw_message} stream-${chunk}`,
+          messageId: last.id,
+        } as unknown as TeamHubMessagePresentation,
+      };
+      rerender(
+        <ChatHistoryRail
+          awayFromLatest={false}
+          documentMetadata={{
+            [`unrelated-stream-doc-${chunk}`]: {
+              title: `Stream Doc ${chunk}`,
+            } as never,
+          }}
+          messages={current}
+          onJumpToMessage={onJump}
+          onReturnToPosition={onReturn}
+          presentations={presentations}
+          roomId="room-r6-p2-2"
+          timelineElement={timeline}
+        />,
+      );
+    }
+
+    expect(humanAuthorReads).toBe(0);
+    expect(humanCreatedAtReads).toBe(0);
+    expect(humanRawMessageReads).toBe(0);
+    expect(humanAttachmentsReads).toBe(0);
+    expect(humanSegmentsReads).toBe(0);
+  });
+
+  it("P2 #3: refreshes open preview on same-array human filename/text edit with stable callbacks AFTER skipped assistant-tail AND skipped presentation updates", async () => {
+    installViewportMatchMedia(1280);
+    const humanAttachmentMsg = makeMessage({
+      attachments: [
+        {
+          available: true,
+          document_id: "doc-r6-edit",
+          document_version_id: "ver-r6-edit",
+          filename: "draft-v1.pdf",
+          id: "att-r6-1",
+          media_type: "application/pdf",
+          sha256: "sha-v1",
+          size_bytes: 120,
+        },
+      ],
+      id: "user-1",
+      raw_message: "",
+      segments: [],
+    });
+    const humanTextMsg = makeMessage({
+      id: "user-2",
+      raw_message: "Original prompt text v1",
+      segments: [{ content: "Original prompt text v1", type: "text" }],
+    });
+    const thirdHumanMsg = makeMessage({
+      id: "user-3",
+      raw_message: "Third prompt for rail threshold",
+    });
+    const assistantTailMsg = makeMessage({
+      authorKind: "agent",
+      id: "agent-tail",
+      raw_message: "Initial assistant reply",
+    });
+
+    const initialMessages: TeamHubMessage[] = [
+      humanAttachmentMsg,
+      humanTextMsg,
+      thirdHumanMsg,
+      assistantTailMsg,
+    ];
+    const timeline = createTimelineElement(initialMessages);
+    // Stable callbacks across ALL rerenders
+    const stableJump = () => makeJumpResult();
+    const stableReturn = () => undefined;
+    const initialPresentations: Record<string, TeamHubMessagePresentation> = {};
+
+    const { rerender } = render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={initialMessages}
+        onJumpToMessage={stableJump}
+        onReturnToPosition={stableReturn}
+        presentations={initialPresentations}
+        roomId="room-r6-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+
+    // Open popover
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    const popover = await screen.findByTestId("chat-history-rail-popover");
+    expect(popover).toHaveTextContent("draft-v1.pdf");
+    expect(popover).toHaveTextContent("Original prompt text v1");
+
+    // 1. Skipped assistant-tail update (triggers React.memo bailout!)
+    const afterAssistantMessages: TeamHubMessage[] = [
+      humanAttachmentMsg,
+      humanTextMsg,
+      thirdHumanMsg,
+      {
+        ...assistantTailMsg,
+        raw_message: "Streamed assistant reply chunk 1",
+      },
+    ];
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={afterAssistantMessages}
+        onJumpToMessage={stableJump}
+        onReturnToPosition={stableReturn}
+        presentations={initialPresentations}
+        roomId="room-r6-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+
+    // Separate same-array human filename edit with STABLE callbacks -> MUST update immediately!
+    humanAttachmentMsg.attachments[0]!.filename = "edited-after-tail.pdf";
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={afterAssistantMessages}
+        onJumpToMessage={stableJump}
+        onReturnToPosition={stableReturn}
+        presentations={initialPresentations}
+        roomId="room-r6-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+    expect(screen.getByTestId("chat-history-rail-popover")).toHaveTextContent(
+      "edited-after-tail.pdf",
+    );
+
+    // 2. Skipped assistant-only presentation update (triggers React.memo bailout!)
+    const afterAssistantPres: Record<string, TeamHubMessagePresentation> = {
+      "agent-tail": {
+        attachments: [],
+        body: "Streamed assistant presentation v2",
+        messageId: "agent-tail",
+      } as unknown as TeamHubMessagePresentation,
+    };
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={afterAssistantMessages}
+        onJumpToMessage={stableJump}
+        onReturnToPosition={stableReturn}
+        presentations={afterAssistantPres}
+        roomId="room-r6-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+
+    // Separate same-array human text + filename edit with STABLE callbacks -> MUST update immediately!
+    humanAttachmentMsg.attachments[0]!.filename = "edited-after-pres.pdf";
+    (humanTextMsg as { raw_message: string }).raw_message =
+      "Edited prompt text v2";
+    (humanTextMsg.segments[0] as { content: string }).content =
+      "Edited prompt text v2";
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={afterAssistantMessages}
+        onJumpToMessage={stableJump}
+        onReturnToPosition={stableReturn}
+        presentations={afterAssistantPres}
+        roomId="room-r6-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+    const updatedPopover = screen.getByTestId("chat-history-rail-popover");
+    expect(updatedPopover).toHaveTextContent("edited-after-pres.pdf");
+    expect(updatedPopover).toHaveTextContent("Edited prompt text v2");
+  });
+});

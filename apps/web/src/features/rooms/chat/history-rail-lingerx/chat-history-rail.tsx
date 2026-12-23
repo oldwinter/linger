@@ -383,6 +383,14 @@ function restorePreviousFocus(target: HTMLElement | null): void {
   });
 }
 
+// Tracks the latest skipped prompt snapshot per committed `prev` props object
+// so React.memo bailouts on assistant-tail or assistant-presentation ticks
+// never mask a subsequent same-array human edit when callbacks remain stable.
+const lastAttemptedPromptSnapshot = new WeakMap<
+  ChatHistoryRailProps,
+  ChatHistoryRailProps
+>();
+
 function areHistoryRailPropsEqual(
   prev: ChatHistoryRailProps,
   next: ChatHistoryRailProps,
@@ -416,7 +424,12 @@ function areHistoryRailPropsEqual(
   ) {
     return false;
   }
-  return arePromptInputsEquivalent(prev, next);
+  const promptBaseline = lastAttemptedPromptSnapshot.get(prev) ?? prev;
+  const equivalent = arePromptInputsEquivalent(promptBaseline, next);
+  if (equivalent) {
+    lastAttemptedPromptSnapshot.set(prev, next);
+  }
+  return equivalent;
 }
 
 /**
@@ -449,7 +462,7 @@ function ChatHistoryRailImpl({
   const navigateProgrammatically =
     navigateProgrammaticallyProp ?? timeline?.navigateProgrammatically;
   const { language, t } = useTranslation();
-  const projectionVersion = getPromptProjectionVersion(messages);
+  const projectionVersion = getPromptProjectionVersion(messages, presentations);
   const entries = useMemo(
     () =>
       extractPromptEntries(messages, {
