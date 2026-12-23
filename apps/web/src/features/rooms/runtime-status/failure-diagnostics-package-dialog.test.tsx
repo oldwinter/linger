@@ -59,7 +59,9 @@ describe("FailureDiagnosticsPackageDialog", () => {
     (modifier) => {
       render(button());
       fireEvent.click(screen.getByTestId("open-failure-diagnostics-package"));
-      const close = screen.getByRole("dialog").querySelector("header button")!;
+      const close = screen
+        .getByRole("dialog")
+        .querySelector<HTMLButtonElement>("header button")!;
       const last = screen.getByTestId("export-failure-diagnostics");
       for (const target of [close, last]) {
         target.focus();
