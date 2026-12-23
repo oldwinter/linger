@@ -81,6 +81,14 @@ describe("LocalModelsUxBridge & IPC registration", () => {
           "/Users/Mock Person/" + "x".repeat(128 * 1024 - 10),
         );
         expect((await read()).lines).toEqual(["[REDACTED]"]);
+        for (const suffix of [" ", "\r", " Bearer synthetic-private-value"]) {
+          const rest = "x".repeat(128 * 1024 - 15 - suffix.length);
+          await fs.writeFile(
+            log,
+            "/Users/Example Person/model/" + rest + suffix,
+          );
+          expect((await read()).lines).toEqual(["[REDACTED]"]);
+        }
       } finally {
         await fs.rm(userDataDir, { recursive: true, force: true });
       }
@@ -89,6 +97,116 @@ describe("LocalModelsUxBridge & IPC registration", () => {
 
   it("masks older daemon responses without damaging diagnostics or JSON on repeated reads", async () => {
     const examples = [
+      [
+        'config={"home":"C:\\\\Users\\\\Demo User 01","error":"invalid"}',
+        'config={"home":"~","error":"invalid"}',
+      ],
+      ['{"msg":"/home/demo failed"}', '{"msg":"~ failed"}'],
+      ['error="/Users/alice permission denied"', 'error="~ permission denied"'],
+      ['{"error":"/home/alice not found"}', '{"error":"~ not found"}'],
+      ['{"msg":"/Users/alice failed to start"}', '{"msg":"~ failed to start"}'],
+      ["open /Users/alice (ENOENT)", "open ~ (ENOENT)"],
+      ["HOME=/Users/alice Permission Denied", "HOME=~ Permission Denied"],
+      [
+        "2026-12-24 INFO daemon cwd=/Users/alice Model Ready",
+        "2026-12-24 INFO daemon cwd=~ Model Ready",
+      ],
+      [
+        "2026-12-24T08:00:01Z INFO GET /home/health HTTP/1.1 200",
+        "2026-12-24T08:00:01Z INFO GET /home/health HTTP/1.1 200",
+      ],
+      [
+        'executable="/Users/de la cruz/Library/Application Support/Linger/daemon"',
+        'executable="~/Library/Application Support/Linger/daemon"',
+      ],
+      [
+        "open C:\\Users\\Admin 2\\AppData\\Local\\Linger\\logs\\computer-daemon.log: ENOENT",
+        "open ~\\AppData\\Local\\Linger\\logs\\computer-daemon.log: ENOENT",
+      ],
+      ["open /users/demo/library/app: EIO", "open ~/library/app: EIO"],
+      ["path=/export/home/mock/.cache/model.gguf", "path=~/.cache/model.gguf"],
+      [
+        '{"userEmail":"alice@localhost","status":"ok"}',
+        '{"userEmail":"[REDACTED]","status":"ok"}',
+      ],
+      ["email_address=alice@localhost", "email_address=[REDACTED]"],
+      ["email_address=alice.partial", "email_address=[REDACTED]"],
+      ['{"account_email":"alice\\', '{"account_email":"[REDACTED]'],
+      ['{"account_email":"partial\\U0000', '{"account_email":"[REDACTED]'],
+      [
+        "owner=alice@1.2.example.invalid error=EIO",
+        "owner=[REDACTED] error=EIO",
+      ],
+      ["idTokenEmail=alice@localhost", "idTokenEmail=[REDACTED]"],
+      ["emailAddress=alice@localhost", "emailAddress=[REDACTED]"],
+      [
+        '{"userEmail":"demo\\u0040example.invalid"}',
+        '{"userEmail":"[REDACTED]"}',
+      ],
+      ["src=/Users/Test Person dst=/home/mock/work", "src=~ dst=~/work"],
+      [
+        "open /Users/Demo User (.dev)/index.json: EIO",
+        "open ~/index.json: EIO",
+      ],
+      ["open /home/mock File not found: EIO", "open ~ File not found: EIO"],
+      ["profile=C:\\Users\\Demo Q. Sample", "profile=~"],
+      [
+        "GET /home/health HTTP/1.1 200 dest=/Users/mock/Documents/demo",
+        "GET /home/health HTTP/1.1 200 dest=~/Documents/demo",
+      ],
+      ["dir=/Users/test EACCES", "dir=~ EACCES"],
+      [
+        "path=C:\\Users\\Demo Q. Sample\\AppData\\Local\\Mock",
+        "path=~\\AppData\\Local\\Mock",
+      ],
+      [
+        "path=C:\\Users\\Demo EXAMPLE\\AppData\\Local\\Mock",
+        "path=~\\AppData\\Local\\Mock",
+      ],
+      [
+        "path=C:\\Users\\Demo User 01\\AppData\\Local\\Mock",
+        "path=~\\AppData\\Local\\Mock",
+      ],
+      ["open /Users/test Permission denied", "open ~ Permission denied"],
+      ["open /Users/test Invalid argument", "open ~ Invalid argument"],
+      [
+        "open /Users/Demo User 01/Library/Cache: EIO",
+        "open ~/Library/Cache: EIO",
+      ],
+      [
+        '{"path":"/Users/Demo Q. Sample/Library/Logs/test.json"}',
+        '{"path":"~/Library/Logs/test.json"}',
+      ],
+      ["open /home/mock ENOENT", "open ~ ENOENT"],
+      ["dir=/home/mock Invalid argument", "dir=~ Invalid argument"],
+      ["home=(/Users/demo user)", "home=(~)"],
+      ["open /home/demo user/model: EACCES", "open ~/model: EACCES"],
+      [
+        "open C:\\Users\\O'Neil (QA)\\AppData\\kit: EACCES",
+        "open ~\\AppData\\kit: EACCES",
+      ],
+      ["home=/home/mock status=ok", "home=~ status=ok"],
+      ["home=/home/Demo User status=ok", "home=~ status=ok"],
+      [
+        '{"msg":"open /Users/mock Permission denied"}',
+        '{"msg":"open ~ Permission denied"}',
+      ],
+      [
+        '{"msg":"open /Users/mock Invalid argument"}',
+        '{"msg":"open ~ Invalid argument"}',
+      ],
+      [
+        '{"path":"D:\\\\Users\\\\Test Person\\\\AppData\\\\Local\\\\kit: EACCES"}',
+        '{"path":"~\\\\AppData\\\\Local\\\\kit: EACCES"}',
+      ],
+      [
+        "open /Users/test No such file or directory",
+        "open ~ No such file or directory",
+      ],
+      [
+        '{"path":"/Users/demo user","error":"EIO"}',
+        '{"path":"~","error":"EIO"}',
+      ],
       ["dir=/Users/mock-user (permission denied)", "dir=~ (permission denied)"],
       [
         '{"msg":"cannot access /Users/mock-user (permission denied)"}',

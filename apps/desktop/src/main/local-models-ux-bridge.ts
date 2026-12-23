@@ -256,6 +256,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
             maxBytes: 128 * 1024,
             maxLines: lines,
             maxChars: 128 * 1024,
+            maskPartialLines: true,
           });
           if (fallbackTail) {
             mappedSources = mappedSources.map((item) =>
@@ -288,6 +289,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       maxBytes: 128 * 1024,
       maxLines: lines,
       maxChars: 128 * 1024,
+      maskPartialLines: true,
     });
     const fallbackLines = fallbackTail ? fallbackTail.split("\n") : [];
     const daemonAvailable = fallbackLines.length > 0;
