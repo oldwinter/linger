@@ -274,7 +274,8 @@ export function AgentLiveActivityPanelTab({
               <span>{t(developerModeMessages.viewTraceButton)}</span>
             </button>
           ) : null}
-          {runStatus?.status === "aborted" &&
+          {!hidden &&
+          runStatus?.status === "aborted" &&
           (Boolean(runStatus.failure) ||
             runStatus.stop_reason !== "task_terminal") ? (
             <FailureDiagnosticsPackageButton

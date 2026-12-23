@@ -129,6 +129,43 @@ describe("failure diagnostics package", () => {
     });
   });
 
+  it("keeps masked timeline entries stable in the final package and covers incomplete fields", () => {
+    const records = [
+      record(1, {
+        type: "activity.started",
+        activity_id: "sample-tool",
+        kind: "command",
+        title: "curl -H 'Authorization: Bearer sample-header'",
+      }),
+      record(2, {
+        type: "activity.updated",
+        activity_id: "sample-tool",
+        detail: '- api_key: sample-list\n{"userPassword": 12345678}',
+      }),
+      record(3, {
+        type: "activity.started",
+        activity_id: "sample-list",
+        kind: "tool",
+        title: "- api_key: sample-title",
+      }),
+    ];
+    const diagnostic = buildFailureDiagnosticPackage(records, {
+      failure: {
+        code: "execution_failed",
+        detail: '{"openaiApiKey":"sample-truncated',
+      },
+    });
+    expect(diagnostic.timeline?.[0]).toMatchObject({
+      label: "command · curl -H 'Authorization: Bearer [REDACTED]'",
+      detail: '- api_key: [REDACTED]\n{"userPassword": "[REDACTED]"}',
+    });
+    expect(diagnostic.failure?.detail).toBe('{"openaiApiKey":"[REDACTED]');
+    expect(diagnostic.timeline?.[1]?.label).toBe(
+      "tool · - api_key: [REDACTED]",
+    );
+    expect(JSON.stringify(diagnostic)).not.toContain("[REDACTED]]");
+  });
+
   it("redacts credential-shaped values in exported details and timeline labels", () => {
     const join = (...parts: readonly string[]) => parts.join("");
     expect(

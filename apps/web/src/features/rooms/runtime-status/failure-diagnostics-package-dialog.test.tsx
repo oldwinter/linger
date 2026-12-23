@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FailureDiagnosticsPackageButton } from "./failure-diagnostics-package";
@@ -8,6 +14,78 @@ afterEach(() => {
 });
 
 describe("FailureDiagnosticsPackageDialog", () => {
+  function button() {
+    return (
+      <FailureDiagnosticsPackageButton
+        metadata={{ runId: "sample" }}
+        records={[]}
+      />
+    );
+  }
+
+  it("enters the modal, preserves focus across updates and restores the opener", async () => {
+    // As in ModalDialog tests, emulate browser focus entry missing in jsdom.
+    const original = HTMLDialogElement.prototype.showModal;
+    const show = vi.fn(function (this: HTMLDialogElement) {
+      this.open = true;
+      this.querySelector("button")?.focus();
+    });
+    HTMLDialogElement.prototype.showModal = show;
+    try {
+      const { rerender } = render(button());
+      const opener = screen.getByTestId("open-failure-diagnostics-package");
+      opener.focus();
+      fireEvent.click(opener);
+      const dialog = screen.getByRole("dialog");
+      const close = dialog.querySelector("header button")!;
+      expect(close).toHaveFocus();
+      const exportButton = screen.getByTestId("export-failure-diagnostics");
+      fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+      expect(exportButton).toHaveFocus();
+      rerender(button());
+      expect(show).toHaveBeenCalledTimes(1);
+      expect(exportButton).toHaveFocus();
+      fireEvent.keyDown(exportButton, { key: "Tab" });
+      expect(close).toHaveFocus();
+      fireEvent.click(close);
+      await waitFor(() => expect(opener).toHaveFocus());
+    } finally {
+      HTMLDialogElement.prototype.showModal = original;
+    }
+  });
+
+  it.each(["composition", "229", "handled", "upper dialog"])(
+    "leaves Escape to %s",
+    (owner) => {
+      render(button());
+      fireEvent.click(screen.getByTestId("open-failure-diagnostics-package"));
+      const dialog = screen.getByRole("dialog");
+      const upper = document.createElement("dialog");
+      if (owner === "upper dialog") {
+        document.body.append(upper);
+        upper.open = true;
+      }
+      try {
+        const escape = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+          isComposing: owner === "composition",
+          keyCode: owner === "229" ? 229 : 27,
+        });
+        if (owner === "handled") escape.preventDefault();
+        fireEvent(
+          upper.open ? upper : screen.getByTestId("export-failure-diagnostics"),
+          escape,
+        );
+        expect(dialog).toBeInTheDocument();
+        expect(escape.defaultPrevented).toBe(owner === "handled");
+      } finally {
+        upper.remove();
+      }
+    },
+  );
+
   it("renders into document.body via portal and closes on Escape or backdrop click", () => {
     const { container } = render(
       <div data-testid="clipped-panel">
@@ -30,7 +108,7 @@ describe("FailureDiagnosticsPackageDialog", () => {
     const dialog = screen.getByTestId("failure-diagnostics-package-dialog");
     expect(dialog.closest('[data-testid="clipped-panel"]')).toBeNull();
     expect(document.body.contains(dialog)).toBe(true);
-    // Voice Mode reads the clicked control's own marker, not its backdrop's.
+    expect(dialog.querySelectorAll("[data-voice-close]")).toHaveLength(2);
     expect(
       screen.getByTestId("export-failure-diagnostics").dataset.voiceRisk,
     ).toBe("never");
@@ -50,11 +128,16 @@ describe("FailureDiagnosticsPackageDialog", () => {
       screen.getByTestId("failure-diagnostics-package-dialog"),
     ).toBeTruthy();
 
-    // Real Escape closes the dialog and stops propagation before bubble listeners.
+    // Escape stays inside the modal. jsdom needs the browser's native
+    // cancel event to be dispatched explicitly.
     const bubbleSpy = vi.fn();
     document.body.addEventListener("keydown", bubbleSpy);
     try {
-      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(true);
+      fireEvent(
+        screen.getByRole("dialog"),
+        new Event("cancel", { cancelable: true }),
+      );
     } finally {
       document.body.removeEventListener("keydown", bubbleSpy);
     }
@@ -68,7 +151,7 @@ describe("FailureDiagnosticsPackageDialog", () => {
     expect(
       screen.getByTestId("failure-diagnostics-package-dialog"),
     ).toBeTruthy();
-    fireEvent.click(screen.getByTestId("failure-diagnostics-backdrop"));
+    fireEvent.click(screen.getByRole("dialog"));
     expect(
       screen.queryByTestId("failure-diagnostics-package-dialog"),
     ).toBeNull();

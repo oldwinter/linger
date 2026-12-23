@@ -167,6 +167,43 @@ describe("@linger/service-kit/command-redaction", () => {
     );
   });
 
+  it("masks incomplete quoted values, bare values and prefixed keys without changing unrelated fields", () => {
+    const input = [
+      '{"api_key":"sample-truncated',
+      "password: 'sample-truncated",
+      '  - api_key: "sample \\"quoted\\" value"',
+      "- userPassword: sample-plain",
+      '{"token": sample-bare, "ok": true}',
+      '{"openaiApiKey":"sample-key","userPassword":12345678}',
+      '{"app_accesstoken":"sample-a","app-clientsecret":"sample-b"}',
+    ];
+    const expected = [
+      '{"api_key":"[REDACTED]',
+      "password: [REDACTED]",
+      "  - api_key: [REDACTED]",
+      "- userPassword: [REDACTED]",
+      '{"token": "[REDACTED]", "ok": true}',
+      '{"openaiApiKey":"[REDACTED]","userPassword":"[REDACTED]"}',
+      '{"app_accesstoken":"[REDACTED]","app-clientsecret":"[REDACTED]"}',
+    ].join("\n");
+    expect(redactCommandCredentials(input.join("\n"))).toBe(expected);
+    expect(redactCommandCredentials(expected)).toBe(expected);
+    const benign =
+      '{"token":false,"secret":null,"password":true,"tokenCount":42,"nonsecret":"note"}';
+    expect(redactCommandCredentials(benign)).toBe(benign);
+  });
+
+  it.each([
+    "Authorization: Bearer",
+    "Authorization: Basic",
+    "Proxy-Authorization: Token",
+  ])("keeps the %s placeholder intact across repeated passes", (header) => {
+    const expected = header + " [REDACTED]";
+    const once = redactCommandText(header + " sample-value");
+    expect(once).toBe(expected);
+    expect(redactCommandText(once)).toBe(expected);
+  });
+
   it("redacts lowercase and truncated PEM blocks and Linger internal tokens", () => {
     const lowerPem = join(
       "-----begin ",
