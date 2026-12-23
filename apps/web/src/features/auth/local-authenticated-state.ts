@@ -7,13 +7,15 @@ import { clearLastModelsComputer } from "@/features/local-models/last-models-com
 import { resetMeetingPlaybackSession } from "@/features/memory/meeting-carry";
 import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-dismissal";
 import { clearChatUxPreferences } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
-import { clearAllLocalQueuedPrompts } from "@/features/rooms/chat/model-recovery-lingerx/local-queue-storage";
 import { clearReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
 import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-store";
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
 import { stopReadAloud } from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { clearAllVoiceCallSummaries } from "@/features/rooms/chat/voice-mode/voice-call-summary-store";
-import { clearRoomDrafts } from "@/features/rooms/room-drafts";
+import {
+  clearLocalQueuedPromptsStorage,
+  clearRoomDrafts,
+} from "@/features/rooms/room-drafts";
 import { clearTeamHubQueries } from "@/features/rooms/room-queries";
 import { clearRoutineProvisioningNotices } from "@/features/rooms/task-sidebar/routine-provisioning-store";
 import { clearGlobalSearchHistory } from "@/features/search/global-search-recent-storage";
@@ -36,7 +38,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllWikiDisplayState();
   clearAllChatNoticeDismissals();
   clearChatUxPreferences();
-  clearAllLocalQueuedPrompts();
+  clearLocalQueuedPromptsStorage();
   clearReplyTelemetryVisibility();
   purgeMessageReplyTelemetry();
   stopReadAloud();

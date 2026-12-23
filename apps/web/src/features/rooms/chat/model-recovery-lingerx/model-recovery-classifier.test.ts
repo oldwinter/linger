@@ -22,6 +22,10 @@ import {
   resolveLatestTerminalFailureKey,
   resolveQueueBlockingRunState,
 } from "./model-recovery-classifier";
+import {
+  clearAllModelRecoveryTurnState,
+  getOrFreezeFailureOrigin,
+} from "./model-recovery-turn-store";
 
 const TENANT_ID = "tenant-1";
 const ROOM_ID = "room-1";
@@ -569,6 +573,38 @@ describe("resolveLatestRecoverableFailedTurn", () => {
       }),
     ).toMatchObject({ kind: "user_canceled" });
 
+    // P1-7: active/replied MUST remain working (NOT succeeded) while tools run.
+    expect(
+      resolveQueueBlockingRunState({
+        agentId: AGENT_ID,
+        runStatuses: [
+          makeRun({
+            failure: undefined,
+            replied: true,
+            status: "active",
+          }),
+        ],
+      }),
+    ).toMatchObject({ kind: "working" });
+
+    // P1-7: non-user-canceled aborted run EVEN WITH replied: true MUST pause (NOT succeeded).
+    expect(
+      resolveQueueBlockingRunState({
+        agentId: AGENT_ID,
+        runStatuses: [
+          makeRun({
+            failure: undefined,
+            replied: true,
+            status: "aborted",
+            stop_reason: "error",
+          }),
+        ],
+      }),
+    ).toMatchObject({
+      kind: "failed_or_unconfirmed",
+      pauseReason: "reply_failed",
+    });
+
     // Only completed + replied + no failure/resume_available is succeeded.
     expect(
       resolveQueueBlockingRunState({
@@ -582,6 +618,94 @@ describe("resolveLatestRecoverableFailedTurn", () => {
         ],
       }),
     ).toMatchObject({ kind: "succeeded" });
+  });
+
+  it("enforces 0ms forward tolerance so +500ms follow-ups never hijack the real triggering prompt and degrades to Switch-only on ambiguity (P1-4)", () => {
+    const followUpTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          created_at: "2026-12-23T12:00:04.000Z",
+          id: "msg-original",
+          raw_message: "Original triggering prompt",
+        }),
+        makeMessage({
+          created_at: "2026-12-23T12:00:05.500Z",
+          id: "msg-followup-plus-500ms",
+          raw_message: "Unrelated +500ms follow-up",
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [
+        makeRun({
+          created_at: "2026-12-23T12:00:05.000Z",
+          failure: { code: "rate_limited" },
+          finished_at: "2026-12-23T12:00:10.000Z",
+          updated_at: "2026-12-23T12:00:10.000Z",
+        }),
+      ],
+    });
+    expect(followUpTurn?.resendablePromptText).toBe(
+      "Original triggering prompt",
+    );
+    expect(followUpTurn?.resendableMessageId).toBe("msg-original");
+
+    // When ONLY a +500ms post-run message exists (no pre-run trigger), safely degrade to Switch-only.
+    const onlyPostRunTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          created_at: "2026-12-23T12:00:05.500Z",
+          id: "msg-only-after-start",
+          raw_message: "Sent +500ms after run created",
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [
+        makeRun({
+          created_at: "2026-12-23T12:00:05.000Z",
+          failure: { code: "rate_limited" },
+          finished_at: "2026-12-23T12:00:10.000Z",
+          updated_at: "2026-12-23T12:00:10.000Z",
+        }),
+      ],
+    });
+    expect(onlyPostRunTurn).not.toBeNull();
+    expect(onlyPostRunTurn?.resendablePromptText).toBeUndefined();
+
+    // Two concurrent same-second human prompts before run start -> ambiguous -> Switch-only.
+    const concurrentTurn = resolveLatestRecoverableFailedTurn({
+      agentWorking: false,
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      orderedMessages: [
+        makeMessage({
+          created_at: "2026-12-23T12:00:04.100Z",
+          id: "msg-c1",
+          raw_message: "First concurrent prompt",
+        }),
+        makeMessage({
+          created_at: "2026-12-23T12:00:04.700Z",
+          id: "msg-c2",
+          raw_message: "Second concurrent prompt",
+        }),
+      ],
+      room: makeRoom(),
+      runStatuses: [
+        makeRun({
+          created_at: "2026-12-23T12:00:05.000Z",
+          failure: { code: "rate_limited" },
+          finished_at: "2026-12-23T12:00:10.000Z",
+          updated_at: "2026-12-23T12:00:10.000Z",
+        }),
+      ],
+    });
+    expect(concurrentTurn).not.toBeNull();
+    expect(concurrentTurn?.resendablePromptText).toBeUndefined();
   });
 
   it("ignores background runs, strips duplicate @Agent prefix on resend, and safely degrades to Switch-only when trigger attribution is uncertain (P1-4)", () => {
@@ -954,5 +1078,153 @@ describe("buildRecoveryModelCandidates", () => {
     for (const chip of cloudChips) {
       expect(chip.requiresCloudDisclosure).toBe(true);
     }
+  });
+
+  it("strictly rejects retired managed local selectors that only share a provider prefix with a ready catalog entry (P1-1)", () => {
+    const computerWithRetiredVariant = makeComputer({
+      runtimes: [
+        {
+          models: [
+            { id: "localmodels-lib-qwen/retired", label: "Qwen Retired" },
+          ],
+          status: "ready",
+          type: "pi",
+        },
+        {
+          models: [{ id: "gpt-5.4", is_default: true, label: "GPT-5.4" }],
+          status: "ready",
+          type: "codex",
+        },
+      ],
+    });
+
+    const readyCatalogServingCurrent: LocalModelsView = {
+      available: true,
+      computer: {
+        computer_id: "comp-1",
+        display_name: "Studio Mac",
+        status: "online",
+      },
+      models: [
+        {
+          model: {
+            context_tokens: 32768,
+            display_name: "Qwen Current",
+            engine: "omlx",
+            id: "qwen",
+            name: "Qwen Current",
+            pi_model: "localmodels-lib-qwen/current",
+            quant: "Q4_K_M",
+            state: "loaded",
+          } as unknown as LocalModelsView["models"][number]["model"],
+          used_by: [],
+        },
+      ],
+      pools: [],
+      viewer_is_owner: true,
+    } as unknown as LocalModelsView;
+
+    const result = buildRecoveryModelCandidates({
+      computers: [computerWithRetiredVariant],
+      localModelsView: readyCatalogServingCurrent,
+      registration: makeAgent(),
+      strictLocalOnly: true,
+      t: translate,
+    });
+
+    expect(
+      result.candidates.some(
+        (c) => c.modelId === "localmodels-lib-qwen/retired",
+      ),
+    ).toBe(false);
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.modelId).toBe("localmodels-lib-qwen/current");
+  });
+
+  it("does not prematurely freeze cold-loaded ollama origin as non-local and upgrades disclosure once catalog hydrates (P1-3)", () => {
+    clearAllModelRecoveryTurnState();
+    const ollamaAgent = makeAgent({
+      runtime: {
+        model: "ollama/qwen3",
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "pi",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    });
+    const turnKey = "scope-cold-ollama::turn-1";
+
+    const coldResult = buildRecoveryModelCandidates({
+      computers: [makeComputer()],
+      localModelsView: undefined,
+      registration: ollamaAgent,
+      strictLocalOnly: false,
+      t: translate,
+    });
+    expect(coldResult.computedOrigin.originEvidenceFinal).toBe(false);
+    const frozenCold = getOrFreezeFailureOrigin(
+      turnKey,
+      coldResult.computedOrigin,
+    );
+    expect(frozenCold.originEvidenceFinal).toBe(false);
+
+    const hydratedCatalog: LocalModelsView = {
+      available: true,
+      computer: {
+        computer_id: "comp-1",
+        display_name: "Studio Mac",
+        status: "online",
+      },
+      models: [
+        {
+          model: {
+            context_tokens: 32768,
+            display_name: "Qwen 3",
+            engine: "ollama",
+            id: "qwen3",
+            name: "Qwen 3",
+            pi_model: "ollama/qwen3",
+            state: "failed",
+          } as unknown as LocalModelsView["models"][number]["model"],
+          used_by: [],
+        },
+      ],
+      pools: [],
+      viewer_is_owner: true,
+    } as unknown as LocalModelsView;
+
+    const hydratedResult = buildRecoveryModelCandidates({
+      computers: [makeComputer()],
+      frozenOrigin: frozenCold,
+      localModelsView: hydratedCatalog,
+      registration: makeAgent({
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      }),
+      strictLocalOnly: false,
+      t: translate,
+    });
+    const upgraded = getOrFreezeFailureOrigin(
+      turnKey,
+      hydratedResult.computedOrigin,
+    );
+    expect(upgraded.originIsLocal).toBe(true);
+    expect(upgraded.originEvidenceFinal).toBe(true);
+    expect(hydratedResult.originIsLocal).toBe(true);
+    const cloudChips = hydratedResult.candidates.filter((c) => !c.isLocal);
+    expect(cloudChips.length).toBeGreaterThan(0);
+    for (const chip of cloudChips) {
+      expect(chip.requiresCloudDisclosure).toBe(true);
+    }
+    clearAllModelRecoveryTurnState();
   });
 });

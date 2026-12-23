@@ -14,6 +14,14 @@ const roomComposerHistoryPrefix = "linger.room-composer-history:";
 const composerHistoryFormat = "linger-composer-history-v1";
 const localQueuedPromptsPrefix = "linger.local-queued-prompts.v1:";
 const localQueuedPromptsOwnerKey = "linger.local-queued-prompts-owner.v1";
+let localQueueAuthEpoch = 0;
+let localQueueMemoryResetter: (() => void) | null = null;
+interface CommittedKeyEvent {
+  readonly idempotencyKey: string;
+  readonly messageId: string;
+  readonly roomId: string;
+}
+const committedKeyListeners = new Set<(event: CommittedKeyEvent) => void>();
 const composerHistoryLimit = 50;
 // Pasted logs and documents stay out of history, so a scope holds at most
 // about 100K characters and history cannot crowd drafts out of storage.
@@ -144,33 +152,82 @@ export function writeRoomComposerDraft(
   if (change) notifyDraftListeners(change);
 }
 
-export function clearRoomDrafts() {
+function removeStorageMatching(predicate: (key: string) => boolean) {
   try {
     const storage = resolveLocalStorage();
-
-    if (!storage) {
-      return;
-    }
-
+    if (!storage) return;
     for (let index = storage.length - 1; index >= 0; index -= 1) {
       const key = storage.key(index);
-
-      if (
-        key?.startsWith(roomComposerDraftPrefix) ||
-        key?.startsWith(roomComposerHistoryPrefix)
-      ) {
-        storage.removeItem(key);
-      }
+      if (key && predicate(key)) storage.removeItem(key);
     }
   } catch {
     // Storage can be unavailable in privacy-restricted browser contexts.
   }
+}
+
+export function clearRoomDrafts() {
+  removeStorageMatching(
+    (key) =>
+      key.startsWith(roomComposerDraftPrefix) ||
+      key.startsWith(roomComposerHistoryPrefix),
+  );
   notifyDraftListeners();
 }
 
 /** Whether this browser holds a Room composer draft for any Account. */
 export function hasRoomDrafts(): boolean {
   return draftStorageEntries().length > 0;
+}
+
+export const getLocalQueueAuthEpoch = (): number => localQueueAuthEpoch;
+export const bumpLocalQueueAuthEpoch = (): number => {
+  localQueueAuthEpoch += 1;
+  return localQueueAuthEpoch;
+};
+export const registerLocalQueueResetter = (resetter: () => void): void => {
+  localQueueMemoryResetter = resetter;
+};
+
+/**
+ * Synchronously scrubs persisted local-queue keys, invalidates any in-flight
+ * lazy enqueue imports via `localQueueAuthEpoch`, and resets in-memory queue
+ * and recovery state when the lazy module is loaded.
+ */
+export function clearLocalQueuedPromptsStorage(): void {
+  localQueueAuthEpoch += 1;
+  removeStorageMatching(
+    (key) =>
+      key.startsWith(localQueuedPromptsPrefix) ||
+      key === localQueuedPromptsOwnerKey,
+  );
+  localQueueMemoryResetter?.();
+}
+
+export function subscribeCommittedIdempotencyKeys(
+  listener: (event: CommittedKeyEvent) => void,
+): () => void {
+  committedKeyListeners.add(listener);
+  return () => {
+    committedKeyListeners.delete(listener);
+  };
+}
+
+export function notifyCommittedIdempotencyKey(event: CommittedKeyEvent): void {
+  for (const listener of committedKeyListeners) listener(event);
+}
+
+export function localQueueScopeStorageKey(scope: {
+  readonly accountId: string;
+  readonly roomId: string;
+  readonly sideChatId?: string | null;
+  readonly tenantId: string;
+}): string {
+  return roomScopeKey(localQueuedPromptsPrefix, {
+    accountId: scope.accountId,
+    roomId: scope.roomId,
+    tenantId: scope.tenantId,
+    threadId: scope.sideChatId?.trim() || "main",
+  });
 }
 
 /**
@@ -197,31 +254,23 @@ export function hasStoredLocalQueue(scope: {
           !isRecord(parsed) ||
           parsed.accountId !== scope.accountId ||
           parsed.tenantId !== scope.tenantId
-        ) {
+        )
           return true;
-        }
       } catch {
-        // Corrupt owner record must trigger lazy mount & self-healing cleanup.
         return true;
       }
     }
-    const key = `${localQueuedPromptsPrefix}${[
-      scope.accountId,
-      scope.tenantId,
-      scope.roomId,
-      scope.sideChatId?.trim() || "main",
-    ]
-      .map(encodeURIComponent)
-      .join(":")}`;
-    return storage.getItem(key) !== null;
+    return storage.getItem(localQueueScopeStorageKey(scope)) !== null;
   } catch {
     return false;
   }
 }
 
 /**
- * Enforces strict FIFO ordering between client-held text queues and server-side
- * non-text queued submissions (attachments, document contexts, voice live turns).
+ * Enforces strict FIFO ordering whenever the client-held local queue is
+ * non-empty: only explicit Steer (`deliveryMode === "steer"`) may cut ahead;
+ * plain text joins the local queue, while attachments, document contexts, and
+ * voice live turns are blocked until the queue resumes or clears.
  */
 export function resolveQueuedSubmissionRoute(
   composition: {
@@ -232,15 +281,18 @@ export function resolveQueuedSubmissionRoute(
   },
   hasPendingLocalQueue: boolean,
 ): "local_queue" | "block_mixed" | "direct_send" {
-  if (composition.deliveryMode !== "queue") return "direct_send";
-  if (
-    composition.files.length === 0 &&
-    !(composition.documentContexts?.length ?? 0) &&
-    !composition.voiceLiveTurn
-  ) {
-    return "local_queue";
-  }
-  return hasPendingLocalQueue ? "block_mixed" : "direct_send";
+  if (composition.deliveryMode === "steer") return "direct_send";
+  const textOnly =
+    !composition.files.length &&
+    !composition.documentContexts?.length &&
+    !composition.voiceLiveTurn;
+  return hasPendingLocalQueue
+    ? textOnly
+      ? "local_queue"
+      : "block_mixed"
+    : composition.deliveryMode === "queue" && textOnly
+      ? "local_queue"
+      : "direct_send";
 }
 
 /** One snapshot of this tab's saved composer drafts, one entry per storage

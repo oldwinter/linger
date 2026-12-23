@@ -23,6 +23,7 @@ import { usePendingDecisionSince } from "../cards/use-pending-decision-since";
 
 import type { RoomMessageSender } from "./room-message-sender";
 
+import { notifyCommittedIdempotencyKey } from "../room-drafts";
 import {
   roomPinsQueryOptions,
   roomQueuedMessagesQueryKey,
@@ -259,7 +260,12 @@ export function useRoomConversation({
     documentsQueryKey,
     messagesQueryKey,
     // The woken Agent's Run status arrives on the event stream.
-    onMessageCommitted: () => {
+    onMessageCommitted: (committed) => {
+      notifyCommittedIdempotencyKey({
+        idempotencyKey: committed.idempotencyKey,
+        messageId: committed.messageId,
+        roomId,
+      });
       void queryClient.invalidateQueries({
         queryKey: tenantRoomActivityQueryKey(tenantId),
       });

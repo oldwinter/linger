@@ -30,12 +30,10 @@ import {
   localModelsQueryOptions,
   tenantLocalModelsQueryKey,
 } from "@/features/local-models/local-models-queries";
+import { subscribeCommittedIdempotencyKeys } from "@/features/rooms/room-drafts";
 import { isLocalClient } from "@/features/teamhub/network-observation";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
-import {
-  createTeamHubIdempotencyKey,
-  type TeamHubClient,
-} from "@/features/teamhub/teamhub-client";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessage,
   TeamHubRoom,
@@ -64,23 +62,34 @@ import {
 } from "./model-recovery-classifier";
 import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
 import {
+  bumpModelSwitchEpoch,
   getFailureTurnUiState,
   getFrozenFailureOrigin,
+  getModelSwitchEpoch,
+  getOrCreateResendIdempotencyKey,
   getOrFreezeFailureOrigin,
+  getResendIdempotencyKey,
+  isModelSwitchInFlight,
   type ModelRecoveryActionMode,
   modelRecoveryTurnKey,
+  releaseModelSwitchLock,
   setFailureTurnActionMode,
   setFailureTurnDismissed,
-  setModelSwitchInFlight,
   subscribeModelRecoveryTurnStore,
+  tryAcquireModelSwitchLock,
 } from "./model-recovery-turn-store";
 
 export type { ModelRecoveryActionMode };
 
-export type ModelRecoveryResendResult = boolean | "blocked_high_risk" | void;
+export type ModelRecoveryResendResult =
+  | boolean
+  | "blocked_high_risk"
+  | "committed"
+  | void;
 
 export interface ModelRecoveryResendRequest {
   readonly body: string;
+  readonly confirmStillValid?: () => boolean;
   readonly messageIdempotencyKey: string;
   readonly onCommitted?: (messageId: string) => void;
   readonly targetIsLocal: boolean;
@@ -221,7 +230,6 @@ export function ModelRecoveryStrip({
     readonly message: string;
   } | null>(null);
 
-  const localInFlightRef = useRef(false);
   const attemptEpochRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -280,14 +288,44 @@ export function ModelRecoveryStrip({
     getTurnUiSnapshot,
   );
 
+  const getSwitchInFlightSnapshot = useCallback(
+    () => isModelSwitchInFlight(effectiveScopeKey),
+    [effectiveScopeKey],
+  );
+  const scopeSwitchInFlight = useSyncExternalStore(
+    subscribeModelRecoveryTurnStore,
+    getSwitchInFlightSnapshot,
+    getSwitchInFlightSnapshot,
+  );
+
+  const getFrozenOriginSnapshot = useCallback(
+    () => (turnKey ? getFrozenFailureOrigin(turnKey) : undefined),
+    [turnKey],
+  );
+  const frozenOrigin = useSyncExternalStore(
+    subscribeModelRecoveryTurnStore,
+    getFrozenOriginSnapshot,
+    getFrozenOriginSnapshot,
+  );
+
   const failedTurn =
     rawFailedTurn && !turnUiState.dismissed ? rawFailedTurn : null;
+
+  const airgapActive = Boolean(
+    airgap.enabled || failedTurn?.category === "airgap_blocked",
+  );
+  const strictLocalOnly = Boolean(
+    airgapActive || roomStatus === "offline" || browserOffline,
+  );
+  const clientIsLocal = isLocalClient(client.api);
 
   const activeScopeKeyRef = useRef(effectiveScopeKey);
   const activeFailureTurnIdRef = useRef<string | null>(
     failedTurn?.failureTurnId ?? null,
   );
   const activeLatestRunIdRef = useRef<string | null>(latestForegroundRunId);
+  const liveAirgapRef = useRef(airgapActive);
+  const liveRoomStatusRef = useRef(roomStatus);
 
   useLayoutEffect(() => {
     const scopeChanged = activeScopeKeyRef.current !== effectiveScopeKey;
@@ -302,7 +340,15 @@ export function ModelRecoveryStrip({
     activeScopeKeyRef.current = effectiveScopeKey;
     activeFailureTurnIdRef.current = failedTurn?.failureTurnId ?? null;
     activeLatestRunIdRef.current = latestForegroundRunId;
-  }, [effectiveScopeKey, failedTurn?.failureTurnId, latestForegroundRunId]);
+    liveAirgapRef.current = airgapActive;
+    liveRoomStatusRef.current = roomStatus;
+  }, [
+    airgapActive,
+    effectiveScopeKey,
+    failedTurn?.failureTurnId,
+    latestForegroundRunId,
+    roomStatus,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -311,6 +357,18 @@ export function ModelRecoveryStrip({
       attemptEpochRef.current += 1;
     };
   }, []);
+
+  // Reconcile outbox background/visibility retries that commit this turn's resend key.
+  useEffect(() => {
+    if (!turnKey) return undefined;
+    return subscribeCommittedIdempotencyKeys((event) => {
+      if (event.roomId !== room.id) return;
+      const expectedKey = getResendIdempotencyKey(turnKey);
+      if (expectedKey && event.idempotencyKey === expectedKey) {
+        setFailureTurnDismissed(turnKey, true);
+      }
+    });
+  }, [room.id, turnKey]);
 
   const placement = directAgentRegistration?.runtime?.placement;
   const computerId =
@@ -325,14 +383,6 @@ export function ModelRecoveryStrip({
     ? effectiveComputers?.find((item) => item.computer_id === computerId)
     : undefined;
   const targetComputerOnline = targetComputer?.status === "online";
-
-  const airgapActive = Boolean(
-    airgap.enabled || failedTurn?.category === "airgap_blocked",
-  );
-  const strictLocalOnly = Boolean(
-    airgapActive || roomStatus === "offline" || browserOffline,
-  );
-  const clientIsLocal = isLocalClient(client.api);
 
   // Zero-polling local-models lookup: reads existing cache immediately and
   // performs at most ONE non-polling hydrate on failure when the online target
@@ -355,8 +405,6 @@ export function ModelRecoveryStrip({
     retry: false,
     staleTime: Number.POSITIVE_INFINITY,
   });
-
-  const frozenOrigin = turnKey ? getFrozenFailureOrigin(turnKey) : undefined;
 
   const candidateResult = useMemo(() => {
     if (!failedTurn || !directAgentRegistration) {
@@ -386,14 +434,38 @@ export function ModelRecoveryStrip({
     t,
   ]);
 
-  // Freeze the original failing model identity once per failure turn so
-  // subsequent registration edits on the same turn keep local->cloud disclosure
-  // and continue excluding the original failed model.
+  // Freeze (or one-way upgrade from inconclusive cold load) the original
+  // failing model identity per failure turn.
   useLayoutEffect(() => {
     if (turnKey && candidateResult.computedOrigin) {
       getOrFreezeFailureOrigin(turnKey, candidateResult.computedOrigin);
     }
   }, [candidateResult.computedOrigin, turnKey]);
+
+  const checkLiveTransport = useCallback(
+    (
+      candidateIsLocal: boolean,
+    ):
+      | { readonly ok: true }
+      | { readonly ok: false; readonly reason: "airgap_cloud" | "offline" } => {
+      const liveBrowserOffline = getBrowserOfflineSnapshot();
+      const liveLocalBackend = isLocalClient(client.api);
+      const liveAirgap = liveAirgapRef.current;
+      const liveRoomOffline = liveRoomStatusRef.current === "offline";
+      if (liveAirgap && !candidateIsLocal) {
+        return { ok: false, reason: "airgap_cloud" };
+      }
+      if (
+        liveRoomOffline ||
+        (liveBrowserOffline && (!liveLocalBackend || !candidateIsLocal)) ||
+        (liveAirgap && !liveLocalBackend)
+      ) {
+        return { ok: false, reason: "offline" };
+      }
+      return { ok: true };
+    },
+    [client.api],
+  );
 
   const switchMutation = useMutation({
     mutationFn: (input: {
@@ -437,24 +509,26 @@ export function ModelRecoveryStrip({
               }
             : current,
       );
-      void Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: tenantAgentsQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: tenantAgentAvailabilityQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: anotherMeQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: tenantLocalModelsQueryKey(tenantId),
-        }),
-      ]);
-      const stillLocalReachable =
-        roomStatus !== "offline" &&
-        (!getBrowserOfflineSnapshot() || isLocalClient(client.api));
-      if (stillLocalReachable) {
+      // Re-check live Air-Gap & offline state BEFORE emitting any post-PATCH
+      // network follow-ups (presence POST or cache refetches).
+      const livePostPatchTransport = checkLiveTransport(
+        variables.candidate.isLocal,
+      );
+      if (livePostPatchTransport.ok) {
+        void Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: tenantAgentsQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantAgentAvailabilityQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: anotherMeQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: tenantLocalModelsQueryKey(tenantId),
+          }),
+        ]);
         void teamHubDone(
           client.api.POST("/v0/rooms/{roomId}/presence", {
             params: { path: { roomId: variables.targetRoomId } },
@@ -476,7 +550,7 @@ export function ModelRecoveryStrip({
   const hasCloudDisclosure =
     originIsLocal &&
     candidates.some((candidate) => candidate.requiresCloudDisclosure);
-  const isBusy = switchingKey !== null;
+  const isBusy = switchingKey !== null || scopeSwitchInFlight;
   const headline = reasonHeadline(
     failedTurn.category,
     strictLocalOnly,
@@ -495,12 +569,11 @@ export function ModelRecoveryStrip({
       ? WifiOff01Icon
       : AlertCircleIcon;
 
-  function releaseSwitchLocks(scopeKeyToRelease: string): void {
-    localInFlightRef.current = false;
-    if (sharedUpdateInFlightRef) {
+  function releaseSwitchLock(scopeKeyToRelease: string, token: string): void {
+    const released = releaseModelSwitchLock(scopeKeyToRelease, token);
+    if (released && sharedUpdateInFlightRef) {
       sharedUpdateInFlightRef.current = false;
     }
-    setModelSwitchInFlight(scopeKeyToRelease, false);
     if (mountedRef.current) {
       setSwitchingKey(null);
     }
@@ -508,34 +581,19 @@ export function ModelRecoveryStrip({
 
   async function handleSelectCandidate(candidate: RecoveryModelCandidate) {
     if (!failedTurn || !directAgentRegistration || !turnKey) return;
-    if (localInFlightRef.current || sharedUpdateInFlightRef?.current) {
+    if (sharedUpdateInFlightRef?.current) {
       return;
     }
 
-    // Live action-time connectivity & Air-Gap transport guard: strictly block
-    // non-local or unreachable network transport before issuing PATCH/presence/resend.
-    const liveBrowserOffline = getBrowserOfflineSnapshot();
-    const liveLocalBackend = isLocalClient(client.api);
-    const liveAirgap = Boolean(
-      airgap.enabled || failedTurn.category === "airgap_blocked",
-    );
-
-    if (liveAirgap && !candidate.isLocal) {
+    // Live action-time connectivity & Air-Gap transport guard before PATCH.
+    const prePatchTransport = checkLiveTransport(candidate.isLocal);
+    if (!prePatchTransport.ok) {
       setInlineError({
         failureTurnId: failedTurn.failureTurnId,
-        message: t(m.airgapCloudBlockedError),
-      });
-      return;
-    }
-
-    if (
-      roomStatus === "offline" ||
-      (liveBrowserOffline && (!liveLocalBackend || !candidate.isLocal)) ||
-      (liveAirgap && !liveLocalBackend)
-    ) {
-      setInlineError({
-        failureTurnId: failedTurn.failureTurnId,
-        message: t(m.offlineActionBlockedError),
+        message:
+          prePatchTransport.reason === "airgap_cloud"
+            ? t(m.airgapCloudBlockedError)
+            : t(m.offlineActionBlockedError),
       });
       return;
     }
@@ -546,6 +604,11 @@ export function ModelRecoveryStrip({
     }
 
     const capturedScopeKey = effectiveScopeKey;
+    const lockToken = tryAcquireModelSwitchLock(capturedScopeKey);
+    if (!lockToken) {
+      return;
+    }
+
     const capturedRoomId = room.id;
     const capturedFailureTurnId = failedTurn.failureTurnId;
     const capturedTurnKey = turnKey;
@@ -554,11 +617,9 @@ export function ModelRecoveryStrip({
     const capturedPrompt = failedTurn.resendablePromptText;
     const capturedMode = effectiveMode;
 
-    localInFlightRef.current = true;
     if (sharedUpdateInFlightRef) {
       sharedUpdateInFlightRef.current = true;
     }
-    setModelSwitchInFlight(capturedScopeKey, true);
     setSwitchingKey(candidate.key);
     setInlineError(null);
 
@@ -580,9 +641,11 @@ export function ModelRecoveryStrip({
           message: t(m.switchFailedError),
         });
       }
-      releaseSwitchLocks(capturedScopeKey);
+      releaseSwitchLock(capturedScopeKey, lockToken);
       return;
     }
+
+    const postSwitchEpoch = bumpModelSwitchEpoch(capturedScopeKey);
 
     // Invalidation guard: abort if component unmounted, user switched rooms/side-chats,
     // or a newer foreground run superseded this failed turn while PATCH was in flight.
@@ -594,7 +657,7 @@ export function ModelRecoveryStrip({
       activeLatestRunIdRef.current === capturedLatestRunId;
 
     if (!stillValidTurn) {
-      releaseSwitchLocks(capturedScopeKey);
+      releaseSwitchLock(capturedScopeKey, lockToken);
       return;
     }
 
@@ -604,16 +667,48 @@ export function ModelRecoveryStrip({
         tone: "neutral",
       });
       setFailureTurnDismissed(capturedTurnKey, true);
-      releaseSwitchLocks(capturedScopeKey);
+      releaseSwitchLock(capturedScopeKey, lockToken);
       return;
     }
 
-    const resendIdempotencyKey = createTeamHubIdempotencyKey();
+    // Re-check live Air-Gap & offline connectivity AFTER PATCH before resend!
+    const postPatchTransport = checkLiveTransport(candidate.isLocal);
+    if (!postPatchTransport.ok) {
+      if (
+        mountedRef.current &&
+        activeScopeKeyRef.current === capturedScopeKey
+      ) {
+        setInlineError({
+          failureTurnId: capturedFailureTurnId,
+          message:
+            postPatchTransport.reason === "airgap_cloud"
+              ? t(m.airgapCloudBlockedError)
+              : t(m.offlineActionBlockedError),
+        });
+      }
+      releaseSwitchLock(capturedScopeKey, lockToken);
+      return;
+    }
+
+    const resendIdempotencyKey = getOrCreateResendIdempotencyKey(
+      capturedTurnKey,
+      capturedPrompt,
+    );
+    let confirmedByServer = false;
     try {
       const resendOutcome = await onResendPrompt({
         body: capturedPrompt,
+        confirmStillValid: () =>
+          mountedRef.current &&
+          attemptEpochRef.current === capturedEpoch &&
+          activeScopeKeyRef.current === capturedScopeKey &&
+          activeFailureTurnIdRef.current === capturedFailureTurnId &&
+          activeLatestRunIdRef.current === capturedLatestRunId &&
+          getModelSwitchEpoch(capturedScopeKey) === postSwitchEpoch &&
+          checkLiveTransport(candidate.isLocal).ok,
         messageIdempotencyKey: resendIdempotencyKey,
         onCommitted: () => {
+          confirmedByServer = true;
           setFailureTurnDismissed(capturedTurnKey, true);
         },
         targetIsLocal: candidate.isLocal,
@@ -623,27 +718,29 @@ export function ModelRecoveryStrip({
       if (resendOutcome === "blocked_high_risk") {
         // Keep recovery strip open until user confirms or cancels the privacy guard;
         // onCommitted above will dismiss automatically if they approve sending.
-        releaseSwitchLocks(capturedScopeKey);
+        releaseSwitchLock(capturedScopeKey, lockToken);
         return;
       }
 
-      if (resendOutcome === false) {
-        if (
-          mountedRef.current &&
-          activeScopeKeyRef.current === capturedScopeKey
-        ) {
-          setInlineError({
-            failureTurnId: capturedFailureTurnId,
-            message: t(m.resendFailedAfterSwitchError, {
-              model: candidate.label,
-            }),
-          });
-        }
-      } else {
+      // Require explicit confirmation receipt (onCommitted or "committed"):
+      // aborted or unconfirmed resolves MUST NOT dismiss the recovery strip.
+      if (confirmedByServer || resendOutcome === "committed") {
         setFailureTurnDismissed(capturedTurnKey, true);
+      } else if (
+        mountedRef.current &&
+        activeScopeKeyRef.current === capturedScopeKey
+      ) {
+        setInlineError({
+          failureTurnId: capturedFailureTurnId,
+          message: t(m.resendFailedAfterSwitchError, {
+            model: candidate.label,
+          }),
+        });
       }
     } catch {
-      if (
+      if (confirmedByServer) {
+        setFailureTurnDismissed(capturedTurnKey, true);
+      } else if (
         mountedRef.current &&
         activeScopeKeyRef.current === capturedScopeKey
       ) {
@@ -655,7 +752,7 @@ export function ModelRecoveryStrip({
         });
       }
     } finally {
-      releaseSwitchLocks(capturedScopeKey);
+      releaseSwitchLock(capturedScopeKey, lockToken);
     }
   }
 

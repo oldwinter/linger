@@ -7,10 +7,19 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
+import { notifyCommittedIdempotencyKey } from "@/features/rooms/room-drafts";
+import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
+import { TeamHubTestServer } from "@/test/teamhub-test-server";
 
-import { LocalQueueBar, type LocalQueueEnqueueFn } from "./local-queue-bar";
+import type { MessageComposition } from "../message-composer";
+import {
+  LocalQueueBar,
+  type LocalQueueEnqueueFn,
+  type LocalQueueSendOptions,
+} from "./local-queue-bar";
 import {
   clearAllLocalQueuedPrompts,
   enqueueLocalQueueItem,
@@ -19,7 +28,22 @@ import {
   type LocalQueueScope,
   resetLocalQueueMemoryForReloadTest,
 } from "./local-queue-storage";
-import { setModelSwitchInFlight } from "./model-recovery-turn-store";
+import {
+  releaseModelSwitchLock,
+  tryAcquireModelSwitchLock,
+} from "./model-recovery-turn-store";
+
+function makeCommittingSendSpy() {
+  let seq = 1;
+  return vi.fn(
+    async (
+      composition: MessageComposition,
+      _options?: LocalQueueSendOptions,
+    ) => {
+      composition.onCommitted?.(`msg-committed-${seq++}`);
+    },
+  );
+}
 
 const SCOPE: LocalQueueScope = {
   accountId: "acct-alice",
@@ -52,7 +76,7 @@ describe("LocalQueueBar", () => {
   });
 
   it("auto-pauses queued messages on reply failure and never chain-sends follow-ups", async () => {
-    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onSendMessage = makeCommittingSendSpy();
     const enqueueRef: { current: LocalQueueEnqueueFn | null } = {
       current: null,
     };
@@ -125,13 +149,14 @@ describe("LocalQueueBar", () => {
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
     expect(onSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ body: "Run post-deploy smoke test" }),
+      expect.anything(),
     );
     // Second item remains safely queued waiting for the new run to complete.
     expect(screen.getByText("Update release notes")).toBeVisible();
   });
 
   it("holds auto-dispatch while editing an item even if the active run finishes cleanly", async () => {
-    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onSendMessage = makeCommittingSendSpy();
     const added = enqueueLocalQueueItem(SCOPE, {
       body: "Original queued prompt",
     });
@@ -185,11 +210,12 @@ describe("LocalQueueBar", () => {
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
     expect(onSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ body: "Edited queued prompt with details" }),
+      expect.anything(),
     );
   });
 
   it("disables Resume while editing a paused queue item and keeps paused after saving", async () => {
-    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onSendMessage = makeCommittingSendSpy();
     enqueueLocalQueueItem(SCOPE, { body: "Check metrics" });
 
     // Simulate reload -> hydrated paused.
@@ -230,11 +256,12 @@ describe("LocalQueueBar", () => {
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
     expect(onSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ body: "Check P95 metrics" }),
+      expect.anything(),
     );
   });
 
   it("clears queued prompts on Clear click and on logout", async () => {
-    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onSendMessage = makeCommittingSendSpy();
     enqueueLocalQueueItem(SCOPE, { body: "Temporary item" });
     resetLocalQueueMemoryForReloadTest();
 
@@ -282,7 +309,8 @@ describe("LocalQueueBar", () => {
     resetLocalQueueMemoryForReloadTest();
 
     // Lock model switch in flight -> Resume must be disabled and blocked.
-    setModelSwitchInFlight(scopeKey, true);
+    const switchLockToken = tryAcquireModelSwitchLock(scopeKey);
+    expect(switchLockToken).not.toBeNull();
     const onSendMessage = vi
       .fn()
       .mockResolvedValueOnce("blocked_high_risk")
@@ -305,7 +333,7 @@ describe("LocalQueueBar", () => {
 
     // Release model switch lock -> Resume attempts Item A with explicit empty contextMessages + idempotency key.
     act(() => {
-      setModelSwitchInFlight(scopeKey, false);
+      releaseModelSwitchLock(scopeKey, switchLockToken!);
     });
     expect(screen.getByTestId("local-queue-resume")).toBeEnabled();
     fireEvent.click(screen.getByTestId("local-queue-resume"));
@@ -317,6 +345,10 @@ describe("LocalQueueBar", () => {
         contextMessages: [],
         documentContexts: [],
         messageIdempotencyKey: expect.any(String),
+      }),
+      expect.objectContaining({
+        bypassLocalQueueRouting: true,
+        confirmStillValid: expect.any(Function),
       }),
     );
 
@@ -348,7 +380,7 @@ describe("LocalQueueBar", () => {
   });
 
   it("advances without deadlocking when SSE delivers only a terminal completed run, and pauses on interrupted or detail-less stopped runs (P1-6, P1-7)", async () => {
-    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onSendMessage = makeCommittingSendSpy();
     enqueueLocalQueueItem(SCOPE, { body: "First task" });
     enqueueLocalQueueItem(SCOPE, { body: "Second task" });
     resetLocalQueueMemoryForReloadTest();
@@ -392,6 +424,7 @@ describe("LocalQueueBar", () => {
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
     expect(onSendMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ body: "Second task" }),
+      expect.anything(),
     );
 
     // Enqueue a third item while an interrupted/resumable run is present -> MUST pause (P1-7).
@@ -474,5 +507,354 @@ describe("LocalQueueBar", () => {
       "Half-finished edit before route switch",
     );
     expect(onSendMessage).not.toHaveBeenCalled();
+  });
+
+  it("blocks armed auto-dispatch and Resume under remote Air-Gap mode (P1-2)", async () => {
+    const server = new TeamHubTestServer();
+    const remoteClient = createHttpTeamHubClient({
+      baseUrl: "https://hub.example.test",
+      fetchRequest: server.fetch,
+      onAuthenticationRequired: () => undefined,
+    });
+    const onSendMessage = makeCommittingSendSpy();
+    enqueueLocalQueueItem(SCOPE, {
+      body: "Should not transmit over remote Air-Gap",
+    });
+
+    render(
+      <AirgapProvider initialState={{ available: true, enabled: true }}>
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          client={remoteClient}
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+          targetIsLocal={false}
+        />
+      </AirgapProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      ),
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(screen.getByTestId("local-queue-error")).toBeVisible();
+  });
+
+  it("invalidates stale non-modal high-risk confirmation when item A is edited and never deletes edited A (P1-3)", async () => {
+    const added = enqueueLocalQueueItem(SCOPE, {
+      body: "Contact alice@example.com",
+    });
+    if (!added.ok) throw new Error("expected ok");
+    resetLocalQueueMemoryForReloadTest();
+
+    let capturedConfirmValid: (() => boolean) | undefined;
+    let capturedOnCommitted: ((id: string) => void) | undefined;
+    const onSendMessage = vi.fn(
+      async (
+        composition: MessageComposition,
+        options?: LocalQueueSendOptions,
+      ) => {
+        capturedConfirmValid = options?.confirmStillValid;
+        capturedOnCommitted = composition.onCommitted;
+        return "blocked_high_risk" as const;
+      },
+    );
+
+    render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+        targetModelIdentity="actor-sol:7:codex:gpt-5.4"
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(capturedConfirmValid?.()).toBe(true);
+
+    // While non-modal high-risk banner stays open, user edits item A.
+    fireEvent.click(screen.getByTestId(`local-queue-edit-${added.item.id}`));
+    expect(capturedConfirmValid?.()).toBe(false);
+    fireEvent.change(screen.getByTestId("local-queue-edit-textarea"), {
+      target: { value: "Safe scrubbed prompt" },
+    });
+    fireEvent.click(screen.getByTestId("local-queue-edit-save"));
+
+    // Stale high-risk confirmation is permanently invalid.
+    expect(capturedConfirmValid?.()).toBe(false);
+
+    // Even if a stale onCommitted callback fires, edited item A is NOT deleted.
+    act(() => {
+      capturedOnCommitted?.("msg-stale");
+    });
+    expect(getLocalQueueSnapshot(SCOPE).items).toHaveLength(1);
+    expect(getLocalQueueSnapshot(SCOPE).items[0]?.body).toBe(
+      "Safe scrubbed prompt",
+    );
+  });
+
+  it("reuses one persistent idempotency key per item, rejects unconfirmed aborts, reconciles outbox retries, and isolates pre-A runs/failures (P1-6)", async () => {
+    const firstItem = enqueueLocalQueueItem(SCOPE, { body: "Item A" });
+    enqueueLocalQueueItem(SCOPE, { body: "Item B" });
+    if (!firstItem.ok) throw new Error("expected ok");
+    const originalItemKey = firstItem.item.idempotencyKey;
+    resetLocalQueueMemoryForReloadTest();
+
+    const preFailureRun = makeRunStatus({
+      failure: { code: "rate_limited" },
+      finished_at: "2026-12-23T12:00:10Z",
+      id: "rs-pre-fail",
+      replied: false,
+      revision: 2,
+      run_id: "run-pre-fail",
+      status: "aborted",
+      updated_at: "2026-12-23T12:00:10Z",
+    });
+
+    const seenKeys: string[] = [];
+    // Attempt 1 resolves WITHOUT calling onCommitted (simulates aborted send) -> MUST retain A and pause!
+    const onSendMessage = vi.fn(async (composition: MessageComposition) => {
+      seenKeys.push(composition.messageIdempotencyKey ?? "");
+      return undefined;
+    });
+
+    const { rerender } = render(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[preFailureRun]}
+        scope={SCOPE}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(seenKeys[0]).toBe(originalItemKey);
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-pause-reason",
+        "send_failed",
+      ),
+    );
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Item A",
+      "Item B",
+    ]);
+
+    // Attempt 2: Resume commits A while pre-A failure run is STILL in runStatuses.
+    onSendMessage.mockImplementationOnce(
+      async (composition: MessageComposition) => {
+        seenKeys.push(composition.messageIdempotencyKey ?? "");
+        composition.onCommitted?.("msg-A-committed");
+      },
+    );
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+    expect(seenKeys[1]).toBe(originalItemKey);
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Item B",
+    ]);
+    expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+      "data-queue-paused",
+      "false",
+    );
+
+    // Pre-A run still in baseline does NOT unlock B or re-pause A.
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[preFailureRun]}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).toHaveBeenCalledTimes(2);
+
+    // Once A's brand-new run completes (`run-post-A`), B dispatches cleanly!
+    onSendMessage.mockImplementationOnce(
+      async (composition: MessageComposition) => {
+        seenKeys.push(composition.messageIdempotencyKey ?? "");
+        return undefined;
+      },
+    );
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          preFailureRun,
+          makeRunStatus({
+            finished_at: "2026-12-23T12:00:30Z",
+            id: "rs-post-A",
+            replied: true,
+            revision: 4,
+            run_id: "run-post-A",
+            status: "completed",
+            updated_at: "2026-12-23T12:00:30Z",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(3));
+    const itemBKey = seenKeys[2]!;
+    expect(itemBKey).toBeTruthy();
+
+    // Outbox retry commits Item B's persistent idempotency key -> reconciles & removes Item B!
+    act(() => {
+      notifyCommittedIdempotencyKey({
+        idempotencyKey: itemBKey,
+        messageId: "msg-B-outbox-retry",
+        roomId: SCOPE.roomId,
+      });
+    });
+    await waitFor(() => expect(getLocalQueueSnapshot(SCOPE).items).toEqual([]));
+  });
+
+  it("holds through active/replied, aborted/replied, and active -> empty -> late aborted without premature dispatch (P1-7)", async () => {
+    const onSendMessage = makeCommittingSendSpy();
+    enqueueLocalQueueItem(SCOPE, { body: "Wait for real completion" });
+    enqueueLocalQueueItem(SCOPE, { body: "Second item" });
+
+    const { rerender } = render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({ id: "rs-1", run_id: "run-1", status: "active" }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+
+    // active + replied: true MUST hold (NOT treat as succeeded).
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            id: "rs-1",
+            replied: true,
+            run_id: "run-1",
+            status: "active",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // aborted + replied: true MUST pause (NOT treat as succeeded).
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            id: "rs-1",
+            replied: true,
+            run_id: "run-1",
+            status: "aborted",
+            stop_reason: "error",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      ),
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Resume dispatches item 1 -> active run-2 -> transient empty runStatuses -> late aborted!
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            id: "rs-2",
+            replied: false,
+            run_id: "run-2",
+            status: "active",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            id: "rs-2",
+            replied: true,
+            run_id: "run-2",
+            status: "aborted",
+            stop_reason: "error",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      ),
+    );
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Second item",
+    ]);
   });
 });

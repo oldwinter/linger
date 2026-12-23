@@ -1,18 +1,16 @@
-import type { MutableRefObject } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { type MutableRefObject, useMemo } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
-import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type {
-  TeamHubMessage,
-  TeamHubRoom,
-  TeamHubRunStatus,
-  TeamHubRuntimePresentationEventRecord,
-  TeamHubTenantAgent,
-} from "@/features/teamhub/teamhub-types";
+import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
+import { getLocalQueueAuthEpoch } from "@/features/rooms/room-drafts";
 import { translate } from "@/i18n/language";
 
 import type { LocalComputer } from "../../members/agent-move-target";
 import type { MessageComposition } from "../message-composer";
+import type { RoomChatConversationState } from "../use-room-chat-conversation-state";
+import type { RoomChatData } from "../use-room-chat-data";
+import type { RoomChatTimelineActions } from "../use-room-chat-timeline-actions";
 import {
   LocalQueueBar,
   type LocalQueueEnqueueFn,
@@ -23,6 +21,7 @@ import {
   localQueueStorageKey,
   type LocalQueueScope,
 } from "./local-queue-storage";
+import { isLocalModelTarget } from "./model-recovery-classifier";
 import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
 import {
   buildLocalModelsCenterHref,
@@ -48,46 +47,54 @@ export function notifyQueueEnqueueFailure(
   }
 }
 
+/**
+ * Epoch-guarded async enqueue invoked after lazy-loading this chunk on the
+ * first queued submission. Discards stale enqueues if the user logged out or
+ * switched account/room while the dynamic import was in flight.
+ */
+export function enqueueDeferredLocalQueue(input: {
+  readonly capturedAuthEpoch: number;
+  readonly capturedScopeKey: string;
+  readonly composition: MessageComposition;
+  readonly getLatestScopeKey: () => string;
+  readonly scope: LocalQueueScope;
+}): boolean {
+  if (
+    getLocalQueueAuthEpoch() !== input.capturedAuthEpoch ||
+    input.getLatestScopeKey() !== input.capturedScopeKey
+  ) {
+    return false;
+  }
+  const res = enqueueLocalQueueItem(input.scope, input.composition);
+  if (!res.ok) {
+    notifyQueueEnqueueFailure(res.reason);
+    return false;
+  }
+  return true;
+}
+
 export interface ModelRecoveryComposerSlotProps {
+  readonly actions: RoomChatTimelineActions;
   readonly agentWorking: boolean;
-  readonly canCompose: boolean;
-  readonly client: TeamHubClient;
   readonly computers: readonly LocalComputer[] | undefined;
-  readonly currentActorId?: string;
-  readonly directAgentRegistration?: TeamHubTenantAgent;
-  readonly directPeerDeleted?: boolean;
-  readonly directPeerUnavailable?: boolean;
+  readonly data: RoomChatData;
   readonly enqueueRef: MutableRefObject<LocalQueueEnqueueFn | null>;
-  readonly eventsByRunStatusId?: Readonly<
-    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
-  >;
   readonly onHasLocalQueueItemsChange: (hasItems: boolean) => void;
   readonly onNavigate?: (href: string) => void;
   readonly onOpenModelSwitcher?: () => void;
   readonly onSendGuardedMessage: (
     composition: MessageComposition,
     options?: {
+      readonly bypassLocalQueueRouting?: boolean;
+      readonly confirmStillValid?: () => boolean;
       readonly targetIsLocalOverride?: boolean;
       readonly targetRuntimeLabel?: string;
     },
   ) => Promise<LocalQueueSendResult> | LocalQueueSendResult;
-  readonly orderedMessages: readonly TeamHubMessage[];
   readonly queueScope: LocalQueueScope;
-  readonly room: Pick<
-    TeamHubRoom,
-    | "archived_at"
-    | "channel"
-    | "direct_peer"
-    | "direct_peer_archived"
-    | "id"
-    | "kind"
-    | "participation"
-  > & { readonly side_chat_of_room_id?: string | null };
   readonly roomStatus?: string;
-  readonly runStatuses: readonly TeamHubRunStatus[];
-  readonly runStatusesSynchronized?: boolean;
   readonly sharedUpdateInFlightRef?: MutableRefObject<boolean>;
-  readonly tenantId: string;
+  readonly state: RoomChatConversationState;
 }
 
 /**
@@ -97,46 +104,92 @@ export interface ModelRecoveryComposerSlotProps {
  * store) out of the Initial JS/CSS and Room Chat static closure budgets.
  */
 export function ModelRecoveryComposerSlot({
+  actions,
   agentWorking,
-  canCompose,
-  client,
   computers,
-  currentActorId,
-  directAgentRegistration,
-  directPeerDeleted,
-  directPeerUnavailable,
+  data,
   enqueueRef,
-  eventsByRunStatusId,
   onHasLocalQueueItemsChange,
   onNavigate,
   onOpenModelSwitcher,
   onSendGuardedMessage,
-  orderedMessages,
   queueScope,
-  room,
   roomStatus,
-  runStatuses,
-  runStatusesSynchronized = true,
   sharedUpdateInFlightRef,
-  tenantId,
+  state,
 }: ModelRecoveryComposerSlotProps) {
+  const { client, room, tenantId } = data;
+  const { agentStreaming, currentActorId, delivery, dock, orderedMessages } =
+    state;
+  const { directAgentRegistration, directPeerState } = actions;
   const scopeKey = localQueueStorageKey(queueScope);
+  const canCompose =
+    !directPeerState.deleted && !directPeerState.directoryUnavailable;
+
+  const outgoingInFlightKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const msg of delivery.outgoing) {
+      if (msg.status === "sending" && msg.idempotencyKey) {
+        keys.add(msg.idempotencyKey);
+      }
+    }
+    return keys;
+  }, [delivery.outgoing]);
+
+  const placement = directAgentRegistration?.runtime?.placement;
+  const runtimeType =
+    placement?.type === "local" ? placement.runtime_type : undefined;
+  const computerId =
+    placement?.type === "local" ? placement.computer_id : undefined;
+  const cachedLocalModels = useQuery({
+    ...localModelsQueryOptions(client, tenantId, computerId ?? ""),
+    enabled: false,
+  });
+  const cachedLocalCatalog = useMemo(
+    () =>
+      (cachedLocalModels.data?.models ?? []).flatMap((item) =>
+        item?.model?.id ? [{ id: item.model.id, name: item.model.name }] : [],
+      ),
+    [cachedLocalModels.data],
+  );
+  const configuredModel = directAgentRegistration?.runtime?.model ?? "";
+  const targetIsLocal = directAgentRegistration
+    ? isLocalModelTarget(
+        runtimeType,
+        configuredModel,
+        cachedLocalCatalog,
+        directAgentRegistration.actor.id,
+      )
+    : undefined;
+  const targetModelIdentity = directAgentRegistration
+    ? `${directAgentRegistration.actor.id}:${directAgentRegistration.configuration_revision}:${runtimeType ?? "remote"}:${configuredModel}`
+    : "";
+
   return (
     <>
       <LocalQueueBar
         agentWorking={agentWorking}
         canCompose={canCompose}
+        client={client}
         directAgentId={directAgentRegistration?.actor.id}
         enqueueRef={enqueueRef}
-        eventsByRunStatusId={eventsByRunStatusId}
+        eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
         onHasItemsChange={onHasLocalQueueItemsChange}
-        onSendMessage={(composition) => onSendGuardedMessage(composition)}
-        orderedMessages={orderedMessages}
+        onSendMessage={(composition, options) =>
+          onSendGuardedMessage(composition, {
+            bypassLocalQueueRouting: true,
+            confirmStillValid: options?.confirmStillValid,
+          })
+        }
+        outgoingInFlightKeys={outgoingInFlightKeys}
         roomId={room.id}
-        runStatuses={runStatuses}
-        runStatusesSynchronized={runStatusesSynchronized}
+        roomStatus={roomStatus}
+        runStatuses={agentStreaming.runStatuses}
+        runStatusesSynchronized={agentStreaming.synchronized}
         scope={queueScope}
         sharedUpdateInFlightRef={sharedUpdateInFlightRef}
+        targetIsLocal={targetIsLocal}
+        targetModelIdentity={targetModelIdentity}
       />
       <ModelRecoveryStrip
         accountId={queueScope.accountId}
@@ -145,18 +198,24 @@ export function ModelRecoveryComposerSlot({
         computers={computers}
         currentActorId={currentActorId}
         directAgentRegistration={directAgentRegistration}
-        directPeerDeleted={directPeerDeleted}
-        directPeerUnavailable={directPeerUnavailable}
-        eventsByRunStatusId={eventsByRunStatusId}
-        onOpenLocalModels={(computerId) => {
-          const href = buildLocalModelsCenterHref(tenantId, computerId);
+        directPeerDeleted={directPeerState.deleted}
+        directPeerUnavailable={directPeerState.directoryUnavailable}
+        eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
+        onOpenLocalModels={(targetComputerId) => {
+          const href = buildLocalModelsCenterHref(tenantId, targetComputerId);
           if (onNavigate) {
             onNavigate(href);
           } else if (typeof window !== "undefined") {
             window.location.assign(href);
           }
         }}
-        onOpenModelSwitcher={onOpenModelSwitcher}
+        onOpenModelSwitcher={
+          directAgentRegistration &&
+          currentActorId &&
+          directAgentRegistration.created_by?.id === currentActorId
+            ? onOpenModelSwitcher
+            : undefined
+        }
         onResendPrompt={(request) =>
           onSendGuardedMessage(
             {
@@ -169,6 +228,8 @@ export function ModelRecoveryComposerSlot({
               onCommitted: request.onCommitted,
             },
             {
+              bypassLocalQueueRouting: true,
+              confirmStillValid: request.confirmStillValid,
               targetIsLocalOverride: request.targetIsLocal,
               targetRuntimeLabel: request.targetRuntimeLabel,
             },
@@ -177,7 +238,7 @@ export function ModelRecoveryComposerSlot({
         orderedMessages={orderedMessages}
         room={room}
         roomStatus={roomStatus}
-        runStatuses={runStatuses}
+        runStatuses={agentStreaming.runStatuses}
         scopeKey={scopeKey}
         sharedUpdateInFlightRef={sharedUpdateInFlightRef}
         tenantId={tenantId}

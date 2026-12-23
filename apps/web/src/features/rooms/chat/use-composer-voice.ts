@@ -172,8 +172,13 @@ export function useComposerVoiceTurn({
         const sending = onSend(
           onCommitted ? { ...snapshot, onCommitted } : snapshot,
         );
+        if (sending === false) {
+          throw new Error(translate(composerMessages.messageNotSent));
+        }
         onQueued?.();
-        await sending;
+        if ((await sending) === false) {
+          throw new Error(translate(composerMessages.messageNotSent));
+        }
       } catch (error) {
         for (const material of materials)
           claimedMaterialIds.current.delete(material.id);

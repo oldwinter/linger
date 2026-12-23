@@ -8,11 +8,15 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as airgapContext from "@/features/airgap/airgap-context";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
+import { defaultEnforcement } from "@/features/airgap/airgap-types";
 import {
   localModelsQueryKey,
   type LocalModelsView,
 } from "@/features/local-models/local-models-queries";
+import { notifyCommittedIdempotencyKey } from "@/features/rooms/room-drafts";
+import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessage,
   TeamHubRoom,
@@ -23,17 +27,21 @@ import type {
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCnShard from "@/i18n/locales/lingerx/model-recovery-lingerx.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { TeamHubTestServer } from "@/test/teamhub-test-server";
 
 import type { LocalComputer } from "../../members/agent-move-target";
 import { modelRecoveryLingerxMessages } from "./model-recovery-lingerx.messages";
 import {
   buildLocalModelsCenterHref,
   ModelRecoveryStrip,
+  type ModelRecoveryResendRequest,
   type ModelRecoveryStripProps,
 } from "./model-recovery-strip";
 import {
   clearAllModelRecoveryTurnState,
   isModelSwitchInFlight,
+  releaseModelSwitchLock,
+  tryAcquireModelSwitchLock,
 } from "./model-recovery-turn-store";
 
 const TENANT_ID = "tenant-northstar";
@@ -264,7 +272,9 @@ function renderStrip(options: {
     seedLocalModels(queryClient, options.localModelState);
   }
 
-  const onResendPrompt = vi.fn().mockResolvedValue(undefined);
+  const onResendPrompt = vi.fn(async (request: ModelRecoveryResendRequest) => {
+    request.onCommitted?.("msg-resent-1");
+  });
   const onOpenModelSwitcher = vi.fn();
   const onOpenLocalModels = vi.fn();
 
@@ -303,6 +313,7 @@ function renderStrip(options: {
     onOpenModelSwitcher,
     onResendPrompt,
     patchSpy,
+    presenceSpy,
     queryClient,
     runtime,
   };
@@ -734,6 +745,293 @@ describe("ModelRecoveryStrip", () => {
     expect(screen.getByTestId("model-recovery-mode-resend")).toHaveAttribute(
       "aria-pressed",
       "true",
+    );
+  });
+
+  it("aborts presence POST and resend if Air-Gap or offline toggles mid-PATCH on a remote TeamHub client (P1-2)", async () => {
+    const server = new TeamHubTestServer();
+    let resolvePatch!: (value: unknown) => void;
+    const patchSpy = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+    const presenceSpy = vi.fn(() => undefined);
+    server.on("PATCH", "/v0/tenants/{tenantId}/agents/{agentId}", patchSpy);
+    server.on("POST", "/v0/rooms/{roomId}/presence", presenceSpy);
+    const remoteClient = createHttpTeamHubClient({
+      baseUrl: "https://hub.example.test",
+      fetchRequest: server.fetch,
+      onAuthenticationRequired: () => undefined,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    seedLocalModels(queryClient, "loaded");
+    const onResendPrompt = vi.fn(async (req: ModelRecoveryResendRequest) => {
+      req.onCommitted?.("msg-should-not-send");
+    });
+
+    const baseProps: ModelRecoveryStripProps = {
+      agentWorking: false,
+      client: remoteClient,
+      computers: [makeComputer()],
+      currentActorId: HUMAN_ID,
+      directAgentRegistration: makeAgent(),
+      onResendPrompt,
+      orderedMessages: [makePromptMessage()],
+      room: makeRoom(),
+      runStatuses: [makeFailedRun()],
+      scopeKey: "scope-p1-2-airgap-mid-patch",
+      tenantId: TENANT_ID,
+    };
+
+    const liveAirgapState = {
+      available: true,
+      blockedCount: 0,
+      busy: false,
+      enabled: false,
+      enforcement: defaultEnforcement(false),
+      hasUnreachableProcess: false,
+      orgPolicyLocked: false,
+      refresh: async () => undefined,
+      setEnabled: async () => undefined,
+      toggle: async () => undefined,
+    };
+    const useAirgapSpy = vi
+      .spyOn(airgapContext, "useAirgap")
+      .mockImplementation(() => ({ ...liveAirgapState }));
+
+    try {
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <ModelRecoveryStrip {...baseProps} />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+      await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+
+      // Toggle Air-Gap ON live while PATCH is still in flight (without unmounting strip).
+      liveAirgapState.enabled = true;
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ModelRecoveryStrip {...baseProps} />
+        </QueryClientProvider>,
+      );
+
+      await act(async () => {
+        resolvePatch({
+          ...makeAgent(),
+          configuration_revision: 8,
+          runtime: {
+            model: "gpt-5.4",
+            placement: {
+              computer_id: "comp-1",
+              runtime_type: "codex",
+              type: "local",
+              workspace_grant_id: "grant-1",
+            },
+          },
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("model-recovery-error")).toBeVisible(),
+      );
+      expect(presenceSpy).not.toHaveBeenCalled();
+      expect(onResendPrompt).not.toHaveBeenCalled();
+
+      // Case 2: browser goes offline mid-PATCH -> 0 presence POST and 0 resend.
+      const onLineDesc = Object.getOwnPropertyDescriptor(
+        window.navigator,
+        "onLine",
+      );
+      let resolveSecondPatch!: (value: unknown) => void;
+      patchSpy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecondPatch = resolve;
+          }),
+      );
+      liveAirgapState.enabled = false;
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ModelRecoveryStrip
+            {...baseProps}
+            runStatuses={[
+              makeFailedRun({
+                created_at: "2026-12-23T12:03:00Z",
+                finished_at: "2026-12-23T12:03:05Z",
+                id: "rs-fail-offline-mid",
+                run_id: "run-fail-offline-mid",
+                updated_at: "2026-12-23T12:03:05Z",
+              }),
+            ]}
+            scopeKey="scope-p1-2-offline-mid-patch"
+          />
+        </QueryClientProvider>,
+      );
+
+      try {
+        fireEvent.click(
+          screen.getByTestId("model-recovery-chip-codex:gpt-5.4"),
+        );
+        await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(2));
+
+        Object.defineProperty(window.navigator, "onLine", {
+          configurable: true,
+          value: false,
+        });
+        await act(async () => {
+          window.dispatchEvent(new Event("offline"));
+        });
+
+        await act(async () => {
+          resolveSecondPatch({
+            ...makeAgent(),
+            configuration_revision: 9,
+            runtime: {
+              model: "gpt-5.4",
+              placement: {
+                computer_id: "comp-1",
+                runtime_type: "codex",
+                type: "local",
+                workspace_grant_id: "grant-1",
+              },
+            },
+          });
+        });
+
+        await waitFor(() =>
+          expect(screen.getByTestId("model-recovery-error")).toHaveTextContent(
+            /offline/i,
+          ),
+        );
+        expect(presenceSpy).not.toHaveBeenCalled();
+        expect(onResendPrompt).not.toHaveBeenCalled();
+      } finally {
+        if (onLineDesc) {
+          Object.defineProperty(window.navigator, "onLine", onLineDesc);
+        } else {
+          Object.defineProperty(window.navigator, "onLine", {
+            configurable: true,
+            value: true,
+          });
+        }
+        window.dispatchEvent(new Event("online"));
+      }
+    } finally {
+      useAirgapSpy.mockRestore();
+    }
+  });
+
+  it("blocks concurrent second PATCH across unmount/remount and enforces owner-token release (P1-5)", async () => {
+    let resolvePatch1!: (value: unknown) => void;
+    const scopeKey = "scope-p1-5-remount-mutex";
+    const first = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolvePatch1 = resolve;
+        }),
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(first.patchSpy).toHaveBeenCalledTimes(1));
+    expect(isModelSwitchInFlight(scopeKey)).toBe(true);
+
+    // Wrong owner token cannot unlock an active holder.
+    expect(releaseModelSwitchLock(scopeKey, "forged-token")).toBe(false);
+    expect(isModelSwitchInFlight(scopeKey)).toBe(true);
+
+    // Unmount and remount same scope while PATCH #1 is still in flight.
+    first.unmount();
+    const second = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+    });
+
+    const remountedChip = screen.getByTestId(
+      "model-recovery-chip-gemini:gemini-2.5-pro",
+    );
+    expect(remountedChip).toBeDisabled();
+    fireEvent.click(remountedChip);
+    expect(second.patchSpy).not.toHaveBeenCalled();
+
+    // Completing PATCH #1 releases the lock cleanly.
+    await act(async () => {
+      resolvePatch1({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    await waitFor(() => expect(isModelSwitchInFlight(scopeKey)).toBe(false));
+    expect(remountedChip).toBeEnabled();
+
+    // Verify owner-token acquisition exclusivity directly.
+    const token1 = tryAcquireModelSwitchLock(scopeKey);
+    expect(token1).not.toBeNull();
+    expect(tryAcquireModelSwitchLock(scopeKey)).toBeNull();
+    expect(releaseModelSwitchLock(scopeKey, "wrong-token")).toBe(false);
+    expect(releaseModelSwitchLock(scopeKey, token1!)).toBe(true);
+    expect(isModelSwitchInFlight(scopeKey)).toBe(false);
+  });
+
+  it("keeps strip open on aborted/unconfirmed resend, reuses the exact idempotency key on retry, and dismisses when outbox commits it (P1-6)", async () => {
+    const seenKeys: string[] = [];
+    // Resolve without invoking onCommitted (simulates aborted/unconfirmed transport).
+    const onResendPrompt = vi.fn(async (req: ModelRecoveryResendRequest) => {
+      seenKeys.push(req.messageIdempotencyKey);
+      return undefined;
+    });
+
+    renderStrip({
+      localModelState: "loaded",
+      overrides: {
+        onResendPrompt,
+        scopeKey: "scope-p1-6-idempotency",
+      },
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(onResendPrompt).toHaveBeenCalledTimes(1));
+
+    // Must NOT dismiss strip without explicit server commit receipt.
+    expect(screen.getByTestId("model-recovery-strip")).toBeVisible();
+    expect(screen.getByTestId("model-recovery-error")).toBeVisible();
+
+    // Second attempt for the same failed turn reuses the EXACT same idempotency key.
+    fireEvent.click(
+      screen.getByTestId("model-recovery-chip-gemini:gemini-2.5-pro"),
+    );
+    await waitFor(() => expect(onResendPrompt).toHaveBeenCalledTimes(2));
+    expect(seenKeys[0]).toBeTruthy();
+    expect(seenKeys[1]).toBe(seenKeys[0]);
+
+    // When an outbox retry commits that idempotency key, strip collapses automatically.
+    act(() => {
+      notifyCommittedIdempotencyKey({
+        idempotencyKey: seenKeys[0]!,
+        messageId: "msg-outbox-retry-1",
+        roomId: ROOM_ID,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("model-recovery-strip")).toBeNull(),
     );
   });
 });

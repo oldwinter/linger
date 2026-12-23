@@ -123,8 +123,6 @@ export type QueueBlockingRunState =
 const MAX_RECOVERY_CHIPS = 3;
 /** Maximum chronological gap between a human prompt and the foreground run it triggered. */
 export const MAX_TRIGGER_MESSAGE_AGE_MS = 5 * 60 * 1_000;
-/** Tight 1s allowance for client/server clock skew on run start vs message timestamp. */
-const RUN_START_SKEW_MS = 1_000;
 const EXPLICIT_LOCAL_PREFIXES = ["ollama/", "lmstudio/"] as const;
 
 const PROVIDER_SHORT_NAME_BY_SLUG: Readonly<Record<string, string>> = {
@@ -345,11 +343,37 @@ function extractAllCatalogEntries(
   return entries;
 }
 
+function isOriginLocalEvidenceInconclusive(
+  runtimeType: TeamHubLocalRuntimeType | undefined,
+  modelId: string | null | undefined,
+  localModelsView: LocalModelsView | undefined,
+): boolean {
+  if (localModelsView !== undefined || runtimeType !== "pi") return false;
+  const trimmed = (modelId ?? "").trim();
+  if (!trimmed) return false;
+  if (
+    isExternalGatewayPiModel(trimmed) ||
+    managedPiModelSource(trimmed) === "byok"
+  ) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (EXPLICIT_LOCAL_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return true;
+  }
+  return (
+    lower === "pi-default" ||
+    lower === "localmodels/localmodels-agent" ||
+    !trimmed.includes("/")
+  );
+}
+
 /**
  * Strict verified local candidate lookup backed by `resolveVerifiedLocalModelMatch`.
- * Requires a non-empty ready (`loaded` | `idle`) catalog entry; returns `undefined`
- * on empty catalogs, unavailable views, stale/expired library IDs, or unverified
- * `ollama/*` / `lmstudio/*` selectors.
+ * Requires a non-empty ready (`loaded` | `idle`) catalog entry AND exact
+ * normalized selector equality against the verified entry's canonical `pi_model`
+ * so stale/retired variants (`localmodels-lib-qwen/retired` when the catalog
+ * serves `localmodels-lib-qwen/current`) can NEVER slip through prefix matching.
  */
 function matchVerifiedReadyLocal(
   runtimeType: TeamHubLocalRuntimeType,
@@ -369,7 +393,34 @@ function matchVerifiedReadyLocal(
     runtimeType,
   });
   if (verified.isLocal && verified.matchedLocal) {
-    return verified.matchedLocal;
+    const matched = verified.matchedLocal;
+    const normalizedInput = normalizeLocalPiModel(trimmed) ?? trimmed;
+    const normalizedReady =
+      normalizeLocalPiModel(matched.piModel) ?? matched.piModel;
+
+    if (
+      managedPiModelSource(trimmed) === "local" ||
+      isLocalLibraryPiModel(trimmed)
+    ) {
+      return sameLocalPiModel(normalizedInput, normalizedReady)
+        ? matched
+        : undefined;
+    }
+
+    const inputLower = normalizedInput.toLowerCase();
+    const readyLower = normalizedReady.toLowerCase();
+    const idLower = matched.id.trim().toLowerCase();
+    if (
+      sameLocalPiModel(normalizedInput, normalizedReady) ||
+      EXPLICIT_LOCAL_PREFIXES.some(
+        (prefix) =>
+          inputLower === `${prefix}${idLower}` &&
+          (readyLower === inputLower || readyLower === idLower),
+      )
+    ) {
+      return matched;
+    }
+    return undefined;
   }
 
   // Exact normalized pi_model match against verified ready library entries
@@ -483,7 +534,9 @@ export function resolveQueueBlockingRunState(input: {
   if (!latest) return { kind: "none" };
 
   const runKey = `${latest.id}:${latest.run_id}:${latest.revision}:${latest.status}:${latest.finished_at ?? latest.updated_at}`;
-  if (isRunWorking(latest)) {
+  // Positive allowlist for queue safety: an active run is ALWAYS still working
+  // (even after an intermediate `replied: true` message while tools continue).
+  if (latest.status === "active") {
     return {
       kind: "working",
       revision: latest.revision,
@@ -495,9 +548,8 @@ export function resolveQueueBlockingRunState(input: {
   const stopped = runtimeStoppedEvent(eventsByRunStatusId?.[latest.id]);
   const failure = latest.failure ?? stopped?.failure;
 
-  // Any structured failure, interrupted/resumable run, failed outcome without
-  // details, or non-user-canceled run that stopped without replying MUST pause
-  // the queue immediately so follow-up prompts never chain-fire.
+  // Any structured failure, interrupted/resumable run, or failed outcome
+  // without details MUST pause the queue immediately.
   if (
     failure ||
     latest.resume_available ||
@@ -522,23 +574,26 @@ export function resolveQueueBlockingRunState(input: {
     };
   }
 
-  if (!latest.replied) {
+  // Strict positive allowlist: ONLY an explicitly completed run with a
+  // confirmed reply releases the next queued follow-up. Aborted runs (even
+  // with `replied: true`) and completed runs without a reply hold/pause.
+  if (latest.status === "completed" && latest.replied === true) {
+    const finishedAtMs = Date.parse(latest.finished_at ?? latest.updated_at);
     return {
-      kind: "failed_or_unconfirmed",
-      pauseReason: "reply_failed",
+      finishedAtMs: Number.isFinite(finishedAtMs) ? finishedAtMs : 0,
+      kind: "succeeded",
       revision: latest.revision,
       runId: latest.run_id,
-      runKey: `${latest.id}:${latest.run_id}:unconfirmed:${latest.finished_at ?? latest.updated_at}`,
+      runKey,
     };
   }
 
-  const finishedAtMs = Date.parse(latest.finished_at ?? latest.updated_at);
   return {
-    finishedAtMs: Number.isFinite(finishedAtMs) ? finishedAtMs : 0,
-    kind: "succeeded",
+    kind: "failed_or_unconfirmed",
+    pauseReason: "reply_failed",
     revision: latest.revision,
     runId: latest.run_id,
-    runKey,
+    runKey: `${latest.id}:${latest.run_id}:unconfirmed:${latest.status}:${latest.finished_at ?? latest.updated_at}`,
   };
 }
 
@@ -669,9 +724,9 @@ export function resolveLatestRecoverableFailedTurn(input: {
   }
 
   // Exact foreground prompt attribution: prefer explicit trigger_message_id,
-  // otherwise match ONLY the immediately preceding human prompt within a tight
-  // trigger window and with zero intervening agent replies. When attribution is
-  // uncertain, leave resendablePromptText undefined (safe Switch-only degrade).
+  // otherwise strictly exclude any message created AFTER `run.created_at`
+  // (0ms forward tolerance so a +500ms follow-up can never hijack the earlier
+  // triggering prompt) and degrade safely to Switch-only on ambiguity.
   let triggeringHumanPrompt: TeamHubMessage | undefined;
   const explicitTriggerId = readTriggerMessageId(latestRun);
   if (explicitTriggerId) {
@@ -685,25 +740,45 @@ export function resolveLatestRecoverableFailedTurn(input: {
     if (found) {
       triggeringHumanPrompt = found;
     }
-  } else {
+  } else if (Number.isFinite(runCreatedMs)) {
+    const preRunCandidates: Array<{
+      readonly msg: TeamHubMessage;
+      readonly msgMs: number;
+    }> = [];
     for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
       const msg = orderedMessages[i];
       if (!msg || msg.message_kind !== "conversation" || msg.card) continue;
-      if (msg.author.id === targetAgentId) {
-        // An agent reply sits after the previous human prompt — cannot attribute.
+      const msgMs = Date.parse(msg.created_at);
+      if (!Number.isFinite(msgMs)) {
+        preRunCandidates.length = 0;
         break;
       }
-      if (msg.author.id === currentActorId) {
-        const msgMs = Date.parse(msg.created_at);
-        if (
-          Number.isFinite(msgMs) &&
-          Number.isFinite(runCreatedMs) &&
-          msgMs <= runCreatedMs + RUN_START_SKEW_MS &&
-          runCreatedMs - msgMs <= MAX_TRIGGER_MESSAGE_AGE_MS
-        ) {
-          triggeringHumanPrompt = msg;
-        }
+      // Strict 0ms forward tolerance: any message created after the failed run
+      // started is NEVER eligible as the triggering prompt.
+      if (msgMs > runCreatedMs) continue;
+      if (msg.author.id === targetAgentId) {
+        // An agent reply sits after earlier human prompts — stop walking.
         break;
+      }
+      if (msg.author.id !== currentActorId) {
+        // Another human spoke before this run — cannot attribute safely.
+        break;
+      }
+      if (runCreatedMs - msgMs > MAX_TRIGGER_MESSAGE_AGE_MS) {
+        break;
+      }
+      preRunCandidates.push({ msg, msgMs });
+      if (preRunCandidates.length >= 2) break;
+    }
+
+    if (preRunCandidates.length === 1) {
+      triggeringHumanPrompt = preRunCandidates[0]?.msg;
+    } else if (preRunCandidates.length >= 2) {
+      const newest = preRunCandidates[0]!;
+      const prior = preRunCandidates[1]!;
+      // Same-second concurrent human prompts have ambiguous ordering -> degrade to Switch-only.
+      if (Math.abs(newest.msgMs - prior.msgMs) >= 1_000) {
+        triggeringHumanPrompt = newest.msg;
       }
     }
   }
@@ -881,18 +956,44 @@ export function buildRecoveryModelCandidates(input: {
       : currentModelId;
 
   const allCatalogEntries = extractAllCatalogEntries(localModelsView);
-  const computedOriginIsLocal = isLocalModelTarget(
-    currentRuntimeType,
-    resolvedCurrentModel,
+  const originRuntimeTypeToEvaluate = frozenOrigin
+    ? frozenOrigin.originRuntimeType
+    : currentRuntimeType;
+  const originModelIdToEvaluate = frozenOrigin
+    ? frozenOrigin.originModelId
+    : resolvedCurrentModel;
+  const evaluatedOriginIsLocal = isLocalModelTarget(
+    originRuntimeTypeToEvaluate,
+    originModelIdToEvaluate,
     allCatalogEntries,
     registration.actor.id,
   );
-  const computedOrigin: FrozenFailureOrigin = {
-    originIsLocal: computedOriginIsLocal,
-    originModelId: resolvedCurrentModel,
-    originRuntimeType: currentRuntimeType,
-  };
-  const effectiveOrigin = frozenOrigin ?? computedOrigin;
+  const evidenceFinal =
+    evaluatedOriginIsLocal ||
+    !isOriginLocalEvidenceInconclusive(
+      originRuntimeTypeToEvaluate,
+      originModelIdToEvaluate,
+      localModelsView,
+    );
+
+  const computedOrigin: FrozenFailureOrigin = frozenOrigin
+    ? frozenOrigin.originIsLocal
+      ? frozenOrigin
+      : frozenOrigin.originEvidenceFinal === false && evidenceFinal
+        ? {
+            originEvidenceFinal: true,
+            originIsLocal: evaluatedOriginIsLocal,
+            originModelId: frozenOrigin.originModelId,
+            originRuntimeType: frozenOrigin.originRuntimeType,
+          }
+        : frozenOrigin
+    : {
+        originEvidenceFinal: evidenceFinal,
+        originIsLocal: evaluatedOriginIsLocal,
+        originModelId: resolvedCurrentModel,
+        originRuntimeType: currentRuntimeType,
+      };
+  const effectiveOrigin = computedOrigin;
   const originIsLocal = effectiveOrigin.originIsLocal;
 
   // Hard online-computer gate: never recommend stale cached runtimes from an
@@ -986,7 +1087,7 @@ export function buildRecoveryModelCandidates(input: {
             key: dedupeKey,
             label: localPiBaseName(verifiedLocal.model),
             localLoaded: verifiedLocal.state === "loaded",
-            modelId: model.id,
+            modelId: verifiedLocal.piModel,
             providerShortName: t(m.localBadge),
             ...(reasoningEffort ? { reasoningEffort } : {}),
             requiresCloudDisclosure: false,

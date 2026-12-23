@@ -65,6 +65,7 @@ export function useRoomMessageDelivery({
   onMessageCommitted?: (message: {
     body: string;
     contextMessageIds: readonly string[];
+    idempotencyKey: string;
     messageId: string;
     mentions: readonly import("@/features/teamhub/teamhub-types").TeamHubActorRef[];
   }) => void;
@@ -190,9 +191,9 @@ export function useRoomMessageDelivery({
     current: OutgoingMessage,
     onAccepted?: () => void,
     onCommitted?: (messageId: string) => void,
-  ) {
+  ): Promise<boolean> {
     if (abortControllersRef.current.has(current.clientId)) {
-      return;
+      return false;
     }
 
     const previousDelivery = deliveryTailRef.current;
@@ -220,7 +221,7 @@ export function useRoomMessageDelivery({
       onAccepted?.();
       await previousDelivery;
       if (controller.signal.aborted) {
-        return;
+        return false;
       }
       const attempt = (attemptsRef.current.get(current.clientId) ?? 0) + 1;
       attemptsRef.current.set(current.clientId, attempt);
@@ -296,6 +297,7 @@ export function useRoomMessageDelivery({
       onMessageCommitted?.({
         body: sending.body,
         contextMessageIds: sending.contextMessages.map((message) => message.id),
+        idempotencyKey: sending.idempotencyKey,
         messageId: result.message.id,
         mentions: sending.mentions,
       });
@@ -313,6 +315,7 @@ export function useRoomMessageDelivery({
         );
         throw new RoomMessageOutboxPersistenceError(error);
       }
+      return true;
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
     } catch (error) {
@@ -331,6 +334,7 @@ export function useRoomMessageDelivery({
         }
         throw error;
       }
+      return false;
     } finally {
       await previousDelivery;
       releaseDelivery();
@@ -428,7 +432,17 @@ export function useRoomMessageDelivery({
       current,
     ]);
     try {
-      await commitOutgoing(current, onAccepted, value.onCommitted);
+      const committed = await commitOutgoing(
+        current,
+        onAccepted,
+        value.onCommitted,
+      );
+      if (!committed) {
+        return {
+          error: new Error("Message delivery was not confirmed."),
+          ok: false as const,
+        };
+      }
       return { ok: true as const };
     } catch (error) {
       return { error, ok: false as const };

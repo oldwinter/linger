@@ -1353,8 +1353,56 @@ describe("Room Message delivery identity", () => {
     );
     expect(onMessageCommitted).toHaveBeenCalledOnce();
     expect(onMessageCommitted).toHaveBeenCalledWith(
-      expect.objectContaining({ messageId: "message-1", mentions: [agent] }),
+      expect.objectContaining({
+        idempotencyKey: expect.any(String),
+        messageId: "message-1",
+        mentions: [agent],
+      }),
     );
+  });
+
+  it("returns ok=false when an in-flight sendMessage is aborted instead of reporting false success (P1-6)", async () => {
+    const createMessage = vi.fn<RoomMessageSender["createMessage"]>(
+      ({ signal }) =>
+        new Promise((_, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError")),
+          );
+        }),
+    );
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const scope = testOutboxScope("room-abort");
+    const outbox = createMemoryRoomMessageOutbox();
+    const { result } = renderHook(
+      () =>
+        useRoomMessageDelivery({
+          composition: sender(createMessage),
+          messagesQueryKey: ["messages"],
+          outbox,
+          outboxScope: scope,
+          roomId: scope.roomId,
+        }),
+      { wrapper },
+    );
+
+    let sendOutcomePromise!: Promise<{ ok: boolean }>;
+    act(() => {
+      sendOutcomePromise = result.current.sendMessage({
+        body: "Abort me",
+        files: [],
+        mentions: [],
+        messageIdempotencyKey: "idem-abort-check",
+      });
+    });
+    await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
+    await act(() =>
+      result.current.cancelMessage(result.current.outgoing[0]!.clientId),
+    );
+    const outcome = await sendOutcomePromise;
+    expect(outcome.ok).toBe(false);
   });
 });
 

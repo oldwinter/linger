@@ -177,6 +177,54 @@ describe("Room Run Status subscription", () => {
       }),
     );
   });
+
+  it("keeps initialSnapshotLoaded false on partial SSE until the initial snapshot callback fires (P1-8)", async () => {
+    let fireCollection!: (items: TeamHubRunStatus[]) => void;
+    let fireInitialSnapshot!: () => void;
+    const transport: RunStatusTransport = {
+      subscribe(input) {
+        fireCollection = input.onCollection;
+        fireInitialSnapshot = () => input.onInitialSnapshotLoaded?.();
+        return vi.fn();
+      },
+    };
+    const runtime = {
+      ...createTestTeamHubRuntime(),
+      runStatuses: transport,
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          {children}
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        useRoomRunStatusCollection({
+          roomId: "room-1",
+          tenantId: "tenant-northstar",
+        }),
+      { wrapper },
+    );
+
+    act(() => {
+      fireCollection([testRunStatus("room-1", 1)]);
+    });
+    await waitFor(() => expect(result.current.synchronized).toBe(true));
+    expect(result.current.initialSnapshotLoaded).toBe(false);
+
+    act(() => {
+      fireInitialSnapshot();
+    });
+    await waitFor(() =>
+      expect(result.current.initialSnapshotLoaded).toBe(true),
+    );
+  });
 });
 
 function testRunStatus(roomId: string, revision: number): TeamHubRunStatus {

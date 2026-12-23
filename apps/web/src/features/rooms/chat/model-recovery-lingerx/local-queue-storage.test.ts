@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
 import {
+  getLocalQueueAuthEpoch,
   hasStoredLocalQueue,
   resolveQueuedSubmissionRoute,
 } from "@/features/rooms/room-drafts";
@@ -23,6 +24,7 @@ import {
   removeLocalQueueItem,
   resetLocalQueueMemoryForReloadTest,
   setLocalQueuePauseReason,
+  tryRemoveLocalQueueItem,
   updateLocalQueueItem,
 } from "./local-queue-storage";
 
@@ -313,13 +315,19 @@ describe("local-queue-storage", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("blocks attachments, document contexts, and voice live turns from bypassing a non-empty local queue (P1-9)", () => {
-    // Plain text queued submission always routes to local queue (including after high-risk confirmation).
+  it("blocks default sends, attachments, document contexts, and voice live turns from bypassing a non-empty local queue while preserving explicit Steer (P1-9)", () => {
+    // Plain text submissions (both queued and default Enter) stay FIFO inside local queue when non-empty.
     expect(
       resolveQueuedSubmissionRoute({ deliveryMode: "queue", files: [] }, true),
     ).toBe("local_queue");
+    expect(
+      resolveQueuedSubmissionRoute(
+        { deliveryMode: undefined, files: [] },
+        true,
+      ),
+    ).toBe("local_queue");
 
-    // Non-text queued submissions are strictly blocked when a local queue has pending/paused items.
+    // Non-text submissions (queued OR default/voice) are strictly blocked when a local queue has items.
     expect(
       resolveQueuedSubmissionRoute(
         { deliveryMode: "queue", files: [{}] },
@@ -328,21 +336,33 @@ describe("local-queue-storage", () => {
     ).toBe("block_mixed");
     expect(
       resolveQueuedSubmissionRoute(
-        { deliveryMode: "queue", documentContexts: [{}], files: [] },
+        { deliveryMode: undefined, files: [{}] },
         true,
       ),
     ).toBe("block_mixed");
     expect(
       resolveQueuedSubmissionRoute(
-        { deliveryMode: "queue", files: [], voiceLiveTurn: true },
+        { deliveryMode: undefined, documentContexts: [{}], files: [] },
+        true,
+      ),
+    ).toBe("block_mixed");
+    expect(
+      resolveQueuedSubmissionRoute(
+        { deliveryMode: undefined, files: [], voiceLiveTurn: { turnId: "v1" } },
         true,
       ),
     ).toBe("block_mixed");
 
-    // When local queue is empty, non-text queued submissions proceed normally; non-queue sends proceed directly.
+    // When local queue is empty, default & non-text submissions proceed normally; explicit Steer always allowed.
     expect(
       resolveQueuedSubmissionRoute(
         { deliveryMode: "queue", files: [{}] },
+        false,
+      ),
+    ).toBe("direct_send");
+    expect(
+      resolveQueuedSubmissionRoute(
+        { deliveryMode: undefined, files: [] },
         false,
       ),
     ).toBe("direct_send");
@@ -352,5 +372,111 @@ describe("local-queue-storage", () => {
         true,
       ),
     ).toBe("direct_send");
+  });
+
+  it("scrubs corrupt owner synchronously on first read, rolls back two-step write failures, and keeps remove atomic (P2-1)", () => {
+    // 1. Corrupt owner record MUST be scrubbed synchronously BEFORE hydration reads A/B.
+    enqueueLocalQueueItem(SCOPE_MAIN, { body: "Stale item A" });
+    enqueueLocalQueueItem(SCOPE_MAIN, { body: "Stale item B" });
+    const mainKey = localQueueStorageKey(SCOPE_MAIN);
+    window.localStorage.setItem(LOCAL_QUEUE_OWNER_KEY, "{corrupt-owner");
+    resetLocalQueueMemoryForReloadTest();
+
+    // First render calls getLocalQueueSnapshot BEFORE any useEffect -> MUST return empty and purge disk!
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items).toEqual([]);
+    expect(window.localStorage.getItem(mainKey)).toBeNull();
+
+    // 2. Two-step write failure (owner write succeeds, queue key write throws) rolls back cleanly with 0 dangling A.
+    const originalSetItem = Storage.prototype.setItem;
+    let callCount = 0;
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, k: string, v: string) {
+        callCount += 1;
+        if (k === mainKey) {
+          throw new Error("QuotaExceededError on second write");
+        }
+        return originalSetItem.call(this, k, v);
+      });
+    try {
+      expect(
+        enqueueLocalQueueItem(SCOPE_MAIN, { body: "Should roll back" }),
+      ).toEqual({ ok: false, reason: "storage_error" });
+      expect(callCount).toBeGreaterThan(0);
+      expect(window.localStorage.getItem(mainKey)).toBeNull();
+      expect(getLocalQueueSnapshot(SCOPE_MAIN).items).toEqual([]);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // 3. Remove persistence failure MUST keep memory and disk identical (no divergence).
+    const a = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Keep A" });
+    const b = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Keep B" });
+    if (!a.ok || !b.ok) throw new Error("expected ok");
+    const failOnRemovePersist = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("Disk read-only");
+      });
+    try {
+      expect(tryRemoveLocalQueueItem(SCOPE_MAIN, a.item.id)).toEqual({
+        ok: false,
+        reason: "storage_error",
+      });
+      expect(removeLocalQueueItem(SCOPE_MAIN, a.item.id)).toBeUndefined();
+      // Memory still holds BOTH A and B — zero divergence from disk!
+      expect(
+        getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.body),
+      ).toEqual(["Keep A", "Keep B"]);
+    } finally {
+      failOnRemovePersist.mockRestore();
+    }
+  });
+
+  it("rotates per-item idempotencyKey only on body edits and invalidates stale async enqueues across logout/account switch (P1-6, P1-8)", () => {
+    const added = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Original text" });
+    if (!added.ok) throw new Error("expected ok");
+    const keyBeforeEdit = added.item.idempotencyKey;
+
+    // Reload preserves exact idempotencyKey.
+    resetLocalQueueMemoryForReloadTest();
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items[0]?.idempotencyKey).toBe(
+      keyBeforeEdit,
+    );
+
+    // Editing to identical normalized text keeps key; editing to new text rotates key.
+    expect(
+      updateLocalQueueItem(SCOPE_MAIN, added.item.id, "  Original text  "),
+    ).toEqual({ ok: true });
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items[0]?.idempotencyKey).toBe(
+      keyBeforeEdit,
+    );
+    expect(
+      updateLocalQueueItem(SCOPE_MAIN, added.item.id, "Edited text"),
+    ).toEqual({ ok: true });
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items[0]?.idempotencyKey).not.toBe(
+      keyBeforeEdit,
+    );
+
+    // P1-8 #2: Async lazy enqueue captured under Account A is invalidated by logout/switch to Account B.
+    const capturedEpochForAlice = getLocalQueueAuthEpoch();
+    clearLocalAuthenticatedStorage();
+    expect(getLocalQueueAuthEpoch()).toBeGreaterThan(capturedEpochForAlice);
+
+    const bobScope: LocalQueueScope = {
+      accountId: "acct-bob",
+      roomId: "room-main",
+      sideChatId: null,
+      tenantId: "tenant-alpha",
+    };
+    const bobItem = enqueueLocalQueueItem(bobScope, { body: "Bob item" });
+    expect(bobItem.ok).toBe(true);
+    // Guard discards Alice's late-resolving import without touching Bob's queue.
+    if (getLocalQueueAuthEpoch() === capturedEpochForAlice) {
+      enqueueLocalQueueItem(SCOPE_MAIN, { body: "Stale Alice item" });
+    }
+    expect(getLocalQueueSnapshot(bobScope).items.map((i) => i.body)).toEqual([
+      "Bob item",
+    ]);
   });
 });

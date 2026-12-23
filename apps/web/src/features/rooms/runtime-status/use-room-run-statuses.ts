@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { reportTeamHubAuthenticationRequired } from "@/features/teamhub/teamhub-authentication";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -31,6 +31,10 @@ export function useRoomRunStatusCollection({
 }: RoomRunStatusSubscription) {
   const { client, runStatuses } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const scopeKey = `${tenantId}:${roomId}`;
+  const [snapshotLoadedKey, setSnapshotLoadedKey] = useState<string | null>(
+    null,
+  );
   const runStatusQuery = useQuery({
     ...roomRunStatusesQueryOptions(client, tenantId, roomId),
     enabled: false,
@@ -70,6 +74,9 @@ export function useRoomRunStatusCollection({
         }
         previousActiveRunStatusIds = activeRunStatusIds;
       },
+      onInitialSnapshotLoaded: () => {
+        setSnapshotLoadedKey(scopeKey);
+      },
       onSessionExpired: reportTeamHubAuthenticationRequired,
       roomId,
     });
@@ -85,9 +92,10 @@ export function useRoomRunStatusCollection({
             },
         );
     };
-  }, [client, enabled, queryClient, roomId, runStatuses, tenantId]);
+  }, [client, enabled, queryClient, roomId, runStatuses, scopeKey, tenantId]);
 
   return {
+    initialSnapshotLoaded: enabled && snapshotLoadedKey === scopeKey,
     items: runStatusQuery.data?.items ?? emptyRunStatuses,
     synchronized: enabled && (runStatusQuery.data?.livePublishers ?? 0) > 0,
   };

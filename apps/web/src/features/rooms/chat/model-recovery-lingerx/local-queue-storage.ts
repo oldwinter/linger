@@ -1,5 +1,12 @@
 import { isRecord } from "@linger/service-kit";
 
+import {
+  bumpLocalQueueAuthEpoch,
+  clearLocalQueuedPromptsStorage,
+  localQueueScopeStorageKey,
+  registerLocalQueueResetter,
+} from "@/features/rooms/room-drafts";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessageDocumentReference,
   TeamHubMessageSkillReference,
@@ -36,6 +43,8 @@ export type LocalQueueWriteErrorReason =
 
 export interface LocalQueuedPromptItem {
   readonly id: string;
+  /** Persistent per-item idempotency key reused across retries; rotated only when body text changes. */
+  readonly idempotencyKey: string;
   readonly body: string;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -60,13 +69,26 @@ export interface LocalQueueSnapshot {
   readonly pauseReason: LocalQueuePauseReason | null;
 }
 
-export interface TrackedDispatchedTurn {
-  readonly baselineRunId: string | null;
-  readonly baselineRunRevision: number;
-  readonly committedMessageId: string | null;
-  readonly dispatchedAtMs: number;
-  readonly observedWorking: boolean;
-}
+/**
+ * Discriminated turn-gate state separating:
+ * - `existing_active_run`: waiting for a pre-existing active run to reach a
+ *   confirmed completed terminal state before dispatching the first queued item.
+ * - `dispatched_item`: waiting for a brand-new post-dispatch run (strictly not
+ *   in `baselineRunIds`) to reach confirmed completion so pre-dispatch replies
+ *   or acknowledged prior failures never mis-trigger advancement or re-pausing.
+ */
+export type TrackedDispatchedTurn =
+  | {
+      readonly kind: "existing_active_run";
+      readonly targetRunId: string | null;
+    }
+  | {
+      readonly kind: "dispatched_item";
+      readonly baselineRunIds: readonly string[];
+      readonly committedMessageId: string | null;
+      readonly dispatchedAtMs: number;
+      readonly observedNewRunId: string | null;
+    };
 
 /**
  * Per-scope runtime gating state kept outside the React tree so route switches
@@ -131,15 +153,7 @@ export function normalizeQueuedBody(body: string): string {
 }
 
 export function localQueueStorageKey(scope: LocalQueueScope): string {
-  const sideChat = normalizeSideChatId(scope.sideChatId) ?? "main";
-  return `${LOCAL_QUEUE_STORAGE_PREFIX}${[
-    scope.accountId,
-    scope.tenantId,
-    scope.roomId,
-    sideChat,
-  ]
-    .map(encodeURIComponent)
-    .join(":")}`;
+  return localQueueScopeStorageKey(scope);
 }
 
 function notifyKey(key: string): void {
@@ -244,6 +258,12 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
     typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt)
       ? value.updatedAt
       : createdAt;
+  const idempotencyKey =
+    typeof value.idempotencyKey === "string" &&
+    value.idempotencyKey.trim().length > 0 &&
+    value.idempotencyKey.length <= 128
+      ? value.idempotencyKey.trim()
+      : `lq-idem-${value.id}`;
   const mentionTokens = parseMentionTokens(value.mentionTokens);
   return {
     body: normalizedBody,
@@ -252,6 +272,7 @@ function parseItem(value: unknown): LocalQueuedPromptItem | null {
       ? value.documentReferences.filter(isDocumentRef).slice(0, 32)
       : [],
     id: value.id,
+    idempotencyKey,
     ...(mentionTokens ? { mentionTokens } : {}),
     mentions: Array.isArray(value.mentions)
       ? value.mentions.filter(isActorRef).slice(0, 32)
@@ -276,6 +297,117 @@ function safeRemoveKey(storage: Storage, key: string): void {
   } catch {
     // Ignore restricted storage cleanup errors.
   }
+}
+
+function scrubStorageKeys(storage: Storage): void {
+  try {
+    for (let i = storage.length - 1; i >= 0; i -= 1) {
+      const key = storage.key(i);
+      if (
+        key?.startsWith(LOCAL_QUEUE_STORAGE_PREFIX) ||
+        key === LOCAL_QUEUE_OWNER_KEY
+      ) {
+        storage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore restricted browser storage during purge.
+  }
+}
+
+function clearMemoryStateOnly(shouldNotify: boolean): void {
+  memorySnapshots.clear();
+  runtimeStateByKey.clear();
+  hydratedKeys.clear();
+  activeMemoryOwner = null;
+  clearAllModelRecoveryTurnState();
+  if (shouldNotify) {
+    notifyAllKeys();
+  }
+}
+
+registerLocalQueueResetter(() => {
+  clearMemoryStateOnly(true);
+});
+
+function serializeOwner(accountId: string, tenantId: string): string {
+  return JSON.stringify({
+    accountId,
+    schemaVersion: LOCAL_QUEUE_SCHEMA_VERSION,
+    tenantId,
+  });
+}
+
+function reconcileLocalQueueOwnerInternal(
+  accountId: string,
+  tenantId: string,
+  options: { readonly notify: boolean; readonly writeOwnerIfMissing: boolean },
+): boolean {
+  const cleanAccount = accountId.trim();
+  const cleanTenant = tenantId.trim();
+  if (!cleanAccount || !cleanTenant) return false;
+
+  const storage = resolveStorage();
+  let purged = false;
+
+  if (
+    activeMemoryOwner &&
+    (activeMemoryOwner.accountId !== cleanAccount ||
+      activeMemoryOwner.tenantId !== cleanTenant)
+  ) {
+    if (storage) scrubStorageKeys(storage);
+    bumpLocalQueueAuthEpoch();
+    clearMemoryStateOnly(options.notify);
+    purged = true;
+  }
+
+  if (!storage) {
+    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+    return purged;
+  }
+
+  let raw: string | null;
+  try {
+    raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+  } catch {
+    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+    return purged;
+  }
+
+  if (raw !== null) {
+    let sameOwner: boolean;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      sameOwner =
+        isRecord(parsed) &&
+        parsed.schemaVersion === LOCAL_QUEUE_SCHEMA_VERSION &&
+        parsed.accountId === cleanAccount &&
+        parsed.tenantId === cleanTenant;
+    } catch {
+      // Corrupt owner record MUST scrub all persisted queues immediately before
+      // any read or hydration can see leftover items.
+      sameOwner = false;
+    }
+    if (!sameOwner) {
+      scrubStorageKeys(storage);
+      bumpLocalQueueAuthEpoch();
+      clearMemoryStateOnly(options.notify);
+      purged = true;
+    }
+  }
+
+  if (purged || (options.writeOwnerIfMissing && raw === null)) {
+    try {
+      storage.setItem(
+        LOCAL_QUEUE_OWNER_KEY,
+        serializeOwner(cleanAccount, cleanTenant),
+      );
+    } catch {
+      // Ignore write failure in privacy-restricted browser contexts.
+    }
+  }
+  activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
+  return purged;
 }
 
 function readPersistedSnapshot(
@@ -377,22 +509,48 @@ function persistSnapshot(
   if (utf8ByteLength(serialized) > LOCAL_QUEUE_MAX_TOTAL_BYTES) {
     return { ok: false, reason: "limit_exceeded" };
   }
+
+  const expectedOwner = serializeOwner(scope.accountId, scope.tenantId);
+  let previousKeyRaw: string | null;
+  let previousOwnerRaw: string | null;
   try {
+    previousKeyRaw = storage.getItem(key);
+    previousOwnerRaw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+  } catch {
+    return { ok: false, reason: "storage_error" };
+  }
+
+  try {
+    if (previousOwnerRaw !== expectedOwner) {
+      storage.setItem(LOCAL_QUEUE_OWNER_KEY, expectedOwner);
+    }
     storage.setItem(key, serialized);
-    storage.setItem(
-      LOCAL_QUEUE_OWNER_KEY,
-      JSON.stringify({
-        accountId: scope.accountId,
-        schemaVersion: LOCAL_QUEUE_SCHEMA_VERSION,
-        tenantId: scope.tenantId,
-      }),
-    );
     activeMemoryOwner = {
       accountId: scope.accountId,
       tenantId: scope.tenantId,
     };
     return { ok: true };
   } catch {
+    // Atomic rollback: restore both keys to their exact pre-call state so a
+    // partial two-step write failure never leaves dangling items on disk.
+    try {
+      if (previousKeyRaw === null) {
+        storage.removeItem(key);
+      } else {
+        storage.setItem(key, previousKeyRaw);
+      }
+    } catch {
+      // Best-effort rollback under quota exhaustion.
+    }
+    try {
+      if (previousOwnerRaw === null) {
+        storage.removeItem(LOCAL_QUEUE_OWNER_KEY);
+      } else if (previousOwnerRaw !== expectedOwner) {
+        storage.setItem(LOCAL_QUEUE_OWNER_KEY, previousOwnerRaw);
+      }
+    } catch {
+      // Best-effort rollback under quota exhaustion.
+    }
     return { ok: false, reason: "storage_error" };
   }
 }
@@ -401,6 +559,13 @@ function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
   if (!isValidLocalQueueScope(scope)) {
     return EMPTY_SNAPSHOT;
   }
+  // Always validate/scrub owner synchronously BEFORE hydrating or reading
+  // persisted items so a corrupt or mismatched owner never leaks stale items
+  // into the first render or gets silently overwritten.
+  reconcileLocalQueueOwnerInternal(scope.accountId, scope.tenantId, {
+    notify: false,
+    writeOwnerIfMissing: false,
+  });
   const key = localQueueStorageKey(scope);
   if (hydratedKeys.has(key)) {
     return memorySnapshots.get(key) ?? EMPTY_SNAPSHOT;
@@ -408,9 +573,6 @@ function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
   hydratedKeys.add(key);
   const restored = readPersistedSnapshot(scope, key);
   memorySnapshots.set(key, restored);
-  if (restored.items.length > 0) {
-    persistSnapshot(scope, key, restored);
-  }
   return restored;
 }
 
@@ -423,67 +585,10 @@ export function reconcileLocalQueueOwner(
   accountId: string,
   tenantId: string,
 ): boolean {
-  const cleanAccount = accountId.trim();
-  const cleanTenant = tenantId.trim();
-  if (!cleanAccount || !cleanTenant) return false;
-
-  let purged = false;
-  if (
-    activeMemoryOwner &&
-    (activeMemoryOwner.accountId !== cleanAccount ||
-      activeMemoryOwner.tenantId !== cleanTenant)
-  ) {
-    clearAllLocalQueuedPrompts();
-    purged = true;
-  }
-
-  const storage = resolveStorage();
-  if (!storage) {
-    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-    return purged;
-  }
-
-  let raw: string | null;
-  try {
-    raw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
-  } catch {
-    activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-    return purged;
-  }
-
-  if (raw !== null) {
-    let sameOwner: boolean;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      sameOwner =
-        isRecord(parsed) &&
-        parsed.schemaVersion === LOCAL_QUEUE_SCHEMA_VERSION &&
-        parsed.accountId === cleanAccount &&
-        parsed.tenantId === cleanTenant;
-    } catch {
-      // Corrupt owner record: treat as mismatched and scrub everything.
-      sameOwner = false;
-    }
-    if (!sameOwner) {
-      clearAllLocalQueuedPrompts();
-      purged = true;
-    }
-  }
-
-  try {
-    storage.setItem(
-      LOCAL_QUEUE_OWNER_KEY,
-      JSON.stringify({
-        accountId: cleanAccount,
-        schemaVersion: LOCAL_QUEUE_SCHEMA_VERSION,
-        tenantId: cleanTenant,
-      }),
-    );
-  } catch {
-    // Ignore write failure in privacy-restricted browser contexts.
-  }
-  activeMemoryOwner = { accountId: cleanAccount, tenantId: cleanTenant };
-  return purged;
+  return reconcileLocalQueueOwnerInternal(accountId, tenantId, {
+    notify: true,
+    writeOwnerIfMissing: true,
+  });
 }
 
 export function getLocalQueueSnapshot(
@@ -577,6 +682,7 @@ export function enqueueLocalQueueItem(
       ? [...input.documentReferences]
       : [],
     id: createQueuedPromptId(),
+    idempotencyKey: createTeamHubIdempotencyKey(),
     ...(input.mentionTokens && Object.keys(input.mentionTokens).length > 0
       ? { mentionTokens: { ...input.mentionTokens } }
       : {}),
@@ -621,7 +727,15 @@ export function updateLocalQueueItem(
   const next: LocalQueueSnapshot = {
     items: current.items.map((item) =>
       item.id === itemId
-        ? { ...item, body: normalizedBody, updatedAt: now }
+        ? {
+            ...item,
+            body: normalizedBody,
+            idempotencyKey:
+              normalizedBody !== item.body
+                ? createTeamHubIdempotencyKey()
+                : item.idempotencyKey,
+            updatedAt: now,
+          }
         : item,
     ),
     pauseReason: current.pauseReason,
@@ -633,21 +747,31 @@ export function updateLocalQueueItem(
   return { ok: true };
 }
 
-export function removeLocalQueueItem(
+export function tryRemoveLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
-): LocalQueuedPromptItem | undefined {
-  if (!isValidLocalQueueScope(scope)) return undefined;
+):
+  | { readonly ok: true; readonly item: LocalQueuedPromptItem }
+  | {
+      readonly ok: false;
+      readonly reason: "limit_exceeded" | "not_found" | "storage_error";
+    } {
+  if (!isValidLocalQueueScope(scope)) {
+    return { ok: false, reason: "not_found" };
+  }
   const key = localQueueStorageKey(scope);
   const current = ensureHydrated(scope);
   const removed = current.items.find((item) => item.id === itemId);
-  if (!removed) return undefined;
+  if (!removed) return { ok: false, reason: "not_found" };
   const remaining = current.items.filter((item) => item.id !== itemId);
   const next: LocalQueueSnapshot =
     remaining.length === 0
       ? EMPTY_SNAPSHOT
       : { items: remaining, pauseReason: current.pauseReason };
-  persistSnapshot(scope, key, next);
+  const persisted = persistSnapshot(scope, key, next);
+  if (!persisted.ok) {
+    return persisted;
+  }
   memorySnapshots.set(key, next);
   const runtime = runtimeStateByKey.get(key);
   if (runtime && runtime.editingItemId === itemId) {
@@ -658,7 +782,15 @@ export function removeLocalQueueItem(
     });
   }
   notifyKey(key);
-  return removed;
+  return { item: removed, ok: true };
+}
+
+export function removeLocalQueueItem(
+  scope: LocalQueueScope,
+  itemId: string,
+): LocalQueuedPromptItem | undefined {
+  const result = tryRemoveLocalQueueItem(scope, itemId);
+  return result.ok ? result.item : undefined;
 }
 
 export function setLocalQueuePauseReason(
@@ -670,8 +802,9 @@ export function setLocalQueuePauseReason(
   const current = ensureHydrated(scope);
   if (current.items.length === 0) {
     if (current.pauseReason !== null) {
+      const persisted = persistSnapshot(scope, key, EMPTY_SNAPSHOT);
+      if (!persisted.ok) return false;
       memorySnapshots.set(key, EMPTY_SNAPSHOT);
-      persistSnapshot(scope, key, EMPTY_SNAPSHOT);
       notifyKey(key);
     }
     return true;
@@ -682,7 +815,7 @@ export function setLocalQueuePauseReason(
     pauseReason,
   };
   const persisted = persistSnapshot(scope, key, next);
-  // Keep paused state in memory even on storage quota errors (fail-safe), but
+  // Fail-safe: keep paused state in memory even on storage quota errors, but
   // never drop a pause on unpause failure without persisting.
   if (!persisted.ok && pauseReason === null) {
     return false;
@@ -692,17 +825,22 @@ export function setLocalQueuePauseReason(
   return persisted.ok;
 }
 
-export function clearLocalQueueScope(scope: LocalQueueScope): void {
-  if (!isValidLocalQueueScope(scope)) return;
+export function clearLocalQueueScope(scope: LocalQueueScope): boolean {
+  if (!isValidLocalQueueScope(scope)) return false;
   const key = localQueueStorageKey(scope);
   const storage = resolveStorage();
   if (storage) {
-    safeRemoveKey(storage, key);
+    try {
+      storage.removeItem(key);
+    } catch {
+      return false;
+    }
   }
   hydratedKeys.add(key);
   memorySnapshots.set(key, EMPTY_SNAPSHOT);
   runtimeStateByKey.delete(key);
   notifyKey(key);
+  return true;
 }
 
 /**
@@ -712,28 +850,7 @@ export function clearLocalQueueScope(scope: LocalQueueScope): void {
  * switches (`reconcileLocalQueueOwner`).
  */
 export function clearAllLocalQueuedPrompts(): void {
-  const storage = resolveStorage();
-  if (storage) {
-    try {
-      for (let i = storage.length - 1; i >= 0; i -= 1) {
-        const key = storage.key(i);
-        if (
-          key?.startsWith(LOCAL_QUEUE_STORAGE_PREFIX) ||
-          key === LOCAL_QUEUE_OWNER_KEY
-        ) {
-          storage.removeItem(key);
-        }
-      }
-    } catch {
-      // Ignore restricted browser storage during logout scrubbing.
-    }
-  }
-  memorySnapshots.clear();
-  runtimeStateByKey.clear();
-  hydratedKeys.clear();
-  activeMemoryOwner = null;
-  clearAllModelRecoveryTurnState();
-  notifyAllKeys();
+  clearLocalQueuedPromptsStorage();
 }
 
 /**
@@ -741,10 +858,5 @@ export function clearAllLocalQueuedPrompts(): void {
  * so unit tests can simulate a full browser page reload deterministically.
  */
 export function resetLocalQueueMemoryForReloadTest(): void {
-  memorySnapshots.clear();
-  runtimeStateByKey.clear();
-  hydratedKeys.clear();
-  activeMemoryOwner = null;
-  clearAllModelRecoveryTurnState();
-  notifyAllKeys();
+  clearMemoryStateOnly(true);
 }
