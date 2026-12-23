@@ -6,12 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 func resolveDirEntryLinkTarget(entryPath string, entryInfo os.FileInfo) (string, error) {
 	return resolveDirEntryLinkTargetPlatform(entryPath, entryInfo)
+}
+
+func resolveDirEntryLinkTargetWithIdentity(entryPath string, entryInfo os.FileInfo) (string, dirIdentity, error) {
+	return resolveDirEntryLinkTargetWithIdentityPlatform(entryPath, entryInfo)
 }
 
 func resolveRealDirPath(path string) (string, error) {
@@ -22,8 +28,31 @@ func resolveRealDirPathWithIdentity(path string) (string, dirIdentity, error) {
 	return resolveRealDirPathWithIdentityPlatform(path)
 }
 
+func statDirWithIdentity(path string) (os.FileInfo, dirIdentity, error) {
+	return statDirWithIdentityPlatform(path)
+}
+
+func lstatNoFollowDirIdentity(path string) (os.FileInfo, dirIdentity, error) {
+	return lstatNoFollowDirIdentityPlatform(path)
+}
+
 func resolveRealFilePath(path string) (string, error) {
 	return resolveRealFilePathPlatform(path)
+}
+
+// codexCLIStatErrBytes returns the exact byte length of Rust std::io::Error's
+// "<OS error message> (os error <errno>)" response string (aligned with
+// codex-rs/exec-server/src/local_file_system.rs:992-1002, P2-2) without
+// including Go's host path prefix from *os.PathError.Error().
+func codexCLIStatErrBytes(err error) int {
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return codexCLINOENTErrorBytes
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno != 0 {
+		return len(errno.Error()) + len(" (os error ") + len(strconv.FormatUint(uint64(errno), 10)) + 1
+	}
+	return codexCLINOENTErrorBytes
 }
 
 // normalizeWindowsFinalPath validates and converts a Win32
@@ -73,8 +102,8 @@ func isASCIILetter(b byte) bool {
 // fileIdentityKey provides an O(1) lookup bucket for physical filesystem
 // objects. On Unix (macOS APFS NFC/NFD, Linux), it uses (dev, ino); on Windows
 // it uses (VolumeSerialNumber, FileIndex) captured synchronously from an open
-// handle. Callers always confirm exact identity via dirIdentity.matches or
-// os.SameFile.
+// handle without ever re-opening paths. Callers always confirm exact identity
+// via dirIdentity.matches or samePhysicalFile.
 type fileIdentityKey struct {
 	dev       uint64
 	ino       uint64
@@ -83,15 +112,34 @@ type fileIdentityKey struct {
 }
 
 func fileIdentityKeyOf(info os.FileInfo, fallbackPath string) fileIdentityKey {
-	if dev, ino, ok := platformFileIdentityKey(info, fallbackPath); ok {
+	if dev, ino, ok := platformFileIdentityKey(info, ""); ok {
 		return fileIdentityKey{dev: dev, ino: ino, useDevIno: true}
 	}
 	return fileIdentityKey{pathFold: strings.ToLower(filepath.Clean(fallbackPath))}
 }
 
+// samePhysicalFile reports whether two FileInfos refer to the same physical
+// filesystem object, preferring synchronously captured handle IDs (dev+ino on
+// Unix, VolumeSerialNumber+FileIndex on Windows) and failing closed if one
+// side carries a handle-verified ID while the other does not (P1-8).
+func samePhysicalFile(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	devA, inoA, okA := platformFileIdentityKey(a, "")
+	devB, inoB, okB := platformFileIdentityKey(b, "")
+	if okA && okB {
+		return devA == devB && inoA == inoB
+	}
+	if okA || okB {
+		return false
+	}
+	return os.SameFile(a, b)
+}
+
 // dirIdentity captures a directory's physical identity eagerly at open/resolve
 // time (on Windows via GetFileInformationByHandle on the same handle used by
-// GetFinalPathNameByHandle, avoiding Go's lazy os.Stat file-ID loading, P1-9).
+// GetFinalPathNameByHandle, avoiding Go's lazy os.Stat file-ID loading, P1-8/P1-9).
 type dirIdentity struct {
 	info      os.FileInfo
 	dev       uint64
@@ -110,14 +158,14 @@ func (d dirIdentity) matches(other dirIdentity) bool {
 	if d.useDevIno && other.useDevIno {
 		return d.dev == other.dev && d.ino == other.ino
 	}
-	if d.info != nil && other.info != nil {
-		return os.SameFile(d.info, other.info)
+	if d.useDevIno || other.useDevIno {
+		return false
 	}
-	return false
+	return samePhysicalFile(d.info, other.info)
 }
 
-func dirIdentityOf(info os.FileInfo, fallbackPath string) dirIdentity {
-	if dev, ino, ok := platformFileIdentityKey(info, fallbackPath); ok {
+func dirIdentityOf(info os.FileInfo, _ string) dirIdentity {
+	if dev, ino, ok := platformFileIdentityKey(info, ""); ok {
 		return dirIdentity{info: info, dev: dev, ino: ino, useDevIno: true}
 	}
 	return dirIdentity{info: info}
@@ -157,24 +205,42 @@ type projectionDirHandle interface {
 }
 
 // childEntryIdentity holds the physical identity of a child entry obtained
-// directly from an opened pinnedDir handle (unix.Fstatat on Unix, os.Root.Lstat
-// on Windows) without re-opening parent paths.
+// directly from an opened pinnedDir handle (unix.Fstatat on Unix, handle
+// GetFileInformationByHandle on Windows) without re-opening parent paths.
 type childEntryIdentity struct {
 	key  fileIdentityKey
-	info os.FileInfo // populated on Windows; Unix compares (dev, ino) directly
+	info os.FileInfo
 }
 
-func (c childEntryIdentity) matches(targetInfo os.FileInfo, targetPath string) bool {
+func (c childEntryIdentity) valid() bool {
+	return c.key.useDevIno || c.info != nil
+}
+
+func (c childEntryIdentity) same(other childEntryIdentity) bool {
+	if !c.valid() || !other.valid() {
+		return false
+	}
+	if c.key.useDevIno && other.key.useDevIno {
+		return c.key.dev == other.key.dev && c.key.ino == other.key.ino
+	}
+	if c.key.useDevIno || other.key.useDevIno {
+		return false
+	}
+	return samePhysicalFile(c.info, other.info)
+}
+
+func (c childEntryIdentity) matches(targetInfo os.FileInfo, _ string) bool {
 	if targetInfo == nil {
 		return false
 	}
-	if c.info != nil {
-		return os.SameFile(c.info, targetInfo)
-	}
 	if c.key.useDevIno {
-		if dev, ino, ok := platformFileIdentityKey(targetInfo, targetPath); ok {
+		if dev, ino, ok := platformFileIdentityKey(targetInfo, ""); ok {
 			return c.key.dev == dev && c.key.ino == ino
 		}
+		return false
+	}
+	if c.info != nil {
+		return samePhysicalFile(c.info, targetInfo)
 	}
 	return false
 }
@@ -183,14 +249,14 @@ func sameDirCacheState(a, b os.FileInfo) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+	return samePhysicalFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
 }
 
 func sameFileCacheState(a, b os.FileInfo) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size() && a.Mode() == b.Mode()
+	return samePhysicalFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size() && a.Mode() == b.Mode()
 }
 
 func isValidSinglePathComponent(name string) bool {

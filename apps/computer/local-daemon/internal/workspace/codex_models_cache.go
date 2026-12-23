@@ -99,13 +99,13 @@ func seedCodexModelsCache(root projectionDirHandle, home, sourceHome, codexVersi
 }
 
 func planCodexModelsCacheSeed(root projectionDirHandle, home, sourceHome, codexVersion string, peers CodexModelsCachePeers, now time.Time, report *codexModelsCacheReport) error {
-	identity, ok := readCodexAuthIdentity(filepath.Join(home, "auth.json"))
+	identity, ok := readCodexAuthIdentityFromHandle(root, home)
 	if !ok {
 		report.outcome = "no_auth"
 		return nil
 	}
 	version := codexClientVersion(codexVersion)
-	own, ownOK := readCodexModelsCache(func() (*os.File, error) { return root.Open(codexModelsCacheName) }, version)
+	own, ownOK := readCodexModelsCache(openOwnCodexModelsCache(root, home), version)
 	ownReusable := false
 	if ownOK {
 		report.hasOwn, report.ownAge = true, now.Sub(own.fetchedAt)
@@ -123,14 +123,8 @@ func planCodexModelsCacheSeed(root projectionDirHandle, home, sourceHome, codexV
 	// the seed age cap wins and the rest are never read.
 	var best *codexModelsCacheEntry
 	for _, candidate := range listCodexModelsCacheCandidates(home, peers) {
-		peerDir := filepath.Dir(candidate.path)
-		if peer, ok := readCodexAuthIdentity(filepath.Join(peerDir, "auth.json")); !ok || peer != identity {
-			continue
-		}
-		if entry, ok := readCodexModelsCache(func() (*os.File, error) { return os.Open(candidate.path) }, version); ok {
-			if now.Sub(entry.originTime) > codexModelsCacheMaxSeedAge {
-				continue
-			}
+		entry, ok := readPeerCodexModelsCache(filepath.Dir(candidate.path), identity, version, now)
+		if ok {
 			best = &entry
 			break
 		}
@@ -191,10 +185,49 @@ func codexClientVersion(version string) string {
 	return version
 }
 
-// readCodexAuthIdentity returns the account identity of a Codex auth.json. Its
-// contents are never logged.
-func readCodexAuthIdentity(path string) (codexAuthIdentity, bool) {
-	data, _, err := readCappedFile(func() (*os.File, error) { return os.Open(path) }, codexModelsCacheMaxBytes)
+func openOwnCodexModelsCache(root projectionDirHandle, home string) func() (*os.File, error) {
+	if pdir, ok := root.(*pinnedDir); ok {
+		return func() (*os.File, error) { return pdir.Open(codexModelsCacheName) }
+	}
+	return func() (*os.File, error) { return openFileReadNonBlocking(filepath.Join(home, codexModelsCacheName)) }
+}
+
+func readCodexAuthIdentityFromHandle(root projectionDirHandle, home string) (codexAuthIdentity, bool) {
+	if pdir, ok := root.(*pinnedDir); ok {
+		return readCodexAuthIdentityOpener(func() (*os.File, error) {
+			return pdir.openChildReadFollowNonBlocking("auth.json")
+		})
+	}
+	return readCodexAuthIdentityOpener(func() (*os.File, error) {
+		return openFileReadNonBlocking(filepath.Join(home, "auth.json"))
+	})
+}
+
+func readPeerCodexModelsCache(peerDirPath string, wantIdentity codexAuthIdentity, version string, now time.Time) (codexModelsCacheEntry, bool) {
+	peerDir, err := openPinnedDirFresh(peerDirPath)
+	if err != nil {
+		return codexModelsCacheEntry{}, false
+	}
+	defer peerDir.Close()
+	peerID, ok := readCodexAuthIdentityOpener(func() (*os.File, error) {
+		return peerDir.openChildReadFollowNonBlocking("auth.json")
+	})
+	if !ok || peerID != wantIdentity {
+		return codexModelsCacheEntry{}, false
+	}
+	entry, ok := readCodexModelsCache(func() (*os.File, error) {
+		return peerDir.Open(codexModelsCacheName)
+	}, version)
+	if !ok || now.Sub(entry.originTime) > codexModelsCacheMaxSeedAge {
+		return codexModelsCacheEntry{}, false
+	}
+	return entry, true
+}
+
+// readCodexAuthIdentityOpener returns the account identity of a Codex auth.json
+// using a non-blocking opener. Its contents are never logged.
+func readCodexAuthIdentityOpener(open func() (*os.File, error)) (codexAuthIdentity, bool) {
+	data, _, err := readCappedFile(open, codexModelsCacheMaxBytes)
 	if err != nil {
 		return codexAuthIdentity{}, false
 	}
@@ -212,12 +245,18 @@ func readCodexAuthIdentity(path string) (codexAuthIdentity, bool) {
 
 // listCodexModelsCacheCandidates stats the peer homes and keeps the newest few
 // by mtime. Symlinks and non-directories are not homes, and home itself is
-// never its own candidate.
+// never its own candidate. Uses non-blocking directory opens so write-less
+// FIFOs never hang seeding (P1-6).
 func listCodexModelsCacheCandidates(home string, peers CodexModelsCachePeers) []codexModelsCacheCandidate {
 	homes := slices.Clone(peers.Homes)
 	for _, parent := range peers.Roots {
-		entries, err := os.ReadDir(parent)
+		f, err := openDirNonBlocking(parent)
 		if err != nil {
+			continue
+		}
+		entries, readErr := f.ReadDir(-1)
+		_ = f.Close()
+		if readErr != nil {
 			continue
 		}
 		for _, entry := range entries {

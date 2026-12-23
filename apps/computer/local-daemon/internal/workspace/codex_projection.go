@@ -179,10 +179,14 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		return CodexProjection{}, err
 	}
 	defer root.Close()
-	if source, err := os.Stat(opts.SharedHome); err == nil {
-		if root.Identity().matches(dirIdentityOf(source, opts.SharedHome)) {
+	if sourceDir, openErr := openPinnedDirFresh(opts.SharedHome); openErr == nil {
+		same := root.Identity().matches(sourceDir.Identity())
+		_ = sourceDir.Close()
+		if same {
 			return CodexProjection{}, errors.New("Codex source resolves to the Runtime home")
 		}
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return CodexProjection{}, stripPathError(openErr)
 	}
 	for _, name := range []string{"sessions", projectionAssets} {
 		if err := codexLocalDirectory(root, name); err != nil {
@@ -193,7 +197,10 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	// using a single non-blocking O_NOFOLLOW|O_NONBLOCK openat + fstat so
 	// static FIFOs never hang and corrupt state never leaves orphaned Skill
 	// links behind (P1-6).
-	var previous projectionRecord
+	var (
+		previous         projectionRecord
+		hadPreviousState bool
+	)
 	previousBytes, prevOK, readErr := root.ReadChildRegularNoFollow(projectionState, maxCodexConfigBytes)
 	if readErr != nil {
 		if !errors.Is(readErr, os.ErrNotExist) {
@@ -207,6 +214,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, parseErr
 		}
 		previous = parsedPrevious
+		hadPreviousState = true
 	}
 
 	var (
@@ -225,19 +233,14 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		}
 		// Materialize plugins/cache BEFORE final-graph skill auditing so any
 		// preserved link under skills/ pointing into ../plugins/cache/... is
-		// audited on the final link graph and rolled back on failure (P1-2).
+		// audited on the final link graph. Register rollback BEFORE mutating
+		// plugins/cache so partial failures still restore the prior link (P1-3).
 		openedPluginsDir, plugErr := root.ensureChildDirNoFollow("plugins", 0o700)
 		if plugErr != nil {
 			return CodexProjection{}, stripPathError(plugErr)
 		}
 		pluginsDir = openedPluginsDir
 		defer pluginsDir.Close()
-		pluginsCacheSource := filepath.Join(opts.SharedHome, "plugins", "cache")
-		rbState, cacheErr := syncPluginsCacheLink(pluginsDir, pluginsCacheSource)
-		if cacheErr != nil {
-			return CodexProjection{}, stripPathError(cacheErr)
-		}
-		pluginsCacheState = rbState
 		defer func() {
 			if committed {
 				return
@@ -246,6 +249,10 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 				retErr = errors.Join(retErr, fmt.Errorf("rollback Codex plugins cache link: %w", stripPathError(rbErr)))
 			}
 		}()
+		pluginsCacheSource := filepath.Join(opts.SharedHome, "plugins", "cache")
+		if cacheErr := syncPluginsCacheLink(pluginsDir, pluginsCacheSource, &pluginsCacheState); cacheErr != nil {
+			return CodexProjection{}, stripPathError(cacheErr)
+		}
 
 		// Pin the verified real skills directory handle once (with Windows
 		// no-FILE_SHARE_DELETE lock, P1-10) for sync, exclusive link creation,
@@ -265,8 +272,9 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			}
 		}()
 		// Compute skills, materialize managed links, audit the FINAL link graph
-		// (managed slots + preserved entries + plugins/cache), verify BFS
-		// reachability, and build disable rules BEFORE publishing config.toml.
+		// (managed slots + preserved entries + native visible roots +
+		// already-linked plugins/cache), verify BFS reachability, and build
+		// disable rules BEFORE staging or publishing config.toml.
 		res, syncErr := syncCodexSkills(skillsDir, home, opts.SharedHome, userHome, opts.WorkingDirectory, opts.ProjectRootMarkers, config, logger, opts.testHooks)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
@@ -308,34 +316,63 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		}
 		return CodexProjection{}, ErrCodexConfigLimitExceeded
 	}
-	if previous.Configuration != record.Configuration {
-		if err := removeProjectionFile(root, "models_cache.json"); err != nil {
-			return CodexProjection{}, err
-		}
-	}
-	// Retire the old daemon cache binding. It is not an alternative read format.
-	if err := removeProjectionFile(root, ".models_cache_config.sha256"); err != nil {
+	encodedRecord, err := json.Marshal(record)
+	if err != nil {
 		return CodexProjection{}, err
 	}
-	for _, name := range previous.Assets {
-		if !slices.Contains(record.Assets, name) {
-			if err := removeProjectionFile(root, name); err != nil {
-				return CodexProjection{}, err
+
+	// Stage all auxiliary files, authentication, and pending state/config
+	// payloads FIRST with full rollback backups, run pre-publish final-graph
+	// snapshot verification, and atomically replace config.toml LAST so any
+	// failure leaves old config.toml and projection state intact (P1-4).
+	var (
+		fileBackups     []projectionFileBackup
+		stagedTempFiles []string
+	)
+	backedUp := make(map[string]bool)
+	recordBackup := func(name string) error {
+		if backedUp[name] {
+			return nil
+		}
+		b, bErr := snapshotProjectionFileBackup(root, name)
+		if bErr != nil {
+			return bErr
+		}
+		backedUp[name] = true
+		fileBackups = append(fileBackups, b)
+		return nil
+	}
+	defer func() {
+		if committed {
+			return
+		}
+		for _, tempName := range stagedTempFiles {
+			_ = removeProjectionFile(root, tempName)
+		}
+		for i := len(fileBackups) - 1; i >= 0; i-- {
+			if rbErr := restoreProjectionFileBackup(root, fileBackups[i]); rbErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("rollback Codex projection file %s: %w", filepath.Base(fileBackups[i].name), stripPathError(rbErr)))
 			}
 		}
-	}
-	if !opts.probeOnly {
-		if opts.testHooks != nil && opts.testHooks.onBeforePublishConfig != nil {
-			opts.testHooks.onBeforePublishConfig()
+	}()
+
+	// Apply auxiliary files (all entries in files except config.toml) in
+	// deterministic sorted order before committing state or config.toml.
+	// Back up each entry immediately before mutating it so earlier failures
+	// never touch pre-existing config.toml or .linger-projection.json at all.
+	auxNames := make([]string, 0, len(files))
+	for name := range files {
+		if name == "config.toml" {
+			continue
 		}
-		if verifyErr := verifyFinalProjectionBeforePublish(skillsDir, pluginsDir, filepath.Join(home, "skills"), pluginsCacheState.expectedTarget, syncResult, opts.testHooks); verifyErr != nil {
-			if cleanErr := cleanupProjectedCodexSkills(skillsDir, logger); cleanErr != nil {
-				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(verifyErr, sanitizeCodexSkillSyncError(cleanErr)))
-			}
-			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", verifyErr)
-		}
+		auxNames = append(auxNames, name)
 	}
-	for name, data := range files {
+	slices.Sort(auxNames)
+	for _, name := range auxNames {
+		if err := recordBackup(name); err != nil {
+			return CodexProjection{}, stripPathError(err)
+		}
+		data := files[name]
 		if data == nil {
 			if err := removeProjectionFile(root, name); err != nil {
 				return CodexProjection{}, err
@@ -343,6 +380,9 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		} else if err := replaceProjectionFile(root, name, data); err != nil {
 			return CodexProjection{}, err
 		}
+	}
+	if err := recordBackup("auth.json"); err != nil {
+		return CodexProjection{}, stripPathError(err)
 	}
 	if codexAuthRequired(settings, opts.CodexCustomArgs) {
 		var authErr error
@@ -362,11 +402,68 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
-	encoded, err = json.Marshal(record)
+	if previous.Configuration != record.Configuration {
+		if err := recordBackup("models_cache.json"); err != nil {
+			return CodexProjection{}, stripPathError(err)
+		}
+		if err := removeProjectionFile(root, "models_cache.json"); err != nil {
+			return CodexProjection{}, err
+		}
+	}
+	// Retire the old daemon cache binding. It is not an alternative read format.
+	if err := removeProjectionFile(root, ".models_cache_config.sha256"); err != nil {
+		return CodexProjection{}, err
+	}
+	for _, name := range previous.Assets {
+		if !slices.Contains(record.Assets, name) {
+			if err := recordBackup(name); err != nil {
+				return CodexProjection{}, stripPathError(err)
+			}
+			if err := removeProjectionFile(root, name); err != nil {
+				return CodexProjection{}, err
+			}
+		}
+	}
+
+	// Stage .linger-projection.json.pending and config.toml.pending BEFORE
+	// final-graph pre-publish verification so committing is a pure atomic pair
+	// of renames with config.toml replaced LAST (P1-4).
+	statePending, err := stageProjectionFile(root, projectionState, encodedRecord)
 	if err != nil {
 		return CodexProjection{}, err
 	}
-	if err := replaceProjectionFile(root, projectionState, encoded); err != nil {
+	stagedTempFiles = append(stagedTempFiles, statePending)
+
+	configPending, err := stageProjectionFile(root, "config.toml", files["config.toml"])
+	if err != nil {
+		return CodexProjection{}, err
+	}
+	stagedTempFiles = append(stagedTempFiles, configPending)
+
+	if !opts.probeOnly {
+		if opts.testHooks != nil && opts.testHooks.onBeforePublishConfig != nil {
+			opts.testHooks.onBeforePublishConfig()
+		}
+		if verifyErr := verifyFinalProjectionBeforePublish(root, skillsDir, pluginsDir, home, pluginsCacheState, syncResult, opts.testHooks); verifyErr != nil {
+			if cleanErr := cleanupProjectedCodexSkills(skillsDir, logger); cleanErr != nil {
+				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(verifyErr, sanitizeCodexSkillSyncError(cleanErr)))
+			}
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", verifyErr)
+		}
+	}
+	backedUp[projectionState] = true
+	fileBackups = append(fileBackups, projectionFileBackup{
+		name:    projectionState,
+		existed: hadPreviousState,
+		data:    previousBytes,
+	})
+	if err := root.Rename(statePending, projectionState); err != nil {
+		return CodexProjection{}, err
+	}
+	if err := recordBackup("config.toml"); err != nil {
+		return CodexProjection{}, stripPathError(err)
+	}
+	if err := root.Rename(configPending, "config.toml"); err != nil {
 		return CodexProjection{}, err
 	}
 	committed = true
@@ -447,10 +544,14 @@ func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, config
 		return fmt.Errorf("project Codex skills: %w", sanitizedErr)
 	}
 	defer root.Close()
-	if source, statErr := os.Stat(opts.SharedHome); statErr == nil {
-		if root.Identity().matches(dirIdentityOf(source, opts.SharedHome)) {
+	if sourceDir, openErr := openPinnedDirFresh(opts.SharedHome); openErr == nil {
+		same := root.Identity().matches(sourceDir.Identity())
+		_ = sourceDir.Close()
+		if same {
 			return errors.New("Codex source resolves to the Runtime home")
 		}
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return stripPathError(openErr)
 	}
 	previousBytes, prevOK, readErr := root.ReadChildRegularNoFollow(projectionState, maxCodexConfigBytes)
 	if readErr != nil {
@@ -487,9 +588,24 @@ func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, config
 	return fmt.Errorf("project Codex skills: %w", sanitizedErr)
 }
 
+func containsMultiUnwrap(err error) bool {
+	for cur := err; cur != nil; {
+		if _, ok := cur.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		single, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		cur = single.Unwrap()
+	}
+	return false
+}
+
 // sanitizeCodexSkillSyncError removes raw host filesystem paths from known
-// unreadable-directory and unreadable-config errors while preserving errors.Is
-// chains (including errors.Join cleanup failures).
+// unreadable-directory and unreadable-config errors while recursively
+// unwrapping single-wrapped multi-errors (errors.Join) so sibling errors.Is
+// branches are never collapsed (P2-3).
 func sanitizeCodexSkillSyncError(err error) error {
 	if err == nil {
 		return nil
@@ -502,7 +618,28 @@ func sanitizeCodexSkillSyncError(err error) error {
 				sanitized = append(sanitized, sanitizeCodexSkillSyncError(part))
 			}
 		}
+		if len(sanitized) == 0 {
+			return nil
+		}
+		if len(sanitized) == 1 {
+			return sanitized[0]
+		}
 		return errors.Join(sanitized...)
+	}
+	if trusted, ok := err.(*trustedSkillError); ok { //nolint:errorlint // preserve trusted symbolic label unless wrapping multi-error
+		if trusted.err != nil {
+			if containsMultiUnwrap(trusted.err) {
+				return sanitizeCodexSkillSyncError(trusted.err)
+			}
+			inner := sanitizeCodexSkillSyncError(trusted.err)
+			return &trustedSkillError{msg: trusted.msg, err: inner}
+		}
+		return trusted
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := single.Unwrap(); inner != nil && containsMultiUnwrap(inner) {
+			return sanitizeCodexSkillSyncError(inner)
+		}
 	}
 	switch {
 	case errors.Is(err, ErrSkillDirectoryUnreadable):
@@ -673,62 +810,104 @@ func readProjectionSource(path string) ([]byte, error) {
 }
 
 type pluginsCacheRollbackState struct {
-	mutated        bool
-	hadPriorLink   bool
-	priorTarget    string
-	expectedTarget string
+	mutated          bool
+	hadPriorLink     bool
+	priorTarget      string
+	createdLink      bool
+	createdID        childEntryIdentity
+	expectedTarget   string
+	expectedTargetID dirIdentity
 }
 
 // syncPluginsCacheLink updates <home>/plugins/cache strictly through the pinned
-// pluginsDir handle BEFORE final-graph skill auditing (P1-2) and records prior
-// state so any subsequent projection failure rolls back the link atomically.
-func syncPluginsCacheLink(pluginsDir *pinnedDir, source string) (pluginsCacheRollbackState, error) {
+// pluginsDir handle BEFORE final-graph skill auditing (P1-2, P1-3). It refuses
+// to overwrite or remove unmanaged real files/directories and records prior
+// link state into *state BEFORE mutating so rollback always restores the prior
+// state even if link creation fails partway through.
+func syncPluginsCacheLink(pluginsDir *pinnedDir, source string, state *pluginsCacheRollbackState) error {
 	source = filepath.Clean(source)
-	var state pluginsCacheRollbackState
-	if priorInfo, err := pluginsDir.lstatChild("cache"); err == nil && isLinkFileInfo(priorInfo) {
-		if target, readErr := pluginsDir.readlinkChild("cache"); readErr == nil {
-			state.hadPriorLink = true
-			state.priorTarget = target
+	if priorInfo, err := pluginsDir.lstatChild("cache"); err == nil {
+		if !isLinkFileInfo(priorInfo) {
+			return errors.New("Codex plugins cache must be a symlink or absent")
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return state, err
+		target, readErr := pluginsDir.readlinkChild("cache")
+		if readErr != nil {
+			return readErr
+		}
+		state.hadPriorLink = true
+		state.priorTarget = target
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
-	sourceInfo, statErr := os.Stat(source)
+	_, sourceID, statErr := statDirWithIdentity(source)
 	if errors.Is(statErr, os.ErrNotExist) {
-		if removeErr := pluginsDir.removeChildTree("cache"); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return state, removeErr
+		if state.hadPriorLink {
+			state.mutated = true
+			if removeErr := pluginsDir.removeChild("cache"); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return removeErr
+			}
 		}
-		state.mutated = state.hadPriorLink
-		return state, nil
+		return nil
 	}
+	sourceIsDir := statErr == nil
 	if statErr != nil {
-		return state, statErr
+		if !isNotDirError(statErr) {
+			return statErr
+		}
+		// Non-directory source (rare): verify stat without blocking.
+		if _, stErr := os.Stat(source); stErr != nil {
+			return stErr
+		}
 	}
 	state.expectedTarget = source
+	state.expectedTargetID = sourceID
 	if state.hadPriorLink && filepath.Clean(state.priorTarget) == source {
-		return state, nil
+		return nil
 	}
-	if removeErr := pluginsDir.removeChildTree("cache"); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		return state, removeErr
+	// Mark mutated BEFORE removing the prior link so a creation failure still
+	// triggers rollbackPluginsCacheLink to restore priorTarget (P1-3).
+	state.mutated = true
+	if state.hadPriorLink {
+		if removeErr := pluginsDir.removeChild("cache"); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return removeErr
+		}
 	}
-	if sourceInfo.IsDir() {
+	if sourceIsDir {
 		if err := createExclusiveDirectoryLinkInDir(pluginsDir, "cache", source); err != nil {
-			return state, err
+			return err
 		}
 	} else if err := pluginsDir.symlinkChild(source, "cache"); err != nil {
-		return state, err
+		return err
 	}
-	state.mutated = true
-	return state, nil
+	cid, exists, idErr := pluginsDir.lstatChildIdentity("cache")
+	if idErr != nil || !exists {
+		return ErrSkillDirectoryUnreadable
+	}
+	state.createdLink = true
+	state.createdID = cid
+	return nil
 }
 
 func rollbackPluginsCacheLink(pluginsDir *pinnedDir, state pluginsCacheRollbackState) error {
 	if pluginsDir == nil || !state.mutated {
 		return nil
 	}
-	if err := pluginsDir.removeChild("cache"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	cid, exists, lerr := pluginsDir.lstatChildIdentity("cache")
+	if lerr != nil {
+		return lerr
+	}
+	if exists {
+		info, infoErr := pluginsDir.lstatChild("cache")
+		if infoErr != nil || !isLinkFileInfo(info) {
+			return errors.New("Codex plugins cache changed to non-link before rollback")
+		}
+		if state.createdLink && !state.createdID.same(cid) {
+			return errors.New("Codex plugins cache link identity changed before rollback")
+		}
+		if err := pluginsDir.removeChild("cache"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	if state.hadPriorLink && state.priorTarget != "" {
 		if info, statErr := os.Stat(state.priorTarget); statErr == nil && info.IsDir() {
@@ -737,6 +916,84 @@ func rollbackPluginsCacheLink(pluginsDir *pinnedDir, state pluginsCacheRollbackS
 		return pluginsDir.symlinkChild(state.priorTarget, "cache")
 	}
 	return nil
+}
+
+type projectionFileBackup struct {
+	name       string
+	existed    bool
+	isSymlink  bool
+	linkTarget string
+	data       []byte
+}
+
+func snapshotProjectionFileBackup(root *pinnedDir, name string) (projectionFileBackup, error) {
+	backup := projectionFileBackup{name: name}
+	if isValidSinglePathComponent(name) {
+		info, err := root.lstatChild(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return backup, nil
+		}
+		if err != nil {
+			return backup, err
+		}
+		if isLinkFileInfo(info) {
+			target, rErr := root.readlinkChild(name)
+			if rErr != nil {
+				return backup, rErr
+			}
+			backup.existed = true
+			backup.isSymlink = true
+			backup.linkTarget = target
+			return backup, nil
+		}
+	}
+	data, ok, err := root.ReadLocalRegularNoFollow(name, 32<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return backup, nil
+	}
+	if err != nil {
+		return backup, err
+	}
+	if !ok {
+		return backup, errors.New("existing Codex projection file is not a bounded regular file")
+	}
+	backup.existed = true
+	backup.data = data
+	return backup, nil
+}
+
+func restoreProjectionFileBackup(root *pinnedDir, backup projectionFileBackup) error {
+	if !backup.existed {
+		return removeProjectionFile(root, backup.name)
+	}
+	if backup.isSymlink {
+		if err := removeProjectionFile(root, backup.name); err != nil {
+			return err
+		}
+		return root.symlinkChild(backup.linkTarget, backup.name)
+	}
+	return replaceProjectionFile(root, backup.name, backup.data)
+}
+
+func stageProjectionFile(root projectionDirHandle, name string, data []byte) (string, error) {
+	if !filepath.IsLocal(name) {
+		return "", errors.New("invalid projection destination")
+	}
+	temporary := name + ".pending"
+	if err := removeProjectionFile(root, temporary); err != nil {
+		return "", err
+	}
+	out, err := root.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := out.Write(data)
+	closeErr := out.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = root.Remove(temporary)
+		return "", err
+	}
+	return temporary, nil
 }
 
 func openExistingCodexProjectionRoot(path string) (*pinnedDir, error) {

@@ -26,6 +26,9 @@ func isWindowsReparsePoint(info os.FileInfo) bool {
 	if info == nil {
 		return false
 	}
+	if winfo, ok := info.(windowsHandleFileInfo); ok {
+		return winfo.attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	}
 	attr, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	return ok && attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
@@ -41,13 +44,62 @@ const (
 	codexCLINOENTErrorBytes = len("The system cannot find the file specified. (os error 2)")
 )
 
-func windowsIdentityFromHandle(handle windows.Handle) (dirIdentity, uint32, error) {
+// windowsHandleFileInfo captures FileInfo and physical volume/file-index
+// identity synchronously from a single opened Win32 handle via
+// GetFileInformationByHandle, eliminating Go's lazy os.Stat file-ID loading
+// and avoiding any path re-open in platformFileIdentityKey (P1-8, P1-9).
+type windowsHandleFileInfo struct {
+	name    string
+	size    int64
+	mode    os.FileMode
+	modTime time.Time
+	attrs   uint32
+	vol     uint32
+	idxHi   uint32
+	idxLo   uint32
+	hasID   bool
+}
+
+func (w windowsHandleFileInfo) Name() string       { return w.name }
+func (w windowsHandleFileInfo) Size() int64        { return w.size }
+func (w windowsHandleFileInfo) Mode() os.FileMode  { return w.mode }
+func (w windowsHandleFileInfo) ModTime() time.Time { return w.modTime }
+func (w windowsHandleFileInfo) IsDir() bool        { return w.mode.IsDir() }
+func (w windowsHandleFileInfo) Sys() any           { return nil }
+
+func windowsFileInfoFromByHandle(name string, bh *windows.ByHandleFileInformation) windowsHandleFileInfo {
+	var mode os.FileMode = 0o666
+	if bh.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
+		mode = 0o444
+	}
+	if bh.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		mode |= os.ModeDir | 0o111
+	}
+	if bh.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		mode |= os.ModeIrregular
+	}
+	return windowsHandleFileInfo{
+		name:    name,
+		size:    (int64(bh.FileSizeHigh) << 32) | int64(bh.FileSizeLow),
+		mode:    mode,
+		modTime: time.Unix(0, bh.LastWriteTime.Nanoseconds()),
+		attrs:   bh.FileAttributes,
+		vol:     bh.VolumeSerialNumber,
+		idxHi:   bh.FileIndexHigh,
+		idxLo:   bh.FileIndexLow,
+		hasID:   true,
+	}
+}
+
+func windowsIdentityFromHandle(handle windows.Handle, baseName string) (windowsHandleFileInfo, dirIdentity, uint32, error) {
 	var byHandle windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &byHandle); err != nil {
-		return dirIdentity{}, 0, err
+		return windowsHandleFileInfo{}, dirIdentity{}, 0, err
 	}
+	winfo := windowsFileInfoFromByHandle(baseName, &byHandle)
 	fileIndex := (uint64(byHandle.FileIndexHigh) << 32) | uint64(byHandle.FileIndexLow)
-	return dirIdentity{
+	return winfo, dirIdentity{
+		info:      winfo,
 		dev:       uint64(byHandle.VolumeSerialNumber),
 		ino:       fileIndex,
 		useDevIno: true,
@@ -66,37 +118,22 @@ func windowsFinalPathFromHandle(handle windows.Handle) (string, error) {
 	return normalizeWindowsFinalPath(windows.UTF16ToString(buf[:n]))
 }
 
-func platformFileIdentityKey(_ os.FileInfo, path string) (uint64, uint64, bool) {
-	if path == "" {
+// platformFileIdentityKey reads synchronously captured (VolumeSerialNumber,
+// FileIndex) directly from a handle-backed windowsHandleFileInfo and NEVER
+// re-opens a path from disk (P1-8).
+func platformFileIdentityKey(info os.FileInfo, _ string) (uint64, uint64, bool) {
+	if info == nil {
 		return 0, 0, false
 	}
-	name, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return 0, 0, false
+	if winfo, ok := info.(windowsHandleFileInfo); ok && winfo.hasID {
+		return uint64(winfo.vol), (uint64(winfo.idxHi) << 32) | uint64(winfo.idxLo), true
 	}
-	handle, err := windows.CreateFile(
-		name,
-		windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS,
-		0,
-	)
-	if err != nil {
-		return 0, 0, false
-	}
-	defer windows.CloseHandle(handle)
-	id, _, err := windowsIdentityFromHandle(handle)
-	if err != nil || !id.useDevIno {
-		return 0, 0, false
-	}
-	return id.dev, id.ino, true
+	return 0, 0, false
 }
 
-// windowsFinalPathAndIdentity resolves final canonical path AND synchronously
-// captures (VolumeSerialNumber, FileIndex) from the EXACT same opened handle,
-// eliminating Go's lazy os.Stat file-ID loading window (P1-9).
+// windowsFinalPathAndIdentity resolves the final canonical path AND
+// synchronously captures (VolumeSerialNumber, FileIndex, FileInfo) from the
+// EXACT same opened handle without any secondary os.Stat re-open (P1-8, P1-9).
 func windowsFinalPathAndIdentity(path string, requireDir bool) (string, dirIdentity, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -112,22 +149,19 @@ func windowsFinalPathAndIdentity(path string, requireDir bool) (string, dirIdent
 		0,
 	)
 	if err != nil {
-		return "", dirIdentity{}, err
+		return "", dirIdentity{}, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	defer windows.CloseHandle(handle)
-	id, attrs, err := windowsIdentityFromHandle(handle)
+	normalized, err := windowsFinalPathFromHandle(handle)
+	if err != nil {
+		return "", dirIdentity{}, err
+	}
+	_, id, attrs, err := windowsIdentityFromHandle(handle, filepath.Base(normalized))
 	if err != nil {
 		return "", dirIdentity{}, err
 	}
 	if requireDir && attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return "", dirIdentity{}, syscall.ENOTDIR
-	}
-	normalized, err := windowsFinalPathFromHandle(handle)
-	if err != nil {
-		return "", dirIdentity{}, err
-	}
-	if info, statErr := os.Stat(normalized); statErr == nil {
-		id.info = info
 	}
 	return normalized, id, nil
 }
@@ -140,6 +174,10 @@ func resolveDirEntryLinkTargetPlatform(entryPath string, _ os.FileInfo) (string,
 	return normalized, err
 }
 
+func resolveDirEntryLinkTargetWithIdentityPlatform(entryPath string, _ os.FileInfo) (string, dirIdentity, error) {
+	return windowsFinalPathAndIdentity(entryPath, false)
+}
+
 func resolveRealDirPathPlatform(path string) (string, error) {
 	normalized, _, err := windowsFinalPathAndIdentity(path, true)
 	return normalized, err
@@ -149,28 +187,58 @@ func resolveRealDirPathWithIdentityPlatform(path string) (string, dirIdentity, e
 	return windowsFinalPathAndIdentity(path, true)
 }
 
+func statDirWithIdentityPlatform(path string) (os.FileInfo, dirIdentity, error) {
+	_, id, err := windowsFinalPathAndIdentity(path, true)
+	if err != nil {
+		return nil, dirIdentity{}, err
+	}
+	return id.info, id, nil
+}
+
+func lstatNoFollowDirIdentityPlatform(path string) (os.FileInfo, dirIdentity, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, dirIdentity{}, err
+	}
+	handle, err := windows.CreateFile(
+		name,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return nil, dirIdentity{}, &os.PathError{Op: "lstat", Path: path, Err: err}
+	}
+	defer windows.CloseHandle(handle)
+	winfo, id, _, err := windowsIdentityFromHandle(handle, filepath.Base(path))
+	if err != nil {
+		return nil, dirIdentity{}, err
+	}
+	return winfo, id, nil
+}
+
 func resolveRealFilePathPlatform(path string) (string, error) {
 	normalized, _, err := windowsFinalPathAndIdentity(path, false)
 	return normalized, err
 }
 
 func openDirNonBlocking(dir string) (*os.File, error) {
-	info, err := os.Stat(dir)
+	_, expectedID, err := windowsFinalPathAndIdentity(dir, true)
 	if err != nil {
 		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, syscall.ENOTDIR
 	}
 	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	fdInfo, statErr := f.Stat()
-	if statErr != nil || !fdInfo.IsDir() || !os.SameFile(info, fdInfo) {
+	_, fdID, attrs, idErr := windowsIdentityFromHandle(windows.Handle(f.Fd()), filepath.Base(dir))
+	if idErr != nil || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || !expectedID.matches(fdID) {
 		_ = f.Close()
-		if statErr != nil {
-			return nil, statErr
+		if idErr != nil {
+			return nil, idErr
 		}
 		return nil, syscall.ENOTDIR
 	}
@@ -215,7 +283,7 @@ func openPinnedDirInternal(dir string, noFollowLock bool) (*pinnedDir, error) {
 		if err != nil {
 			return nil, &os.PathError{Op: "open", Path: dir, Err: err}
 		}
-		hid, attrs, idErr := windowsIdentityFromHandle(h)
+		_, hid, attrs, idErr := windowsIdentityFromHandle(h, filepath.Base(dir))
 		if idErr != nil {
 			_ = windows.CloseHandle(h)
 			return nil, idErr
@@ -243,22 +311,15 @@ func openPinnedDirInternal(dir string, noFollowLock bool) (*pinnedDir, error) {
 		cleanupLock()
 		return nil, err
 	}
-	fdInfo, statErr := f.Stat()
-	if statErr != nil || !fdInfo.IsDir() {
+	fdWinfo, fdID, fdAttrs, fdIDErr := windowsIdentityFromHandle(windows.Handle(f.Fd()), filepath.Base(dir))
+	if fdIDErr != nil || fdAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		_ = f.Close()
 		cleanupLock()
-		if statErr != nil {
-			return nil, statErr
+		if fdIDErr != nil {
+			return nil, fdIDErr
 		}
 		return nil, syscall.ENOTDIR
 	}
-	fdID, _, fdIDErr := windowsIdentityFromHandle(windows.Handle(f.Fd()))
-	if fdIDErr != nil {
-		_ = f.Close()
-		cleanupLock()
-		return nil, fdIDErr
-	}
-	fdID.info = fdInfo
 	if noFollowLock && !id.matches(fdID) {
 		_ = f.Close()
 		cleanupLock()
@@ -270,13 +331,21 @@ func openPinnedDirInternal(dir string, noFollowLock bool) (*pinnedDir, error) {
 		cleanupLock()
 		return nil, rootErr
 	}
-	rootInfo, rootStatErr := dirRoot.Stat(".")
-	if rootStatErr != nil || !rootInfo.IsDir() || !os.SameFile(fdInfo, rootInfo) {
+	rootDot, rootOpenErr := dirRoot.Open(".")
+	if rootOpenErr != nil {
 		_ = dirRoot.Close()
 		_ = f.Close()
 		cleanupLock()
-		if rootStatErr != nil {
-			return nil, rootStatErr
+		return nil, rootOpenErr
+	}
+	_, rootID, rootAttrs, rootIDErr := windowsIdentityFromHandle(windows.Handle(rootDot.Fd()), filepath.Base(dir))
+	_ = rootDot.Close()
+	if rootIDErr != nil || rootAttrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || !fdID.matches(rootID) {
+		_ = dirRoot.Close()
+		_ = f.Close()
+		cleanupLock()
+		if rootIDErr != nil {
+			return nil, rootIDErr
 		}
 		return nil, ErrSkillDirectoryUnreadable
 	}
@@ -285,7 +354,7 @@ func openPinnedDirInternal(dir string, noFollowLock bool) (*pinnedDir, error) {
 		file:       f,
 		root:       dirRoot,
 		lockHandle: lockHandle,
-		info:       fdInfo,
+		info:       fdWinfo,
 		id:         fdID,
 	}, nil
 }
@@ -382,7 +451,16 @@ func (d *pinnedDir) lstatChild(name string) (os.FileInfo, error) {
 }
 
 func (d *pinnedDir) lstatChildIdentity(name string) (childEntryIdentity, bool, error) {
-	info, err := d.lstatChild(name)
+	if !isValidSinglePathComponent(name) {
+		return childEntryIdentity{}, false, ErrSkillDirectoryUnreadable
+	}
+	baseDir := d.path
+	if d.lockHandle != 0 {
+		if lockedPath, err := windowsFinalPathFromHandle(d.lockHandle); err == nil {
+			baseDir = lockedPath
+		}
+	}
+	winfo, id, err := lstatNoFollowDirIdentityPlatform(filepath.Join(baseDir, name))
 	if errors.Is(err, os.ErrNotExist) {
 		return childEntryIdentity{}, false, nil
 	}
@@ -390,8 +468,12 @@ func (d *pinnedDir) lstatChildIdentity(name string) (childEntryIdentity, bool, e
 		return childEntryIdentity{}, false, err
 	}
 	return childEntryIdentity{
-		key:  fileIdentityKeyOf(info, filepath.Join(d.path, name)),
-		info: info,
+		key: fileIdentityKey{
+			dev:       id.dev,
+			ino:       id.ino,
+			useDevIno: id.useDevIno,
+		},
+		info: winfo,
 	}, true, nil
 }
 
@@ -413,15 +495,69 @@ func (d *pinnedDir) openChildRegularNoFollow(name string) (file *os.File, info o
 	if openErr != nil {
 		return nil, nil, false, openErr
 	}
-	st, statErr := f.Stat()
-	if statErr != nil || !st.Mode().IsRegular() || !os.SameFile(linfo, st) {
+	winfo, fdID, attrs, idErr := windowsIdentityFromHandle(windows.Handle(f.Fd()), name)
+	if idErr != nil || attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = f.Close()
-		if statErr != nil {
-			return nil, nil, false, statErr
+		if idErr != nil {
+			return nil, nil, false, idErr
 		}
 		return nil, nil, false, ErrSkillDirectoryUnreadable
 	}
-	return f, st, false, nil
+	// Verify opened handle identity matches no-follow child identity to defeat swap races.
+	cid, exists, cidErr := d.lstatChildIdentity(name)
+	if cidErr != nil || !exists || !cid.matches(winfo, "") {
+		_ = f.Close()
+		if cidErr != nil {
+			return nil, nil, false, cidErr
+		}
+		return nil, nil, false, ErrSkillDirectoryUnreadable
+	}
+	_ = fdID
+	return f, winfo, false, nil
+}
+
+func (d *pinnedDir) openChildReadFollowNonBlocking(name string) (*os.File, error) {
+	if !isValidSinglePathComponent(name) {
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	return d.root.OpenFile(name, antigravitySeedReadFlags, 0)
+}
+
+func (d *pinnedDir) ReadLocalRegularNoFollow(name string, maxBytes int64) ([]byte, bool, error) {
+	cleaned := filepath.Clean(name)
+	if !filepath.IsLocal(cleaned) || cleaned == "." {
+		return nil, false, errors.New("invalid local path")
+	}
+	linfo, err := d.root.Lstat(cleaned)
+	if err != nil {
+		return nil, false, err
+	}
+	if isLinkFileInfo(linfo) || !linfo.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	f, openErr := d.root.OpenFile(cleaned, antigravitySeedReadFlags, 0)
+	if openErr != nil {
+		return nil, false, openErr
+	}
+	defer f.Close()
+	winfo, _, attrs, idErr := windowsIdentityFromHandle(windows.Handle(f.Fd()), filepath.Base(cleaned))
+	if idErr != nil || attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		if idErr != nil {
+			return nil, false, idErr
+		}
+		return nil, false, nil
+	}
+	if winfo.Size() > maxBytes {
+		return nil, false, nil
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, nil
+	}
+	return data, true, nil
 }
 
 func (d *pinnedDir) ReadChildRegularNoFollow(name string, maxBytes int64) ([]byte, bool, error) {

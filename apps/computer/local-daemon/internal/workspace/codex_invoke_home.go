@@ -77,6 +77,15 @@ func PrepareCodexInvokeHome(home, sourceHome, codexVersion string, modelsCache C
 		return CodexInvokeHome{}, err
 	}
 	defer root.Close()
+	if sourceDir, openErr := openPinnedDirFresh(sourceHome); openErr == nil {
+		same := root.Identity().matches(sourceDir.Identity())
+		_ = sourceDir.Close()
+		if same {
+			return CodexInvokeHome{}, errors.New("Codex source resolves to the target home")
+		}
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return CodexInvokeHome{}, stripPathError(openErr)
+	}
 	if err := replaceProjectionFile(root, "config.toml", projected); err != nil {
 		return CodexInvokeHome{}, err
 	}

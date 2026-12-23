@@ -50,8 +50,57 @@ func resolveDirEntryLinkTargetPlatform(entryPath string, _ os.FileInfo) (string,
 	return filepath.EvalSymlinks(entryPath)
 }
 
+func resolveDirEntryLinkTargetWithIdentityPlatform(entryPath string, _ os.FileInfo) (string, dirIdentity, error) {
+	resolved, err := filepath.EvalSymlinks(entryPath)
+	if err != nil {
+		return "", dirIdentity{}, err
+	}
+	resolved = filepath.Clean(resolved)
+	f, openErr := openDirNonBlocking(resolved)
+	if openErr == nil {
+		defer f.Close()
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return "", dirIdentity{}, statErr
+		}
+		return resolved, dirIdentityOf(info, resolved), nil
+	}
+	if isNotDirError(openErr) {
+		info, statErr := os.Stat(resolved)
+		if statErr != nil {
+			return "", dirIdentity{}, statErr
+		}
+		return resolved, dirIdentityOf(info, resolved), nil
+	}
+	return "", dirIdentity{}, openErr
+}
+
 func resolveRealDirPathPlatform(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
+}
+
+func statDirWithIdentityPlatform(path string) (os.FileInfo, dirIdentity, error) {
+	f, err := openDirNonBlocking(path)
+	if err != nil {
+		return nil, dirIdentity{}, err
+	}
+	defer f.Close()
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return nil, dirIdentity{}, statErr
+	}
+	if !info.IsDir() {
+		return nil, dirIdentity{}, syscall.ENOTDIR
+	}
+	return info, dirIdentityOf(info, path), nil
+}
+
+func lstatNoFollowDirIdentityPlatform(path string) (os.FileInfo, dirIdentity, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, dirIdentity{}, err
+	}
+	return info, dirIdentityOf(info, path), nil
 }
 
 func resolveRealDirPathWithIdentityPlatform(path string) (string, dirIdentity, error) {
@@ -60,19 +109,11 @@ func resolveRealDirPathWithIdentityPlatform(path string) (string, dirIdentity, e
 		return "", dirIdentity{}, err
 	}
 	resolved = filepath.Clean(resolved)
-	f, err := openDirNonBlocking(resolved)
+	_, id, err := statDirWithIdentityPlatform(resolved)
 	if err != nil {
 		return "", dirIdentity{}, err
 	}
-	defer f.Close()
-	info, statErr := f.Stat()
-	if statErr != nil {
-		return "", dirIdentity{}, statErr
-	}
-	if !info.IsDir() {
-		return "", dirIdentity{}, syscall.ENOTDIR
-	}
-	return resolved, dirIdentityOf(info, resolved), nil
+	return resolved, id, nil
 }
 
 func resolveRealFilePathPlatform(path string) (string, error) {
@@ -645,6 +686,45 @@ func (d *pinnedDir) resolveParentAndBase(name string) (*pinnedDir, string, bool,
 		owned = true
 	}
 	return cur, base, owned, nil
+}
+
+func (d *pinnedDir) openChildReadFollowNonBlocking(name string) (*os.File, error) {
+	if !isValidSinglePathComponent(name) {
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	rawConn, err := d.file.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		fd      int
+		openErr error
+	)
+	if ctrlErr := rawConn.Control(func(dirFD uintptr) {
+		for {
+			fd, openErr = unix.Openat(int(dirFD), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if !errors.Is(openErr, unix.EINTR) {
+				break
+			}
+		}
+	}); ctrlErr != nil {
+		return nil, ctrlErr
+	}
+	if openErr != nil {
+		return nil, &os.PathError{Op: "openat", Path: filepath.Join(d.path, name), Err: openErr}
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(d.path, name)), nil
+}
+
+func (d *pinnedDir) ReadLocalRegularNoFollow(name string, maxBytes int64) ([]byte, bool, error) {
+	parent, base, owned, err := d.resolveParentAndBase(name)
+	if err != nil {
+		return nil, false, err
+	}
+	if owned {
+		defer parent.Close()
+	}
+	return parent.ReadChildRegularNoFollow(base, maxBytes)
 }
 
 func (d *pinnedDir) Open(name string) (*os.File, error) {
