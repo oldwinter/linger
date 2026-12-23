@@ -680,12 +680,12 @@ export function VaultMirrorBrowser({
 
       {/* Expert Mode: Retention & Sync Policy Card */}
       {isExpert ? (
-        <section className="rounded-xl border border-app-border bg-app-surface p-4">
+        <section className="@container rounded-xl border border-app-border bg-app-surface p-4">
           <h3 className="text-xs font-medium text-app-ink">
             {t(m.expertPolicyTitle)}
           </h3>
           <form
-            className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
+            className="mt-3 grid grid-cols-1 gap-3 @sm:grid-cols-2 @xl:grid-cols-3 @4xl:grid-cols-[max-content_repeat(4,minmax(0,1fr))_auto] @4xl:gap-x-2"
             onSubmit={(e) => void handlePolicySubmit(e)}
           >
             <label className="flex items-center gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-ink">
@@ -733,27 +733,26 @@ export function VaultMirrorBrowser({
               />
             </label>
 
-            <div className="flex items-end gap-2">
-              <label className="flex flex-1 flex-col gap-1 text-[11px] text-app-muted">
-                <span>{t(m.expertMaxSizeLabel)}</span>
-                <input
-                  className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
-                  max={1024}
-                  min={10}
-                  onChange={(e) => setMaxMiBDraft(e.target.value)}
-                  type="number"
-                  value={maxMiBDraft}
-                />
-              </label>
-              <Button
-                loading={policySaving}
-                size="compact"
-                tone="secondary"
-                type="submit"
-              >
-                {t(m.expertSavePolicy)}
-              </Button>
-            </div>
+            <label className="flex flex-col gap-1 text-[11px] text-app-muted">
+              <span>{t(m.expertMaxSizeLabel)}</span>
+              <input
+                className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
+                max={1024}
+                min={10}
+                onChange={(e) => setMaxMiBDraft(e.target.value)}
+                type="number"
+                value={maxMiBDraft}
+              />
+            </label>
+            <Button
+              className="self-end justify-self-end"
+              loading={policySaving}
+              size="compact"
+              tone="secondary"
+              type="submit"
+            >
+              {t(m.expertSavePolicy)}
+            </Button>
           </form>
         </section>
       ) : null}

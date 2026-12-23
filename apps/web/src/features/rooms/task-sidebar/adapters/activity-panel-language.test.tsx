@@ -587,6 +587,71 @@ describe("activity panels in the language on screen", () => {
     },
   );
 
+  it("discards open diagnostics while the activity panel stays mounted but hidden", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const run: TeamHubRunStatus = {
+      agent: { display_name: "Sample", id: "sample-agent", kind: "agent" },
+      created_at: stamp,
+      updated_at: stamp,
+      id: "sample-run",
+      replied: false,
+      revision: 1,
+      room_id: "sample-room",
+      run_id: "sample-run",
+      status: "aborted",
+      failure: { code: "execution_failed" },
+    };
+    client.setQueryData(roomRunStatusesQueryKey("sample-tenant", run.room_id), {
+      livePublishers: 1,
+      items: [run],
+    });
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/runs/{runId}/runtime-presentation-events",
+      () => ({
+        has_more: false,
+        items: [],
+        published_through_ordinal: "0",
+      }),
+    );
+    const view = (hidden: boolean) => (
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AgentLiveActivityPanelTab
+              actorId={run.agent.id}
+              actorName={run.agent.display_name}
+              hidden={hidden}
+              messagesRoomId={run.room_id}
+              roomId={run.room_id}
+              runId={run.run_id}
+              tenantId="sample-tenant"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(false));
+    const panel = screen.getByTestId("agent-live-activity-panel");
+    fireEvent.click(
+      await screen.findByTestId("open-failure-diagnostics-package"),
+    );
+    expect(screen.getByRole("dialog")).toBeVisible();
+    rerender(view(true));
+    expect(panel).toHaveAttribute("hidden");
+    expect(
+      screen.queryByTestId("failure-diagnostics-package-dialog"),
+    ).toBeNull();
+    rerender(view(false));
+    expect(screen.getByTestId("agent-live-activity-panel")).toBe(panel);
+    expect(
+      screen.queryByTestId("failure-diagnostics-package-dialog"),
+    ).toBeNull();
+  });
+
   it("words a Task's activity panel in Chinese and dates it the Chinese way", async () => {
     await setLanguage("zh-CN");
     renderTaskPanel();

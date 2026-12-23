@@ -1,7 +1,7 @@
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { connectorMessages as m } from "./connectors.messages";
+import { webSearchSourceMessages as m } from "./web-search-sources.messages";
 
 type WebSearchSourceKey =
   | "google"

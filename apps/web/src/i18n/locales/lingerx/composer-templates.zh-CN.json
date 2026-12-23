@@ -1,0 +1,13 @@
+{
+  "composerTemplates": {
+    "templates": "填空模板",
+    "back": "返回斜杠菜单",
+    "hint": "插入草稿后，直接输入即可填空。",
+    "email": "写封邮件",
+    "emailText": "给【收件人】写封邮件，说明【事项】。",
+    "checklist": "整理成清单",
+    "checklistText": "请把【内容】按优先级列成待办清单。",
+    "compare": "比较两个选择",
+    "compareText": "比较【选项一】和【选项二】的优缺点。"
+  }
+}

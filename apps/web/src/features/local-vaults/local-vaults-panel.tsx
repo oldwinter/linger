@@ -367,6 +367,7 @@ export function LocalVaultsPanel({
       ) : (
         <div className="space-y-3" data-local-vault-cards="true">
           {vaults.map((vault) => {
+            const vaultName = vault.label || vault.vault_name;
             const isHighlighted = highlightedVaultId === vault.vault_id;
             const isBusy = busyVaultId === vault.vault_id;
             const isAttached = attachedVaultIds?.has(vault.vault_id) ?? false;
@@ -388,6 +389,7 @@ export function LocalVaultsPanel({
 
             return (
               <article
+                aria-label={vaultName}
                 className={`min-w-0 rounded-xl border bg-card p-3.5 ${
                   isHighlighted ? "border-primary" : "border-border"
                 }`}
@@ -395,23 +397,25 @@ export function LocalVaultsPanel({
                 key={vault.vault_id}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2.5">
-                  <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="min-w-0 grow basis-88 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-secondary text-primary">
-                        <Icon
-                          icon={
-                            vault.is_obsidian_vault
-                              ? BookOpen01Icon
-                              : Folder01Icon
-                          }
-                          size={14}
-                        />
-                      </span>
-                      <h3 className="truncate text-sm font-semibold text-foreground">
-                        {vault.label || vault.vault_name}
+                      <h3 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-foreground">
+                        <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-secondary text-primary">
+                          <Icon
+                            icon={
+                              vault.is_obsidian_vault
+                                ? BookOpen01Icon
+                                : Folder01Icon
+                            }
+                            size={14}
+                          />
+                        </span>
+                        <span className="text-balance wrap-anywhere">
+                          {vaultName}
+                        </span>
                       </h3>
                       <span
-                        className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground"
+                        className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-foreground"
                         data-vault-kind-badge={
                           vault.is_obsidian_vault ? "obsidian" : "markdown"
                         }
@@ -427,6 +431,7 @@ export function LocalVaultsPanel({
                         data-vault-access-badge={vault.access_mode}
                       >
                         <Icon
+                          className="shrink-0"
                           icon={
                             vault.access_mode === "append_inbox"
                               ? PencilEdit01Icon
@@ -434,7 +439,13 @@ export function LocalVaultsPanel({
                           }
                           size={11}
                         />
-                        <span>
+                        <span
+                          className={
+                            vault.access_mode === "append_inbox"
+                              ? "wrap-anywhere"
+                              : "whitespace-nowrap"
+                          }
+                        >
                           {vault.access_mode === "append_inbox"
                             ? t(m.appendInboxBadge, {
                                 subpath: vault.writable_subpath || "Inbox",
@@ -442,15 +453,21 @@ export function LocalVaultsPanel({
                             : t(m.readOnlyBadge)}
                         </span>
                       </span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
                         <Icon icon={CheckmarkCircle02Icon} size={11} />
                         <span>{statusLabel}</span>
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground">
                       <span>
-                        {`${t(m.noteCountLabel, { count: vault.note_count })} · ${t(m.wikilinkCountLabel, { count: vault.link_count })} · ${t(m.tagCountLabel, { count: vault.tag_count })}`}
+                        {t(m.noteCountLabel, { count: vault.note_count })}
+                      </span>
+                      <span>
+                        {t(m.wikilinkCountLabel, { count: vault.link_count })}
+                      </span>
+                      <span>
+                        {t(m.tagCountLabel, { count: vault.tag_count })}
                       </span>
                       {vault.indexed_at ? (
                         <span>
@@ -462,14 +479,14 @@ export function LocalVaultsPanel({
                         </span>
                       ) : null}
                       {isExpert ? (
-                        <span className="font-mono text-[11px] opacity-80">
+                        <span className="font-mono text-[11px] wrap-anywhere whitespace-normal opacity-80">
                           {vault.vault_id}
                         </span>
                       ) : null}
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
                     {onToggleAttach ? (
                       <Button
                         data-vault-attach-toggle={vault.vault_id}
