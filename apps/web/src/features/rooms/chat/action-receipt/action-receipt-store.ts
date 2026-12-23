@@ -64,6 +64,8 @@ export interface MessageActionReceipt {
   readonly inboundBytes: number | null;
   readonly outboundEstimated: boolean;
   readonly outboundTargets: readonly string[];
+  /** Use a neutral label if a snapshot listed a host without a confirmed send. */
+  readonly hasNonSendTarget?: boolean;
   /** An observed route we could not classify, distinct from missing data. */
   readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
@@ -152,6 +154,7 @@ function isSameReceipt(
     existing.outboundBytes === next.outboundBytes &&
     existing.inboundBytes === next.inboundBytes &&
     existing.outboundEstimated === next.outboundEstimated &&
+    existing.hasNonSendTarget === next.hasNonSendTarget &&
     existing.unknownDestination === next.unknownDestination &&
     existing.proxy?.sent === next.proxy?.sent &&
     existing.proxy?.estimated === next.proxy?.estimated &&
@@ -164,6 +167,14 @@ function isSameReceipt(
       next.externalAppActions,
       (item) => item.appKey,
     )
+  );
+}
+
+function hasNetworkEvidence(receipt: MessageActionReceipt): boolean {
+  return (
+    receipt.outboundBytes !== null ||
+    receipt.inboundBytes !== null ||
+    Boolean(receipt.proxy || receipt.unknownDestination)
   );
 }
 
@@ -184,9 +195,7 @@ export function upsertMessageActionReceipts(
       existing &&
       existing.roomId === incoming.roomId &&
       existing.runId === incoming.runId &&
-      (existing.proxy ||
-        existing.unknownDestination ||
-        existing.outboundBytes !== null)
+      hasNetworkEvidence(existing)
     ) {
       // Completed-turn snapshots overlap. Keep the largest observed totals
       // independently as older samples fall out, never add polls together.
@@ -198,27 +207,34 @@ export function upsertMessageActionReceipts(
       const nextProxy = incoming.proxy;
       const unknownDestination =
         existing.unknownDestination || incoming.unknownDestination;
-      // A known zero survives an empty window, but not an unresolved route.
-      const uncertain = previousProxy || nextProxy || unknownDestination;
-      const outboundBytes = sent === 0 && uncertain ? null : sent;
+      // An empty window cannot erase a measured zero. An incomplete
+      // observation with actual traffic cannot establish or restore one.
+      const empty = !hasNetworkEvidence(incoming);
+      const confirmedZero =
+        existing.outboundBytes === 0 && (empty || incoming.outboundBytes === 0);
+      const outboundBytes = sent || (confirmedZero ? 0 : null);
+      const inboundBytes =
+        existing.inboundBytes === null && incoming.inboundBytes === null
+          ? null
+          : Math.max(existing.inboundBytes ?? 0, incoming.inboundBytes ?? 0);
       const untouched: ActionReceiptUntouchedKind[] = incoming.untouched.filter(
         (item) => item !== "off_device",
       );
       if (
         outboundBytes === 0 &&
+        inboundBytes === 0 &&
         !incoming.externalAppActions.length &&
         existing.untouched.includes("off_device") &&
-        (incoming.outboundBytes === null ||
-          incoming.untouched.includes("off_device"))
+        (empty || incoming.untouched.includes("off_device"))
       ) {
         untouched.push("off_device");
       }
       merged = {
         ...incoming,
         outboundBytes,
-        inboundBytes:
-          Math.max(existing.inboundBytes ?? 0, incoming.inboundBytes ?? 0) ||
-          (outboundBytes === null ? null : 0),
+        inboundBytes,
+        hasNonSendTarget:
+          existing.hasNonSendTarget || incoming.hasNonSendTarget,
         outboundEstimated:
           existing.outboundEstimated || incoming.outboundEstimated,
         outboundTargets: [
@@ -267,6 +283,7 @@ export function clearActionReceiptNetwork(): void {
       inboundBytes: null,
       outboundEstimated: false,
       outboundTargets: [],
+      hasNonSendTarget: undefined,
       proxy: undefined,
       unknownDestination: undefined,
       untouched: receipt.untouched.filter((item) => item !== "off_device"),

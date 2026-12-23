@@ -458,7 +458,7 @@ describe("Semantic Action Receipt model", () => {
       tenant_id: "tenant_1",
     };
 
-    const receipts = deriveRoomActionReceipts({
+    const input = {
       messages: [
         settledMailCard,
         agentMessage("msg_done", "2026-12-15T10:00:09Z"),
@@ -498,7 +498,8 @@ describe("Semantic Action Receipt model", () => {
           ),
         ],
       },
-    });
+    };
+    const receipts = deriveRoomActionReceipts(input);
 
     expect(receipts).toHaveLength(1);
     const receipt = receipts[0]!;
@@ -517,6 +518,20 @@ describe("Semantic Action Receipt model", () => {
     expect(receipt.inboundBytes).toBe(4096);
     expect(receipt.outboundTargets).toEqual(["gmail.googleapis.com"]);
     expect(receipt.untouched).toEqual(["local_files", "system_commands"]);
+
+    const local = deriveRoomActionReceipts({
+      ...input,
+      networkEvents: input.networkEvents.slice(1),
+    })[0]!;
+    expect(local.outboundBytes).toBe(0);
+    expect(local.untouched).not.toContain("off_device");
+    expect(shouldShowActionReceipt(local, "egress_only")).toBe(true);
+    upsertMessageActionReceipts([local]);
+    render(<ActionReceiptBar messageId="msg_done" />);
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    expect(screen.getByTestId("action-receipt-details")).not.toHaveTextContent(
+      "stayed on this device",
+    );
   });
 
   it("retains observed outbound traffic after network activity rolling window expires", () => {
@@ -591,6 +606,7 @@ describe("Action receipt network evidence", () => {
   const unknown = { ...proxy, boundary: "unknown" };
   const zeroProxy = { ...proxy, sent: 0, received: 512 };
   const incoming = { ...internet, sent: 0, received: 512 };
+  const failed = { ...internet, sent: 0, state: "failed" };
 
   function receiptFor(networkEvents: ActivityEvent[], networkObserved = true) {
     return deriveRoomActionReceipts({
@@ -668,17 +684,23 @@ describe("Action receipt network evidence", () => {
       expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(false);
       expect(receipt.untouched).not.toContain("off_device");
       upsertMessageActionReceipts([
+        receiptFor([local]),
         receipt,
         receiptFor([local]),
         receiptFor([]),
       ]);
       render(<ActionReceiptBar messageId="reply" />);
+      expect(screen.getByTestId("agent-action-receipt")).toHaveAttribute(
+        "data-egress-tone",
+        "inbound",
+      );
       const toggle = screen.getByTestId("action-receipt-toggle");
       expect(toggle).toHaveAccessibleDescription("Received 512 B");
       fireEvent.click(toggle);
       const details = screen.getByTestId("action-receipt-details");
       expect(details).toHaveTextContent("0 B sent · 512 B received");
       expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).toHaveTextContent("Read-only");
       expect(details).not.toHaveTextContent(
         /stayed on this device|off-device uploads/,
       );
@@ -711,7 +733,13 @@ describe("Action receipt network evidence", () => {
       "{traffic}",
       "512 B",
     );
-    expect(toggle).toHaveTextContent(label);
+    expect(toggle).toHaveAccessibleDescription(
+      receiptZh.receiptNetwork.receivedUnknown.replace(
+        "{traffic}",
+        "512 B" + zhCN.actionReceipt.outboundEstimatedSuffix,
+      ),
+    );
+    expect(details).toHaveTextContent(receiptZh.receiptNetwork.otherUnknown);
     expect(details).toHaveTextContent(label);
     expect(details).toHaveTextContent(receiptZh.receiptNetwork.proxyObserved);
     expect(details).toHaveTextContent(
@@ -752,6 +780,11 @@ describe("Action receipt network evidence", () => {
     const details = screen.getByTestId("action-receipt-details");
     expect(details).toHaveTextContent("0 B (stayed on this device)");
     expect(details).toHaveTextContent("off-device uploads");
+    act(() =>
+      upsertMessageActionReceipts([receiptFor([zeroProxy]), receiptFor([])]),
+    );
+    expect(toggle).toHaveTextContent("Destination unknown");
+    expect(details).not.toHaveTextContent("stayed on this device");
     for (const scope of [{ roomId: "other" }, { runId: "other" }]) {
       act(() =>
         upsertMessageActionReceipts([
@@ -783,6 +816,96 @@ describe("Action receipt network evidence", () => {
     const details = screen.getByTestId("action-receipt-details");
     expect(details).toHaveTextContent("1.0 KB sent · 512 B received");
     expect(details).toHaveTextContent("Hosts: example.org, upload.invalid");
+  });
+
+  it.each([incoming, failed])(
+    "does not attribute a redacted upload to a $state peer with no sends",
+    (peer) => {
+      const upload = { ...internet, id: "upload", target: "…" };
+      upsertMessageActionReceipts([
+        receiptFor([upload, peer]),
+        receiptFor([upload]),
+        receiptFor([]),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("1.0 KB sent");
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).not.toHaveTextContent("Destinations:");
+    },
+  );
+
+  it.each([incoming, failed])(
+    "keeps $received B received without inventing a zero send during interruption",
+    (peer) => {
+      const interrupted = receiptFor([peer], false);
+      expect(interrupted.outboundBytes).toBeNull();
+      expect(interrupted.inboundBytes).toBe(peer.received);
+      expect(shouldShowActionReceipt(interrupted, "egress_only")).toBe(false);
+      upsertMessageActionReceipts([
+        receiptFor([local]),
+        interrupted,
+        receiptFor([local]),
+        receiptFor([], false),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      const toggle = screen.getByTestId("action-receipt-toggle");
+      expect(toggle).toHaveAccessibleDescription(
+        peer.received ? "Received 512 B" : "Outbound traffic unavailable",
+      );
+      fireEvent.click(toggle);
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).not.toHaveTextContent(
+        /0 B sent|stayed on this device|off-device uploads/,
+      );
+      if (peer.received) expect(details).toHaveTextContent("Received 512 B");
+      act(() => clearActionReceiptNetwork());
+      expect(details).not.toHaveTextContent(/example.org|512 B/);
+      act(() =>
+        upsertMessageActionReceipts([receiptFor([incoming, internet], false)]),
+      );
+      expect(details).toHaveTextContent("1.0 KB sent");
+      expect(details).toHaveTextContent("Destinations: example.org");
+    },
+  );
+
+  it.each([unknown, zeroProxy])(
+    "retains a known host for a zero-byte connection alongside $boundary",
+    (other) => {
+      upsertMessageActionReceipts([
+        receiptFor([local]),
+        receiptFor([failed, other]),
+        receiptFor([]),
+      ]);
+      render(<ActionReceiptBar messageId="reply" />);
+      fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).toHaveTextContent(
+        other === unknown ? "Another destination is unknown" : "local proxy",
+      );
+      expect(details).not.toHaveTextContent(
+        /0 B sent|stayed on this device|proxy.invalid/,
+      );
+    },
+  );
+
+  it("keeps proxy sends separate from a confirmed receive", () => {
+    upsertMessageActionReceipts([
+      receiptFor([incoming, proxy]),
+      receiptFor([]),
+    ]);
+    render(<ActionReceiptBar messageId="reply" />);
+    const toggle = screen.getByTestId("action-receipt-toggle");
+    expect(toggle).toHaveAccessibleDescription(
+      "Received 512 B · Route unknown",
+    );
+    fireEvent.click(toggle);
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("1.0 KB reached the local proxy");
+    expect(details).not.toHaveTextContent("0 B sent");
   });
 
   it("clears expired receives and local zeros without hiding a connector write", () => {

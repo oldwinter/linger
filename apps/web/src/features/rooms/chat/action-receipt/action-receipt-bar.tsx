@@ -188,10 +188,8 @@ function ActionReceiptDetailsCard({
   wroteSamples,
 }: ActionReceiptDetailsCardProps) {
   const t = useT();
-  // A receive-only peer in a mixed list need not be an upload destination.
-  const useHostsLabel =
-    !receipt.outboundBytes ||
-    (receipt.outboundTargets.length > 1 && (receipt.inboundBytes ?? 0) > 0);
+  const hasHosts = receipt.outboundTargets.length > 0;
+  const useHostsLabel = !receipt.outboundBytes || receipt.hasNonSendTarget;
   return (
     <div
       className="mt-1.5 w-full max-w-xl rounded-lg border border-app-border/80 bg-app-surface px-3 py-2.5 text-xs"
@@ -233,7 +231,11 @@ function ActionReceiptDetailsCard({
         </dd>
 
         <dt className="font-medium text-app-muted">
-          {t(uncertain || receiveOnly ? network.label : m.labelOutbound)}
+          {t(
+            uncertain || receiveOnly || receipt.hasNonSendTarget
+              ? network.label
+              : m.labelOutbound,
+          )}
         </dt>
         <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
           {receipt.outboundBytes === null && !receiveOnly ? (
@@ -247,36 +249,37 @@ function ActionReceiptDetailsCard({
               {t(m.outboundZeroLocal)}
             </span>
           ) : (
-            <div>
-              <span
-                className={cn(
-                  "font-medium",
-                  Boolean(receipt.outboundBytes) && "text-app-warning",
-                )}
-              >
-                {receipt.outboundBytes === null
-                  ? t(network.received, {
-                      traffic: formatReceiptBytes(receipt.inboundBytes ?? 0),
-                    })
-                  : t(m.outboundSummary, {
-                      received: formatReceiptBytes(receipt.inboundBytes ?? 0),
-                      sent: formatReceiptBytes(receipt.outboundBytes),
-                    })}
-                {receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""}
-              </span>
-              {receipt.outboundTargets.length > 0 ? (
-                <p className="mt-0.5 truncate text-[11px] text-app-muted">
-                  {t(useHostsLabel ? network.hosts : m.outboundDestinations, {
-                    hosts: receipt.outboundTargets.join(sep),
+            <span
+              className={cn(
+                "font-medium",
+                Boolean(receipt.outboundBytes) && "text-app-warning",
+              )}
+            >
+              {receipt.outboundBytes === null
+                ? t(network.received, {
+                    traffic: formatReceiptBytes(receipt.inboundBytes ?? 0),
+                  })
+                : t(m.outboundSummary, {
+                    received: formatReceiptBytes(receipt.inboundBytes ?? 0),
+                    sent: formatReceiptBytes(receipt.outboundBytes),
                   })}
-                </p>
-              ) : null}
-            </div>
+              {receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""}
+            </span>
           )}
+          {hasHosts ? (
+            <p className="mt-0.5 truncate text-[11px] text-app-muted">
+              {t(useHostsLabel ? network.hosts : m.outboundDestinations, {
+                hosts: receipt.outboundTargets.join(sep),
+              })}
+            </p>
+          ) : null}
           {receipt.unknownDestination ? (
             <p className="text-app-muted">
               {t(
-                receipt.outboundBytes || receiveOnly || receipt.proxy
+                receipt.outboundBytes ||
+                  receiveOnly ||
+                  hasHosts ||
+                  receipt.proxy
                   ? network.otherUnknown
                   : network.unknown,
               )}

@@ -433,7 +433,8 @@ export function deriveRoomActionReceipts(
     let observedLocal = false;
     let unknownDestination = false;
     let proxy: MessageActionReceipt["proxy"];
-    const outboundTargets: string[] = [];
+    // One host can appear in separate connection, send and receive samples.
+    const sentByHost = new Map<string, boolean>();
     const selection = { room: roomId, turn: runStatus.run_id };
 
     for (const event of distinctSamples(networkEvents, selection)) {
@@ -458,16 +459,16 @@ export function deriveRoomActionReceipts(
       if (
         host &&
         host !== "…" &&
-        outboundTargets.length < MAX_OUTBOUND_TARGETS &&
-        !outboundTargets.includes(host)
+        (sentByHost.size < MAX_OUTBOUND_TARGETS || sentByHost.has(host))
       ) {
-        outboundTargets.push(host);
+        sentByHost.set(host, event.sent > 0 || sentByHost.get(host) === true);
       }
     }
 
     // An active monitor with no samples for this turn cannot establish zero.
     const measured =
-      (matchedTurnNetwork || (networkObserved && observedLocal)) &&
+      networkObserved &&
+      (matchedTurnNetwork || observedLocal) &&
       !unknownDestination &&
       !proxy;
     const outboundBytes = outboundSum > 0 || measured ? outboundSum : null;
@@ -534,7 +535,8 @@ export function deriveRoomActionReceipts(
       messageId: targetMessageId,
       outboundBytes,
       outboundEstimated,
-      outboundTargets,
+      outboundTargets: [...sentByHost.keys()],
+      hasNonSendTarget: [...sentByHost.values()].includes(false),
       proxy,
       unknownDestination,
       readItems,
