@@ -25,6 +25,7 @@ import kotlinx.serialization.json.encodeToJsonElement
  */
 class BotRoutesInstrumentation : Instrumentation() {
     private lateinit var vm: LingerAppViewModel
+    private lateinit var activity: MainActivity
 
     private var record = false
     private var scenario: String? = null
@@ -40,7 +41,7 @@ class BotRoutesInstrumentation : Instrumentation() {
         val result = runCatching {
             check(Build.HARDWARE in setOf("ranchu", "goldfish") && targetContext.packageName.endsWith(".debug"))
             check(Settings.Global.getInt(targetContext.contentResolver, Settings.Global.AIRPLANE_MODE_ON) == 1)
-            val activity = startActivitySync(
+            activity = startActivitySync(
                 Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ) as MainActivity
             runOnMainSync { vm = ViewModelProvider(activity)[LingerAppViewModel::class.java] }
@@ -291,7 +292,15 @@ class BotRoutesInstrumentation : Instrumentation() {
     private fun awaitChatWindow() {
         visible(targetContext.getString(R.string.chat_more_a11y))
         uiAutomation.waitForIdle(500L, 5_000L)
-        waitForIdleSync()
+        await("chat window focus after input") {
+            var ready = false
+            runOnMainSync {
+                val window = activity.window.decorView
+                ready = window.hasWindowFocus() && (Build.VERSION.SDK_INT < 30 ||
+                    window.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == false)
+            }
+            ready
+        }
     }
 
     private fun checkSearchReturn() {
@@ -314,7 +323,12 @@ class BotRoutesInstrumentation : Instrumentation() {
             val id = vm.uiState.value.roomsScope.rooms.first { it.name == "Acme Launch" }.id
             runOnMainSync { vm.openSearch(RootTab.FEED, "Acme") }
             await("Feed search") { vm.uiState.value.route is AppRoute.Search }
+            // The departing chat also contains this room name. Wait for the
+            // debounced search results before selecting the matching row.
+            visible(targetContext.getString(R.string.search_section_rooms))
+            visible("Acme Launch")
             uiAutomation.waitForIdle(450L, 5_000L)
+            if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
             frame("searchEntry")
             tap("Acme Launch")
             await("search result") { (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == id }
