@@ -90,7 +90,10 @@ function hasOpenNestedDismissible(dialog: HTMLElement | null): boolean {
   }
   if (getOpenModalDialogs().some((modal) => modal !== dialog)) return true;
   if (dialog?.querySelector('[data-snooze-preset-open="true"]')) return true;
-  if (dialog?.querySelector('[data-testid="live-center-filter-popover"]')) {
+  const liveCenterFilter = document.querySelector<HTMLElement>(
+    '[data-testid="live-center-filter-popover"]',
+  );
+  if (liveCenterFilter && isVisiblePopupElement(liveCenterFilter)) {
     return true;
   }
   for (const popup of document.querySelectorAll<HTMLElement>(

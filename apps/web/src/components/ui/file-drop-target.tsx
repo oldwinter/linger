@@ -119,7 +119,7 @@ function FileDropOverlay({
   return (
     <div
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 z-40 flex items-center justify-center p-5 backdrop-blur-sm ${
+      className={`pointer-events-none absolute inset-0 z-[47] flex items-center justify-center p-5 backdrop-blur-sm ${
         outlined
           ? "rounded-lg bg-primary/5 ring-2 ring-inset ring-primary/40"
           : "bg-background/20"

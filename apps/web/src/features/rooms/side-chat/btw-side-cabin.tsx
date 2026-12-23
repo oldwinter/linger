@@ -544,7 +544,7 @@ export function BtwSideCabin({
     <aside
       aria-label={t(m.regionLabel)}
       className={cn(
-        "fixed inset-0 z-40 flex h-full min-h-0 w-full max-w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:w-[360px] lg:w-[400px]",
+        "fixed inset-0 z-[47] flex h-full min-h-0 w-full max-w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:w-[360px] lg:w-[400px]",
         overlay
           ? "md:absolute md:inset-y-0 md:left-auto md:right-0 md:z-30 md:shadow-xl"
           : "md:static md:inset-auto md:z-auto md:shrink-0",
