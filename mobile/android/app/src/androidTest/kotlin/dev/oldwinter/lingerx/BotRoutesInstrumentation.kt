@@ -4,18 +4,24 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
 import dev.oldwinter.lingerx.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 
 /**
@@ -69,6 +75,8 @@ class BotRoutesInstrumentation : Instrumentation() {
             await("demo") { vm.uiState.value.core.demoMode && node("Feed") != null }
             when (scenario) {
                 "cache" -> checkCachedReading()
+                "thread", "unknown" -> checkUnlistedRoom()
+                "blockedDemo", "original" -> checkReturnFromBlocked()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -126,6 +134,67 @@ class BotRoutesInstrumentation : Instrumentation() {
         SystemClock.sleep(2_000L)
     }
 
+    private fun checkUnlistedRoom() {
+        check(vm.uiState.value.core.demoMode)
+        tap("Run mobile unit tests")
+        visible("Original message")
+        val parent = checkNotNull(vm.uiState.value.activeRoomDetail)
+        val root = parent.messages.first { it.rawMessage.isNotBlank() }
+        frame("parent")
+        if (scenario == "unknown") {
+            runOnMainSync { vm.openRoom("unverified") }
+        } else {
+            runOnMainSync {
+                vm.chatActions.openThread(parent.roomId, root.id, { vm.openRoom(it, parent.roomId) }, { error(it) })
+            }
+        }
+        await("unlisted conversation") {
+            (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId?.let { it != parent.roomId } == true
+        }
+        uiAutomation.waitForIdle(500L, 5_000L)
+        frame(if (scenario == "unknown") "unknown" else "thread")
+        val id = (vm.uiState.value.route as AppRoute.RoomChat).roomId
+        check(vm.uiState.value.roomsScope.rooms.none { it.id == id })
+        if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
+        if (scenario == "unknown") {
+            check(!vm.uiState.value.canWriteRoom(id) && editable(uiAutomation.rootInActiveWindow) == null)
+            visible(targetContext.getString(R.string.bot_room_unconfirmed))
+            return
+        }
+        await("verified root in the thread") {
+            vm.uiState.value.activeRoomDetail?.messages?.any { it.id == root.id && it.roomId == id } == true
+        }
+        check(vm.uiState.value.canWriteRoom(id))
+        // The empty BasicTextField shares its bounds with a separate hint.
+        // Tap the center of the composer, away from attachment and voice.
+        val window = activity.window.decorView
+        val inset = checkNotNull(ViewCompat.getRootWindowInsets(window))
+            .getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+        val y = window.height - inset - 34 * targetContext.resources.displayMetrics.density
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val touch = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, window.width / 2f, y, 0)
+            try { sendPointerSync(touch) } finally { touch.recycle() }
+        }
+        await("focused reply field") {
+            ViewCompat.getRootWindowInsets(window)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        }
+        val reply = "save this reply for later"
+        // Key injection changes Android's global touch mode. Restore the
+        // device's original focus behavior before leaving this scenario.
+        val inTouchMode = window.isInTouchMode
+        try { sendStringSync(reply) } finally { setInTouchMode(inTouchMode) }
+        await("typed reply") { vm.uiState.value.activeRoomDetail?.draft == reply }
+        back()
+        await("keyboard closed in thread") {
+            ViewCompat.getRootWindowInsets(window)?.isVisible(WindowInsetsCompat.Type.ime()) == false
+        }
+        frame("replyDraft")
+        back()
+        await("same parent") { (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == parent.roomId }
+        frame("returnParent")
+    }
+
     // Inject only in the test APK, after checking for an empty, offline demo device.
     // A revision above the demo stream keeps its unrelated updates out of this scenario.
     @Suppress("UNCHECKED_CAST")
@@ -133,6 +202,36 @@ class BotRoutesInstrumentation : Instrumentation() {
         val field = vm.javaClass.getDeclaredField("_uiState").apply { isAccessible = true }
         runOnMainSync { (field.get(vm) as MutableStateFlow<LingerUiState>).value = state.copy(lastRev = Long.MAX_VALUE) }
         uiAutomation.waitForIdle(600L, 5000L)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun checkReturnFromBlocked() {
+        check(vm.uiState.value.core.demoMode)
+        check(CoreBridge.dispatch("demo.disable").ok)
+        vm.refreshScopes(workspaceScopes)
+        val empty = vm.uiState.value
+        check(!empty.core.demoMode && empty.settingsScope.hosts.isEmpty())
+        val host = HostProfileDto("studio", "Studio", tenantId = "local", accountId = "other")
+        val field = vm.javaClass.getDeclaredField("_uiState").apply { isAccessible = true }
+        runOnMainSync {
+            (field.get(vm) as MutableStateFlow<LingerUiState>).value = empty.copy(
+                workspaceBlocked = true, conflictingHost = host, route = AppRoute.Main(RootTab.FEED))
+        }
+        val action = targetContext.getString(R.string.bot_original_account)
+        visible(action)
+        check(!vm.uiState.value.canUseBotOperations())
+        if (scenario == "original") tap(action) else runOnMainSync { vm.disconnectHost() }
+        await("signed out without a saved profile") {
+            val current = vm.uiState.value
+            current.route == AppRoute.Connect && !current.workspaceBlocked && current.conflictingHost == null
+        }
+        if (scenario == "original") visible(targetContext.getString(R.string.bot_original_account_hint))
+        runOnMainSync { vm.enableDemoAndEnter() }
+        await("demo has only its own rooms") {
+            val current = vm.uiState.value
+            current.core.demoMode && !current.workspaceBlocked && current.roomsScope.rooms.isNotEmpty()
+        }
+        visible("Run mobile unit tests")
     }
 
     private fun checkCachedReading() {
@@ -427,12 +526,6 @@ class BotRoutesInstrumentation : Instrumentation() {
         tap("Chats")
         tap("New session")
         visible("New room")
-        fun editable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-            if (node == null || !node.isVisibleToUser) return null
-            if (node.isEditable) return node
-            for (i in 0 until node.childCount) editable(node.getChild(i))?.let { return it }
-            return null
-        }
         val name = "Review session"
         val text = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, name) }
         await("name the offline room") {
@@ -458,6 +551,13 @@ class BotRoutesInstrumentation : Instrumentation() {
         check((vm.uiState.value.route as AppRoute.RoomChat).roomId == source.roomId)
         back()
         visible("Pair a device")
+    }
+
+    private fun editable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isVisibleToUser && node.isEditable) return node
+        for (i in 0 until node.childCount) editable(node.getChild(i))?.let { return it }
+        return null
     }
 
     // A route can be published before the previous sheet or search field
@@ -513,19 +613,49 @@ class BotRoutesInstrumentation : Instrumentation() {
             visible("Pair a device")
         } finally {
             runOnMainSync { vm.setThemePreference(theme) }
-            uiAutomation.waitForIdle(600L, 5_000L)
+            awaitTheme(theme, 600L)
         }
+    }
+
+    // Accessibility can already be idle when a preference write is still in flight.
+    // Share the original timeout between observing the change and settling the window.
+    private fun awaitWindow(label: String, idleMs: Long, ready: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        fun remaining() = (deadline - SystemClock.uptimeMillis()).also {
+            check(it > 0) { "Timed out waiting for $label" }
+        }
+        while (!ready()) SystemClock.sleep(minOf(16L, remaining()))
+        uiAutomation.waitForIdle(idleMs, remaining())
+    }
+
+    // The view model reflects a tap optimistically. Wait for the native preference
+    // and the activity's applied theme before the next test can write over it.
+    private fun awaitTheme(theme: String, idleMs: Long) = awaitWindow("theme $theme", idleMs) {
+        val core = CoreBridge.snapshot(listOf("core")).data["core"] ?: return@awaitWindow false
+        if (CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(core).prefs.theme != theme) return@awaitWindow false
+        var applied = false
+        runOnMainSync {
+            val state = vm.uiState.value
+            val osDark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                Configuration.UI_MODE_NIGHT_YES
+            val light = !state.resolveDarkTheme(osDark)
+            val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            applied = state.core.prefs.theme == theme && state.settingsScope.prefs.theme == theme &&
+                bars.isAppearanceLightStatusBars == light && bars.isAppearanceLightNavigationBars == light
+        }
+        applied
     }
 
     private fun checkLightLock() {
         val theme = vm.uiState.value.core.prefs.theme
         try {
             runOnMainSync { vm.setThemePreference("light") }
-            uiAutomation.waitForIdle(500L, 5_000L)
+            awaitTheme("light", 500L)
             runOnMainSync { vm.settings.reportBiometricLocked(true) }
             visible(targetContext.getString(R.string.settings_lock_title))
             uiAutomation.waitForIdle(500L, 5_000L)
             frame("lightLock")
+            check(vm.uiState.value.core.prefs.theme == "light" && vm.uiState.value.core.biometricLocked)
             val screen = checkNotNull(uiAutomation.takeScreenshot())
             try {
                 // Android blends its own system icons. Measure actual contrast against the lock canvas.
@@ -547,7 +677,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                 vm.settings.reportBiometricLocked(false)
                 vm.setThemePreference(theme)
             }
-            uiAutomation.waitForIdle(600L, 5_000L)
+            awaitTheme(theme, 600L)
         }
     }
 
@@ -670,7 +800,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                     frames += sampleScreen()
                 } while (SystemClock.uptimeMillis() < deadline)
             }
-            uiAutomation.waitForIdle(500L, 5_000L)
+            awaitWindow("lock window", 500L) { !locked || node(title) != null }
             if (before != null) checkLockTransition(before, frames, sampleScreen())
         }
         fun assertLock() {

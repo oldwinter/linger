@@ -89,10 +89,12 @@ data class LingerUiState(
     internal val cachedActorId: String? = null,
     // Unannounced native owner changes remain quarantined until an explicit disconnect.
     internal val workspaceBlocked: Boolean = false,
+    internal val conflictingHost: HostProfileDto? = null,
     val core: CoreScopeDto = CoreScopeDto(),
     val discovered: List<DiscoveredHostDto> = emptyList(),
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),
     val activeRoomDetail: RoomDetailScopeDto? = null,
+    internal val roomAccess: RoomAccess? = null,
     val liveScope: LiveScopeDto = LiveScopeDto(),
     val libraryScope: LibraryScopeDto = LibraryScopeDto(),
     val settingsScope: SettingsScopeDto = SettingsScopeDto(),

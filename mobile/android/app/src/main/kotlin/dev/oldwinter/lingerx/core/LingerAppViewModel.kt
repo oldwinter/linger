@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -127,6 +129,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private var bootStarted = false
+    private var pendingPush: String? = null // Main, only until native lock hydration
+    private val hostRequest = java.util.concurrent.atomic.AtomicLong()
+    private val hosts = HostConnection(
+        { type, payload -> CoreBridge.dispatch(type, payload) }, ::afterNativeDisconnect,
+        ::permitsHost, { _uiState.value.core.biometricLocked },
+    )
     private var localMsgSeq = 20L
     private var localWorkSeq = 20L
     private var localVoiceSeq = 0L
@@ -173,11 +181,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         showMessage = { message, isError -> showToast(message, isError = isError) },
         strings = { resId -> appString(resId) },
         onHostSwitched = ::afterNativeDisconnect,
-        changeClient = voiceClient::change,
+        permitsHost = ::permitsHost,
+        useClient = { block -> voiceClient.start(block) },
+        changeClient = { block ->
+            hostRequest.incrementAndGet()
+            voiceClient.change(block)
+        },
         onSignedOut = { clearPerHostCaches(clearPersistedDrafts = true); resetToConnect() },
         onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
-        onBiometricLocked = voiceClient::endCall,
-        onBiometricUnlocked = { deepLinks.flushPendingIfReady() },
+        onBiometricLocked = {
+            pendingPush = null
+            hostRequest.incrementAndGet()
+            voiceClient.endCall()
+        },
+        onBiometricUnlocked = {
+            connectSavedHostIfIdle()
+            deepLinks.flushPendingIfReady()
+        },
     )
 
     /** Biometric-gated external deep-link router and explicit pair confirmation coordinator. */
@@ -416,7 +436,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 deviceName = formatAndroidDeviceName(Build.MANUFACTURER, Build.MODEL),
                 locale = localeTag,
                 isDark = osIsDark,
-                autoConnect = !startInDemo,
+                autoConnect = false,
                 startDiscovery = true,
                 demoMode = startInDemo,
             )
@@ -436,6 +456,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 // never race past biometric lock.
                 refreshScopes(initialScopes)
                 val booted = _uiState.value
+                if (!startInDemo) cacheOwners.rememberSaved(booted.settingsScope.hosts, File(dataDir, "cache"))
                 modes.migrate(booted.settingsScope.hosts)
                 val awaitingRelayApproval = booted.core.relayPendingCode.isNotBlank()
                 val hasSavedOrActiveHost = !awaitingRelayApproval && (
@@ -461,6 +482,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val hasPendingLink = !deepLinks.pendingDeepLink.isNullOrBlank() ||
                     booted.core.pendingDeepLink.isNotBlank() ||
                     booted.core.pendingPairUri.isNotBlank()
+                val tap = withContext(Dispatchers.Main.immediate) {
+                    pendingPush.also { pendingPush = null }
+                }
+                if (tap != null && !booted.core.biometricLocked && PushDestination.resolve(tap, _uiState.value) != null) {
+                    withContext(Dispatchers.Main.immediate) { notifyPushOpened(tap) }
+                    return@launch
+                }
+                if (!startInDemo) connectSavedHostIfIdle()
                 if (hasPendingLink) {
                     deepLinks.flushPendingIfReady()
                 } else if (!booted.core.biometricLocked) {
@@ -538,6 +567,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // Snapshot revisions can be shared by several updates while Go coalesces
     // events. Serialize the local JNI read and commit, including equal revisions.
     private val snapshotLock = Any()
+    private var authenticating = false // guarded by snapshotLock
     private val cacheOwners by lazy {
         val prefs = getApplication<Application>().getSharedPreferences("workspace_cache_owners", 0)
         HostCacheOwners({ prefs.getString(it, null) }, { slot, value -> prefs.edit().putString(slot, value).commit() })
@@ -550,12 +580,63 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         clearPerHostCaches()
     }
 
+    private fun nativeSettings(): SettingsScopeDto? {
+        val result = CoreBridge.snapshot(scopes = listOf("settings"))
+        return result.data["settings"]?.takeIf { result.ok }?.let {
+            runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(it) }.getOrNull()
+        }
+    }
+
+    private fun permitsHost(host: HostProfileDto): Boolean {
+        val saved = nativeSettings()?.hosts?.singleOrNull { it.id == host.id } ?: return false
+        if (!host.sameProfile(saved) || _uiState.value.core.biometricLocked) return false
+        if (cacheOwners.permits(saved)) return true
+        synchronized(snapshotLock) {
+            _uiState.update {
+                it.afterNativeDisconnect().copy(workspaceBlocked = true, conflictingHost = saved,
+                    route = AppRoute.Main(RootTab.FEED))
+            }
+        }
+        return false
+    }
+
+    private fun connectSavedHostIfIdle() {
+        val origin = _uiState.value
+        val host = origin.settingsScope.activeHost ?: return
+        if (!origin.nativeCoreActive || origin.core.biometricLocked || origin.core.demoMode ||
+            origin.core.activeHost != null || origin.workspaceBlocked || origin.route is AppRoute.Connect) return
+        val token = hostRequest.get()
+        viewModelScope.launch(Dispatchers.IO) {
+            voiceClient.start {
+                if (token == hostRequest.get() && _uiState.value.core.activeHost == null) {
+                    hosts.connect(host, replace = false)
+                    refreshScopes(workspaceScopes)
+                }
+            }
+        }
+    }
+
+    internal fun returnToOriginalAccount(origin: LingerUiState) {
+        if (!origin.workspaceBlocked || !sameOrigin(origin)) return
+        changeHost {
+            if (!sameOrigin(origin) || !_uiState.value.workspaceBlocked) return@changeHost
+            if (!hosts.disconnect()) {
+                showToast(appString(R.string.settings_action_failed), isError = true)
+                return@changeHost
+            }
+            resetToConnect()
+            refreshScopes(workspaceScopes)
+            _uiState.update { it.copy(bannerError = appString(R.string.bot_original_account_hint)) }
+        }
+    }
+
     internal fun refreshScopes(scopes: List<String>) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             viewModelScope.launch(Dispatchers.IO) { refreshScopes(scopes) }
             return
         }
         synchronized(snapshotLock) {
+            if (authenticating) return
             val requested = _uiState.value.identityKey()
             val request = if ("core" in scopes) scopes else scopes + "core"
             var resp = CoreBridge.snapshot(scopes = request)
@@ -733,7 +814,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         sourceTab: RootTab? = null,
     ) {
         val state = _uiState.value
-        if (state.core.biometricLocked || !state.core.hasWorkspaceOwner()) return
+        if (roomId.isBlank() || state.workspaceBlocked || state.core.biometricLocked || !state.core.hasWorkspaceOwner()) return
         if (state.core.identity == null && !state.core.demoMode &&
             state.roomsScope.rooms.none { it.id == roomId && it.tenantId == state.identityKey().tenantId }) return
         toolReturn = null
@@ -752,7 +833,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             state.minimizedVoice
         }
 
-        val seededDetail = buildCachedOrFallbackDetail(roomId, state)
+        val unlisted = state.roomsScope.rooms.none { it.id == roomId }
+        val seededDetail = if (unlisted) RoomDetailScopeDto(roomId) else buildCachedOrFallbackDetail(roomId, state)
         cacheFor(state)[roomId] = seededDetail
         demoUnreadOverrides.remove(roomId)
 
@@ -762,6 +844,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             parentRoomId = parentRoomId ?: returning?.parentRoomId,
             parentRoomName = parentRoomName ?: returning?.parentRoomName,
             focusMessageId = focusMessageId,
+            focusRequest = if (unlisted) sourceRequest.incrementAndGet() else 0,
             botId = botId ?: returning?.botId,
             sourceTab = sourceTab ?: state.route.chatSourceTab(),
         )
@@ -771,6 +854,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (it.identityKey() != state.identityKey()) return@update it
                 it.copy(
                     route = targetRoute,
+                    roomAccess = null,
                     activeRoomDetail = seededDetail,
                     minimizedVoice = preservedMinimized,
                 )
@@ -783,14 +867,22 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (it.identityKey() != state.identityKey()) return@update it
             it.copy(
                 route = targetRoute,
+                roomAccess = null,
                 activeRoomDetail = seededDetail,
                 minimizedVoice = preservedMinimized,
             )
         }
-        if (state.canWriteRoom(roomId)) chatActions.loadPins(roomId)
-        fun currentRoom() = _uiState.value.route === targetRoute && _uiState.value.identityKey() == state.identityKey()
+        if (!unlisted && state.canWriteRoom(roomId)) chatActions.loadPins(roomId)
+        fun currentRoom() = _uiState.value.let { it.route === targetRoute && it.identityKey() == state.identityKey() &&
+            !it.core.biometricLocked && !it.workspaceBlocked }
         viewModelScope.launch(Dispatchers.IO) {
             if (!currentRoom()) return@launch
+            val access = if (unlisted) {
+                val proof = if (state.core.demoMode) state.threadAccess(targetRoute)
+                    else state.inspectUnlistedRoom(targetRoute)
+                if (!currentRoom() || proof == null) return@launch
+                proof
+            } else null
             val response = CoreBridge.dispatch("rooms.loadMessages", buildJsonObject {
                 put("room_id", roomId)
                 put("older", false)
@@ -798,6 +890,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             // Go hydrates SQLite before returning an offline error. Read that
             // snapshot even on failure, without marking cached or left rooms read.
             if (!currentRoom()) return@launch
+            if (access != null && response.ok) {
+                _uiState.update { st ->
+                    if (st.route !== targetRoute || st.identityKey() != access.owner || !st.canUseBotOperations() ||
+                        st.roomsScope.rooms.any { it.id == roomId }) st
+                    else st.copy(roomAccess = access, activeRoomDetail = seededDetail.copy(room = access.room))
+                }
+                if (!currentRoom()) return@launch
+                withContext(Dispatchers.Main.immediate) {
+                    if (currentRoom() && _uiState.value.canWriteRoom(roomId)) chatActions.loadPins(roomId)
+                }
+            }
             if (response.ok && _uiState.value.canWriteRoom(roomId)) {
                 CoreBridge.dispatch("rooms.markRead", buildJsonObject { put("room_id", roomId) })
             }
@@ -850,7 +953,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        val room = state.roomsScope.rooms.single { it.id == cleanRoomId }
+        val room = state.roomForAccess(cleanRoomId) ?: return
         val roomName = room.name.ifBlank { appString(R.string.common_default_room) }
         val chat = state.chatFor(cleanRoomId)
         val agentId = room.directPeer?.id ?: chat?.botId
@@ -1102,15 +1205,41 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun notifyPushOpened(payloadJson: String) {
-        val trimmed = payloadJson.trim()
         val current = _uiState.value
-        if (trimmed.isEmpty() || !current.nativeCoreActive || current.core.biometricLocked) return
-        viewModelScope.launch(Dispatchers.IO) {
+        if (current.core.biometricLocked) return
+        val trimmed = payloadJson.trim()
+        if (trimmed.isEmpty()) return
+        if (!current.nativeCoreActive) {
+            pendingPush = trimmed
+            return
+        }
+        val target = PushDestination.resolve(trimmed, current) ?: return
+        val ticket = hostRequest.incrementAndGet()
+        fun valid() = ticket == hostRequest.get() && !_uiState.value.core.biometricLocked
+        viewModelScope.launch {
             if (_uiState.value.core.biometricLocked) return@launch
-            runCatching {
-                val parsed = CoreBridgeJson.parseToJsonElement(trimmed)
-                CoreBridge.dispatch("push.notificationOpened", parsed)
+            var arrived = target.ready(current)
+            var destination = current.route
+            if (!arrived) voiceClient.change {
+                if (!valid() || !sameOrigin(current)) return@change
+                if (!hosts.disconnect() || !valid()) return@change
+                destination = _uiState.value.route
+                val result = hosts.connect(target.host, replace = false, current = ::valid)
+                refreshScopes(workspaceScopes)
+                arrived = result.ok
+                if (!arrived && valid() && !_uiState.value.workspaceBlocked) {
+                    showToast(appString(R.string.settings_action_failed), isError = true)
+                }
             }
+            if (arrived && valid() && !target.ready(_uiState.value)) {
+                withTimeoutOrNull(15_000L) {
+                    uiState.first { !valid() || it.workspaceBlocked || it.route !== destination ||
+                        it.core.activeHost?.id != target.host.id || target.ready(it) }
+                } ?: return@launch
+            }
+            val latest = _uiState.value
+            if (!valid() || !arrived || !target.ready(latest) || latest.route !== destination) return@launch
+            if (target.roomId == null) selectTab(RootTab.LIVE) else openRoom(target.roomId)
         }
     }
 
@@ -1188,6 +1317,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 true
             }
             is AppRoute.Connect -> {
+                if (_uiState.value.busy) hostRequest.incrementAndGet()
                 val returnDest = _uiState.value.connectReturnRoute
                 when {
                     returnDest != null -> {
@@ -1473,7 +1603,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
 
     fun setDraft(roomId: String, text: String) {
-        if (!_uiState.value.canWriteRoom(roomId)) return
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
         draftId(roomId)?.let { drafts.edit(it, text) }
         roomDetailsCache[roomId]?.let { cached ->
             roomDetailsCache[roomId] = cached.copy(draft = text)
@@ -1488,7 +1619,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("rooms.setDraft", buildJsonObject {
             put("room_id", roomId)
             put("text", text)
-        })
+        }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
     }
 
     fun sendMessage(
@@ -1997,17 +2128,47 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     // --- Pairing, Hosts & Demo ---
 
-    private fun changeHost(replacing: Boolean = false, block: () -> Unit) {
+    private fun changeHost(block: () -> Unit) {
+        hostRequest.incrementAndGet()
+        viewModelScope.launch {
+            voiceClient.change(block)
+        }
+    }
+
+    private fun authenticate(relay: Boolean = false, request: () -> ActionResponseDto) {
+        val origin = _uiState.value
+        if (origin.busy || origin.core.biometricLocked) return
+        val ticket = hostRequest.incrementAndGet()
+        _uiState.update { it.copy(busy = true, bannerError = null) }
         viewModelScope.launch {
             voiceClient.change {
-                if (replacing) {
-                    if (!CoreBridge.dispatch("host.disconnect").ok) {
-                        showToast(appString(R.string.settings_action_failed), isError = true)
-                        return@change
-                    }
-                    afterNativeDisconnect()
+                fun cancelled() = ticket != hostRequest.get()
+                synchronized(snapshotLock) { authenticating = true }
+                val resp = try {
+                    if (!sameOrigin(origin)) ActionResponseDto()
+                    else hosts.authenticate(origin.core, relay, request, snapshot = {
+                        val snapshot = CoreBridge.snapshot(scopes = listOf("core"))
+                        snapshot.data["core"]?.takeIf { snapshot.ok }?.let {
+                            runCatching { CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(it) }.getOrNull()
+                        }
+                    }, cancelled = ::cancelled)
+                } finally {
+                    synchronized(snapshotLock) { authenticating = false }
                 }
-                block()
+                refreshScopes(workspaceScopes)
+                _uiState.update { st ->
+                    val done = st.copy(busy = false)
+                    val restored = origin.core.activeHost?.sameProfile(st.core.activeHost) == true &&
+                        !st.workspaceBlocked && origin.identityKey() == st.identityKey()
+                    if (cancelled() || st.core.biometricLocked) done
+                    else if (!resp.ok || st.workspaceBlocked) done.copy(
+                        bannerError = sanitizeCoreErrorMessage(resp.message) ?: appString(R.string.settings_action_failed),
+                        connectReturnRoute = if (restored) origin.connectReturnRoute else st.connectReturnRoute,
+                    ) else if (st.core.relayPendingCode.isNotBlank()) done.copy(
+                        awaitingRelayApproval = true, route = AppRoute.Connect, connectReturnRoute = null,
+                    ) else done.copy(awaitingRelayApproval = false, pinProbe = null, bannerError = null,
+                        route = AppRoute.Main(RootTab.FEED), connectReturnRoute = null)
+                }
             }
         }
     }
@@ -2034,6 +2195,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         changeHost {
             if (!CoreBridge.dispatch("demo.enable").ok) return@changeHost
+            afterNativeDisconnect()
             val scopes = workspaceScopes +
                 DEMO_ROOM_IDS.map { "room:$it" }
             refreshScopes(scopes)
@@ -2079,37 +2241,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
-        changeHost(replacing = true) {
-            _uiState.update { it.copy(busy = true, bannerError = null) }
-            val resp = if (relay) {
-                CoreBridge.dispatch("pair.withRelayUri", buildJsonObject { put("uri", trimmed) })
-            } else {
-                CoreBridge.dispatch("pair.withUri", buildJsonObject {
-                    put("uri", trimmed)
-                    put("allow_plain_http", allowPlainHttp)
-                })
-            }
-            refreshScopes(workspaceScopes)
-            _uiState.update { st ->
-                val awaitingRelayCode = resp.ok && st.core.relayPendingCode.isNotBlank()
-                val nextRoute = when {
-                    awaitingRelayCode -> AppRoute.Connect
-                    resp.ok -> AppRoute.Main(RootTab.FEED)
-                    else -> st.route
-                }
-                val nextReturn = when {
-                    awaitingRelayCode -> st.connectReturnRoute ?: st.route.takeUnless { it is AppRoute.Connect }
-                    resp.ok -> null
-                    else -> st.connectReturnRoute
-                }
-                st.copy(
-                    busy = false,
-                    awaitingRelayApproval = awaitingRelayCode,
-                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
-                    route = nextRoute,
-                    connectReturnRoute = nextReturn,
-                )
-            }
+        authenticate(relay || PairUriPreviewParser.parse(trimmed)?.isRelayUri == true) {
+            if (relay) CoreBridge.dispatch("pair.withRelayUri", buildJsonObject { put("uri", trimmed) })
+            else CoreBridge.dispatch("pair.withUri", buildJsonObject {
+                put("uri", trimmed)
+                put("allow_plain_http", allowPlainHttp)
+            })
         }
     }
 
@@ -2125,24 +2262,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
-        changeHost(replacing = true) {
-            _uiState.update { it.copy(busy = true, bannerError = null) }
-            val resp = CoreBridge.dispatch("pair.withPin", buildJsonObject {
+        authenticate {
+            CoreBridge.dispatch("pair.withPin", buildJsonObject {
                 put("base_url", cleanUrl)
                 put("pin", cleanPin)
                 put("confirmed_fp", confirmedFp)
                 put("allow_plain_http", allowPlainHttp)
             })
-            refreshScopes(workspaceScopes)
-            _uiState.update {
-                it.copy(
-                    busy = false,
-                    pinProbe = if (resp.ok) null else it.pinProbe,
-                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
-                    route = if (resp.ok) AppRoute.Main(RootTab.FEED) else it.route,
-                    connectReturnRoute = if (resp.ok) null else it.connectReturnRoute,
-                )
-            }
         }
     }
 
@@ -2189,23 +2315,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
             return
         }
-        changeHost(replacing = true) {
-            _uiState.update { it.copy(busy = true, bannerError = null) }
-            val resp = CoreBridge.dispatch("auth.loginDirect", buildJsonObject {
+        authenticate {
+            CoreBridge.dispatch("auth.loginDirect", buildJsonObject {
                 put("url", url.trim())
                 put("email", email.trim())
                 put("password", password)
                 put("allow_plain_http", allowPlainHttp)
             })
-            refreshScopes(workspaceScopes)
-            _uiState.update {
-                it.copy(
-                    busy = false,
-                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
-                    route = if (resp.ok) AppRoute.Main(RootTab.FEED) else it.route,
-                    connectReturnRoute = if (resp.ok) null else it.connectReturnRoute,
-                )
-            }
         }
     }
 
@@ -2231,6 +2347,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun resetToConnect() {
         _uiState.update {
             it.copy(
+                workspaceBlocked = false, conflictingHost = null, roomAccess = null,
                 core = it.core.copy(
                     phase = "disconnected", demoMode = false, relayPendingCode = "", activeHost = null,
                     identity = null, tenantId = null, offlineViewingCache = false,
@@ -2290,16 +2407,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         changeHost {
-            clearPerHostCaches(clearPersistedDrafts = true)
-            CoreBridge.dispatch("host.disconnect")
-            resetToConnect()
-            refreshScopes(
-                listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings"),
-            )
+            if (_uiState.value.identityKey() != origin.identityKey() || !hosts.disconnect()) {
+                showToast(appString(R.string.settings_action_failed), isError = true)
+                return@changeHost
+            }
+            synchronized(snapshotLock) {
+                if (!origin.workspaceBlocked) drafts.clearAll()
+                resetToConnect()
+            }
+            refreshScopes(workspaceScopes)
         }
     }
 
     fun reconnectActiveHost() {
+        hostRequest.incrementAndGet()
         val st = _uiState.value
         val hostId = (st.core.activeHost ?: st.settingsScope.activeHost)?.id?.trim().orEmpty()
         if (!st.nativeCoreActive || hostId.isEmpty()) {
@@ -2313,14 +2434,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 voiceClient.change {
                     val latest = _uiState.value
                     if (st.identityKey() != latest.identityKey() || latest.core.biometricLocked) return@change
-                    if (latest.workspaceBlocked || latest.core.activeHost?.id != hostId) {
-                        if (!CoreBridge.dispatch("host.disconnect").ok) return@change
-                        afterNativeDisconnect()
-                    }
-                    val resp = CoreBridge.dispatch(
-                        "host.connect",
-                        buildJsonObject { put("host_id", hostId) },
-                    )
+                    val host = st.core.activeHost ?: st.settingsScope.activeHost ?: return@change
+                    val resp = hosts.connect(host, replace = latest.workspaceBlocked || latest.core.activeHost?.id != hostId)
                     if (!resp.ok && !resp.message.isNullOrBlank()) {
                         _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
                     }

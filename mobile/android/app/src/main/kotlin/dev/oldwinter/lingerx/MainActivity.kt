@@ -92,6 +92,7 @@ import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.botWorkspace
 import dev.oldwinter.lingerx.core.canWriteRoom
+import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
 import dev.oldwinter.lingerx.ui.screens.BotChatHeader
@@ -487,8 +488,8 @@ class MainActivity : FragmentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
-        tap.pushPayloadJson?.let(viewModel::notifyPushOpened)
-        tap.deepLinkUri?.let(viewModel::handleDeepLink)
+        if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
+        else tap.deepLinkUri?.let(viewModel::handleDeepLink)
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
@@ -1452,7 +1453,7 @@ private fun RenderRoomChatDestination(
             )
         val identity = state.identityKey()
         var routineSource by remember(identity, roomId) { mutableStateOf<String?>(null) }
-        val room = state.roomsScope.rooms.singleOrNull { it.id == roomId && it.tenantId == identity.tenantId }
+        val room = state.roomForAccess(roomId)
         val writable = state.canWriteRoom(roomId)
         val source = detail.messages.firstOrNull { it.id == routineSource }
         if (writable && room != null && source?.canStartRoutine(room, state.core.currentActorId()) == true) {
@@ -1479,6 +1480,7 @@ private fun RenderRoomChatDestination(
                 viewModel.submitDecision(roomId, decisionId, submission, origin = state, onDone = onDone)
             },
             currentActorId = state.core.currentActorId(),
+            canWrite = writable,
             checkingAccount = state.core.isConnected && state.core.online && state.core.identity == null,
             nativeCoreActive = state.nativeCoreActive,
             onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },

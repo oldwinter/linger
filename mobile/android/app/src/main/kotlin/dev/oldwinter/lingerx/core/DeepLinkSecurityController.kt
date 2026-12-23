@@ -342,7 +342,7 @@ object PairUriPreviewParser {
         return bytes.takeIf { it.size == 32 }
     }
 
-    private fun decode32ByteKey(raw: String): ByteArray? {
+    internal fun decode32ByteKey(raw: String): ByteArray? {
         if (raw.isEmpty()) return null
         if (HEX_64_RE.matches(raw)) {
             return ByteArray(32) { idx ->

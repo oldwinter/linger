@@ -64,7 +64,8 @@ internal fun BotChatHeader(
         detail.roomId in index.working -> R.string.bot_working
         else -> R.string.bot_online
     })
-    val title = room?.title() ?: detail.room?.title() ?: stringResource(R.string.chat_actions_thread_title)
+    val title = (room ?: detail.room)?.title()?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.chat_actions_thread_title)
     val subtitle = listOfNotNull(title.takeIf { peer != null && title != peer.name }, status).joinToString(" · ")
     LaunchedEffect(key, detail.roomId) { if (detail.roomId in closed[key].orEmpty()) closed[key] = hidden }
     LaunchedEffect(drawer, profile, create) {

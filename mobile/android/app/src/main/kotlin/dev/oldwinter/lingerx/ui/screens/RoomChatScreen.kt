@@ -227,6 +227,7 @@ fun RoomChatScreen(
     rooms: List<RoomListItemDto> = emptyList(),
     currentActorId: String = "",
     checkingAccount: Boolean = false,
+    canWrite: Boolean = detail.room != null,
     parentRoomId: String? = null,
     parentRoomName: String? = null,
     onOpenThread: (threadRoomId: String) -> Unit = {},
@@ -393,7 +394,7 @@ fun RoomChatScreen(
 
     val room = detail.room
     val waitingForIdentity = nativeCoreActive && currentActorId.isBlank()
-    val readOnly = waitingForIdentity || room?.isLeft == true || room?.isArchived == true
+    val readOnly = !canWrite || waitingForIdentity || room == null || room.isLeft || room.isArchived
     val mentionableMembers = remember(room, currentActorId) {
         buildList {
             room?.memberPreview?.forEach { if (it.displayName.isNotBlank()) add(it) }
@@ -820,6 +821,11 @@ fun RoomChatScreen(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         )
                     }
+                    readOnly -> TownNoticeBanner(
+                        message = stringResource(R.string.bot_room_unconfirmed),
+                        isError = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                 }
 
                 if (readOnly) return@Column

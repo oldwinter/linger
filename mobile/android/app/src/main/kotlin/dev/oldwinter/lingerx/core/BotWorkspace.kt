@@ -120,13 +120,20 @@ internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
 }
 
 internal fun LingerUiState.canUseBotOperations(): Boolean =
-    nativeCoreActive && !workspaceBlocked && !core.biometricLocked && (core.demoMode ||
+    nativeCoreActive && !busy && !workspaceBlocked && !core.biometricLocked && (core.demoMode ||
         core.identity != null && core.hasWorkspaceOwner() && core.isConnected && core.online)
 
 internal fun LingerUiState.canWriteRoom(id: String): Boolean {
-    if (workspaceBlocked || core.biometricLocked) return false
+    if (busy || workspaceBlocked || core.biometricLocked) return false
     if (!core.demoMode && (!nativeCoreActive || core.identity == null || !core.hasWorkspaceOwner())) return false
-    val room = roomsScope.rooms.singleOrNull { it.id == id } ?: return false
+    val room = roomForAccess(id) ?: return false
+    if (room.kind == "thread" && room.parentRoomId != null) {
+        val parents = roomsScope.rooms.filter { it.id == room.parentRoomId }
+        val parent = parents.singleOrNull()
+        if (parent == null) {
+            if (parents.isNotEmpty() || roomAccess?.room !== room || !roomAccess.verifiedWithoutListedParent) return false
+        } else if (parent.tenantId != room.tenantId || parent.isArchived || parent.isLeft) return false
+    }
     return room.tenantId == identityKey().tenantId && !room.isLeft && !room.isArchived
 }
 
@@ -245,7 +252,8 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
     // local history even if this core snapshot omitted the optional SSE field.
     val cached = core.identity == null && core.hasWorkspaceOwner() && oldKey == newKey &&
         incoming.phase == "connected" && incoming.identity == null && !incoming.demoMode
-    val next = copy(core = if (cached) incoming.copy(offlineViewingCache = true) else incoming)
+    val next = copy(core = if (cached) incoming.copy(offlineViewingCache = true) else incoming,
+        roomAccess = roomAccess?.takeIf { it.owner == newKey && incoming.hasWorkspaceOwner() })
     if (sharesHistoryWith(next)) {
         if (oldKey == next.identityKey()) return next
         val voice = route as? AppRoute.Voice

@@ -55,6 +55,8 @@ class SettingsController(
         CoreBridge.dispatch(type, payload)
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val permitsHost: (HostProfileDto) -> Boolean = { true },
+    private val useClient: suspend (() -> Unit) -> Unit = { it() },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -68,14 +70,13 @@ class SettingsController(
             type = "host.connect",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            before = {
-                val disconnected = dispatch("host.disconnect", null)
-                if (disconnected.ok) onHostSwitched()
-                disconnected
+            operation = {
+                HostConnection(dispatch, onHostSwitched, permitsHost) { currentState().core.biometricLocked }
+                    .connect(host, replace = true)
             },
             onOk = {},
             afterRefresh = { ok ->
-                if (ok && currentState().core.activeHost?.id == host.id) {
+                if (ok && !currentState().workspaceBlocked && host.sameProfile(currentState().core.activeHost)) {
                     showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
                 }
             },
@@ -93,12 +94,20 @@ class SettingsController(
     }
 
     fun unpair(host: HostProfileDto) {
-        val wasActive = currentState().core.activeHost?.id == host.id
+        val source = currentState()
+        val wasActive = source.core.activeHost?.id == host.id || source.settingsScope.activeHost?.id == host.id
         run(
             busy = SettingsBusy.UNPAIR,
             changingHost = wasActive,
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
+            operation = {
+                val now = currentState()
+                if (now.core.biometricLocked || source.identityKey() != now.identityKey() ||
+                    now.settingsScope.hosts.any { it.id == host.id && !it.sameProfile(host) } ||
+                    !wasActive && now.settingsScope.activeHost?.id == host.id) ActionResponseDto()
+                else dispatch("host.unpair", buildJsonObject { put("host_id", host.id) })
+            },
             scopes = HOST_SCOPES,
             onOk = {
                 if (wasActive) onHostSwitched()
@@ -167,9 +176,15 @@ class SettingsController(
     }
 
     fun clearCache() {
+        val source = currentState()
         run(
             busy = SettingsBusy.CLEAR_CACHE,
             type = "cache.clear",
+            operation = {
+                val now = currentState()
+                if (now.core.biometricLocked || now.workspaceBlocked || source.identityKey() != now.identityKey())
+                    ActionResponseDto() else dispatch("cache.clear", null)
+            },
             payload = null,
             scopes = listOf("core", "settings"),
             onOk = { showMessage(strings(R.string.settings_toast_cache_cleared), false) },
@@ -266,7 +281,7 @@ class SettingsController(
         onOk: () -> Unit,
         afterRefresh: (ok: Boolean) -> Unit = {},
         changingHost: Boolean = false,
-        before: (() -> ActionResponseDto)? = null,
+        operation: (() -> ActionResponseDto)? = null,
     ) {
         if (!nativeActive) {
             showMessage(strings(R.string.settings_core_unavailable), true)
@@ -277,7 +292,7 @@ class SettingsController(
         scope.launch(ioDispatcher) {
             try {
                 fun execute() {
-                    val resp = before?.invoke()?.takeUnless { it.ok } ?: dispatch(type, payload)
+                    val resp = operation?.invoke() ?: dispatch(type, payload)
                     if (resp.ok) {
                         onOk()
                     } else {
@@ -286,7 +301,11 @@ class SettingsController(
                     refresh(scopes)
                     afterRefresh(resp.ok)
                 }
-                if (changingHost) changeClient(::execute) else execute()
+                when {
+                    changingHost -> changeClient(::execute)
+                    busy == SettingsBusy.UNPAIR || busy == SettingsBusy.CLEAR_CACHE -> useClient(::execute)
+                    else -> execute()
+                }
             } finally {
                 _ui.update { it.copy(busy = null) }
             }

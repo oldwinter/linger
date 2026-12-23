@@ -91,4 +91,7 @@
     <string name="bot_rejoin_offline">Reconnect to this computer to rejoin.</string>
     <string name="bot_checking_account">Connected. Checking your account before you can reply.</string>
     <string name="bot_account_unconfirmed">To protect your privacy, saved messages are hidden until we can confirm which account they belong to.</string>
+    <string name="bot_room_unconfirmed">You can reply once access to this conversation is confirmed.</string>
+    <string name="bot_original_account">Reconnect with the original account</string>
+    <string name="bot_original_account_hint">Use the account that saved your messages on this phone. Your drafts and unsent changes are still here.</string>
 </resources>

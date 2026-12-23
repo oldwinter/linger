@@ -91,4 +91,7 @@
     <string name="bot_rejoin_offline">重新连接电脑后，即可重新加入。</string>
     <string name="bot_checking_account">已连接电脑，确认账号后即可回复。</string>
     <string name="bot_account_unconfirmed">暂时无法确认消息属于哪个账号。为保护隐私，已隐藏本机保存的消息。</string>
+    <string name="bot_room_unconfirmed">确认你有权访问这段对话后，就可以回复了。</string>
+    <string name="bot_original_account">用原账号重新连接</string>
+    <string name="bot_original_account_hint">请使用保存这些消息时的账号重新连接。草稿和未发送的内容仍保留在这部手机上。</string>
 </resources>

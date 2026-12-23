@@ -127,6 +127,11 @@ private fun BotListContent(
         }
         if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             14, requestOrange, lines = 3)
+        if (state.workspaceBlocked && state.conflictingHost != null) {
+            BotText(stringResource(R.string.bot_original_account), Modifier
+                .clickable(role = Role.Button) { vm.returnToOriginalAccount(state) }
+                .padding(horizontal = 16.dp, vertical = 15.dp), 15, weight = FontWeight.SemiBold)
+        }
         when (tab) {
             RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
             RootTab.BOTS -> BotDirectory(state, vm) { vm.showBotProfile(tab, it.id) }

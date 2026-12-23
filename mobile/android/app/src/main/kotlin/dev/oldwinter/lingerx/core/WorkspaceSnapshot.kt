@@ -41,10 +41,11 @@ internal class WorkspaceSnapshot(
         val scope = next.identityKey()
         val owner = incoming?.let { WorkIdentityScopeKey.from(requested.nativeCoreActive, it) } ?: requested
         if (owner != scope || !next.core.hasWorkspaceOwner() || scope.tenantId == null) return emptyMap()
-        return next.roomsScope.rooms.mapNotNull { room ->
-            val detail = decoded[room.id] ?: return@mapNotNull null
+        return decoded.mapNotNull { (id, detail) ->
+            val room = next.roomForAccess(id) ?: return@mapNotNull null
             if (room.tenantId != scope.tenantId || (next.core.demoMode && room.id in localDemoRooms) ||
-                detail.room?.let { it.id != room.id || it.tenantId != room.tenantId } == true ||
+                detail.room?.let { it.id != room.id || it.tenantId != room.tenantId ||
+                    it.parentRoomId != null && it.parentRoomId != room.parentRoomId } == true ||
                 detail.messages.any { it.roomId != room.id || it.tenantId.isNotBlank() && it.tenantId != scope.tenantId }
             ) return@mapNotNull null
             if ((room.isLeft || next.core.identity == null && !next.core.demoMode) && detail.messages.isEmpty()) {
@@ -96,6 +97,7 @@ internal class WorkspaceSnapshot(
             next = next.withWorkspaceCore(if (prev.core.biometricLocked) core.copy(biometricLocked = true) else core)
             next = next.copy(
                 workspaceBlocked = blocked,
+                conflictingHost = if (cacheConflict) raw.activeHost else prev.conflictingHost.takeIf { blocked },
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
@@ -192,13 +194,26 @@ internal class WorkspaceSnapshot(
             )
         }
         val openRoom = (next.route as? AppRoute.RoomChat)?.roomId
+        val granted = next.roomAccess
+        val updated = decoded[openRoom]?.room
+        if (granted != null && updated != null && updated.id == granted.room.id &&
+            updated.tenantId == granted.room.tenantId && (updated.isLeft || updated.isArchived)) {
+            next = next.copy(roomAccess = RoomAccess(granted.owner, granted.chat, updated))
+        }
+        if (next.roomAccess != null && next.roomsScope.rooms.any { it.id == openRoom }) {
+            next = next.copy(roomAccess = null)
+        }
         val detail = openRoom?.let { details(next)[it] }
+        if (next.roomAccess != null && "room:$openRoom" in resp.data && detail == null && !readOnly) {
+            return next.copy(roomAccess = null, activeRoomDetail = null)
+        }
         val current = next.activeRoomDetail?.takeIf { it.roomId == openRoom }
         val room = next.roomsScope.rooms.singleOrNull { it.id == openRoom }
         return when {
             detail != null -> next.copy(activeRoomDetail = detail)
             current != null && room != null -> next.copy(activeRoomDetail = current.copy(room = room))
-            current != null && "rooms" in resp.data -> next.copy(activeRoomDetail = null)
+            current != null && "rooms" in resp.data && next.roomAccess == null && !readOnly ->
+                next.copy(activeRoomDetail = null)
             else -> next
         }
     }
