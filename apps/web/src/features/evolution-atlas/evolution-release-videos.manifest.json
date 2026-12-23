@@ -173,16 +173,16 @@
     {
       "version": "v0.13.0",
       "baselineVersion": "v0.12.0",
-      "accentHex": "#10B981",
-      "surfaceHex": "#0F1C1A",
-      "durationSec": 0,
+      "accentHex": "#38BDF8",
+      "surfaceHex": "#171513",
+      "durationSec": 34,
       "videoKey": "v0.13.0/lingerx-v0.13.0-atlas.mp4",
       "posterKey": "v0.13.0/poster.webp",
-      "sha256": "",
-      "sizeBytes": 0,
-      "posterSha256": "",
-      "posterSizeBytes": 0,
-      "status": "upcoming"
+      "sha256": "0bbe2b30a158b40a6e29b43703d7c949a6f8ddae3b5b33558c8e48185ba0e0bc",
+      "sizeBytes": 7426789,
+      "posterSha256": "08db51df8cff89d1dd7a9f0c46b5979575522e511b41c45eb6a9d95794b4acc8",
+      "posterSizeBytes": 37560,
+      "status": "ready"
     }
   ]
 }

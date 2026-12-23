@@ -111,6 +111,8 @@
     "web › tests/briefing-and-live-studio.e2e.ts › test › briefing and live studio journeys › guards timelapse unredaction, previews sample layout, and respects reduced motion",
     "web › tests/briefing-and-live-studio.e2e.ts › test › briefing and live studio journeys › mounts persistent BotFmMiniBar across route navigation until paused and hidden",
     "web › tests/briefing-and-live-studio.e2e.ts › test › briefing and live studio journeys › redirects legacy voice-companion route, generates a script-only briefing, and handles Barge-In",
+    "web › tests/evolution-atlas-theater.e2e.ts › test › Evolution Atlas release theater responsive layout and legacy daemon compatibility › degrades gracefully on legacy 7fef0763 daemon manifest without bypassing gateway while preserving normal desktop playback",
+    "web › tests/evolution-atlas-theater.e2e.ts › test › Evolution Atlas release theater responsive layout and legacy daemon compatibility › keeps blocked-media diagnostics and Retry hittable across 732x960 and 375x812 viewports in en and zh-CN and recovers on retry",
     "web › tests/library-settings-navigation.e2e.ts › test › library, navigation, search, and settings journeys › navigates Library tabs, creates a folder, and opens Pinned live cards & Monthly receipts",
     "web › tests/library-settings-navigation.e2e.ts › test › library, navigation, search, and settings journeys › persists My Rules local quiet hold across reload and renders review/change sub-routes",
     "web › tests/library-settings-navigation.e2e.ts › test › library, navigation, search, and settings journeys › supports Global Search, standalone Quick Jump, Wiki, and Connectors views",

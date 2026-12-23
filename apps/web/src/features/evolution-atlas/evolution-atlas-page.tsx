@@ -16,6 +16,7 @@ import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
   fetchAtlasVideosStatus,
   getAtlasVideosDaemonBridge,
+  hasAtlasVideosDaemonBridge,
   type AtlasVideosBridgeConfig,
   type AtlasVideosStatusResponse,
 } from "@/features/teamhub/atlas-videos-client";
@@ -23,7 +24,10 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 
-import { AtlasReleaseTheaterModal } from "./atlas-release-theater-modal";
+import {
+  AtlasReleaseTheaterModal,
+  type AtlasStatusRefreshOptions,
+} from "./atlas-release-theater-modal";
 import {
   executeAtlasAction,
   executeAtlasSecondaryAction,
@@ -160,6 +164,9 @@ export function EvolutionAtlasPage() {
   );
   const [videoBridge, setVideoBridge] =
     useState<AtlasVideosBridgeConfig | null>(null);
+  const [videoBridgeReady, setVideoBridgeReady] = useState(
+    () => !hasAtlasVideosDaemonBridge(),
+  );
   const [videoStatus, setVideoStatus] =
     useState<AtlasVideosStatusResponse | null>(null);
   const [activeTheaterVersion, setActiveTheaterVersion] = useState<
@@ -217,40 +224,162 @@ export function EvolutionAtlasPage() {
     markEvolutionAtlasSeen(runningVersion);
   }, [runningVersion]);
 
-  const refreshAtlasVideoStatus = useCallback(
-    async (explicitBridge?: AtlasVideosBridgeConfig | null) => {
-      const targetBridge =
-        explicitBridge !== undefined ? explicitBridge : videoBridge;
-      if (!targetBridge) return;
-      const nextStatus = await fetchAtlasVideosStatus(targetBridge);
-      if (nextStatus) {
-        setVideoStatus(nextStatus);
+  const mountedRef = useRef(true);
+  const videoBridgeRef = useRef<AtlasVideosBridgeConfig | null>(null);
+  const statusSeqRef = useRef(0);
+  const clearFloorSeqRef = useRef(0);
+  const committedStatusSeqRef = useRef(0);
+  const pendingCacheFillsRef = useRef<Set<number>>(new Set());
+  const deferredStatusRef = useRef<{
+    readonly seq: number;
+    readonly status: AtlasVideosStatusResponse;
+  } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const pendingCacheFills = pendingCacheFillsRef.current;
+    return () => {
+      mountedRef.current = false;
+      pendingCacheFills.clear();
+      deferredStatusRef.current = null;
+    };
+  }, []);
+
+  // Unified sequenced status reader shared by initial discovery, post-play
+  // refresh, 404 recheck, and cache clear:
+  // - `"cache_clear"` raises a permanent floor so pre-delete snapshots never
+  //   resurrect deleted cache state.
+  // - `"cache_fill"` defers older snapshots while the post-fill refresh is in
+  //   flight, committing or superseding once settled so a transient 503/timeout
+  //   never drops valid cached or legacy-daemon manifest information.
+  // - `"read"` (initial mount, 404 recheck, playback cache hit) never drops
+  //   still-valid earlier snapshots when a read fails or is cancelled.
+  const runSequencedStatusFetch = useCallback(
+    async (
+      targetBridge: AtlasVideosBridgeConfig,
+      options?: AtlasStatusRefreshOptions,
+    ): Promise<AtlasVideosStatusResponse | null> => {
+      const kind = options?.kind ?? "read";
+      const seq = ++statusSeqRef.current;
+      if (kind === "cache_clear") {
+        clearFloorSeqRef.current = Math.max(clearFloorSeqRef.current, seq);
+        if (deferredStatusRef.current && deferredStatusRef.current.seq < seq) {
+          deferredStatusRef.current = null;
+        }
+      } else if (kind === "cache_fill") {
+        pendingCacheFillsRef.current.add(seq);
+      }
+
+      const hasNewerPendingFill = (candidateSeq: number) => {
+        for (const fillSeq of pendingCacheFillsRef.current) {
+          if (fillSeq > candidateSeq) return true;
+        }
+        return false;
+      };
+
+      const commitSnapshot = (
+        snapshotSeq: number,
+        snapshot: AtlasVideosStatusResponse,
+      ) => {
+        committedStatusSeqRef.current = snapshotSeq;
+        if (
+          deferredStatusRef.current &&
+          deferredStatusRef.current.seq <= snapshotSeq
+        ) {
+          deferredStatusRef.current = null;
+        }
+        setVideoStatus(snapshot);
+      };
+
+      let committed = false;
+      try {
+        const nextStatus = await fetchAtlasVideosStatus(
+          targetBridge,
+          options?.signal,
+        );
+        if (kind === "cache_fill") {
+          pendingCacheFillsRef.current.delete(seq);
+        }
+        if (
+          !mountedRef.current ||
+          options?.signal?.aborted ||
+          !nextStatus ||
+          seq < clearFloorSeqRef.current ||
+          seq <= committedStatusSeqRef.current
+        ) {
+          return nextStatus;
+        }
+        if (hasNewerPendingFill(seq)) {
+          if (
+            !deferredStatusRef.current ||
+            seq > deferredStatusRef.current.seq
+          ) {
+            deferredStatusRef.current = { seq, status: nextStatus };
+          }
+          return nextStatus;
+        }
+        commitSnapshot(seq, nextStatus);
+        committed = true;
+        return nextStatus;
+      } finally {
+        if (kind === "cache_fill") {
+          pendingCacheFillsRef.current.delete(seq);
+          if (!committed && mountedRef.current) {
+            const deferred = deferredStatusRef.current;
+            if (
+              deferred &&
+              deferred.seq >= clearFloorSeqRef.current &&
+              deferred.seq > committedStatusSeqRef.current &&
+              !hasNewerPendingFill(deferred.seq)
+            ) {
+              deferredStatusRef.current = null;
+              commitSnapshot(deferred.seq, deferred.status);
+            }
+          }
+        }
       }
     },
-    [videoBridge],
+    [],
+  );
+
+  const refreshAtlasVideoStatus = useCallback(
+    async (
+      options?: AtlasStatusRefreshOptions,
+    ): Promise<AtlasVideosStatusResponse | null> => {
+      const targetBridge = videoBridgeRef.current;
+      if (!targetBridge) return null;
+      return runSequencedStatusFetch(targetBridge, options);
+    },
+    [runSequencedStatusFetch],
   );
 
   // Zero-egress local cache discovery on mount: queries ONLY loopback daemon
   // status (0 B outbound internet); pure Web mode makes zero requests on open.
+  // Mark the bridge ready as soon as loopback bridge discovery settles so a
+  // slow or hung `/status` request never blocks cached offline media playback.
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    void getAtlasVideosDaemonBridge().then(async (bridge) => {
-      if (!active || !bridge) return;
-      setVideoBridge(bridge);
-      const nextStatus = await fetchAtlasVideosStatus(
-        bridge,
-        controller.signal,
-      );
-      if (active && nextStatus) {
-        setVideoStatus(nextStatus);
-      }
-    });
+    void getAtlasVideosDaemonBridge()
+      .then(async (bridge) => {
+        if (!active) return;
+        if (!bridge) {
+          setVideoBridgeReady(true);
+          return;
+        }
+        videoBridgeRef.current = bridge;
+        setVideoBridge(bridge);
+        setVideoBridgeReady(true);
+        await runSequencedStatusFetch(bridge, { signal: controller.signal });
+      })
+      .catch(() => {
+        if (active) setVideoBridgeReady(true);
+      });
     return () => {
       active = false;
       controller.abort();
     };
-  }, []);
+  }, [runSequencedStatusFetch]);
 
   const registerEpochRef = useCallback(
     (
@@ -1200,7 +1329,9 @@ export function EvolutionAtlasPage() {
         {activeTheaterVersion ? (
           <AtlasReleaseTheaterModal
             bridge={videoBridge}
+            bridgeReady={videoBridgeReady}
             onClose={() => setActiveTheaterVersion(null)}
+            onFetchStatus={refreshAtlasVideoStatus}
             onLocateVersion={handleLocateVersionFromTheater}
             onRefreshStatus={refreshAtlasVideoStatus}
             onSelectVersion={setActiveTheaterVersion}

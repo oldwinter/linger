@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -14,6 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import {
+  ATLAS_STATUS_TIMEOUT_MS,
+  fetchAtlasVideosStatus,
+  preflightAtlasVideoDaemonMedia,
   setAtlasVideosFetchForTest,
   type AtlasVideosBridgeConfig,
 } from "@/features/teamhub/atlas-videos-client";
@@ -26,10 +30,13 @@ import {
   ATLAS_RELEASE_VIDEOS,
   ATLAS_RELEASE_VIDEOS_MANIFEST,
   READY_ATLAS_RELEASE_VIDEOS,
+  filterPlayableAtlasReleaseVideos,
+  findAdjacentPlayableAtlasReleaseVideo,
   formatCacheBytes,
   formatReleaseDuration,
   normalizeAtlasVideoBaseUrl,
   resolveAtlasReleaseVideo,
+  resolveAtlasReleaseVideoAvailability,
 } from "./evolution-release-videos";
 import { getReleaseVideoMessages } from "./evolution-release-videos.messages";
 
@@ -78,10 +85,11 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.10.0",
       "v0.11.0",
       "v0.12.0",
+      "v0.13.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
-    expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("upcoming");
+    expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -157,7 +165,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 12 ready releases show spine play micro-badges; v0.13.0 shows a quiet upcoming indicator.
+    // All 13 ready releases show spine play micro-badges; no upcoming indicator remains on v0.12.0 or v0.13.0.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
@@ -167,8 +175,8 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       screen.queryByTestId("evolution-spine-video-upcoming-v0.12.0"),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByTestId("evolution-spine-video-upcoming-v0.13.0"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("evolution-spine-video-upcoming-v0.13.0"),
+    ).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
     // Hovering v0.9.0 spine badge reveals compact motif preview popover without any network fetch
@@ -329,12 +337,15 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       "http://127.0.0.1:49100/v0/atlas-videos/media/v0.9.0/video?token=daemon-tok",
     );
 
-    // Status refreshed -> cached badge & Clear local cache button appear.
+    // Status refreshed -> cached badge & Clear local cache button appear, without re-triggering preflight loop.
     await waitFor(() => {
       expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
         "Cached locally",
       );
     });
+    expect(
+      requestedUrls.filter((u) => u.includes("/v0/atlas-videos/media/v0.9.0/")),
+    ).toHaveLength(1);
     expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
 
     // Space toggles pause/play on <video>
@@ -495,7 +506,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       within(v12Card).getByTestId("evolution-inspector-watch-film"),
     ).toBeInTheDocument();
 
-    // Upcoming v0.13.0 node shows quiet upcoming message in Inspector
+    // Published v0.13.0 node shows its localized release film card and Watch button in Inspector
     fireEvent.click(
       screen.getByTestId("atlas-node-multimodal-hub-hardware-fit-v013"),
     );
@@ -504,10 +515,2021 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(v13Card).toHaveAttribute("data-version", "v0.13.0");
     expect(v13Card).toHaveTextContent(
-      zhShard.evolutionAtlasVideos.inspectorUpcomingHint,
+      zhShard.evolutionAtlasVideos.release_v0_13_0_motif,
     );
+    expect(
+      within(v13Card).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
+  });
+
+  it("handles legacy 7fef0763 daemon manifest (v0.13.0 upcoming) honestly across all entry points, binge playback, and 404 atlas_video_unavailable without bypassing the gateway", async () => {
+    const legacyVersions: Record<
+      string,
+      {
+        status: "ready" | "upcoming";
+        video_cached: boolean;
+        video_size_bytes: number;
+        poster_cached: boolean;
+        poster_size_bytes: number;
+      }
+    > = {};
+    for (let minor = 1; minor <= 12; minor += 1) {
+      legacyVersions[`v0.${minor}.0`] = {
+        status: "ready",
+        video_cached: minor === 12,
+        video_size_bytes: minor === 12 ? 5_251_287 : 0,
+        poster_cached: false,
+        poster_size_bytes: 0,
+      };
+    }
+    legacyVersions["v0.13.0"] = {
+      status: "upcoming",
+      video_cached: false,
+      video_size_bytes: 0,
+      poster_cached: false,
+      poster_size_bytes: 0,
+    };
+
+    // Pure capability helper unit checks
+    const v13Entry = resolveAtlasReleaseVideo("v0.13.0")!;
+    const v12Entry = resolveAtlasReleaseVideo("v0.12.0")!;
+    expect(resolveAtlasReleaseVideoAvailability(v13Entry)).toBe("ready");
+    expect(resolveAtlasReleaseVideoAvailability(v13Entry, legacyVersions)).toBe(
+      "daemon_update_required",
+    );
+    expect(resolveAtlasReleaseVideoAvailability(v12Entry, legacyVersions)).toBe(
+      "ready",
+    );
+    // Older pre-v0.13 daemon whose catalog omits v0.13.0 altogether
+    expect(
+      resolveAtlasReleaseVideoAvailability(v13Entry, {
+        "v0.12.0": { status: "ready" },
+      }),
+    ).toBe("daemon_update_required");
+    expect(
+      filterPlayableAtlasReleaseVideos(legacyVersions).map((e) => e.version),
+    ).toEqual([
+      "v0.1.0",
+      "v0.2.0",
+      "v0.3.0",
+      "v0.4.0",
+      "v0.5.0",
+      "v0.6.0",
+      "v0.7.0",
+      "v0.8.0",
+      "v0.9.0",
+      "v0.10.0",
+      "v0.11.0",
+      "v0.12.0",
+    ]);
+
+    const requestedUrls: string[] = [];
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      requestedUrls.push(url);
+
+      if (url.endsWith("/v0/atlas-videos/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            air_gapped: false,
+            base_url_configured: true,
+            base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+            cache_dir_bytes: 5_251_287,
+            versions: legacyVersions,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+        return new Response("f", {
+          status: 206,
+          headers: { "content-type": "video/mp4" },
+        });
+      }
+
+      if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+        // Exact gateway.go:609 response from 7fef0763
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "atlas_video_unavailable",
+            message: "Release video for this version is not ready yet.",
+          }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      return new Response("{}", { status: 404 });
+    });
+
+    setAtlasVideosFetchForTest(mockFetch);
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: async () => ({
+          baseUrl: "http://127.0.0.1:49102",
+          token: "legacy-7fef-tok",
+          airGapped: false,
+        }),
+      },
+    };
+
+    const { unmount } = renderAtlas();
+
+    // Wait for loopback status discovery to mark v0.13.0 as update-required on the spine
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("evolution-spine-video-update-required-v0.13.0"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByTestId("evolution-spine-video-badge-v0.13.0"),
+    ).not.toBeInTheDocument();
+    // Prior 12 releases remain playable
+    expect(
+      screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+    ).toBeInTheDocument();
+
+    // Hovering v0.13.0 spine indicator explains update-required without a Watch CTA
+    fireEvent.mouseEnter(
+      screen.getByTestId("evolution-spine-video-update-required-v0.13.0"),
+    );
+    const preview = screen.getByTestId("evolution-spine-video-preview");
+    expect(preview).toHaveAttribute(
+      "data-availability",
+      "daemon_update_required",
+    );
+    expect(preview).toHaveTextContent("Local service update required");
+    expect(
+      within(preview).queryByTestId("evolution-spine-preview-watch"),
+    ).not.toBeInTheDocument();
+
+    // Opening v0.13.0 node Inspector shows update hint and NO Watch button
+    fireEvent.click(
+      screen.getByTestId("atlas-node-multimodal-hub-hardware-fit-v013"),
+    );
+    const inspector = screen.getByTestId("evolution-specimen-inspector");
+    const v13Card = within(inspector).getByTestId(
+      "evolution-inspector-release-film",
+    );
+    expect(v13Card).toHaveAttribute(
+      "data-availability",
+      "daemon_update_required",
+    );
+    expect(
+      within(v13Card).getByTestId("evolution-inspector-update-required-badge"),
+    ).toBeInTheDocument();
+    expect(
+      within(v13Card).getByTestId("evolution-inspector-update-required-hint"),
+    ).toHaveTextContent("v0.13.0");
     expect(
       within(v13Card).queryByTestId("evolution-inspector-watch-film"),
     ).not.toBeInTheDocument();
+
+    // Opening v0.12.0 plays via local-daemon; episode strip omits v0.13.0; ArrowRight & Autoplay stop cleanly at v0.12.0
+    fireEvent.click(
+      screen.getByTestId("atlas-node-local-models-voice-gateway-v012"),
+    );
+    fireEvent.click(
+      within(inspector).getByTestId("evolution-inspector-watch-film"),
+    );
+    const v12Video = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v12Video.getAttribute("src")).toBe(
+      "http://127.0.0.1:49102/v0/atlas-videos/media/v0.12.0/video?token=legacy-7fef-tok",
+    );
+    expect(
+      screen.queryByTestId("theater-episode-v0.13.0"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("theater-episode-v0.12.0")).toBeInTheDocument();
+
+    // ArrowRight at v0.12.0 must NOT jump to unavailable v0.13.0
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.12.0",
+    );
+
+    // Auto-play next on v0.12.0 end must NOT jump to unavailable v0.13.0
+    fireEvent.click(screen.getByTestId("theater-autoplay-toggle"));
+    fireEvent.ended(v12Video);
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.12.0",
+    );
+
+    // Never dialed /media/v0.13.0/ and never bypassed daemon to direct R2
+    expect(
+      requestedUrls.some((u) => u.includes("/v0/atlas-videos/media/v0.13.0/")),
+    ).toBe(false);
+    expect(requestedUrls.some((u) => u.includes("r2.dev"))).toBe(false);
+    unmount();
+  });
+
+  it("distinguishes 404 atlas_video_unavailable (legacy daemon vs upstream 404) from retryable network errors and preserves Retry recovery and summary toggle", async () => {
+    const refreshSpy = vi.fn();
+    let mode: "legacy_404" | "upstream_404" | "network_502" | "ok" =
+      "legacy_404";
+
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+
+      if (url.endsWith("/v0/atlas-videos/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            air_gapped: false,
+            base_url_configured: true,
+            base_url_host: "media.lingerx.test",
+            cache_dir_bytes: 0,
+            versions: {
+              "v0.13.0": {
+                status: mode === "legacy_404" ? "upcoming" : "ready",
+                video_cached: false,
+                video_size_bytes: 0,
+                poster_cached: false,
+                poster_size_bytes: 0,
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+        if (mode === "legacy_404" || mode === "upstream_404") {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "atlas_video_unavailable",
+              message:
+                mode === "legacy_404"
+                  ? "Release video for this version is not ready yet."
+                  : "Upstream release media returned HTTP 404.",
+            }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "network_502") {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "atlas_video_upstream_failed",
+              message: "Upstream release media host could not be reached.",
+            }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("f", {
+          status: 206,
+          headers: { "content-type": "video/mp4" },
+        });
+      }
+
+      return new Response("{}", { status: 404 });
+    });
+
+    setAtlasVideosFetchForTest(mockFetch);
+    const bridge = {
+      baseUrl: "http://127.0.0.1:49103",
+      token: "diag-tok",
+      airGapped: false,
+    };
+
+    // 1) Race: status initially null, 7fef0763 returns 404 atlas_video_unavailable -> loopback /status confirms upcoming -> daemon_update_required (NO Retry button)
+    const first = render(
+      <AtlasReleaseTheaterModal
+        bridge={bridge}
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={refreshSpy}
+        onSelectVersion={vi.fn()}
+        status={null}
+        version="v0.13.0"
+      />,
+    );
+    const legacyFallback = await screen.findByTestId("theater-fallback-card");
+    expect(legacyFallback).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_update_required",
+    );
+    expect(screen.getByTestId("theater-diagnostic-banner")).toHaveTextContent(
+      "Update local service to watch v0.13.0",
+    );
+    expect(
+      screen.queryByTestId("theater-retry-button"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
+      "Local service update required",
+    );
+    expect(refreshSpy).toHaveBeenCalled();
+
+    // Summary expand/collapse toggle works cleanly inside the fallback card
+    const summaryToggle = screen.getByTestId("theater-summary-toggle");
+    expect(summaryToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(summaryToggle);
+    expect(summaryToggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(summaryToggle);
+    expect(summaryToggle).toHaveAttribute("aria-expanded", "false");
+    first.unmount();
+
+    // 2) Up-to-date daemon receives upstream 404 -> unavailable (NOT network error, NO Retry loop)
+    mode = "upstream_404";
+    const second = render(
+      <AtlasReleaseTheaterModal
+        bridge={bridge}
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={vi.fn()}
+        onSelectVersion={vi.fn()}
+        status={{
+          ok: true,
+          airGapped: false,
+          baseUrlConfigured: true,
+          baseUrlHost: "media.lingerx.test",
+          cacheDirBytes: 0,
+          versions: {
+            "v0.13.0": {
+              status: "ready",
+              videoCached: false,
+              videoSizeBytes: 0,
+              posterCached: false,
+              posterSizeBytes: 0,
+            },
+          },
+        }}
+        version="v0.13.0"
+      />,
+    );
+    const unavailableFallback = await screen.findByTestId(
+      "theater-fallback-card",
+    );
+    expect(unavailableFallback).toHaveAttribute(
+      "data-fallback-mode",
+      "unavailable",
+    );
+    expect(screen.getByTestId("theater-diagnostic-banner")).toHaveTextContent(
+      "v0.13.0 release film is currently unavailable",
+    );
+    expect(
+      screen.queryByTestId("theater-retry-button"),
+    ).not.toBeInTheDocument();
+    second.unmount();
+
+    // 3) Retryable network 502 error -> shows Retry button -> clicking Retry recovers to normal playback
+    mode = "network_502";
+    render(
+      <AtlasReleaseTheaterModal
+        bridge={bridge}
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={vi.fn()}
+        onSelectVersion={vi.fn()}
+        status={{
+          ok: true,
+          airGapped: false,
+          baseUrlConfigured: true,
+          baseUrlHost: "media.lingerx.test",
+          cacheDirBytes: 0,
+          versions: {
+            "v0.13.0": {
+              status: "ready",
+              videoCached: false,
+              videoSizeBytes: 0,
+              posterCached: false,
+              posterSizeBytes: 0,
+            },
+          },
+        }}
+        version="v0.13.0"
+      />,
+    );
+    const networkFallback = await screen.findByTestId("theater-fallback-card");
+    expect(networkFallback).toHaveAttribute("data-fallback-mode", "error");
+    const retryBtn = screen.getByTestId("theater-retry-button");
+    mode = "ok";
+    fireEvent.click(retryBtn);
+    const recoveredVideo = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(recoveredVideo.getAttribute("src")).toBe(
+      "http://127.0.0.1:49103/v0/atlas-videos/media/v0.13.0/video?token=diag-tok",
+    );
+  });
+
+  it("enforces both caller abort and built-in timeout when signal is provided, never blocks cached offline playback on a hung initial status, and bounds hung 404 rechecks", async () => {
+    const bridge: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49104",
+      token: "timeout-tok",
+      airGapped: true,
+    };
+
+    // 1) Unit check: passing a caller AbortSignal still fires the built-in timeout cleanly.
+    vi.useFakeTimers();
+    try {
+      const seenSignals: AbortSignal[] = [];
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (_input, init) => {
+          const sig = init?.signal;
+          if (sig) seenSignals.push(sig);
+          return new Promise<Response>((_resolve, reject) => {
+            sig?.addEventListener(
+              "abort",
+              () => {
+                reject(sig.reason ?? new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }),
+      );
+
+      const caller = new AbortController();
+      const statusPromise = fetchAtlasVideosStatus(bridge, caller.signal);
+      expect(seenSignals).toHaveLength(1);
+      expect(seenSignals[0]!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(ATLAS_STATUS_TIMEOUT_MS + 10);
+      expect(await statusPromise).toBeNull();
+      expect(seenSignals[0]!.aborted).toBe(true);
+      expect(caller.signal.aborted).toBe(false);
+
+      // Caller abort cancels immediately before timeout and distinguishes cancellation from timeout in preflight.
+      const caller2 = new AbortController();
+      const preflightAbortPromise = preflightAtlasVideoDaemonMedia(
+        bridge,
+        "v0.12.0",
+        "video",
+        caller2.signal,
+        5_000,
+      );
+      caller2.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(preflightAbortPromise).rejects.toThrow();
+
+      // Built-in preflight timeout returns retryable error instead of swallowing AbortError.
+      const caller3 = new AbortController();
+      const preflightTimeoutPromise = preflightAtlasVideoDaemonMedia(
+        bridge,
+        "v0.12.0",
+        "video",
+        caller3.signal,
+        1_000,
+      );
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(await preflightTimeoutPromise).toEqual({
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Request timed out",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2) Air-Gapped Mode + hung initial /status: cached v0.12.0 plays immediately (including after close & reopen) with 0 R2 egress.
+    let statusAborts = 0;
+    const requestedUrls: string[] = [];
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        requestedUrls.push(url);
+        if (url.endsWith("/v0/atlas-videos/status")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                statusAborts += 1;
+                reject(
+                  init.signal?.reason ??
+                    new DOMException("Aborted", "AbortError"),
+                );
+              },
+              { once: true },
+            );
+          });
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+          return new Response("c", {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "x-atlas-video-cache": "hit",
+            },
+          });
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "atlas_video_unavailable",
+              message: "Release video for this version is not ready yet.",
+            }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: async () => bridge,
+      },
+    };
+
+    const page = renderAtlas();
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.endsWith("/v0/atlas-videos/status")),
+      ).toBe(true);
+    });
+
+    // While /status is hung, clicking cached v0.12.0 plays immediately through the daemon gateway
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.12.0"));
+    const v12Video1 = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v12Video1.getAttribute("src")).toBe(
+      "http://127.0.0.1:49104/v0/atlas-videos/media/v0.12.0/video?token=timeout-tok",
+    );
+
+    // Close and reopen while /status is still hung -> still plays immediately
+    fireEvent.click(screen.getByTestId("theater-close-button"));
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.12.0"));
+    const v12Video2 = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v12Video2.getAttribute("src")).toBe(
+      "http://127.0.0.1:49104/v0/atlas-videos/media/v0.12.0/video?token=timeout-tok",
+    );
+    expect(requestedUrls.some((u) => u.includes("r2.dev"))).toBe(false);
+
+    // Unmount cancels in-flight hung status cleanly with no stale update
+    page.unmount();
+    expect(statusAborts).toBeGreaterThanOrEqual(1);
+
+    // 3) 404 recheck hung /status: closing before timeout cancels cleanly; letting timeout fire degrades boundedly to `unavailable`
+    const hungStatusRefresh = vi.fn();
+    let recheckAbortCount = 0;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "atlas_video_unavailable",
+              message: "Release video for this version is not ready yet.",
+            }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v0/atlas-videos/status")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                recheckAbortCount += 1;
+                reject(
+                  init.signal?.reason ??
+                    new DOMException("Aborted", "AbortError"),
+                );
+              },
+              { once: true },
+            );
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    // Unmounting during hung 404 recheck aborts cleanly and does not call onRefreshStatus
+    const cancelledModal = render(
+      <AtlasReleaseTheaterModal
+        bridge={bridge}
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={hungStatusRefresh}
+        onSelectVersion={vi.fn()}
+        status={null}
+        version="v0.13.0"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("theater-loading-state")).toBeInTheDocument();
+    });
+    // Flush the 404 response so the follow-up /status request is actively in flight
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    cancelledModal.unmount();
+    expect(recheckAbortCount).toBe(1);
+    expect(hungStatusRefresh).not.toHaveBeenCalled();
+
+    // Letting the 3s status recheck timeout fire degrades boundedly to `unavailable`
+    vi.useFakeTimers();
+    try {
+      const timedOutModal = render(
+        <AtlasReleaseTheaterModal
+          bridge={bridge}
+          onClose={vi.fn()}
+          onLocateVersion={vi.fn()}
+          onRefreshStatus={hungStatusRefresh}
+          onSelectVersion={vi.fn()}
+          status={null}
+          version="v0.13.0"
+        />,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ATLAS_STATUS_TIMEOUT_MS + 50);
+      });
+      expect(screen.getByTestId("theater-fallback-card")).toHaveAttribute(
+        "data-fallback-mode",
+        "unavailable",
+      );
+      expect(hungStatusRefresh).not.toHaveBeenCalled();
+      timedOutModal.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("steps to adjacent playable episodes in canonical release order even when the current release becomes unavailable after a 404 recheck", async () => {
+    const legacyVersions: Record<
+      string,
+      {
+        status: "ready" | "upcoming";
+        video_cached: boolean;
+        video_size_bytes: number;
+        poster_cached: boolean;
+        poster_size_bytes: number;
+      }
+    > = {};
+    for (let minor = 1; minor <= 12; minor += 1) {
+      legacyVersions[`v0.${minor}.0`] = {
+        status: "ready",
+        video_cached: false,
+        video_size_bytes: 0,
+        poster_cached: false,
+        poster_size_bytes: 0,
+      };
+    }
+    legacyVersions["v0.13.0"] = {
+      status: "upcoming",
+      video_cached: false,
+      video_size_bytes: 0,
+      poster_cached: false,
+      poster_size_bytes: 0,
+    };
+
+    // Pure boundary & gap checks
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.13.0", -1, legacyVersions)
+        ?.version,
+    ).toBe("v0.12.0");
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.13.0", 1, legacyVersions),
+    ).toBeNull();
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.12.0", 1, legacyVersions),
+    ).toBeNull();
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.12.0", -1, legacyVersions)
+        ?.version,
+    ).toBe("v0.11.0");
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.1.0", -1, legacyVersions),
+    ).toBeNull();
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.1.0", 1, legacyVersions)
+        ?.version,
+    ).toBe("v0.2.0");
+    // Gap in the middle (v0.10.0 upcoming) skips cleanly in both directions
+    const gappedVersions = {
+      ...legacyVersions,
+      "v0.10.0": { status: "upcoming" as const },
+    };
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.10.0", -1, gappedVersions)
+        ?.version,
+    ).toBe("v0.9.0");
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.10.0", 1, gappedVersions)
+        ?.version,
+    ).toBe("v0.11.0");
+    expect(
+      findAdjacentPlayableAtlasReleaseVideo("v0.9.0", 1, gappedVersions)
+        ?.version,
+    ).toBe("v0.11.0");
+
+    // End-to-end UI flow: initial /status fails -> user clicks v0.13.0 -> 404 -> recheck returns v0.13.0 upcoming -> ArrowLeft steps to playable v0.12.0!
+    let statusCalls = 0;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/v0/atlas-videos/status")) {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return new Response("{}", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              air_gapped: false,
+              base_url_configured: true,
+              base_url_host: "media.lingerx.test",
+              cache_dir_bytes: 0,
+              versions: legacyVersions,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              code: "atlas_video_unavailable",
+              message: "Release video for this version is not ready yet.",
+            }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+          return new Response("f", {
+            status: 206,
+            headers: { "content-type": "video/mp4" },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: async () => ({
+          baseUrl: "http://127.0.0.1:49105",
+          token: "step-tok",
+          airGapped: false,
+        }),
+      },
+    };
+
+    renderAtlas();
+
+    // Initial /status failed, so v0.13.0 spine badge is clickable
+    await waitFor(() => {
+      expect(statusCalls).toBe(1);
+    });
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.13.0"));
+
+    // 404 triggers recheck -> daemon_update_required -> v0.13.0 removed from episode strip
+    const fallback = await screen.findByTestId("theater-fallback-card");
+    expect(fallback).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_update_required",
+    );
+    expect(
+      screen.queryByTestId("theater-episode-v0.13.0"),
+    ).not.toBeInTheDocument();
+
+    // ArrowRight at v0.13.0 upper boundary is a safe no-op
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.13.0",
+    );
+
+    // ArrowLeft steps back to playable v0.12.0 and plays it via local-daemon!
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+        "data-version",
+        "v0.12.0",
+      );
+    });
+    const v12Video = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v12Video.getAttribute("src")).toBe(
+      "http://127.0.0.1:49105/v0/atlas-videos/media/v0.12.0/video?token=step-tok",
+    );
+
+    // ArrowRight and Auto-play next at v0.12.0 do NOT jump back into unavailable v0.13.0
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.12.0",
+    );
+    fireEvent.click(screen.getByTestId("theater-autoplay-toggle"));
+    fireEvent.ended(v12Video);
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.12.0",
+    );
+  });
+
+  it("prevents out-of-order stale status responses from overwriting newer cache clear, episode switch, reopen, or re-cache states without dropping genuine newer updates", async () => {
+    const makeStatusResponse = (cachedVersions: readonly string[]) => {
+      const cachedSet = new Set(cachedVersions);
+      const versions: Record<
+        string,
+        {
+          status: "ready" | "upcoming";
+          video_cached: boolean;
+          video_size_bytes: number;
+          poster_cached: boolean;
+          poster_size_bytes: number;
+        }
+      > = {};
+      let total = 0;
+      for (let minor = 1; minor <= 13; minor += 1) {
+        const ver = `v0.${minor}.0`;
+        const hit = cachedSet.has(ver);
+        const bytes = hit ? (minor === 12 ? 5_251_287 : 7_426_789) : 0;
+        total += bytes;
+        versions[ver] = {
+          status: "ready",
+          video_cached: hit,
+          video_size_bytes: bytes,
+          poster_cached: false,
+          poster_size_bytes: 0,
+        };
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          air_gapped: false,
+          base_url_configured: true,
+          base_url_host: "media.lingerx.test",
+          cache_dir_bytes: total,
+          versions,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    interface DeferredStatus {
+      readonly resolve: (resp: Response) => void;
+      readonly signal?: AbortSignal | null;
+    }
+
+    // --- Scenario A: delayed initial cached snapshot arrives after play + clear cache (0 B) ---
+    {
+      const statusQueue: DeferredStatus[] = [];
+      let cleared = false;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            if (statusQueue.length === 0) {
+              // Hold initial #1 status response until after clear completes
+              return new Promise<Response>((resolve, reject) => {
+                statusQueue.push({ resolve, signal: init?.signal });
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            return makeStatusResponse(cleared ? [] : ["v0.12.0", "v0.13.0"]);
+          }
+          if (
+            url.includes("/v0/atlas-videos/cache") &&
+            init?.method === "DELETE"
+          ) {
+            cleared = true;
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                removed_files: 2,
+                freed_bytes: 12_678_076,
+                cache_dir_bytes: 0,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/v0/atlas-videos/media/")) {
+            return new Response("f", {
+              status: 206,
+              headers: { "content-type": "video/mp4" },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49106",
+            token: "seq-a-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(statusQueue).toHaveLength(1);
+      });
+
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      });
+
+      // Confirm Clear local cache -> status refreshes to 0 B / uncached
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("theater-cache-cleared-notice"),
+        ).toHaveTextContent("12.1 MiB");
+      });
+      expect(
+        screen.queryByTestId("theater-clear-cache"),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "false",
+      );
+
+      // Late initial cached snapshot now returns successfully (before timeout) -> MUST NOT overwrite 0 B cleared state
+      await act(async () => {
+        statusQueue[0]!.resolve(makeStatusResponse(["v0.12.0", "v0.13.0"]));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "false",
+      );
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "false",
+      );
+      expect(
+        screen.queryByTestId("theater-clear-cache"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId("theater-privacy-status"),
+      ).not.toHaveTextContent("Cached locally");
+      view.unmount();
+    }
+
+    // --- Scenario B & C: delayed v0.12 refresh & delayed initial empty snapshot must NOT overwrite v0.13 cached after switch/reopen ---
+    {
+      const heldStatuses: DeferredStatus[] = [];
+      let statusIdx = 0;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusIdx += 1;
+            // Hold #1 (initial empty) and #2 (v0.12 post-play) so #3 (v0.13 post-play) settles first
+            if (statusIdx === 1 || statusIdx === 2) {
+              return new Promise<Response>((resolve, reject) => {
+                heldStatuses.push({ resolve, signal: init?.signal });
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            return makeStatusResponse(["v0.12.0", "v0.13.0"]);
+          }
+          if (url.includes("/v0/atlas-videos/media/")) {
+            return new Response("f", {
+              status: 206,
+              headers: { "content-type": "video/mp4" },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49107",
+            token: "seq-bc-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(heldStatuses).toHaveLength(1);
+      });
+
+      // Play v0.12.0 (#2 held), ArrowRight to v0.13.0 (#3 resolves cached=true)
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(heldStatuses).toHaveLength(2);
+      });
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      await waitFor(() => {
+        expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+          "data-cached",
+          "true",
+        );
+      });
+
+      // Close and reopen v0.13.0 (#4 resolves cached=true)
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+          "data-cached",
+          "true",
+        );
+      });
+
+      // Release stale #2 (only v0.12 cached) and stale #1 (empty) -> MUST NOT revert v0.13 to false
+      await act(async () => {
+        heldStatuses[1]!.resolve(makeStatusResponse(["v0.12.0"]));
+        heldStatuses[0]!.resolve(makeStatusResponse([]));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
+        "Cached locally",
+      );
+      view.unmount();
+    }
+
+    // --- Scenario D & E: delayed post-clear empty refresh must NOT overwrite subsequent re-cache, and cancelled 404 recheck must NOT drop genuine post-play refresh ---
+    {
+      let heldClearStatus: DeferredStatus | null = null;
+      let heldV12Status: DeferredStatus | null = null;
+      let phase: "initial" | "post_clear" | "recache" | "cancel_404" =
+        "initial";
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            if (phase === "initial") {
+              return makeStatusResponse(["v0.13.0"]);
+            }
+            if (phase === "post_clear") {
+              phase = "recache";
+              return new Promise<Response>((resolve) => {
+                heldClearStatus = { resolve, signal: init?.signal };
+              });
+            }
+            if (phase === "recache") {
+              return makeStatusResponse(["v0.13.0"]);
+            }
+            // cancel_404 phase: first /status is v0.12 post-play (held), second is 404 recheck (cancelled)
+            if (!heldV12Status) {
+              return new Promise<Response>((resolve) => {
+                heldV12Status = { resolve, signal: init?.signal };
+              });
+            }
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => reject(new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            });
+          }
+          if (
+            url.includes("/v0/atlas-videos/cache") &&
+            init?.method === "DELETE"
+          ) {
+            phase = "post_clear";
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                removed_files: 1,
+                freed_bytes: 7_426_789,
+                cache_dir_bytes: 0,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.13.0/video")) {
+            if (phase === "cancel_404") {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  code: "atlas_video_unavailable",
+                  message: "Release video for this version is not ready yet.",
+                }),
+                {
+                  status: 404,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            return new Response("f", {
+              status: 206,
+              headers: { "content-type": "video/mp4" },
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            return new Response("f", {
+              status: 206,
+              headers: { "content-type": "video/mp4" },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49108",
+            token: "seq-de-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+        ).toHaveAttribute("data-cached", "true");
+      });
+
+      // Open v0.13.0, clear cache (its refresh hangs in heldClearStatus), close & immediately re-play v0.13.0 (recaches!)
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      await waitFor(() => {
+        expect(heldClearStatus).not.toBeNull();
+      });
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+
+      // Release stale post-clear empty snapshot AFTER re-cache -> MUST NOT clobber re-cached v0.13.0
+      await act(async () => {
+        heldClearStatus!.resolve(makeStatusResponse([]));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+
+      // Scenario E: switch to v0.12.0 (post-play refresh held), switch to 404 v0.13.0 (recheck cancelled on close) -> genuine v0.12.0 cached refresh MUST still apply!
+      phase = "cancel_404";
+      fireEvent.click(screen.getByTestId("theater-episode-v0.12.0"));
+      await waitFor(() => {
+        expect(heldV12Status).not.toBeNull();
+      });
+      fireEvent.click(screen.getByTestId("theater-episode-v0.13.0"));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+
+      await act(async () => {
+        heldV12Status!.resolve(makeStatusResponse(["v0.12.0", "v0.13.0"]));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      ).toHaveAttribute("data-cached", "true");
+      view.unmount();
+    }
+  });
+
+  it("preserves still-valid cached and legacy manifest snapshots when post-playback hit refreshes fail (503 or timeout) in early/late arrival orders and repeated hits, while keeping cache-clear and cache-fill ordering safe", async () => {
+    const makeLegacyOrModernStatus = ({
+      airGapped,
+      cachedVersions,
+      v13Status = "upcoming",
+    }: {
+      readonly airGapped: boolean;
+      readonly cachedVersions: readonly string[];
+      readonly v13Status?: "ready" | "upcoming";
+    }) => {
+      const cachedSet = new Set(cachedVersions);
+      const versions: Record<
+        string,
+        {
+          status: "ready" | "upcoming";
+          video_cached: boolean;
+          video_size_bytes: number;
+          poster_cached: boolean;
+          poster_size_bytes: number;
+        }
+      > = {};
+      let total = 0;
+      for (let minor = 1; minor <= 13; minor += 1) {
+        const ver = `v0.${minor}.0`;
+        const status = minor === 13 ? v13Status : "ready";
+        const hit = status === "ready" && cachedSet.has(ver);
+        const bytes = hit ? (minor === 12 ? 5_251_287 : 7_426_789) : 0;
+        total += bytes;
+        versions[ver] = {
+          status,
+          video_cached: hit,
+          video_size_bytes: bytes,
+          poster_cached: false,
+          poster_size_bytes: 0,
+        };
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          air_gapped: airGapped,
+          base_url_configured: true,
+          base_url_host: "media.lingerx.test",
+          cache_dir_bytes: total,
+          versions,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    // --- 0) preflightAtlasVideoDaemonMedia surfaces X-Atlas-Video-Cache accurately ---
+    {
+      const bridge: AtlasVideosBridgeConfig = {
+        baseUrl: "http://127.0.0.1:49109",
+        token: "hdr-tok",
+      };
+      let headerVal: string | null = "hit";
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async () => {
+          const headers: Record<string, string> = {
+            "content-type": "video/mp4",
+          };
+          if (headerVal !== null) headers["x-atlas-video-cache"] = headerVal;
+          return new Response("f", { status: 206, headers });
+        }),
+      );
+      expect(
+        await preflightAtlasVideoDaemonMedia(bridge, "v0.12.0", "video"),
+      ).toEqual({ ok: true, cacheState: "hit" });
+      headerVal = "miss";
+      expect(
+        await preflightAtlasVideoDaemonMedia(bridge, "v0.12.0", "video"),
+      ).toEqual({ ok: true, cacheState: "miss" });
+      headerVal = null;
+      expect(
+        await preflightAtlasVideoDaemonMedia(bridge, "v0.12.0", "video"),
+      ).toEqual({ ok: true, cacheState: "unknown" });
+    }
+
+    // --- 1) Air-Gapped pre-cached v0.12 + legacy v0.13 upcoming: hold #1, play hit, #2 returns 503, #1 arrives LATE ---
+    {
+      let releaseStatus1: ((resp: Response) => void) | null = null;
+      let statusCalls = 0;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return new Promise<Response>((resolve, reject) => {
+                releaseStatus1 = resolve;
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            return new Response("{}", { status: 503 });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": "hit",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49110",
+            token: "r4-1-tok",
+            airGapped: true,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(releaseStatus1).not.toBeNull();
+      });
+
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(statusCalls).toBe(2);
+      });
+
+      // #2 already failed 503; releasing #1 now MUST commit cached v0.12 AND legacy v0.13 upcoming!
+      await act(async () => {
+        releaseStatus1!(
+          makeLegacyOrModernStatus({
+            airGapped: true,
+            cachedVersions: ["v0.12.0"],
+            v13Status: "upcoming",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
+        "Cached locally",
+      );
+      expect(
+        screen.queryByTestId("theater-episode-v0.13.0"),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    }
+
+    // --- 2) Air-Gapped pre-cached v0.12 + legacy v0.13 upcoming: hold #1, play hit, #2 TIMES OUT (3s), #1 arrives EARLY before timeout ---
+    vi.useFakeTimers();
+    try {
+      let releaseStatus1: ((resp: Response) => void) | null = null;
+      let statusCalls = 0;
+      let status2TimedOut = false;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return new Promise<Response>((resolve, reject) => {
+                releaseStatus1 = resolve;
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  status2TimedOut = true;
+                  reject(
+                    init.signal?.reason ??
+                      new DOMException("Timed out", "TimeoutError"),
+                  );
+                },
+                { once: true },
+              );
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": "hit",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49111",
+            token: "r4-2-tok",
+            airGapped: true,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(releaseStatus1).not.toBeNull();
+
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(statusCalls).toBe(2);
+
+      // #1 resolves early (480ms) while #2 is still pending -> commits immediately!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(460);
+        releaseStatus1!(
+          makeLegacyOrModernStatus({
+            airGapped: true,
+            cachedVersions: ["v0.12.0"],
+            v13Status: "upcoming",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("theater-episode-v0.13.0"),
+      ).not.toBeInTheDocument();
+
+      // Now let #2 hit the 3s timeout -> MUST NOT clobber #1!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ATLAS_STATUS_TIMEOUT_MS + 50);
+      });
+      expect(status2TimedOut).toBe(true);
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
+        "Cached locally",
+      );
+      expect(
+        screen.queryByTestId("theater-episode-v0.13.0"),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // --- 3) Initial empty + legacy v0.13 upcoming -> play #1 (miss, hold #2) -> close & replay (hit, #3 fails 503) -> release #2 LATE ---
+    {
+      let releaseStatus2: ((resp: Response) => void) | null = null;
+      let statusCalls = 0;
+      let mediaCalls = 0;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return makeLegacyOrModernStatus({
+                airGapped: false,
+                cachedVersions: [],
+                v13Status: "upcoming",
+              });
+            }
+            if (statusCalls === 2) {
+              return new Promise<Response>((resolve, reject) => {
+                releaseStatus2 = resolve;
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            return new Response("{}", { status: 503 });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            mediaCalls += 1;
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": mediaCalls === 1 ? "miss" : "hit",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49112",
+            token: "r4-3-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(statusCalls).toBe(1);
+      });
+
+      // Play #1 (miss) -> #2 held
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(releaseStatus2).not.toBeNull();
+      });
+
+      // Close & replay same episode (hit) -> #3 fails 503
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(statusCalls).toBe(3);
+      });
+
+      // Release #2 after #3 failed -> MUST adopt cached v0.12 & preserve legacy v0.13 upcoming!
+      await act(async () => {
+        releaseStatus2!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: ["v0.12.0"],
+            v13Status: "upcoming",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      expect(screen.getByTestId("theater-privacy-status")).toHaveTextContent(
+        "Cached locally",
+      );
+      expect(
+        screen.queryByTestId("theater-episode-v0.13.0"),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    }
+
+    // --- 4) Repeated hits (503 then timeout) + early #2 before #3 timeout ---
+    vi.useFakeTimers();
+    try {
+      let releaseStatus2: ((resp: Response) => void) | null = null;
+      let statusCalls = 0;
+      let mediaCalls = 0;
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return makeLegacyOrModernStatus({
+                airGapped: false,
+                cachedVersions: [],
+                v13Status: "upcoming",
+              });
+            }
+            if (statusCalls === 2) {
+              return new Promise<Response>((resolve, reject) => {
+                releaseStatus2 = resolve;
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("Aborted", "AbortError")),
+                  { once: true },
+                );
+              });
+            }
+            if (statusCalls === 3) {
+              return new Response("{}", { status: 503 });
+            }
+            // #4 times out
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () =>
+                  reject(
+                    init.signal?.reason ??
+                      new DOMException("Timed out", "TimeoutError"),
+                  ),
+                { once: true },
+              );
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            mediaCalls += 1;
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": mediaCalls === 1 ? "miss" : "hit",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49113",
+            token: "r4-4-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      // Play #1 (miss -> #2 held), replay #2 (hit -> #3 503), replay #3 (hit -> #4 hangs to timeout)
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15);
+      });
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15);
+      });
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15);
+      });
+      expect(statusCalls).toBe(4);
+
+      // #2 returns EARLY before #4 times out -> commits immediately and survives #4 timeout
+      await act(async () => {
+        releaseStatus2!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: ["v0.12.0"],
+            v13Status: "upcoming",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ATLAS_STATUS_TIMEOUT_MS + 50);
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // --- 5) Cache-fill (miss) defers stale pre-fill clear snapshot while in flight, falls back on 503, and confirmed DELETE still permanently rejects pre-delete #1 ---
+    {
+      let releaseInitial: ((resp: Response) => void) | null = null;
+      let releasePostClear: ((resp: Response) => void) | null = null;
+      let releaseRecache: ((resp: Response) => void) | null = null;
+      let stage: "initial" | "post_clear" | "recache" | "fail_fill" = "initial";
+      let statusCalls = 0;
+
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return new Promise<Response>((resolve) => {
+                releaseInitial = resolve;
+              });
+            }
+            if (stage === "initial") {
+              return makeLegacyOrModernStatus({
+                airGapped: false,
+                cachedVersions: ["v0.13.0"],
+                v13Status: "ready",
+              });
+            }
+            if (stage === "post_clear") {
+              stage = "recache";
+              return new Promise<Response>((resolve) => {
+                releasePostClear = resolve;
+              });
+            }
+            if (stage === "recache") {
+              stage = "fail_fill";
+              return new Promise<Response>((resolve) => {
+                releaseRecache = resolve;
+              });
+            }
+            return new Response("{}", { status: 503 });
+          }
+          if (
+            url.includes("/v0/atlas-videos/cache") &&
+            init?.method === "DELETE"
+          ) {
+            stage = "post_clear";
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                removed_files: 1,
+                freed_bytes: 7_426_789,
+                cache_dir_bytes: 0,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("/v0/atlas-videos/media/")) {
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": stage === "initial" ? "hit" : "miss",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49114",
+            token: "r4-5-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(releaseInitial).not.toBeNull();
+      });
+
+      // Play v0.13 (hit, #2 returns cached v0.13), then Clear cache (#3 held)
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(screen.getByTestId("theater-clear-cache")).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      fireEvent.click(screen.getByTestId("theater-clear-cache"));
+      await waitFor(() => {
+        expect(releasePostClear).not.toBeNull();
+      });
+
+      // Pre-delete #1 arrives BEFORE #3 resolves -> MUST be permanently ignored by clearFloor!
+      await act(async () => {
+        releaseInitial!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: ["v0.12.0", "v0.13.0"],
+            v13Status: "ready",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.12.0")).toHaveAttribute(
+        "data-cached",
+        "false",
+      );
+
+      // Immediately close & re-play v0.13 (miss -> #4 held)
+      fireEvent.click(screen.getByTestId("theater-close-button"));
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(releaseRecache).not.toBeNull();
+      });
+
+      // Stale post-clear #3 (empty) arrives BEFORE #4 (recache) -> deferred while #4 is pending (no stale false flash!)
+      await act(async () => {
+        releasePostClear!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: [],
+            v13Status: "ready",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+
+      // #4 succeeds -> commits recached v0.13 cleanly!
+      await act(async () => {
+        releaseRecache!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: ["v0.13.0"],
+            v13Status: "ready",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("theater-episode-v0.13.0")).toHaveAttribute(
+        "data-cached",
+        "true",
+      );
+      view.unmount();
+    }
+
+    // --- 6) Cache-fill (miss) 503 fallback flushes deferred legacy #1 so v0.13 upcoming is NOT lost ---
+    {
+      let releaseInitial: ((resp: Response) => void) | null = null;
+      let releaseFill503: ((resp: Response) => void) | null = null;
+      let statusCalls = 0;
+
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusCalls === 1) {
+              return new Promise<Response>((resolve) => {
+                releaseInitial = resolve;
+              });
+            }
+            return new Promise<Response>((resolve) => {
+              releaseFill503 = resolve;
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "x-atlas-video-cache": "miss",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      win.lingerDesktop = {
+        atlasVideos: {
+          getBridge: async () => ({
+            baseUrl: "http://127.0.0.1:49115",
+            token: "r4-6-tok",
+            airGapped: false,
+          }),
+        },
+      };
+
+      const view = renderAtlas();
+      await waitFor(() => {
+        expect(releaseInitial).not.toBeNull();
+      });
+
+      fireEvent.click(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      );
+      await screen.findByTestId("theater-video-element");
+      await waitFor(() => {
+        expect(releaseFill503).not.toBeNull();
+      });
+
+      // #1 resolves while #2 (miss) is still pending (deferred), then #2 fails 503 -> #1 flushes and locks legacy v0.13 upcoming!
+      await act(async () => {
+        releaseInitial!(
+          makeLegacyOrModernStatus({
+            airGapped: false,
+            cachedVersions: [],
+            v13Status: "upcoming",
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        releaseFill503!(new Response("{}", { status: 503 }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        screen.queryByTestId("theater-episode-v0.13.0"),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    }
   });
 });

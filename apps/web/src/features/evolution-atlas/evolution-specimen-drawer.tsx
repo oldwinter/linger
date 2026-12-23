@@ -48,6 +48,7 @@ import {
 import {
   formatReleaseDuration,
   resolveAtlasReleaseVideo,
+  resolveAtlasReleaseVideoAvailability,
 } from "./evolution-release-videos";
 import {
   evolutionReleaseVideoMessages as vm,
@@ -215,8 +216,20 @@ function SpecimenInspectorBody({
       node.status === "horizon" ? null : resolveAtlasReleaseVideo(node.version),
     [node.status, node.version],
   );
+  const releaseVideoAvailability = useMemo(
+    () =>
+      releaseVideo
+        ? resolveAtlasReleaseVideoAvailability(
+            releaseVideo,
+            releaseCacheByVersion,
+          )
+        : null,
+    [releaseCacheByVersion, releaseVideo],
+  );
   const releaseVideoCached = Boolean(
-    releaseVideo && releaseCacheByVersion?.[releaseVideo.version]?.videoCached,
+    releaseVideo &&
+    releaseVideoAvailability === "ready" &&
+    releaseCacheByVersion?.[releaseVideo.version]?.videoCached,
   );
 
   const statusLabel =
@@ -454,9 +467,10 @@ function SpecimenInspectorBody({
         </div>
 
         {/* Compact Release Showcase Film Card */}
-        {releaseVideo && onOpenReleaseVideo ? (
+        {releaseVideo && releaseVideoAvailability && onOpenReleaseVideo ? (
           <div
             className="relative overflow-hidden rounded-xl border border-border bg-background"
+            data-availability={releaseVideoAvailability}
             data-testid="evolution-inspector-release-film"
             data-version={releaseVideo.version}
           >
@@ -474,7 +488,7 @@ function SpecimenInspectorBody({
                     {releaseVideo.version}
                   </span>
                 </span>
-                {releaseVideo.status === "ready" && releaseVideoCached ? (
+                {releaseVideoAvailability === "ready" && releaseVideoCached ? (
                   <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground">
                     <span
                       aria-hidden="true"
@@ -483,17 +497,29 @@ function SpecimenInspectorBody({
                     <span>{t(vm.inspectorCachedHint)}</span>
                   </span>
                 ) : null}
+                {releaseVideoAvailability === "daemon_update_required" ? (
+                  <span
+                    className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground"
+                    data-testid="evolution-inspector-update-required-badge"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full bg-amber-500"
+                    />
+                    <span>{t(vm.inspectorUpdateRequiredBadge)}</span>
+                  </span>
+                ) : null}
               </div>
 
               <p className="text-xs font-medium text-foreground">
-                {releaseVideo.status === "ready"
-                  ? t(getReleaseVideoMessages(releaseVideo.version).motif)
-                  : t(vm.inspectorUpcomingTitle, {
+                {releaseVideoAvailability === "upcoming"
+                  ? t(vm.inspectorUpcomingTitle, {
                       version: releaseVideo.version,
-                    })}
+                    })
+                  : t(getReleaseVideoMessages(releaseVideo.version).motif)}
               </p>
 
-              {releaseVideo.status === "ready" ? (
+              {releaseVideoAvailability === "ready" ? (
                 <button
                   className="inline-flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-app-border-strong hover:bg-muted focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none"
                   data-testid="evolution-inspector-watch-film"
@@ -517,6 +543,15 @@ function SpecimenInspectorBody({
                     size={12}
                   />
                 </button>
+              ) : releaseVideoAvailability === "daemon_update_required" ? (
+                <p
+                  className="text-[11px] leading-relaxed text-muted-foreground"
+                  data-testid="evolution-inspector-update-required-hint"
+                >
+                  {t(vm.inspectorUpdateRequiredHint, {
+                    version: releaseVideo.version,
+                  })}
+                </p>
               ) : (
                 <p className="text-[11px] text-muted-foreground">
                   {t(vm.inspectorUpcomingHint)}
