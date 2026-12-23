@@ -54,6 +54,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import dev.oldwinter.lingerx.ui.screens.LocalBotOperations
 import dev.oldwinter.lingerx.ui.screens.rememberBotOperations
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -62,6 +66,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -259,18 +264,36 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                     if (locked) {
-                        BiometricLockScreen(
-                            onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
-                            biometricAvailable = biometricAvailable,
-                            errorMessage = biometricError,
-                            onDismissError = { biometricError = null },
-                            onOpenSecuritySettings = { openSecuritySettings() },
-                            onDisableLockAndUnlock = {
-                                biometricError = null
-                                viewModel.settings.setBiometricLock(false)
-                                viewModel.settings.reportBiometricLocked(false)
-                            },
-                        )
+                        // Android keeps a dismissed dialog surface for its exit animation.
+                        // Put an opaque, non-animated lock above those surfaces, with
+                        // no workspace or interactive controls in the activity beneath.
+                        Box(Modifier.fillMaxSize().background(colors.canvas))
+                        Dialog(
+                            onDismissRequest = { onBackPressedDispatcher.onBackPressed() },
+                            properties = DialogProperties(
+                                usePlatformDefaultWidth = false,
+                                decorFitsSystemWindows = false,
+                                dismissOnClickOutside = false,
+                            ),
+                        ) {
+                            val cover = (LocalView.current.parent as DialogWindowProvider).window
+                            SideEffect {
+                                cover.setWindowAnimations(0)
+                                cover.setDimAmount(0f)
+                            }
+                            BiometricLockScreen(
+                                onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
+                                biometricAvailable = biometricAvailable,
+                                errorMessage = biometricError,
+                                onDismissError = { biometricError = null },
+                                onOpenSecuritySettings = { openSecuritySettings() },
+                                onDisableLockAndUnlock = {
+                                    biometricError = null
+                                    viewModel.settings.setBiometricLock(false)
+                                    viewModel.settings.reportBiometricLocked(false)
+                                },
+                            )
+                        }
                         return@TownTheme
                     }
                     val showNavRail = adaptive.useNavRail &&

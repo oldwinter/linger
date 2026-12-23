@@ -119,6 +119,34 @@ class BotRoutesInstrumentation : Instrumentation() {
         visible("Feed")
     }
 
+    // Accessibility sees a dismissed window disappear immediately. SurfaceFlinger
+    // can keep drawing it for several more frames. Sample the composite without
+    // saving any screen data. Ignore system bars and compare visual landmarks
+    // from this same device, theme and text size.
+    private fun sampleScreen(): IntArray {
+        val image = checkNotNull(uiAutomation.takeScreenshot())
+        return try {
+            val small = android.graphics.Bitmap.createScaledBitmap(image, 144, 320, true)
+            val pixels = IntArray(144 * 256)
+            small.getPixels(pixels, 0, 144, 0, 32, 144, 256)
+            if (small !== image) small.recycle()
+            pixels.apply { for (i in indices) this[i] = android.graphics.Color.green(this[i]) }
+        } finally {
+            image.recycle()
+        }
+    }
+
+    private fun checkLockTransition(before: IntArray, frames: List<IntArray>, locked: IntArray) {
+        val prompt = locked.indices.filter { locked[it] - before[it] > 96 }
+        val privateUi = locked.indices.filter { before[it] - locked[it] > 96 }
+        check(prompt.isNotEmpty() && privateUi.isNotEmpty() && frames.isNotEmpty())
+        frames.forEach { frame ->
+            val showsPrompt = prompt.count { frame[it] > before[it] + 32 } > prompt.size / 2
+            val showsPrivateUi = privateUi.count { frame[it] > locked[it] + 16 } > privateUi.size / 10
+            check(!showsPrompt || !showsPrivateUi) { "A private window overlaps the lock prompt" }
+        }
+    }
+
     // Test the native locked/unlocked state contract only. No fingerprint,
     // device credential, real account or biometric enrollment is involved.
     private fun checkLock() {
@@ -131,8 +159,20 @@ class BotRoutesInstrumentation : Instrumentation() {
         check(vm.uiState.value.core.demoMode)
         val original = vm.uiState.value.core.prefs.biometricLock
         fun setLocked(locked: Boolean) {
+            val before = if (locked) {
+                uiAutomation.waitForIdle(500L, 5_000L)
+                sampleScreen()
+            } else null
             runOnMainSync { vm.settings.reportBiometricLocked(locked) }
+            val frames = mutableListOf<IntArray>()
+            val deadline = SystemClock.uptimeMillis() + 350L
+            if (locked) {
+                do {
+                    frames += sampleScreen()
+                } while (SystemClock.uptimeMillis() < deadline)
+            }
             uiAutomation.waitForIdle(500L, 5_000L)
+            if (before != null) checkLockTransition(before, frames, sampleScreen())
         }
         fun assertLock() {
             visible(title)
@@ -174,6 +214,9 @@ class BotRoutesInstrumentation : Instrumentation() {
             visible("New room")
             frame("newRoom")
             back()
+            val chat = checkNotNull(vm.uiState.value.activeRoomDetail)
+            val draft = "Unsent review note"
+            runOnMainSync { vm.setDraft(chat.roomId, draft) }
             tap("Sessions (2)")
             visible("Other sessions")
             setLocked(true)
@@ -188,7 +231,9 @@ class BotRoutesInstrumentation : Instrumentation() {
             setLocked(false)
             visible("Original message")
             check(node("Files") == null)
+            visible(draft)
             frame("resumed")
+            runOnMainSync { vm.setDraft(chat.roomId, chat.draft) }
             back()
             visible("Feed")
             check(vm.uiState.value.roomsScope.pendingDecisions.isNotEmpty() ||
