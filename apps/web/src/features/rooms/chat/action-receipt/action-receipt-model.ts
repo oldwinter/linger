@@ -480,8 +480,7 @@ export function deriveRoomActionReceipts(
       totalSteps >= 2 ||
       externalAppBuckets.size > 0 ||
       hasCrossBoundaryOrSideEffect ||
-      (totalSteps >= 1 &&
-        (outboundSum > 0 || inboundSum > 0 || proxy || unknownDestination));
+      (totalSteps >= 1 && (matchedTurnNetwork || proxy || unknownDestination));
     if (!shouldDisplay) continue;
 
     const readItems: ActionReceiptReadItem[] = [];

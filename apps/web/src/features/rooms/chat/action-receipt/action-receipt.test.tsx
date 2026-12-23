@@ -618,6 +618,7 @@ describe("Action receipt network evidence", () => {
     networkEvents: ActivityEvent[],
     networkObserved = true,
     steps = 2,
+    kind: "read" | "tool" | "message_read" = "read",
   ) {
     return deriveRoomActionReceipts({
       messages: [agentMessage("reply", "2026-12-15T10:00:08Z")],
@@ -632,7 +633,7 @@ describe("Action receipt network evidence", () => {
             i,
             {
               activity_id: String(i),
-              kind: "read",
+              kind,
               title: "notes.md",
               type: "activity.started",
             },
@@ -845,6 +846,52 @@ describe("Action receipt network evidence", () => {
       expect(receiptFor([event], true, 0)).toBeUndefined();
     },
   );
+
+  it.each([
+    ["read", failed, true],
+    ["read", failed, false],
+    ["tool", { ...failed, state: "complete" }, true],
+    ["message_read", { ...failed, boundary: "lan", state: "complete" }, true],
+  ] as const)(
+    "shows a single %s with a zero-byte %j connection (observed: %s)",
+    (kind, peer, observed) => {
+      const receipt = receiptFor([peer], observed, 1, kind);
+      expect(receipt).toBeDefined();
+      expect(receipt.outboundBytes).toBe(observed ? 0 : null);
+      expect(receipt.untouched).not.toContain("off_device");
+      expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(false);
+      upsertMessageActionReceipts([receipt]);
+      render(<ActionReceiptBar messageId="reply" />);
+      const toggle = screen.getByTestId("action-receipt-toggle");
+      expect(toggle).toHaveAccessibleDescription(
+        observed ? "Outbound 0 B" : "Outbound traffic unavailable",
+      );
+      fireEvent.click(toggle);
+      const details = screen.getByTestId("action-receipt-details");
+      expect(details).toHaveTextContent("Hosts: example.org");
+      expect(details).not.toHaveTextContent(
+        /stayed on this device|Destinations:/,
+      );
+      expect(
+        receiptFor([{ ...peer, state: "blocked" }], observed, 1, kind),
+      ).toBeUndefined();
+      expect(receiptFor([peer], observed, 0, kind)).toBeUndefined();
+    },
+  );
+
+  it("keeps a later failed peer separate from a single read's upload", () => {
+    const upload = { ...internet, target: "upload.invalid" };
+    upsertMessageActionReceipts([receiptFor([upload], true, 1)]);
+    const late = receiptFor([failed], true, 1);
+    expect(late).toBeDefined();
+    upsertMessageActionReceipts([late]);
+    render(<ActionReceiptBar messageId="reply" />);
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("1.0 KB sent");
+    expect(details).toHaveTextContent("Hosts: upload.invalid, example.org");
+    expect(details).not.toHaveTextContent("Destinations:");
+  });
 
   it.each(["send first", "receive first"])(
     "keeps one confirmed destination across partial expiry and late events (%s)",
