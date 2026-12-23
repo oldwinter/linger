@@ -80,6 +80,10 @@ export interface LocalQueueSnapshot {
  *   confirmed completion so pre-dispatch replies, historical runs, or
  *   acknowledged prior failures never mis-trigger advancement or re-pausing.
  */
+export type TrackedDispatchedTurnPhase =
+  | "awaiting_completion"
+  | "completed_pending_next_dispatch";
+
 export type TrackedDispatchedTurn =
   | {
       readonly kind: "existing_active_run";
@@ -92,6 +96,16 @@ export type TrackedDispatchedTurn =
       readonly dispatchedAtMs: number;
       readonly observedNewRunCreatedAtMs?: number | null;
       readonly observedNewRunId: string | null;
+      /**
+       * `"awaiting_completion"` (default): blocks next queued item until the
+       * committed item's run is confirmed `completed + replied`.
+       * `"completed_pending_next_dispatch"`: permits next queued item B to
+       * dispatch once unblocked while keeping `{ baselineRunIds,
+       * serverCausalFloorMs, observedNewRunId, observedNewRunCreatedAtMs }`
+       * alive until B actually dispatches or the queue empties so any
+       * late-backfilled earlier causal failure still pauses B.
+       */
+      readonly phase?: TrackedDispatchedTurnPhase;
       /**
        * Same-server causal floor (`Date.parse(message.created_at)`, strict 0ms
        * tolerance) when TeamHub returned `message.created_at`. Eliminates
@@ -108,6 +122,13 @@ export type LocalQueueObservedRunOutcome =
 
 export interface LocalQueueObservedRunRef {
   readonly createdAtMs: number;
+  /**
+   * True ONLY when this run's latest outcome was observed during an active
+   * send window (`observingActiveSend === true`) or in live `runStatuses` at
+   * commit time. Pause-only passive observations never trigger positive
+   * `alreadySucceeded` auto-release when absent from live `runStatuses`.
+   */
+  readonly observedDuringActiveSend?: boolean;
   readonly outcome?: LocalQueueObservedRunOutcome;
   readonly runId: string;
 }
