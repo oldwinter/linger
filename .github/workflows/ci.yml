@@ -68,6 +68,7 @@ jobs:
       computer-go: ${{ steps.filter.outputs.computer-go }}
       tear: ${{ steps.filter.outputs.tear }}
       teamhub-migrations: ${{ steps.filter.outputs.teamhub-migrations }}
+      p0-agent-runtime: ${{ steps.filter.outputs['p0-agent-runtime'] }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1223,15 +1224,17 @@ jobs:
             }
           '
 
-  # Runs the P0 Agent Runtime OS sandbox matrix (macOS Seatbelt + Linux) and
-  # cross-backend Daemon -> RunnerGateway -> RunLoop Room reply E2E gate on
-  # every change touching computer-go, node-services, or teamhub-cli.
+  # Runs the P0 Agent Runtime OS sandbox matrix (macOS Seatbelt + Linux),
+  # cross-backend Daemon -> RunnerGateway -> RunLoop Room reply E2E, and real
+  # TeamHub + PostgreSQL cross-version upgrade-resume E2E gate on every change
+  # touching computer-go, node-services, teamhub-cli, or P0 gate files.
   p0_agent_runtime_gate:
     needs: changes
     if: >-
       needs.changes.outputs['computer-go'] == 'true' ||
       needs.changes.outputs['node-services'] == 'true' ||
-      needs.changes.outputs['teamhub-cli'] == 'true'
+      needs.changes.outputs['teamhub-cli'] == 'true' ||
+      needs.changes.outputs['p0-agent-runtime'] == 'true'
     uses: ./.github/workflows/p0-agent-runtime-gate.yml
 
   p0_agent_runtime:
@@ -1247,6 +1250,7 @@ jobs:
           COMPUTER_GO_CHANGED: ${{ needs.changes.outputs['computer-go'] }}
           NODE_SERVICES_CHANGED: ${{ needs.changes.outputs['node-services'] }}
           TEAMHUB_CLI_CHANGED: ${{ needs.changes.outputs['teamhub-cli'] }}
+          P0_AGENT_RUNTIME_CHANGED: ${{ needs.changes.outputs['p0-agent-runtime'] }}
           GATE_RESULT: ${{ needs.p0_agent_runtime_gate.result }}
         run: |
           set -euo pipefail
@@ -1254,7 +1258,7 @@ jobs:
             echo "changes job result: $CHANGES_RESULT" >&2
             exit 1
           fi
-          if [ "$COMPUTER_GO_CHANGED" = true ] || [ "$NODE_SERVICES_CHANGED" = true ] || [ "$TEAMHUB_CLI_CHANGED" = true ]; then
+          if [ "$COMPUTER_GO_CHANGED" = true ] || [ "$NODE_SERVICES_CHANGED" = true ] || [ "$TEAMHUB_CLI_CHANGED" = true ] || [ "$P0_AGENT_RUNTIME_CHANGED" = true ]; then
             if [ "$GATE_RESULT" != success ]; then
               echo "p0_agent_runtime_gate job result: $GATE_RESULT" >&2
               exit 1
@@ -1283,6 +1287,7 @@ jobs:
       - computer_go_unit
       - computer_go_windows
       - teamhub_cli_windows
+      - p0_agent_runtime_gate
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -1305,6 +1310,8 @@ jobs:
             --keep-latest go-computer-go-Linux- \
             --keep-latest go-computer-go-race-Linux- \
             --keep-latest go-computer-go-windows- \
+            --keep-latest go-p0-agent-runtime-macOS-X64- \
+            --keep-latest go-p0-agent-runtime-macOS-ARM64- \
             --keep-latest go-relay-Linux- \
             --keep-latest go-companion-cloud-Linux- \
             --keep-latest go-contracts-Linux- \
@@ -1313,6 +1320,8 @@ jobs:
             --keep-latest web-eslint-Linux- \
             --keep-latest web-tsbuildinfo-Linux- \
             --keep-latest gomod-Linux-X64- \
+            --keep-latest gomod-macOS-X64- \
+            --keep-latest gomod-macOS-ARM64- \
             --keep-latest gomod-relay-v2-Linux-X64- \
             --keep-latest gomod-companion-cloud-v1-Linux-X64- \
             --keep-latest gomod-Windows-X64- \

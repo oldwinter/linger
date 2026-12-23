@@ -131,6 +131,7 @@ fork_workflows=()
 for wf in \
   .github/workflows/release.yml \
   .github/workflows/release-channels.yml \
+  .github/workflows/p0-agent-runtime-gate.yml \
   .github/workflows/computer-go-race-stress.yml \
   .github/workflows/mobile-ci.yml \
   .github/workflows/web-installer.yml \
