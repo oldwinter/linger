@@ -75,12 +75,17 @@ var allowlistedEngineLogSources = []allowlistedLogSource{
 }
 
 const (
-	logHomeRoot  = `(?:\\?/(?:Users|home)\\?/|[a-zA-Z]:[\\/]+(?i:users)[\\/]+)`
-	logHomeAtom  = `[^\s\\/"':;,=<>()[\]{}]+`
-	logHomeWord  = `(?:` + logHomeAtom + `(?:'` + logHomeAtom + `)*|\([^()\\/"\r\n]+\))`
-	logHomeName  = logHomeWord + `(?:,?\\* +` + logHomeWord + `)*`
-	logLocalPart = `[\pL\pM\pN._%+!#$&~-]+(?:'[\pL\pM\pN._%+!#$&~-]+)*`
-	logMailbox   = logLocalPart + `(?:@|\\+u0040)`
+	logHomeRoot = `(?:file://(?:localhost)?/?)?(?:\\*/(?:(?:System/Volumes/Data/|mnt/[a-z]/)?Users|(?:var/)?home)\\*/|(?:\\+[?.]\\+)?[a-zA-Z](?::|%3[aA])[\\/]+(?i:users)[\\/]+)`
+	logHomeAtom = `[^\s\\/"':;,=<>()[\]{}\x60]+`
+	logHomeWord = logHomeAtom + `(?:'` + logHomeAtom + `)*`
+	// Restrict bare names to short continuations. Arbitrary words after a
+	// home are often diagnostics containing a second path or a rate (tok/s).
+	logHomeName  = logHomeWord + `(?:(?:\\*,)?\\+ +` + logHomeWord + `|,? +(?:\p{Lu}\p{Ll}[\pL\pM.-]*|\p{Lo}+|\([A-Z0-9_-]+\))){0,3}`
+	logEmailKey  = `(?i)(\b(?:[a-z0-9_]+[_-]|account)?email\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)`
+	logEmailAtom = `(?:[\pL\pM\pN._%+!#$&~-]|\\+u0026)+`
+	logLocalPart = logEmailAtom + `(?:'` + logEmailAtom + `)*`
+	logAt        = `(?:@|%40|\\+(?:u0040|U00000040))`
+	logDomain    = `(?:[\pL\pM\pN-]+\.)+(?:xn--[a-zA-Z0-9-]+|[\pL]{2,})|\[[0-9a-fA-F:.]+\]`
 )
 
 var (
@@ -90,16 +95,16 @@ var (
 	logJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 	logKVSecretPattern    = regexp.MustCompile(`(?i)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret|password|passwd|authorization|cookie|set-cookie))\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\[REDACTED\][^\s,;\}\]]*|[^\s,;\}\]]+)`)
 
-	// Spaces in a bare home value can run to end of line. In prose, require
-	// a separator or closing quote so "open /home/demo EIO" keeps the error.
-	logHomeValuePattern = regexp.MustCompile(`(^|=)` + logHomeRoot + logHomeName + `$`)
-	logHomePattern      = regexp.MustCompile(`(^|[\s"'=:(\[{,;<>]|file:///?)` + logHomeRoot +
-		`(?:` + logHomeName + `([\\/]+|["'])|` + logHomeWord + `)`)
-	// Explicit email fields can contain local domains or a partially written
-	// address. Require a dotted domain in prose to spare package versions.
-	logAccountEmailPattern   = regexp.MustCompile(`(?i)(\b(?:account[_-]?)?email\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)` + logMailbox + `[\pL\pM\pN.-]*`)
-	logEmailPattern          = regexp.MustCompile(logMailbox + `(?:[\pL\pM\pN-]+\.)+[\pL]{2,}`)
-	logPartialAccountPattern = regexp.MustCompile(`(?i)(\baccount[_-]?email\b(?:\\*["'])?\s*[:=]\s*\\*["'])` + logLocalPart + `$`)
+	// Opening quotes distinguish a complete path value from a quoted message.
+	logQuotedHomePattern = regexp.MustCompile(`(["'\x60])` + logHomeRoot + logHomeWord + `(?: +` + logHomeWord + `){1,3}(["'\x60])`)
+	logHomePattern       = regexp.MustCompile(`(^|[\s"'=:(\[{,;<>\x60])` + logHomeRoot +
+		`(?:` + logHomeWord + ` +[\p{Ll}\p{Lo}][\pL\pM.-]*([\\/]+)|` + logHomeName + `)`)
+	logHTTPRequest  = regexp.MustCompile(`^[A-Z]+ /(?:home|Users)/\S+ HTTP/[0-9.]+(?: [0-9]{3})?$`)
+	logEmailField   = regexp.MustCompile(logEmailKey + logLocalPart + logAt + `(?:\[[0-9a-f:.]+\]|[\pL\pM\pN.-]*)`)
+	logPartialEmail = regexp.MustCompile(logEmailKey + logLocalPart + `(?:\\+u[0-9a-f]{0,3})?$`)
+	// Consume JSON escapes as whole tokens, not as part of the next address.
+	logEmailPattern   = regexp.MustCompile(`\\+(?:u[0-9a-fA-F]{4}|[bfnrt])|` + logLocalPart + logAt + `(?:` + logDomain + `)`)
+	logVersionPattern = regexp.MustCompile(`@[vV]?[0-9]+\.[0-9]`)
 )
 
 // RedactEngineLogLine scrubs credentials, personal email addresses and home
@@ -115,16 +120,21 @@ func RedactEngineLogLine(line string) string {
 	scrubbed = logJWTPattern.ReplaceAllString(scrubbed, "[REDACTED]")
 	scrubbed = logKVSecretPattern.ReplaceAllString(scrubbed, "${1}${2}[REDACTED]")
 	scrubbed = strings.TrimRight(scrubbed, "\r\n")
-	if strings.ContainsAny(scrubbed, `/\`) {
-		scrubbed = logHomeValuePattern.ReplaceAllString(scrubbed, "${1}~")
+	if strings.ContainsAny(scrubbed, `/\`) && !logHTTPRequest.MatchString(scrubbed) {
+		scrubbed = logQuotedHomePattern.ReplaceAllString(scrubbed, "${1}~${2}")
 		scrubbed = logHomePattern.ReplaceAllString(scrubbed, "${1}~${2}")
 	}
-	if strings.ContainsAny(scrubbed, `"'`) {
-		scrubbed = logPartialAccountPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]")
+	if strings.Contains(strings.ToLower(scrubbed), "email") {
+		scrubbed = logEmailField.ReplaceAllString(scrubbed, "${1}[REDACTED]")
+		scrubbed = logPartialEmail.ReplaceAllString(scrubbed, "${1}[REDACTED]")
 	}
-	if strings.Contains(scrubbed, "@") || strings.Contains(scrubbed, `\u0040`) {
-		scrubbed = logAccountEmailPattern.ReplaceAllString(scrubbed, "${1}[REDACTED]")
-		scrubbed = logEmailPattern.ReplaceAllString(scrubbed, "[REDACTED]")
+	if strings.Contains(scrubbed, "@") || strings.Contains(scrubbed, "%40") || strings.Contains(scrubbed, "0040") {
+		scrubbed = logEmailPattern.ReplaceAllStringFunc(scrubbed, func(token string) string {
+			if strings.HasPrefix(token, "\\") || logVersionPattern.MatchString(token) {
+				return token
+			}
+			return "[REDACTED]"
+		})
 	}
 	return scrubbed
 }

@@ -116,6 +116,49 @@ func TestEngineLogsHTTPReadOnlyAllowlistAndRedaction(t *testing.T) {
 
 func TestRedactEngineLogLinePersonalData(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
+		{`HOME=/Users/mock-user failed to read config`, `HOME=~ failed to read config`},
+		{`/Users/mock-user failed to load model.gguf`, `~ failed to load model.gguf`},
+		{`dir=/Users/mock-user (permission denied)`, `dir=~ (permission denied)`},
+		{`cwd=/Users/mock-user, retrying`, `cwd=~, retrying`},
+		{`{"msg":"cannot access /Users/mock-user (permission denied)"}`, `{"msg":"cannot access ~ (permission denied)"}`},
+		{`{"msg":"cwd /Users/mock-user failed"}`, `{"msg":"cwd ~ failed"}`},
+		{`{"msg":"open /Users/mock-user, retrying"}`, `{"msg":"open ~, retrying"}`},
+		{`HOME=/Users/mock-user 80.0 tok/s`, `HOME=~ 80.0 tok/s`},
+		{`open /Users/mock-user failed reading models/qwen.gguf`, `open ~ failed reading models/qwen.gguf`},
+		{`dir=/Users/mock-user retry 3/5`, `dir=~ retry 3/5`},
+		{`profile=C:\Users\mock-user failed in init/boot`, `profile=~ failed in init/boot`},
+		{`GET /home/health HTTP/1.1 200`, `GET /home/health HTTP/1.1 200`},
+		{`open \\?\C:\Users\mock-user\AppData\kit: ENOENT`, `open ~\AppData\kit: ENOENT`},
+		{`{"path":"\\\\?\\C:\\Users\\mock-user\\AppData\\kit"}`, `{"path":"~\\AppData\\kit"}`},
+		{`open \\.\C:\Users\mock-user\AppData\kit: ENOENT`, `open ~\AppData\kit: ENOENT`},
+		{"open `/Users/mock-user/.cache/model.gguf`: ENOENT", "open `~/.cache/model.gguf`: ENOENT"},
+		{`msg="{\"path\":\"\\/Users\\/mock-user\\/kit\"}"`, `msg="{\"path\":\"~\\/kit\"}"`},
+		{`file://localhost/Users/mock-user/models/a.gguf`, `~/models/a.gguf`},
+		{`file:///C%3A/Users/mock-user/models/a.gguf`, `~/models/a.gguf`},
+		{`[/Users/Test Person] starting daemon`, `[~] starting daemon`},
+		{`home=(/Users/Test Person)`, `home=(~)`},
+		{`stat /Users/Test Person: permission denied`, `stat ~: permission denied`},
+		{`PATH=C:\Users\Test Person;C:\Windows\System32`, `PATH=~;C:\Windows\System32`},
+		{`cwd=/Users/Test\ Person status=ok`, `cwd=~ status=ok`},
+		{`open C:\Users\Mock Person: EACCES`, `open ~: EACCES`},
+		{`/home/mock EIO`, `~ EIO`},
+		{`GET https://api.example.invalid/v1/users/alice%40example.invalid/profile`, `GET https://api.example.invalid/v1/users/[REDACTED]/profile`},
+		{`account_email=alice%40example.invalid error=EIO`, `account_email=[REDACTED] error=EIO`},
+		{`{"msg":"Sent to \u003calice@example.invalid\u003e"}`, `{"msg":"Sent to \u003c[REDACTED]\u003e"}`},
+		{`{"msg":"Account:\nalice@example.invalid"}`, `{"msg":"Account:\n[REDACTED]"}`},
+		{`{"msg":"user:\talice@example.invalid"}`, `{"msg":"user:\t[REDACTED]"}`},
+		{`{"account_email":"r\u0026d@example.invalid"}`, `{"account_email":"[REDACTED]"}`},
+		{`2026/12/22 08:00:01 INFO runtime account_email=alice.smith`, `2026/12/22 08:00:01 INFO runtime account_email=[REDACTED]`},
+		{`{"account_email":"partial\u004`, `{"account_email":"[REDACTED]`},
+		{`user_email=alice@localhost error=EIO`, `user_email=[REDACTED] error=EIO`},
+		{`{"owner_email":"alice@internal"}`, `{"owner_email":"[REDACTED]"}`},
+		{`{"user_email":"partial@`, `{"user_email":"[REDACTED]`},
+		{`owner=alice@example.xn--fiqs8s`, `owner=[REDACTED]`},
+		{`contact=alice@[192.0.2.1]`, `contact=[REDACTED]`},
+		{`contact=alice\U00000040example.invalid`, `contact=[REDACTED]`},
+		{`/System/Volumes/Data/Users/Fake/test /var/home/mock/bin /mnt/c/Users/mock/file`, `~/test ~/bin ~/file`},
+		{`model@v1.0.gguf python@3.12.tar.gz libssl@3.0.dylib @org/pkg@1.0.0-beta.rc`, `model@v1.0.gguf python@3.12.tar.gz libssl@3.0.dylib @org/pkg@1.0.0-beta.rc`},
+		{`open /Users/Mock\,\ Person/Documents/kit.bin: EACCES`, `open ~/Documents/kit.bin: EACCES`},
 		{`{"account_email":"first.last+kit@example.invalid","path":"/Users/Test Person/.cache/model.gguf","error":"ENOENT"}`,
 			`{"account_email":"[REDACTED]","path":"~/.cache/model.gguf","error":"ENOENT"}`},
 		{`email='test@example.invalid' open /home/mock-user/.config/kit: permission denied`,
@@ -147,6 +190,9 @@ func TestRedactEngineLogLinePersonalData(t *testing.T) {
 		{`GET https://mock:pass@example.invalid/kit`, `GET https://[REDACTED]@example.invalid/kit`},
 	} {
 		got := RedactEngineLogLine(tc.input)
+		if json.Valid([]byte(tc.input)) && !json.Valid([]byte(got)) {
+			t.Errorf("redaction broke JSON: %s", got)
+		}
 		if got != tc.want {
 			t.Errorf("redact %q = %q, want %q", tc.input, got, tc.want)
 		}
