@@ -1352,13 +1352,21 @@ func canonicalExecutable(path string) (string, error) {
 	}
 	return resolved, nil
 }
+
+var (
+	// ErrRuntimeExecutableUnavailable means the entry no longer resolves to a usable executable.
+	ErrRuntimeExecutableUnavailable = errors.New("Runtime executable entry is unavailable; waiting for full Runtime discovery")
+	// ErrRuntimeExecutableChanged means discovery must validate a different canonical target.
+	ErrRuntimeExecutableChanged = errors.New("Runtime executable entry changed; waiting for full Runtime discovery")
+)
+
 func ValidateRuntimeExecutable(entry, expected string) error {
 	resolved, err := canonicalExecutable(entry)
 	if err != nil {
-		return errors.New("Runtime executable entry is unavailable; waiting for full Runtime discovery")
+		return ErrRuntimeExecutableUnavailable
 	}
 	if resolved != expected {
-		return errors.New("Runtime executable entry changed; waiting for full Runtime discovery")
+		return ErrRuntimeExecutableChanged
 	}
 	return nil
 }

@@ -528,12 +528,18 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			var urgentFullTypes []string
 			if len(requestedRuntimes) > 0 && fullAllowed {
 				urgentFullTypes = sortedRequestedRuntimes(requestedRuntimes)
+			} else if isTick && !fullAllowed && executablesChanged && codexEntryRetargeted(current.Diagnostics, activeDiscovery) {
+				// Existing turns keep their process. New turns cannot use the stale
+				// entry, so validate just Codex without waiting for global idle.
+				urgentFullTypes = []string{"codex"}
+			}
+			if len(urgentFullTypes) > 0 {
 				targeted := activeDiscovery
 				targeted.Runtimes = urgentFullTypes
 				sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 				urgentStarted := time.Now()
 				var found DiscoveryResult
-				found, err = discover(ctx, targeted, false)
+				found, err = discover(ctx, targeted, executablesChanged)
 				if err == nil {
 					for _, kind := range urgentFullTypes {
 						delete(requestedRuntimes, kind)
@@ -1595,6 +1601,16 @@ func withRuntimeDiagnostics(result DiscoveryResult, found []RuntimeDiagnostic, t
 		}
 	}
 	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}
+}
+
+func codexEntryRetargeted(diagnostics []RuntimeDiagnostic, options DiscoveryOptions) bool {
+	if len(options.Runtimes) > 0 && !slices.Contains(options.Runtimes, "codex") {
+		return false
+	}
+	d := findRuntimeDiagnostic(diagnostics, "codex")
+	return d != nil && (d.Status == "ready" || d.Status == "authentication_required") &&
+		d.EntryPath != "" && d.ExecutablePath != "" &&
+		errors.Is(ValidateRuntimeExecutable(d.EntryPath, d.ExecutablePath), ErrRuntimeExecutableChanged)
 }
 
 func runtimeExecutableChanged(diagnostic RuntimeDiagnostic) bool {
