@@ -339,7 +339,7 @@ func (h *stalledOMLXHealth) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	h.calls.Add(1)
 	<-ctx.Done()
-	if context.Cause(ctx) != h.cause {
+	if !errors.Is(context.Cause(ctx), h.cause) {
 		h.t.Errorf("expected caller deadline to cancel /health, got %v", context.Cause(ctx))
 	}
 	return nil, ctx.Err()
