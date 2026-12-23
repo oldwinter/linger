@@ -20,6 +20,7 @@ type HarnessSkill struct {
 
 type harnessSkillRoot struct {
 	dir    string
+	label  string
 	source string
 }
 
@@ -42,53 +43,53 @@ func harnessSkillRootSpecs(runtimeType, userHome, piAgentDir string) []harnessSk
 	}
 
 	var specs []harnessSkillRoot
-	add := func(dir, source string) {
+	add := func(dir, label, source string) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			return
 		}
-		specs = append(specs, harnessSkillRoot{dir: dir, source: source})
+		specs = append(specs, harnessSkillRoot{dir: dir, label: label, source: source})
 	}
 
 	switch runtimeType {
 	case "pi":
 		if piAgentDir != "" {
-			add(filepath.Join(piAgentDir, "skills"), "pi")
+			add(filepath.Join(piAgentDir, "skills"), "$PI_CODING_AGENT_DIR/skills", "pi")
 		} else if userHome != "" {
-			add(filepath.Join(userHome, ".pi", "agent", "skills"), "pi")
+			add(filepath.Join(userHome, ".pi", "agent", "skills"), "~/.pi/agent/skills", "pi")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "antigravity":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".gemini", "config", "skills"), "antigravity")
-			add(filepath.Join(userHome, ".gemini", "antigravity", "skills"), "antigravity")
+			add(filepath.Join(userHome, ".gemini", "config", "skills"), "~/.gemini/config/skills", "antigravity")
+			add(filepath.Join(userHome, ".gemini", "antigravity", "skills"), "~/.gemini/antigravity/skills", "antigravity")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "gemini":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".gemini", "skills"), "gemini")
+			add(filepath.Join(userHome, ".gemini", "skills"), "~/.gemini/skills", "gemini")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "cursor":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".cursor", "skills"), "cursor")
+			add(filepath.Join(userHome, ".cursor", "skills"), "~/.cursor/skills", "cursor")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "opencode":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".config", "opencode", "skills"), "opencode")
+			add(filepath.Join(userHome, ".config", "opencode", "skills"), "~/.config/opencode/skills", "opencode")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "hermes":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".hermes", "skills"), "hermes")
+			add(filepath.Join(userHome, ".hermes", "skills"), "~/.hermes/skills", "hermes")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	case "dsh":
 		if userHome != "" {
-			add(filepath.Join(userHome, ".dsh", "skills"), "dsh")
+			add(filepath.Join(userHome, ".dsh", "skills"), "~/.dsh/skills", "dsh")
 		}
-		add(sharedAgents, "user")
+		add(sharedAgents, "~/.agents/skills", "user")
 	}
 	return specs
 }
@@ -116,13 +117,13 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	var result []HarnessSkill
 	seen := map[string]bool{}
 	scannedEntries := 0
-	scan := func(root, source string) error {
+	scan := func(root, source, rootLabel string) error {
 		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
 		if exceeded {
-			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return fmt.Errorf("%w (%d entries in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries, rootLabel)
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
@@ -191,7 +192,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 		return nil
 	}
 	for _, spec := range specs {
-		if err := scan(spec.dir, spec.source); err != nil {
+		if err := scan(spec.dir, spec.source, spec.label); err != nil {
 			return nil, err
 		}
 	}

@@ -869,3 +869,67 @@ func TestCatalogScanClassifiesAndSanitizesPermissionErrorsWithoutPathLeak(t *tes
 		assertSanitizedFailure(t, openTestCatalog(t, home, now), home, "cursor", "LOCAL_SKILL_DIRECTORY_UNREADABLE")
 	})
 }
+
+func TestCatalogCodexScanSucceedsWithAssetHeavySkillsAndCrossRootSymlinks(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+
+	writeSkillFile(t, filepath.Join(agentsRoot, "off-skill", "SKILL.md"),
+		"---\nname: off-skill\ndescription: Disabled skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(agentsRoot, "clean-skill", "SKILL.md"),
+		"---\nname: clean-skill\ndescription: Clean importable skill\n---\n", 0o600)
+	// Heavy skill with >4,500 companion files across nested assets + depth-12 fixtures.
+	heavyDir := filepath.Join(agentsRoot, "asset-heavy")
+	writeSkillFile(t, filepath.Join(heavyDir, "SKILL.md"),
+		"---\nname: asset-heavy\ndescription: Asset-heavy skill\n---\n", 0o600)
+	for g := 0; g < 10; g++ {
+		sub := filepath.Join(heavyDir, "assets", fmt.Sprintf("pack-%02d", g))
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for f := 0; f < 460; f++ {
+			if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f-%03d.svg", f)), []byte("<svg/>"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	deepFixture := filepath.Join(heavyDir, "modules", "a", "b", "c", "d", "e", "f", "g", "h", "i")
+	if err := os.MkdirAll(deepFixture, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepFixture, "App.java"), []byte("class App {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Cross-root symlink in ~/.codex/skills pointing back to asset-heavy in ~/.agents/skills.
+	if err := os.MkdirAll(codexRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := createTestDirectoryLink(heavyDir, filepath.Join(codexRoot, "asset-heavy")); err != nil {
+		t.Fatal(err)
+	}
+	writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+		"[[skills.config]]\nname = \"off-skill\"\nenabled = false\n", 0o600)
+
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+	cmd := testCommand(now)
+	cmd.RuntimeType = "codex"
+	out := handleOutcome[scannedOutcome](t, catalog, cmd)
+	if out.Outcome != wire.OutcomeSucceeded {
+		t.Fatalf("expected codex scan to succeed on asset-heavy skill tree, got %+v", out)
+	}
+	byName := make(map[string]Candidate, len(out.Items))
+	for _, item := range out.Items {
+		byName[item.Name] = item
+	}
+	if clean, ok := byName["clean-skill"]; !ok || clean.Importability != "ready" || clean.NativeEnabled == nil || !*clean.NativeEnabled {
+		t.Fatalf("clean-skill = %+v, want ready with native_enabled=true", clean)
+	}
+	if off, ok := byName["off-skill"]; !ok || off.NativeEnabled == nil || *off.NativeEnabled {
+		t.Fatalf("off-skill = %+v, want native_enabled=false", off)
+	}
+	if heavy, ok := byName["asset-heavy"]; !ok || heavy.Importability != "unsupported" || heavy.ErrorCode != "LOCAL_SKILL_LIMIT_EXCEEDED" || heavy.NativeEnabled == nil || !*heavy.NativeEnabled {
+		t.Fatalf("asset-heavy = %+v, want unsupported/LOCAL_SKILL_LIMIT_EXCEEDED with native_enabled=true", heavy)
+	}
+}

@@ -39,13 +39,13 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	var result []ClaudeSkill
 	seen := map[string]bool{}
 	scannedEntries := 0
-	scan := func(root, source string) error {
+	scan := func(root, source, rootLabel string) error {
 		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
 		if exceeded {
-			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return fmt.Errorf("%w (%d entries in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries, rootLabel)
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
@@ -102,11 +102,11 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 		}
 		return nil
 	}
-	if err := scan(filepath.Join(configHome, "skills"), "user"); err != nil {
+	if err := scan(filepath.Join(configHome, "skills"), "user", "~/.claude/skills"); err != nil {
 		return nil, err
 	}
 	for _, plugin := range installedClaudePlugins(configHome) {
-		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name); err != nil {
+		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name, "plugin:"+plugin.name+"/skills"); err != nil {
 			return nil, err
 		}
 	}
@@ -268,7 +268,7 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	if platformSkillRoot != "" {
 		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
 		if exceeded {
-			return nil, fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			return nil, fmt.Errorf("%w (%d entries in platform skills)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
 		}
 		if err == nil {
 			for _, entry := range entries {
