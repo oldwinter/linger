@@ -136,7 +136,11 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
             if (events.isEmpty()) item { BotEmpty(if (unreadOnly) R.string.bot_no_unread else R.string.bot_no_activity) }
             items(events, key = { "${it.source.roomId}:${it.source.messageId}" }) { event ->
                 val label = stringResource(R.string.bot_unread)
-                Row(Modifier.fillMaxWidth().clickable { vm.openSource(event.source, state) }
+                Row(Modifier.fillMaxWidth().clickable {
+                    if (!state.core.demoMode && state.core.identity == null) {
+                        vm.openRoom(event.room.id, focusMessageId = event.source.messageId)
+                    } else vm.openSource(event.source, state)
+                }
                     .padding(start = 14.dp, end = 16.dp, top = 13.dp, bottom = 13.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (event.authorId in index.byId) BotFace(event.authorId, 41.dp, false)

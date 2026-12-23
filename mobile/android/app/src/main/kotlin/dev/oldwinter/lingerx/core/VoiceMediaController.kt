@@ -94,8 +94,7 @@ interface VoiceMediaController {
     fun disconnect()
     fun beginPreparing() {}
     fun reportPreparationError(code: String?, message: String?) {}
-    fun onMicrophonePermissionResult(granted: Boolean, permanentlyDenied: Boolean = false) {}
-    fun retryConnect() {}
+    fun onMicrophonePermissionResult(session: VoicePreparedSessionDto, granted: Boolean, permanentlyDenied: Boolean = false) {}
 }
 
 /**

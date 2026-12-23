@@ -86,4 +86,5 @@
     <string name="bot_leave_demo">Leave offline demo</string>
     <string name="bot_leave_demo_hint">Return to the connection screen. Saved devices and drafts will stay on this phone.</string>
     <string name="bot_other_accounts">Other saved devices</string>
+    <string name="bot_cached_history">Showing messages saved on this phone. Reconnect to reply.</string>
 </resources>

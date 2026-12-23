@@ -392,6 +392,8 @@ fun RoomChatScreen(
     }
 
     val room = detail.room
+    val waitingForIdentity = nativeCoreActive && currentActorId.isBlank()
+    val readOnly = waitingForIdentity || room?.isLeft == true || room?.isArchived == true
     val mentionableMembers = remember(room, currentActorId) {
         buildList {
             room?.memberPreview?.forEach { if (it.displayName.isNotBlank()) add(it) }
@@ -459,6 +461,7 @@ fun RoomChatScreen(
     }
 
     fun sendCurrentDraft() {
+        if (readOnly) return
         val toSend = draft.trim()
         if (!isComposerSendEnabled(toSend, roomUploads)) return
         val uploadIds = chatActions?.takeReadyUploadIds(detail.roomId).orEmpty()
@@ -507,7 +510,7 @@ fun RoomChatScreen(
             TownHairline(color = colors.dividerInset)
             if (!simple) ChatStatus(contextTelemetryItems) { showContextSheet = true }
             BotRunSummary(detail.runStatuses, onOpenRunWatch)
-            topBanner?.invoke()
+            if (!readOnly) topBanner?.invoke()
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
                     parentRoomName = resolvedParentName,
@@ -528,7 +531,7 @@ fun RoomChatScreen(
                 val bubbleMaxWidth = TownAdaptiveLayout.chatBubbleMaxWidth(effectiveStreamWidth)
                 val streamHorizontalPadding = if (maxWidth >= 600.dp) 22.dp else 16.dp
 
-                if (detail.messages.isEmpty()) {
+                if (detail.messages.isEmpty() && !readOnly) {
                     MobileEmptyChatStarters(
                         roomId = detail.roomId,
                         nativeCoreActive = nativeCoreActive,
@@ -602,6 +605,10 @@ fun RoomChatScreen(
                                 }
                                 when {
                                     receipt != null -> AnswerBubble(msg.id, receipt)
+                                    msg.card != null && readOnly -> {
+                                        Text(msg.card.title.ifBlank { msg.rawMessage }, Modifier.padding(vertical = 12.dp),
+                                            color = colors.inkSecondary, style = TownTheme.typography.body)
+                                    }
                                     msg.card != null -> {
                                         InlineApprovalMessageRow(
                                             message = msg,
@@ -658,10 +665,10 @@ fun RoomChatScreen(
                                             longPressHint = longPressHint,
                                             onLongPress = {
                                                 haptics?.confirm()
-                                                actionTargetMessage = msg
+                                                if (!readOnly) actionTargetMessage = msg
                                             },
                                             onToggleReaction = { reactionId ->
-                                                chatActions?.toggleReaction(
+                                                if (!readOnly) chatActions?.toggleReaction(
                                                     roomId = detail.roomId,
                                                     message = msg,
                                                     reactionId = reactionId,
@@ -690,10 +697,10 @@ fun RoomChatScreen(
                                             longPressHint = longPressHint,
                                             onLongPress = {
                                                 haptics?.confirm()
-                                                actionTargetMessage = msg
+                                                if (!readOnly) actionTargetMessage = msg
                                             },
                                             onToggleReaction = { reactionId ->
-                                                chatActions?.toggleReaction(
+                                                if (!readOnly) chatActions?.toggleReaction(
                                                     roomId = detail.roomId,
                                                     message = msg,
                                                     reactionId = reactionId,
@@ -784,8 +791,13 @@ fun RoomChatScreen(
 
     val composerDeck: @Composable () -> Unit = {
         TownReadableContainer(maxWidth = adaptive.readableMaxWidth) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().then(if (readOnly) Modifier.navigationBarsPadding() else Modifier)) {
                 when {
+                    waitingForIdentity -> TownNoticeBanner(
+                        message = stringResource(R.string.bot_cached_history),
+                        isError = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                     room?.isArchived == true -> {
                         TownNoticeBanner(
                             message = stringResource(R.string.chat_actions_archived_banner),
@@ -810,6 +822,8 @@ fun RoomChatScreen(
                         )
                     }
                 }
+
+                if (readOnly) return@Column
 
                 // Pending photo/file upload chips directly above the floating composer
                 ComposerUploadChipRow(
@@ -930,7 +944,7 @@ fun RoomChatScreen(
         )
     }
 
-    if (showOptionsSheet) {
+    if (showOptionsSheet && !readOnly) {
         RoomOptionsSheet(
             replayEntry = {
                 if (replay != null && !replay.active) ReplayEntry(replay, detail, currentActorId)
@@ -983,7 +997,7 @@ fun RoomChatScreen(
         )
     }
 
-    if (showAttachSheet) {
+    if (showAttachSheet && !readOnly) {
         ComposerAttachSheet(
             room = room,
             actorAvatars = detail.actorAvatars,
@@ -1021,7 +1035,7 @@ fun RoomChatScreen(
         )
     }
 
-    actionTargetMessage?.let { target ->
+    actionTargetMessage?.takeUnless { readOnly }?.let { target ->
         val pinned = chatActionsState.isPinned(detail.roomId, target.id)
         val briefingTitle = stringResource(R.string.commute_title)
         val unsupported = stringResource(R.string.commute_unsupported)

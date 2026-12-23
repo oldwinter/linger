@@ -63,6 +63,79 @@ class BotWorkspaceTest {
         assertTrue(done.botWorkspace().activity.single().unread)
     }
 
+    @Test fun savedProfileReadsOnlyItsOfflineRoomsMessagesAndActivity() {
+        val offline = core.copy(identity = null, phase = "reconnecting", online = false, offlineViewingCache = true)
+        val history = RoomDetailScopeDto(group.id, group, messages = listOf(MessageDto("msg", "t", group.id)))
+        val chat = AppRoute.RoomChat(group.id, botId = bot.id, sourceTab = RootTab.BOTS)
+        val waiting = state.copy(route = chat, core = offline, roomsScope = RoomsScopeDto())
+        val response = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement(offline),
+            "rooms" to CoreBridgeJson.encodeToJsonElement(state.roomsScope),
+            "room:group" to CoreBridgeJson.encodeToJsonElement(history),
+        )), waiting.identityKey())
+        val result = requireNotNull(response.merge(waiting))
+        val index = result.botWorkspace()
+        assertEquals(2, index.rooms.size)
+        assertEquals(setOf(bot.id, other.id), index.byId.keys)
+        assertEquals("msg", index.activity.single().source.messageId)
+        assertEquals(0, index.needsYou)
+        assertEquals(history, result.activeRoomDetail)
+        assertFalse(result.canUseBotOperations())
+        assertFalse(result.canWriteRoom(group.id))
+        assertFalse(result.copy(core = offline.copy(online = true, phase = "connected")).canUseBotOperations())
+        assertTrue(state.canWriteRoom(group.id))
+        val changed = result.withWorkspaceCore(offline.copy(activeHost = host.copy(accountId = "another")))
+        assertNull(changed.activeRoomDetail)
+        assertTrue(changed.roomsScope.rooms.isEmpty())
+        assertTrue(response.details(changed.copy(roomsScope = state.roomsScope)).isEmpty())
+        for (invalid in listOf(
+            offline.copy(activeHost = host.copy(accountId = null)), offline.copy(activeHost = host.copy(tenantId = null)),
+            offline.copy(activeHost = host.copy(id = "")), offline.copy(tenantId = "foreign"),
+            offline.copy(biometricLocked = true), offline.copy(identity = CurrentIdentityDto()),
+            offline.copy(relayPendingCode = "pending"),
+        )) {
+            val denied = result.copy(core = invalid)
+            assertTrue(denied.botWorkspace().rooms.isEmpty())
+            assertTrue(response.details(denied).isEmpty())
+        }
+    }
+
+    @Test fun reconnectPreservesTheExactRouteAndHistoryAcrossEmptyIntermediateSnapshots() {
+        val chat = AppRoute.RoomChat(group.id, botId = bot.id, sourceTab = RootTab.BOTS)
+        val detail = RoomDetailScopeDto(group.id, group, listOf(MessageDto("msg", "t", group.id)))
+        val open = state.copy(route = chat, activeRoomDetail = detail)
+        val connecting = core.copy(identity = null, phase = "connecting")
+        val response = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "core" to CoreBridgeJson.encodeToJsonElement(connecting),
+            "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto()),
+            "room:group" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(group.id)),
+        )), open.identityKey())
+        val cached = requireNotNull(response.merge(open))
+        val ready = cached.withWorkspaceCore(core)
+        for (st in listOf(cached, ready)) {
+            assertTrue(st.route === chat)
+            assertEquals(detail, st.activeRoomDetail)
+            assertEquals(2, st.botWorkspace().rooms.size)
+        }
+        assertTrue(cached.botWorkspace().requests.isEmpty())
+        assertNull(cached.withWorkspaceCore(core.copy(identity = core.identity!!.copy(actors = listOf(owner.copy(id = "other"))))).activeRoomDetail)
+        assertNull(cached.withWorkspaceCore(connecting.copy(activeHost = host.copy(id = "new"))).activeRoomDetail)
+    }
+
+    @Test fun leftHistoryIsReadableButNotListedOrResumable() {
+        val left = group.copy(participation = RoomParticipation.LEFT)
+        val open = state.copy(route = AppRoute.RoomChat(left.id), roomsScope = RoomsScopeDto(rooms = listOf(left)))
+        val history = RoomDetailScopeDto(left.id, group, listOf(MessageDto("msg", "t", left.id)))
+        val response = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+            "room:group" to CoreBridgeJson.encodeToJsonElement(history),
+        )), open.identityKey())
+        val result = requireNotNull(response.merge(open))
+        assertEquals(history.copy(room = left), result.activeRoomDetail)
+        assertFalse(result.canWriteRoom(left.id))
+        assertTrue(result.botWorkspace().rooms.isEmpty())
+        assertNull(result.roomsScope.rooms.eligibleVoiceResumeRoom(left.id))
+    }
+
     @Test fun noBotsOrRequestsAfterLosingScope() {
         listOf(
             core.copy(identity = null), core.copy(biometricLocked = true),

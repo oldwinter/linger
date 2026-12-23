@@ -85,6 +85,8 @@ data class LingerUiState(
     val route: AppRoute = AppRoute.Main(RootTab.FEED),
     val nativeCoreActive: Boolean = false,
     val lastRev: Long = 0L,
+    // Used only to evict cached history if a different actor returns. Never grants access.
+    internal val cachedActorId: String? = null,
     val core: CoreScopeDto = CoreScopeDto(),
     val discovered: List<DiscoveredHostDto> = emptyList(),
     val roomsScope: RoomsScopeDto = RoomsScopeDto(),
@@ -141,3 +143,7 @@ internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {
 }
 
 internal fun LingerUiState.ownsVoiceSession(expected: VoicePreparedSessionDto) = activeVoiceSession === expected
+
+internal fun LingerUiState.hasVoiceSurface(session: VoicePreparedSessionDto): Boolean =
+    !core.suspended && !core.biometricLocked &&
+        ((route as? AppRoute.Voice)?.roomId == session.roomId || minimizedVoice?.roomId == session.roomId)

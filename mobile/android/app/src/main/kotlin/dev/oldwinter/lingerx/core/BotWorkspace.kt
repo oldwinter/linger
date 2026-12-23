@@ -101,39 +101,70 @@ internal fun MessageDto.sourceBotId(tenantId: String): String? {
     return author.id.takeIf { it.isNotBlank() && author.kind == "agent" && author.tenantId == tenantId }
 }
 
+// The Go store opens the saved host cache before Me returns. Only the complete
+// persisted profile can identify that cache. A partial or conflicting Me never can.
+internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
+    val host = activeHost ?: return false
+    if (host.id.isBlank() || relayPendingCode.isNotBlank()) return false
+    val tenant = tenantId ?: host.tenantId
+    if (tenant.isNullOrBlank() || !host.tenantId.isNullOrBlank() && host.tenantId != tenant) return false
+    if (demoMode) return currentActorId().isNotBlank()
+    if (identity == null) {
+        return host.tenantId == tenant && !host.accountId.isNullOrBlank() &&
+            (offlineViewingCache || phase == "connecting" || phase == "reconnecting")
+    }
+    val account = identity.account?.id
+    return !account.isNullOrBlank() && (host.accountId.isNullOrBlank() || host.accountId == account) &&
+        identity.actors.any { it.tenantId == tenant && it.id.isNotBlank() && it.id == currentActorId() }
+}
+
 internal fun LingerUiState.canUseBotOperations(): Boolean =
-    nativeCoreActive && !core.biometricLocked && (core.demoMode || core.isConnected && core.online)
+    nativeCoreActive && !core.biometricLocked && (core.demoMode ||
+        core.identity != null && core.hasWorkspaceOwner() && core.isConnected && core.online)
+
+internal fun LingerUiState.canWriteRoom(id: String): Boolean {
+    if (core.biometricLocked) return false
+    if (!core.demoMode && (!nativeCoreActive || core.identity == null || !core.hasWorkspaceOwner())) return false
+    val room = roomsScope.rooms.singleOrNull { it.id == id } ?: return false
+    return room.tenantId == identityKey().tenantId && !room.isLeft && !room.isArchived
+}
+
+// Preserve the original actor across a temporary loss of Me, without ever
+// substituting that actor in identityKey(), decisions, drafts or API calls.
+internal fun LingerUiState.sharesHistoryWith(next: LingerUiState): Boolean {
+    val old = identityKey()
+    val new = next.identityKey()
+    if (old.copy(actorId = new.actorId) != new || !core.hasWorkspaceOwner() || !next.core.hasWorkspaceOwner()) return false
+    val priorActor = old.actorId ?: cachedActorId
+    return priorActor == null || new.actorId == null || priorActor == new.actorId
+}
 
 private fun String.eventTime(): Long = parseDecisionInstant(this)?.toEpochMilli() ?: 0L
 
 internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
     val key = identityKey()
     val tenant = key.tenantId ?: return BotWorkspace()
-    val host = core.activeHost ?: return BotWorkspace()
-    if (core.biometricLocked || key.hostId == null || key.actorId == null ||
-        (!key.demoMode && (!key.nativeCoreActive || core.identity == null)) ||
-        (!host.tenantId.isNullOrBlank() && host.tenantId != tenant) ||
-        (!host.accountId.isNullOrBlank() && host.accountId != core.identity?.account?.id)
-    ) return BotWorkspace()
+    if (core.biometricLocked || !core.hasWorkspaceOwner() || !key.demoMode && !key.nativeCoreActive) return BotWorkspace()
+    val readOnly = !core.demoMode && core.identity == null
 
     val rooms = roomsScope.rooms.filter {
         it.tenantId == tenant && it.id.isNotBlank() && !it.isLeft && !it.isArchived && it.directPeerArchived != true
     }.sortedByDescending { (it.latestMessage?.createdAt ?: it.updatedAt).eventTime() }
     val roomById = rooms.associateBy { it.id }
     val snoozed = liveScope.snoozedDecisions.mapTo(mutableSetOf()) { it.source() }
-    val requests = (liveScope.pendingDecisions + roomsScope.pendingDecisions)
+    val requests = if (readOnly) emptyList() else (liveScope.pendingDecisions + roomsScope.pendingDecisions)
         .distinctBy { it.source() }
         .filter {
             it.roomId in roomById && it.messageId.isNotBlank() && it.card.decisionId.isNotBlank() &&
                 !it.snoozed && it.card.isPending && it.source() !in snoozed &&
                 (it.card.decisionOwner.id.isBlank() || it.card.decisionOwner.id == key.actorId)
         }.sortedByDescending { it.createdAt.eventTime() }
-    val terminals = liveScope.blockedTerminals.filter {
+    val terminals = if (readOnly) emptyList() else liveScope.blockedTerminals.filter {
         !it.snoozed && it.address.isNotBlank() && (it.roomId.isNullOrBlank() || it.roomId in roomById)
     }.distinctBy { it.computerId to it.address }
     // Agent mutations may precede the next library snapshot. Only accept a catalog
     // from the current identity's controller and validate every actor again.
-    val managed = ops?.agents.orEmpty().filter { it.actor.tenantId == tenant && it.actor.kind == "agent" }
+    val managed = if (readOnly) emptyList() else ops?.agents.orEmpty().filter { it.actor.tenantId == tenant && it.actor.kind == "agent" }
     val catalog = managed.map { TenantAgentDto(it.actor, it.agentType, it.avatarKey, it.avatarImageUrl, it.description) }
     val agents = (libraryScope.agents + catalog).filter { it.actor.tenantId == tenant && it.actor.kind == "agent" }
         .associateBy { it.actor.id }
@@ -165,21 +196,21 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
             register(ActorRefDto(actor.id, tenant, actor.kind, actor.displayName), room.takeUnless { it.isDirect })
         }
     }
-    val active = liveScope.activeRuns.filter { it.isActive && it.roomId in roomById }
-    val tasks = (liveScope.runningTasks + roomsScope.runningTasksByRoom.values.flatten())
+    val active = if (readOnly) emptyList() else liveScope.activeRuns.filter { it.isActive && it.roomId in roomById }
+    val tasks = if (readOnly) emptyList() else (liveScope.runningTasks + roomsScope.runningTasksByRoom.values.flatten())
         .filter { !it.isWaitingForApproval && it.assigneeRoomId in roomById }
-    val working = roomsScope.workingRoomIds.filter { it.value && it.key in roomById }.keys +
+    val working = if (readOnly) emptySet() else roomsScope.workingRoomIds.filter { it.value && it.key in roomById }.keys +
         active.map { it.roomId } + tasks.map { it.assigneeRoomId }
     val explicitWorkers = (active.map { it.agent.id } + tasks.map { it.assigneeAgentId }).toSet()
     val bots = actors.values.map { actor ->
-        val availability = ops?.agentAvailability?.get(actor.id)?.takeIf { it.actorId == actor.id }?.availability
+        val availability = if (readOnly) null else ops?.agentAvailability?.get(actor.id)?.takeIf { it.actorId == actor.id }?.availability
         val savedRooms = membership[actor.id].orEmpty().mapNotNull { roomById[it] }
         BotProfile(
             actor, agents[actor.id]?.description.orEmpty(), savedRooms,
             requests.filter { it.card.requester.kind == "agent" && it.card.requester.id == actor.id },
             actor.id in explicitWorkers || savedRooms.any { it.isDirect && it.directPeer?.id == actor.id && it.id in working } ||
                 (availability?.activeTaskCount ?: 0L) > 0,
-            core.online && core.isConnected && (savedRooms.any { it.directPeer?.id == actor.id && it.directPeerActive == true } ||
+            !readOnly && core.online && core.isConnected && (savedRooms.any { it.directPeer?.id == actor.id && it.directPeerActive == true } ||
                 availability?.status in setOf("ready", "busy", "working")),
             knownIdentity = actor.id in known,
         )
@@ -200,7 +231,7 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
     }
     return BotWorkspace(rooms, bots, requests, terminals, working, events.sortedByDescending { it.timestamp.eventTime() },
         roomsScope.actorAvatars + libraryScope.actorAvatars + liveScope.actorAvatars +
-            ops?.actorAvatars.orEmpty().filterKeys { it in agents })
+            if (readOnly) emptyMap() else ops?.actorAvatars.orEmpty().filterKeys { it in agents })
 }
 
 
@@ -209,8 +240,25 @@ internal fun LingerUiState.botWorkspace(ops: OpsUiState? = null): BotWorkspace {
 internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiState {
     val next = copy(core = incoming)
     val oldKey = identityKey()
-    if (oldKey == next.identityKey()) return next
+    if (sharesHistoryWith(next)) {
+        if (oldKey == next.identityKey()) return next
+        val voice = route as? AppRoute.Voice
+        return next.copy(
+            cachedActorId = if (incoming.identity == null) oldKey.actorId ?: cachedActorId else null,
+            activeVoiceSession = null, minimizedVoice = null,
+            route = voice?.returnChat ?: voice?.let { AppRoute.RoomChat(it.roomId) } ?: route,
+        )
+    }
+    if (oldKey == next.identityKey() && !core.hasWorkspaceOwner() && !incoming.hasWorkspaceOwner()) {
+        // Keep discovery and pairing progress, never a previous workspace.
+        return next.copy(
+            roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
+            activeRoomDetail = null, workItems = emptyList(), libraryDocs = emptyList(), cachedActorId = null,
+            activeVoiceSession = null, minimizedVoice = null,
+        )
+    }
     return next.copy(
+        cachedActorId = null,
         roomsScope = RoomsScopeDto(), liveScope = LiveScopeDto(), libraryScope = LibraryScopeDto(),
         settingsScope = SettingsScopeDto(prefs = incoming.prefs, activeLocale = incoming.activeLocale),
         workItems = emptyList(), libraryDocs = emptyList(), activeRoomDetail = null, discovered = emptyList(),

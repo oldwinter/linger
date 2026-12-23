@@ -58,8 +58,9 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     val bot = index.byId[selected]
     val ops = LocalBotOperations.current
     val opsUi by ops.state.collectAsState()
-    val online = state.core.demoMode || state.core.online && state.core.isConnected
-    val offline = stringResource(R.string.graphite_offline)
+    val online = state.core.demoMode || state.canUseBotOperations()
+    val offline = stringResource(if (state.core.identity == null && state.core.hasWorkspaceOwner())
+        R.string.bot_cached_history else R.string.graphite_offline)
     if (bot != null) {
         pages.SaveableStateProvider("profile:${bot.id}") {
             BotDetail(bot, state, vm) { vm.showBotProfile(tab, null) }
@@ -67,11 +68,13 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     } else {
         TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
             pages.SaveableStateProvider("list") {
-                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, { create = true }, !create && !devices)
+                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, {
+                    if (online) create = true else vm.showToast(offline)
+                }, !create && !devices)
             }
         }
     }
-    if (create) CreateRoomSheet({ create = false }) { name, description ->
+    if (create && online) CreateRoomSheet({ create = false }) { name, description ->
         create = false
         vm.createRoom(name, description, origin = state)
     }

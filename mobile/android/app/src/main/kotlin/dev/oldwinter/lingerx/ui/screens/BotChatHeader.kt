@@ -77,7 +77,9 @@ internal fun BotChatHeader(
     Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 58.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (showBack) BotButton(R.drawable.ic_town_back, R.string.chat_back_a11y) { vm.navigateBack() }
-        BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
+        if (state.canWriteRoom(detail.roomId)) {
+            BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
+        } else Spacer(Modifier.width(48.dp))
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button) {
             if (peer == null) vm.openRoomInspector(detail.roomId) else profileId = peer.id
         }.padding(horizontal = 3.dp), horizontalAlignment = Alignment.CenterHorizontally,

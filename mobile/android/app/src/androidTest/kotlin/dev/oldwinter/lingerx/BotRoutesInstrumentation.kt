@@ -13,8 +13,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.ViewModelProvider
 import dev.oldwinter.lingerx.core.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.encodeToJsonElement
 
 /**
  * Run on an empty, English, offline AVD with the debug and androidTest APKs.
@@ -48,6 +50,8 @@ class BotRoutesInstrumentation : Instrumentation() {
             if (!initial.core.demoMode) runOnMainSync { vm.enableDemoAndEnter() }
             await("demo") { vm.uiState.value.core.demoMode && node("Feed") != null }
             when (scenario) {
+                "cache" -> checkCachedReading()
+                "blocked" -> checkBlockedCall()
                 "lock" -> checkLock()
                 "create" -> checkCreateAndReturn()
                 "helpers" -> checkMoreHelpers()
@@ -89,6 +93,80 @@ class BotRoutesInstrumentation : Instrumentation() {
         SystemClock.sleep(2_000L)
     }
 
+    // Inject only in the test APK, after checking for an empty, offline demo device.
+    // A revision above the demo stream keeps its unrelated updates out of this scenario.
+    @Suppress("UNCHECKED_CAST")
+    private fun publish(state: LingerUiState) {
+        val field = vm.javaClass.getDeclaredField("_uiState").apply { isAccessible = true }
+        runOnMainSync { (field.get(vm) as MutableStateFlow<LingerUiState>).value = state.copy(lastRev = Long.MAX_VALUE) }
+        uiAutomation.waitForIdle(600L, 5000L)
+    }
+
+    private fun checkCachedReading() {
+        check(vm.uiState.value.core.demoMode)
+        val peer = ActorRefDto("scout", "local", "agent", "Scout")
+        val host = HostProfileDto("saved", "Studio Mac", accountId = "sample", tenantId = "local")
+        val offline = CoreScopeDto(activeHost = host, tenantId = "local", online = false,
+            phase = "reconnecting", offlineViewingCache = true)
+        val online = offline.copy(phase = "connected", online = true, offlineViewingCache = false,
+            identity = CurrentIdentityDto(listOf(ActorDto("alex", "local", "human")), AccountRefDto("sample")))
+        val room = RoomListItemDto(id = "travel", tenantId = "local", kind = "direct", name = "Weekend plans",
+            directPeer = peer, latestMessage = LatestMessageSummaryDto("second", 2, "The museum opens at ten.", author = peer))
+        val chat = AppRoute.RoomChat(room.id, sourceTab = RootTab.SESSIONS)
+        val messages = listOf("I saved the train times for Saturday.", "The museum opens at ten.").mapIndexed { i, text ->
+            MessageDto(if (i == 0) "first" else "second", "local", room.id, i + 1L, peer, rawMessage = text)
+        }
+        fun snapshot(core: CoreScopeDto, item: RoomListItemDto, route: AppRoute): LingerUiState {
+            val state = LingerUiState(route = route, nativeCoreActive = true, core = core)
+            return checkNotNull(WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 1, data = mapOf(
+                "core" to CoreBridgeJson.encodeToJsonElement(core),
+                "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(item))),
+                "room:travel" to CoreBridgeJson.encodeToJsonElement(RoomDetailScopeDto(room.id, item, messages)),
+            )), state.identityKey()).merge(state))
+        }
+        fun scene(name: String, state: LingerUiState) {
+            check(state.core.activeHost == host)
+            publish(state)
+            if (record) {
+                sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "frame=$name\n") })
+                SystemClock.sleep(2000L)
+            }
+        }
+        val list = snapshot(offline, room, AppRoute.Main(RootTab.SESSIONS))
+        val cached = snapshot(offline, room, chat)
+        val left = snapshot(online, room.copy(participation = RoomParticipation.LEFT), chat)
+        val reconnect = snapshot(online, room, chat).withWorkspaceCore(offline)
+        scene("sessions", list)
+        visible("Weekend plans")
+        scene("history", cached)
+        visible("I saved the train times for Saturday.")
+        check(!vm.uiState.value.canWriteRoom(room.id) && !vm.uiState.value.canUseBotOperations())
+        scene("left", left)
+        visible("Rejoin")
+        visible("I saved the train times for Saturday.")
+        scene("reconnect", reconnect)
+        check(list.botWorkspace().rooms == listOf(room))
+        for (state in listOf(cached, left, reconnect)) {
+            check(state.route === chat && state.activeRoomDetail?.messages == messages)
+        }
+        visible("The museum opens at ten.")
+    }
+
+    private fun checkBlockedCall() {
+        val chat = openOfflineVoiceSource()
+        val blocked = VoicePreparedSessionDto(allowed = false, sessionId = "demo-denied", roomId = chat.roomId, demo = true)
+        runOnMainSync { vm.voiceController.connect(blocked) }
+        publish(vm.uiState.value.copy(route = AppRoute.Voice(chat.roomId, "Acme Launch", "act_scout", chat),
+            activeVoiceSession = blocked))
+        visible("Switch to chat")
+        frame("policy")
+        tap("Switch to chat")
+        await("call dismissed") { vm.uiState.value.route == chat && node("Switch to chat") == null }
+        frame("return")
+        check(vm.uiState.value.route == chat && vm.uiState.value.activeVoiceSession == null &&
+            vm.uiState.value.minimizedVoice == null && !vm.voiceController.state.value.connected)
+    }
+
     private fun openOfflineVoiceSource(): AppRoute.RoomChat {
         check(vm.uiState.value.core.demoMode)
         check(targetContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
@@ -119,7 +197,7 @@ class BotRoutesInstrumentation : Instrumentation() {
         // In that case Back must retain the exact chat and Bot in its minimized bar.
         returned.minimizedVoice?.let { minimized ->
             check(minimized.returnChat == chat && minimized.roomId == chat.roomId)
-            vm.endVoice(returned)
+            runOnMainSync { vm.endVoice(returned) }
         }
         check(vm.uiState.value.minimizedVoice == null && !vm.voiceController.state.value.connected)
         back()
@@ -163,6 +241,7 @@ class BotRoutesInstrumentation : Instrumentation() {
         check(vm.uiState.value.route == AppRoute.Main(RootTab.MORE))
         visible("My Helpers")
         tap("Feed")
+        await("Feed after Helpers") { vm.uiState.value.route == AppRoute.Main(RootTab.FEED) }
     }
 
     private fun checkCreateAndReturn() {
@@ -191,16 +270,28 @@ class BotRoutesInstrumentation : Instrumentation() {
             val route = vm.uiState.value.route as? AppRoute.RoomChat
             route != null && route.roomId != source.roomId && route.botId == source.botId
         }
+        awaitChatWindow()
         frame("created")
         back()
         visible("Pair a device")
         tap("Run mobile unit tests")
+        await("reopened original message") {
+            (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == source.roomId && node("Original message") != null
+        }
         uiAutomation.waitForIdle(500L, 5_000L)
         frame("revisit")
         check(node("Files") == null && node("Original message") != null)
         check((vm.uiState.value.route as AppRoute.RoomChat).roomId == source.roomId)
         back()
         visible("Pair a device")
+    }
+
+    // A route can be published before the previous sheet or search field
+    // returns window focus. Send exactly one Back to the settled chat.
+    private fun awaitChatWindow() {
+        visible(targetContext.getString(R.string.chat_more_a11y))
+        uiAutomation.waitForIdle(500L, 5_000L)
+        waitForIdleSync()
     }
 
     private fun checkSearchReturn() {
@@ -227,7 +318,7 @@ class BotRoutesInstrumentation : Instrumentation() {
             frame("searchEntry")
             tap("Acme Launch")
             await("search result") { (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == id }
-            uiAutomation.waitForIdle(500L, 5_000L)
+            awaitChatWindow()
             frame("searchChat")
             check(filled) { "Settings background does not fill the wide window" }
             check((vm.uiState.value.route as AppRoute.RoomChat).sourceTab == RootTab.FEED)
@@ -615,7 +706,11 @@ class BotRoutesInstrumentation : Instrumentation() {
     private fun tap(label: String) {
         await("tap $label") {
             val target = find(uiAutomation.rootInActiveWindow, label, actionable = true)
-            target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            val clicked = target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            // Lock windows and animated route changes can leave a detached
+            // Compose node in the platform cache. Retry only a fresh lookup.
+            if (!clicked && Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
+            clicked
         }
         uiAutomation.waitForIdle(450L, 5_000L)
     }

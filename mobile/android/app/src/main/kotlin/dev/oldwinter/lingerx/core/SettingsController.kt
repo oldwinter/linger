@@ -49,7 +49,7 @@ class SettingsController(
     private val onSignedOut: () -> Unit,
     private val onHostUnpaired: (hostId: String) -> Unit = {},
     private val onBiometricUnlocked: () -> Unit = {},
-    private val beforeHostChange: () -> Unit = {},
+    private val changeClient: suspend (() -> Unit) -> Unit = { it() },
     private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
         CoreBridge.dispatch(type, payload)
     },
@@ -265,15 +265,17 @@ class SettingsController(
         _ui.update { it.copy(busy = busy) }
         scope.launch(ioDispatcher) {
             try {
-                if (changingHost) beforeHostChange()
-                val resp = dispatch(type, payload)
-                if (resp.ok) {
-                    onOk()
-                } else {
-                    showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_action_failed), true)
+                fun execute() {
+                    val resp = dispatch(type, payload)
+                    if (resp.ok) {
+                        onOk()
+                    } else {
+                        showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_action_failed), true)
+                    }
+                    refresh(scopes)
+                    afterRefresh(resp.ok)
                 }
-                refresh(scopes)
-                afterRefresh(resp.ok)
+                if (changingHost) changeClient(::execute) else execute()
             } finally {
                 _ui.update { it.copy(busy = null) }
             }

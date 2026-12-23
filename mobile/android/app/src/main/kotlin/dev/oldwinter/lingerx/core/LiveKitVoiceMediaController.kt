@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Looper
+import androidx.annotation.MainThread
 import androidx.core.content.ContextCompat
 import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.ConnectOptions
@@ -457,25 +459,33 @@ internal fun computeTokenRefreshDelayMs(
  *   live captions, smooth real audio energy for the waveform, refresh expiring tokens via
  *   `voice.refreshToken`, and tear down Room + AudioManager cleanly on disconnect.
  */
+@MainThread
 class LiveKitVoiceMediaController(
     private val appContext: Context?,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val demoTurnsProvider: () -> List<Pair<String, String>> = { VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS },
     private val hasMicPermission: () -> Boolean = {
         val ctx = appContext
         ctx != null && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
     },
-    private val tokenRefresher: suspend (sessionId: String) -> VoiceConnectionCredentialDto? = { sessionId ->
-        dispatchRefreshVoiceToken(sessionId)
-    },
+    private val tokenRefresher: suspend (VoicePreparedSessionDto) -> VoiceConnectionCredentialDto? = { null },
+    private val onFailure: (VoicePreparedSessionDto) -> Unit = {},
     private val tlsFingerprintProvider: () -> String? = { null },
     private val isVoicePackReady: () -> Boolean = { true },
     private val onRemoteEndCall: (VoicePreparedSessionDto) -> Unit = {},
 ) : VoiceMediaController {
 
+    // The Android controller, including the continuations of every media job,
+    // is confined to Main. JVM tests use a context-free, injected dispatcher.
+    private val scope = if (appContext == null) scope else CoroutineScope(scope.coroutineContext + Dispatchers.Main.immediate)
+
+    private fun checkMediaThread() {
+        if (appContext != null) check(Looper.myLooper() == Looper.getMainLooper())
+    }
+
     private val demoController = PreviewVoiceMediaController(
-        scope = scope,
+        scope = this.scope,
         demoTurnsProvider = demoTurnsProvider,
     )
 
@@ -484,37 +494,26 @@ class LiveKitVoiceMediaController(
 
     private val generationCounter = AtomicLong(0L)
 
-    @Volatile
     private var activeRoom: Room? = null
 
-    @Volatile
     private var activeSession: VoicePreparedSessionDto? = null
 
-    @Volatile
     private var activeRoute: VoiceSessionRoute? = null
 
-    @Volatile
     private var activeSessionKey: String? = null
 
-    @Volatile
     private var activeCredentialGen: Long = 0L
 
-    @Volatile
     private var latestToken: String = ""
 
-    @Volatile
     private var latestEndpoint: String = ""
 
-    @Volatile
     private var runtimeIdentity: String? = null
 
-    @Volatile
     private var usingDemo: Boolean = false
 
-    @Volatile
     private var captionBuffer: VoiceCaptionBuffer = VoiceCaptionBuffer()
 
-    @Volatile
     private var remoteAudioTrack: RemoteAudioTrack? = null
 
     private var demoMirrorJob: Job? = null
@@ -522,12 +521,14 @@ class LiveKitVoiceMediaController(
     private var timerJob: Job? = null
     private var meterJob: Job? = null
     private var refreshJob: Job? = null
+    private var microphoneJob: Job? = null
 
     private var savedAudioMode: Int? = null
     private var savedSpeakerphoneOn: Boolean? = null
 
     override fun beginPreparing() {
-        teardownActiveLocked(resetState = false)
+        checkMediaThread()
+        teardownActive(resetState = false)
         _state.update { st ->
             st.copy(
                 connected = false,
@@ -555,7 +556,8 @@ class LiveKitVoiceMediaController(
     }
 
     override fun reportPreparationError(code: String?, message: String?) {
-        teardownActiveLocked(resetState = false)
+        checkMediaThread()
+        teardownActive(resetState = false)
         val isNoRoomAgent = code == "LIVE_UNAVAILABLE"
         _state.update { st ->
             st.copy(
@@ -574,6 +576,7 @@ class LiveKitVoiceMediaController(
     }
 
     override fun connect(session: VoicePreparedSessionDto) {
+        checkMediaThread()
         val key = "${session.sessionId.orEmpty()}:${session.roomId}:${session.generation}"
         val currentPhase = _state.value.phase
         if (activeSessionKey == key &&
@@ -585,7 +588,7 @@ class LiveKitVoiceMediaController(
             return
         }
 
-        teardownActiveLocked(resetState = false)
+        teardownActive(resetState = false)
         activeSession = session
         activeSessionKey = key
         val route = VoiceSessionRouter.route(session)
@@ -671,21 +674,17 @@ class LiveKitVoiceMediaController(
                 startRealConnection(session, route)
             }
         }
+        if (route is VoiceSessionRoute.PolicyBlocked || route is VoiceSessionRoute.Error) {
+            retireFailedSession()
+        }
     }
 
-    override fun onMicrophonePermissionResult(granted: Boolean, permanentlyDenied: Boolean) {
-        val session = activeSession ?: return
+    override fun onMicrophonePermissionResult(session: VoicePreparedSessionDto, granted: Boolean, permanentlyDenied: Boolean) {
+        checkMediaThread()
         val route = activeRoute as? VoiceSessionRoute.RealLiveKit ?: return
-        if (usingDemo) return
-        if (granted) {
-            _state.update { it.copy(micPermanentlyDenied = false) }
-            val phase = _state.value.phase
-            if (phase == VoiceSessionPhase.PERMISSION_REQUIRED ||
-                phase == VoiceSessionPhase.PERMISSION_DENIED ||
-                phase == VoiceSessionPhase.ERROR
-            ) {
-                startRealConnection(session, route)
-            }
+        if (activeSession !== session || _state.value.phase != VoiceSessionPhase.PERMISSION_REQUIRED) return
+        if (granted && hasMicPermission()) {
+            startRealConnection(session, route)
         } else {
             _state.update { st ->
                 st.copy(
@@ -699,24 +698,12 @@ class LiveKitVoiceMediaController(
                     micPermanentlyDenied = permanentlyDenied,
                 )
             }
+            retireFailedSession()
         }
-    }
-
-    override fun retryConnect() {
-        val session = activeSession ?: return
-        val route = activeRoute as? VoiceSessionRoute.RealLiveKit ?: run {
-            activeSessionKey = null
-            connect(session)
-            return
-        }
-        if (!hasMicPermission()) {
-            _state.update { it.copy(phase = VoiceSessionPhase.PERMISSION_REQUIRED) }
-            return
-        }
-        startRealConnection(session, route)
     }
 
     override fun setMuted(muted: Boolean) {
+        checkMediaThread()
         if (usingDemo) {
             demoController.setMuted(muted)
             return
@@ -730,15 +717,18 @@ class LiveKitVoiceMediaController(
         }
         val room = activeRoom ?: return
         val gen = generationCounter.get()
-        scope.launch {
-            if (generationCounter.get() != gen) return@launch
-            runCatching {
-                room.localParticipant.setMicrophoneEnabled(!muted)
+        microphoneJob?.cancel()
+        microphoneJob = scope.launch {
+            if (generationCounter.get() != gen || activeRoom !== room) return@launch
+            val applied = runCatching { room.localParticipant.setMicrophoneEnabled(!muted) }.getOrDefault(false)
+            if (isActive && generationCounter.get() == gen && activeRoom === room && !applied) {
+                failRealSession(gen, "MICROPHONE_UNAVAILABLE", null)
             }
         }
     }
 
     override fun setSpeakerOn(enabled: Boolean) {
+        checkMediaThread()
         _state.update { it.copy(speakerOn = enabled) }
         if (usingDemo) {
             demoController.setSpeakerOn(enabled)
@@ -748,6 +738,7 @@ class LiveKitVoiceMediaController(
     }
 
     override fun setCaptionsVisible(visible: Boolean) {
+        checkMediaThread()
         _state.update { it.copy(captionsVisible = visible) }
         if (usingDemo) {
             demoController.setCaptionsVisible(visible)
@@ -755,7 +746,8 @@ class LiveKitVoiceMediaController(
     }
 
     override fun disconnect() {
-        teardownActiveLocked(resetState = true)
+        checkMediaThread()
+        teardownActive(resetState = true)
     }
 
     private fun startRealConnection(
@@ -822,31 +814,32 @@ class LiveKitVoiceMediaController(
             val endpoint = latestEndpoint.ifBlank { route.endpoint }
             val token = latestToken.ifBlank { route.token }
 
-            val pinnedOkHttp = CompanionLiveKitTls.buildPinnedOkHttpClient(
-                endpoint = endpoint,
-                tlsFingerprint = tlsFingerprintProvider(),
-            )
             val room = try {
                 val ctx = appContext ?: error("Android application context is required for LiveKit")
-                withContext(Dispatchers.Main) {
-                    LiveKit.create(
-                        appContext = ctx,
-                        options = RoomOptions(
-                            adaptiveStream = false,
-                            dynacast = false,
-                            audioTrackCaptureDefaults = LocalAudioTrackOptions(
-                                noiseSuppression = true,
-                                echoCancellation = true,
-                                autoGainControl = true,
-                            ),
-                        ),
-                        overrides = if (pinnedOkHttp != null) {
-                            LiveKitOverrides(okHttpClient = pinnedOkHttp)
-                        } else {
-                            LiveKitOverrides()
-                        },
-                    )
+                val fingerprint = tlsFingerprintProvider()
+                val pinnedOkHttp = withContext(Dispatchers.IO) {
+                    CompanionLiveKitTls.buildPinnedOkHttpClient(endpoint = endpoint, tlsFingerprint = fingerprint)
                 }
+                if (generationCounter.get() != gen) return
+                // Create and register on the same turn. A cancelled dispatcher
+                // hop must never discard a freshly created Room.
+                LiveKit.create(
+                    appContext = ctx,
+                    options = RoomOptions(
+                        adaptiveStream = false,
+                        dynacast = false,
+                        audioTrackCaptureDefaults = LocalAudioTrackOptions(
+                            noiseSuppression = true,
+                            echoCancellation = true,
+                            autoGainControl = true,
+                        ),
+                    ),
+                    overrides = if (pinnedOkHttp != null) {
+                        LiveKitOverrides(okHttpClient = pinnedOkHttp)
+                    } else {
+                        LiveKitOverrides()
+                    },
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -868,7 +861,7 @@ class LiveKitVoiceMediaController(
             val endSignal = CompletableDeferred<Boolean>()
             val eventsJob = scope.launch {
                 room.events.collect { event ->
-                    if (generationCounter.get() != gen) return@collect
+                    if (generationCounter.get() != gen || activeRoom !== room) return@collect
                     handleRoomEvent(
                         gen = gen,
                         session = session,
@@ -887,11 +880,7 @@ class LiveKitVoiceMediaController(
                     token = token,
                     options = ConnectOptions(autoSubscribe = false),
                 )
-                if (generationCounter.get() != gen) {
-                    eventsJob.cancel()
-                    safeReleaseRoom(room)
-                    return
-                }
+                if (generationCounter.get() != gen || activeRoom !== room) return
 
                 // Subscribe to any remote reply track already published before join finished.
                 if (route.subscribeRemoteAudio) {
@@ -903,8 +892,14 @@ class LiveKitVoiceMediaController(
                     }
                 }
 
+                if (generationCounter.get() != gen || activeRoom !== room) return
                 applySpeakerRouting(room, _state.value.speakerOn)
-                room.localParticipant.setMicrophoneEnabled(!_state.value.muted)
+                val enabled = room.localParticipant.setMicrophoneEnabled(!_state.value.muted)
+                if (generationCounter.get() != gen || activeRoom !== room) return
+                if (!enabled && !_state.value.muted) {
+                    failRealSession(gen, "MICROPHONE_UNAVAILABLE", null)
+                    return
+                }
 
                 _state.update { st ->
                     st.copy(
@@ -917,9 +912,10 @@ class LiveKitVoiceMediaController(
 
                 startElapsedTimer(gen)
                 startAudioLevelMeter(gen, room)
-                startCredentialRefresher(gen, session.sessionId, expiresAtForAttempt)
+                startCredentialRefresher(gen, session, expiresAtForAttempt)
 
                 val shouldReconnect = endSignal.await()
+                if (generationCounter.get() != gen || activeRoom !== room) return
                 eventsJob.cancel()
                 timerJob?.cancel()
                 meterJob?.cancel()
@@ -930,9 +926,7 @@ class LiveKitVoiceMediaController(
                 if (!shouldReconnect || generationCounter.get() != gen) {
                     return
                 }
-                val refreshed = session.sessionId?.takeIf { it.isNotBlank() }?.let {
-                    tryRefreshCredential(gen, it)
-                }
+                val refreshed = tryRefreshCredential(gen, session)
                 if (refreshed != null && generationCounter.get() == gen) {
                     expiresAtForAttempt = refreshed.expiresAt
                     attempt += 1
@@ -946,16 +940,16 @@ class LiveKitVoiceMediaController(
                 throw ce
             } catch (err: Throwable) {
                 eventsJob.cancel()
+                if (generationCounter.get() != gen || activeRoom !== room) return
                 timerJob?.cancel()
                 meterJob?.cancel()
                 refreshJob?.cancel()
-                if (generationCounter.get() != gen) return
                 safeReleaseRoom(room)
                 if (activeRoom === room) {
                     activeRoom = null
                 }
                 if (attempt < MAX_RECONNECT_ATTEMPTS && !session.sessionId.isNullOrBlank()) {
-                    val refreshed = tryRefreshCredential(gen, session.sessionId)
+                    val refreshed = tryRefreshCredential(gen, session)
                     if (refreshed != null && generationCounter.get() == gen) {
                         expiresAtForAttempt = refreshed.expiresAt
                         attempt += 1
@@ -974,6 +968,8 @@ class LiveKitVoiceMediaController(
                 }
                 failRealSession(gen, "LIVEKIT_CONNECT_FAILED", err.message)
                 return
+            } finally {
+                eventsJob.cancel()
             }
         }
     }
@@ -1101,6 +1097,7 @@ class LiveKitVoiceMediaController(
                             topic = route.dataTopic,
                         )
                     }
+                    if (generationCounter.get() != gen || activeRoom !== room) return
                     if (toolReply.endCall) {
                         withContext(Dispatchers.Main) {
                             if (generationCounter.get() == gen && activeSession === session) {
@@ -1145,6 +1142,7 @@ class LiveKitVoiceMediaController(
                 val reason = event.reason
                 if (reason == DisconnectReason.CLIENT_INITIATED) {
                     endSignal.complete(false)
+                    failRealSession(gen, "CONNECTION_LOST", null)
                     return
                 }
                 val recoverable = reason in RECOVERABLE_DISCONNECT_REASONS
@@ -1260,24 +1258,17 @@ class LiveKitVoiceMediaController(
         }
     }
 
-    private fun startCredentialRefresher(gen: Long, sessionId: String?, initialExpiresAt: String?) {
+    private fun startCredentialRefresher(gen: Long, session: VoicePreparedSessionDto, initialExpiresAt: String?) {
         refreshJob?.cancel()
-        if (sessionId.isNullOrBlank()) return
+        if (session.sessionId.isNullOrBlank()) return
         refreshJob = scope.launch {
             var nextExpiresAt = initialExpiresAt
             while (isActive && generationCounter.get() == gen) {
                 val waitMs = computeTokenRefreshDelayMs(nextExpiresAt) ?: return@launch
                 delay(waitMs)
                 if (generationCounter.get() != gen) return@launch
-                val refreshed = runCatching { tokenRefresher(sessionId) }.getOrNull()
-                if (refreshed != null && refreshed.credential.isNotBlank()) {
-                    if (refreshed.endpoint.isNotBlank() && VoiceSessionRouter.isValidLiveKitEndpoint(refreshed.endpoint)) {
-                        latestEndpoint = refreshed.endpoint.trim()
-                    }
-                    latestToken = refreshed.credential.trim()
-                    if (refreshed.generation > 0L) {
-                        activeCredentialGen = refreshed.generation
-                    }
+                val refreshed = tryRefreshCredential(gen, session)
+                if (refreshed != null) {
                     nextExpiresAt = refreshed.expiresAt
                 } else {
                     // Retry shortly on transient network errors without dropping an active call.
@@ -1287,10 +1278,10 @@ class LiveKitVoiceMediaController(
         }
     }
 
-    private suspend fun tryRefreshCredential(gen: Long, sessionId: String): VoiceConnectionCredentialDto? {
+    private suspend fun tryRefreshCredential(gen: Long, session: VoicePreparedSessionDto): VoiceConnectionCredentialDto? {
         if (generationCounter.get() != gen) return null
-        val refreshed = runCatching { tokenRefresher(sessionId) }.getOrNull() ?: return null
-        if (refreshed.credential.isBlank()) return null
+        val refreshed = runCatching { tokenRefresher(session) }.getOrNull() ?: return null
+        if (generationCounter.get() != gen || activeSession !== session || refreshed.credential.isBlank()) return null
         if (refreshed.endpoint.isNotBlank() && VoiceSessionRouter.isValidLiveKitEndpoint(refreshed.endpoint)) {
             latestEndpoint = refreshed.endpoint.trim()
         }
@@ -1302,12 +1293,8 @@ class LiveKitVoiceMediaController(
     }
 
     private fun failRealSession(gen: Long, code: String, message: String?) {
+        checkMediaThread()
         if (generationCounter.get() != gen) return
-        generationCounter.incrementAndGet()
-        cancelRealJobsOnly()
-        releaseActiveRoom()
-        restoreAudioManagerState()
-        activeSessionKey = null
         _state.update { st ->
             st.copy(
                 connected = false,
@@ -1320,9 +1307,17 @@ class LiveKitVoiceMediaController(
                 errorMessage = message?.takeIf { it.isNotBlank() },
             )
         }
+        retireFailedSession()
     }
 
-    private fun teardownActiveLocked(resetState: Boolean) {
+    private fun retireFailedSession() {
+        val ended = activeSession ?: return
+        teardownActive(resetState = false)
+        onFailure(ended)
+    }
+
+    private fun teardownActive(resetState: Boolean) {
+        checkMediaThread()
         generationCounter.incrementAndGet()
         demoMirrorJob?.cancel()
         demoMirrorJob = null
@@ -1374,6 +1369,8 @@ class LiveKitVoiceMediaController(
     }
 
     private fun cancelRealJobsOnly() {
+        microphoneJob?.cancel()
+        microphoneJob = null
         callJob?.cancel()
         callJob = null
         timerJob?.cancel()
@@ -1449,6 +1446,7 @@ class LiveKitVoiceMediaController(
     private fun restoreAudioManagerState() {
         val mode = savedAudioMode
         val speaker = savedSpeakerphoneOn
+        if (mode == null && speaker == null) return
         savedAudioMode = null
         savedSpeakerphoneOn = null
         val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -1483,16 +1481,15 @@ class LiveKitVoiceMediaController(
             DisconnectReason.MIGRATION,
         )
 
-        private suspend fun dispatchRefreshVoiceToken(sessionId: String): VoiceConnectionCredentialDto? =
-            withContext(Dispatchers.IO) {
-                val resp = CoreBridge.dispatch(
-                    type = "voice.refreshToken",
-                    payload = buildJsonObject { put("session_id", sessionId) },
-                )
-                if (!resp.ok || resp.data == null) return@withContext null
-                runCatching {
-                    CoreBridgeJson.decodeFromJsonElement<VoiceConnectionCredentialDto>(resp.data)
-                }.getOrNull()
-            }
+        internal fun dispatchRefreshVoiceToken(session: VoicePreparedSessionDto): VoiceConnectionCredentialDto? {
+            val resp = CoreBridge.dispatch(
+                type = "voice.refreshToken",
+                payload = buildJsonObject { put("session_id", session.sessionId) },
+            )
+            if (!resp.ok || resp.data == null) return null
+            return runCatching {
+                CoreBridgeJson.decodeFromJsonElement<VoiceConnectionCredentialDto>(resp.data)
+            }.getOrNull()
+        }
     }
 }

@@ -27,7 +27,10 @@ class SettingsModelsTest {
                 events.add("refresh")
             },
             showMessage = { _, _ -> }, strings = { "%s" },
-            beforeHostChange = { events.add("endVoice") },
+            changeClient = { switch ->
+                events.add("endVoice")
+                switch()
+            },
             onHostSwitched = { events.add("reset") }, onSignedOut = {},
             dispatch = { type, _ -> events.add(type); ActionResponseDto(ok = true) },
         )

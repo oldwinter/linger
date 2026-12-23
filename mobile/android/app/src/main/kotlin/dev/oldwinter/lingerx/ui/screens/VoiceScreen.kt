@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -50,10 +49,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,10 +76,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.PreviewVoiceMediaController
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
@@ -126,6 +121,8 @@ fun VoiceScreen(
     onSwitchToKeyboard: () -> Unit,
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
+    attempt: Long = 0,
+    previewMode: Boolean = false,
     onRetry: () -> Unit = {},
     voicePackState: VoicePackUiState = VoicePackUiState(),
     voicePackActions: VoicePackActions = VoicePackActions(),
@@ -134,54 +131,28 @@ fun VoiceScreen(
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val liveState by mediaController.state.collectAsState()
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        val permanentlyDenied = !granted && !shouldShowMicPermissionRationale(context)
-        mediaController.onMicrophonePermissionResult(
-            granted = granted,
-            permanentlyDenied = permanentlyDenied,
-        )
+    // The launcher belongs to one preparation. An old permission result must
+    // never start (or deny) another call, even when a session ID is reused.
+    val micPermissionLauncher = key(attempt, preparedSession) {
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (preparedSession != null) mediaController.onMicrophonePermissionResult(
+                preparedSession, granted, !granted && !shouldShowMicPermissionRationale(context),
+            )
+        }
     }
-
-    // Automatically request RECORD_AUDIO once per real prepared session when needed.
-    var promptedForSessionKey by remember { mutableStateOf<String?>(null) }
-    val sessionPromptKey = "${preparedSession?.sessionId.orEmpty()}:${preparedSession?.roomId.orEmpty()}"
-    LaunchedEffect(liveState.phase, sessionPromptKey) {
-        if (liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED && promptedForSessionKey != sessionPromptKey) {
-            promptedForSessionKey = sessionPromptKey
+    LaunchedEffect(liveState.phase, attempt, preparedSession) {
+        if (liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED && preparedSession != null) {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
-    }
-
-    // If the user enabled Microphone in System Settings and returned, resume seamlessly.
-    DisposableEffect(lifecycleOwner, liveState.phase) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME &&
-                (liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ||
-                    liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED)
-            ) {
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO,
-                ) == PackageManager.PERMISSION_GRANTED
-                if (granted) {
-                    mediaController.onMicrophonePermissionResult(granted = true)
-                }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val safeSeconds = liveState.elapsedSeconds.coerceAtLeast(0)
     val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
 
-    val isDemo = liveState.isDemo || preparedSession?.demo == true
-    val needsVoicePack = !isDemo && !voicePackState.isReady
+    val isDemo = liveState.isDemo && liveState.phase == VoiceSessionPhase.CONNECTED
+    val needsVoicePack = !previewMode && !isDemo && preparedSession?.demo != true && !voicePackState.isReady
     var sawNeedsVoicePack by remember { mutableStateOf(needsVoicePack) }
     LaunchedEffect(needsVoicePack) {
         if (needsVoicePack) {
@@ -291,7 +262,7 @@ fun VoiceScreen(
 
     val effectiveEnergyTarget = when {
         liveState.muted -> 0f
-        liveState.phase != VoiceSessionPhase.CONNECTED && !isDemo -> 0f
+        liveState.phase != VoiceSessionPhase.CONNECTED -> 0f
         isDemo -> if (liveState.agentSpeaking) 0.55f else 0.12f
         else -> liveState.audioLevel.coerceIn(0f, 1f)
     }
@@ -505,6 +476,8 @@ fun VoiceScreen(
                         onPrimary = {
                             if (permanentlyDenied) {
                                 openAppSystemSettings(context)
+                            } else if (denied) {
+                                onRetry()
                             } else {
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
@@ -549,13 +522,7 @@ fun VoiceScreen(
                         title = stringResource(R.string.voice_live_err_title),
                         body = fullBody,
                         primaryLabel = stringResource(R.string.common_retry),
-                        onPrimary = {
-                            if (preparedSession != null && preparedSession.allowed && !preparedSession.endpoint.isNullOrBlank()) {
-                                mediaController.retryConnect()
-                            } else {
-                                onRetry()
-                            }
-                        },
+                        onPrimary = onRetry,
                         secondaryLabel = stringResource(R.string.voice_live_switch_to_chat),
                         onSecondary = onSwitchToKeyboard,
                     )
@@ -627,12 +594,7 @@ fun VoiceScreen(
         }
     }
 
-    val controlsEnabled = !needsVoicePack && liveState.phase !in setOf(
-        VoiceSessionPhase.ERROR,
-        VoiceSessionPhase.POLICY_BLOCKED,
-        VoiceSessionPhase.PERMISSION_REQUIRED,
-        VoiceSessionPhase.PERMISSION_DENIED,
-    )
+    val controlsEnabled = !needsVoicePack && liveState.phase == VoiceSessionPhase.CONNECTED
 
     val callDock: @Composable (Modifier) -> Unit = { dockMod ->
         Box(
@@ -658,7 +620,6 @@ fun VoiceScreen(
                 },
                 onEndCall = {
                     haptics?.confirm()
-                    mediaController.disconnect()
                     onEndCall()
                 },
                 modifier = Modifier

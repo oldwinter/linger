@@ -34,13 +34,17 @@ internal class WorkspaceSnapshot(
     fun details(next: LingerUiState): Map<String, RoomDetailScopeDto> {
         if (decoded.isEmpty() || next.core.biometricLocked) return emptyMap()
         val scope = next.identityKey()
-        if (scope.hostId == null || scope.actorId == null || scope.tenantId == null) return emptyMap()
+        val owner = incoming?.let { WorkIdentityScopeKey.from(requested.nativeCoreActive, it) } ?: requested
+        if (owner != scope || !next.core.hasWorkspaceOwner() || scope.tenantId == null) return emptyMap()
         return next.roomsScope.rooms.mapNotNull { room ->
             val detail = decoded[room.id] ?: return@mapNotNull null
-            if (room.isLeft || room.tenantId != scope.tenantId || (next.core.demoMode && room.id in localDemoRooms) ||
+            if (room.tenantId != scope.tenantId || (next.core.demoMode && room.id in localDemoRooms) ||
                 detail.room?.let { it.id != room.id || it.tenantId != room.tenantId } == true ||
                 detail.messages.any { it.roomId != room.id || it.tenantId.isNotBlank() && it.tenantId != scope.tenantId }
             ) return@mapNotNull null
+            if ((room.isLeft || next.core.identity == null && !next.core.demoMode) && detail.messages.isEmpty()) {
+                return@mapNotNull null
+            }
             room.id to detail.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + detail.actorAvatars)
         }.toMap()
     }
@@ -82,9 +86,16 @@ internal class WorkspaceSnapshot(
             runCatching { CoreBridgeJson.decodeFromJsonElement<List<DiscoveredHostDto>>(el) }
                 .onSuccess { list -> next = next.copy(discovered = list) }
         }
+        resp.data["settings"]?.let { el ->
+            runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
+                .onSuccess { scope -> next = next.copy(settingsScope = scope) }
+        }
+        if (!next.core.hasWorkspaceOwner()) return next
+        val readOnly = !next.core.demoMode && next.core.identity == null
         resp.data["library"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
                 .onSuccess { scope ->
+                    if (readOnly && scope.agents.isEmpty() && scope.documents.isEmpty() && scope.actors.isEmpty()) return@onSuccess
                     next = next.copy(libraryScope = scope)
                     if (scope.documents.isNotEmpty()) {
                         next = next.copy(libraryDocs = scope.documents.map { it.toLibraryDocDto() })
@@ -112,7 +123,8 @@ internal class WorkspaceSnapshot(
                             }
                         }
                     } else {
-                        scope.rooms
+                        if (readOnly && scope.rooms.isEmpty()) return@onSuccess
+                        scope.rooms.filter { it.tenantId == next.identityKey().tenantId }
                     }
                     val mergedScope = scope.copy(
                         rooms = mergedRooms,
@@ -147,12 +159,21 @@ internal class WorkspaceSnapshot(
                     }
                 }
         }
-        resp.data["settings"]?.let { el ->
-            runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
-                .onSuccess { scope -> next = next.copy(settingsScope = scope) }
+        if (readOnly) {
+            next = next.copy(
+                roomsScope = next.roomsScope.copy(pendingDecisions = emptyList()),
+                liveScope = LiveScopeDto(),
+            )
         }
         val openRoom = (next.route as? AppRoute.RoomChat)?.roomId
         val detail = openRoom?.let { details(next)[it] }
-        return if (detail != null) next.copy(activeRoomDetail = detail) else next
+        val current = next.activeRoomDetail?.takeIf { it.roomId == openRoom }
+        val room = next.roomsScope.rooms.singleOrNull { it.id == openRoom }
+        return when {
+            detail != null -> next.copy(activeRoomDetail = detail)
+            current != null && room != null -> next.copy(activeRoomDetail = current.copy(room = room))
+            current != null && "rooms" in resp.data -> next.copy(activeRoomDetail = null)
+            else -> next
+        }
     }
 }

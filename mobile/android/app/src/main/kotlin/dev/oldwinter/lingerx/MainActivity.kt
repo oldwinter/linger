@@ -91,6 +91,7 @@ import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.botWorkspace
+import dev.oldwinter.lingerx.core.canWriteRoom
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
 import dev.oldwinter.lingerx.ui.screens.BotChatHeader
@@ -1446,8 +1447,9 @@ private fun RenderRoomChatDestination(
         val identity = state.identityKey()
         var routineSource by remember(identity, roomId) { mutableStateOf<String?>(null) }
         val room = state.roomsScope.rooms.singleOrNull { it.id == roomId && it.tenantId == identity.tenantId }
+        val writable = state.canWriteRoom(roomId)
         val source = detail.messages.firstOrNull { it.id == routineSource }
-        if (room != null && source?.canStartRoutine(room, state.core.currentActorId()) == true) {
+        if (writable && room != null && source?.canStartRoutine(room, state.core.currentActorId()) == true) {
             key(identity, room.id, source.id) {
                 ChatRoutineEditor(state, room, viewModel, source.id) { routineSource = null }
             }
@@ -1455,11 +1457,11 @@ private fun RenderRoomChatDestination(
         RoomChatScreen(
             detail = detail,
             header = { options -> BotChatHeader(state, viewModel, detail, showBackButton, options) },
-            onDraftRoutine = if (room != null && state.nativeCoreActive) {
+            onDraftRoutine = if (writable && state.nativeCoreActive) {
                 { routineSource = it }
             } else null,
-            scopedDraft = viewModel.roomDraft(roomId),
-            replayCore = state.core.takeIf { state.nativeCoreActive && state.roomsScope.rooms.any { it.id == roomId && !it.isLeft } },
+            scopedDraft = if (writable) viewModel.roomDraft(roomId) else null,
+            replayCore = state.core.takeIf { state.nativeCoreActive && writable },
             onBack = { viewModel.navigateBack() },
             onStartVoice = { viewModel.openVoice(roomId) },
             onDraftChange = { viewModel.setDraft(roomId, it) },
@@ -1477,7 +1479,7 @@ private fun RenderRoomChatDestination(
             onMarkRead = { viewModel.markRoomRead(roomId) },
             onOpenRunWatch = { runId -> viewModel.openRunWatch(roomId, runId) },
             returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
-            chatActions = viewModel.chatActions,
+            chatActions = if (writable) viewModel.chatActions else null,
             onTearOff = { messageId, title, settings ->
                 viewModel.companion.saveCommute(title, settings, messageId = messageId) { ok ->
                     if (ok) viewModel.openPinnedCards()
