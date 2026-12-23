@@ -20,6 +20,8 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
     "This run could not finish. Try running it again or ask in chat.",
   automationRunNow: "Run now",
   automationRunQueued: "Automation run queued.",
+  automationRunQuiet: "Completed quietly",
+  automationRunQuietSummary: "No changes. No action needed.",
   automationTriggerLabel: "Trigger",
   cancelRun: "Cancel",
   closePanel: "Close panel",
