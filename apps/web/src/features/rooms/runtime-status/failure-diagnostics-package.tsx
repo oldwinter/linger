@@ -367,6 +367,7 @@ function FailureDiagnosticsPackageDialog({
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4"
       data-testid="failure-diagnostics-backdrop"
+      data-voice-risk="never"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -544,6 +545,7 @@ function FailureDiagnosticsPackageDialog({
           <button
             className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-2 text-xs font-medium text-background hover:opacity-90"
             data-testid="export-failure-diagnostics"
+            data-voice-risk="never"
             onClick={exportPackage}
             type="button"
           >

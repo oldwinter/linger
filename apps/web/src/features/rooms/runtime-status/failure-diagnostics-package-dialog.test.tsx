@@ -30,6 +30,10 @@ describe("FailureDiagnosticsPackageDialog", () => {
     const dialog = screen.getByTestId("failure-diagnostics-package-dialog");
     expect(dialog.closest('[data-testid="clipped-panel"]')).toBeNull();
     expect(document.body.contains(dialog)).toBe(true);
+    // Voice Mode reads the clicked control's own marker, not its backdrop's.
+    expect(
+      screen.getByTestId("export-failure-diagnostics").dataset.voiceRisk,
+    ).toBe("never");
 
     // Clicking inside the dialog keeps it open.
     fireEvent.click(dialog);
