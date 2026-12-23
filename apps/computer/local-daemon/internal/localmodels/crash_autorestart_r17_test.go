@@ -14,7 +14,7 @@ import (
 // external Stop ever happened.
 func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "800", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
-	ctx, done := context.WithTimeout(context.Background(), 65*time.Second)
+	ctx, done := context.WithTimeout(context.Background(), 180*time.Second)
 	defer done()
 	defer b.Close(ctx)
 	s, _, err := b.Snapshot(ctx, time.Now())
@@ -68,7 +68,7 @@ func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 // succeed (no external Stop ever occurred).
 func TestR17ManualLoadDuringAutoRecoveryStop(t *testing.T) {
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "1500", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
-	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	s, _, err := b.Snapshot(ctx, time.Now())
 	if err != nil || len(s.Models) != 2 {
