@@ -1422,6 +1422,11 @@ describe("Voice Mode session engine live mode", () => {
       observedSendingSnapshots.length = 0;
 
       dictation.opened!.receive({
+        endOffsetMs: 1,
+        kind: "partial",
+        text: "Still speaking while side-chat queued",
+      });
+      dictation.opened!.receive({
         endOffsetMs: 2,
         id: "sidechat-blocked-turn-1",
         kind: "turn",
@@ -1432,6 +1437,97 @@ describe("Voice Mode session engine live mode", () => {
       expect(session?.state.error).toMatch(/queued/iu);
       expect(sender.sendVoiceTurnToRoom).not.toHaveBeenCalled();
       expect(observedSendingSnapshots.some(Boolean)).toBe(false);
+    } finally {
+      engine.dispose();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
+    }
+  });
+
+  it("re-checks side-chat local queue live when turn 2 hands off after turn 1 finishes with 0 sending snapshots or POSTs for turn 2 (P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+
+    let resolveTurn1!: () => void;
+    sender.sendVoiceTurnToRoom.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveTurn1 = resolve;
+        }),
+    );
+
+    const turn2Snapshots: Array<{
+      readonly error?: string;
+      readonly sending: boolean;
+    }> = [];
+    let recordingTurn2 = false;
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next && recordingTurn2) {
+          turn2Snapshots.push({
+            error: next.state.error,
+            sending: next.state.sending,
+          });
+        }
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+      // Turn 1 starts while queue is empty.
+      dictation.opened!.receive({
+        endOffsetMs: 1,
+        id: "voice-turn-1",
+        kind: "turn",
+        text: "First accepted turn",
+      });
+      await vi.waitFor(() =>
+        expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1),
+      );
+
+      // Turn 2 is accepted while queue is STILL empty and Turn 1 is in flight.
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "voice-turn-2",
+        kind: "turn",
+        text: "Second queued voice turn",
+      });
+
+      // Now side-chat local queue becomes non-empty BEFORE Turn 1 settles!
+      expect(
+        enqueueLocalQueueItem(
+          {
+            accountId: target.accountId,
+            roomId: "parent-room",
+            sideChatId: target.roomId,
+            tenantId: target.tenantId,
+          },
+          { body: "Side-chat queued while Turn 1 in flight" },
+        ).ok,
+      ).toBe(true);
+
+      // Start recording every snapshot from Turn 1 completion through Turn 2 handoff.
+      recordingTurn2 = true;
+      resolveTurn1();
+
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(session?.state.error).toMatch(/queued/iu);
+      expect(sender.sendVoiceTurnToRoom).toHaveBeenCalledTimes(1);
+      expect(turn2Snapshots.some((snap) => snap.sending)).toBe(false);
     } finally {
       engine.dispose();
       clearAllLocalQueuedPrompts();

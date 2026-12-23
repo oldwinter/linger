@@ -92,7 +92,7 @@ type TurnSend = ((
   onCommitted?: (messageId: string) => void,
 ) => Promise<void>) & {
   keepsText?: boolean;
-  sendingImmediately?: boolean;
+  sendingImmediately?: boolean | (() => boolean);
   /** True once a newer continuation turn supersedes this turn before save. */
   isContinued?: () => boolean;
   /** The exact words prepared for the outbox, including any unsent prefix. */
@@ -389,13 +389,23 @@ export class VoiceModeController {
     }
     // Transcript events may arrive while the transport is still completing its
     // readiness handshake. Keep them in the queue, but wait for the connection
-    // before attempting to send the turn.
-    if (this.connection && this.automatic && !this.state.error)
+    // before attempting to send the turn. Never start an empty delivery pump.
+    if (
+      this.connection &&
+      this.automatic &&
+      !this.state.error &&
+      this.queue.length
+    )
       void this.deliver();
   }
 
   private async deliver(manualRetry = false) {
-    if (this.delivering || (!this.automatic && !manualRetry)) return;
+    if (
+      this.delivering ||
+      !this.queue.length ||
+      (!this.automatic && !manualRetry)
+    )
+      return;
     let done!: () => void;
     this.deliveryCompletion = new Promise<void>((resolve) => {
       done = resolve;
@@ -405,6 +415,8 @@ export class VoiceModeController {
     try {
       await this.deliverHead(manualRetry, maximumQueuedTurns);
     } catch (error) {
+      this.delivering = false;
+      this.inFlightId = undefined;
       this.deliveryFailed = true;
       this.fail(error);
     } finally {
@@ -536,10 +548,16 @@ export class VoiceModeController {
     );
     const pendingTurn =
       inFlight ?? (this.delivering ? this.queue[0] : undefined);
+    const nextError = "error" in update ? update.error : this.state.error;
+    const sendingImmediately =
+      typeof pendingTurn?.send?.sendingImmediately === "function"
+        ? pendingTurn.send.sendingImmediately()
+        : Boolean(pendingTurn?.send?.sendingImmediately);
     const waiting = Boolean(
-      pendingTurn?.send?.keepsText &&
-      !pendingTurn.queued &&
-      !pendingTurn.send.sendingImmediately,
+      !pendingTurn ||
+      (pendingTurn.send?.keepsText &&
+        !pendingTurn.queued &&
+        !sendingImmediately),
     );
     const sendingText =
       inFlight && !keepingInFlight
@@ -557,7 +575,7 @@ export class VoiceModeController {
     this.state = {
       ...this.state,
       ...update,
-      sending: this.delivering && !waiting,
+      sending: this.delivering && !waiting && !nextError,
       text: [heardText, speakingText].filter(Boolean).join("\n"),
       heardText,
       heardTurns,

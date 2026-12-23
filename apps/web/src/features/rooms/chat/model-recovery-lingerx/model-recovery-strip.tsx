@@ -335,6 +335,7 @@ export function ModelRecoveryStrip({
   const activeLatestRunIdRef = useRef<string | null>(latestForegroundRunId);
   const liveAirgapRef = useRef(airgapActive);
   const liveRoomStatusRef = useRef(roomStatus);
+  const latestAgentRef = useRef(directAgentRegistration);
 
   useLayoutEffect(() => {
     const scopeChanged = activeScopeKeyRef.current !== effectiveScopeKey;
@@ -351,8 +352,10 @@ export function ModelRecoveryStrip({
     activeLatestRunIdRef.current = latestForegroundRunId;
     liveAirgapRef.current = airgapActive;
     liveRoomStatusRef.current = roomStatus;
+    latestAgentRef.current = directAgentRegistration;
   }, [
     airgapActive,
+    directAgentRegistration,
     effectiveScopeKey,
     failedTurn?.failureTurnId,
     latestForegroundRunId,
@@ -478,6 +481,32 @@ export function ModelRecoveryStrip({
     [client.api],
   );
 
+  const isReturnedPatchSuperseded = useCallback(
+    (returnedAgent: TeamHubTenantAgent): boolean => {
+      const liveRegistration = latestAgentRef.current;
+      if (
+        liveRegistration &&
+        liveRegistration.actor.id === returnedAgent.actor.id &&
+        liveRegistration.configuration_revision >
+          returnedAgent.configuration_revision
+      ) {
+        return true;
+      }
+      const cached = queryClient.getQueryData<{
+        items: TeamHubTenantAgent[];
+      }>(tenantAgentsQueryKey(tenantId));
+      const cachedAgent = cached?.items.find(
+        (item) => item.actor.id === returnedAgent.actor.id,
+      );
+      return Boolean(
+        cachedAgent &&
+        cachedAgent.configuration_revision >
+          returnedAgent.configuration_revision,
+      );
+    },
+    [queryClient, tenantId],
+  );
+
   const switchMutation = useMutation({
     mutationFn: (input: {
       readonly agentId: string;
@@ -527,12 +556,14 @@ export function ModelRecoveryStrip({
       );
     },
     onSuccess: (updated, variables) => {
-      // Validate lifecycle, attempt epoch, auth epoch, and live transport
-      // BEFORE mutating shared QueryClient caches or emitting presence POST.
+      // Validate lifecycle, attempt epoch, auth epoch, monotonic revision
+      // freshness, and live transport BEFORE ANY QueryClient mutation,
+      // invalidation, or presence POST (0 side effects when superseded).
       if (
         !mountedRef.current ||
         attemptEpochRef.current !== variables.attemptEpoch ||
-        getLocalQueueAuthEpoch() !== variables.capturedAuthEpoch
+        getLocalQueueAuthEpoch() !== variables.capturedAuthEpoch ||
+        isReturnedPatchSuperseded(updated)
       ) {
         return;
       }
@@ -550,7 +581,6 @@ export function ModelRecoveryStrip({
                 ...current,
                 items: current.items.map((item) => {
                   if (item.actor.id !== updated.actor.id) return item;
-                  // Monotonic revision guard: never regress a newer cached revision.
                   if (
                     item.configuration_revision > updated.configuration_revision
                   ) {
@@ -669,8 +699,9 @@ export function ModelRecoveryStrip({
     setSwitchingKey(candidate.key);
     setInlineError(null);
 
+    let updatedAgent: TeamHubTenantAgent;
     try {
-      await switchMutation.mutateAsync({
+      updatedAgent = await switchMutation.mutateAsync({
         agentId: directAgentRegistration.actor.id,
         attemptEpoch: capturedEpoch,
         candidate,
@@ -700,9 +731,13 @@ export function ModelRecoveryStrip({
       return;
     }
 
-    // Auth-epoch invalidation guard BEFORE any post-PATCH state update or resend:
-    // if logout/account-switch happened while PATCH was in flight, abort cleanly.
-    if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) {
+    // Abort BEFORE any post-PATCH epoch bump or resend if logout occurred OR
+    // a newer Agent configuration revision superseded this PATCH (prevents
+    // resending with stale `targetIsLocal` against an updated cloud model!).
+    if (
+      getLocalQueueAuthEpoch() !== capturedAuthEpoch ||
+      isReturnedPatchSuperseded(updatedAgent)
+    ) {
       releaseSwitchLock(capturedScopeKey, lockToken);
       return;
     }
@@ -765,6 +800,7 @@ export function ModelRecoveryStrip({
         confirmStillValid: () =>
           mountedRef.current &&
           getLocalQueueAuthEpoch() === capturedAuthEpoch &&
+          !isReturnedPatchSuperseded(updatedAgent) &&
           attemptEpochRef.current === capturedEpoch &&
           activeScopeKeyRef.current === capturedScopeKey &&
           activeFailureTurnIdRef.current === capturedFailureTurnId &&

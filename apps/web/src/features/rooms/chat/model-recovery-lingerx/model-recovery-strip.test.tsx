@@ -1249,4 +1249,96 @@ describe("ModelRecoveryStrip", () => {
     }>(tenantAgentsQueryKey(TENANT_ID));
     expect(cached?.items[0]?.configuration_revision).toBe(7);
   });
+
+  it("emits 0 setQueryData, 0 invalidateQueries, 0 presence POST, and 0 resend when a mounted rev-7 local PATCH resolves as rev 8 after rev-9 cloud takeover (P1-2)", async () => {
+    let resolveStaleLocalPatch!: (value: unknown) => void;
+    const scopeKey = "scope-p1-2-mounted-superseded-rev9";
+    const view = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolveStaleLocalPatch = resolve;
+        }),
+      remoteBackend: true,
+    });
+
+    // Click local Pi candidate while agent is at rev 7.
+    fireEvent.click(
+      screen.getByTestId(
+        "model-recovery-chip-pi:localmodels-library/qwen3-coder-30b",
+      ),
+    );
+    await waitFor(() => expect(view.patchSpy).toHaveBeenCalledTimes(1));
+
+    // Before stale Pi PATCH resolves, both shared QueryClient cache and mounted
+    // registration advance to cloud Gemini rev 9.
+    const geminiRev9: TeamHubTenantAgent = {
+      ...makeAgent(),
+      configuration_revision: 9,
+      runtime: {
+        model: "gemini-2.5-pro",
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "gemini",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    };
+    view.queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [geminiRev9],
+    });
+    view.rerender(
+      <QueryClientProvider client={view.queryClient}>
+        <AirgapProvider initialState={{ available: true, enabled: false }}>
+          <ModelRecoveryStrip
+            agentWorking={false}
+            client={view.runtime.client}
+            computers={[makeComputer()]}
+            currentActorId={HUMAN_ID}
+            directAgentRegistration={geminiRev9}
+            onOpenLocalModels={view.onOpenLocalModels}
+            onOpenModelSwitcher={view.onOpenModelSwitcher}
+            onResendPrompt={view.onResendPrompt}
+            orderedMessages={[makePromptMessage()]}
+            room={makeRoom()}
+            runStatuses={[makeFailedRun()]}
+            scopeKey={scopeKey}
+            tenantId={TENANT_ID}
+          />
+        </AirgapProvider>
+      </QueryClientProvider>,
+    );
+
+    const setQueryDataSpy = vi.spyOn(view.queryClient, "setQueryData");
+    const invalidateSpy = vi.spyOn(view.queryClient, "invalidateQueries");
+
+    // Stale Pi PATCH resolves with rev 8 -> MUST trigger 0 shared side effects and 0 resend!
+    await act(async () => {
+      resolveStaleLocalPatch({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "localmodels-library/qwen3-coder-30b",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "pi",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    expect(setQueryDataSpy).not.toHaveBeenCalled();
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(view.presenceSpy).not.toHaveBeenCalled();
+    expect(view.onResendPrompt).not.toHaveBeenCalled();
+    const cached = view.queryClient.getQueryData<{
+      items: TeamHubTenantAgent[];
+    }>(tenantAgentsQueryKey(TENANT_ID));
+    expect(cached?.items[0]?.configuration_revision).toBe(9);
+    expect(cached?.items[0]?.runtime.model).toBe("gemini-2.5-pro");
+  });
 });

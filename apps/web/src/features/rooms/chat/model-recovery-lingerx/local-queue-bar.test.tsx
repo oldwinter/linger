@@ -1803,4 +1803,271 @@ describe("LocalQueueBar", () => {
     );
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
   });
+
+  it("locks active run A before commit receipt so an empty gap at commit time still rejects an earlier 3s-older completed reply (P1-6a)", async () => {
+    const baseNow = Date.parse("2026-12-24T02:45:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, { body: "Item A pre-receipt lock" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B waits through gap" });
+      resetLocalQueueMemoryForReloadTest();
+
+      let fireCommitA!: (id: string) => void;
+      let resolveSendA!: () => void;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        if (composition.body === "Item A pre-receipt lock") {
+          return new Promise<void>((resolve) => {
+            fireCommitA = (id) => composition.onCommitted?.(id);
+            resolveSendA = resolve;
+          });
+        }
+        composition.onCommitted?.("msg-B-after-A");
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: dispatch A.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+
+      // t = +200ms: A's active SSE arrives BEFORE commit receipt.
+      const runACreatedIso = new Date(baseNow + 200).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              id: "rs-a-prelock",
+              replied: false,
+              run_id: "run-A-prelock",
+              status: "active",
+              updated_at: runACreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +6s: transient empty runStatuses gap.
+      currentNow = baseNow + 6_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +7s: commit receipt for A arrives WHILE runStatuses is empty.
+      currentNow = baseNow + 7_000;
+      await act(async () => {
+        fireCommitA("msg-A-commit-during-gap");
+        resolveSendA();
+      });
+      expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual(
+        expect.objectContaining({
+          kind: "dispatched_item",
+          observedNewRunId: "run-A-prelock",
+        }),
+      );
+
+      // t = +7.5s: older completed reply created 3s BEFORE A appears -> MUST NOT unlock B!
+      currentNow = baseNow + 7_500;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: new Date(baseNow - 3_000).toISOString(),
+              finished_at: new Date(baseNow - 2_000).toISOString(),
+              id: "rs-older-3s",
+              replied: true,
+              revision: 2,
+              run_id: "run-older-3s",
+              status: "completed",
+              updated_at: new Date(baseNow - 2_000).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+      // Only when run-A-prelock itself finishes does B dispatch.
+      currentNow = baseNow + 9_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              finished_at: new Date(currentNow).toISOString(),
+              id: "rs-a-prelock",
+              replied: true,
+              revision: 3,
+              run_id: "run-A-prelock",
+              status: "completed",
+              updated_at: new Date(currentNow).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("refreshes attempt baseline and start time on Resume retry so a reply completed during pause never unlocks B prematurely (P1-6b)", async () => {
+    const baseNow = Date.parse("2026-12-24T02:50:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      const addedA = enqueueLocalQueueItem(SCOPE, { body: "Item A retry" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B after retry" });
+      if (!addedA.ok) throw new Error("expected ok");
+      const persistentKeyA = addedA.item.idempotencyKey;
+      resetLocalQueueMemoryForReloadTest();
+
+      const sentBodies: string[] = [];
+      const seenKeys: string[] = [];
+      let attemptCount = 0;
+      const onSendMessage = vi.fn(async (composition: MessageComposition) => {
+        sentBodies.push(composition.body);
+        seenKeys.push(composition.messageIdempotencyKey ?? "");
+        attemptCount += 1;
+        // Attempt 1 is rejected locally before reaching the server -> queue pauses.
+        if (attemptCount === 1) {
+          return false;
+        }
+        composition.onCommitted?.(`msg-committed-${attemptCount}`);
+        return undefined;
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = 0: Attempt 1 rejected -> queue pauses with [A, B].
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(sentBodies).toEqual(["Item A retry"]));
+      await waitFor(() =>
+        expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+          "data-queue-paused",
+          "true",
+        ),
+      );
+
+      // While paused (t = +30s), an unrelated reply finishes in the room.
+      currentNow = baseNow + 30_000;
+      const pausePeriodRun = makeRunStatus({
+        created_at: new Date(baseNow + 25_000).toISOString(),
+        finished_at: new Date(baseNow + 30_000).toISOString(),
+        id: "rs-during-pause",
+        replied: true,
+        revision: 2,
+        run_id: "run-during-pause",
+        status: "completed",
+        updated_at: new Date(baseNow + 30_000).toISOString(),
+      });
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[pausePeriodRun]}
+          scope={SCOPE}
+        />,
+      );
+
+      // t = +60s: user clicks Resume to retry A with the same persistent idempotencyKey.
+      currentNow = baseNow + 60_000;
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() =>
+        expect(sentBodies).toEqual(["Item A retry", "Item A retry"]),
+      );
+      expect(seenKeys[0]).toBe(persistentKeyA);
+      expect(seenKeys[1]).toBe(persistentKeyA);
+
+      // Next frame with pausePeriodRun still present MUST NOT unlock B!
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[pausePeriodRun]}
+          scope={SCOPE}
+        />,
+      );
+      expect(sentBodies).toEqual(["Item A retry", "Item A retry"]);
+
+      // Only once retried A's own new run completes does B dispatch.
+      currentNow = baseNow + 62_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            pausePeriodRun,
+            makeRunStatus({
+              created_at: new Date(baseNow + 60_500).toISOString(),
+              finished_at: new Date(baseNow + 62_000).toISOString(),
+              id: "rs-retry-a-done",
+              replied: true,
+              revision: 3,
+              run_id: "run-retry-a-done",
+              status: "completed",
+              updated_at: new Date(baseNow + 62_000).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() =>
+        expect(sentBodies).toEqual([
+          "Item A retry",
+          "Item A retry",
+          "Item B after retry",
+        ]),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -43,6 +43,7 @@ import {
   enqueueLocalQueueItem,
   getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
+  type LocalQueueDispatchAttemptRecord,
   type LocalQueuedPromptItem,
   type LocalQueueScope,
   type LocalQueueWriteErrorReason,
@@ -202,15 +203,7 @@ function shouldClearTrackedTurnOnFailure(
 }
 
 function omitDispatchAttemptKey(
-  attempts: Readonly<
-    Record<
-      string,
-      {
-        readonly attemptStartedAtMs: number;
-        readonly baselineRunIds: readonly string[];
-      }
-    >
-  >,
+  attempts: Readonly<Record<string, LocalQueueDispatchAttemptRecord>>,
   keyToOmit: string,
 ) {
   if (!(keyToOmit in attempts)) return attempts;
@@ -466,6 +459,9 @@ export function LocalQueueBar({
         : Number.isFinite(liveActiveCreatedMs)
           ? Math.min(Date.now(), liveActiveCreatedMs)
           : Date.now();
+      const observedNewRunId =
+        savedAttempt?.observedNewRunId ??
+        (liveActiveRun ? liveActiveRun.run_id : null);
       updateLocalQueueRuntimeState(
         subscribedScope,
         (current) => ({
@@ -487,7 +483,7 @@ export function LocalQueueBar({
             committedMessageId: event.messageId,
             dispatchedAtMs,
             kind: "dispatched_item",
-            observedNewRunId: liveActiveRun ? liveActiveRun.run_id : null,
+            observedNewRunId,
           },
         }),
         subscribedAuthEpoch,
@@ -636,6 +632,78 @@ export function LocalQueueBar({
     pauseReason,
     runtimeState.acknowledgedRunKey,
     runtimeState.trackedDispatchedTurn,
+    scope,
+  ]);
+
+  // Pre-receipt active run lock (P1-6a): if an active foreground run for a
+  // pending dispatch attempt arrives BEFORE the HTTP/outbox commit receipt,
+  // lock `attempt.observedNewRunId` immediately so a transient empty gap
+  // when the commit receipt arrives cannot fall back to an older reply.
+  useEffect(() => {
+    const attempts = runtimeState.dispatchAttemptsByKey;
+    const pendingKeys = Object.keys(attempts);
+    if (pendingKeys.length === 0 || runStatuses.length === 0) return;
+
+    let updatedAttempts: Record<
+      string,
+      LocalQueueDispatchAttemptRecord
+    > | null = null;
+
+    for (const key of pendingKeys) {
+      const attempt = attempts[key];
+      if (!attempt || attempt.observedNewRunId !== null) continue;
+      const baselineSet = new Set(attempt.baselineRunIds);
+      const minCreatedAtMs =
+        attempt.attemptStartedAtMs - STALE_POST_DISPATCH_RUN_CLOCK_SKEW_MS;
+      for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
+        const candidate = runStatuses[i];
+        if (!candidate || !isForegroundRun(candidate, effectiveRoomId))
+          continue;
+        if (directAgentId && candidate.agent.id !== directAgentId) continue;
+        if (candidate.status !== "active") continue;
+        if (baselineSet.has(candidate.run_id)) continue;
+        const createdAtMs = Date.parse(candidate.created_at);
+        if (!Number.isFinite(createdAtMs) || createdAtMs < minCreatedAtMs) {
+          continue;
+        }
+        updatedAttempts ??= { ...attempts };
+        updatedAttempts[key] = {
+          ...attempt,
+          observedNewRunId: candidate.run_id,
+        };
+        break;
+      }
+    }
+
+    if (updatedAttempts) {
+      const nextLocked = updatedAttempts;
+      updateLocalQueueRuntimeState(
+        scope,
+        (current) => {
+          let merged: Record<string, LocalQueueDispatchAttemptRecord> | null =
+            null;
+          for (const [k, locked] of Object.entries(nextLocked)) {
+            const existing = current.dispatchAttemptsByKey[k];
+            if (existing && existing.observedNewRunId === null) {
+              merged ??= { ...current.dispatchAttemptsByKey };
+              merged[k] = {
+                ...existing,
+                observedNewRunId: locked.observedNewRunId,
+              };
+            }
+          }
+          return merged
+            ? { ...current, dispatchAttemptsByKey: merged }
+            : current;
+        },
+        activeAuthEpochRef.current,
+      );
+    }
+  }, [
+    directAgentId,
+    effectiveRoomId,
+    runStatuses,
+    runtimeState.dispatchAttemptsByKey,
     scope,
   ]);
 
@@ -889,33 +957,29 @@ export function LocalQueueBar({
       const capturedSwitchEpoch = getModelSwitchEpoch(scopeKey);
       const capturedAuthEpoch = getLocalQueueAuthEpoch();
       const capturedTargetModel = liveTargetModelIdentityRef.current;
-      const existingAttempt =
-        existingRuntime.dispatchAttemptsByKey[capturedIdempotencyKey];
-      // Capture start timestamp and baseline runs AT DISPATCH START (never
-      // overwrite them at late HTTP/outbox receipt time).
-      const attemptStartedAtMs =
-        existingAttempt?.attemptStartedAtMs ?? Date.now();
-      const baselineRunIds =
-        existingAttempt?.baselineRunIds ??
-        collectForegroundRunIds(
-          liveRunStatusesRef.current,
-          directAgentId,
-          effectiveRoomId,
-        );
+      // Every explicit dispatch / Resume retry opens a fresh attempt window:
+      // refresh `attemptStartedAtMs`, absorb all currently visible runs into
+      // `baselineRunIds` (excluding replies completed while paused), and reset
+      // `observedNewRunId` while keeping the item's persistent `idempotencyKey`.
+      const attemptStartedAtMs = Date.now();
+      const baselineRunIds = collectForegroundRunIds(
+        liveRunStatusesRef.current,
+        directAgentId,
+        effectiveRoomId,
+      );
 
       updateLocalQueueRuntimeState(
         scope,
         (current) => ({
           ...current,
-          dispatchAttemptsByKey: existingAttempt
-            ? current.dispatchAttemptsByKey
-            : {
-                ...current.dispatchAttemptsByKey,
-                [capturedIdempotencyKey]: {
-                  attemptStartedAtMs,
-                  baselineRunIds,
-                },
-              },
+          dispatchAttemptsByKey: {
+            ...current.dispatchAttemptsByKey,
+            [capturedIdempotencyKey]: {
+              attemptStartedAtMs,
+              baselineRunIds,
+              observedNewRunId: null,
+            },
+          },
           inFlightItemId: capturedItemId,
           inFlightTrackingKey: capturedIdempotencyKey,
         }),
@@ -984,8 +1048,12 @@ export function LocalQueueBar({
             });
           }
         }
+        const lockedObservedRunId =
+          getLocalQueueRuntimeState(scope).dispatchAttemptsByKey[
+            capturedIdempotencyKey
+          ]?.observedNewRunId ?? null;
         const liveActiveRun =
-          mode === "normal"
+          mode === "normal" && !lockedObservedRunId
             ? findLatestActiveForegroundRun(
                 liveRunStatusesRef.current,
                 directAgentId,
@@ -993,6 +1061,8 @@ export function LocalQueueBar({
                 baselineRunIds,
               )
             : undefined;
+        const finalObservedRunId =
+          lockedObservedRunId ?? (liveActiveRun ? liveActiveRun.run_id : null);
         updateLocalQueueRuntimeState(
           scope,
           (current) => ({
@@ -1016,9 +1086,7 @@ export function LocalQueueBar({
                     committedMessageId: messageId,
                     dispatchedAtMs: attemptStartedAtMs,
                     kind: "dispatched_item",
-                    observedNewRunId: liveActiveRun
-                      ? liveActiveRun.run_id
-                      : null,
+                    observedNewRunId: finalObservedRunId,
                   }
                 : current.trackedDispatchedTurn,
           }),
@@ -1070,6 +1138,10 @@ export function LocalQueueBar({
             scope,
             (current) => ({
               ...current,
+              dispatchAttemptsByKey: omitDispatchAttemptKey(
+                current.dispatchAttemptsByKey,
+                capturedIdempotencyKey,
+              ),
               inFlightItemId: null,
               inFlightTrackingKey: null,
               trackedDispatchedTurn: null,
@@ -1086,13 +1158,22 @@ export function LocalQueueBar({
 
         // Strict confirmation receipt: if the send resolved without invoking
         // onCommitted (e.g., aborted transport or unconfirmed response), NEVER
-        // drop item A — retain it and pause the queue immediately.
+        // drop item A — retain it and pause the queue immediately. Clear the
+        // attempt record when explicitly rejected pre-network (`outcome === false`).
         if (!confirmedByServer) {
           setLocalQueuePauseReason(scope, "send_failed", capturedAuthEpoch);
           updateLocalQueueRuntimeState(
             scope,
             (current) => ({
               ...current,
+              ...(outcome === false
+                ? {
+                    dispatchAttemptsByKey: omitDispatchAttemptKey(
+                      current.dispatchAttemptsByKey,
+                      capturedIdempotencyKey,
+                    ),
+                  }
+                : {}),
               inFlightItemId: null,
               inFlightTrackingKey: null,
               trackedDispatchedTurn: null,

@@ -96,6 +96,7 @@ export type TrackedDispatchedTurn =
 export interface LocalQueueDispatchAttemptRecord {
   readonly attemptStartedAtMs: number;
   readonly baselineRunIds: readonly string[];
+  readonly observedNewRunId: string | null;
 }
 
 /**

@@ -350,12 +350,11 @@ export function runVoiceModeSession({
     continuationOf?: string | null,
   ) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text, continuationOf);
-    const hasComposerBinding = Boolean(binding(roomId));
-    const blockedByLocalQueue =
-      !hasComposerBinding && hasPendingLocalQueueForVoiceRoom(target);
     const send = prepareMessage(text, eventId);
     // Keep the live draft visible until the outbox shows this turn synchronously,
-    // avoiding an empty-frame collapse before PendingMessageRow mounts.
+    // avoiding an empty-frame collapse before PendingMessageRow mounts. Evaluate
+    // `sendingImmediately` dynamically at handoff so a local queue populated
+    // while an earlier turn was in flight never flashes `sending: true`.
     return Object.assign(
       (onQueued?: () => void, onCommitted?: (messageId: string) => void) => {
         if (!binding(roomId) && hasPendingLocalQueueForVoiceRoom(target)) {
@@ -377,7 +376,8 @@ export function runVoiceModeSession({
       },
       {
         keepsText: true,
-        sendingImmediately: !blockedByLocalQueue,
+        sendingImmediately: () =>
+          Boolean(binding(roomId)) || !hasPendingLocalQueueForVoiceRoom(target),
       },
     );
   };
