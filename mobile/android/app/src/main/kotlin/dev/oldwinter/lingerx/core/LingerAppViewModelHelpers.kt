@@ -57,7 +57,7 @@ internal fun LingerAppViewModel.navigateBackFromHelpersRoute(route: AppRoute): B
         true
     }
     is AppRoute.Helpers -> {
-        selectTab(RootTab.FEED)
+        selectTab(RootTab.MORE)
         true
     }
     else -> false

@@ -14,6 +14,7 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import androidx.core.view.WindowCompat
 import android.provider.Settings
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.core.content.ContextCompat
@@ -209,7 +210,7 @@ class MainActivity : FragmentActivity() {
             val state by viewModel.uiState.collectAsState()
             val voiceState by viewModel.voiceController.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
-            val isConnectCamera = state.route is AppRoute.Connect
+            val isConnectCamera = !state.core.biometricLocked && state.route is AppRoute.Connect
 
             LaunchedEffect(osDark) {
                 // Never fall into demo on cold start (#620): an unpaired device
@@ -276,10 +277,17 @@ class MainActivity : FragmentActivity() {
                                 dismissOnClickOutside = false,
                             ),
                         ) {
-                            val cover = (LocalView.current.parent as DialogWindowProvider).window
+                            val view = LocalView.current
+                            val cover = (view.parent as? DialogWindowProvider)?.window
                             SideEffect {
-                                cover.setWindowAnimations(0)
-                                cover.setDimAmount(0f)
+                                if (cover != null) {
+                                    cover.setWindowAnimations(0)
+                                    cover.setDimAmount(0f)
+                                    WindowCompat.getInsetsController(cover, view).apply {
+                                        isAppearanceLightStatusBars = !isDark
+                                        isAppearanceLightNavigationBars = !isDark
+                                    }
+                                }
                             }
                             BiometricLockScreen(
                                 onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
@@ -368,7 +376,7 @@ class MainActivity : FragmentActivity() {
                                             title = minVoice.agentName,
                                             elapsedSeconds = voiceState.elapsedSeconds,
                                             onResume = { viewModel.resumeVoice() },
-                                            onEndCall = { viewModel.endVoice() },
+                                            onEndCall = { viewModel.endVoice(state) },
                                             agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
                                                 ?: state.libraryScope.actorAvatars[minVoice.agentId],
                                             agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },

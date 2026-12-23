@@ -34,7 +34,10 @@ sealed interface AppRoute {
         val botId: String? = null,
     ) : AppRoute
     data class RoomInspector(val roomId: String, val returnChat: RoomChat? = null) : AppRoute
-    data class Voice(val roomId: String, val roomName: String, val agentId: String, val returnChat: RoomChat? = null) : AppRoute
+    data class Voice(
+        val roomId: String, val roomName: String, val agentId: String,
+        val returnChat: RoomChat? = null, val attempt: Long = 0,
+    ) : AppRoute
     data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false, val returnChat: RoomChat? = null) : AppRoute
     data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
     data class DocumentReader(
@@ -111,3 +114,30 @@ data class LingerUiState(
         else -> osIsDark
     }
 }
+
+internal fun AppRoute.chatSourceTab() = when (this) {
+    is AppRoute.Main -> tab
+    is AppRoute.Search -> returnTab
+    is AppRoute.RoomChat -> sourceTab
+    is AppRoute.Voice -> returnChat?.sourceTab
+    else -> null
+}
+
+internal fun LingerUiState.chatFor(id: String): AppRoute.RoomChat? = when (route) {
+    is AppRoute.RoomChat -> route
+    is AppRoute.Voice -> route.returnChat?.takeIf { route.roomId == id }
+    else -> null
+}?.takeIf { it.roomId == id }
+
+// Retrying the same room creates a fresh route. A late result must not connect
+// after leaving it, even if the next call has the same room or session ID.
+internal fun LingerUiState.acceptsPreparation(origin: LingerUiState, voice: AppRoute.Voice) =
+    route === voice && activeVoiceSession == null && !core.biometricLocked && identityKey() == origin.identityKey()
+
+internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {
+    val ended = previous.activeVoiceSession ?: return false
+    return nativeCoreActive && !core.demoMode && !ended.demo && !ended.sessionId.isNullOrBlank() &&
+        identityKey() == previous.identityKey() && activeVoiceSession?.sessionId != ended.sessionId
+}
+
+internal fun LingerUiState.ownsVoiceSession(expected: VoicePreparedSessionDto) = activeVoiceSession === expected

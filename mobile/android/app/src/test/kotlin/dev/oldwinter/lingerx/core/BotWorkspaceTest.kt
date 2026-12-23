@@ -294,4 +294,63 @@ class BotWorkspaceTest {
         val active = first.copy(status = RunStatus.ACTIVE, updatedAt = "2026-12-23T11:00:00Z")
         assertEquals(second, listOf(first, second, active, first.copy(updatedAt = "bad")).latestFinishedRun())
     }
+
+    @Test fun progressNeedsOneUnambiguousWorkerFromTheRoom() {
+        val bots = state.botWorkspace()
+        val run = RoomRunStatusDto(roomId = group.id, status = RunStatus.ACTIVE, agent = RoomRunStatusAgentRefDto(bot.id))
+        val second = run.copy(agent = RoomRunStatusAgentRefDto(other.id))
+        assertEquals(bot.id, bots.runningBot(group.id, listOf(run, run))?.id)
+        assertNull(bots.runningBot(group.id, listOf(run, second)))
+        assertNull(bots.runningBot(group.id, listOf(second, run)))
+        assertEquals(bot.id, bots.runningBot(group.id, listOf(run, second.copy(status = RunStatus.COMPLETED)))?.id)
+        assertNull(bots.runningBot(group.id, listOf(run.copy(roomId = dm.id))))
+    }
+
+    @Test fun retryAndPackReadyPreserveTheExactThreadAndBot() {
+        val chat = AppRoute.RoomChat(group.id, dm.id, "Parent", "original", RootTab.ACTIVITY, 2L, other.id)
+        val voice = AppRoute.Voice(group.id, "Shared", other.id, chat)
+        val call = state.copy(route = voice)
+        assertTrue(call.chatFor(group.id) === chat)
+        assertNull(call.chatFor(dm.id))
+        assertTrue(call.copy(route = voice.copy(returnChat = call.chatFor(group.id))).chatFor(group.id) === chat)
+    }
+
+    @Test fun delayedPreparationCannotStartMediaAfterKeyboardBackRetryOrHostChange() {
+        val chat = AppRoute.RoomChat(group.id, sourceTab = RootTab.BOTS, botId = other.id)
+        val voice = AppRoute.Voice(group.id, "Shared", other.id, chat)
+        val origin = state.copy(route = voice)
+        val connections = mutableListOf<AppRoute>()
+        fun deliver(current: LingerUiState) {
+            if (current.acceptsPreparation(origin, voice)) connections.add(current.route)
+        }
+        deliver(origin.copy(route = chat))
+        deliver(origin.copy(route = AppRoute.Main()))
+        deliver(origin.copy(route = voice.copy(roomId = dm.id)))
+        deliver(origin.copy(route = voice.copy()))
+        deliver(origin.copy(core = core.copy(biometricLocked = true)))
+        deliver(origin.copy(core = core.copy(activeHost = host.copy(id = "changed"))))
+        deliver(origin)
+        assertEquals(listOf(voice), connections)
+    }
+
+    @Test fun remoteHangupCannotEndANewerCallEvenIfTheSessionIdWasReused() {
+        val session = VoicePreparedSessionDto(sessionId = "reused", roomId = group.id)
+        val call = state.copy(activeVoiceSession = session)
+        assertTrue(call.ownsVoiceSession(session))
+        assertFalse(call.ownsVoiceSession(session.copy()))
+        assertFalse(state.ownsVoiceSession(session))
+    }
+
+    @Test fun queuedSessionReleasesNeverGoToOtherHostsAccountsDemosOrAReusedSession() {
+        val session = VoicePreparedSessionDto(sessionId = "old", roomId = group.id)
+        val previous = state.copy(activeVoiceSession = session)
+        assertTrue(state.canReleaseVoice(previous))
+        assertFalse(state.copy(core = core.copy(activeHost = host.copy(id = "new"))).canReleaseVoice(previous))
+        assertFalse(state.copy(core = core.copy(identity = null, activeHost = host.copy(accountId = "other"))).canReleaseVoice(previous))
+        assertFalse(state.copy(core = core.copy(demoMode = true)).canReleaseVoice(previous))
+        assertFalse(state.canReleaseVoice(previous.copy(activeVoiceSession = session.copy(demo = true))))
+        assertFalse(state.canReleaseVoice(previous.copy(core = core.copy(demoMode = true))))
+        assertFalse(state.copy(activeVoiceSession = session.copy()).canReleaseVoice(previous))
+        assertTrue(state.copy(activeVoiceSession = session.copy(sessionId = "new")).canReleaseVoice(previous))
+    }
 }

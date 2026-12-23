@@ -106,7 +106,7 @@ object MarkdownParser {
                 val rows = mutableListOf(tableCells(line).map(::parseInline))
                 i += 2
                 while (i < lines.size && '|' in lines[i]) {
-                    val cells = tableCells(lines[i])
+                    val cells = tableCells(lines[i], columns)
                     if (cells.size != columns) break
                     rows += cells.map(::parseInline)
                     i++
@@ -125,7 +125,7 @@ object MarkdownParser {
     }
 
     private val tableDivider = Regex(":?-{3,}:?")
-    private fun tableCells(line: String): List<String> {
+    private fun tableCells(line: String, columns: Int = 0): List<String> {
         val text = line.trim().removePrefix("|")
         val cells = mutableListOf<String>()
         val cell = StringBuilder()
@@ -149,7 +149,8 @@ object MarkdownParser {
                 else -> cell.append(c)
             }
         }
-        if (cell.isNotEmpty()) cells += cell.toString().trim()
+        // Without a closing pipe, the last separator can start an empty final cell.
+        if (cell.isNotEmpty() || cells.size == columns - 1) cells += cell.toString().trim()
         return cells
     }
 

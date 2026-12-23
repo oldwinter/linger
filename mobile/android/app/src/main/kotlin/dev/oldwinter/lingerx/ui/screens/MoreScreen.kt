@@ -233,10 +233,10 @@ fun MoreScreen(
         )
     }
 
-    TownReadableContainer {
+    val background = if (page == MorePage.HOME) colors.canvasFlush else colors.canvas
+    TownReadableContainer(modifier.fillMaxSize().background(background)) {
         Column(
-            modifier.fillMaxSize().background(if (page == MorePage.HOME) colors.canvasFlush else colors.canvas)
-                .statusBarsPadding().imePadding()
+            Modifier.fillMaxSize().statusBarsPadding().imePadding()
                 .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
         ) {
             if (page == MorePage.HOME) {

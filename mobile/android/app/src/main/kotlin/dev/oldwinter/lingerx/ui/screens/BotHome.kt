@@ -176,8 +176,7 @@ private fun ColumnScope.BotFeed(
         item("progress") { BotSection(stringResource(R.string.bot_working), working.size) }
         if (working.isEmpty()) item { BotEmpty(R.string.bot_no_progress) }
         items(if (showRuns) working else working.take(3), key = { "run:${it.id}" }) { room ->
-            val worker = state.liveScope.activeRuns.firstOrNull { it.isActive && it.roomId == room.id }?.agent?.id
-            val bot = index.byId[worker] ?: index.botFor(room.id, null)
+            val bot = index.runningBot(room.id, state.liveScope.activeRuns)
             BotRow(room.title(), room.summary(), room.timestamp(),
                 leading = { if (bot != null) BotFace(bot.id, progress = true) else TownRoomAvatar(room, index.avatars, 41.dp) }) {
                 vm.openRoom(room.id, botId = bot?.id)

@@ -46,6 +46,12 @@ class BotRoutesInstrumentation : Instrumentation() {
             await("demo") { vm.uiState.value.core.demoMode && node("Feed") != null }
             when (scenario) {
                 "lock" -> checkLock()
+                "create" -> checkCreateAndReturn()
+                "helpers" -> checkMoreHelpers()
+                "wide" -> checkSearchReturn()
+                "light" -> checkLightLock()
+                "voice" -> checkVoiceReturn()
+                "preparing" -> checkPendingVoiceExit()
                 "feedback" -> checkFeedback()
                 "routes" -> {
                     checkRoutes()
@@ -58,6 +64,12 @@ class BotRoutesInstrumentation : Instrumentation() {
                     checkReturns()
                     checkFeedback()
                     checkLock()
+                    checkMoreHelpers()
+                    checkPendingVoiceExit()
+                    checkVoiceReturn()
+                    checkCreateAndReturn()
+                    checkSearchReturn()
+                    checkLightLock()
                 }
             }
         }
@@ -72,6 +84,180 @@ class BotRoutesInstrumentation : Instrumentation() {
         check(vm.uiState.value.core.demoMode)
         sendStatus(1, Bundle().apply { putString(REPORT_KEY_STREAMRESULT, "frame=$name\n") })
         SystemClock.sleep(2_000L)
+    }
+
+    private fun openOfflineVoiceSource(): AppRoute.RoomChat {
+        check(vm.uiState.value.core.demoMode)
+        check(targetContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_DENIED)
+        tap("Run mobile unit tests")
+        visible("Original message")
+        val chat = vm.uiState.value.route as AppRoute.RoomChat
+        check(chat.sourceTab == RootTab.FEED && chat.botId == "act_scout")
+        return chat
+    }
+
+    private fun checkPendingVoiceExit() {
+        val chat = openOfflineVoiceSource()
+        // Exit in the same main-thread turn, before the deferred response can be applied.
+        runOnMainSync {
+            vm.openVoice(chat.roomId)
+            check(vm.uiState.value.route is AppRoute.Voice && vm.uiState.value.activeVoiceSession == null)
+            check(vm.navigateBack())
+        }
+        uiAutomation.waitForIdle(600L, 5_000L)
+        val returned = vm.uiState.value
+        check(returned.route == chat && returned.activeVoiceSession == null && returned.minimizedVoice == null)
+        check(!vm.voiceController.state.value.connected)
+        back()
+        visible("Pair a device")
+    }
+
+    private fun checkVoiceReturn() {
+        val chat = openOfflineVoiceSource()
+        // The Go demo routes exclusively to PreviewVoiceMediaController, with no audio or transport.
+        fun startPreview() {
+            runOnMainSync { vm.openVoice(chat.roomId) }
+            await("local preview") {
+                vm.uiState.value.activeVoiceSession?.demo == true && vm.voiceController.state.value.isDemo
+            }
+        }
+        startPreview()
+        visible("Switch to chat")
+        startPreview()
+        val retried = vm.uiState.value.route as AppRoute.Voice
+        frame("voiceRetry")
+        tap("Switch to chat")
+        frame("voiceReturn")
+        check(retried.returnChat == chat && retried.agentId == chat.botId)
+        check(vm.uiState.value.route == chat && vm.uiState.value.minimizedVoice?.returnChat == chat)
+        visible("Original message")
+        tap("End")
+        await("preview ended") { vm.uiState.value.activeVoiceSession == null && vm.uiState.value.minimizedVoice == null }
+        frame("voiceEnded")
+        check(vm.uiState.value.route == chat)
+        back()
+        visible("Pair a device")
+    }
+
+    private fun checkMoreHelpers() {
+        tap("More")
+        tap("My Helpers")
+        await("helper directory") { vm.uiState.value.route == AppRoute.Helpers }
+        frame("directory")
+        back()
+        frame("backMore")
+        check(vm.uiState.value.route == AppRoute.Main(RootTab.MORE))
+        visible("My Helpers")
+        tap("Feed")
+    }
+
+    private fun checkCreateAndReturn() {
+        check(vm.uiState.value.core.demoMode)
+        tap("Run mobile unit tests")
+        visible("Original message")
+        val source = vm.uiState.value.route as AppRoute.RoomChat
+        tap("Scout")
+        tap("Chats")
+        tap("New session")
+        visible("New room")
+        fun editable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (node == null || !node.isVisibleToUser) return null
+            if (node.isEditable) return node
+            for (i in 0 until node.childCount) editable(node.getChild(i))?.let { return it }
+            return null
+        }
+        val name = "Review session"
+        val text = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, name) }
+        await("name the offline room") {
+            editable(uiAutomation.rootInActiveWindow)?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, text) == true
+        }
+        frame("create")
+        tap("Create")
+        await("created room") {
+            val route = vm.uiState.value.route as? AppRoute.RoomChat
+            route != null && route.roomId != source.roomId && route.botId == source.botId
+        }
+        frame("created")
+        back()
+        visible("Pair a device")
+        tap("Run mobile unit tests")
+        uiAutomation.waitForIdle(500L, 5_000L)
+        frame("revisit")
+        check(node("Files") == null && node("Original message") != null)
+        check((vm.uiState.value.route as AppRoute.RoomChat).roomId == source.roomId)
+        back()
+        visible("Pair a device")
+    }
+
+    private fun checkSearchReturn() {
+        val theme = vm.uiState.value.core.prefs.theme
+        try {
+            runOnMainSync { vm.setThemePreference("light") }
+            tap("Settings")
+            visible("Search settings")
+            frame("settingsWide")
+            val filled = if (targetContext.resources.configuration.screenWidthDp >= 840) {
+                val screen = checkNotNull(uiAutomation.takeScreenshot())
+                try {
+                    screen.getPixel(screen.width - 4, screen.height / 2) == screen.getPixel(screen.width / 2, screen.height / 60)
+                } finally {
+                    screen.recycle()
+                }
+            } else true
+            back()
+            visible("Pair a device")
+            val id = vm.uiState.value.roomsScope.rooms.first { it.name == "Acme Launch" }.id
+            runOnMainSync { vm.openSearch(RootTab.FEED, "Acme") }
+            await("Feed search") { vm.uiState.value.route is AppRoute.Search }
+            uiAutomation.waitForIdle(450L, 5_000L)
+            frame("searchEntry")
+            tap("Acme Launch")
+            await("search result") { (vm.uiState.value.route as? AppRoute.RoomChat)?.roomId == id }
+            uiAutomation.waitForIdle(500L, 5_000L)
+            frame("searchChat")
+            check(filled) { "Settings background does not fill the wide window" }
+            check((vm.uiState.value.route as AppRoute.RoomChat).sourceTab == RootTab.FEED)
+            back()
+            visible("Pair a device")
+        } finally {
+            runOnMainSync { vm.setThemePreference(theme) }
+            uiAutomation.waitForIdle(600L, 5_000L)
+        }
+    }
+
+    private fun checkLightLock() {
+        val theme = vm.uiState.value.core.prefs.theme
+        try {
+            runOnMainSync { vm.setThemePreference("light") }
+            uiAutomation.waitForIdle(500L, 5_000L)
+            runOnMainSync { vm.settings.reportBiometricLocked(true) }
+            visible(targetContext.getString(R.string.settings_lock_title))
+            uiAutomation.waitForIdle(500L, 5_000L)
+            frame("lightLock")
+            val screen = checkNotNull(uiAutomation.takeScreenshot())
+            try {
+                // Android blends its own system icons. Measure actual contrast against the lock canvas.
+                val top = screen.height / 25
+                val background = screen.getPixel(screen.width / 2, top)
+                check(android.graphics.Color.green(background) > 220)
+                fun ink(start: Int, end: Int) = (start until end step 2).sumOf { y ->
+                    (0 until screen.width step 2).count { x ->
+                        androidx.core.graphics.ColorUtils.calculateContrast(screen.getPixel(x, y), background) >= 4.5
+                    }
+                }
+                check(ink(0, top) > 20) { "Missing dark status icons on a light lock surface" }
+                check(ink(screen.height - top, screen.height) > 20) { "Missing dark navigation indicator" }
+            } finally {
+                screen.recycle()
+            }
+        } finally {
+            runOnMainSync {
+                vm.settings.reportBiometricLocked(false)
+                vm.setThemePreference(theme)
+            }
+            uiAutomation.waitForIdle(600L, 5_000L)
+        }
     }
 
     private fun checkReturns() {
@@ -130,7 +316,17 @@ class BotRoutesInstrumentation : Instrumentation() {
             val pixels = IntArray(144 * 256)
             small.getPixels(pixels, 0, 144, 0, 32, 144, 256)
             if (small !== image) small.recycle()
-            pixels.apply { for (i in indices) this[i] = android.graphics.Color.green(this[i]) }
+            // Compare ink on the same scale in both themes. A plain light canvas between
+            // windows must not register as both the prompt and the departing dialog.
+            val osDark = targetContext.resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_YES
+            val dark = vm.uiState.value.resolveDarkTheme(osDark)
+            pixels.apply {
+                for (i in indices) {
+                    val channel = android.graphics.Color.green(this[i])
+                    this[i] = if (dark) channel else 255 - channel
+                }
+            }
         } finally {
             image.recycle()
         }

@@ -8,8 +8,8 @@ internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): Ro
     is AppRoute.RoomChat -> route.sourceTab ?: RootTab.ROOMS
     is AppRoute.RoomInspector -> route.returnChat?.sourceTab ?: RootTab.ROOMS
     is AppRoute.LocalChat -> (route.returnRoute as? AppRoute.Main)?.tab ?: RootTab.FEED
-    is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> RootTab.ROOMS
-    is AppRoute.HelperDetail -> route.returnRoute?.let { resolveNavigationRailTab(it, fallbackTab) } ?: RootTab.ROOMS
+    is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> RootTab.MORE
+    is AppRoute.HelperDetail -> route.returnRoute?.let { resolveNavigationRailTab(it, fallbackTab) } ?: RootTab.MORE
     is AppRoute.RunWatch -> route.returnChat?.sourceTab ?: if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
     is AppRoute.Terminals -> if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
     is AppRoute.TerminalDetail -> route.returnTab ?: if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE

@@ -306,4 +306,26 @@ class SettingsModelsTest {
         assertTrue(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = true))
         assertFalse(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = false))
     }
+
+    @Test fun switchAndUnpairConfirmationsSurviveTheHostReset() {
+        val target = HostProfileDto(id = "second", name = "Review")
+        var state = LingerUiState(nativeCoreActive = true)
+        val order = mutableListOf<String>()
+        val controller = SettingsController(
+            scope = CoroutineScope(Dispatchers.Unconfined), ioDispatcher = Dispatchers.Unconfined,
+            currentState = { state }, updateState = {}, refresh = {
+                order += "refresh"
+                state = state.withWorkspaceCore(CoreScopeDto(activeHost = target.takeIf { state.core.activeHost == null }))
+            },
+            strings = { if (it == R.string.settings_toast_switched) "switch %s" else "removed" },
+            showMessage = { text, _ -> order += text },
+            onHostSwitched = { order += "reset" }, onSignedOut = { order += "signout" },
+            dispatch = { _, _ -> ActionResponseDto(ok = true) },
+        )
+        controller.switchHost(target)
+        assertEquals(listOf("reset", "refresh", "switch Review"), order)
+        order.clear()
+        controller.unpair(target)
+        assertEquals(listOf("refresh", "signout", "removed"), order)
+    }
 }

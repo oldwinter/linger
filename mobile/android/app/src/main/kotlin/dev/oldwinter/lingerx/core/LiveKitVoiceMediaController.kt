@@ -471,7 +471,7 @@ class LiveKitVoiceMediaController(
     },
     private val tlsFingerprintProvider: () -> String? = { null },
     private val isVoicePackReady: () -> Boolean = { true },
-    private val onRemoteEndCall: () -> Unit = {},
+    private val onRemoteEndCall: (VoicePreparedSessionDto) -> Unit = {},
 ) : VoiceMediaController {
 
     private val demoController = PreviewVoiceMediaController(
@@ -1102,11 +1102,12 @@ class LiveKitVoiceMediaController(
                         )
                     }
                     if (toolReply.endCall) {
-                        endSignal.complete(false)
-                        disconnect()
                         withContext(Dispatchers.Main) {
-                            onRemoteEndCall()
+                            if (generationCounter.get() == gen && activeSession === session) {
+                                onRemoteEndCall(session)
+                            }
                         }
+                        endSignal.complete(false)
                         return
                     }
                 }

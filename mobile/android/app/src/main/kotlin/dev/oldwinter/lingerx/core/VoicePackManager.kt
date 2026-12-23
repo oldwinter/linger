@@ -63,6 +63,19 @@ class VoicePackManager(
 
     fun isReady(): Boolean = detectInstallSource() != VoicePackInstallSource.NOT_INSTALLED
 
+    private val resumeLock = Any()
+
+    // Leaving call preparation does not cancel an authorized pack installation.
+    // It does revoke its permission to bring the old room back on completion.
+    internal fun forgetPendingCall() {
+        synchronized(resumeLock) {
+            pendingAutoResumeRoomId = null
+            _state.update { it.copy(pendingRoomId = null) }
+            VoicePackPrefs.clearPendingResume(appContext)
+            VoicePackInstallReceiver.cancelResumeNotification(appContext)
+        }
+    }
+
     /** Records an intent-delivered room ID or consumes a persisted post-install resume marker. */
     fun resolveAutoResumeRoom(
         explicitRoomId: String? = null,
@@ -591,8 +604,10 @@ class VoicePackManager(
                 sizeBytes = manifest.apkSizeBytes,
                 sourceHost = sourceHost,
             )
-            if (!pendingRoomId.isNullOrBlank()) {
-                VoicePackPrefs.savePendingResume(appContext, pendingRoomId)
+            synchronized(resumeLock) {
+                if (!pendingRoomId.isNullOrBlank() && pendingRoomId == _state.value.pendingRoomId) {
+                    VoicePackPrefs.savePendingResume(appContext, pendingRoomId)
+                }
             }
 
             val installer = appContext.packageManager.packageInstaller

@@ -147,12 +147,6 @@ fun VoiceScreen(
         )
     }
 
-    LaunchedEffect(preparedSession) {
-        if (preparedSession != null) {
-            mediaController.connect(preparedSession)
-        }
-    }
-
     // Automatically request RECORD_AUDIO once per real prepared session when needed.
     var promptedForSessionKey by remember { mutableStateOf<String?>(null) }
     val sessionPromptKey = "${preparedSession?.sessionId.orEmpty()}:${preparedSession?.roomId.orEmpty()}"

@@ -42,6 +42,12 @@ internal data class BotWorkspace(
     val waitingBots = bots.count { it.requests.isNotEmpty() }
     val unread = activity.count { it.unread }
 
+    fun runningBot(roomId: String, runs: List<RoomRunStatusDto>): BotProfile? {
+        val workers = runs.filter { it.isActive && it.roomId == roomId }.map { it.agent.id }.distinct()
+        if (workers.isEmpty()) return botFor(roomId, null)
+        return byId[workers.singleOrNull()]?.takeIf { bot -> bot.rooms.any { it.id == roomId } }
+    }
+
     // Never use the first member of a multi-agent room as the owner of a message.
     fun botFor(roomId: String, messageId: String?): BotProfile? {
         if (messageId != null) {

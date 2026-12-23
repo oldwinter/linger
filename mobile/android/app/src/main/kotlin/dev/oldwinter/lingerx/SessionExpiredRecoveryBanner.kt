@@ -86,14 +86,14 @@ internal fun RenderVoiceDestination(
             ?: state.libraryScope.actorAvatars[agentId],
         preparedSession = state.activeVoiceSession,
         mediaController = viewModel.voiceController,
-        onMinimize = { viewModel.minimizeVoice() },
-        onSwitchToKeyboard = { viewModel.openRoom(roomId) },
-        onEndCall = { viewModel.endVoice() },
-        onRetry = { viewModel.openVoice(roomId) },
+        onMinimize = { viewModel.minimizeVoice(state) },
+        onSwitchToKeyboard = { viewModel.minimizeVoice(state) },
+        onEndCall = { viewModel.endVoice(state) },
+        onRetry = { viewModel.retryVoice(state) },
         voicePackState = voicePackState,
         voicePackActions = viewModel.voicePack.toActions(
             pendingRoomId = roomId,
-            onReady = { viewModel.openVoice(roomId) },
+            onReady = { viewModel.retryVoice(state) },
         ),
     )
 }

@@ -167,7 +167,7 @@ private fun BotChats(
     }
     if (creating) CreateRoomSheet({ creating = false }) { name, description ->
         creating = false
-        vm.createRoom(name, description, bot, state)
+        vm.createRoom(name, description, bot, state, onOpened = leaveChatOverlay)
     }
 }
 

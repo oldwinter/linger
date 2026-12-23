@@ -259,4 +259,14 @@ class MarkdownParserTest {
         val blocks = MarkdownParser.parse("A | B | C\n--- | ---\n1 | 2")
         assertEquals(true, blocks.all { it is MdBlock.Paragraph })
     }
+
+    @Test fun trailingEmptyTableCellsDoNotEndTheTableOrAddExtraColumns() {
+        val table = MarkdownParser.parse("A | B\n--- | ---\n1 | \n2 |\n| 3 | 4 | \n5 | value\\|").single() as MdBlock.Table
+        assertEquals(5, table.rows.size)
+        assertTrue(table.rows.all { it.size == 2 })
+        assertEquals("", table.rows[1].last().joinToString("") { it.text })
+        assertEquals("", table.rows[2].last().joinToString("") { it.text })
+        assertEquals("4", table.rows[3].last().single().text)
+        assertEquals("value|", table.rows.last().last().single().text)
+    }
 }

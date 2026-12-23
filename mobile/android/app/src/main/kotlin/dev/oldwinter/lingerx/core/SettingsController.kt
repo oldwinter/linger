@@ -67,9 +67,11 @@ class SettingsController(
             type = "host.connect",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = {
-                onHostSwitched()
-                showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
+            onOk = onHostSwitched,
+            afterRefresh = { ok ->
+                if (ok && currentState().core.activeHost?.id == host.id) {
+                    showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
+                }
             },
         )
     }
@@ -92,12 +94,12 @@ class SettingsController(
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = {
-                onHostUnpaired(host.id)
-                showMessage(strings(R.string.settings_toast_unpaired), false)
-            },
+            onOk = { onHostUnpaired(host.id) },
             afterRefresh = { ok ->
-                if (ok && wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
+                if (ok) {
+                    if (wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
+                    showMessage(strings(R.string.settings_toast_unpaired), false)
+                }
             },
         )
     }

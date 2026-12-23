@@ -227,4 +227,10 @@ class TownAdaptiveTest {
         assertEquals(RootTab.LIBRARY, resolveNavigationRailTab(AppRoute.Search(RootTab.LIBRARY, "foo"), RootTab.ROOMS))
         assertEquals(RootTab.ROOMS, resolveNavigationRailTab(AppRoute.DocumentReader("d1", "", AppRoute.RoomInspector("r1")), RootTab.LIBRARY))
     }
+
+    @Test fun helpersKeepMoreSelectedOnTheRail() {
+        for (route in listOf(AppRoute.Helpers, AppRoute.HelperDetail("helper"), AppRoute.ArchivedHelpers)) {
+            assertEquals(RootTab.MORE, resolveNavigationRailTab(route, RootTab.ROOMS))
+        }
+    }
 }
