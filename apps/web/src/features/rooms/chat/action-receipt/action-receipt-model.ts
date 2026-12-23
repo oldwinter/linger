@@ -1,5 +1,11 @@
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import type { Translate } from "@/i18n/language";
+import {
+  distinctSamples,
+  hasEstimatedBytes,
+  offDevice,
+  stoppedBeforeSend,
+} from "@/features/system-monitor/network-activity-scope";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
@@ -10,18 +16,18 @@ import type {
 
 import { actionReceiptMessages } from "./action-receipt.messages";
 import type { ActionReceiptVisibility } from "./action-receipt-preference";
-import type {
-  ActionReceiptExternalAppAction,
-  ActionReceiptReadItem,
-  ActionReceiptReadKind,
-  ActionReceiptUntouchedKind,
-  ActionReceiptWriteItem,
-  ActionReceiptWriteKind,
-  MessageActionReceipt,
+import {
+  MAX_OUTBOUND_TARGETS,
+  type ActionReceiptExternalAppAction,
+  type ActionReceiptReadItem,
+  type ActionReceiptReadKind,
+  type ActionReceiptUntouchedKind,
+  type ActionReceiptWriteItem,
+  type ActionReceiptWriteKind,
+  type MessageActionReceipt,
 } from "./action-receipt-store";
 
 const MAX_SAMPLES_PER_BUCKET = 3;
-const MAX_OUTBOUND_TARGETS = 4;
 const CARD_WINDOW_LEAD_MS = 2_000;
 const CARD_WINDOW_TRAIL_MS = 5_000;
 const FALLBACK_MESSAGE_TRAIL_MS = 15_000;
@@ -101,10 +107,6 @@ interface ActivityRecord {
     TeamHubRuntimePresentationEventRecord["event"],
     { type: "activity.finished" }
   >["outcome"];
-}
-
-function isOffDeviceBoundary(boundary: ActivityEvent["boundary"]): boolean {
-  return boundary === "internet" || boundary === "lan" || boundary === "proxy";
 }
 
 function normalizeSampleLabel(value: string | undefined): string {
@@ -428,17 +430,30 @@ export function deriveRoomActionReceipts(
     let inboundSum = 0;
     let outboundEstimated = false;
     let matchedTurnNetwork = false;
+    let observedLocal = false;
+    let unknownDestination = false;
+    let proxy: MessageActionReceipt["proxy"];
     const outboundTargets: string[] = [];
+    const selection = { room: roomId, turn: runStatus.run_id };
 
-    for (const event of networkEvents) {
-      if (event.room !== roomId || event.turn !== runStatus.run_id) continue;
-      if (!isOffDeviceBoundary(event.boundary)) continue;
+    for (const event of distinctSamples(networkEvents, selection)) {
+      if (!offDevice(event)) {
+        if (stoppedBeforeSend(event) || event.boundary === "local") {
+          observedLocal = true;
+        } else if (event.boundary === "proxy") {
+          proxy = {
+            sent: (proxy?.sent ?? 0) + Math.max(0, event.sent),
+            estimated: Boolean(proxy?.estimated || hasEstimatedBytes(event)),
+          };
+        } else {
+          unknownDestination = true;
+        }
+        continue;
+      }
       matchedTurnNetwork = true;
       outboundSum += Math.max(0, event.sent);
       inboundSum += Math.max(0, event.received);
-      if (event.estimated && (event.sent > 0 || event.received > 0)) {
-        outboundEstimated = true;
-      }
+      outboundEstimated ||= hasEstimatedBytes(event);
       const host = event.target?.trim();
       if (
         host &&
@@ -450,10 +465,13 @@ export function deriveRoomActionReceipts(
       }
     }
 
-    const outboundBytes =
-      networkObserved || matchedTurnNetwork ? outboundSum : null;
-    const inboundBytes =
-      networkObserved || matchedTurnNetwork ? inboundSum : null;
+    // An active monitor with no samples for this turn cannot establish zero.
+    const measured =
+      (matchedTurnNetwork || (networkObserved && observedLocal)) &&
+      !unknownDestination &&
+      !proxy;
+    const outboundBytes = outboundSum > 0 || measured ? outboundSum : null;
+    const inboundBytes = matchedTurnNetwork || measured ? inboundSum : null;
 
     // Suppress receipt on trivial conversational turns with no multi-step tool
     // work or external boundary crossing.
@@ -461,7 +479,7 @@ export function deriveRoomActionReceipts(
       totalSteps >= 2 ||
       externalAppBuckets.size > 0 ||
       hasCrossBoundaryOrSideEffect ||
-      (totalSteps >= 1 && outboundBytes !== null && outboundBytes > 0);
+      (totalSteps >= 1 && (outboundSum > 0 || (proxy?.sent ?? 0) > 0));
     if (!shouldDisplay) continue;
 
     const readItems: ActionReceiptReadItem[] = [];
@@ -511,6 +529,8 @@ export function deriveRoomActionReceipts(
       outboundBytes,
       outboundEstimated,
       outboundTargets,
+      proxy,
+      unknownDestination,
       readItems,
       roomId,
       runId: runStatus.run_id,

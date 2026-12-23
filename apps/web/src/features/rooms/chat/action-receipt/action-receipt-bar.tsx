@@ -17,7 +17,10 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { actionReceiptMessages as m } from "./action-receipt.messages";
+import {
+  actionReceiptMessages as m,
+  receiptNetworkMessages as network,
+} from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
   formatActionReceiptVisibilityLabel,
@@ -149,6 +152,7 @@ function formatUntouchedItem(
 
 interface ActionReceiptDetailsCardProps {
   readonly detailsId: string;
+  readonly uncertain: boolean;
   readonly inRouter: boolean;
   readonly isZeroOutbound: boolean;
   readonly networkPath: string | undefined;
@@ -167,6 +171,7 @@ interface ActionReceiptDetailsCardProps {
 
 function ActionReceiptDetailsCard({
   detailsId,
+  uncertain,
   inRouter,
   isZeroOutbound,
   networkPath,
@@ -203,7 +208,9 @@ function ActionReceiptDetailsCard({
         <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
-            {wroteParts.length > 0 ? wroteParts.join(sep) : t(m.wroteNone)}
+            {wroteParts.length > 0
+              ? wroteParts.join(sep)
+              : t(isZeroOutbound ? m.wroteNone : m.summaryWroteNone)}
           </div>
           {wroteSamples.length > 0 ? (
             <p className="mt-0.5 truncate text-[11px] text-app-muted">
@@ -219,12 +226,16 @@ function ActionReceiptDetailsCard({
             : t(m.untouchedNone)}
         </dd>
 
-        <dt className="font-medium text-app-muted">{t(m.labelOutbound)}</dt>
+        <dt className="font-medium text-app-muted">
+          {t(uncertain ? network.label : m.labelOutbound)}
+        </dt>
         <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
           {receipt.outboundBytes === null ? (
-            <span className="text-app-muted">
-              {t(m.summaryOutboundUnavailable)}
-            </span>
+            uncertain ? null : (
+              <span className="text-app-muted">
+                {t(m.summaryOutboundUnavailable)}
+              </span>
+            )
           ) : isZeroOutbound ? (
             <span className="font-medium text-app-success">
               {t(m.outboundZeroLocal)}
@@ -247,6 +258,29 @@ function ActionReceiptDetailsCard({
               ) : null}
             </div>
           )}
+          {receipt.unknownDestination ? (
+            <p className="text-app-muted">
+              {t(
+                receipt.outboundBytes || receipt.proxy
+                  ? network.otherUnknown
+                  : network.unknown,
+              )}
+            </p>
+          ) : null}
+          {receipt.proxy ? (
+            <p className="text-app-muted">
+              {receipt.proxy.sent === 0
+                ? t(network.proxyOnly)
+                : t(
+                    receipt.proxy.estimated
+                      ? network.proxyEstimate
+                      : network.proxyDetails,
+                    {
+                      sent: formatReceiptBytes(receipt.proxy.sent),
+                    },
+                  )}
+            </p>
+          ) : null}
         </dd>
       </dl>
 
@@ -363,15 +397,16 @@ export function ActionReceiptBarView({
       : null;
 
   const isZeroOutbound = receipt.outboundBytes === 0;
+  const uncertain = Boolean(receipt.proxy || receipt.unknownDestination);
   const hasOffDeviceEgress = hasActionReceiptOffDeviceEgress(receipt);
   const outboundSummary =
     receipt.outboundBytes !== null
-      ? t(m.summaryOutbound, {
+      ? t(uncertain ? network.confirmed : m.summaryOutbound, {
           traffic: `${formatReceiptBytes(receipt.outboundBytes)}${
             receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""
           }`,
         })
-      : t(m.summaryOutboundUnavailable);
+      : t(uncertain ? network.proxySummary : m.summaryOutboundUnavailable);
 
   // Keep the 1-line collapsed bar concise (read + wrote + outbound) so desktop
   // and 375px mobile views stay scannable; full untouched scope sits inside the
@@ -430,12 +465,15 @@ export function ActionReceiptBarView({
     <section
       aria-label={t(m.receiptRegionAria)}
       className="mt-1.5 flex max-w-full flex-col items-start"
-      data-egress-tone={hasOffDeviceEgress ? "off-device" : "local"}
+      data-egress-tone={
+        hasOffDeviceEgress ? "off-device" : isZeroOutbound ? "local" : "unknown"
+      }
       data-testid="agent-action-receipt"
     >
       <div className="group/receipt inline-flex max-w-full items-center gap-1">
         <button
           aria-controls={detailsId}
+          aria-describedby={`${detailsId}-network`}
           aria-expanded={expanded}
           aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
           className={cn(
@@ -474,6 +512,7 @@ export function ActionReceiptBarView({
                 ? "font-medium text-app-warning"
                 : "text-app-muted",
             )}
+            id={`${detailsId}-network`}
           >
             {outboundSummary}
           </span>
@@ -506,6 +545,7 @@ export function ActionReceiptBarView({
 
       {expanded ? (
         <ActionReceiptDetailsCard
+          uncertain={uncertain}
           detailsId={detailsId}
           inRouter={inRouter}
           isZeroOutbound={isZeroOutbound}
