@@ -50,7 +50,7 @@ struct BotProfileView: View {
                         }.padding(.horizontal, 16).padding(.bottom, 24)
                     }.refreshable {
                         if let helper = bot.helper {
-                            await store.helpersController.loadDetail(helperId: helper.id, refresh: true)
+                            await store.helpersController.loadDetail(helperId: helper.id, refresh: store.core.isConnected && store.effectiveOnline)
                         } else { await store.refreshHub() }
                     }
                 }

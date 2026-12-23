@@ -993,16 +993,26 @@ public final class LingerAppStore {
         }
     }
 
-    public func refreshAllScopes(scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"]) async {
+    public func refreshAllScopes(
+        scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"],
+        willLoadHelpers: Bool = false
+    ) async {
         guard !connectingHost else { return }
         let generation = hubGeneration
         let resp = await bridge.snapshot(scopes: scopes)
         guard generation == hubGeneration else { return }
+        var reloadHelpers = false
         if resp.ok && resp.unchanged != true && resp.rev >= lastSnapshotRev {
             lastSnapshotRev = resp.rev
             if let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") {
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
+                let connectionChanged = core.isConnected != decodedCore.isConnected || core.online != decodedCore.online
+                if connectionChanged || decodedCore.biometricLocked {
+                    // A core-only snapshot can arrive before the native dirty notification.
+                    reloadHelpers = connectionChanged && !willLoadHelpers && (helpersController.loaded || helpersController.loading)
+                    helpersController.invalidateReads()
+                }
                 core = decodedCore
 
                 if let prefTheme = AppThemePreference(rawValue: decodedCore.prefs.theme),
@@ -1092,6 +1102,9 @@ public final class LingerAppStore {
                     settingsScope.companionDevices = existingDevices
                 }
             }
+        }
+        if reloadHelpers, generation == hubLoadGeneration {
+            await helpersController.loadHelpers()
         }
         diagnostics = await bridge.diagnostics()
     }
@@ -1657,12 +1670,15 @@ public final class LingerAppStore {
     }
 
     public func reconnectActiveHost() async {
+        guard !connectingHost, !isRefreshing, !core.biometricLocked, !lockController.isLocked else { return }
+        let generation = hubGeneration
         isRefreshing = true
         bannerError = nil
         defer { isRefreshing = false }
 
         if simulatedOfflineOverride {
             simulatedOfflineOverride = false
+            await helpersController.loadHelpers()
             showToast(TownL10n.string("more_refreshed_toast", language: languagePreference))
             return
         }
@@ -1672,6 +1688,8 @@ public final class LingerAppStore {
                 type: "host.connect",
                 payload: .object(["host_id": .string(hostId)])
             )
+            guard generation == hubGeneration, activeHostProfile?.id == hostId,
+                  !core.biometricLocked, !lockController.isLocked else { return }
             if !resp.ok {
                 bannerError = CoreErrorSanitizer.friendlyPairingMessage(
                     code: resp.code,
@@ -1682,7 +1700,11 @@ public final class LingerAppStore {
         } else {
             _ = await bridge.dispatch(type: "host.refresh")
         }
-        await refreshAllScopes()
+        guard generation == hubGeneration else { return }
+        await refreshAllScopes(willLoadHelpers: true)
+        guard generation == hubLoadGeneration else { return }
+        // host.connect already refreshed the native snapshot. Read its local projection only.
+        await helpersController.loadHelpers()
     }
 
     public func refreshCompanionDevices() async {
@@ -1847,6 +1869,7 @@ public final class LingerAppStore {
     }
 
     public func triggerLockNow() async {
+        helpersController.invalidateReads()
         lockController.lockNow()
         core.prefs.biometricLock = true
         core.biometricLocked = true
@@ -1862,6 +1885,7 @@ public final class LingerAppStore {
 
     public func handleScenePhase(_ phase: ScenePhase) async {
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
+        if lockController.isLocked { helpersController.invalidateReads() }
         switch phase {
         case .background:
             if lockController.isLocked {
@@ -2105,14 +2129,23 @@ public final class LingerAppStore {
                 if Task.isCancelled { break }
                 switch envelope.type {
                 case "snapshot.changed":
-                    let dirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
-                    await self.refreshAllScopes()
+                    let generation = self.hubGeneration
+                    let legacyDirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                    let helpersDirty = envelope.dirty?.contains("helpers") == true || legacyDirty.contains("helpers")
+                    await self.refreshAllScopes(willLoadHelpers: helpersDirty)
+                    guard generation == self.hubGeneration else { continue }
+                    // Native OnNotify invalidates many scopes together. helpers.detail can
+                    // fetch messages and notify again, so only reread the local list here.
+                    if helpersDirty {
+                        await self.helpersController.loadHelpers()
+                    }
+                    guard generation == self.hubGeneration else { continue }
                     if let activeRoom = self.activeOpenRoomId {
                         await self.refreshRoomDetail(roomId: activeRoom)
                     }
-                    await self.handleWave5DirtyScopes(dirty)
-                    await self.handleWave6DirtyScopes(dirty)
-                    await self.handleWave7DirtyScopes(dirty)
+                    await self.handleWave5DirtyScopes(legacyDirty)
+                    await self.handleWave6DirtyScopes(legacyDirty.filter { $0 != "helpers" })
+                    await self.handleWave7DirtyScopes(legacyDirty)
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
                 case "route.changed":

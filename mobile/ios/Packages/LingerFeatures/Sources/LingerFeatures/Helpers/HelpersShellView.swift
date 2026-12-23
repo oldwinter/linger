@@ -77,12 +77,12 @@ public struct HelperFacesStrip: View {
 
 extension HelperDTO {
     /// A cached helper summary has no owner. Require a matching, visible source card.
-    func visibleDecisions(in pending: [PendingDecisionDTO]) -> [HelperPendingDecisionDTO] {
-        pendingDecisions.filter { summary in
-            let room = summary.roomId.isEmpty ? roomId : summary.roomId
-            return !summary.decisionId.isEmpty && pending.contains {
-                $0.roomId == room && $0.card.decisionId == summary.decisionId &&
-                    (summary.messageId.isEmpty || $0.messageId == summary.messageId)
+    func visibleDecisions(in pending: [PendingDecisionDTO]) -> [PendingDecisionDTO] {
+        pending.filter { source in
+            !source.card.decisionId.isEmpty && pendingDecisions.contains { summary in
+                let room = summary.roomId.isEmpty ? roomId : summary.roomId
+                return source.roomId == room && source.card.decisionId == summary.decisionId &&
+                    (summary.messageId.isEmpty || source.messageId == summary.messageId)
             }
         }
     }

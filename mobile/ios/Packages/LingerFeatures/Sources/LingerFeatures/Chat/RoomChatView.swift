@@ -834,7 +834,7 @@ public struct RoomChatView: View {
                                                 Task { await store.openRoom(targetRoomId, focusMessageId: targetMessageId) }
                                             }
                                         }
-                                    } else if let card = msg.card, let answerReceipt = card.answerReceipt(viewerId: currentActorId) {
+                                    } else if let card = msg.card, let answerReceipt = card.answerReceipt(viewerId: store.effectiveActorIdForDecisions) {
                                         AnswerReceiptBubbleView(
                                             messageId: msg.id,
                                             receipt: answerReceipt,
@@ -1241,7 +1241,7 @@ public struct RoomChatView: View {
                 DecisionCardView(
                     roomId: roomId,
                     card: card,
-                    currentActorId: currentActorId,
+                    currentActorId: store.effectiveActorIdForDecisions,
                     requesterBotName: hub.bot(for: card.requester, in: roomId)?.name,
                     online: store.effectiveOnline,
                     defaultExpanded: false,

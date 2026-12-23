@@ -256,11 +256,15 @@ extension LingerAppStore {
         return (true, nil)
     }
 
+    var decisionTenantId: String? {
+        core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive).tenantId
+    }
+
     public var effectiveActorIdForDecisions: String {
         guard simulatedActiveHostOverride == nil else { return "" }
         if core.demoMode { return core.currentActorId() }
         // Never take the first actor from a different tenant while the core reconnects.
-        guard let tenant = core.tenantId ?? core.activeHost?.tenantId, !tenant.isEmpty else { return "" }
+        guard let tenant = decisionTenantId else { return "" }
         return core.identity?.actors.first { $0.tenantId == tenant }?.id ?? ""
     }
 

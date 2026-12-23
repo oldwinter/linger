@@ -24,7 +24,7 @@ extension LingerAppStore {
             return BotHub(tenant: target.tenantId, roomScope: RoomsScopeDTO(), live: LiveScopeDTO(),
                           helpers: [], agents: [])
         }
-        return BotHub(tenant: core.tenantId ?? activeHostProfile?.tenantId,
+        return BotHub(tenant: decisionTenantId,
                       roomScope: roomsScope, live: liveScope, helpers: helpersController.helpers,
                       agents: libraryScope.agents, viewerID: effectiveActorIdForDecisions)
     }
@@ -85,7 +85,7 @@ extension LingerAppStore {
 
     func refreshHub() async {
         let generation = hubGeneration
-        await refreshAllScopes()
+        await refreshAllScopes(willLoadHelpers: true)
         guard generation == hubGeneration else { return }
         await helpersController.loadHelpers(refresh: core.isConnected && effectiveOnline)
     }

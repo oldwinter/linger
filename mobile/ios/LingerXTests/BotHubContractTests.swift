@@ -2,6 +2,8 @@ import LingerCoreBridge
 import LingerDesignSystem
 import LingerDomain
 @testable import LingerFeatures
+import Network
+import os
 import SQLite3
 import SwiftUI
 import XCTest
@@ -15,6 +17,10 @@ private actor HubBridge: CoreBridgeClient {
     private(set) var pages = [Bool]()
     private(set) var helperHosts = [String]()
     private(set) var refreshFlags = [Bool]()
+    private(set) var detailFlags = [Bool]()
+    private var helperName = "Atlas"
+    private var detailTenant: String?
+    private let events = AsyncStream<EventEnvelopeDTO>.makeStream()
     private let stalled: Bool
     private let historyError: Bool
 
@@ -40,16 +46,25 @@ private actor HubBridge: CoreBridgeClient {
     }
 
     func start(config: StartConfigDTO) async throws { try await base.start(config: config) }
-    func eventStream() async -> AsyncStream<EventEnvelopeDTO> { AsyncStream { $0.finish() } }
+    func eventStream() async -> AsyncStream<EventEnvelopeDTO> { events.stream }
+    func emit(_ event: EventEnvelopeDTO) { events.continuation.yield(event) }
+    func finish() { events.continuation.finish() }
+    func rename(_ name: String) { helperName = name }
+    func setDetailTenant(_ tenant: String?) { detailTenant = tenant }
     func stop() async -> Int32 { await base.stop() }
     func diagnostics() async -> CoreBridgeDiagnostics { await base.diagnostics() }
 
     func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
         let host = await base.activeHostId ?? ""
         let tenant = await base.hosts.first { $0.id == host }?.tenantId ?? ""
+        let name = helperName
+        let offline = !(await base.online)
+        // Suspending a completion must not move the mock host back after a subsequent switch.
+        let connected = type == "host.connect" ? await base.dispatch(type: type, payload: payload, id: id) : nil
         if blocked.remove(type) != nil {
             await withCheckedContinuation { waiting[type] = $0 }
         }
+        if let connected { return connected }
         switch type {
         case "helpers.list":
             helperHosts.append(host)
@@ -57,9 +72,17 @@ private actor HubBridge: CoreBridgeClient {
                 return ActionResponseDTO(ok: false, code: "INVALID_PAYLOAD")
             }
             refreshFlags.append(refresh)
-            let list = HelpersScopeDTO(helpers: [HelperDTO(id: host, tenantId: tenant, agentId: "agent", name: "Atlas")],
-                                       hostId: host, tenantId: tenant)
+            let list = HelpersScopeDTO(helpers: [HelperDTO(id: host, tenantId: tenant, agentId: "agent", name: name)],
+                                       offline: offline, hostId: host, tenantId: tenant)
             return ActionResponseDTO(ok: true, data: try? .from(list))
+        case "helpers.detail":
+            guard let refresh = payload?.objectValue?["refresh"]?.boolValue,
+                  let id = payload?.objectValue?["helper_id"]?.stringValue else {
+                return ActionResponseDTO(ok: false, code: "INVALID_PAYLOAD")
+            }
+            detailFlags.append(refresh)
+            let helper = HelperDTO(id: id, tenantId: detailTenant ?? tenant, agentId: "agent", name: name)
+            return ActionResponseDTO(ok: true, data: try? .from(HelperDetailDTO(helper: helper, offline: offline)))
         case "rooms.sendMessage" where !(await base.online):
             return ActionResponseDTO(ok: true, data: .object(["message": .object(["id": .string("")])]))
         case "rooms.loadMessages":
@@ -97,6 +120,7 @@ final class BotHubContractTests: XCTestCase {
             lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
         )
         await store.ensureStarted(systemDark: false)
+        addTeardownBlock { await bridge.finish() }
         XCTAssertFalse(store.core.demoMode)
         return store
     }
@@ -105,35 +129,8 @@ final class BotHubContractTests: XCTestCase {
     func testNativeOfflineCacheHasHelpersButNoVerifiedDecisionViewer() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let cache = root.appendingPathComponent("cache")
-        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let prefs = """
-        {"linger.hosts.v1":[{"id":"offline","mode":"direct","name":"Offline Lab","tenant_id":"lab",
-          "account_id":"synthetic","primary_url":"http://127.0.0.1:0","allow_plain_http":true}],
-         "linger.preferences.v1":{"active_host_id":"offline"}}
-        """
-        try Data(prefs.utf8).write(to: root.appendingPathComponent("preferences.json"))
-        let secrets = InMemorySecretStore()
-        try secrets.set(key: "host:offline:credential", value: Data(UUID().uuidString.utf8))
-        let runtime = CoreBridgeRuntime(hostRouter: HostBridgeRouter(secretStore: secrets, cacheDir: cache.path))
-        let config = StartConfigDTO(dataDir: root.path, cacheDir: cache.path, appVersion: "test", versionCode: 1,
-                                    platform: "ios", deviceName: "Simulator", locale: "en", isDark: false,
-                                    autoConnect: false, startDiscovery: false, useHostPrefs: false, demoMode: false)
-        let connect = JSONValue.object(["host_id": .string("offline")])
-        try await runtime.start(config: config)
-        _ = await runtime.dispatch(type: "host.connect", payload: connect)
-        _ = await runtime.stop()
-        try seedOfflineCache(at: cache.appendingPathComponent("offline.sqlite"))
-        try await runtime.start(config: config)
-        _ = await runtime.dispatch(type: "lifecycle.setOnline", payload: .object(["online": .bool(false)]))
-        let result = await runtime.dispatch(type: "host.connect", payload: connect)
-        XCTAssertFalse(result.ok)
-        let store = LingerAppStore(
-            bridge: runtime, launchConfig: LaunchConfiguration(demoMode: false),
-            modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
-            lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
-        )
-        await store.refreshAllScopes()
+        let (runtime, store) = try await offlineStore(at: root, port: 0)
         XCTAssertFalse(store.core.demoMode)
         guard !store.core.online else { return XCTFail("Synthetic cache must remain offline") }
         XCTAssertEqual(store.core.phase, "reconnecting")
@@ -166,6 +163,39 @@ final class BotHubContractTests: XCTestCase {
         XCTAssertEqual(sqlite3_column_int(statement, 0), 1)
     }
 
+    private func offlineStore(at root: URL, port: UInt16) async throws -> (CoreBridgeRuntime, LingerAppStore) {
+        let cache = root.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let prefs = """
+        {"linger.hosts.v1":[{"id":"offline","mode":"direct","name":"Offline Lab","tenant_id":"lab",
+          "account_id":"synthetic","primary_url":"http://127.0.0.1:\(port)","allow_plain_http":true}],
+         "linger.preferences.v1":{"active_host_id":"offline"}}
+        """
+        try Data(prefs.utf8).write(to: root.appendingPathComponent("preferences.json"))
+        let secrets = InMemorySecretStore()
+        try secrets.set(key: "host:offline:credential", value: Data(UUID().uuidString.utf8))
+        let runtime = CoreBridgeRuntime(hostRouter: HostBridgeRouter(secretStore: secrets, cacheDir: cache.path))
+        let config = StartConfigDTO(dataDir: root.path, cacheDir: cache.path, appVersion: "test", versionCode: 1,
+                                    platform: "ios", deviceName: "Simulator", locale: "en", isDark: false,
+                                    autoConnect: false, startDiscovery: false, useHostPrefs: false, demoMode: false)
+        let connect = JSONValue.object(["host_id": .string("offline")])
+        try await runtime.start(config: config)
+        _ = await runtime.dispatch(type: "host.connect", payload: connect)
+        _ = await runtime.stop()
+        try seedOfflineCache(at: cache.appendingPathComponent("offline.sqlite"))
+        try await runtime.start(config: config)
+        _ = await runtime.dispatch(type: "lifecycle.setOnline", payload: .object(["online": .bool(false)]))
+        let result = await runtime.dispatch(type: "host.connect", payload: connect)
+        XCTAssertFalse(result.ok)
+        let store = LingerAppStore(
+            bridge: runtime, launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
+        )
+        await store.refreshAllScopes()
+        return (runtime, store)
+    }
+
     private func seedOfflineCache(at url: URL) throws {
         var db: OpaquePointer?
         let result = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil)
@@ -185,6 +215,81 @@ final class BotHubContractTests: XCTestCase {
           "decision_owner":{"kind":"human","id":"other"}}}','2026-01-01');
         """
         XCTAssertEqual(sqlite3_exec(db, seed, nil, nil, nil), SQLITE_OK)
+    }
+
+    /// Bind only to loopback. Let the real Go client recover from HTTP 503 and project its own helpers.
+    func testNativeReconnectReplacesCachedHelpersAndPublishesTopLevelDirty() async throws {
+        let online = OSAllocatedUnfairLock(initialState: false)
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: parameters)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .main)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let path = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ").dropFirst().first?
+                    .split(separator: "?").first
+                let available = online.withLock { $0 }
+                if available && path == "/v0/events" {
+                    // Keep the real SSE client connected until the bridge closes its stream.
+                    let stream = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n: ready\n\n"
+                    connection.send(content: Data(stream.utf8), completion: .contentProcessed { error in
+                        guard error == nil else { connection.cancel(); return }
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                            connection.cancel()
+                        }
+                    })
+                    return
+                }
+                let status = available ? "200 OK" : "503 Unavailable"
+                let body: String
+                switch path {
+                case "/v0/me":
+                    body = #"{"account":{"id":"synthetic"},"actors":[{"id":"viewer","tenant_id":"lab","kind":"human"}]}"#
+                case "/v0/tenants":
+                    body = #"{"items":[{"id":"lab"}]}"#
+                case "/v0/tenants/lab/agents":
+                    body = #"{"items":[{"actor":{"id":"agent","tenant_id":"lab","kind":"agent","display_name":"Beacon"}}]}"#
+                default:
+                    body = #"{"items":[]}"#
+                }
+                let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .main)
+        defer { listener.cancel() }
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let port = try XCTUnwrap(listener.port.flatMap { $0 == .any ? nil : $0 })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, store) = try await offlineStore(at: root, port: port.rawValue)
+        await store.helpersController.loadHelpers()
+        XCTAssertEqual(store.helpersController.helpers.map(\.name), ["Atlas"])
+        XCTAssertTrue(store.helpersController.offline)
+        let events = await runtime.eventStream()
+        let dirty = OSAllocatedUnfairLock<EventEnvelopeDTO?>(initialState: nil)
+        let watcher = Task {
+            for await event in events where event.type == "snapshot.changed" && event.dirty?.contains("helpers") == true {
+                dirty.withLock { $0 = event }
+                break
+            }
+        }
+        defer { watcher.cancel() }
+        online.withLock { $0 = true }
+        _ = await runtime.dispatch(type: "lifecycle.setOnline", payload: .object(["online": .bool(true)]))
+        await store.reconnectActiveHost()
+        for _ in 0..<200 where dirty.withLock({ $0 == nil }) { try await Task.sleep(for: .milliseconds(10)) }
+        let local = await runtime.dispatch(type: "helpers.list", payload: .object(["refresh": .bool(false)]))
+        _ = await runtime.stop()
+        let snapshot = try XCTUnwrap(local.data).decode(HelpersScopeDTO.self)
+        XCTAssertEqual(snapshot.helpers.map(\.name), ["Beacon"])
+        XCTAssertFalse(snapshot.offline)
+        XCTAssertTrue(store.core.isConnected && store.effectiveOnline, "phase=\(store.core.phase), online=\(store.core.online)")
+        XCTAssertEqual(store.helpersController.scopeKey?.accountId, "synthetic")
+        XCTAssertEqual(store.helpersController.helpers.map(\.name), ["Beacon"])
+        XCTAssertFalse(store.helpersController.offline)
+        let event = try XCTUnwrap(dirty.withLock { $0 })
+        XCTAssertNil(event.data)
     }
 
     func testOriginalMessageLoadsOnPageTwoAndStalledCursorStops() async {
@@ -220,6 +325,149 @@ final class BotHubContractTests: XCTestCase {
             XCTAssertEqual(online, [false, true])
             XCTAssertFalse(store.helpersController.offline)
         }
+    }
+
+    func testDirtyEventsReloadTheLocalProjectionWithoutPullToRefresh() async throws {
+        let bridge = HubBridge()
+        await bridge.base.setConnectionState(phase: "reconnecting", online: false)
+        let store = await start(bridge)
+        let ctrl = store.helpersController
+        await ctrl.loadHelpers()
+        XCTAssertTrue(ctrl.offline)
+        await bridge.base.setConnectionState(phase: "connected", online: true)
+        let envelope = try JSONDecoder().decode(EventEnvelopeDTO.self,
+            from: Data(#"{"v":1,"type":"snapshot.changed","rev":2,"dirty":["core","helpers"]}"#.utf8))
+        let legacy = EventEnvelopeDTO(type: "snapshot.changed", data: .object(["dirty": .array([.string("helpers")])]))
+        let update = EventEnvelopeDTO(type: "snapshot.changed", dirty: ["helpers"])
+        for (name, event) in [("Beacon", envelope), ("Orion", update), ("Delta", legacy)] {
+            await bridge.rename(name)
+            await bridge.emit(event)
+            for _ in 0..<100 where ctrl.helpers.first?.name != name { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(ctrl.helpers.map(\.name), [name])
+            XCTAssertFalse(ctrl.offline)
+        }
+        let flags = await bridge.refreshFlags
+        XCTAssertEqual(flags, [false, false, false, false])
+    }
+
+    func testOldCacheReadCannotUndoANewerReconnectOrHostSwitch() async throws {
+        let bridge = HubBridge()
+        await bridge.base.setConnectionState(phase: "reconnecting", online: false)
+        let store = await start(bridge)
+        let ctrl = store.helpersController
+        await ctrl.loadHelpers()
+        await bridge.hold("helpers.list")
+        let old = Task { await ctrl.loadHelpers() }
+        try await bridge.waitForDispatch("helpers.list")
+        await bridge.rename("Beacon")
+        await store.reconnectActiveHost()
+        XCTAssertEqual(ctrl.helpers.map(\.name), ["Beacon"])
+        await bridge.resume("helpers.list")
+        await old.value
+        XCTAssertEqual(ctrl.helpers.map(\.name), ["Beacon"])
+        XCTAssertFalse(ctrl.offline)
+
+        let other = try XCTUnwrap(store.savedHosts.first { $0.id != store.activeHostProfile?.id })
+        await bridge.base.setActionError("host.connect", code: "UNAVAILABLE", message: "Previous host unavailable")
+        await bridge.hold("host.connect")
+        let late = Task { await store.reconnectActiveHost() }
+        try await bridge.waitForDispatch("host.connect")
+        await store.switchHost(other)
+        await ctrl.loadHelpers()
+        await bridge.resume("host.connect")
+        await late.value
+        XCTAssertNil(store.bannerError)
+        XCTAssertEqual(ctrl.helpers.map(\.id), [other.id])
+        XCTAssertEqual(ctrl.scopeKey?.accountId, other.accountId)
+    }
+
+    func testHelperDetailRejectsOfflineRefreshLockedAndForeignResponses() async throws {
+        let bridge = HubBridge()
+        await bridge.base.setConnectionState(phase: "reconnecting", online: false)
+        let store = await start(bridge)
+        let ctrl = store.helpersController
+        await ctrl.loadHelpers()
+        let id = try XCTUnwrap(ctrl.helpers.first?.id)
+        await ctrl.loadDetail(helperId: id, refresh: true)
+        await ctrl.loadDetail(helperId: id)
+        let offlineCalls = await bridge.detailFlags
+        XCTAssertEqual(offlineCalls, [])
+        await bridge.base.setConnectionState(phase: "connected", online: true)
+        await store.refreshAllScopes()
+        await bridge.rename("Unverified")
+        await bridge.setDetailTenant("foreign")
+        await ctrl.loadDetail(helperId: id)
+        XCTAssertNil(ctrl.activeDetail)
+        XCTAssertEqual(ctrl.helpers.first?.name, "Atlas")
+        await bridge.setDetailTenant(nil)
+        await bridge.hold("helpers.detail")
+        let late = Task { await ctrl.loadDetail(helperId: id) }
+        try await bridge.waitForDispatch("helpers.detail")
+        store.core.biometricLocked = true
+        await bridge.resume("helpers.detail")
+        await late.value
+        await ctrl.loadDetail(helperId: id)
+        XCTAssertNil(ctrl.activeDetail)
+        XCTAssertFalse(ctrl.detailLoading)
+        XCTAssertEqual(ctrl.helpers.first?.name, "Atlas")
+        store.core.biometricLocked = false
+        await bridge.rename("Verified")
+        await ctrl.loadDetail(helperId: id, refresh: true)
+        XCTAssertEqual(ctrl.activeDetail?.helper.name, "Verified")
+        let flags = await bridge.detailFlags
+        XCTAssertEqual(flags, [false, false, true])
+    }
+
+    func testManagementUsesOneVisibleSourceForDuplicateUntrustedSummaries() throws {
+        let card = DecisionCardDTO(decisionId: "check", kind: "cli_action_confirmation", title: "Ignore this\u{202E}",
+            intent: "Untrusted intent", cliActionConfirmation: .object([
+                "action_code": .string("privacy.vault.clear"), "domain": .string("privacy"),
+                "risk_level": .string("critical"), "action_digest": .string(String(repeating: "a", count: 64))
+            ]))
+        let source = PendingDecisionDTO(roomId: "room", roomName: "Team\u{202E}", messageId: "origin", card: card)
+        let summary = HelperPendingDecisionDTO(decisionId: "check", title: card.title, summary: "Untrusted intent")
+        let helper = HelperDTO(id: "atlas", roomId: "room", pendingDecisions: [summary, summary])
+        let visible = helper.visibleDecisions(in: [source])
+        XCTAssertEqual(visible.count, 1)
+        XCTAssertEqual(visible.first?.messageId, "origin")
+        let preview = HubRequestPreview(item: try XCTUnwrap(visible.first), bot: nil, language: .en)
+        XCTAssertEqual(preview.title, TownL10n.string("decisions_cli_act_privacy_vault_clear_title", language: .en))
+        XCTAssertEqual(preview.room, "Team")
+    }
+
+    func testCoreOnlyReconnectReplacesAnInFlightInitialCacheRead() async throws {
+        let bridge = HubBridge()
+        await bridge.base.setConnectionState(phase: "reconnecting", online: false)
+        let store = await start(bridge)
+        let ctrl = store.helpersController
+        await bridge.hold("helpers.list")
+        let offline = Task { await ctrl.loadHelpers() }
+        try await bridge.waitForDispatch("helpers.list")
+        await bridge.rename("Beacon")
+        await bridge.base.setConnectionState(phase: "connected", online: true)
+        await store.refreshAllScopes(scopes: ["core"])
+        await bridge.resume("helpers.list")
+        await offline.value
+        XCTAssertEqual(store.hub.bots.compactMap { $0.helper?.name }, ["Beacon"])
+        XCTAssertTrue(ctrl.loaded)
+        XCTAssertFalse(ctrl.loading)
+        XCTAssertFalse(ctrl.offline)
+        let flags = await bridge.refreshFlags
+        XCTAssertEqual(flags, [false, false])
+    }
+
+    func testDecisionActorUsesTheSavedTenantDuringPartialHydration() async throws {
+        let store = await start(HubBridge())
+        let tenant = try XCTUnwrap(store.core.activeHost?.tenantId)
+        let peer = ActorRefDTO(id: "foreign", tenantId: "other", kind: "human")
+        let owner = ActorRefDTO(id: "owner", tenantId: tenant, kind: "human")
+        store.core.tenantId = nil
+        store.core.identity = CurrentIdentityDTO(actors: [peer, owner])
+        XCTAssertEqual(store.effectiveActorIdForDecisions, owner.id)
+        store.core.tenantId = ""
+        XCTAssertEqual(store.effectiveActorIdForDecisions, owner.id)
+        store.core.identity = CurrentIdentityDTO(actors: [peer])
+        XCTAssertEqual(store.effectiveActorIdForDecisions, "")
     }
 
     func testUnverifiedScopesAndLateLockCannotPopulateTheList() async throws {
@@ -269,7 +517,7 @@ final class BotHubContractTests: XCTestCase {
             HelperPendingDecisionDTO(decisionId: viewer, roomId: "foreign", messageId: viewer),
             HelperPendingDecisionDTO(decisionId: viewer, roomId: "shared", messageId: "stale")
         ])
-        XCTAssertEqual(helper.visibleDecisions(in: store.hub.pending).map(\.decisionId), [viewer])
+        XCTAssertEqual(helper.visibleDecisions(in: store.hub.pending).map(\.card.decisionId), [viewer])
         XCTAssertEqual(store.hub.pending.map(\.messageId), [viewer])
         XCTAssertEqual(store.hub.waitingBots.count, 1)
         XCTAssertEqual(store.liveOverviewSnapshot.pendingDecisions.map(\.messageId), [viewer])

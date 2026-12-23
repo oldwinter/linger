@@ -11,7 +11,7 @@ extension LingerAppStore {
     // Keep the raw snapshot so a core-only identity update can restore the viewer's requests.
     var viewerLiveScope: LiveScopeDTO {
         let viewer = effectiveActorIdForDecisions
-        let tenant = core.tenantId ?? activeHostProfile?.tenantId
+        let tenant = decisionTenantId
         var scope = liveScope
         scope.pendingDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
         scope.snoozedDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
