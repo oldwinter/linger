@@ -351,7 +351,7 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     for (const [name, access] of [
       ["Archive", "Read-only"],
       ["Field Notes", "Controlled inbox: Inbox/Research"],
-    ]) {
+    ] as const) {
       const card = within(await screen.findByRole("article", { name }));
       const heading = card.getByRole("heading", { name, level: 3 });
       expect(heading.querySelector("svg")).toHaveAttribute(

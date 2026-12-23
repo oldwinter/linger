@@ -121,6 +121,8 @@ async function checkCard(card, vault, layout) {
 test("mounted vaults keep their identity and actions in Settings and Helper sidebars", async (t) => {
   const vite = await createViteServer({
     root: fileURLToPath(new URL("../", import.meta.url)),
+    // Keep this middleware server from invalidating a running Web suite's optimized dependencies.
+    cacheDir: "node_modules/.vite-local-vault-card",
     envDir: false,
     server: { middlewareMode: true, hmr: false, watch: null },
   });
