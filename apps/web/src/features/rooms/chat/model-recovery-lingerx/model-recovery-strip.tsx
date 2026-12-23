@@ -370,7 +370,9 @@ export function ModelRecoveryStrip({
   // Reconcile outbox background/visibility retries that commit this turn's resend key.
   useEffect(() => {
     if (!turnKey) return undefined;
+    const subscribedAuthEpoch = getLocalQueueAuthEpoch();
     return subscribeCommittedIdempotencyKeys((event) => {
+      if (getLocalQueueAuthEpoch() !== subscribedAuthEpoch) return;
       if (event.roomId !== room.id) return;
       const expectedKey = getResendIdempotencyKey(turnKey);
       if (expectedKey && event.idempotencyKey === expectedKey) {
@@ -525,7 +527,19 @@ export function ModelRecoveryStrip({
       );
     },
     onSuccess: (updated, variables) => {
-      if (getLocalQueueAuthEpoch() !== variables.capturedAuthEpoch) {
+      // Validate lifecycle, attempt epoch, auth epoch, and live transport
+      // BEFORE mutating shared QueryClient caches or emitting presence POST.
+      if (
+        !mountedRef.current ||
+        attemptEpochRef.current !== variables.attemptEpoch ||
+        getLocalQueueAuthEpoch() !== variables.capturedAuthEpoch
+      ) {
+        return;
+      }
+      const livePostPatchTransport = checkLiveTransport(
+        variables.candidate.isLocal,
+      );
+      if (!livePostPatchTransport.ok) {
         return;
       }
       queryClient.setQueryData(
@@ -534,46 +548,38 @@ export function ModelRecoveryStrip({
           current
             ? {
                 ...current,
-                items: current.items.map((item) =>
-                  item.actor.id === updated.actor.id
-                    ? { ...item, ...updated }
-                    : item,
-                ),
+                items: current.items.map((item) => {
+                  if (item.actor.id !== updated.actor.id) return item;
+                  // Monotonic revision guard: never regress a newer cached revision.
+                  if (
+                    item.configuration_revision > updated.configuration_revision
+                  ) {
+                    return item;
+                  }
+                  return { ...item, ...updated };
+                }),
               }
             : current,
       );
-      // Never read stale refs or emit presence POST / network refetches from an
-      // unmounted or superseded strip instance (e.g., unmounted -> remounted in Air-Gap).
-      if (
-        !mountedRef.current ||
-        attemptEpochRef.current !== variables.attemptEpoch
-      ) {
-        return;
-      }
-      const livePostPatchTransport = checkLiveTransport(
-        variables.candidate.isLocal,
-      );
-      if (livePostPatchTransport.ok) {
-        void Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: tenantAgentsQueryKey(tenantId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: tenantAgentAvailabilityQueryKey(tenantId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: anotherMeQueryKey(tenantId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: tenantLocalModelsQueryKey(tenantId),
-          }),
-        ]);
-        void teamHubDone(
-          client.api.POST("/v0/rooms/{roomId}/presence", {
-            params: { path: { roomId: variables.targetRoomId } },
-          }),
-        ).catch(() => {});
-      }
+      void Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentsQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentAvailabilityQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: anotherMeQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantLocalModelsQueryKey(tenantId),
+        }),
+      ]);
+      void teamHubDone(
+        client.api.POST("/v0/rooms/{roomId}/presence", {
+          params: { path: { roomId: variables.targetRoomId } },
+        }),
+      ).catch(() => {});
     },
   });
 
@@ -675,6 +681,7 @@ export function ModelRecoveryStrip({
     } catch (err) {
       if (
         mountedRef.current &&
+        getLocalQueueAuthEpoch() === capturedAuthEpoch &&
         activeScopeKeyRef.current === capturedScopeKey &&
         attemptEpochRef.current === capturedEpoch
       ) {
@@ -693,12 +700,20 @@ export function ModelRecoveryStrip({
       return;
     }
 
+    // Auth-epoch invalidation guard BEFORE any post-PATCH state update or resend:
+    // if logout/account-switch happened while PATCH was in flight, abort cleanly.
+    if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) {
+      releaseSwitchLock(capturedScopeKey, lockToken);
+      return;
+    }
+
     const postSwitchEpoch = bumpModelSwitchEpoch(capturedScopeKey);
 
     // Invalidation guard: abort if component unmounted, user switched rooms/side-chats,
     // or a newer foreground run superseded this failed turn while PATCH was in flight.
     const stillValidTurn =
       mountedRef.current &&
+      getLocalQueueAuthEpoch() === capturedAuthEpoch &&
       attemptEpochRef.current === capturedEpoch &&
       activeScopeKeyRef.current === capturedScopeKey &&
       activeFailureTurnIdRef.current === capturedFailureTurnId &&
@@ -724,6 +739,7 @@ export function ModelRecoveryStrip({
     if (!postPatchTransport.ok) {
       if (
         mountedRef.current &&
+        getLocalQueueAuthEpoch() === capturedAuthEpoch &&
         activeScopeKeyRef.current === capturedScopeKey
       ) {
         setInlineError({
@@ -748,6 +764,7 @@ export function ModelRecoveryStrip({
         body: capturedPrompt,
         confirmStillValid: () =>
           mountedRef.current &&
+          getLocalQueueAuthEpoch() === capturedAuthEpoch &&
           attemptEpochRef.current === capturedEpoch &&
           activeScopeKeyRef.current === capturedScopeKey &&
           activeFailureTurnIdRef.current === capturedFailureTurnId &&
@@ -757,11 +774,16 @@ export function ModelRecoveryStrip({
         messageIdempotencyKey: resendIdempotencyKey,
         onCommitted: () => {
           confirmedByServer = true;
+          if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) return;
           setFailureTurnDismissed(capturedTurnKey, true);
         },
         targetIsLocal: candidate.isLocal,
         targetRuntimeLabel: candidate.providerShortName,
       });
+
+      if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) {
+        return;
+      }
 
       if (resendOutcome === "blocked_high_risk") {
         // Keep recovery strip open until user confirms or cancels the privacy guard;
@@ -786,6 +808,9 @@ export function ModelRecoveryStrip({
         });
       }
     } catch {
+      if (getLocalQueueAuthEpoch() !== capturedAuthEpoch) {
+        return;
+      }
       if (confirmedByServer) {
         setFailureTurnDismissed(capturedTurnKey, true);
       } else if (

@@ -93,6 +93,11 @@ export type TrackedDispatchedTurn =
       readonly observedNewRunId: string | null;
     };
 
+export interface LocalQueueDispatchAttemptRecord {
+  readonly attemptStartedAtMs: number;
+  readonly baselineRunIds: readonly string[];
+}
+
 /**
  * Per-scope runtime gating state kept outside the React tree so route switches
  * and remounts preserve unsaved inline edits, in-flight dispatch tracking, and
@@ -100,6 +105,9 @@ export type TrackedDispatchedTurn =
  */
 export interface LocalQueueRuntimeState {
   readonly acknowledgedRunKey: string | null;
+  readonly dispatchAttemptsByKey: Readonly<
+    Record<string, LocalQueueDispatchAttemptRecord>
+  >;
   readonly editingDraft: string;
   readonly editingItemId: string | null;
   readonly inFlightItemId: string | null;
@@ -112,6 +120,10 @@ type BrowserStorageAccess =
   | { readonly status: "unavailable" }
   | { readonly status: "denied" };
 
+type PersistedSnapshotReadResult =
+  | { readonly ok: true; readonly snapshot: LocalQueueSnapshot }
+  | { readonly ok: false; readonly reason: "denied" | "storage_error" };
+
 const EMPTY_SNAPSHOT: LocalQueueSnapshot = Object.freeze({
   items: [],
   pauseReason: null,
@@ -119,6 +131,7 @@ const EMPTY_SNAPSHOT: LocalQueueSnapshot = Object.freeze({
 
 const EMPTY_RUNTIME_STATE: LocalQueueRuntimeState = Object.freeze({
   acknowledgedRunKey: null,
+  dispatchAttemptsByKey: Object.freeze({}),
   editingDraft: "",
   editingItemId: null,
   inFlightItemId: null,
@@ -369,6 +382,21 @@ function reconcileLocalQueueOwnerInternal(
   if (!cleanAccount || !cleanTenant) return false;
 
   const access = getBrowserStorage();
+  if (access.status === "denied") {
+    // Storage getter threw (e.g. privacy-restricted SecurityError): never claim
+    // owner reconciliation succeeded or overwrite activeMemoryOwner against an
+    // unreadable disk, and never wipe hydrated memory of the active owner.
+    if (
+      activeMemoryOwner &&
+      (activeMemoryOwner.accountId !== cleanAccount ||
+        activeMemoryOwner.tenantId !== cleanTenant)
+    ) {
+      bumpLocalQueueAuthEpoch();
+      clearMemoryStateOnly(options.notify);
+      return true;
+    }
+    return false;
+  }
   const storage = access.status === "available" ? access.storage : undefined;
   let purged = false;
 
@@ -435,21 +463,26 @@ function reconcileLocalQueueOwnerInternal(
 function readPersistedSnapshot(
   scope: LocalQueueScope,
   key: string,
-): LocalQueueSnapshot {
+): PersistedSnapshotReadResult {
   const access = getBrowserStorage();
-  if (access.status !== "available") return EMPTY_SNAPSHOT;
+  if (access.status === "denied") {
+    return { ok: false, reason: "denied" };
+  }
+  if (access.status === "unavailable") {
+    return { ok: true, snapshot: EMPTY_SNAPSHOT };
+  }
   const { storage } = access;
   let raw: string | null;
   try {
     raw = storage.getItem(key);
   } catch {
-    return EMPTY_SNAPSHOT;
+    return { ok: false, reason: "storage_error" };
   }
-  if (!raw) return EMPTY_SNAPSHOT;
+  if (!raw) return { ok: true, snapshot: EMPTY_SNAPSHOT };
   // Enforce the exact same 64,000 UTF-8 byte ceiling on read and write.
   if (utf8ByteLength(raw) > LOCAL_QUEUE_MAX_TOTAL_BYTES) {
     safeRemoveKey(storage, key);
-    return EMPTY_SNAPSHOT;
+    return { ok: true, snapshot: EMPTY_SNAPSHOT };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -465,7 +498,7 @@ function readPersistedSnapshot(
       !Array.isArray(parsed.items)
     ) {
       safeRemoveKey(storage, key);
-      return EMPTY_SNAPSHOT;
+      return { ok: true, snapshot: EMPTY_SNAPSHOT };
     }
 
     const items: LocalQueuedPromptItem[] = [];
@@ -480,7 +513,7 @@ function readPersistedSnapshot(
 
     if (items.length === 0) {
       safeRemoveKey(storage, key);
-      return EMPTY_SNAPSHOT;
+      return { ok: true, snapshot: EMPTY_SNAPSHOT };
     }
 
     // Reload-safe invariant: any non-empty queue restored from storage MUST
@@ -488,12 +521,15 @@ function readPersistedSnapshot(
     // blind-sends queued prompts without explicit confirmation.
     const persistedReason = parsePauseReason(parsed.pausedReason);
     return {
-      items,
-      pauseReason: persistedReason ?? "restored_after_reload",
+      ok: true,
+      snapshot: {
+        items,
+        pauseReason: persistedReason ?? "restored_after_reload",
+      },
     };
   } catch {
     safeRemoveKey(storage, key);
-    return EMPTY_SNAPSHOT;
+    return { ok: true, snapshot: EMPTY_SNAPSHOT };
   }
 }
 
@@ -579,9 +615,11 @@ function persistSnapshot(
   }
 }
 
-function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
+function ensureHydratedResult(
+  scope: LocalQueueScope,
+): PersistedSnapshotReadResult {
   if (!isValidLocalQueueScope(scope)) {
-    return EMPTY_SNAPSHOT;
+    return { ok: true, snapshot: EMPTY_SNAPSHOT };
   }
   // Always validate/scrub owner synchronously BEFORE hydrating or reading
   // persisted items so a corrupt or mismatched owner never leaks stale items
@@ -592,12 +630,23 @@ function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
   });
   const key = localQueueStorageKey(scope);
   if (hydratedKeys.has(key)) {
-    return memorySnapshots.get(key) ?? EMPTY_SNAPSHOT;
+    return { ok: true, snapshot: memorySnapshots.get(key) ?? EMPTY_SNAPSHOT };
+  }
+  const restored = readPersistedSnapshot(scope, key);
+  // CRITICAL (P2-1): never mark a cold key as hydrated-empty when storage is
+  // temporarily denied/unreadable; subsequent writes after storage recovers
+  // must re-read persisted items from disk instead of overwriting them!
+  if (!restored.ok) {
+    return restored;
   }
   hydratedKeys.add(key);
-  const restored = readPersistedSnapshot(scope, key);
-  memorySnapshots.set(key, restored);
+  memorySnapshots.set(key, restored.snapshot);
   return restored;
+}
+
+function ensureHydrated(scope: LocalQueueScope): LocalQueueSnapshot {
+  const result = ensureHydratedResult(scope);
+  return result.ok ? result.snapshot : EMPTY_SNAPSHOT;
 }
 
 /**
@@ -679,6 +728,12 @@ export function enqueueLocalQueueItem(
   input: {
     readonly body: string;
     readonly documentReferences?: readonly TeamHubMessageDocumentReference[];
+    /**
+     * Optional active-run tracker installed atomically alongside the enqueued
+     * item after owner reconciliation (so cross-tenant/foreign-owner cold
+     * enqueues that bump `authEpoch` during reconciliation never drop tracker X).
+     */
+    readonly initialTrackedTurn?: TrackedDispatchedTurn | null;
     readonly mentions?: readonly TeamHubActorRef[];
     readonly mentionTokens?: Readonly<Record<string, string>>;
     readonly skillReferences?: readonly TeamHubMessageSkillReference[];
@@ -707,7 +762,11 @@ export function enqueueLocalQueueItem(
     return { ok: false, reason: "limit_exceeded" };
   }
   const key = localQueueStorageKey(scope);
-  const current = ensureHydrated(scope);
+  const hydrated = ensureHydratedResult(scope);
+  if (!hydrated.ok) {
+    return { ok: false, reason: "storage_error" };
+  }
+  const current = hydrated.snapshot;
   if (current.items.length >= LOCAL_QUEUE_MAX_ITEMS) {
     return { ok: false, reason: "limit_exceeded" };
   }
@@ -736,6 +795,15 @@ export function enqueueLocalQueueItem(
     return persisted;
   }
   memorySnapshots.set(key, next);
+  if (input.initialTrackedTurn) {
+    const currentRuntime = runtimeStateByKey.get(key) ?? EMPTY_RUNTIME_STATE;
+    if (!currentRuntime.trackedDispatchedTurn) {
+      runtimeStateByKey.set(key, {
+        ...currentRuntime,
+        trackedDispatchedTurn: input.initialTrackedTurn,
+      });
+    }
+  }
   notifyKey(key);
   return { item, ok: true };
 }
@@ -760,7 +828,9 @@ export function updateLocalQueueItem(
     return { ok: false, reason: "limit_exceeded" };
   }
   const key = localQueueStorageKey(scope);
-  const current = ensureHydrated(scope);
+  const hydrated = ensureHydratedResult(scope);
+  if (!hydrated.ok) return { ok: false, reason: "storage_error" };
+  const current = hydrated.snapshot;
   if (!current.items.some((item) => item.id === itemId)) {
     return { ok: false, reason: "empty" };
   }
@@ -826,7 +896,11 @@ export function reconcileCommittedLocalQueueItem(
     return { ok: false, reason: "not_found" };
   }
   const key = localQueueStorageKey(scope);
-  const current = ensureHydrated(scope);
+  const hydrated = ensureHydratedResult(scope);
+  if (!hydrated.ok) {
+    return { ok: false, reason: "storage_error" };
+  }
+  const current = hydrated.snapshot;
   const matched = current.items.find((item) => item.id === itemId);
   if (!matched) {
     return { ok: false, reason: "not_found" };
@@ -928,7 +1002,9 @@ export function tryRemoveLocalQueueItem(
     return { ok: false, reason: "not_found" };
   }
   const key = localQueueStorageKey(scope);
-  const current = ensureHydrated(scope);
+  const hydrated = ensureHydratedResult(scope);
+  if (!hydrated.ok) return { ok: false, reason: "storage_error" };
+  const current = hydrated.snapshot;
   const removed = current.items.find((item) => item.id === itemId);
   if (!removed) return { ok: false, reason: "not_found" };
   const remaining = current.items.filter((item) => item.id !== itemId);
@@ -971,7 +1047,9 @@ export function setLocalQueuePauseReason(
     return false;
   }
   const key = localQueueStorageKey(scope);
-  const current = ensureHydrated(scope);
+  const hydrated = ensureHydratedResult(scope);
+  if (!hydrated.ok) return false;
+  const current = hydrated.snapshot;
   if (current.items.length === 0) {
     if (current.pauseReason !== null) {
       const persisted = persistSnapshot(scope, key, EMPTY_SNAPSHOT);

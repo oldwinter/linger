@@ -10,6 +10,10 @@ import type { TeamHubVoiceLiveRuntimeEvent } from "@/features/teamhub/teamhub-ty
 import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
 import type { VoiceModeEvent } from "./voice-mode-controller";
 import type { VoiceModeSession } from "./voice-mode-session";
+import {
+  clearAllLocalQueuedPrompts,
+  enqueueLocalQueueItem,
+} from "../model-recovery-lingerx/local-queue-storage";
 import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
 import {
   clearAllVoiceCallSummaries,
@@ -1373,6 +1377,65 @@ describe("Voice Mode session engine live mode", () => {
       clearToasts();
       resetReadAloudStoreForTest();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("blocks off-screen voice send for a side-chat with a non-empty local queue before emitting any sending snapshot or POST (P2)", async () => {
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+
+    // Seed a same-owner local queue on a side-chat whose sideChatId equals target.roomId.
+    expect(
+      enqueueLocalQueueItem(
+        {
+          accountId: target.accountId,
+          roomId: "parent-room",
+          sideChatId: target.roomId,
+          tenantId: target.tenantId,
+        },
+        { body: "Side-chat queued prompt" },
+      ).ok,
+    ).toBe(true);
+
+    const observedSendingSnapshots: boolean[] = [];
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+        if (next) observedSendingSnapshots.push(next.state.sending);
+      },
+      publishLevel: vi.fn(),
+    });
+
+    try {
+      engine.start(target, prefix, { dictation: true, live: false });
+      await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+      observedSendingSnapshots.length = 0;
+
+      dictation.opened!.receive({
+        endOffsetMs: 2,
+        id: "sidechat-blocked-turn-1",
+        kind: "turn",
+        text: "Do not bypass side-chat queue",
+      });
+
+      await vi.waitFor(() => expect(session?.state.canRetry).toBe(true));
+      expect(session?.state.error).toMatch(/queued/iu);
+      expect(sender.sendVoiceTurnToRoom).not.toHaveBeenCalled();
+      expect(observedSendingSnapshots.some(Boolean)).toBe(false);
+    } finally {
+      engine.dispose();
+      clearAllLocalQueuedPrompts();
+      window.localStorage.clear();
     }
   });
 });

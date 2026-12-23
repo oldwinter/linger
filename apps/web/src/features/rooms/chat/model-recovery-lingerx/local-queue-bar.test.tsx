@@ -29,6 +29,7 @@ import {
   enqueueLocalQueueItem,
   getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
+  LOCAL_QUEUE_OWNER_KEY,
   localQueueStorageKey,
   type LocalQueueScope,
   resetLocalQueueMemoryForReloadTest,
@@ -1296,5 +1297,510 @@ describe("LocalQueueBar", () => {
       ),
     );
     expect(onSendMessage).not.toHaveBeenCalled();
+  });
+
+  it("advances B after a delayed 7s direct commit receipt when A's active SSE arrived first (P1-6)", async () => {
+    const baseNow = Date.parse("2026-12-24T02:30:00.000Z");
+    let currentNow = baseNow;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, { body: "Item A delayed receipt" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B waits cleanly" });
+      resetLocalQueueMemoryForReloadTest();
+
+      let fireCommitA!: (id: string) => void;
+      let resolveSendA!: () => void;
+      const onSendMessage = vi.fn((composition: MessageComposition) => {
+        if (composition.body === "Item A delayed receipt") {
+          return new Promise<void>((resolve) => {
+            fireCommitA = (id) => composition.onCommitted?.(id);
+            resolveSendA = resolve;
+          });
+        }
+        composition.onCommitted?.("msg-B-committed");
+        return Promise.resolve();
+      });
+
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Resume starts dispatching A at t = 0.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+
+      // A's active SSE arrives at t + 200ms BEFORE HTTP commit receipt returns.
+      const runACreatedIso = new Date(baseNow + 200).toISOString();
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              id: "rs-a-delayed",
+              replied: false,
+              run_id: "run-a-delayed",
+              status: "active",
+              updated_at: runACreatedIso,
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // HTTP commit receipt arrives 7,000ms later (> 5s clock-skew window!).
+      currentNow = baseNow + 7_000;
+      await act(async () => {
+        fireCommitA("msg-A-late-commit");
+        resolveSendA();
+      });
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+      // A completes -> MUST match dispatch-start baseline & advance B (no deadlock)!
+      currentNow = baseNow + 8_000;
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: runACreatedIso,
+              finished_at: new Date(currentNow).toISOString(),
+              id: "rs-a-delayed",
+              replied: true,
+              revision: 2,
+              run_id: "run-a-delayed",
+              status: "completed",
+              updated_at: new Date(currentNow).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+      expect(onSendMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ body: "Item B waits cleanly" }),
+        expect.anything(),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("advances B cleanly when A's active SSE arrives before key-only outbox receipt and user clicks Resume (P1-6)", async () => {
+    const first = enqueueLocalQueueItem(SCOPE, { body: "Outbox A SSE-first" });
+    enqueueLocalQueueItem(SCOPE, { body: "Queued B after SSE-first" });
+    if (!first.ok) throw new Error("expected ok");
+    resetLocalQueueMemoryForReloadTest();
+
+    const onSendMessage = makeCommittingSendSpy();
+    const runACreatedIso = new Date().toISOString();
+    const { rerender } = render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            created_at: runACreatedIso,
+            id: "rs-a-sse-first",
+            replied: false,
+            run_id: "run-a-sse-first",
+            status: "active",
+            updated_at: runACreatedIso,
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+
+    // Key-only outbox receipt arrives while A's active SSE is ALREADY in runStatuses.
+    act(() => {
+      notifyCommittedIdempotencyKey({
+        idempotencyKey: first.item.idempotencyKey,
+        messageId: "msg-a-sse-first",
+        roomId: SCOPE.roomId,
+      });
+    });
+    expect(getLocalQueueSnapshot(SCOPE).items.map((i) => i.body)).toEqual([
+      "Queued B after SSE-first",
+    ]);
+
+    // User clicks Resume -> MUST hold B while run-a-sse-first is active!
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Once run-a-sse-first finishes, B MUST advance cleanly (never excluded in baselineRunIds)!
+    rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            created_at: runACreatedIso,
+            finished_at: new Date().toISOString(),
+            id: "rs-a-sse-first",
+            replied: true,
+            revision: 2,
+            run_id: "run-a-sse-first",
+            status: "completed",
+            updated_at: new Date().toISOString(),
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(onSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ body: "Queued B after SSE-first" }),
+      expect.anything(),
+    );
+  });
+
+  it("stays locked on observed active run A across empty gaps and ignores an earlier completed reply created 3s before A (P1-6)", async () => {
+    const baseNow = Date.parse("2026-12-24T02:35:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      enqueueLocalQueueItem(SCOPE, { body: "Item A locked" });
+      enqueueLocalQueueItem(SCOPE, { body: "Item B must wait for A" });
+      resetLocalQueueMemoryForReloadTest();
+
+      const onSendMessage = makeCommittingSendSpy();
+      const { rerender } = render(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Dispatch A at baseNow.
+      fireEvent.click(screen.getByTestId("local-queue-resume"));
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+
+      // Observe A's real active run -> locks observedNewRunId = "run-A-real".
+      rerender(
+        <LocalQueueBar
+          agentWorking
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: new Date(baseNow + 100).toISOString(),
+              id: "rs-a-real",
+              replied: false,
+              run_id: "run-A-real",
+              status: "active",
+              updated_at: new Date(baseNow + 100).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+
+      // Transient empty gap.
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[]}
+          scope={SCOPE}
+        />,
+      );
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+      // Earlier completed reply (created 3s before A, finished 2s before A) appears while run-A-real is absent -> 0 premature B!
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: new Date(baseNow - 3_000).toISOString(),
+              finished_at: new Date(baseNow - 2_000).toISOString(),
+              id: "rs-earlier-reply",
+              replied: true,
+              revision: 4,
+              run_id: "run-earlier-reply",
+              status: "completed",
+              updated_at: new Date(baseNow - 2_000).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+
+      // Only when run-A-real itself completes does B dispatch.
+      rerender(
+        <LocalQueueBar
+          agentWorking={false}
+          canCompose
+          directAgentId="actor-sol"
+          onSendMessage={onSendMessage}
+          runStatuses={[
+            makeRunStatus({
+              created_at: new Date(baseNow + 100).toISOString(),
+              finished_at: new Date(baseNow + 4_000).toISOString(),
+              id: "rs-a-real",
+              replied: true,
+              revision: 5,
+              run_id: "run-A-real",
+              status: "completed",
+              updated_at: new Date(baseNow + 4_000).toISOString(),
+            }),
+          ]}
+          scope={SCOPE}
+        />,
+      );
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(2));
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("atomically preserves active run X tracker on cross-tenant / foreign-owner cold enqueue and never lets a residual older aborted run clear warm tracker X (P1-7)", async () => {
+    // Part 1A: Previous tenant owns memory (no mounted slot) -> cold enqueue under new tenant during active run-X.
+    const prevTenantScope: LocalQueueScope = {
+      accountId: "acct-alice",
+      roomId: "room-prev",
+      sideChatId: null,
+      tenantId: "tenant-old",
+    };
+    expect(
+      enqueueLocalQueueItem(prevTenantScope, { body: "Old tenant" }).ok,
+    ).toBe(true);
+
+    const newScopeKey = localQueueStorageKey(SCOPE);
+    const activeRunX = makeRunStatus({
+      id: "rs-x-cold",
+      replied: false,
+      run_id: "run-X-cold",
+      status: "active",
+    });
+    const coldOk = enqueueDeferredLocalQueue({
+      agentWorking: true,
+      capturedAuthEpoch: getLocalQueueAuthEpoch(),
+      capturedScopeKey: newScopeKey,
+      composition: { body: "New tenant queued", files: [], mentions: [] },
+      directAgentId: "actor-sol",
+      getLatestScopeKey: () => newScopeKey,
+      roomId: SCOPE.roomId,
+      runStatuses: [activeRunX],
+      scope: SCOPE,
+    });
+    expect(coldOk).toBe(true);
+    expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual({
+      kind: "existing_active_run",
+      targetRunId: "run-X-cold",
+    });
+
+    const onSendMessage = makeCommittingSendSpy();
+    const firstView = render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[activeRunX]}
+        scope={SCOPE}
+      />,
+    );
+    // active -> empty -> late abort -> 0 premature sends!
+    firstView.rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[]}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+    firstView.rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          makeRunStatus({
+            id: "rs-x-cold",
+            replied: false,
+            run_id: "run-X-cold",
+            status: "aborted",
+            stop_reason: "error",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Part 1B: Foreign disk owner + cold memory -> cold enqueue during active run-X-disk keeps tracker atomically.
+    firstView.unmount();
+    clearAllLocalQueuedPrompts();
+    window.localStorage.setItem(
+      LOCAL_QUEUE_OWNER_KEY,
+      JSON.stringify({
+        accountId: "acct-foreign",
+        schemaVersion: 1,
+        tenantId: "tenant-foreign",
+      }),
+    );
+    const activeRunXDisk = makeRunStatus({
+      id: "rs-x-disk",
+      replied: false,
+      run_id: "run-X-disk",
+      status: "active",
+    });
+    expect(
+      enqueueDeferredLocalQueue({
+        agentWorking: true,
+        capturedAuthEpoch: getLocalQueueAuthEpoch(),
+        capturedScopeKey: newScopeKey,
+        composition: {
+          body: "After foreign disk owner",
+          files: [],
+          mentions: [],
+        },
+        directAgentId: "actor-sol",
+        getLatestScopeKey: () => newScopeKey,
+        roomId: SCOPE.roomId,
+        runStatuses: [activeRunXDisk],
+        scope: SCOPE,
+      }),
+    ).toBe(true);
+    expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual({
+      kind: "existing_active_run",
+      targetRunId: "run-X-disk",
+    });
+
+    // Part 2: Warm-path tracking run-X-warm with a residual older aborted run -> Resume MUST NOT clear tracker or fire early!
+    clearAllLocalQueuedPrompts();
+    onSendMessage.mockClear();
+    const enqueueRef: { current: LocalQueueEnqueueFn | null } = {
+      current: null,
+    };
+    const activeRunXWarm = makeRunStatus({
+      id: "rs-x-warm",
+      replied: false,
+      run_id: "run-X-warm",
+      status: "active",
+    });
+    const olderAbortedRun = makeRunStatus({
+      created_at: "2026-12-23T11:00:00Z",
+      finished_at: "2026-12-23T11:00:05Z",
+      id: "rs-older-aborted",
+      replied: false,
+      revision: 2,
+      run_id: "run-older-aborted",
+      status: "aborted",
+      stop_reason: "error",
+      updated_at: "2026-12-23T11:00:05Z",
+    });
+
+    const warmView = render(
+      <LocalQueueBar
+        agentWorking
+        canCompose
+        directAgentId="actor-sol"
+        enqueueRef={enqueueRef}
+        onSendMessage={onSendMessage}
+        runStatuses={[olderAbortedRun, activeRunXWarm]}
+        scope={SCOPE}
+      />,
+    );
+    act(() => {
+      enqueueRef.current?.({
+        body: "Wait for warm run-X",
+        files: [],
+        mentions: [],
+      });
+    });
+    expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual({
+      kind: "existing_active_run",
+      targetRunId: "run-X-warm",
+    });
+
+    // Transiently only olderAbortedRun is present -> pauses, but MUST keep tracker for run-X-warm!
+    warmView.rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        enqueueRef={enqueueRef}
+        onSendMessage={onSendMessage}
+        runStatuses={[olderAbortedRun]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-queue-bar")).toHaveAttribute(
+        "data-queue-paused",
+        "true",
+      ),
+    );
+    expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual({
+      kind: "existing_active_run",
+      targetRunId: "run-X-warm",
+    });
+
+    // Clicking Resume MUST NOT fire early while run-X-warm is still unresolved!
+    fireEvent.click(screen.getByTestId("local-queue-resume"));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(getLocalQueueRuntimeState(SCOPE).trackedDispatchedTurn).toEqual({
+      kind: "existing_active_run",
+      targetRunId: "run-X-warm",
+    });
+
+    // Once run-X-warm itself completes, queued item dispatches cleanly!
+    warmView.rerender(
+      <LocalQueueBar
+        agentWorking={false}
+        canCompose
+        directAgentId="actor-sol"
+        enqueueRef={enqueueRef}
+        onSendMessage={onSendMessage}
+        runStatuses={[
+          olderAbortedRun,
+          makeRunStatus({
+            id: "rs-x-warm",
+            replied: true,
+            revision: 3,
+            run_id: "run-X-warm",
+            status: "completed",
+          }),
+        ]}
+        scope={SCOPE}
+      />,
+    );
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
   });
 });

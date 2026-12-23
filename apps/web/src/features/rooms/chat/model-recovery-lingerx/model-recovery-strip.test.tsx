@@ -12,10 +12,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as airgapContext from "@/features/airgap/airgap-context";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { defaultEnforcement } from "@/features/airgap/airgap-types";
+import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
 import {
   localModelsQueryKey,
   type LocalModelsView,
 } from "@/features/local-models/local-models-queries";
+import { tenantAgentsQueryKey } from "@/features/rooms/room-queries";
 import { notifyCommittedIdempotencyKey } from "@/features/rooms/room-drafts";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -1137,5 +1139,114 @@ describe("ModelRecoveryStrip", () => {
     expect(second.presenceSpy).not.toHaveBeenCalled();
     expect(first.onResendPrompt).not.toHaveBeenCalled();
     expect(second.onResendPrompt).not.toHaveBeenCalled();
+  });
+
+  it("never regresses a newer QueryClient revision when a stale PATCH resolves after unmount/remount or out-of-order (P1-2)", async () => {
+    let resolveStalePatch!: (value: unknown) => void;
+    const scopeKey = "scope-p1-2-monotonic-revision";
+    const first = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolveStalePatch = resolve;
+        }),
+      remoteBackend: true,
+    });
+
+    // Seed shared cache with revision 9 before stale PATCH (revision 8) resolves.
+    const agentRev9: TeamHubTenantAgent = {
+      ...makeAgent(),
+      configuration_revision: 9,
+      runtime: {
+        model: "gemini-2.5-pro",
+        placement: {
+          computer_id: "comp-1",
+          runtime_type: "gemini",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    };
+    first.queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [agentRev9],
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(first.patchSpy).toHaveBeenCalledTimes(1));
+
+    // Unmount first strip (simulating unmount/remount) and resolve stale revision 8.
+    first.unmount();
+    await act(async () => {
+      resolveStalePatch({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    const cached = first.queryClient.getQueryData<{
+      items: TeamHubTenantAgent[];
+    }>(tenantAgentsQueryKey(TENANT_ID));
+    expect(cached?.items[0]?.configuration_revision).toBe(9);
+    expect(cached?.items[0]?.runtime.model).toBe("gemini-2.5-pro");
+    expect(first.presenceSpy).not.toHaveBeenCalled();
+    expect(first.onResendPrompt).not.toHaveBeenCalled();
+  });
+
+  it("aborts post-PATCH presence POST, cache write, and resend when clearLocalAuthenticatedStorage runs while strip stays mounted (P1-2)", async () => {
+    let resolvePatch!: (value: unknown) => void;
+    const scopeKey = "scope-p1-2-logout-while-mounted";
+    const view = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+      remoteBackend: true,
+    });
+
+    view.queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [makeAgent()],
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(view.patchSpy).toHaveBeenCalledTimes(1));
+
+    // Logout occurs while strip is STILL mounted and remote PATCH is in flight.
+    clearLocalAuthenticatedStorage();
+
+    await act(async () => {
+      resolvePatch({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    // 0 presence POST, 0 resend, and 0 stale cache mutation.
+    expect(view.presenceSpy).not.toHaveBeenCalled();
+    expect(view.onResendPrompt).not.toHaveBeenCalled();
+    const cached = view.queryClient.getQueryData<{
+      items: TeamHubTenantAgent[];
+    }>(tenantAgentsQueryKey(TENANT_ID));
+    expect(cached?.items[0]?.configuration_revision).toBe(7);
   });
 });

@@ -534,4 +534,51 @@ describe("local-queue-storage", () => {
     // Restored storage still has the persisted item intact.
     expect(window.localStorage.getItem(mainKey)).not.toBeNull();
   });
+
+  it("never caches a cold denied read as hydrated-empty so persisted [A] is preserved as [A, B] after storage recovers (P2-1)", () => {
+    // Seed persisted [A] on disk, then reset memory to cold (unhydrated).
+    const seeded = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Seeded A" });
+    expect(seeded.ok).toBe(true);
+    resetLocalQueueMemoryForReloadTest();
+
+    const originalLocalStorageDesc = Object.getOwnPropertyDescriptor(
+      window,
+      "localStorage",
+    );
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: temporarily denied");
+      },
+    });
+    try {
+      // Both cold read and enqueue while denied MUST fail without marking hydrated-empty.
+      expect(getLocalQueueSnapshot(SCOPE_MAIN).items).toEqual([]);
+      expect(
+        enqueueLocalQueueItem(SCOPE_MAIN, { body: "Denied attempt B" }),
+      ).toEqual({
+        ok: false,
+        reason: "storage_error",
+      });
+    } finally {
+      if (originalLocalStorageDesc) {
+        Object.defineProperty(window, "localStorage", originalLocalStorageDesc);
+      }
+    }
+
+    // Once storage access recovers, enqueueing B MUST hydrate [A] from disk first -> [A, B]!
+    const addedB = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Added B" });
+    expect(addedB.ok).toBe(true);
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.body)).toEqual([
+      "Seeded A",
+      "Added B",
+    ]);
+
+    // Verify disk itself holds BOTH [A, B] across another reload.
+    resetLocalQueueMemoryForReloadTest();
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.body)).toEqual([
+      "Seeded A",
+      "Added B",
+    ]);
+  });
 });

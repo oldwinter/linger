@@ -20,7 +20,8 @@ import {
 } from "./voice-mode-controller";
 import { watchDictationRoomReplies } from "./voice-dictation-reply-watcher";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
-import { hasStoredLocalQueue } from "../../room-drafts";
+import { hasPendingLocalQueueForVoiceRoom } from "../model-recovery-lingerx/local-queue-storage";
+import { modelRecoveryLingerxMessages } from "../model-recovery-lingerx/model-recovery-lingerx.messages";
 import {
   keepUnsentVoiceText,
   sendVoiceTurnToRoom,
@@ -141,11 +142,18 @@ export function runVoiceModeSession({
     let first: { voiceLiveTurn?: Parameters<VoiceModeTurnSend>[0] } | undefined;
     return (voiceLiveTurn, onQueued, onCommitted) => {
       first ??= { voiceLiveTurn };
-      // Without a composer here no live words are shown in this Room; do not
-      // report the turn as queued when a non-empty local queue will block it.
-      if (!hasStoredLocalQueue(target, false)) {
-        onQueued?.();
+      // Run the exact same main-room + side-chat + owner-matched queue check
+      // as `sendVoiceTurnToRoom` BEFORE calling `onQueued` so blocked turns
+      // never flash a `sending` snapshot or invoke `POST`.
+      if (hasPendingLocalQueueForVoiceRoom(target)) {
+        return Promise.reject(
+          new Error(
+            translate(modelRecoveryLingerxMessages.queueMixedOrderBlockedError),
+          ),
+        );
       }
+      // Without a composer here no live words are shown in this Room.
+      onQueued?.();
       return sendVoiceTurnToRoom({
         composition: roomMessageSender(runtime.client),
         eventId,
@@ -342,11 +350,17 @@ export function runVoiceModeSession({
     continuationOf?: string | null,
   ) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text, continuationOf);
+    const hasComposerBinding = Boolean(binding(roomId));
+    const blockedByLocalQueue =
+      !hasComposerBinding && hasPendingLocalQueueForVoiceRoom(target);
     const send = prepareMessage(text, eventId);
     // Keep the live draft visible until the outbox shows this turn synchronously,
     // avoiding an empty-frame collapse before PendingMessageRow mounts.
     return Object.assign(
       (onQueued?: () => void, onCommitted?: (messageId: string) => void) => {
+        if (!binding(roomId) && hasPendingLocalQueueForVoiceRoom(target)) {
+          return send(undefined, onQueued, onCommitted);
+        }
         dictationConnection?.cancelReplySpeech?.("user_turn");
         cancelSystemReplySpeech();
         const trimmed = text.trim();
@@ -363,7 +377,7 @@ export function runVoiceModeSession({
       },
       {
         keepsText: true,
-        sendingImmediately: true,
+        sendingImmediately: !blockedByLocalQueue,
       },
     );
   };

@@ -21,7 +21,7 @@ import {
   enqueueLocalQueueItem,
   localQueueStorageKey,
   type LocalQueueScope,
-  updateLocalQueueRuntimeState,
+  type TrackedDispatchedTurn,
 } from "./local-queue-storage";
 import {
   isLocalModelTarget,
@@ -79,39 +79,33 @@ export function enqueueDeferredLocalQueue(input: {
   ) {
     return false;
   }
-  const res = enqueueLocalQueueItem(
-    input.scope,
-    input.composition,
-    input.capturedAuthEpoch,
-  );
-  if (!res.ok) {
-    notifyQueueEnqueueFailure(res.reason);
-    return false;
-  }
-  // Cold-path parity with LocalQueueBar hot enqueue: immediately record any
-  // active foreground run (`targetRunId`) so `active -> empty -> late aborted`
-  // holds safely on the very first Ctrl+Enter before LocalQueueBar mounts.
+  // Cold-path parity with LocalQueueBar hot enqueue: compute the active-run
+  // tracker up front and install it ATOMICALLY inside `enqueueLocalQueueItem`
+  // after owner reconciliation (so cross-tenant/foreign-owner reconciliation
+  // that bumps `authEpoch` never drops tracker X).
   const blocking = resolveQueueBlockingRunState({
     agentId: input.directAgentId,
     roomId: input.roomId,
     runStatuses: input.runStatuses ?? [],
   });
-  if (input.agentWorking || blocking.kind === "working") {
-    updateLocalQueueRuntimeState(
-      input.scope,
-      (current) =>
-        current.trackedDispatchedTurn
-          ? current
-          : {
-              ...current,
-              trackedDispatchedTurn: {
-                kind: "existing_active_run",
-                targetRunId:
-                  blocking.kind === "working" ? blocking.runId : null,
-              },
-            },
-      input.capturedAuthEpoch,
-    );
+  const initialTrackedTurn: TrackedDispatchedTurn | null =
+    input.agentWorking || blocking.kind === "working"
+      ? {
+          kind: "existing_active_run",
+          targetRunId: blocking.kind === "working" ? blocking.runId : null,
+        }
+      : null;
+  const res = enqueueLocalQueueItem(
+    input.scope,
+    {
+      ...input.composition,
+      initialTrackedTurn,
+    },
+    input.capturedAuthEpoch,
+  );
+  if (!res.ok) {
+    notifyQueueEnqueueFailure(res.reason);
+    return false;
   }
   return true;
 }

@@ -534,8 +534,12 @@ export class VoiceModeController {
     const keepingInFlight = Boolean(
       inFlight?.send?.keepsText && !inFlight.queued,
     );
+    const pendingTurn =
+      inFlight ?? (this.delivering ? this.queue[0] : undefined);
     const waiting = Boolean(
-      keepingInFlight && !inFlight?.send?.sendingImmediately,
+      pendingTurn?.send?.keepsText &&
+      !pendingTurn.queued &&
+      !pendingTurn.send.sendingImmediately,
     );
     const sendingText =
       inFlight && !keepingInFlight

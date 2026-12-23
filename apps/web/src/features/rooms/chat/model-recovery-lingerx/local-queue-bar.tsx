@@ -51,6 +51,7 @@ import {
   reconcileLocalQueueOwner,
   setLocalQueuePauseReason,
   subscribeLocalQueue,
+  type TrackedDispatchedTurn,
   tryRemoveLocalQueueItem,
   updateLocalQueueItem,
   updateLocalQueueRuntimeState,
@@ -142,6 +143,80 @@ function collectForegroundRunIds(
     ids.push(run.run_id);
   }
   return ids;
+}
+
+/**
+ * Fallback baseline for key-only outbox receipts that arrive without a prior
+ * recorded attempt: excludes ONLY already-terminal runs so an active run for A
+ * whose SSE arrived before the receipt is NEVER excluded as a pre-A baseline.
+ */
+function collectTerminalForegroundRunIds(
+  runStatuses: readonly TeamHubRunStatus[],
+  agentId: string | undefined,
+  roomId: string | undefined,
+): readonly string[] {
+  const ids: string[] = [];
+  for (const run of runStatuses) {
+    if (!run || !isForegroundRun(run, roomId)) continue;
+    if (agentId && run.agent.id !== agentId) continue;
+    if (run.status === "active") continue;
+    ids.push(run.run_id);
+  }
+  return ids;
+}
+
+function findLatestActiveForegroundRun(
+  runStatuses: readonly TeamHubRunStatus[],
+  agentId: string | undefined,
+  roomId: string | undefined,
+  excludeRunIds: readonly string[],
+): TeamHubRunStatus | undefined {
+  const excluded = new Set(excludeRunIds);
+  for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
+    const run = runStatuses[i];
+    if (!run || !isForegroundRun(run, roomId)) continue;
+    if (agentId && run.agent.id !== agentId) continue;
+    if (excluded.has(run.run_id)) continue;
+    if (run.status === "active") return run;
+  }
+  return undefined;
+}
+
+function shouldClearTrackedTurnOnFailure(
+  currentTurn: TrackedDispatchedTurn | null,
+  failedRunId: string,
+): boolean {
+  if (!currentTurn) return false;
+  if (currentTurn.kind === "existing_active_run") {
+    // Never clear a warm-path tracker for run X because of a residual older
+    // aborted run (`run_id !== targetRunId`).
+    return (
+      currentTurn.targetRunId === null ||
+      currentTurn.targetRunId === failedRunId
+    );
+  }
+  return (
+    currentTurn.observedNewRunId !== null &&
+    currentTurn.observedNewRunId === failedRunId
+  );
+}
+
+function omitDispatchAttemptKey(
+  attempts: Readonly<
+    Record<
+      string,
+      {
+        readonly attemptStartedAtMs: number;
+        readonly baselineRunIds: readonly string[];
+      }
+    >
+  >,
+  keyToOmit: string,
+) {
+  if (!(keyToOmit in attempts)) return attempts;
+  const next = { ...attempts };
+  delete next[keyToOmit];
+  return next;
 }
 
 /**
@@ -361,15 +436,44 @@ export function LocalQueueBar({
         }
         return;
       }
-      const baselineRunIds = collectForegroundRunIds(
+      // Reuse the pre-dispatch baseline/start-time recorded when A was first
+      // attempted so SSE arriving before the outbox receipt never places A's
+      // own active run into `baselineRunIds`. If no prior attempt was recorded
+      // (e.g. restored after reload), exclude only already-terminal runs and
+      // immediately bind any currently active foreground run.
+      const savedAttempt =
+        getLocalQueueRuntimeState(subscribedScope).dispatchAttemptsByKey[
+          event.idempotencyKey
+        ];
+      const baselineRunIds = savedAttempt
+        ? savedAttempt.baselineRunIds
+        : collectTerminalForegroundRunIds(
+            liveRunStatusesRef.current,
+            directAgentId,
+            effectiveRoomId,
+          );
+      const liveActiveRun = findLatestActiveForegroundRun(
         liveRunStatusesRef.current,
         directAgentId,
         effectiveRoomId,
+        baselineRunIds,
       );
+      const liveActiveCreatedMs = liveActiveRun
+        ? Date.parse(liveActiveRun.created_at)
+        : Number.NaN;
+      const dispatchedAtMs = savedAttempt
+        ? savedAttempt.attemptStartedAtMs
+        : Number.isFinite(liveActiveCreatedMs)
+          ? Math.min(Date.now(), liveActiveCreatedMs)
+          : Date.now();
       updateLocalQueueRuntimeState(
         subscribedScope,
         (current) => ({
           ...current,
+          dispatchAttemptsByKey: omitDispatchAttemptKey(
+            current.dispatchAttemptsByKey,
+            event.idempotencyKey,
+          ),
           inFlightItemId:
             current.inFlightItemId === matched.id
               ? null
@@ -381,9 +485,9 @@ export function LocalQueueBar({
           trackedDispatchedTurn: {
             baselineRunIds,
             committedMessageId: event.messageId,
-            dispatchedAtMs: Date.now(),
+            dispatchedAtMs,
             kind: "dispatched_item",
-            observedNewRunId: null,
+            observedNewRunId: liveActiveRun ? liveActiveRun.run_id : null,
           },
         }),
         subscribedAuthEpoch,
@@ -443,9 +547,20 @@ export function LocalQueueBar({
     if (!enqueueRef) return;
     enqueueRef.current = (composition) => {
       setQueueError(null);
+      const initialTrackedTurn: TrackedDispatchedTurn | null =
+        agentWorking || blockingRunState.kind === "working"
+          ? {
+              kind: "existing_active_run",
+              targetRunId:
+                blockingRunState.kind === "working"
+                  ? blockingRunState.runId
+                  : null,
+            }
+          : null;
       const result = enqueueLocalQueueItem(scope, {
         body: composition.body,
         documentReferences: composition.documentReferences,
+        initialTrackedTurn,
         mentionTokens: composition.mentionTokens,
         mentions: composition.mentions,
         skillReferences: composition.skillReferences,
@@ -463,24 +578,6 @@ export function LocalQueueBar({
           });
         }
         return result;
-      }
-      // If a foreground run is currently active, arm a tracked turn so the
-      // newly queued item waits for explicit confirmed completion.
-      if (agentWorking || blockingRunState.kind === "working") {
-        updateLocalQueueRuntimeState(scope, (current) =>
-          current.trackedDispatchedTurn
-            ? current
-            : {
-                ...current,
-                trackedDispatchedTurn: {
-                  kind: "existing_active_run",
-                  targetRunId:
-                    blockingRunState.kind === "working"
-                      ? blockingRunState.runId
-                      : null,
-                },
-              },
-        );
       }
       return { ok: true };
     };
@@ -506,15 +603,30 @@ export function LocalQueueBar({
       }
       return;
     }
-    if (hasUnacknowledgedFailure) {
+    if (
+      hasUnacknowledgedFailure &&
+      blockingRunState.kind === "failed_or_unconfirmed"
+    ) {
       if (pauseReason !== "reply_failed") {
         setLocalQueuePauseReason(scope, "reply_failed");
       }
-      if (runtimeState.trackedDispatchedTurn !== null) {
-        updateLocalQueueRuntimeState(scope, (current) => ({
-          ...current,
-          trackedDispatchedTurn: null,
-        }));
+      if (
+        shouldClearTrackedTurnOnFailure(
+          runtimeState.trackedDispatchedTurn,
+          blockingRunState.runId,
+        )
+      ) {
+        updateLocalQueueRuntimeState(scope, (current) =>
+          shouldClearTrackedTurnOnFailure(
+            current.trackedDispatchedTurn,
+            blockingRunState.runId,
+          )
+            ? {
+                ...current,
+                trackedDispatchedTurn: null,
+              }
+            : current,
+        );
       }
     }
   }, [
@@ -630,9 +742,11 @@ export function LocalQueueBar({
       return;
     }
 
-    // `trackedTurn.kind === "dispatched_item"`: inspect ONLY foreground runs
-    // whose `run_id` is strictly new (NOT in `baselineRunIds`) AND created at
-    // or after `dispatchedAtMs - 5_000` (rejects stale historical runs like 2020).
+    // `trackedTurn.kind === "dispatched_item"`:
+    // - Once `observedNewRunId` is locked onto A's real run, NEVER fall back
+    //   to matching any other `run_id` across empty gaps or historical merges!
+    // - Before `observedNewRunId` is locked, inspect ONLY foreground runs
+    //   strictly not in `baselineRunIds` and created at/after `dispatchedAtMs - 5_000`.
     const baselineSet = new Set(trackedTurn.baselineRunIds);
     let postDispatchRun: TeamHubRunStatus | undefined;
     if (trackedTurn.observedNewRunId) {
@@ -648,8 +762,9 @@ export function LocalQueueBar({
           break;
         }
       }
-    }
-    if (!postDispatchRun) {
+      // Locked onto observedNewRunId: stay held if transiently absent.
+      if (!postDispatchRun) return;
+    } else {
       const minCreatedAtMs =
         trackedTurn.dispatchedAtMs - STALE_POST_DISPATCH_RUN_CLOCK_SKEW_MS;
       for (let i = runStatuses.length - 1; i >= 0; i -= 1) {
@@ -774,17 +889,38 @@ export function LocalQueueBar({
       const capturedSwitchEpoch = getModelSwitchEpoch(scopeKey);
       const capturedAuthEpoch = getLocalQueueAuthEpoch();
       const capturedTargetModel = liveTargetModelIdentityRef.current;
-      const baselineRunIds = collectForegroundRunIds(
-        liveRunStatusesRef.current,
-        directAgentId,
-        effectiveRoomId,
-      );
+      const existingAttempt =
+        existingRuntime.dispatchAttemptsByKey[capturedIdempotencyKey];
+      // Capture start timestamp and baseline runs AT DISPATCH START (never
+      // overwrite them at late HTTP/outbox receipt time).
+      const attemptStartedAtMs =
+        existingAttempt?.attemptStartedAtMs ?? Date.now();
+      const baselineRunIds =
+        existingAttempt?.baselineRunIds ??
+        collectForegroundRunIds(
+          liveRunStatusesRef.current,
+          directAgentId,
+          effectiveRoomId,
+        );
 
-      updateLocalQueueRuntimeState(scope, (current) => ({
-        ...current,
-        inFlightItemId: capturedItemId,
-        inFlightTrackingKey: capturedIdempotencyKey,
-      }));
+      updateLocalQueueRuntimeState(
+        scope,
+        (current) => ({
+          ...current,
+          dispatchAttemptsByKey: existingAttempt
+            ? current.dispatchAttemptsByKey
+            : {
+                ...current.dispatchAttemptsByKey,
+                [capturedIdempotencyKey]: {
+                  attemptStartedAtMs,
+                  baselineRunIds,
+                },
+              },
+          inFlightItemId: capturedItemId,
+          inFlightTrackingKey: capturedIdempotencyKey,
+        }),
+        capturedAuthEpoch,
+      );
       setQueueError(null);
 
       let confirmedByServer = false;
@@ -848,10 +984,23 @@ export function LocalQueueBar({
             });
           }
         }
+        const liveActiveRun =
+          mode === "normal"
+            ? findLatestActiveForegroundRun(
+                liveRunStatusesRef.current,
+                directAgentId,
+                effectiveRoomId,
+                baselineRunIds,
+              )
+            : undefined;
         updateLocalQueueRuntimeState(
           scope,
           (current) => ({
             ...current,
+            dispatchAttemptsByKey: omitDispatchAttemptKey(
+              current.dispatchAttemptsByKey,
+              capturedIdempotencyKey,
+            ),
             inFlightItemId:
               current.inFlightItemId === capturedItemId
                 ? null
@@ -865,9 +1014,11 @@ export function LocalQueueBar({
                 ? {
                     baselineRunIds,
                     committedMessageId: messageId,
-                    dispatchedAtMs: Date.now(),
+                    dispatchedAtMs: attemptStartedAtMs,
                     kind: "dispatched_item",
-                    observedNewRunId: null,
+                    observedNewRunId: liveActiveRun
+                      ? liveActiveRun.run_id
+                      : null,
                   }
                 : current.trackedDispatchedTurn,
           }),
