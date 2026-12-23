@@ -87,7 +87,7 @@ extension LingerAppStore {
         let generation = hubGeneration
         await refreshAllScopes()
         guard generation == hubGeneration else { return }
-        await helpersController.loadHelpers(refresh: true)
+        await helpersController.loadHelpers(refresh: core.isConnected && effectiveOnline)
     }
 
     func botPresence(_ bot: HubBot) -> String {

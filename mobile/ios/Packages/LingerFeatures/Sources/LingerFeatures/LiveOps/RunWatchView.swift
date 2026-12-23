@@ -45,7 +45,7 @@ public struct RunWatchView: View {
     }
 
     private var linkedPendingDecision: PendingDecisionDTO? {
-        store.liveScope.pendingDecisions.first { $0.roomId == roomId }
+        store.viewerLiveScope.pendingDecisions.first { $0.roomId == roomId }
     }
 
     private var isSyncing: Bool {

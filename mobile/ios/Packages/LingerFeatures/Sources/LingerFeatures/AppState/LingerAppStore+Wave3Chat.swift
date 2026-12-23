@@ -239,15 +239,16 @@ extension LingerAppStore {
         if !savedAttachments.isEmpty && uploadsByRoom[roomId] == nil {
             uploadsByRoom[roomId] = savedAttachments
         }
-        await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+        let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
         if let focusMessageId, !focusMessageId.isEmpty,
            !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
-            await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId, pageLoaded: true)
+            let pageLoaded = await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId, pageLoaded: true)
             guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
-            if focusCoordinator.activeRequest?.messageId == focusMessageId,
+            if pageLoaded, focusCoordinator.activeRequest?.messageId == focusMessageId,
                !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
-                showToast(TownL10n.string("graphite_missing", language: languagePreference))
+                showToast(loadError ?? TownL10n.string("graphite_missing", language: languagePreference),
+                          isError: loadError != nil)
             }
         }
         guard generation == hubGeneration else { return }
@@ -307,7 +308,8 @@ extension LingerAppStore {
         )
     }
 
-    public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async {
+    @discardableResult
+    public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async -> String? {
         let generation = hubGeneration
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
             var detail = Wave3DemoFixtures.makeWeeklyRoomDetail(
@@ -338,7 +340,7 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
-            return
+            return nil
         }
 
         if core.demoMode && roomId == Wave4DemoFixtures.galleryRoomId {
@@ -353,19 +355,24 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
-            return
+            return nil
         }
 
+        var loadError: String?
         if loadFromServer {
-            _ = await bridge.dispatch(
+            let response = await bridge.dispatch(
                 type: "rooms.loadMessages",
                 payload: .object(["room_id": .string(roomId), "older": .bool(false)])
             )
-            guard generation == hubGeneration else { return }
+            guard generation == hubGeneration else { return nil }
+            if !response.ok {
+                loadError = CoreErrorSanitizer.sanitize(response.message)
+                    ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
+            }
         }
         let scopeKey = "room:\(roomId)"
         let snap = await bridge.snapshot(scopes: [scopeKey], roomId: roomId, runId: nil, sinceRev: 0)
-        guard generation == hubGeneration else { return }
+        guard generation == hubGeneration else { return nil }
         if snap.ok, var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey) {
             // Preserve local failed messages so user can retry without them vanishing on refresh.
             if let existing = roomDetailsById[roomId] {
@@ -381,34 +388,38 @@ extension LingerAppStore {
             }
             roomDetailsById[roomId] = detail
             isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+            return loadError
         }
+        return loadError ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
     }
 
-    public func loadEarlierMessages(roomId: String) async {
+    @discardableResult
+    public func loadEarlierMessages(roomId: String) async -> Bool {
         let generation = hubGeneration
-        guard isLoadingEarlierByRoom[roomId] != true else { return }
+        guard isLoadingEarlierByRoom[roomId] != true else { return false }
         isLoadingEarlierByRoom[roomId] = true
         defer { if generation == hubGeneration { isLoadingEarlierByRoom[roomId] = false } }
 
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
-            guard !demoWeeklyLoadedEarlier else { return }
+            guard !demoWeeklyLoadedEarlier else { return true }
             demoWeeklyLoadedEarlier = true
             await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return }
-            return
+            return generation == hubGeneration
         }
 
         let resp = await bridge.dispatch(
             type: "rooms.loadMessages",
             payload: .object(["room_id": .string(roomId), "older": .bool(true)])
         )
-        guard generation == hubGeneration else { return }
-        if resp.ok {
-            await refreshRoomDetail(roomId: roomId)
-            guard generation == hubGeneration else { return }
-        } else if let err = CoreErrorSanitizer.sanitize(resp.message) {
-            showToast(err, isError: true)
+        guard generation == hubGeneration else { return false }
+        let error = resp.ok ? await refreshRoomDetail(roomId: roomId) :
+            CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference)
+        guard generation == hubGeneration else { return false }
+        if let error {
+            showToast(error, isError: true)
+            return false
         }
+        return true
     }
 
     // MARK: - Sending, Retrying, Streaming & Stopping
@@ -495,6 +506,9 @@ extension LingerAppStore {
             guard generation == hubGeneration else { return }
             if core.demoMode {
                 startDemoStreamingReply(roomId: roomId, promptText: trimmed)
+            } else if resp.data?.objectValue?["message"]?.objectValue?["id"]?.stringValue == "" {
+                // Only an explicit zero-value message acknowledges the native outbox.
+                showToast(TownL10n.string("helpers_detail_queued_offline_toast", language: languagePreference))
             }
         } else {
             finishSend(false)

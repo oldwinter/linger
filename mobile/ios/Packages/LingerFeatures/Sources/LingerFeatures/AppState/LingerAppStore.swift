@@ -87,10 +87,17 @@ public final class LingerAppStore {
     private var connectingHost = false
     var returnToBotTasks: String?
 
-    // Only a reconciled, unlocked snapshot may start a new helper request.
+    // Local reads can outlive the network connection, never the reconciled account.
     var hubLoadGeneration: UInt64? {
-        guard !connectingHost, !core.biometricLocked, !lockController.isLocked,
-              core.demoMode || (core.isConnected && core.online && helpersController.scopeKey != nil)
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked else { return nil }
+        if core.demoMode { return hubGeneration }
+        guard core.isConnected || core.phase == "reconnecting",
+              let scope = helpersController.scopeKey, scope.boundaryKey == isolation.activeScope?.boundaryKey,
+              let host = core.activeHost, scope.hostId == host.id,
+              let account = scope.accountId, let tenant = scope.tenantId,
+              host.accountId == nil || host.accountId == account,
+              host.tenantId == nil || host.tenantId == tenant,
+              scope.boundaryKey == core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive).boundaryKey
         else { return nil }
         return hubGeneration
     }
@@ -420,7 +427,10 @@ public final class LingerAppStore {
         )
         self.helpersController = HelpersController(
             bridge: bridge,
-            canLoadList: { [weak self] in self?.hubLoadGeneration != nil },
+            canLoadList: { [weak self] refresh in
+                guard let self, self.hubLoadGeneration != nil else { return false }
+                return !refresh || self.core.demoMode || (self.core.isConnected && self.effectiveOnline)
+            },
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
             isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
@@ -789,10 +799,7 @@ public final class LingerAppStore {
     }
 
     public var totalPendingCount: Int {
-        max(
-            core.pendingDecisionCount + core.blockedTerminalCount,
-            liveScope.pendingDecisions.count + liveScope.blockedTerminals.count
-        )
+        liveNeedsYouCount
     }
 
     public func avatarSpec(forActorId actorId: String, fallbackSeed: String) -> TownAvatarSpec {

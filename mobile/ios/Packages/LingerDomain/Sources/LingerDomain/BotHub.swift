@@ -47,6 +47,19 @@ public struct HubBot: Identifiable, Sendable {
     }
 }
 
+public extension PendingDecisionDTO {
+    /// Cached rooms contain everyone's requests. An unknown viewer has no personal inbox.
+    func isVisible(to viewerID: String, tenant: String?) -> Bool {
+        let owner = card.decisionOwner
+        guard !viewerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              owner.id.isEmpty || owner.id == viewerID else { return false }
+        guard let tenant, !tenant.isEmpty else { return true }
+        let requesterTenant = card.requester?.tenantId ?? ""
+        return (owner.tenantId.isEmpty || tenant == owner.tenantId) &&
+            (requesterTenant.isEmpty || tenant == requesterTenant)
+    }
+}
+
 /// All projections use one active tenant snapshot. A shared room may have multiple bots.
 /// The requesting actor, not the first member or a matching display name, owns a decision.
 public struct BotHub: Sendable {
@@ -78,9 +91,7 @@ public struct BotHub: Sendable {
         rooms = active
         let excluded = Set(roomScope.rooms.filter { !allowed($0.tenantId) }.map(\.id))
         func inScope(_ item: PendingDecisionDTO) -> Bool {
-            let owner = item.card.decisionOwner
-            return allowed(item.card.requester?.tenantId ?? "") && allowed(owner.tenantId) &&
-                (viewerID.isEmpty || owner.id.isEmpty || viewerID == owner.id)
+            item.isVisible(to: viewerID, tenant: tenant)
         }
         let candidates = (roomScope.pendingDecisions + live.pendingDecisions).filter(inScope)
         let hidden = live.snoozedDecisions.filter(inScope) + candidates.filter { $0.snoozed || !$0.card.isPending }

@@ -257,8 +257,11 @@ extension LingerAppStore {
     }
 
     public var effectiveActorIdForDecisions: String {
-        let id = core.currentActorId()
-        return id.isEmpty && core.demoMode ? "act_alex" : id
+        guard simulatedActiveHostOverride == nil else { return "" }
+        if core.demoMode { return core.currentActorId() }
+        // Never take the first actor from a different tenant while the core reconnects.
+        guard let tenant = core.tenantId ?? core.activeHost?.tenantId, !tenant.isEmpty else { return "" }
+        return core.identity?.actors.first { $0.tenantId == tenant }?.id ?? ""
     }
 
     // MARK: - Supporting CoreBridge Decision Actions

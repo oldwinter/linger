@@ -111,6 +111,7 @@ struct HubSessionRow: View {
                         HubAvatar(store: store, bot: bot, size: 20, status: false)
                     } else {
                         Image(systemName: room.isGroup ? "person.2" : "bubble.left").foregroundStyle(colors.hubHint)
+                            .accessibilityHidden(true)
                     }
                     HubTime(value: room.latestMessage?.createdAt ?? room.updatedAt)
                 }
@@ -162,7 +163,8 @@ private struct SessionsView: View {
             query: searchQuery,
             workingRoomIds: Dictionary(uniqueKeysWithValues: hub.workingIDs.map { ($0, true) }),
             runningTasksByRoom: store.roomsScope.runningTasksByRoom,
-            pendingRoomIds: pendingRoomIds
+            pendingRoomIds: pendingRoomIds,
+            sessionTitle: hub.sessionTitle
         )
     }
 
@@ -186,11 +188,11 @@ private struct SessionsView: View {
     private var visibleArchivedRooms: [RoomListItemDTO] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
-            return partitionedRooms.archived.filter { rm in
-                rm.name.lowercased().contains(q)
-                    || (rm.description?.lowercased().contains(q) ?? false)
-                    || (rm.latestMessage?.rawMessage.lowercased().contains(q) ?? false)
-            }
+            return RoomOrganizationEngine.filterRooms(
+                partitionedRooms.archived, filter: .all, query: q,
+                workingRoomIds: [:], runningTasksByRoom: [:], pendingRoomIds: [],
+                sessionTitle: hub.sessionTitle
+            )
         }
         if effectiveFilter == .all || effectiveFilter == .archived {
             return partitionedRooms.archived

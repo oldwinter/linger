@@ -164,6 +164,10 @@ public struct RoomChatView: View {
                 )
             } else if store.isStreamingOrRunning(roomId: roomId) {
                 activeRunProgressBanner
+            } else if let run = LiveRunsOrdering.roomSummary(detail.runStatuses, roomId: roomId) {
+                let name = store.hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
+                runSummary(run, agent: sanitizeCliActionSingleLine(name, maxScalars: 80))
+                    .padding(.horizontal, 16).padding(.vertical, 6)
             }
 
             timelineArea
@@ -728,13 +732,13 @@ public struct RoomChatView: View {
 
     // MARK: - Timeline Stream, Pagination, Anchor Highlight & Jump-to-Latest
 
-    private func runSummary(_ run: RoomRunStatusDTO) -> some View {
+    private func runSummary(_ run: RoomRunStatusDTO, agent: String? = nil) -> some View {
         let code = run.status.isEmpty && run.failure != nil ? "failed" : run.status
         let status = liveRunStatusLabel(code, language: language)
         let elapsed = run.finishedAt.flatMap { TownTimestampFormatter.parseISO8601($0) }.flatMap {
             RunElapsed.label(for: run.createdAt, language: language, now: $0)
         }
-        let parts = [status, elapsed, run.usage?.model].compactMap { $0 }.filter { !$0.isEmpty }
+        let parts = [agent, status, elapsed, run.usage?.model].compactMap { $0 }.filter { !$0.isEmpty }
         return Label(parts.joined(separator: " · "), systemImage: code == "failed" ? "exclamationmark.circle" : "clock")
             .font(.caption).foregroundStyle(colors.hubHint)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -743,9 +747,9 @@ public struct RoomChatView: View {
     private var timelineArea: some View {
         let hub = store.hub
         let history = detail.runStatuses.filter {
-            $0.roomId == roomId && !$0.isActive && $0.sourceMessageId?.isEmpty == false
+            $0.roomId == roomId && !$0.isActive && $0.explicitMessageSource != nil
         }
-        let runs = Dictionary(grouping: history, by: { $0.sourceMessageId ?? "" })
+        let runs = Dictionary(grouping: history, by: { $0.explicitMessageSource?.messageId ?? "" })
         let messages = messagesWithStream
         let justNow = TownL10n.string("common_just_now", language: language)
         let messageMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })

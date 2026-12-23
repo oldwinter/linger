@@ -33,7 +33,7 @@ public final class HelpersController {
 
     // Dependencies
     private let bridge: any CoreBridgeClient
-    private let canLoadList: () -> Bool
+    private let canLoadList: (Bool) -> Bool
     private let isDemoMode: () -> Bool
     private let isOffline: () -> Bool
     private let languageProvider: () -> AppLanguagePreference
@@ -48,7 +48,7 @@ public final class HelpersController {
 
     public init(
         bridge: any CoreBridgeClient,
-        canLoadList: @escaping () -> Bool = { true },
+        canLoadList: @escaping (Bool) -> Bool = { _ in true },
         isDemoMode: @escaping () -> Bool,
         isOffline: @escaping () -> Bool,
         languageProvider: @escaping () -> AppLanguagePreference,
@@ -152,7 +152,7 @@ public final class HelpersController {
     // MARK: - List & Detail
 
     public func loadHelpers(refresh: Bool = false) async {
-        guard canLoadList() else { return }
+        guard canLoadList(refresh) else { return }
         let gen = scopeGeneration
         if isDemoMode() {
             seedDemoIfNeeded(language: languageProvider())
@@ -167,12 +167,12 @@ public final class HelpersController {
         )
         guard gen == scopeGeneration else { return }
         loading = false
+        guard canLoadList(refresh) else { return }
         if resp.ok, let data = resp.data,
            let decoded = try? data.decode(HelpersScopeDTO.self)
         {
             if let scopeKey {
-                if let host = scopeKey.hostId, !decoded.hostId.isEmpty, decoded.hostId != host { return }
-                if let tenant = scopeKey.tenantId, !decoded.tenantId.isEmpty, decoded.tenantId != tenant { return }
+                guard scopeKey.hostId == decoded.hostId, scopeKey.tenantId == decoded.tenantId else { return }
             }
             loaded = true
             helpers = decoded.helpers

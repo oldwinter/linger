@@ -429,6 +429,13 @@ public enum SnoozePreset: String, CaseIterable, Sendable, Identifiable {
 }
 
 public enum LiveRunsOrdering {
+    /// Native room statuses may omit a message anchor. Never infer it from the last reply.
+    public static func roomSummary(_ runs: [RoomRunStatusDTO], roomId: String) -> RoomRunStatusDTO? {
+        guard let latest = sorted(runs.filter { $0.roomId == roomId }).first,
+              !latest.isActive, latest.explicitMessageSource == nil else { return nil }
+        return latest
+    }
+
     /// Active runs first, newest `createdAt` first within each group.
     public static func sorted(_ runs: [RoomRunStatusDTO]) -> [RoomRunStatusDTO] {
         runs.sorted { lhs, rhs in
@@ -462,7 +469,7 @@ public enum LiveRunsOrdering {
         return activeRunCount + taskCount
     }
 
-    public static func needsYouCount(_ scope: LiveScopeDTO) -> Int {
+    public static func needsYouCount(_ scope: LiveScopeDTO, blockedTerminalCount: Int = 0) -> Int {
         var seenDecisions = Set<String>()
         var decisionCount = 0
         for dec in scope.pendingDecisions where dec.card.isPending && !dec.snoozed {
@@ -477,7 +484,7 @@ public enum LiveRunsOrdering {
                 terminalCount += 1
             }
         }
-        return decisionCount + terminalCount
+        return decisionCount + max(terminalCount, blockedTerminalCount)
     }
 }
 

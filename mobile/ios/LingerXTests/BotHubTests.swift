@@ -22,7 +22,7 @@ final class BotHubTests: XCTestCase {
                                    memberPreview: [second, actor])
         let scope = RoomsScopeDTO(rooms: [room], pendingDecisions: [request])
         let hub = BotHub(tenant: "ten_demo", roomScope: scope, live: LiveScopeDTO(pendingDecisions: [request]),
-                         helpers: [], agents: [])
+                         helpers: [], agents: [], viewerID: request.card.decisionOwner.id)
         XCTAssertEqual(hub.pending.count, 1)
         XCTAssertEqual(hub.unread, 0)
         XCTAssertEqual(hub.bots.filter(\.needsYou).map(\.actor.id), [actor.id])
@@ -30,9 +30,11 @@ final class BotHubTests: XCTestCase {
         XCTAssertNil(hub.bot(in: room.id))
         XCTAssertNil(hub.bot(in: room.id, actorID: "missing"))
         let snoozed = BotHub(tenant: "ten_demo", roomScope: scope,
-                             live: LiveScopeDTO(snoozedDecisions: [request]), helpers: [], agents: [])
+                             live: LiveScopeDTO(snoozedDecisions: [request]), helpers: [], agents: [],
+                             viewerID: request.card.decisionOwner.id)
         XCTAssertTrue(snoozed.pending.isEmpty)
-        let other = BotHub(tenant: "other", roomScope: scope, live: LiveScopeDTO(), helpers: [], agents: [])
+        let other = BotHub(tenant: "other", roomScope: scope, live: LiveScopeDTO(), helpers: [], agents: [],
+                           viewerID: request.card.decisionOwner.id)
         XCTAssertTrue(other.pending.isEmpty)
         XCTAssertTrue(other.bots.isEmpty)
     }
@@ -102,7 +104,7 @@ final class BotHubTests: XCTestCase {
         let helpers = ["h1", "h2"].map { HelperDTO(id: $0, tenantId: "team", agentId: actor.id, roomId: room.id, name: "Sam") }
         let pending = request("review", room: room.id, actor: actor)
         let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(rooms: [room], pendingDecisions: [pending]),
-                         live: LiveScopeDTO(), helpers: helpers, agents: [])
+                         live: LiveScopeDTO(), helpers: helpers, agents: [], viewerID: "viewer")
         XCTAssertEqual(hub.pending.count, 1)
         XCTAssertTrue(hub.waitingBots.isEmpty)
         XCTAssertNil(hub.requester(for: pending))
@@ -119,7 +121,7 @@ final class BotHubTests: XCTestCase {
         let main = request("direct", room: "h1", actor: actor)
         let room = RoomListItemDTO(id: "shared", tenantId: "team", kind: "group", name: "Team", memberPreview: [actor])
         let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(rooms: [room]),
-                         live: LiveScopeDTO(pendingDecisions: [shared, main]), helpers: helpers, agents: [])
+                         live: LiveScopeDTO(pendingDecisions: [shared, main]), helpers: helpers, agents: [], viewerID: "viewer")
         XCTAssertEqual(hub.pending.map(\.messageId), ["message-review", "message-direct"])
         XCTAssertNil(hub.requester(for: shared))
         XCTAssertNil(hub.bot(for: actor, in: "shared"))
@@ -130,7 +132,7 @@ final class BotHubTests: XCTestCase {
         let thread = PendingDecisionDTO(roomId: "off-page", roomName: "Thread", roomKind: "thread",
                                         parentRoomId: room.id, messageId: "source", card: main.card)
         let other = BotHub(tenant: "team", roomScope: RoomsScopeDTO(),
-                           live: LiveScopeDTO(pendingDecisions: [thread]), helpers: [helpers[0]], agents: [])
+                           live: LiveScopeDTO(pendingDecisions: [thread]), helpers: [helpers[0]], agents: [], viewerID: "viewer")
         XCTAssertEqual(other.requester(for: thread)?.id, "helper:h1")
         XCTAssertEqual(other.bot(in: thread.roomId, actorID: actor.id)?.requests.first?.messageId, "source")
         XCTAssertEqual(other.waitingBots.count, 1)
@@ -149,7 +151,7 @@ final class BotHubTests: XCTestCase {
         let item = PendingDecisionDTO(roomId: "room", roomName: "Team\u{202E}", card: card)
         let helper = HelperDTO(id: "helper", tenantId: "team", agentId: actor.id, roomId: "room", name: "Alias")
         let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(pendingDecisions: [item]),
-                         live: LiveScopeDTO(), helpers: [helper], agents: [])
+                         live: LiveScopeDTO(), helpers: [helper], agents: [], viewerID: "viewer")
         let owner = try XCTUnwrap(hub.requester(for: item))
         XCTAssertEqual(owner.name, "Alias")
         for candidate in [nil, owner] {
@@ -167,7 +169,7 @@ final class BotHubTests: XCTestCase {
             card: DecisionCardDTO(decisionId: "review", kind: "question", title: "Review\u{202E}\nnow\r", requester: actor))
         let helper = HelperDTO(id: "helper", tenantId: "team", agentId: actor.id, roomId: "room", name: "Alias")
         let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(pendingDecisions: [item]),
-                         live: LiveScopeDTO(), helpers: [helper], agents: [])
+                         live: LiveScopeDTO(), helpers: [helper], agents: [], viewerID: "viewer")
         let owner = try XCTUnwrap(hub.requester(for: item))
         let preview = HubRequestPreview(item: item, bot: owner, language: .en)
         XCTAssertEqual(preview.title, "Review now")
@@ -196,6 +198,33 @@ final class BotHubTests: XCTestCase {
         XCTAssertNil(hub.bot(for: run, in: "group"))
         XCTAssertNil(hub.bot(for: otherRun, in: "foreign"))
         XCTAssertFalse(hub.acceptsAgent(ActorRefDTO(id: "a", tenantId: "other")))
+    }
+
+    func testUnanchoredRecapBelongsToTheRoomAndNeverBorrowsAMessage() {
+        let run = RoomRunStatusDTO(runId: "job", roomId: "room", status: "completed")
+        XCTAssertNil(run.explicitMessageSource)
+        XCTAssertNil(LiveRunsOrdering.roomSummary([run], roomId: "other"))
+        XCTAssertEqual(LiveRunsOrdering.roomSummary([run], roomId: "room")?.id, run.id)
+        let linked = RoomRunStatusDTO(runId: "linked", roomId: "room", status: "completed", sourceMessageId: " message ")
+        XCTAssertEqual(linked.explicitMessageSource?.messageId, "message")
+        XCTAssertNil(LiveRunsOrdering.roomSummary([linked], roomId: "room"))
+        let active = RoomRunStatusDTO(runId: "active", roomId: "room", status: "active", sourceMessageId: " ")
+        XCTAssertNil(LiveRunsOrdering.roomSummary([run, active], roomId: "room"))
+    }
+
+    func testSessionSearchMatchesDisplayedHelperAndOriginalNameWithoutSkippingFilters() {
+        let peer = ActorRefDTO(id: "bot", tenantId: "team", displayName: "Scout")
+        let room = RoomListItemDTO(id: "room", tenantId: "team", kind: "direct", name: "Research", directPeer: peer)
+        let helper = HelperDTO(id: "helper", tenantId: "team", agentId: peer.id, roomId: room.id, name: "Atlas")
+        let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(rooms: [room]),
+                         live: LiveScopeDTO(), helpers: [helper], agents: [])
+        func matches(_ query: String, _ filter: RoomsFilter) -> [String] {
+            RoomOrganizationEngine.filterRooms([room], filter: filter, query: query, workingRoomIds: [:],
+                runningTasksByRoom: [:], pendingRoomIds: [], sessionTitle: hub.sessionTitle).map(\.id)
+        }
+        XCTAssertEqual(matches("atLAS", .direct), [room.id])
+        XCTAssertEqual(matches("Research", .all), [room.id])
+        XCTAssertTrue(matches("Atlas", .unread).isEmpty)
     }
 
     func testSharedAgentMustNotCombineSeparateHelpers() {

@@ -105,7 +105,7 @@ struct BotProfileView: View {
             panel("runs", count: runs.count) {
                 ForEach(runs) { run in
                     Button {
-                        store.showChat(run.roomId, focus: run.sourceMessageId, bot: bot)
+                        store.showChat(run.roomId, focus: run.explicitMessageSource?.messageId, bot: bot)
                     } label: {
                         let title = run.visibilityTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         HubLines(title: title.isEmpty ? store.roomDisplayName(forRoomId: run.roomId) : title,

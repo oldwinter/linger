@@ -8,12 +8,22 @@ import LingerDomain
 extension LingerAppStore {
     // MARK: - Computed Live Ops Overview & Tab Badge Counts (1:1 with Android PR #1386 & #1802)
 
+    // Keep the raw snapshot so a core-only identity update can restore the viewer's requests.
+    var viewerLiveScope: LiveScopeDTO {
+        let viewer = effectiveActorIdForDecisions
+        let tenant = core.tenantId ?? activeHostProfile?.tenantId
+        var scope = liveScope
+        scope.pendingDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
+        scope.snoozedDecisions.removeAll { !$0.isVisible(to: viewer, tenant: tenant) }
+        return scope
+    }
+
     public var liveRoomNamesMap: [String: String] {
         var map: [String: String] = [:]
         for room in roomsScope.rooms where !room.id.isEmpty {
             map[room.id] = room.name
         }
-        for dec in liveScope.pendingDecisions where !dec.roomId.isEmpty && !dec.roomName.isEmpty {
+        for dec in viewerLiveScope.pendingDecisions where !dec.roomId.isEmpty && !dec.roomName.isEmpty {
             if map[dec.roomId] == nil { map[dec.roomId] = dec.roomName }
         }
         for term in liveScope.blockedTerminals {
@@ -25,26 +35,24 @@ extension LingerAppStore {
     }
 
     public var liveOverviewSnapshot: LiveOverviewSnapshot {
-        LiveOverviewEngine.project(scope: liveScope, filters: liveFilterState)
+        LiveOverviewEngine.project(scope: viewerLiveScope, filters: liveFilterState)
     }
 
     public var liveUnfilteredOverviewCount: Int {
-        LiveOverviewEngine.project(scope: liveScope, filters: LiveOpsFilterState()).totalVisibleCount
+        LiveOverviewEngine.project(scope: viewerLiveScope, filters: LiveOpsFilterState()).totalVisibleCount
     }
 
     public var liveAvailableRooms: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableRooms(scope: liveScope, roomNames: liveRoomNamesMap)
+        LiveOverviewEngine.availableRooms(scope: viewerLiveScope, roomNames: liveRoomNamesMap)
     }
 
     public var liveAvailableAssistants: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableAgents(scope: liveScope)
+        LiveOverviewEngine.availableAgents(scope: viewerLiveScope)
     }
 
     public var liveNeedsYouCount: Int {
-        max(
-            LiveRunsOrdering.needsYouCount(liveScope),
-            core.pendingDecisionCount + core.blockedTerminalCount
-        )
+        // The core aggregate includes other owners and has no actor metadata.
+        LiveRunsOrdering.needsYouCount(viewerLiveScope, blockedTerminalCount: core.blockedTerminalCount)
     }
 
     public var liveRunsBadgeCount: Int {
@@ -274,7 +282,8 @@ extension LingerAppStore {
         }
     }
 
-    internal func ensureSourceMessageLoaded(roomId: String, messageId: String, pageLoaded: Bool = false) async {
+    @discardableResult
+    internal func ensureSourceMessageLoaded(roomId: String, messageId: String, pageLoaded: Bool = false) async -> Bool {
         let generation = hubGeneration
         if !pageLoaded && roomDetailsById[roomId]?.messages.contains(where: { $0.id == messageId }) != true {
             await refreshRoomDetail(roomId: roomId, loadFromServer: true)
@@ -286,9 +295,10 @@ extension LingerAppStore {
                   let detail = roomDetailsById[roomId], detail.hasMore,
                   !detail.messages.contains(where: { $0.id == messageId }),
                   let oldest = detail.messages.first?.id, !oldest.isEmpty,
-                  visited.insert(oldest).inserted else { return }
-            await loadEarlierMessages(roomId: roomId)
+                  visited.insert(oldest).inserted else { break }
+            guard await loadEarlierMessages(roomId: roomId) else { return false }
         }
+        return generation == hubGeneration && !Task.isCancelled
     }
 
     // MARK: - Live Inbox & Run Operations (Real Go CoreBridge Dispatches)

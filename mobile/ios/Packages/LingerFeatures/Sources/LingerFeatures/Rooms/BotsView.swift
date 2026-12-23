@@ -28,7 +28,7 @@ struct BotsView: View {
                     }
                 }
                 HStack {
-                    Text(store.hubText("allBots")).font(.headline)
+                    Text(store.hubText("allBots")).font(.headline).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button { store.openHelpers() } label: {
                         Text(store.hubText("manage")).font(.subheadline).foregroundStyle(colors.hubHint)
