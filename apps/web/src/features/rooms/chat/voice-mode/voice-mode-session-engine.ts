@@ -135,37 +135,52 @@ export function runVoiceModeSession({
     roomId,
     tenantId,
   };
-  const prepareMessage = (text: string, eventId: string): VoiceModeTurnSend => {
+  const prepareMessageWithChannel = (
+    text: string,
+    eventId: string,
+  ): {
+    readonly send: VoiceModeTurnSend;
+    readonly usesDirectOffscreenSender: boolean;
+  } => {
     const prepared = binding(roomId)?.prepareSend(text, eventId);
-    if (prepared) return prepared;
+    if (prepared) {
+      return { send: prepared, usesDirectOffscreenSender: false };
+    }
     // Like the composer's, the first send fixes the turn's one key.
     let first: { voiceLiveTurn?: Parameters<VoiceModeTurnSend>[0] } | undefined;
-    return (voiceLiveTurn, onQueued, onCommitted) => {
-      first ??= { voiceLiveTurn };
-      // Run the exact same main-room + side-chat + owner-matched queue check
-      // as `sendVoiceTurnToRoom` BEFORE calling `onQueued` so blocked turns
-      // never flash a `sending` snapshot or invoke `POST`.
-      if (hasPendingLocalQueueForVoiceRoom(target)) {
-        return Promise.reject(
-          new Error(
-            translate(modelRecoveryLingerxMessages.queueMixedOrderBlockedError),
-          ),
-        );
-      }
-      // Without a composer here no live words are shown in this Room.
-      onQueued?.();
-      return sendVoiceTurnToRoom({
-        composition: roomMessageSender(runtime.client),
-        eventId,
-        onCommitted,
-        prefix,
-        queryClient,
-        target,
-        text,
-        voiceLiveTurn: first.voiceLiveTurn,
-      });
+    return {
+      send: (voiceLiveTurn, onQueued, onCommitted) => {
+        first ??= { voiceLiveTurn };
+        // Run the exact same main-room + side-chat + owner-matched queue check
+        // as `sendVoiceTurnToRoom` BEFORE calling `onQueued` so blocked turns
+        // never flash a `sending` snapshot or invoke `POST`.
+        if (hasPendingLocalQueueForVoiceRoom(target)) {
+          return Promise.reject(
+            new Error(
+              translate(
+                modelRecoveryLingerxMessages.queueMixedOrderBlockedError,
+              ),
+            ),
+          );
+        }
+        // Without a composer here no live words are shown in this Room.
+        onQueued?.();
+        return sendVoiceTurnToRoom({
+          composition: roomMessageSender(runtime.client),
+          eventId,
+          onCommitted,
+          prefix,
+          queryClient,
+          target,
+          text,
+          voiceLiveTurn: first.voiceLiveTurn,
+        });
+      },
+      usesDirectOffscreenSender: true,
     };
   };
+  const prepareMessage = (text: string, eventId: string): VoiceModeTurnSend =>
+    prepareMessageWithChannel(text, eventId).send;
   let mode: "live" | "dictation" = modes.live ? "live" : "dictation";
   let arbiter: VoiceLiveArbiter | undefined;
   let connection: VoiceLiveConnection | undefined;
@@ -350,14 +365,22 @@ export function runVoiceModeSession({
     continuationOf?: string | null,
   ) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text, continuationOf);
-    const send = prepareMessage(text, eventId);
+    const { send, usesDirectOffscreenSender } = prepareMessageWithChannel(
+      text,
+      eventId,
+    );
     // Keep the live draft visible until the outbox shows this turn synchronously,
-    // avoiding an empty-frame collapse before PendingMessageRow mounts. Evaluate
-    // `sendingImmediately` dynamically at handoff so a local queue populated
-    // while an earlier turn was in flight never flashes `sending: true`.
+    // avoiding an empty-frame collapse before PendingMessageRow mounts. Bind
+    // `sendingImmediately` to THIS turn's prepared channel (not live `binding`),
+    // so an off-screen turn that will execute via the direct sender always
+    // re-checks `hasPendingLocalQueueForVoiceRoom(target)` even if the composer
+    // remounts before handoff.
     return Object.assign(
       (onQueued?: () => void, onCommitted?: (messageId: string) => void) => {
-        if (!binding(roomId) && hasPendingLocalQueueForVoiceRoom(target)) {
+        if (
+          usesDirectOffscreenSender &&
+          hasPendingLocalQueueForVoiceRoom(target)
+        ) {
           return send(undefined, onQueued, onCommitted);
         }
         dictationConnection?.cancelReplySpeech?.("user_turn");
@@ -377,7 +400,9 @@ export function runVoiceModeSession({
       {
         keepsText: true,
         sendingImmediately: () =>
-          Boolean(binding(roomId)) || !hasPendingLocalQueueForVoiceRoom(target),
+          usesDirectOffscreenSender
+            ? !hasPendingLocalQueueForVoiceRoom(target)
+            : true,
       },
     );
   };

@@ -97,6 +97,7 @@ export interface LocalQueueDispatchAttemptRecord {
   readonly attemptStartedAtMs: number;
   readonly baselineRunIds: readonly string[];
   readonly observedNewRunId: string | null;
+  readonly observingActiveSend: boolean;
 }
 
 /**
