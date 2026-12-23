@@ -1,5 +1,10 @@
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import type { Translate } from "@/i18n/language";
+import {
+  inTurn,
+  offDevice,
+  stoppedBeforeSend,
+} from "@/features/system-monitor/network-activity-scope";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
@@ -101,10 +106,6 @@ interface ActivityRecord {
     TeamHubRuntimePresentationEventRecord["event"],
     { type: "activity.finished" }
   >["outcome"];
-}
-
-function isOffDeviceBoundary(boundary: ActivityEvent["boundary"]): boolean {
-  return boundary === "internet" || boundary === "lan" || boundary === "proxy";
 }
 
 function normalizeSampleLabel(value: string | undefined): string {
@@ -428,11 +429,40 @@ export function deriveRoomActionReceipts(
     let inboundSum = 0;
     let outboundEstimated = false;
     let matchedTurnNetwork = false;
+    let uncertain = false;
+    let proxySent = 0;
+    let proxyEstimated = false;
     const outboundTargets: string[] = [];
+    const selection = { room: roomId, turn: runStatus.run_id };
+    const seen = new Set<string>();
 
     for (const event of networkEvents) {
-      if (event.room !== roomId || event.turn !== runStatus.run_id) continue;
-      if (!isOffDeviceBoundary(event.boundary)) continue;
+      if (!inTurn(event, selection) || stoppedBeforeSend(event)) continue;
+      // A request can emit several byte deltas with the same id. Ignore
+      // replayed samples, not subsequent transfers on the same request.
+      const key = JSON.stringify([
+        event.id,
+        event.at,
+        event.source,
+        event.kind,
+        event.boundary,
+        event.target,
+        event.state,
+        event.sent,
+        event.received,
+      ]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!offDevice(event)) {
+        if (event.boundary === "proxy" || event.boundary === "unknown") {
+          uncertain = true;
+        }
+        if (event.boundary === "proxy" && event.sent > 0) {
+          proxySent += event.sent;
+          proxyEstimated ||= event.estimated;
+        }
+        continue;
+      }
       matchedTurnNetwork = true;
       outboundSum += Math.max(0, event.sent);
       inboundSum += Math.max(0, event.received);
@@ -450,10 +480,9 @@ export function deriveRoomActionReceipts(
       }
     }
 
-    const outboundBytes =
-      networkObserved || matchedTurnNetwork ? outboundSum : null;
-    const inboundBytes =
-      networkObserved || matchedTurnNetwork ? inboundSum : null;
+    const measured = (networkObserved || matchedTurnNetwork) && !uncertain;
+    const outboundBytes = outboundSum > 0 || measured ? outboundSum : null;
+    const inboundBytes = matchedTurnNetwork || measured ? inboundSum : null;
 
     // Suppress receipt on trivial conversational turns with no multi-step tool
     // work or external boundary crossing.
@@ -461,7 +490,7 @@ export function deriveRoomActionReceipts(
       totalSteps >= 2 ||
       externalAppBuckets.size > 0 ||
       hasCrossBoundaryOrSideEffect ||
-      (totalSteps >= 1 && outboundBytes !== null && outboundBytes > 0);
+      (totalSteps >= 1 && (outboundSum > 0 || proxySent > 0));
     if (!shouldDisplay) continue;
 
     const readItems: ActionReceiptReadItem[] = [];
@@ -511,6 +540,10 @@ export function deriveRoomActionReceipts(
       outboundBytes,
       outboundEstimated,
       outboundTargets,
+      proxy:
+        proxySent > 0
+          ? { sent: proxySent, estimated: proxyEstimated }
+          : undefined,
       readItems,
       roomId,
       runId: runStatus.run_id,

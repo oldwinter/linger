@@ -1,0 +1,9 @@
+{
+  "receiptNetwork": {
+    "confirmed": "已确认外发 {traffic}",
+    "label": "网络活动",
+    "proxyDetails": "{sent} 已到本机代理，最终去向无法确认。",
+    "proxyEstimate": "约 {sent} 已到本机代理，最终去向无法确认。",
+    "proxySummary": "去向未确认"
+  }
+}

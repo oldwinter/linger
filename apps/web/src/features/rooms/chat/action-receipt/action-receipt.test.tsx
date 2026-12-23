@@ -12,6 +12,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, ToastViewport } from "@/components/ui/toast";
 import ComposerNetwork from "@/features/system-monitor/composer-network";
+import {
+  inTurn,
+  offDevice,
+  totals,
+} from "@/features/system-monitor/network-activity";
 import NetworkActivityPanel from "@/features/system-monitor/network-activity-panel";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -555,6 +560,166 @@ describe("Semantic Action Receipt model", () => {
     expect(screen.getByTestId("action-receipt-toggle")).toHaveTextContent(
       "Outbound 1.2 KB",
     );
+  });
+});
+
+describe("Action receipt network evidence", () => {
+  const proxy = netEvent({
+    boundary: "proxy",
+    kind: "unknown",
+    received: 0,
+    sent: 1024,
+    source: "model",
+    state: "complete",
+    target: "proxy.invalid",
+  });
+  const internet = {
+    ...proxy,
+    id: "remote",
+    boundary: "internet",
+    target: "example.org",
+  };
+
+  function receiptFor(networkEvents: ActivityEvent[], networkObserved = true) {
+    return deriveRoomActionReceipts({
+      messages: [agentMessage("reply", "2026-12-15T10:00:08Z")],
+      networkEvents,
+      networkObserved,
+      roomId: "room_1",
+      runStatuses: [completedRun("run_2")],
+      runtimePresentationEventsByRunStatusId: {
+        run_2: [1, 2].map((i) =>
+          activityEvent(
+            "run_2",
+            i,
+            {
+              activity_id: String(i),
+              kind: "read",
+              title: "notes.md",
+              type: "activity.started",
+            },
+            "reply",
+          ),
+        ),
+      },
+    })[0]!;
+  }
+
+  it.each([
+    ["local", [{ ...proxy, boundary: "local" }], 0],
+    ["proxy", [proxy], null],
+    [
+      "three proxies",
+      [proxy, { ...proxy, id: "two" }, { ...proxy, id: "three" }],
+      null,
+    ],
+    ["unknown", [{ ...proxy, boundary: "unknown" }], null],
+    ["blocked before send", [{ ...internet, state: "blocked", sent: 0 }], 0],
+    ["Internet", [internet], 1024],
+    ["LAN", [{ ...internet, boundary: "lan" }], 1024],
+    ["mixed", [proxy, internet], 1024],
+    [
+      "another room or turn",
+      [
+        { ...proxy, room: "other" },
+        { ...internet, turn: "other" },
+      ],
+      0,
+    ],
+  ] as const)("matches Network activity for %s", (_, events, expected) => {
+    const receipt = receiptFor([...events]);
+    const confirmed = events.filter(
+      (e) => inTurn(e, { room: "room_1", turn: "run_2" }) && offDevice(e),
+    );
+    expect(receipt.outboundBytes).toBe(expected);
+    expect(receipt.outboundBytes ?? 0).toBe(totals(confirmed).up);
+    expect(receipt.outboundTargets).toEqual(confirmed.map((e) => e.target));
+    expect(receipt.untouched.includes("off_device")).toBe(expected === 0);
+    expect(shouldShowActionReceipt(receipt, "egress_only")).toBe(
+      expected === 1024,
+    );
+    expect(shouldShowActionReceipt(receipt, "always")).toBe(true);
+    expect(shouldShowActionReceipt(receipt, "hidden")).toBe(false);
+  });
+
+  it("keeps missing measurements unknown and connector writes independent", () => {
+    expect(receiptFor([], false).outboundBytes).toBeNull();
+    const receipt = receiptFor([proxy], false);
+    expect(receipt.outboundBytes).toBeNull();
+    expect(
+      shouldShowActionReceipt(
+        {
+          ...receipt,
+          externalAppActions: makeOffDeviceReceipt("reply").externalAppActions,
+        },
+        "egress_only",
+      ),
+    ).toBe(true);
+  });
+
+  it("counts distinct samples once and keeps proxy estimates out of confirmed traffic", () => {
+    const estimated = { ...proxy, estimated: true, received: 128 };
+    const receipt = receiptFor([
+      estimated,
+      { ...estimated },
+      { ...proxy, id: "two" },
+      { ...proxy, id: "three" },
+      internet,
+      { ...internet },
+    ]);
+    expect(receipt).toMatchObject({
+      outboundBytes: 1024,
+      inboundBytes: 0,
+      outboundEstimated: false,
+      outboundTargets: ["example.org"],
+      proxy: { sent: 3072, estimated: true },
+    });
+    expect(
+      receiptFor([proxy, { ...internet, estimated: true }]).outboundEstimated,
+    ).toBe(true);
+    expect(
+      receiptFor([internet, { ...internet, at: internet.at + 1 }])
+        .outboundBytes,
+    ).toBe(2048);
+    upsertMessageActionReceipts([receipt]);
+    render(<ActionReceiptBar messageId="reply" />);
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("1.0 KB sent");
+    expect(details).toHaveTextContent("About 3.0 KB reached the local proxy");
+    expect(details).not.toHaveTextContent("proxy.invalid");
+  });
+
+  it("preserves proxy uncertainty through expiry without carrying it to other rooms or runs", () => {
+    upsertMessageActionReceipts([receiptFor([proxy]), receiptFor([])]);
+    render(<ActionReceiptBar messageId="reply" />);
+    const toggle = screen.getByRole("button", {
+      name: "Show action receipt details",
+    });
+    expect(toggle).toHaveTextContent("Destination unknown");
+    expect(toggle).toHaveAccessibleDescription("Destination unknown");
+    fireEvent.click(toggle);
+    const details = screen.getByTestId("action-receipt-details");
+    expect(details).toHaveTextContent("1.0 KB reached the local proxy");
+    expect(details).not.toHaveTextContent(
+      /stayed on this device|off-device uploads|Nothing modified or sent/,
+    );
+    act(() =>
+      upsertMessageActionReceipts([
+        receiptFor([proxy, { ...proxy, id: "two" }]),
+      ]),
+    );
+    expect(details).toHaveTextContent("2.0 KB reached the local proxy");
+    for (const scope of [{ roomId: "other" }, { runId: "other" }]) {
+      act(() =>
+        upsertMessageActionReceipts([
+          receiptFor([proxy, internet]),
+          { ...receiptFor([]), ...scope },
+        ]),
+      );
+      expect(toggle).toHaveTextContent("Outbound 0 B");
+      expect(details).not.toHaveTextContent("local proxy");
+    }
   });
 });
 

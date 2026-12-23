@@ -17,7 +17,10 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { actionReceiptMessages as m } from "./action-receipt.messages";
+import {
+  actionReceiptMessages as m,
+  receiptNetworkMessages as network,
+} from "./action-receipt.messages";
 import {
   collapseReceiptSamples,
   formatActionReceiptVisibilityLabel,
@@ -203,7 +206,13 @@ function ActionReceiptDetailsCard({
         <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
         <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
           <div>
-            {wroteParts.length > 0 ? wroteParts.join(sep) : t(m.wroteNone)}
+            {wroteParts.length > 0
+              ? wroteParts.join(sep)
+              : t(
+                  receipt.proxy || receipt.outboundBytes === null
+                    ? m.summaryWroteNone
+                    : m.wroteNone,
+                )}
           </div>
           {wroteSamples.length > 0 ? (
             <p className="mt-0.5 truncate text-[11px] text-app-muted">
@@ -219,12 +228,16 @@ function ActionReceiptDetailsCard({
             : t(m.untouchedNone)}
         </dd>
 
-        <dt className="font-medium text-app-muted">{t(m.labelOutbound)}</dt>
+        <dt className="font-medium text-app-muted">
+          {t(receipt.proxy ? network.label : m.labelOutbound)}
+        </dt>
         <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
           {receipt.outboundBytes === null ? (
-            <span className="text-app-muted">
-              {t(m.summaryOutboundUnavailable)}
-            </span>
+            receipt.proxy ? null : (
+              <span className="text-app-muted">
+                {t(m.summaryOutboundUnavailable)}
+              </span>
+            )
           ) : isZeroOutbound ? (
             <span className="font-medium text-app-success">
               {t(m.outboundZeroLocal)}
@@ -247,6 +260,18 @@ function ActionReceiptDetailsCard({
               ) : null}
             </div>
           )}
+          {receipt.proxy ? (
+            <p className="text-app-muted">
+              {t(
+                receipt.proxy.estimated
+                  ? network.proxyEstimate
+                  : network.proxyDetails,
+                {
+                  sent: formatReceiptBytes(receipt.proxy.sent),
+                },
+              )}
+            </p>
+          ) : null}
         </dd>
       </dl>
 
@@ -366,12 +391,12 @@ export function ActionReceiptBarView({
   const hasOffDeviceEgress = hasActionReceiptOffDeviceEgress(receipt);
   const outboundSummary =
     receipt.outboundBytes !== null
-      ? t(m.summaryOutbound, {
+      ? t(receipt.proxy ? network.confirmed : m.summaryOutbound, {
           traffic: `${formatReceiptBytes(receipt.outboundBytes)}${
             receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""
           }`,
         })
-      : t(m.summaryOutboundUnavailable);
+      : t(receipt.proxy ? network.proxySummary : m.summaryOutboundUnavailable);
 
   // Keep the 1-line collapsed bar concise (read + wrote + outbound) so desktop
   // and 375px mobile views stay scannable; full untouched scope sits inside the
@@ -430,12 +455,15 @@ export function ActionReceiptBarView({
     <section
       aria-label={t(m.receiptRegionAria)}
       className="mt-1.5 flex max-w-full flex-col items-start"
-      data-egress-tone={hasOffDeviceEgress ? "off-device" : "local"}
+      data-egress-tone={
+        hasOffDeviceEgress ? "off-device" : isZeroOutbound ? "local" : "unknown"
+      }
       data-testid="agent-action-receipt"
     >
       <div className="group/receipt inline-flex max-w-full items-center gap-1">
         <button
           aria-controls={detailsId}
+          aria-describedby={`${detailsId}-network`}
           aria-expanded={expanded}
           aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
           className={cn(
@@ -474,6 +502,7 @@ export function ActionReceiptBarView({
                 ? "font-medium text-app-warning"
                 : "text-app-muted",
             )}
+            id={`${detailsId}-network`}
           >
             {outboundSummary}
           </span>

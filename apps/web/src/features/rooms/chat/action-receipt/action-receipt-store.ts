@@ -58,11 +58,13 @@ export interface MessageActionReceipt {
   readonly writeItems: readonly ActionReceiptWriteItem[];
   readonly externalAppActions: readonly ActionReceiptExternalAppAction[];
   readonly untouched: readonly ActionReceiptUntouchedKind[];
-  /** Null when Network Activity monitoring is unavailable (e.g. remote mode). */
+  /** Null when monitoring is unavailable or the destination is uncertain. */
   readonly outboundBytes: number | null;
   readonly inboundBytes: number | null;
   readonly outboundEstimated: boolean;
   readonly outboundTargets: readonly string[];
+  /** First-hop bytes only. Never add these to confirmed off-device totals. */
+  readonly proxy?: { readonly sent: number; readonly estimated: boolean };
 }
 
 const receiptsByMessageId = new Map<string, MessageActionReceipt>();
@@ -147,6 +149,8 @@ function isSameReceipt(
     existing.outboundBytes === next.outboundBytes &&
     existing.inboundBytes === next.inboundBytes &&
     existing.outboundEstimated === next.outboundEstimated &&
+    existing.proxy?.sent === next.proxy?.sent &&
+    existing.proxy?.estimated === next.proxy?.estimated &&
     sameStringList(existing.untouched, next.untouched) &&
     sameStringList(existing.outboundTargets, next.outboundTargets) &&
     sameItems(existing.readItems, next.readItems, (item) => item.kind) &&
@@ -171,23 +175,26 @@ export function upsertMessageActionReceipts(
   for (const incoming of nextReceipts) {
     if (!incoming.messageId) continue;
     const existing = receiptsByMessageId.get(incoming.messageId);
-    const merged: MessageActionReceipt =
+    let merged = incoming;
+    if (
       existing &&
+      existing.roomId === incoming.roomId &&
       existing.runId === incoming.runId &&
-      existing.outboundBytes !== null &&
-      existing.outboundBytes > 0 &&
-      (incoming.outboundBytes === null || incoming.outboundBytes === 0)
-        ? {
-            ...incoming,
-            outboundBytes: existing.outboundBytes,
-            inboundBytes: existing.inboundBytes,
-            outboundEstimated: existing.outboundEstimated,
-            outboundTargets: existing.outboundTargets,
-            untouched: incoming.untouched.filter(
-              (item) => item !== "off_device",
-            ),
-          }
-        : incoming;
+      (existing.proxy || existing.outboundBytes)
+    ) {
+      // The two observations can age out independently. Keep the last
+      // snapshot of each without accumulating repeated polls.
+      const confirmed = incoming.outboundBytes ? incoming : existing;
+      merged = {
+        ...incoming,
+        outboundBytes: confirmed.outboundBytes,
+        inboundBytes: confirmed.inboundBytes,
+        outboundEstimated: confirmed.outboundEstimated,
+        outboundTargets: confirmed.outboundTargets,
+        proxy: incoming.proxy ?? existing.proxy,
+        untouched: incoming.untouched.filter((item) => item !== "off_device"),
+      };
+    }
 
     if (isSameReceipt(existing, merged)) continue;
     if (existing) {

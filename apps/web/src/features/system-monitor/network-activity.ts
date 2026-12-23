@@ -12,12 +12,17 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubTransportError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import {
+  inTurn,
+  offDevice,
+  stoppedBeforeSend,
+  type Selection,
+} from "./network-activity-scope";
+
+export { inTurn, offDevice, stoppedBeforeSend, type Selection };
+
 type Control = components["schemas"]["NetworkActivityControl"];
 
-export interface Selection {
-  room?: string;
-  turn?: string;
-}
 interface DesktopSnapshot {
   updates: ActivityEvent[];
   daemon: ActivityEvent[] | null;
@@ -56,26 +61,10 @@ export function totals(events: ActivityEvent[]) {
 export function sentLabel(usage: ReturnType<typeof totals>) {
   return (usage.estimate ? "≈ " : "") + byteLabel(usage.up);
 }
-export function offDevice(e: ActivityEvent) {
-  return (
-    !stoppedBeforeSend(e) && (e.boundary === "internet" || e.boundary === "lan")
-  );
-}
-export function stoppedBeforeSend(e: ActivityEvent) {
-  return e.state === "blocked" && e.sent === 0 && e.received === 0;
-}
 
 export function backgroundJob(e: ActivityEvent) {
   return (
     !e.room && !e.turn && (e.source === "update" || e.source === "download")
-  );
-}
-export function inTurn(e: ActivityEvent, selection: Selection) {
-  return Boolean(
-    selection.room &&
-    selection.turn &&
-    e.room === selection.room &&
-    e.turn === selection.turn,
   );
 }
 export function activityWindow(
