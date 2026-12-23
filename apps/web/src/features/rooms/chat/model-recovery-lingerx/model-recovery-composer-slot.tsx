@@ -4,6 +4,7 @@ import { type MutableRefObject, useMemo } from "react";
 import { showToast } from "@/components/ui/toast-store";
 import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
 import { getLocalQueueAuthEpoch } from "@/features/rooms/room-drafts";
+import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
 import type { LocalComputer } from "../../members/agent-move-target";
@@ -20,8 +21,12 @@ import {
   enqueueLocalQueueItem,
   localQueueStorageKey,
   type LocalQueueScope,
+  updateLocalQueueRuntimeState,
 } from "./local-queue-storage";
-import { isLocalModelTarget } from "./model-recovery-classifier";
+import {
+  isLocalModelTarget,
+  resolveQueueBlockingRunState,
+} from "./model-recovery-classifier";
 import { modelRecoveryLingerxMessages as m } from "./model-recovery-lingerx.messages";
 import {
   buildLocalModelsCenterHref,
@@ -38,7 +43,12 @@ export function notifyQueueMixedOrderBlocked(): void {
 }
 
 export function notifyQueueEnqueueFailure(
-  reason: "empty" | "invalid_scope" | "limit_exceeded" | "storage_error",
+  reason:
+    | "empty"
+    | "invalid_scope"
+    | "limit_exceeded"
+    | "stale_epoch"
+    | "storage_error",
 ): void {
   if (reason === "limit_exceeded") {
     showToast({ message: translate(m.queueFullError), tone: "neutral" });
@@ -53,10 +63,14 @@ export function notifyQueueEnqueueFailure(
  * switched account/room while the dynamic import was in flight.
  */
 export function enqueueDeferredLocalQueue(input: {
+  readonly agentWorking?: boolean;
   readonly capturedAuthEpoch: number;
   readonly capturedScopeKey: string;
   readonly composition: MessageComposition;
+  readonly directAgentId?: string;
   readonly getLatestScopeKey: () => string;
+  readonly roomId?: string;
+  readonly runStatuses?: readonly TeamHubRunStatus[];
   readonly scope: LocalQueueScope;
 }): boolean {
   if (
@@ -65,10 +79,39 @@ export function enqueueDeferredLocalQueue(input: {
   ) {
     return false;
   }
-  const res = enqueueLocalQueueItem(input.scope, input.composition);
+  const res = enqueueLocalQueueItem(
+    input.scope,
+    input.composition,
+    input.capturedAuthEpoch,
+  );
   if (!res.ok) {
     notifyQueueEnqueueFailure(res.reason);
     return false;
+  }
+  // Cold-path parity with LocalQueueBar hot enqueue: immediately record any
+  // active foreground run (`targetRunId`) so `active -> empty -> late aborted`
+  // holds safely on the very first Ctrl+Enter before LocalQueueBar mounts.
+  const blocking = resolveQueueBlockingRunState({
+    agentId: input.directAgentId,
+    roomId: input.roomId,
+    runStatuses: input.runStatuses ?? [],
+  });
+  if (input.agentWorking || blocking.kind === "working") {
+    updateLocalQueueRuntimeState(
+      input.scope,
+      (current) =>
+        current.trackedDispatchedTurn
+          ? current
+          : {
+              ...current,
+              trackedDispatchedTurn: {
+                kind: "existing_active_run",
+                targetRunId:
+                  blocking.kind === "working" ? blocking.runId : null,
+              },
+            },
+      input.capturedAuthEpoch,
+    );
   }
   return true;
 }

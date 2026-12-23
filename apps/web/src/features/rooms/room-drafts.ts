@@ -230,17 +230,30 @@ export function localQueueScopeStorageKey(scope: {
   });
 }
 
+function parseJsonRecord(raw: string | null) {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Lightweight probe used by RoomChatComposerSection so the lazy local-queue
- * bundle only loads on mount when persisted follow-up items exist for this
- * scope or an owner switch needs cleanup.
+ * Lightweight probe used by RoomChatComposerSection and off-screen Voice Mode
+ * to check for persisted local-queue items. Pass `includeOwnerMismatch = false`
+ * for FIFO send guards so foreign-account residue never blocks the current user.
  */
-export function hasStoredLocalQueue(scope: {
-  readonly accountId: string;
-  readonly roomId: string;
-  readonly sideChatId?: string | null;
-  readonly tenantId: string;
-}): boolean {
+export function hasStoredLocalQueue(
+  scope: {
+    readonly accountId: string;
+    readonly roomId: string;
+    readonly sideChatId?: string | null;
+    readonly tenantId: string;
+  },
+  includeOwnerMismatch = true,
+): boolean {
   if (!scope.accountId.trim() || !scope.tenantId.trim() || !scope.roomId.trim())
     return false;
   try {
@@ -248,19 +261,19 @@ export function hasStoredLocalQueue(scope: {
     if (!storage) return false;
     const ownerRaw = storage.getItem(localQueuedPromptsOwnerKey);
     if (ownerRaw !== null) {
-      try {
-        const parsed: unknown = JSON.parse(ownerRaw);
-        if (
-          !isRecord(parsed) ||
-          parsed.accountId !== scope.accountId ||
-          parsed.tenantId !== scope.tenantId
-        )
-          return true;
-      } catch {
-        return true;
-      }
+      const owner = parseJsonRecord(ownerRaw);
+      if (
+        !owner ||
+        owner.accountId !== scope.accountId ||
+        owner.tenantId !== scope.tenantId
+      )
+        return includeOwnerMismatch;
     }
-    return storage.getItem(localQueueScopeStorageKey(scope)) !== null;
+    const raw = storage.getItem(localQueueScopeStorageKey(scope));
+    if (raw === null) return false;
+    if (includeOwnerMismatch) return true;
+    const data = parseJsonRecord(raw);
+    return Boolean(data && Array.isArray(data.items) && data.items.length > 0);
   } catch {
     return false;
   }

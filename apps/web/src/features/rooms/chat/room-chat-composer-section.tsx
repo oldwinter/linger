@@ -415,6 +415,7 @@ export function RoomChatComposerSection({
               | "empty"
               | "invalid_scope"
               | "limit_exceeded"
+              | "stale_epoch"
               | "storage_error";
           })
     | null
@@ -426,24 +427,13 @@ export function RoomChatComposerSection({
   useEffect(() => {
     latestQueueScopeKeyRef.current = localQueueScopeKey;
   }, [localQueueScopeKey]);
-  const [queueSlotState, setQueueSlotState] = useState({
-    activatedKey: "",
-    hasItemsKey: "",
-  });
-  const hasLocalQueueItems = queueSlotState.hasItemsKey === localQueueScopeKey;
-  const markQueueSlot = useCallback(
-    (field: "activatedKey" | "hasItemsKey", key: string) => {
-      setQueueSlotState((cur) =>
-        cur[field] === key ? cur : { ...cur, [field]: key },
-      );
-    },
-    [],
-  );
+  const [activatedQueueKey, setActivatedQueueKey] = useState("");
+  const [hasItemsQueueKey, setHasItemsQueueKey] = useState("");
+  const hasLocalQueueItems = hasItemsQueueKey === localQueueScopeKey;
   const handleHasLocalQueueItemsChange = useCallback(
-    (hasItems: boolean) => {
-      markQueueSlot("hasItemsKey", hasItems ? localQueueScopeKey : "");
-    },
-    [localQueueScopeKey, markQueueSlot],
+    (hasItems: boolean) =>
+      setHasItemsQueueKey(hasItems ? localQueueScopeKey : ""),
+    [localQueueScopeKey],
   );
   const currentRunFailed = hasCurrentRunFailure(
     orderedMessages,
@@ -454,7 +444,7 @@ export function RoomChatComposerSection({
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
   const shouldMountModelRecoverySlot =
     hasLocalQueueItems ||
-    queueSlotState.activatedKey === localQueueScopeKey ||
+    activatedQueueKey === localQueueScopeKey ||
     hasStoredLocalQueue(localQueueScope) ||
     currentRunFailed ||
     Boolean(
@@ -866,7 +856,7 @@ export function RoomChatComposerSection({
       if (bypassLocalQueueRouting) return commitSend(composition);
       const route = resolveQueuedSubmissionRoute(
         composition,
-        hasLocalQueueItems || hasStoredLocalQueue(localQueueScope),
+        hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false),
       );
       if (route === "direct_send") return commitSend(composition);
       if (route === "block_mixed") {
@@ -877,32 +867,38 @@ export function RoomChatComposerSection({
       }
       if (localQueueEnqueueRef.current) {
         if (!localQueueEnqueueRef.current(composition).ok) return false;
-        markQueueSlot("activatedKey", localQueueScopeKey);
+        setActivatedQueueKey(localQueueScopeKey);
         return undefined;
       }
       const capturedAuthEpoch = getLocalQueueAuthEpoch();
-      const capturedScopeKey = localQueueScopeKey;
       return loadModelRecoverySlot().then((mod) => {
         if (
           !mod.enqueueDeferredLocalQueue({
+            agentWorking,
             capturedAuthEpoch,
-            capturedScopeKey,
+            capturedScopeKey: localQueueScopeKey,
             composition,
+            directAgentId: directAgentPeer?.id,
             getLatestScopeKey: () => latestQueueScopeKeyRef.current,
+            roomId,
+            runStatuses: agentStreaming.runStatuses,
             scope: localQueueScope,
           })
         )
           return false;
-        markQueueSlot("activatedKey", capturedScopeKey);
+        setActivatedQueueKey(localQueueScopeKey);
         return undefined;
       });
     },
     [
+      agentStreaming.runStatuses,
+      agentWorking,
       commitSend,
+      directAgentPeer?.id,
       hasLocalQueueItems,
       localQueueScope,
       localQueueScopeKey,
-      markQueueSlot,
+      roomId,
     ],
   );
 

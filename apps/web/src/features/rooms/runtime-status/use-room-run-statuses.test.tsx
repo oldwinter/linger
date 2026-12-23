@@ -225,6 +225,80 @@ describe("Room Run Status subscription", () => {
       expect(result.current.initialSnapshotLoaded).toBe(true),
     );
   });
+
+  it("resets initialSnapshotLoaded per subscription across Room A -> B -> A revisit until the 2nd GET completes (P1-8)", async () => {
+    const subs: Array<{
+      fireCollection: (items: TeamHubRunStatus[]) => void;
+      fireInitialSnapshot: () => void;
+      roomId: string;
+    }> = [];
+    const transport: RunStatusTransport = {
+      subscribe(input) {
+        subs.push({
+          fireCollection: input.onCollection,
+          fireInitialSnapshot: () => input.onInitialSnapshotLoaded?.(),
+          roomId: input.roomId,
+        });
+        return vi.fn();
+      },
+    };
+    const runtime = {
+      ...createTestTeamHubRuntime(),
+      runStatuses: transport,
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          {children}
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender, result } = renderHook(
+      ({ roomId }) =>
+        useRoomRunStatusCollection({
+          roomId,
+          tenantId: "tenant-northstar",
+        }),
+      { initialProps: { roomId: "room-A" }, wrapper },
+    );
+
+    // 1. Room A finishes initial GET snapshot.
+    await waitFor(() => expect(subs).toHaveLength(1));
+    act(() => {
+      subs[0]!.fireCollection([]);
+      subs[0]!.fireInitialSnapshot();
+    });
+    await waitFor(() =>
+      expect(result.current.initialSnapshotLoaded).toBe(true),
+    );
+
+    // 2. Navigate to Room B (snapshot never finishes before navigating back).
+    rerender({ roomId: "room-B" });
+    expect(result.current.initialSnapshotLoaded).toBe(false);
+    await waitFor(() => expect(subs).toHaveLength(2));
+
+    // 3. Revisit Room A: partial SSE arrives BEFORE 2nd GET snapshot completes -> MUST stay false!
+    rerender({ roomId: "room-A" });
+    expect(result.current.initialSnapshotLoaded).toBe(false);
+    await waitFor(() => expect(subs).toHaveLength(3));
+    act(() => {
+      subs[2]!.fireCollection([testRunStatus("room-A", 2)]);
+    });
+    await waitFor(() => expect(result.current.synchronized).toBe(true));
+    expect(result.current.initialSnapshotLoaded).toBe(false);
+
+    // 4. Only when 2nd GET completes does initialSnapshotLoaded flip true.
+    act(() => {
+      subs[2]!.fireInitialSnapshot();
+    });
+    await waitFor(() =>
+      expect(result.current.initialSnapshotLoaded).toBe(true),
+    );
+  });
 });
 
 function testRunStatus(roomId: string, revision: number): TeamHubRunStatus {

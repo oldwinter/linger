@@ -3,6 +3,7 @@ import { isRecord } from "@linger/service-kit";
 import {
   bumpLocalQueueAuthEpoch,
   clearLocalQueuedPromptsStorage,
+  getLocalQueueAuthEpoch,
   localQueueScopeStorageKey,
   registerLocalQueueResetter,
 } from "@/features/rooms/room-drafts";
@@ -39,6 +40,7 @@ export type LocalQueueWriteErrorReason =
   | "empty"
   | "invalid_scope"
   | "limit_exceeded"
+  | "stale_epoch"
   | "storage_error";
 
 export interface LocalQueuedPromptItem {
@@ -71,11 +73,12 @@ export interface LocalQueueSnapshot {
 
 /**
  * Discriminated turn-gate state separating:
- * - `existing_active_run`: waiting for a pre-existing active run to reach a
- *   confirmed completed terminal state before dispatching the first queued item.
+ * - `existing_active_run`: waiting for a pre-existing active run (`targetRunId`)
+ *   to reach a confirmed completed terminal state before dispatching item A.
  * - `dispatched_item`: waiting for a brand-new post-dispatch run (strictly not
- *   in `baselineRunIds`) to reach confirmed completion so pre-dispatch replies
- *   or acknowledged prior failures never mis-trigger advancement or re-pausing.
+ *   in `baselineRunIds` and created at/after `dispatchedAtMs - 5_000`) to reach
+ *   confirmed completion so pre-dispatch replies, historical runs, or
+ *   acknowledged prior failures never mis-trigger advancement or re-pausing.
  */
 export type TrackedDispatchedTurn =
   | {
@@ -104,6 +107,11 @@ export interface LocalQueueRuntimeState {
   readonly trackedDispatchedTurn: TrackedDispatchedTurn | null;
 }
 
+type BrowserStorageAccess =
+  | { readonly status: "available"; readonly storage: Storage }
+  | { readonly status: "unavailable" }
+  | { readonly status: "denied" };
+
 const EMPTY_SNAPSHOT: LocalQueueSnapshot = Object.freeze({
   items: [],
   pauseReason: null,
@@ -128,12 +136,25 @@ let activeMemoryOwner: {
   readonly tenantId: string;
 } | null = null;
 
-function resolveStorage(): Storage | undefined {
-  try {
-    return typeof window === "undefined" ? undefined : window.localStorage;
-  } catch {
-    return undefined;
+function getBrowserStorage(): BrowserStorageAccess {
+  if (typeof window === "undefined") {
+    return { status: "unavailable" };
   }
+  try {
+    const storage = window.localStorage;
+    return storage
+      ? { status: "available", storage }
+      : { status: "unavailable" };
+  } catch {
+    return { status: "denied" };
+  }
+}
+
+function isStaleAuthEpoch(expectedAuthEpoch?: number): boolean {
+  return (
+    expectedAuthEpoch !== undefined &&
+    getLocalQueueAuthEpoch() !== expectedAuthEpoch
+  );
 }
 
 export function isValidLocalQueueScope(scope: LocalQueueScope): boolean {
@@ -347,7 +368,8 @@ function reconcileLocalQueueOwnerInternal(
   const cleanTenant = tenantId.trim();
   if (!cleanAccount || !cleanTenant) return false;
 
-  const storage = resolveStorage();
+  const access = getBrowserStorage();
+  const storage = access.status === "available" ? access.storage : undefined;
   let purged = false;
 
   if (
@@ -414,8 +436,9 @@ function readPersistedSnapshot(
   scope: LocalQueueScope,
   key: string,
 ): LocalQueueSnapshot {
-  const storage = resolveStorage();
-  if (!storage) return EMPTY_SNAPSHOT;
+  const access = getBrowserStorage();
+  if (access.status !== "available") return EMPTY_SNAPSHOT;
+  const { storage } = access;
   let raw: string | null;
   try {
     raw = storage.getItem(key);
@@ -484,10 +507,11 @@ function persistSnapshot(
       readonly ok: false;
       readonly reason: "limit_exceeded" | "storage_error";
     } {
-  const storage = resolveStorage();
-  if (!storage) {
+  const access = getBrowserStorage();
+  if (access.status !== "available") {
     return { ok: false, reason: "storage_error" };
   }
+  const { storage } = access;
   if (snapshot.items.length === 0) {
     try {
       storage.removeItem(key);
@@ -510,6 +534,8 @@ function persistSnapshot(
     return { ok: false, reason: "limit_exceeded" };
   }
 
+  // Snapshot BOTH owner and queue values BEFORE writing either key so any
+  // two-step failure rolls back cleanly leaving zero dangling keys on disk.
   const expectedOwner = serializeOwner(scope.accountId, scope.tenantId);
   let previousKeyRaw: string | null;
   let previousOwnerRaw: string | null;
@@ -531,8 +557,6 @@ function persistSnapshot(
     };
     return { ok: true };
   } catch {
-    // Atomic rollback: restore both keys to their exact pre-call state so a
-    // partial two-step write failure never leaves dangling items on disk.
     try {
       if (previousKeyRaw === null) {
         storage.removeItem(key);
@@ -587,14 +611,15 @@ export function reconcileLocalQueueOwner(
 ): boolean {
   return reconcileLocalQueueOwnerInternal(accountId, tenantId, {
     notify: true,
-    writeOwnerIfMissing: true,
+    writeOwnerIfMissing: false,
   });
 }
 
 export function getLocalQueueSnapshot(
   scope: LocalQueueScope,
+  expectedAuthEpoch?: number,
 ): LocalQueueSnapshot {
-  if (!isValidLocalQueueScope(scope)) {
+  if (isStaleAuthEpoch(expectedAuthEpoch) || !isValidLocalQueueScope(scope)) {
     return EMPTY_SNAPSHOT;
   }
   return ensureHydrated(scope);
@@ -611,8 +636,11 @@ export function getLocalQueueRuntimeState(
 export function updateLocalQueueRuntimeState(
   scope: LocalQueueScope,
   updater: (current: LocalQueueRuntimeState) => LocalQueueRuntimeState,
+  expectedAuthEpoch?: number,
 ): void {
-  if (!isValidLocalQueueScope(scope)) return;
+  if (isStaleAuthEpoch(expectedAuthEpoch) || !isValidLocalQueueScope(scope)) {
+    return;
+  }
   const key = localQueueStorageKey(scope);
   const current = runtimeStateByKey.get(key) ?? EMPTY_RUNTIME_STATE;
   const next = updater(current);
@@ -655,13 +683,22 @@ export function enqueueLocalQueueItem(
     readonly mentionTokens?: Readonly<Record<string, string>>;
     readonly skillReferences?: readonly TeamHubMessageSkillReference[];
   },
+  expectedAuthEpoch?: number,
 ):
   | { readonly ok: true; readonly item: LocalQueuedPromptItem }
   | { readonly ok: false; readonly reason: LocalQueueWriteErrorReason } {
+  if (isStaleAuthEpoch(expectedAuthEpoch)) {
+    return { ok: false, reason: "stale_epoch" };
+  }
   if (!isValidLocalQueueScope(scope)) {
     return { ok: false, reason: "invalid_scope" };
   }
-  reconcileLocalQueueOwner(scope.accountId, scope.tenantId);
+  // Never pre-write LOCAL_QUEUE_OWNER_KEY before persistSnapshot snapshots
+  // previousOwnerRaw — keeps empty-store write failure 100% atomic (0 residual keys).
+  reconcileLocalQueueOwnerInternal(scope.accountId, scope.tenantId, {
+    notify: true,
+    writeOwnerIfMissing: false,
+  });
   const normalizedBody = normalizeQueuedBody(input.body);
   if (!normalizedBody) {
     return { ok: false, reason: "empty" };
@@ -707,9 +744,13 @@ export function updateLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
   nextBody: string,
+  expectedAuthEpoch?: number,
 ):
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: LocalQueueWriteErrorReason } {
+  if (isStaleAuthEpoch(expectedAuthEpoch)) {
+    return { ok: false, reason: "stale_epoch" };
+  }
   if (!isValidLocalQueueScope(scope)) {
     return { ok: false, reason: "invalid_scope" };
   }
@@ -747,15 +788,142 @@ export function updateLocalQueueItem(
   return { ok: true };
 }
 
+/**
+ * Reconciles a confirmed server delivery for a queued item (from direct
+ * `onCommitted` or an outbox retry). Enforces `expectedAuthEpoch` so stale
+ * cross-account callbacks can never touch a newer user's queue, and preserves
+ * any active unsaved inline edit draft (`editingDraft !== matched.body`) as a
+ * fresh paused replacement item instead of wiping the user's in-progress edit.
+ */
+export function reconcileCommittedLocalQueueItem(
+  scope: LocalQueueScope,
+  itemId: string,
+  options: {
+    readonly expectedAuthEpoch?: number;
+    readonly expectedBody?: string;
+    readonly expectedIdempotencyKey?: string;
+    readonly expectedUpdatedAt?: number;
+  } = {},
+):
+  | {
+      readonly ok: true;
+      readonly item: LocalQueuedPromptItem;
+      readonly preservedEditedDraft: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "limit_exceeded"
+        | "not_found"
+        | "stale_epoch"
+        | "storage_error"
+        | "version_mismatch";
+    } {
+  if (isStaleAuthEpoch(options.expectedAuthEpoch)) {
+    return { ok: false, reason: "stale_epoch" };
+  }
+  if (!isValidLocalQueueScope(scope)) {
+    return { ok: false, reason: "not_found" };
+  }
+  const key = localQueueStorageKey(scope);
+  const current = ensureHydrated(scope);
+  const matched = current.items.find((item) => item.id === itemId);
+  if (!matched) {
+    return { ok: false, reason: "not_found" };
+  }
+  if (
+    (options.expectedBody !== undefined &&
+      matched.body !== options.expectedBody) ||
+    (options.expectedUpdatedAt !== undefined &&
+      matched.updatedAt !== options.expectedUpdatedAt) ||
+    (options.expectedIdempotencyKey !== undefined &&
+      matched.idempotencyKey !== options.expectedIdempotencyKey)
+  ) {
+    return { ok: false, reason: "version_mismatch" };
+  }
+
+  const runtime = runtimeStateByKey.get(key);
+  const hasUnsavedModifiedDraft = Boolean(
+    runtime &&
+    runtime.editingItemId === itemId &&
+    normalizeQueuedBody(runtime.editingDraft).length > 0 &&
+    normalizeQueuedBody(runtime.editingDraft) !== matched.body,
+  );
+
+  if (hasUnsavedModifiedDraft && runtime) {
+    const trimmedDraft = normalizeQueuedBody(runtime.editingDraft);
+    const safeDraftBody =
+      trimmedDraft.length > LOCAL_QUEUE_MAX_ITEM_CHARS
+        ? trimmedDraft.slice(0, LOCAL_QUEUE_MAX_ITEM_CHARS)
+        : trimmedDraft;
+    const now = Date.now();
+    const replacementId = createQueuedPromptId();
+    const replacement: LocalQueuedPromptItem = {
+      ...matched,
+      body: safeDraftBody,
+      createdAt: now,
+      id: replacementId,
+      idempotencyKey: createTeamHubIdempotencyKey(),
+      updatedAt: now,
+    };
+    const next: LocalQueueSnapshot = {
+      items: current.items.map((item) =>
+        item.id === itemId ? replacement : item,
+      ),
+      pauseReason: current.pauseReason ?? "restored_after_reload",
+    };
+    const persisted = persistSnapshot(scope, key, next);
+    if (!persisted.ok) {
+      return persisted;
+    }
+    memorySnapshots.set(key, next);
+    runtimeStateByKey.set(key, {
+      ...runtime,
+      editingDraft: runtime.editingDraft,
+      editingItemId: replacementId,
+    });
+    notifyKey(key);
+    return { item: matched, ok: true, preservedEditedDraft: true };
+  }
+
+  const remaining = current.items.filter((item) => item.id !== itemId);
+  const next: LocalQueueSnapshot =
+    remaining.length === 0
+      ? EMPTY_SNAPSHOT
+      : { items: remaining, pauseReason: current.pauseReason };
+  const persisted = persistSnapshot(scope, key, next);
+  if (!persisted.ok) {
+    return persisted;
+  }
+  memorySnapshots.set(key, next);
+  if (runtime && runtime.editingItemId === itemId) {
+    runtimeStateByKey.set(key, {
+      ...runtime,
+      editingDraft: "",
+      editingItemId: null,
+    });
+  }
+  notifyKey(key);
+  return { item: matched, ok: true, preservedEditedDraft: false };
+}
+
 export function tryRemoveLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
+  expectedAuthEpoch?: number,
 ):
   | { readonly ok: true; readonly item: LocalQueuedPromptItem }
   | {
       readonly ok: false;
-      readonly reason: "limit_exceeded" | "not_found" | "storage_error";
+      readonly reason:
+        | "limit_exceeded"
+        | "not_found"
+        | "stale_epoch"
+        | "storage_error";
     } {
+  if (isStaleAuthEpoch(expectedAuthEpoch)) {
+    return { ok: false, reason: "stale_epoch" };
+  }
   if (!isValidLocalQueueScope(scope)) {
     return { ok: false, reason: "not_found" };
   }
@@ -788,16 +956,20 @@ export function tryRemoveLocalQueueItem(
 export function removeLocalQueueItem(
   scope: LocalQueueScope,
   itemId: string,
+  expectedAuthEpoch?: number,
 ): LocalQueuedPromptItem | undefined {
-  const result = tryRemoveLocalQueueItem(scope, itemId);
+  const result = tryRemoveLocalQueueItem(scope, itemId, expectedAuthEpoch);
   return result.ok ? result.item : undefined;
 }
 
 export function setLocalQueuePauseReason(
   scope: LocalQueueScope,
   pauseReason: LocalQueuePauseReason | null,
+  expectedAuthEpoch?: number,
 ): boolean {
-  if (!isValidLocalQueueScope(scope)) return false;
+  if (isStaleAuthEpoch(expectedAuthEpoch) || !isValidLocalQueueScope(scope)) {
+    return false;
+  }
   const key = localQueueStorageKey(scope);
   const current = ensureHydrated(scope);
   if (current.items.length === 0) {
@@ -825,13 +997,24 @@ export function setLocalQueuePauseReason(
   return persisted.ok;
 }
 
-export function clearLocalQueueScope(scope: LocalQueueScope): boolean {
-  if (!isValidLocalQueueScope(scope)) return false;
+export function clearLocalQueueScope(
+  scope: LocalQueueScope,
+  expectedAuthEpoch?: number,
+): boolean {
+  if (isStaleAuthEpoch(expectedAuthEpoch) || !isValidLocalQueueScope(scope)) {
+    return false;
+  }
   const key = localQueueStorageKey(scope);
-  const storage = resolveStorage();
-  if (storage) {
+  const access = getBrowserStorage();
+  // Distinct from non-browser `unavailable`: if `window.localStorage` getter
+  // throws (`denied`), disk may still contain items so fail atomically without
+  // clearing memory.
+  if (access.status === "denied") {
+    return false;
+  }
+  if (access.status === "available") {
     try {
-      storage.removeItem(key);
+      access.storage.removeItem(key);
     } catch {
       return false;
     }
@@ -841,6 +1024,101 @@ export function clearLocalQueueScope(scope: LocalQueueScope): boolean {
   runtimeStateByKey.delete(key);
   notifyKey(key);
   return true;
+}
+
+/**
+ * Checks whether the active Account + Room (either as a main Room or as a Side
+ * Chat Room) holds any pending local queued follow-up messages so off-screen
+ * Voice Mode turns never cut ahead of the FIFO queue. Never blocks on foreign
+ * account owner residue.
+ */
+export function hasPendingLocalQueueForVoiceRoom(scope: {
+  readonly accountId: string;
+  readonly roomId: string;
+  readonly tenantId: string;
+}): boolean {
+  if (
+    !scope.accountId.trim() ||
+    !scope.tenantId.trim() ||
+    !scope.roomId.trim()
+  ) {
+    return false;
+  }
+  const exactKey = localQueueStorageKey({ ...scope, sideChatId: null });
+  const prefix = `${LOCAL_QUEUE_STORAGE_PREFIX}${encodeURIComponent(scope.accountId)}:${encodeURIComponent(scope.tenantId)}:`;
+  const sideChatSuffix =
+    scope.roomId !== "main" ? `:${encodeURIComponent(scope.roomId)}` : null;
+
+  if (
+    !activeMemoryOwner ||
+    (activeMemoryOwner.accountId === scope.accountId &&
+      activeMemoryOwner.tenantId === scope.tenantId)
+  ) {
+    if ((memorySnapshots.get(exactKey)?.items.length ?? 0) > 0) return true;
+    if (sideChatSuffix) {
+      for (const [key, snap] of memorySnapshots.entries()) {
+        if (
+          key.startsWith(prefix) &&
+          key.endsWith(sideChatSuffix) &&
+          snap.items.length > 0
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  const access = getBrowserStorage();
+  if (access.status !== "available") return false;
+  const { storage } = access;
+  try {
+    const ownerRaw = storage.getItem(LOCAL_QUEUE_OWNER_KEY);
+    if (ownerRaw !== null) {
+      let parsedOwner: unknown;
+      try {
+        parsedOwner = JSON.parse(ownerRaw);
+      } catch {
+        return false;
+      }
+      if (
+        !isRecord(parsedOwner) ||
+        parsedOwner.accountId !== scope.accountId ||
+        parsedOwner.tenantId !== scope.tenantId
+      ) {
+        return false;
+      }
+    }
+    const hasItems = (raw: string | null): boolean => {
+      if (!raw) return false;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return (
+          isRecord(parsed) &&
+          Array.isArray(parsed.items) &&
+          parsed.items.length > 0
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (hasItems(storage.getItem(exactKey))) return true;
+    if (sideChatSuffix) {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (
+          key &&
+          key.startsWith(prefix) &&
+          key.endsWith(sideChatSuffix) &&
+          hasItems(storage.getItem(key))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /**

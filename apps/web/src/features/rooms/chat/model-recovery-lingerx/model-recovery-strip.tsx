@@ -30,7 +30,10 @@ import {
   localModelsQueryOptions,
   tenantLocalModelsQueryKey,
 } from "@/features/local-models/local-models-queries";
-import { subscribeCommittedIdempotencyKeys } from "@/features/rooms/room-drafts";
+import {
+  getLocalQueueAuthEpoch,
+  subscribeCommittedIdempotencyKeys,
+} from "@/features/rooms/room-drafts";
 import { isLocalClient } from "@/features/teamhub/network-observation";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -144,6 +147,12 @@ function subscribeBrowserOnline(listener: () => void): () => void {
 function getBrowserOfflineSnapshot(): boolean {
   if (typeof navigator === "undefined") return false;
   return navigator.onLine === false;
+}
+
+class ModelRecoveryTransportBlockedError extends Error {
+  constructor(readonly reason: "airgap_cloud" | "offline") {
+    super(reason);
+  }
 }
 
 function reasonHeadline(
@@ -470,11 +479,31 @@ export function ModelRecoveryStrip({
   const switchMutation = useMutation({
     mutationFn: (input: {
       readonly agentId: string;
+      readonly attemptEpoch: number;
       readonly candidate: RecoveryModelCandidate;
+      readonly capturedAuthEpoch: number;
       readonly expectedRevision: number;
       readonly targetRoomId: string;
-    }) =>
-      teamHubData(
+    }) => {
+      // Final last-moment connectivity & Air-Gap guard right before dispatching
+      // HTTP PATCH (catches synchronous offline/Air-Gap flips between click and
+      // React Query mutationFn execution).
+      if (
+        !mountedRef.current ||
+        attemptEpochRef.current !== input.attemptEpoch ||
+        getLocalQueueAuthEpoch() !== input.capturedAuthEpoch
+      ) {
+        return Promise.reject(
+          new ModelRecoveryTransportBlockedError("offline"),
+        );
+      }
+      const liveCheck = checkLiveTransport(input.candidate.isLocal);
+      if (!liveCheck.ok) {
+        return Promise.reject(
+          new ModelRecoveryTransportBlockedError(liveCheck.reason),
+        );
+      }
+      return teamHubData(
         client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
           params: {
             path: { agentId: input.agentId, tenantId },
@@ -493,8 +522,12 @@ export function ModelRecoveryStrip({
             source_room_id: input.targetRoomId,
           },
         }),
-      ),
+      );
+    },
     onSuccess: (updated, variables) => {
+      if (getLocalQueueAuthEpoch() !== variables.capturedAuthEpoch) {
+        return;
+      }
       queryClient.setQueryData(
         tenantAgentsQueryKey(tenantId),
         (current: { items: TeamHubTenantAgent[] } | undefined) =>
@@ -509,8 +542,14 @@ export function ModelRecoveryStrip({
               }
             : current,
       );
-      // Re-check live Air-Gap & offline state BEFORE emitting any post-PATCH
-      // network follow-ups (presence POST or cache refetches).
+      // Never read stale refs or emit presence POST / network refetches from an
+      // unmounted or superseded strip instance (e.g., unmounted -> remounted in Air-Gap).
+      if (
+        !mountedRef.current ||
+        attemptEpochRef.current !== variables.attemptEpoch
+      ) {
+        return;
+      }
       const livePostPatchTransport = checkLiveTransport(
         variables.candidate.isLocal,
       );
@@ -614,6 +653,7 @@ export function ModelRecoveryStrip({
     const capturedTurnKey = turnKey;
     const capturedLatestRunId = latestForegroundRunId;
     const capturedEpoch = attemptEpochRef.current;
+    const capturedAuthEpoch = getLocalQueueAuthEpoch();
     const capturedPrompt = failedTurn.resendablePromptText;
     const capturedMode = effectiveMode;
 
@@ -626,19 +666,27 @@ export function ModelRecoveryStrip({
     try {
       await switchMutation.mutateAsync({
         agentId: directAgentRegistration.actor.id,
+        attemptEpoch: capturedEpoch,
         candidate,
+        capturedAuthEpoch,
         expectedRevision: directAgentRegistration.configuration_revision,
         targetRoomId: capturedRoomId,
       });
-    } catch {
+    } catch (err) {
       if (
         mountedRef.current &&
         activeScopeKeyRef.current === capturedScopeKey &&
         attemptEpochRef.current === capturedEpoch
       ) {
+        const message =
+          err instanceof ModelRecoveryTransportBlockedError
+            ? err.reason === "airgap_cloud"
+              ? t(m.airgapCloudBlockedError)
+              : t(m.offlineActionBlockedError)
+            : t(m.switchFailedError);
         setInlineError({
           failureTurnId: capturedFailureTurnId,
-          message: t(m.switchFailedError),
+          message,
         });
       }
       releaseSwitchLock(capturedScopeKey, lockToken);

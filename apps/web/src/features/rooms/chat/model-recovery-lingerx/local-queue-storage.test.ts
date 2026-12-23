@@ -479,4 +479,59 @@ describe("local-queue-storage", () => {
       "Bob item",
     ]);
   });
+
+  it("rolls back owner key on empty-store two-step failure and fails atomically when localStorage getter throws (P2-1)", () => {
+    // 1. Empty store: owner write succeeds, queue write throws -> rolls back owner key (0 residual keys).
+    window.localStorage.clear();
+    clearAllLocalQueuedPrompts();
+    const mainKey = localQueueStorageKey(SCOPE_MAIN);
+    const originalSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, k: string, v: string) {
+        if (k === mainKey) {
+          throw new Error("QuotaExceededError on queue key");
+        }
+        return originalSetItem.call(this, k, v);
+      });
+    try {
+      expect(
+        enqueueLocalQueueItem(SCOPE_MAIN, { body: "Empty-store rollback" }),
+      ).toEqual({ ok: false, reason: "storage_error" });
+      expect(window.localStorage.getItem(LOCAL_QUEUE_OWNER_KEY)).toBeNull();
+      expect(window.localStorage.getItem(mainKey)).toBeNull();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // 2. window.localStorage getter throws SecurityError -> clear/remove return failure without wiping memory.
+    const added = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Protected item" });
+    if (!added.ok) throw new Error("expected ok");
+    const originalLocalStorageDesc = Object.getOwnPropertyDescriptor(
+      window,
+      "localStorage",
+    );
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: storage denied");
+      },
+    });
+    try {
+      expect(clearLocalQueueScope(SCOPE_MAIN)).toBe(false);
+      expect(tryRemoveLocalQueueItem(SCOPE_MAIN, added.item.id)).toEqual({
+        ok: false,
+        reason: "storage_error",
+      });
+      expect(
+        getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.body),
+      ).toEqual(["Protected item"]);
+    } finally {
+      if (originalLocalStorageDesc) {
+        Object.defineProperty(window, "localStorage", originalLocalStorageDesc);
+      }
+    }
+    // Restored storage still has the persisted item intact.
+    expect(window.localStorage.getItem(mainKey)).not.toBeNull();
+  });
 });

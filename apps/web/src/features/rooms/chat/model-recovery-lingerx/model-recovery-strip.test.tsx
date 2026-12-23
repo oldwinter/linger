@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -247,6 +248,7 @@ function renderStrip(options: {
     body: unknown;
     params: Record<string, string>;
   }) => unknown;
+  remoteBackend?: boolean;
 }) {
   const runtime = createTestTeamHubRuntime();
   const patchSpy = vi.fn(
@@ -264,6 +266,13 @@ function renderStrip(options: {
     patchSpy,
   );
   runtime.server.on("POST", "/v0/rooms/{roomId}/presence", presenceSpy);
+  const client = options.remoteBackend
+    ? createHttpTeamHubClient({
+        baseUrl: "https://hub.example.test",
+        fetchRequest: runtime.server.fetch,
+        onAuthenticationRequired: () => undefined,
+      })
+    : runtime.client;
 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -280,7 +289,7 @@ function renderStrip(options: {
 
   const props: ModelRecoveryStripProps = {
     agentWorking: false,
-    client: runtime.client,
+    client,
     computers: [makeComputer()],
     currentActorId: HUMAN_ID,
     directAgentRegistration: makeAgent(),
@@ -321,6 +330,7 @@ function renderStrip(options: {
 
 describe("ModelRecoveryStrip", () => {
   afterEach(() => {
+    cleanup();
     resetLanguageForTest();
     clearAllModelRecoveryTurnState();
     vi.restoreAllMocks();
@@ -805,7 +815,7 @@ describe("ModelRecoveryStrip", () => {
       .mockImplementation(() => ({ ...liveAirgapState }));
 
     try {
-      const { rerender } = render(
+      const { rerender, unmount } = render(
         <QueryClientProvider client={queryClient}>
           <ModelRecoveryStrip {...baseProps} />
         </QueryClientProvider>,
@@ -923,6 +933,7 @@ describe("ModelRecoveryStrip", () => {
         }
         window.dispatchEvent(new Event("online"));
       }
+      unmount();
     } finally {
       useAirgapSpy.mockRestore();
     }
@@ -1033,5 +1044,98 @@ describe("ModelRecoveryStrip", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("model-recovery-strip")).toBeNull(),
     );
+  });
+
+  it("re-checks connectivity inside mutationFn right before PATCH when offline flips synchronously after click (P1-2)", async () => {
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      window.navigator,
+      "onLine",
+    );
+    let onLineReads = 0;
+    let offlineAfterPreCheck = false;
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      get: () => {
+        if (!offlineAfterPreCheck) return true;
+        onLineReads += 1;
+        // First read inside click handler pre-check sees online;
+        // second read inside mutationFn sees synchronous flip to offline.
+        return onLineReads <= 1;
+      },
+    });
+    try {
+      const { onResendPrompt, patchSpy } = renderStrip({
+        localModelState: "loaded",
+        overrides: { scopeKey: "scope-p1-2-mutation-fn-guard" },
+        remoteBackend: true,
+      });
+      offlineAfterPreCheck = true;
+      fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+      await waitFor(() =>
+        expect(screen.getByTestId("model-recovery-error")).toBeVisible(),
+      );
+      expect(patchSpy).not.toHaveBeenCalled();
+      expect(onResendPrompt).not.toHaveBeenCalled();
+    } finally {
+      if (originalOnLineDescriptor) {
+        Object.defineProperty(
+          window.navigator,
+          "onLine",
+          originalOnLineDescriptor,
+        );
+      } else {
+        Object.defineProperty(window.navigator, "onLine", {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
+  });
+
+  it("never emits presence POST or resend when an in-flight remote PATCH resolves after unmount and Air-Gap remount (P1-2)", async () => {
+    let resolvePatch!: (value: unknown) => void;
+    const scopeKey = "scope-p1-2-unmount-airgap-remount";
+    const first = renderStrip({
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      patchHandler: () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+      remoteBackend: true,
+    });
+
+    fireEvent.click(screen.getByTestId("model-recovery-chip-codex:gpt-5.4"));
+    await waitFor(() => expect(first.patchSpy).toHaveBeenCalledTimes(1));
+
+    // Unmount original strip and remount same scope under Air-Gap before PATCH resolves.
+    first.unmount();
+    const second = renderStrip({
+      airgapEnabled: true,
+      localModelState: "loaded",
+      overrides: { scopeKey },
+      remoteBackend: true,
+    });
+
+    await act(async () => {
+      resolvePatch({
+        ...makeAgent(),
+        configuration_revision: 8,
+        runtime: {
+          model: "gpt-5.4",
+          placement: {
+            computer_id: "comp-1",
+            runtime_type: "codex",
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      });
+    });
+
+    expect(first.presenceSpy).not.toHaveBeenCalled();
+    expect(second.presenceSpy).not.toHaveBeenCalled();
+    expect(first.onResendPrompt).not.toHaveBeenCalled();
+    expect(second.onResendPrompt).not.toHaveBeenCalled();
   });
 });

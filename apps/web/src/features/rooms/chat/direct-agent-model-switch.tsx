@@ -319,7 +319,8 @@ function RuntimeSettingsEntry({
       <ThinkingEffortPopover
         busy={busy}
         client={client}
-        externalPending={update.isPending}
+        externalPending={update.isPending || scopeSwitchInFlight}
+        modelSwitchLockScopeKey={modelSwitchLockScopeKey}
         onOpenFullSettings={() => {
           update.reset();
           preloadDialog();

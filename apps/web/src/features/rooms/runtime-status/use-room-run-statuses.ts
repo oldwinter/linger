@@ -31,10 +31,17 @@ export function useRoomRunStatusCollection({
 }: RoomRunStatusSubscription) {
   const { client, runStatuses } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const scopeKey = `${tenantId}:${roomId}`;
-  const [snapshotLoadedKey, setSnapshotLoadedKey] = useState<string | null>(
-    null,
-  );
+  const target = enabled ? `${tenantId}:${roomId}` : "";
+  const [snapshot, setSnapshot] = useState({
+    loaded: false,
+    runStatuses,
+    target,
+  });
+  let initialSnapshotLoaded = enabled && snapshot.loaded;
+  if (snapshot.target !== target || snapshot.runStatuses !== runStatuses) {
+    initialSnapshotLoaded = false;
+    setSnapshot({ loaded: false, runStatuses, target });
+  }
   const runStatusQuery = useQuery({
     ...roomRunStatusesQueryOptions(client, tenantId, roomId),
     enabled: false,
@@ -42,6 +49,7 @@ export function useRoomRunStatusCollection({
 
   useEffect(() => {
     if (!enabled) return undefined;
+    let active = true;
     const runStatusQueryKey = roomRunStatusesQueryKey(tenantId, roomId);
     let previousActiveRunStatusIds = collectActiveRunStatusIds(
       queryClient.getQueryData<TeamHubRunStatusList>(runStatusQueryKey)
@@ -75,12 +83,13 @@ export function useRoomRunStatusCollection({
         previousActiveRunStatusIds = activeRunStatusIds;
       },
       onInitialSnapshotLoaded: () => {
-        setSnapshotLoadedKey(scopeKey);
+        if (active) setSnapshot({ loaded: true, runStatuses, target });
       },
       onSessionExpired: reportTeamHubAuthenticationRequired,
       roomId,
     });
     return () => {
+      active = false;
       unsubscribe();
       if (published)
         queryClient.setQueryData<RoomRunStatusCollection>(
@@ -92,10 +101,10 @@ export function useRoomRunStatusCollection({
             },
         );
     };
-  }, [client, enabled, queryClient, roomId, runStatuses, scopeKey, tenantId]);
+  }, [client, enabled, queryClient, roomId, runStatuses, target, tenantId]);
 
   return {
-    initialSnapshotLoaded: enabled && snapshotLoadedKey === scopeKey,
+    initialSnapshotLoaded,
     items: runStatusQuery.data?.items ?? emptyRunStatuses,
     synchronized: enabled && (runStatusQuery.data?.livePublishers ?? 0) > 0,
   };

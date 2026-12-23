@@ -20,6 +20,7 @@ import {
 } from "./voice-mode-controller";
 import { watchDictationRoomReplies } from "./voice-dictation-reply-watcher";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
+import { hasStoredLocalQueue } from "../../room-drafts";
 import {
   keepUnsentVoiceText,
   sendVoiceTurnToRoom,
@@ -140,8 +141,11 @@ export function runVoiceModeSession({
     let first: { voiceLiveTurn?: Parameters<VoiceModeTurnSend>[0] } | undefined;
     return (voiceLiveTurn, onQueued, onCommitted) => {
       first ??= { voiceLiveTurn };
-      // Without a composer here no live words are shown in this Room.
-      onQueued?.();
+      // Without a composer here no live words are shown in this Room; do not
+      // report the turn as queued when a non-empty local queue will block it.
+      if (!hasStoredLocalQueue(target, false)) {
+        onQueued?.();
+      }
       return sendVoiceTurnToRoom({
         composition: roomMessageSender(runtime.client),
         eventId,
