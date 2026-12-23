@@ -117,14 +117,15 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 }
 
 describe("evolution-atlas manifest invariants", () => {
-  it("keeps schema version, v0.13.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
+  it("keeps schema version, v0.14.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
-    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.13.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-22");
-    expect(GENESIS_TELEMETRY.formalReleases).toBe(33);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(40);
-    expect(resolveCurrentVersionTag(undefined)).toBe("v0.13.0");
-    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.13.0");
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.14.0");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-24");
+    expect(GENESIS_TELEMETRY.formalReleases).toBe(34);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(42);
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.14.0");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.14.0");
+    expect(resolveCurrentVersionTag("0.14.0")).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.13.0")).toBe("v0.13.0");
     expect(resolveCurrentVersionTag("0.12.0")).toBe("v0.12.0");
     expect(resolveCurrentVersionTag("0.11.0")).toBe("v0.11.0");
@@ -220,14 +221,28 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.13.0",
     );
 
-    // Recent pulse highlights only v0.12.0 and v0.13.0 milestones
-    const recentVersions = EVOLUTION_NODES.filter((n) => n.recentDelta).map(
-      (n) => n.version,
+    const current = EVOLUTION_NODES.filter(
+      (node) => node.version === "v0.14.0",
     );
-    expect(recentVersions.length).toBeGreaterThanOrEqual(11);
-    for (const ver of recentVersions) {
-      expect(ver).toMatch(/^v0\.(?:12|13)\./u);
+    expect(current.map((node) => node.id)).toEqual([
+      "model-storage-v014",
+      "model-recovery-v014",
+      "chat-controls-v014",
+      "offline-math-v014",
+      "codex-follow-up-v014",
+      "mobile-outbox-v014",
+    ]);
+    expect(NODE_BY_ID["model-storage-v014"]?.platforms).toEqual(["desktop"]);
+    expect(NODE_BY_ID["mobile-outbox-v014"]?.platforms).toEqual(["android"]);
+    for (const node of current) {
+      expect(node.status).toBe("released");
+      expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
+    const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
+    expect(recent).toHaveLength(11);
+    expect(recent).toEqual(
+      EVOLUTION_NODES.filter((node) => /^v0\.(?:13|14)\./u.test(node.version)),
+    );
 
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
       ...EVOLUTION_EPOCH_IDS,
@@ -256,8 +271,8 @@ describe("evolution-atlas manifest invariants", () => {
     }
   });
 
-  it("never skips v0.6.0 through v0.13.0 on the Genesis spine ruler and auto-derives future minors", () => {
-    const labels = buildSpineTicks("v0.13.0").map((tick) => tick.label);
+  it("never skips v0.6.0 through v0.14.0 on the Genesis spine ruler and auto-derives future minors", () => {
+    const labels = buildSpineTicks("v0.14.0").map((tick) => tick.label);
     expect(labels).toEqual([
       "PR #4",
       "v0.1.0",
@@ -273,31 +288,32 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.11.0",
       "v0.12.0",
       "v0.13.0",
+      "v0.14.0",
     ]);
+    expect(buildSpineTicks().find((t) => t.isNow)).toMatchObject({
+      label: "v0.14.0",
+      focusNodeId: "model-storage-v014",
+    });
     expect(buildSpineTicks("v0.13.0").find((t) => t.isNow)?.label).toBe(
       "v0.13.0",
     );
 
     // Running on a newer future version preserves every prior minor tick
-    const futureLabels = buildSpineTicks("0.14.0").map((tick) => tick.label);
-    expect(futureLabels).toContain("v0.10.0");
-    expect(futureLabels).toContain("v0.11.0");
-    expect(futureLabels).toContain("v0.12.0");
-    expect(futureLabels).toContain("v0.13.0");
-    expect(futureLabels[futureLabels.length - 1]).toBe("v0.14.0");
+    const futureLabels = buildSpineTicks("0.15.0").map((tick) => tick.label);
+    expect(futureLabels).toEqual([...labels, "v0.15.0"]);
 
     // Auto-derivation picks up new minor versions added to nodes without duplicating existing ones
     const synthetic = deriveFormalSpineReleases([
       ...EVOLUTION_NODES,
       {
         ...EVOLUTION_NODES[0]!,
-        id: "synthetic-v0140",
-        version: "v0.14.0",
+        id: "synthetic-v0150",
+        version: "v0.15.0",
         epochId: "craft",
         status: "released",
       },
     ]);
-    expect(synthetic.map((r) => r.label)).toContain("v0.14.0");
+    expect(synthetic.map((r) => r.label)).toEqual(futureLabels);
     expect(FORMAL_SPINE_RELEASES.every((r) => Boolean(r.focusNodeId))).toBe(
       true,
     );
@@ -376,6 +392,7 @@ describe("evolution-atlas manifest invariants", () => {
       ["v0.11.0", "v0.11.0"],
       ["v0.12.0", "v0.12.0"],
       ["v0.13.0", "v0.13.0"],
+      ["v0.14.0", "v0.14.0"],
       ["v0.100.0", "v0.100.0"],
       ["v1.1.0", "v1.1.0"],
       ["v1.10.0", "v1.10.0"],

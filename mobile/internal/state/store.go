@@ -192,6 +192,7 @@ type AppStore struct {
 	phase                ConnectionPhase
 	sseState             realtime.StreamState
 	online               bool
+	offlineGen           uint64
 	suspended            bool
 	biometricLocked      bool
 	rttMs                int
@@ -709,16 +710,21 @@ func (s *AppStore) ConnectionContext() context.Context {
 // OutboxSession binds the client, tenant and cache to the same host even if
 // another connection replaces them while a request is in flight.
 type OutboxSession struct {
-	Client   *api.Client
-	Cache    *cache.Store
-	TenantID string
-	Online   bool
+	Client     *api.Client
+	Cache      *cache.Store
+	TenantID   string
+	Online     bool
+	connGen    uint64
+	offlineGen uint64
 }
 
 func (s *AppStore) OutboxSession() OutboxSession {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return OutboxSession{Client: s.client, Cache: s.cacheStore, TenantID: s.tenantID, Online: s.online}
+	return OutboxSession{
+		Client: s.client, Cache: s.cacheStore, TenantID: s.tenantID, Online: s.online,
+		connGen: s.connGen, offlineGen: s.offlineGen,
+	}
 }
 
 // Cache returns the active host's SQLite *cache.Store (nil when disconnected or not opened).
@@ -973,6 +979,10 @@ func (s *AppStore) drainOutboxes(ctx context.Context) {
 // SetOnline propagates OS network reachability changes to the SSE engine.
 func (s *AppStore) SetOnline(online bool) {
 	s.mu.Lock()
+	if s.online && !online {
+		// An old drain must stay invalid even if we reconnect before its next send.
+		s.offlineGen++
+	}
 	s.online = online
 	stream := s.stream
 	client := s.client

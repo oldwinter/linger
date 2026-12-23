@@ -1,0 +1,28 @@
+{
+  "chatHistoryRailLingerx": {
+    "heading": "提问目录",
+    "railAriaLabel": "提问目录",
+    "openButtonAria": "打开提问目录（共 {count} 条）",
+    "openButtonTooltip": "提问目录（{shortcut}）",
+    "closeButtonAria": "关闭提问目录",
+    "searchPlaceholder": "筛选本对话的提问…",
+    "searchAriaLabel": "筛选本对话的提问",
+    "clearSearchAria": "清除筛选",
+    "emptyMatches": "没有找到匹配的提问",
+    "emptyMatchesHint": "换个关键词试试，或清空筛选条件。",
+    "countFiltered": "{shown} / {total}",
+    "jumpToPromptAria": "跳到第 {index} 条提问：{preview}",
+    "currentInViewLabel": "当前位置",
+    "imageFallback": "[图片]",
+    "imagesFallback": "[图片] ×{count}",
+    "attachmentMultipleFallback": "{filename} +{count}",
+    "emptyMessageFallback": "[消息]",
+    "returnToPrevious": "回到刚才的位置",
+    "returnToPreviousAria": "回到刚才的位置",
+    "justNow": "刚刚",
+    "minutesAgo": "{count} 分钟前",
+    "hoursAgo": "{count} 小时前",
+    "todayAt": "今天 {time}",
+    "yesterdayAt": "昨天 {time}"
+  }
+}

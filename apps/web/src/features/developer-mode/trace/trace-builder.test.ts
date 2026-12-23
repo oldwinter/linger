@@ -9,6 +9,55 @@ import {
 } from "./trace-builder";
 
 describe("trace-builder", () => {
+  it("removes entire home paths from both Trace and Debug Snapshot exports", () => {
+    const failure = {
+      code: "execution_failed" as const,
+      detail:
+        "open '/Users/demo/project-one/report draft.pdf' /home/demo/project-two/data.txt C:\\Users\\demo\\project-three\\note.txt",
+    };
+    const trace = buildRunTraceView({
+      traceId: "sample-run",
+      roomId: "sample-room",
+      agentName: "Sample",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "sample-segment",
+          event: {
+            type: "status.changed",
+            status: "stopped",
+            outcome: "failed",
+            failure,
+          },
+        },
+      ],
+    });
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    const snapshot = buildExportableDebugSnapshot({
+      developerMode: {
+        enabled: true,
+        isDesktop: true,
+        cdpEnabled: false,
+        cdpPort: 9222,
+        cdpRuntime: {
+          active: false,
+          host: "127.0.0.1",
+          source: "disabled",
+          bindState: "inactive",
+        },
+      },
+      airgapEnabled: false,
+      recentTraceCount: 1,
+      failedRuns: [{ run_id: "sample-run", status: "aborted", failure }],
+    });
+    const expected = "open '[REDACTED_PATH]' [REDACTED_PATH] [REDACTED_PATH]";
+    expect(exported.trace.root_span.children[0]?.outputPreview).toBe(expected);
+    expect(snapshot.recent_failed_runs[0]?.failure?.detail).toBe(expected);
+    expect(JSON.stringify([exported, snapshot])).not.toContain("project-");
+  });
+
   it("merges instructions, model steps, MCP tool spans, delivery, and fully redacts/anonymizes exports (P1-3, P1-4)", () => {
     const start = Date.parse("2026-12-21T09:00:00.000Z");
     const trace = buildRunTraceView({

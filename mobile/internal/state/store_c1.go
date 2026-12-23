@@ -324,7 +324,10 @@ func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
 	s.messageDrainMu.Lock()
 	defer s.messageDrainMu.Unlock()
 
-	session := s.OutboxSession()
+	return s.drainMessageOutbox(ctx, s.OutboxSession())
+}
+
+func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession) (int, error) {
 	if session.Client == nil || session.Cache == nil || !session.Online {
 		return 0, nil
 	}
@@ -341,10 +344,17 @@ func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
 	}
 	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		var pl messageOutboxPayload
-		if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
+		uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl)
+		archived := s.isRoomOrHelperArchived(item.TargetID, pl.HelperID)
+		// Listing the queue or sending the previous row can outlive this session.
+		// Stop before dispatch or quarantine, not after a successful send needs its ACK.
+		if s.OutboxSession() != session {
+			return cache.ErrStopOutboxDrain
+		}
+		if uErr != nil {
 			return cache.PermanentOutboxError(uErr)
 		}
-		if s.isRoomOrHelperArchived(item.TargetID, pl.HelperID) {
+		if archived {
 			s.QuarantineArchivedOutboxDraft(dCtx, session.TenantID, pl.HelperID, item.TargetID, item.IdempotencyKey, pl.RawMessage, "helper_archived")
 			return cache.PermanentOutboxError(helpers.ErrHelperArchived)
 		}

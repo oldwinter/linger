@@ -99,6 +99,9 @@ import {
 
 const RECENT_RUNS_LIMIT = 8;
 const MAX_RUNNING_RUN_POLLS = 20;
+// CompleteQuietRoutineRunsForLocalRun persists this exact fallback only
+// when neither the caller nor the stored run supplied a summary.
+const DEFAULT_QUIET_SUMMARY = "quiet run: no changes or owner action needed";
 
 export function resetPromotedSuggestionsForTest(): void {
   resetActivityPopoverDraftsForTest();
@@ -136,6 +139,8 @@ function routineRunStatusInfo(run: TeamHubRoutineRun): {
       return { label: rrm.statusSkippedOverlap, tone: "warning" };
     case "skipped_missed_grace":
       return { label: rrm.statusSkippedMissedGrace, tone: "warning" };
+    case "skipped_quiet":
+      return { label: pm.automationRunQuiet, tone: "neutral" };
     case "canceled":
       return { label: rrm.statusCanceled, tone: "neutral" };
     default:
@@ -544,6 +549,11 @@ export function RoutinePopoverView({
             >
               {runs.map((run) => {
                 const statusInfo = routineRunStatusInfo(run);
+                const summary =
+                  run.status === "skipped_quiet" &&
+                  run.summary === DEFAULT_QUIET_SUMMARY
+                    ? t(pm.automationRunQuietSummary)
+                    : run.summary;
                 const triggerMsg = Object.hasOwn(
                   TRIGGER_LABELS,
                   run.trigger_kind,
@@ -584,9 +594,9 @@ export function RoutinePopoverView({
                         </button>
                       ) : null}
                     </div>
-                    {run.summary ? (
+                    {summary ? (
                       <p className="mt-1.5 whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
-                        {run.summary}
+                        {summary}
                       </p>
                     ) : null}
                     {run.error_message ? (
