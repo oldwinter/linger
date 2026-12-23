@@ -16,6 +16,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import type { DocumentCardMetadata } from "../../files/document-card-metadata";
 import type {
+  ProgrammaticNavOutcome,
   ProgrammaticNavRequest,
   ReadingFollowIntent,
   ScrollToMessageResult,
@@ -30,11 +31,13 @@ import {
   arePromptInputsEquivalent,
   buildRailTicks,
   extractPromptEntries,
+  hasAnySameObjectPromptMutation,
   HISTORY_RAIL_MIN_PROMPTS,
   type PromptHistoryEntry,
 } from "./prompt-projection";
 import {
   claimHeaderPortalSlot,
+  claimHistoryRailOverlay,
   findRailTimelineMessageElement,
   getHeaderPortalSlotOwner,
   historyRailShortcutLabel,
@@ -44,8 +47,10 @@ import {
   isTimelineSurfaceActive,
   markRailActivated,
   MIN_RETURN_DISPLACEMENT_PX,
+  reconcileAllHeaderPortalSlots,
   registerRailInstance,
   releaseHeaderPortalSlot,
+  releaseHistoryRailOverlay,
   resolvePromptJumpScrollTop,
   resolveReturnAnchorScrollTop,
   type ReturnAnchorSnapshot,
@@ -167,6 +172,77 @@ function findActivePromptInViewport(
   return entries[0]!.id;
 }
 
+function observeSurfaceTargets(
+  timelineElement: HTMLDivElement,
+  mobileHeaderSlot: Element | null,
+  mutationObserver: MutationObserver,
+): void {
+  const targets = new Map<
+    Element,
+    { attributes: boolean; childList: boolean }
+  >();
+  const addTarget = (
+    el: Element | null | undefined,
+    flag: "attributes" | "childList",
+  ) => {
+    if (!el) return;
+    const entry = targets.get(el) ?? { attributes: false, childList: false };
+    entry[flag] = true;
+    targets.set(el, entry);
+  };
+
+  // 1. Visibility/inert attributes along the entire ancestor chain (no subtree).
+  const surface = timelineElement.closest(".app-room-surface");
+  let cursor: HTMLElement | null = timelineElement;
+  while (cursor) {
+    addTarget(cursor, "attributes");
+    if (cursor === document.documentElement) break;
+    cursor = cursor.parentElement;
+  }
+
+  // 2. Direct children of portal slot containers only (never `.room-timeline`).
+  const viewportWrapper = timelineElement.parentElement;
+  if (viewportWrapper && viewportWrapper !== timelineElement) {
+    addTarget(viewportWrapper, "childList");
+  }
+  if (
+    viewportWrapper?.parentElement &&
+    viewportWrapper.parentElement !== timelineElement
+  ) {
+    addTarget(viewportWrapper.parentElement, "childList");
+  }
+  if (surface && surface !== timelineElement) {
+    addTarget(surface, "childList");
+    const header = surface.querySelector("header");
+    if (header && header !== timelineElement) addTarget(header, "childList");
+  }
+  if (
+    mobileHeaderSlot?.parentElement &&
+    mobileHeaderSlot.parentElement !== timelineElement
+  ) {
+    addTarget(mobileHeaderSlot.parentElement, "childList");
+  }
+
+  // 3. Single merged observe() per element so childList never overwrites attributes.
+  for (const [el, opts] of targets) {
+    mutationObserver.observe(el, {
+      ...(opts.attributes
+        ? {
+            attributeFilter: [
+              "aria-hidden",
+              "class",
+              "hidden",
+              "inert",
+              "style",
+            ],
+            attributes: true,
+          }
+        : {}),
+      ...(opts.childList ? { childList: true } : {}),
+    });
+  }
+}
+
 function observeTimelineLaneTargets(
   timelineElement: HTMLDivElement,
   resizeObserver: ResizeObserver,
@@ -183,6 +259,18 @@ function observeTimelineLaneTargets(
     observed.add(messageList);
     resizeObserver.observe(messageList);
   }
+}
+
+function resolveLiveOriginScrollTop(
+  timeline: HTMLDivElement,
+  anchor: ReturnAnchorSnapshot,
+): number {
+  return resolveReturnAnchorScrollTop(timeline, {
+    anchorMessageId: anchor.anchorMessageId,
+    anchorOffset: anchor.anchorOffset,
+    followIntent: "manual",
+    originScrollTop: anchor.originScrollTop,
+  });
 }
 
 function readNarrowViewport(): boolean {
@@ -358,7 +446,7 @@ function ChatHistoryRailImpl({
   const navigateProgrammatically =
     navigateProgrammaticallyProp ?? timeline?.navigateProgrammatically;
   const { language, t } = useTranslation();
-  const entries = useMemo(
+  const memoizedEntries = useMemo(
     () =>
       extractPromptEntries(messages, {
         documentMetadata,
@@ -368,6 +456,14 @@ function ChatHistoryRailImpl({
       }),
     [documentMetadata, language, messages, presentations, t],
   );
+  const entries = hasAnySameObjectPromptMutation(messages)
+    ? extractPromptEntries(messages, {
+        documentMetadata,
+        language,
+        presentations,
+        t,
+      })
+    : memoizedEntries;
 
   const [ownerToken] = useState(() => Symbol("chat-history-rail"));
   const ownerId = useId();
@@ -445,6 +541,14 @@ function ChatHistoryRailImpl({
     returnAnchor.latestJumpNonce === latestJumpNonce
       ? returnAnchor.snapshot
       : null;
+  const activeReturnAnchorRef = useRef<ReturnAnchorSnapshot | null>(
+    activeReturnAnchor,
+  );
+  useEffect(() => {
+    activeReturnAnchorRef.current = activeReturnAnchor;
+  }, [activeReturnAnchor]);
+
+  useEffect(() => () => releaseHistoryRailOverlay(ownerId), [ownerId]);
 
   // Keep activeInViewId always pointing at an existing entry even before the
   // first rAF or scroll event fires after prompt additions/switches.
@@ -491,6 +595,7 @@ function ChatHistoryRailImpl({
         setIsNarrowViewport(nextNarrow);
         if (openModeRef.current.kind !== "closed") {
           clearHoverTimers();
+          releaseHistoryRailOverlay(ownerId);
           setOpenMode({ kind: "closed" });
         }
       }
@@ -506,7 +611,7 @@ function ChatHistoryRailImpl({
       mql?.removeEventListener?.("change", syncBreakpoint);
       window.removeEventListener("resize", syncBreakpoint);
     };
-  }, [clearHoverTimers]);
+  }, [clearHoverTimers, ownerId]);
 
   // Track timeline pane width, DOM visibility, and connected portal slots
   // WITHOUT observing `.room-timeline` subtree mutations so streaming `<span>`
@@ -538,12 +643,14 @@ function ChatHistoryRailImpl({
         openModeRef.current.kind !== "closed"
       ) {
         clearHoverTimers();
+        releaseHistoryRailOverlay(ownerId);
         setOpenMode({ kind: "closed" });
       }
       const nextSlots = resolvePortalSlots(timelineElement);
+      const visibilityChanged = visible !== prevState.visible;
       if (
         width !== prevState.width ||
-        visible !== prevState.visible ||
+        visibilityChanged ||
         nextSlots.mobileHeader !== prevState.mobileHeader ||
         nextSlots.returnFooter !== prevState.returnFooter ||
         nextSlots.topFallback !== prevState.topFallback
@@ -553,6 +660,9 @@ function ChatHistoryRailImpl({
         prevState.mobileHeader = nextSlots.mobileHeader;
         prevState.returnFooter = nextSlots.returnFooter;
         prevState.topFallback = nextSlots.topFallback;
+        if (visibilityChanged) {
+          reconcileAllHeaderPortalSlots();
+        }
         setSurfaceRevision((version) => version + 1);
       }
     };
@@ -568,36 +678,11 @@ function ChatHistoryRailImpl({
         ? new MutationObserver(syncSurface)
         : null;
     if (mutationObserver) {
-      // 1. Observe visibility attributes along the ancestor chain only (no subtree).
-      const surface = timelineElement.closest(".app-room-surface");
-      let cursor: HTMLElement | null = timelineElement;
-      for (let depth = 0; cursor && depth < 12; depth += 1) {
-        mutationObserver.observe(cursor, {
-          attributeFilter: ["aria-hidden", "class", "hidden", "inert", "style"],
-          attributes: true,
-        });
-        if (cursor === surface || cursor === document.body) break;
-        cursor = cursor.parentElement;
-      }
-      // 2. Observe direct children of slot parents only (never `.room-timeline`).
-      const slotParents = new Set<Element>();
-      const viewportWrapper = timelineElement.parentElement;
-      if (viewportWrapper) slotParents.add(viewportWrapper);
-      if (viewportWrapper?.parentElement) {
-        slotParents.add(viewportWrapper.parentElement);
-      }
-      if (surface) {
-        slotParents.add(surface);
-        const header = surface.querySelector("header");
-        if (header) slotParents.add(header);
-      }
-      if (initialSlots.mobileHeader?.parentElement) {
-        slotParents.add(initialSlots.mobileHeader.parentElement);
-      }
-      for (const container of slotParents) {
-        if (container === timelineElement) continue;
-        mutationObserver.observe(container, { childList: true });
-      }
+      observeSurfaceTargets(
+        timelineElement,
+        initialSlots.mobileHeader,
+        mutationObserver,
+      );
     }
 
     window.addEventListener("resize", syncSurface);
@@ -608,7 +693,7 @@ function ChatHistoryRailImpl({
       window.removeEventListener("resize", syncSurface);
       document.removeEventListener("visibilitychange", syncSurface);
     };
-  }, [clearHoverTimers, roomId, timelineElement]);
+  }, [clearHoverTimers, ownerId, roomId, timelineElement]);
 
   const isNarrowDesktopPane =
     !isNarrowViewport &&
@@ -743,11 +828,14 @@ function ChatHistoryRailImpl({
   useEffect(() => {
     if (!activeReturnAnchor || !timelineElement) return;
 
-    const checkHasLeftOriginZone = (metrics: {
-      clientHeight: number;
-      scrollHeight: number;
-      scrollTop: number;
-    }): boolean => {
+    const checkHasLeftOriginZone = (
+      metrics: {
+        clientHeight: number;
+        scrollHeight: number;
+        scrollTop: number;
+      },
+      liveOriginTop: number,
+    ): boolean => {
       if (metrics.scrollHeight <= metrics.clientHeight) {
         return true;
       }
@@ -755,17 +843,24 @@ function ChatHistoryRailImpl({
         return !isNearBottomMetrics(metrics);
       }
       return (
-        Math.abs(metrics.scrollTop - activeReturnAnchor.originScrollTop) >=
+        Math.abs(metrics.scrollTop - liveOriginTop) >=
         MIN_RETURN_DISPLACEMENT_PX
       );
     };
 
+    const initialLiveOriginTop = resolveLiveOriginScrollTop(
+      timelineElement,
+      activeReturnAnchor,
+    );
     if (
-      checkHasLeftOriginZone({
-        clientHeight: timelineElement.clientHeight,
-        scrollHeight: timelineElement.scrollHeight,
-        scrollTop: timelineElement.scrollTop,
-      })
+      checkHasLeftOriginZone(
+        {
+          clientHeight: timelineElement.clientHeight,
+          scrollHeight: timelineElement.scrollHeight,
+          scrollTop: timelineElement.scrollTop,
+        },
+        initialLiveOriginTop,
+      )
     ) {
       leftOriginZoneRef.current = true;
     }
@@ -779,6 +874,10 @@ function ChatHistoryRailImpl({
         scrollHeight: timelineElement.scrollHeight,
         scrollTop: currentTop,
       };
+      const liveOriginTop = resolveLiveOriginScrollTop(
+        timelineElement,
+        activeReturnAnchor,
+      );
       const programmaticActive = isProgrammaticNavActive?.() ?? false;
       const elapsed = performance.now() - activeReturnAnchor.jumpedAtMs;
       const movingTowardOrigin =
@@ -787,7 +886,7 @@ function ChatHistoryRailImpl({
           : currentTop < lastScrollTopRef.current - 4;
       lastScrollTopRef.current = currentTop;
 
-      if (checkHasLeftOriginZone(metrics)) {
+      if (checkHasLeftOriginZone(metrics, liveOriginTop)) {
         leftOriginZoneRef.current = true;
       }
 
@@ -817,11 +916,9 @@ function ChatHistoryRailImpl({
           if (
             pendingHop.startedFromCommitted &&
             !activeReturnAnchor.wasAtBottom &&
-            Math.abs(currentTop - activeReturnAnchor.originScrollTop) >
-              ORIGIN_SETTLE_TOLERANCE_PX
+            Math.abs(currentTop - liveOriginTop) > ORIGIN_SETTLE_TOLERANCE_PX
           ) {
-            const actualDirection =
-              currentTop <= activeReturnAnchor.originScrollTop ? "up" : "down";
+            const actualDirection = currentTop <= liveOriginTop ? "up" : "down";
             if (actualDirection !== activeReturnAnchor.direction) {
               setReturnAnchor((prev) =>
                 prev && prev.snapshot.hopId === activeReturnAnchor.hopId
@@ -855,6 +952,7 @@ function ChatHistoryRailImpl({
         shouldAutoDismissReturnAnchor(activeReturnAnchor, metrics, {
           hasLeftOriginZone: leftOriginZoneRef.current,
           hasSettledFromJump: settledFromJumpRef.current,
+          liveOriginScrollTop: liveOriginTop,
           programmaticNavActive: programmaticActive,
           userInteracted: userInteractedSinceJumpRef.current,
         })
@@ -866,8 +964,12 @@ function ChatHistoryRailImpl({
 
     const markUserInput = () => {
       userInteractedSinceJumpRef.current = true;
-      pendingHopRef.current = null;
-      if (!(isProgrammaticNavActive?.() ?? false)) {
+      const navActive = isProgrammaticNavActive?.() ?? false;
+      if (navActive) {
+        // True mid-flight interruption: drop pendingHop so hop #2's unlanded
+        // target never mutates hop #1's committed anchor direction.
+        pendingHopRef.current = null;
+      } else {
         evaluateDismiss(false);
       }
       if (inputCheckFrame !== null) {
@@ -929,19 +1031,25 @@ function ChatHistoryRailImpl({
   const closePopover = useCallback(
     (options?: { readonly restoreFocus?: boolean }) => {
       clearHoverTimers();
+      releaseHistoryRailOverlay(ownerId);
       setOpenMode({ kind: "closed" });
       if (options?.restoreFocus) {
         restorePreviousFocus(previousFocusRef.current);
       }
     },
-    [clearHoverTimers],
+    [clearHoverTimers, ownerId],
   );
 
   const openWithSource = useCallback(
     (source: "keyboard" | "click" | "sheet") => {
+      if (!isElementVisibleInDom(timelineRef.current)) return;
       clearHoverTimers();
       capturePreviousFocus();
       markRailActivated(ownerToken);
+      claimHistoryRailOverlay(ownerId, "pinned", () => {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+      });
       setHighlightedId(resolvedActiveInViewId ?? entries.at(-1)?.id ?? null);
       setOpenMode({ kind: "pinned", source });
     },
@@ -949,9 +1057,72 @@ function ChatHistoryRailImpl({
       capturePreviousFocus,
       clearHoverTimers,
       entries,
+      ownerId,
       ownerToken,
       resolvedActiveInViewId,
     ],
+  );
+
+  const handleNavSettled = useCallback(
+    (hopId: number, outcome: ProgrammaticNavOutcome) => {
+      const pendingHop = pendingHopRef.current;
+      if (!pendingHop || pendingHop.hopId !== hopId) return;
+      pendingHopRef.current = null;
+
+      const timeline = timelineRef.current;
+      const anchor = activeReturnAnchorRef.current;
+      if (!timeline || !anchor) return;
+
+      const currentTop = timeline.scrollTop;
+      const liveOriginTop = resolveLiveOriginScrollTop(timeline, anchor);
+      const metrics = {
+        clientHeight: timeline.clientHeight,
+        scrollHeight: timeline.scrollHeight,
+        scrollTop: currentTop,
+      };
+      const hasScrollable = metrics.scrollHeight > metrics.clientHeight;
+      const inOriginZone =
+        (anchor.wasAtBottom && hasScrollable && isNearBottomMetrics(metrics)) ||
+        (!anchor.wasAtBottom &&
+          Math.abs(currentTop - liveOriginTop) <= ORIGIN_SETTLE_TOLERANCE_PX);
+
+      if (outcome === "settled") {
+        settledFromJumpRef.current = true;
+        lastScrollTopRef.current = currentTop;
+        if (!inOriginZone) {
+          leftOriginZoneRef.current = true;
+        }
+        if (pendingHop.startedFromCommitted) {
+          if (inOriginZone) {
+            setReturnAnchor(null);
+          } else if (!anchor.wasAtBottom) {
+            const actualDirection = currentTop <= liveOriginTop ? "up" : "down";
+            if (actualDirection !== anchor.direction) {
+              setReturnAnchor((prev) =>
+                prev && prev.snapshot.hopId === hopId
+                  ? {
+                      ...prev,
+                      snapshot: {
+                        ...prev.snapshot,
+                        direction: actualDirection,
+                      },
+                    }
+                  : prev,
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      if (outcome === "interrupted") {
+        userInteractedSinceJumpRef.current = true;
+        if (inOriginZone) {
+          setReturnAnchor(null);
+        }
+      }
+    },
+    [],
   );
 
   // Room keyboard shortcut (Cmd/Ctrl+Alt+O, or Alt+J outside editable fields).
@@ -977,6 +1148,7 @@ function ChatHistoryRailImpl({
 
       if (openModeRef.current.kind !== "closed") {
         clearHoverTimers();
+        releaseHistoryRailOverlay(ownerId);
         setOpenMode({ kind: "closed" });
         restorePreviousFocus(previousFocusRef.current);
         return;
@@ -996,6 +1168,10 @@ function ChatHistoryRailImpl({
       clearHoverTimers();
       capturePreviousFocus();
       markRailActivated(ownerToken);
+      claimHistoryRailOverlay(ownerId, "pinned", () => {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+      });
       setHighlightedId(resolvedActiveInViewId ?? entries.at(-1)?.id ?? null);
       setOpenMode({
         kind: "pinned",
@@ -1024,6 +1200,7 @@ function ChatHistoryRailImpl({
               isAutoFollowingBottom,
             )
           : null;
+      const nextHopId = hopCounterRef.current + 1;
 
       const result: ScrollToMessageResult = onJumpToMessage
         ? onJumpToMessage(messageId)
@@ -1053,12 +1230,14 @@ function ChatHistoryRailImpl({
                 return navigateProgrammatically({
                   behavior: "auto",
                   followBottom: false,
+                  onSettled: (outcome) => handleNavSettled(nextHopId, outcome),
                   resolveTop: (tl) => tl.scrollTop,
                 });
               }
               return navigateProgrammatically({
                 followBottom: false,
                 minDisplacementPx: MIN_RETURN_DISPLACEMENT_PX,
+                onSettled: (outcome) => handleNavSettled(nextHopId, outcome),
                 resolveTop: (tl) => resolvePromptJumpScrollTop(tl, messageId),
               });
             })()
@@ -1077,7 +1256,6 @@ function ChatHistoryRailImpl({
       onSpotlightMessage?.(messageId);
 
       setActiveInViewId(messageId);
-      const nextHopId = hopCounterRef.current + 1;
       hopCounterRef.current = nextHopId;
 
       if (timelineElement) {
@@ -1094,6 +1272,10 @@ function ChatHistoryRailImpl({
           const navInFlight = isProgrammaticNavActive?.() ?? false;
           if (!navInFlight) {
             const currentTop = timelineElement.scrollTop;
+            const liveOriginTop = resolveLiveOriginScrollTop(
+              timelineElement,
+              activeReturnAnchor,
+            );
             const currentMetrics = {
               clientHeight: timelineElement.clientHeight,
               scrollHeight: timelineElement.scrollHeight,
@@ -1104,7 +1286,7 @@ function ChatHistoryRailImpl({
                 hasScrollableGeometry &&
                 isNearBottomMetrics(currentMetrics)) ||
               (!activeReturnAnchor.wasAtBottom &&
-                Math.abs(currentTop - activeReturnAnchor.originScrollTop) <=
+                Math.abs(currentTop - liveOriginTop) <=
                   ORIGIN_SETTLE_TOLERANCE_PX);
             pendingHopRef.current = null;
             if (landedAtOrigin) {
@@ -1117,7 +1299,7 @@ function ChatHistoryRailImpl({
                   ...activeReturnAnchor,
                   direction: activeReturnAnchor.wasAtBottom
                     ? activeReturnAnchor.direction
-                    : currentTop <= activeReturnAnchor.originScrollTop
+                    : currentTop <= liveOriginTop
                       ? "up"
                       : "down",
                   hopId: nextHopId,
@@ -1177,6 +1359,7 @@ function ChatHistoryRailImpl({
     [
       activeReturnAnchor,
       closePopover,
+      handleNavSettled,
       isAutoFollowingBottom,
       isProgrammaticNavActive,
       latestJumpNonce,
@@ -1220,6 +1403,14 @@ function ChatHistoryRailImpl({
     hoverOpenTimerRef.current = window.setTimeout(() => {
       hoverOpenTimerRef.current = null;
       if (openModeRef.current.kind !== "closed") return;
+      if (
+        !claimHistoryRailOverlay(ownerId, "hover", () => {
+          clearHoverTimers();
+          setOpenMode({ kind: "closed" });
+        })
+      ) {
+        return;
+      }
       capturePreviousFocus();
       markRailActivated(ownerToken);
       setHighlightedId(
@@ -1228,7 +1419,14 @@ function ChatHistoryRailImpl({
       );
       setOpenMode({ kind: "hover" });
     }, HOVER_OPEN_DELAY_MS);
-  }, [capturePreviousFocus, entries, ownerToken, resolvedActiveInViewId]);
+  }, [
+    capturePreviousFocus,
+    clearHoverTimers,
+    entries,
+    ownerId,
+    ownerToken,
+    resolvedActiveInViewId,
+  ]);
 
   const handleHoverLeave = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -1244,10 +1442,11 @@ function ChatHistoryRailImpl({
     hoverCloseTimerRef.current = window.setTimeout(() => {
       hoverCloseTimerRef.current = null;
       if (openModeRef.current.kind === "hover") {
+        releaseHistoryRailOverlay(ownerId);
         setOpenMode({ kind: "closed" });
       }
     }, HOVER_CLOSE_DELAY_MS);
-  }, []);
+  }, [ownerId]);
 
   const handlePopoverPointerEnter = useCallback(() => {
     if (hoverCloseTimerRef.current !== null) {
@@ -1259,9 +1458,13 @@ function ChatHistoryRailImpl({
   const handleSearchFocus = useCallback(() => {
     clearHoverTimers();
     if (openModeRef.current.kind === "hover") {
+      claimHistoryRailOverlay(ownerId, "pinned", () => {
+        clearHoverTimers();
+        setOpenMode({ kind: "closed" });
+      });
       setOpenMode({ kind: "pinned", source: "click" });
     }
-  }, [clearHoverTimers]);
+  }, [clearHoverTimers, ownerId]);
 
   const handleRailWheel = useCallback(
     (event: ReactWheelEvent<HTMLElement>) => {

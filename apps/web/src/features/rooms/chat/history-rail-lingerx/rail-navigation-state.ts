@@ -90,6 +90,50 @@ let activationClock = 0;
 const registeredRails = new Map<symbol, RegisteredRail>();
 const headerSlotRecords = new WeakMap<Element, HeaderSlotRecord>();
 const activeHeaderSlots = new Set<Element>();
+let activeOverlayOwner: {
+  readonly close: () => void;
+  readonly kind: "hover" | "pinned";
+  readonly ownerId: string;
+} | null = null;
+
+/**
+ * Enforces strict single-overlay ownership across all mounted rail instances
+ * for both hover and keyboard/click triggers:
+ * - A hover open is refused whenever another rail already owns an open overlay
+ *   or an unrelated modal dialog is open.
+ * - An explicit pinned open cleanly closes any prior rail overlay before opening.
+ */
+export function claimHistoryRailOverlay(
+  ownerId: string,
+  kind: "hover" | "pinned",
+  close: () => void,
+): boolean {
+  if (activeOverlayOwner && activeOverlayOwner.ownerId !== ownerId) {
+    if (kind === "hover") {
+      return false;
+    }
+    const previous = activeOverlayOwner;
+    activeOverlayOwner = null;
+    previous.close();
+  }
+  if (kind === "hover" && hasCompetingOverlayOpen(null, ownerId)) {
+    return false;
+  }
+  activeOverlayOwner = { close, kind, ownerId };
+  return true;
+}
+
+export function releaseHistoryRailOverlay(ownerId: string): void {
+  if (activeOverlayOwner?.ownerId === ownerId) {
+    activeOverlayOwner = null;
+  }
+}
+
+export function reconcileAllHeaderPortalSlots(): void {
+  for (const slot of [...activeHeaderSlots]) {
+    reconcileHeaderPortalSlot(slot);
+  }
+}
 
 function getOrCreateSlotRecord(slot: Element): HeaderSlotRecord {
   let record = headerSlotRecords.get(slot);
@@ -419,7 +463,15 @@ export function isHistoryRailShortcut(
     return false;
   }
 
-  // Step 2: Verify no unrelated modal/menu is open and our timeline is active.
+  // Step 2: Verify no other rail overlay or unrelated modal/menu is open and
+  // our timeline is active.
+  if (
+    activeOverlayOwner &&
+    options?.ownerId &&
+    activeOverlayOwner.ownerId !== options.ownerId
+  ) {
+    return false;
+  }
   if (hasCompetingOverlayOpen(options?.ownOverlay, options?.ownerId)) {
     return false;
   }
@@ -553,6 +605,7 @@ export function shouldAutoDismissReturnAnchor(
   options: {
     readonly hasLeftOriginZone: boolean;
     readonly hasSettledFromJump: boolean;
+    readonly liveOriginScrollTop?: number;
     readonly programmaticNavActive: boolean;
     readonly userInteracted: boolean;
   },
@@ -560,6 +613,8 @@ export function shouldAutoDismissReturnAnchor(
   if (options.programmaticNavActive) {
     return false;
   }
+  const effectiveOriginTop =
+    options.liveOriginScrollTop ?? anchor.originScrollTop;
   const hasScrollableRange = metrics.scrollHeight > metrics.clientHeight;
   const nearBottom = hasScrollableRange && isNearBottomMetrics(metrics);
 
@@ -572,7 +627,7 @@ export function shouldAutoDismissReturnAnchor(
     }
     if (
       !anchor.wasAtBottom &&
-      Math.abs(metrics.scrollTop - anchor.originScrollTop) <=
+      Math.abs(metrics.scrollTop - effectiveOriginTop) <=
         ORIGIN_RETURN_TOLERANCE_PX
     ) {
       return true;
@@ -591,13 +646,13 @@ export function shouldAutoDismissReturnAnchor(
   if (!anchor.wasAtBottom) {
     if (
       anchor.direction === "up" &&
-      metrics.scrollTop >= anchor.originScrollTop - ORIGIN_RETURN_TOLERANCE_PX
+      metrics.scrollTop >= effectiveOriginTop - ORIGIN_RETURN_TOLERANCE_PX
     ) {
       return true;
     }
     if (
       anchor.direction === "down" &&
-      metrics.scrollTop <= anchor.originScrollTop + ORIGIN_RETURN_TOLERANCE_PX
+      metrics.scrollTop <= effectiveOriginTop + ORIGIN_RETURN_TOLERANCE_PX
     ) {
       return true;
     }

@@ -57,16 +57,20 @@ export interface ScrollToMessageResult {
   readonly targetScrollTop: number;
 }
 
+export type ProgrammaticNavOutcome = "settled" | "interrupted" | "cancelled";
+
 export interface ProgrammaticNavRequest {
   readonly behavior?: ScrollBehavior;
   readonly followBottom?: boolean;
   readonly minDisplacementPx?: number;
+  readonly onSettled?: (outcome: ProgrammaticNavOutcome) => void;
   readonly resolveTop: (timeline: HTMLDivElement) => number | null;
 }
 
 interface ActiveProgrammaticNav {
   deadline: number | null;
   readonly follow: boolean;
+  readonly onSettled?: (outcome: ProgrammaticNavOutcome) => void;
   readonly resolveTop: (timeline: HTMLDivElement) => number | null;
   target: number;
   timer: number | null;
@@ -99,6 +103,7 @@ function saveReadingPosition(
 function clearActiveNav(
   ref: { current: ActiveProgrammaticNav | null },
   guardRef?: { current: ProgrammaticScrollGuard | null },
+  outcome: ProgrammaticNavOutcome | null = "cancelled",
 ) {
   if (guardRef) guardRef.current = null;
   const nav = ref.current;
@@ -106,6 +111,9 @@ function clearActiveNav(
   if (nav.timer !== null) window.clearTimeout(nav.timer);
   if (nav.deadline !== null) window.clearTimeout(nav.deadline);
   ref.current = null;
+  if (outcome !== null) {
+    nav.onSettled?.(outcome);
+  }
 }
 
 function resolveNavTarget(
@@ -123,6 +131,7 @@ function rebasePendingPrepend(
   timeline: HTMLDivElement,
 ) {
   if (pending && pending.firstMessageId === firstMessageId) {
+    pending.anchor = readingAnchor(timeline);
     pending.scrollHeight = timeline.scrollHeight;
     pending.scrollTop = timeline.scrollTop;
   }
@@ -146,11 +155,13 @@ interface PendingPromptAnchor {
 /** The first Message row in view, and where it sat when the lane was this wide. */
 interface ReadingAnchor {
   element: Element;
+  messageId: string | null;
   offset: number;
   width: number;
 }
 
 interface PendingPrepend {
+  anchor: ReadingAnchor | null;
   firstMessageId?: string;
   scrollHeight: number;
   scrollTop: number;
@@ -276,7 +287,7 @@ export function useRoomTimelineScroll({
     (timeline: HTMLDivElement, fromScrollEnd = false) => {
       const nav = programmaticNavRef.current;
       if (!nav) return;
-      clearActiveNav(programmaticNavRef);
+      clearActiveNav(programmaticNavRef, undefined, null);
       const before = timeline.scrollTop;
       const desiredTop = resolveNavTarget(timeline, nav) ?? before;
       if (Math.abs(desiredTop - before) > 0.5) {
@@ -289,6 +300,7 @@ export function useRoomTimelineScroll({
         until: performance.now() + (fromScrollEnd ? 60 : NAV_SETTLE_MS),
       };
       settleNavPosition(timeline, nav.follow);
+      nav.onSettled?.("settled");
     },
     [settleNavPosition],
   );
@@ -426,9 +438,24 @@ export function useRoomTimelineScroll({
       glidingRef.current = false;
       pinnedJumpTargetRef.current = null;
       pendingPromptAnchorRef.current = null;
-      timeline.scrollTop =
+      const anchor = pendingPrepend.anchor;
+      const anchorEl = anchor?.element.isConnected
+        ? anchor.element
+        : anchor?.messageId
+          ? findTimelineMessageElement(timeline, anchor.messageId)
+          : null;
+      let nextTop =
         pendingPrepend.scrollTop +
         (timeline.scrollHeight - pendingPrepend.scrollHeight);
+      if (anchor && anchorEl) {
+        const tlRect = timeline.getBoundingClientRect();
+        const rowRect = anchorEl.getBoundingClientRect();
+        if (tlRect.height > 0 && rowRect.height > 0) {
+          nextTop =
+            timeline.scrollTop + rowRect.top - tlRect.top - anchor.offset;
+        }
+      }
+      timeline.scrollTop = nextTop;
       lastScrollTopRef.current = timeline.scrollTop;
       pendingPrependRef.current = null;
       shouldAutoFollowRef.current = isNearTimelineBottom(timeline);
@@ -653,7 +680,8 @@ export function useRoomTimelineScroll({
     const interruptNav = () => {
       programmaticGuardRef.current = null;
       if (!programmaticNavRef.current) return;
-      clearActiveNav(programmaticNavRef);
+      const nav = programmaticNavRef.current;
+      clearActiveNav(programmaticNavRef, undefined, null);
       const near = isNearTimelineBottom(timeline);
       shouldAutoFollowRef.current = near;
       readingAnchorRef.current = near ? null : readingAnchor(timeline);
@@ -668,6 +696,7 @@ export function useRoomTimelineScroll({
         timeline.scrollTop,
         near,
       );
+      nav.onSettled?.("interrupted");
     };
     const clearJumpPin = () => {
       pinnedJumpTargetRef.current = null;
@@ -902,6 +931,7 @@ export function useRoomTimelineScroll({
       return;
     }
     pendingPrependRef.current = {
+      anchor: readingAnchor(timeline),
       firstMessageId,
       scrollHeight: timeline.scrollHeight,
       scrollTop: timeline.scrollTop,
@@ -1157,6 +1187,7 @@ export function useRoomTimelineScroll({
         const nav: ActiveProgrammaticNav = {
           deadline: null,
           follow: followBottom,
+          onSettled: request.onSettled,
           resolveTop: request.resolveTop,
           target: desiredTop,
           timer: null,
@@ -1174,6 +1205,7 @@ export function useRoomTimelineScroll({
         timeline.scrollTop = desiredTop;
         programmaticGuardRef.current = oneShotGuard(timeline.scrollTop);
         settleNavPosition(timeline, followBottom);
+        request.onSettled?.("settled");
       }
       return result(true, desiredTop);
     },
@@ -1411,6 +1443,7 @@ function readingAnchor(timeline: HTMLDivElement): ReadingAnchor | null {
   return element
     ? {
         element,
+        messageId: element.getAttribute("data-message-id"),
         offset: element.getBoundingClientRect().top - top,
         width: timeline.clientWidth,
       }

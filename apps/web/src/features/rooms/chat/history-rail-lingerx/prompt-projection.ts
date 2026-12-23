@@ -58,6 +58,7 @@ export interface ExtractPromptEntriesOptions {
 }
 
 interface CachedBasePrompt {
+  readonly attachmentRefs: readonly unknown[];
   readonly attachmentSig: string;
   readonly attachments: TeamHubMessage["attachments"];
   readonly createdAt: string;
@@ -69,6 +70,7 @@ interface CachedBasePrompt {
   readonly preview: string;
   readonly rawMessage: string;
   readonly searchText: string;
+  readonly segmentRefs: readonly unknown[];
   readonly segmentSig: string;
   readonly segments: TeamHubMessage["segments"];
   readonly t: Translate;
@@ -121,7 +123,7 @@ function messageSegmentsSignature(message: TeamHubMessage): string {
       "media_type" in seg && typeof seg.media_type === "string"
         ? seg.media_type
         : "";
-    sig += `${seg.type}:${docId}:${fileName}:${mediaType}:${textPart.length}:${textPart.slice(0, 24)}|`;
+    sig += `${seg.type}:${docId}:${fileName}:${mediaType}:${textPart.length}:${textPart}|`;
   }
   return sig;
 }
@@ -136,6 +138,37 @@ function refsEqual(
     if (cached[i] !== live![i]) return false;
   }
   return true;
+}
+
+function hasSameObjectMediaOrSegmentMutation(
+  message: TeamHubMessage | null | undefined,
+): boolean {
+  if (!message) return false;
+  const cached = promptEntryCache.get(message);
+  if (!cached) return false;
+  return (
+    cached.attachments !== message.attachments ||
+    cached.segments !== message.segments ||
+    !refsEqual(cached.attachmentRefs, message.attachments) ||
+    !refsEqual(cached.segmentRefs, message.segments) ||
+    cached.attachmentSig !== messageAttachmentsSignature(message) ||
+    cached.segmentSig !== messageSegmentsSignature(message)
+  );
+}
+
+/**
+ * Checks whether any WeakMap-cached human prompt in `messages` had an
+ * attachment or segment replaced/mutated in place on the same object reference.
+ */
+export function hasAnySameObjectPromptMutation(
+  messages: readonly TeamHubMessage[],
+): boolean {
+  for (let i = 0; i < messages.length; i += 1) {
+    if (hasSameObjectMediaOrSegmentMutation(messages[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const GRAPHEME_EXTEND_RE =
@@ -590,6 +623,8 @@ export function extractPromptEntry(
     cached.rawMessage === message.raw_message &&
     cached.segments === message.segments &&
     cached.attachments === message.attachments &&
+    refsEqual(cached.attachmentRefs, message.attachments) &&
+    refsEqual(cached.segmentRefs, message.segments) &&
     cached.createdAt === message.created_at
   ) {
     return {
@@ -653,6 +688,9 @@ export function extractPromptEntry(
   const searchText = searchPieces.join(" ").toLocaleLowerCase();
 
   promptEntryCache.set(message, {
+    attachmentRefs: Array.isArray(message.attachments)
+      ? [...message.attachments]
+      : EMPTY_REFS,
     attachmentSig,
     attachments: message.attachments,
     createdAt: message.created_at,
@@ -664,6 +702,9 @@ export function extractPromptEntry(
     preview,
     rawMessage: message.raw_message,
     searchText,
+    segmentRefs: Array.isArray(message.segments)
+      ? [...message.segments]
+      : EMPTY_REFS,
     segmentSig,
     segments: message.segments,
     t,
@@ -721,13 +762,24 @@ export function arePromptInputsEquivalent(
   const prevMsgs = prev.messages;
   const nextMsgs = next.messages;
 
-  // Step 1: Compare message arrays touching ONLY slots whose reference changed.
-  if (prevMsgs !== nextMsgs) {
+  // Step 1: Compare message arrays touching ONLY slots whose reference changed,
+  // while checking WeakMap-cached human entries for in-place attachment or
+  // segment mutations (never reading author/created_at/raw_message on unchanged refs).
+  if (prevMsgs === nextMsgs) {
+    for (let i = 0; i < nextMsgs.length; i += 1) {
+      if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) {
+        return false;
+      }
+    }
+  } else {
     if (prevMsgs.length === nextMsgs.length) {
       for (let i = 0; i < prevMsgs.length; i += 1) {
         const a = prevMsgs[i];
         const b = nextMsgs[i];
-        if (a === b) continue;
+        if (a === b) {
+          if (hasSameObjectMediaOrSegmentMutation(b)) return false;
+          continue;
+        }
         // Reference changed at slot i: check whether either side is a human prompt.
         const aHuman = isUserPromptMessage(a);
         const bHuman = isUserPromptMessage(b);
@@ -739,7 +791,8 @@ export function arePromptInputsEquivalent(
             a.created_at !== b.created_at ||
             a.raw_message !== b.raw_message ||
             a.segments !== b.segments ||
-            a.attachments !== b.attachments
+            a.attachments !== b.attachments ||
+            hasSameObjectMediaOrSegmentMutation(b)
           ) {
             return false;
           }
@@ -750,6 +803,9 @@ export function arePromptInputsEquivalent(
       prefixReferencesEqual(prevMsgs, nextMsgs)
     ) {
       // Common append fast path (e.g. new assistant reply appended at tail).
+      for (let i = 0; i < prevMsgs.length; i += 1) {
+        if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) return false;
+      }
       for (let i = prevMsgs.length; i < nextMsgs.length; i += 1) {
         if (isUserPromptMessage(nextMsgs[i])) return false;
       }
@@ -758,6 +814,9 @@ export function arePromptInputsEquivalent(
       prefixReferencesEqual(nextMsgs, prevMsgs)
     ) {
       // Common tail-removal fast path.
+      for (let i = 0; i < nextMsgs.length; i += 1) {
+        if (hasSameObjectMediaOrSegmentMutation(nextMsgs[i])) return false;
+      }
       for (let i = nextMsgs.length; i < prevMsgs.length; i += 1) {
         if (isUserPromptMessage(prevMsgs[i])) return false;
       }
@@ -777,12 +836,13 @@ export function arePromptInputsEquivalent(
         if (!a && !b) break;
         if (!a || !b) return false;
         if (
-          a !== b &&
-          (a.id !== b.id ||
-            a.created_at !== b.created_at ||
-            a.raw_message !== b.raw_message ||
-            a.segments !== b.segments ||
-            a.attachments !== b.attachments)
+          (a !== b &&
+            (a.id !== b.id ||
+              a.created_at !== b.created_at ||
+              a.raw_message !== b.raw_message ||
+              a.segments !== b.segments ||
+              a.attachments !== b.attachments)) ||
+          hasSameObjectMediaOrSegmentMutation(b)
         ) {
           return false;
         }

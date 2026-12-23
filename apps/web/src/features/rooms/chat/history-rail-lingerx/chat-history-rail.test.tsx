@@ -3163,3 +3163,687 @@ describe("Round 3 regression coverage (5 P1 + 6 P2 exact scenarios)", () => {
     }
   });
 });
+
+describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
+  it("P1 #1: rebases post-jump scrollTop to 1856 (not 2256) when +500px older prepend and +400px tail streaming happen together, and restores 1856 on reopen", () => {
+    resetRoomTimelineReadingPositionsForTest();
+
+    let currentScrollHeight = 4000;
+    let currentScrollTop = 80;
+    let prependOffset = 0;
+    let scrollApi: ReturnType<typeof useRoomTimelineScroll> | null = null;
+    const scope = {
+      accountId: "acc-r4",
+      roomId: "room-r4-p1-1",
+      tenantId: "tenant-1",
+      threadId: "main",
+    };
+
+    const rowDocTops = [
+      { id: "m10", top: 0 },
+      { id: "m15", top: 700 },
+      { id: "m20", top: 1500 },
+      { id: "m25", top: 2200 },
+    ];
+
+    function Harness({
+      firstMessageId,
+      messageCount,
+    }: {
+      readonly firstMessageId: string;
+      readonly messageCount: number;
+    }) {
+      const timeline = useRoomTimelineScroll({
+        firstMessageId,
+        linkedMessageId: null,
+        messageCount,
+        pendingMessageCount: 0,
+        scope,
+        streamingScrollMode: "follow_bottom",
+      });
+      scrollApi = timeline;
+      const mountedRef = useRef(false);
+      return (
+        <div
+          data-testid="r4-p1-1-timeline"
+          ref={(node) => {
+            if (node && !mountedRef.current) {
+              mountedRef.current = true;
+              Object.defineProperty(node, "scrollHeight", {
+                configurable: true,
+                get: () => currentScrollHeight,
+              });
+              Object.defineProperty(node, "clientHeight", {
+                configurable: true,
+                get: () => 600,
+              });
+              Object.defineProperty(node, "clientWidth", {
+                configurable: true,
+                get: () => 800,
+              });
+              Object.defineProperty(node, "scrollTop", {
+                configurable: true,
+                get: () => currentScrollTop,
+                set: (value: number) => {
+                  currentScrollTop = Math.max(
+                    0,
+                    Math.min(currentScrollHeight - 600, value),
+                  );
+                },
+              });
+              node.getBoundingClientRect = () => ({
+                bottom: 600,
+                height: 600,
+                left: 0,
+                right: 800,
+                top: 0,
+                width: 800,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+              });
+            }
+            timeline.timelineRef(node);
+          }}
+        >
+          {rowDocTops.map((row) => (
+            <article
+              data-message-id={row.id}
+              key={row.id}
+              ref={(el) => {
+                if (el) {
+                  el.getBoundingClientRect = () => {
+                    const top = row.top + prependOffset - currentScrollTop;
+                    return {
+                      bottom: top + 120,
+                      height: 120,
+                      left: 0,
+                      right: 760,
+                      top,
+                      width: 760,
+                      x: 0,
+                      y: top,
+                      toJSON: () => ({}),
+                    };
+                  };
+                }
+              }}
+            />
+          ))}
+        </div>
+      );
+    }
+
+    const { rerender, unmount } = render(
+      <Harness firstMessageId="m10" messageCount={20} />,
+    );
+
+    // 1. Reader near top starts older-page fetch
+    currentScrollTop = 80;
+    act(() => {
+      scrollApi!.prepareForOlderMessages();
+    });
+
+    // 2. Rail jump settles at 1356px (row m20 visible at offset +144)
+    act(() => {
+      const res = scrollApi!.navigateProgrammatically({
+        behavior: "auto",
+        followBottom: false,
+        resolveTop: () => 1356,
+      });
+      expect(res.jumped).toBe(true);
+    });
+    expect(currentScrollTop).toBe(1356);
+
+    // 3. Simultaneously: +500px prepends at top AND +400px streams at tail (total scrollHeight +900px)
+    prependOffset = 500;
+    currentScrollHeight = 4900;
+    rerender(<Harness firstMessageId="m0" messageCount={30} />);
+
+    // Must land at 1856 (1356 + 500), NOT 2256 (1356 + 900)!
+    expect(currentScrollTop).toBe(1856);
+
+    // 4. Reopening the room must restore exact 1856px
+    unmount();
+    currentScrollTop = 0;
+    render(<Harness firstMessageId="m0" messageCount={30} />);
+    expect(currentScrollTop).toBe(1856);
+  });
+
+  it("P1 #2: finalizes pendingHopRef on 180ms silent settlement (without scrollend) so first wheel after hop #2 (1200 -> 356 -> 1856) keeps return capsule intact", () => {
+    installViewportMatchMedia(1280);
+    vi.useFakeTimers();
+    resetRoomTimelineReadingPositionsForTest();
+
+    const messages = makeConversationTurns(6);
+    const currentScrollHeight = 3200;
+    let currentScrollTop = 1200;
+
+    // Position prompt rows so user-1 targets 356 and user-6 targets 1856
+    // (topLead = Math.round(600 * 0.24) = 144 => docTop = desired + 144)
+    const docTopById: Record<string, number> = {
+      "user-1": 500,
+      "user-2": 800,
+      "user-3": 1100,
+      "user-4": 1344,
+      "user-5": 1650,
+      "user-6": 2000,
+    };
+
+    function Harness() {
+      const timeline = useRoomTimelineScroll({
+        firstMessageId: "user-1",
+        linkedMessageId: null,
+        messageCount: messages.length,
+        pendingMessageCount: 0,
+        streamingScrollMode: "follow_bottom",
+      });
+      const mountedRef = useRef(false);
+      return (
+        <div className="relative">
+          <div
+            className="room-timeline"
+            data-testid="r4-p1-2-timeline"
+            ref={(node) => {
+              if (node && !mountedRef.current) {
+                mountedRef.current = true;
+                Object.defineProperty(node, "scrollHeight", {
+                  configurable: true,
+                  get: () => currentScrollHeight,
+                });
+                Object.defineProperty(node, "clientHeight", {
+                  configurable: true,
+                  get: () => 600,
+                });
+                Object.defineProperty(node, "clientWidth", {
+                  configurable: true,
+                  get: () => 960,
+                });
+                Object.defineProperty(node, "scrollTop", {
+                  configurable: true,
+                  get: () => currentScrollTop,
+                  set: (value: number) => {
+                    currentScrollTop = Math.max(
+                      0,
+                      Math.min(currentScrollHeight - 600, value),
+                    );
+                  },
+                });
+                node.scrollTo = vi.fn();
+                node.getBoundingClientRect = () => ({
+                  bottom: 600,
+                  height: 600,
+                  left: 0,
+                  right: 960,
+                  top: 0,
+                  width: 960,
+                  x: 0,
+                  y: 0,
+                  toJSON: () => ({}),
+                });
+              }
+              timeline.timelineRef(node);
+            }}
+          >
+            {messages.map((msg, idx) => (
+              <article
+                data-message-id={msg.id}
+                key={msg.id}
+                ref={(el) => {
+                  if (el) {
+                    const docTop = docTopById[msg.id] ?? idx * 200;
+                    el.getBoundingClientRect = () => {
+                      const top = docTop - currentScrollTop;
+                      return {
+                        bottom: top + 100,
+                        height: 100,
+                        left: 0,
+                        right: 760,
+                        top,
+                        width: 760,
+                        x: 0,
+                        y: top,
+                        toJSON: () => ({}),
+                      };
+                    };
+                  }
+                }}
+              />
+            ))}
+          </div>
+          <ChatHistoryRail
+            awayFromLatest={timeline.awayFromLatest}
+            messages={messages}
+            roomId="room-r4-p1-2"
+            timeline={timeline}
+          />
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const viewport = screen.getByTestId("r4-p1-2-timeline");
+    const ticks = screen
+      .getByTestId("chat-history-rail")
+      .querySelectorAll<HTMLButtonElement>("[data-tick-message-id]");
+
+    // Hop #1: 1200 -> 356, settles silently via 180ms timer (NO scrollend event!)
+    act(() => {
+      fireEvent.click(ticks[0]!);
+      vi.advanceTimersByTime(190);
+    });
+    expect(currentScrollTop).toBe(356);
+    expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
+
+    // Hop #2: 356 -> 1856, settles silently via 180ms timer (NO scrollend event!)
+    act(() => {
+      fireEvent.click(ticks[5]!);
+      vi.advanceTimersByTime(190);
+    });
+    expect(currentScrollTop).toBe(1856);
+    expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
+
+    // First wheel at 1856 must NOT misclassify hop #2 as interrupted or drop the capsule!
+    act(() => {
+      fireEvent.wheel(viewport);
+      viewport.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(32);
+    });
+    expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
+  });
+
+  it("P1 #3: refuses hover-open on Rail A while Rail B has a pinned dialog open so at most one dialog exists and second Cmd+Alt+O toggles cleanly closed", () => {
+    installViewportMatchMedia(1280);
+    vi.useFakeTimers();
+
+    const msgsA = makeConversationTurns(4);
+    const msgsB = makeConversationTurns(4);
+    const colA = document.createElement("div");
+    colA.className = "room-chat-column";
+    const tlA = createTimelineElement(msgsA, { clientWidth: 960 });
+    colA.appendChild(tlA);
+    const colB = document.createElement("div");
+    colB.className = "room-chat-column";
+    const tlB = createTimelineElement(msgsB, { clientWidth: 960 });
+    colB.appendChild(tlB);
+    document.body.appendChild(colA);
+    document.body.appendChild(colB);
+
+    render(
+      <>
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsA}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-r4-overlay-a"
+          timelineElement={tlA}
+        />
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsB}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-r4-overlay-b"
+          timelineElement={tlB}
+        />
+      </>,
+    );
+
+    const rails = screen.getAllByTestId("chat-history-rail");
+    expect(rails).toHaveLength(2);
+
+    // Open Rail B pinned via Cmd+Alt+O
+    act(() => {
+      colB.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      fireEvent.keyDown(window, {
+        altKey: true,
+        code: "KeyO",
+        key: "o",
+        metaKey: true,
+      });
+    });
+    expect(
+      document.querySelectorAll('[data-testid="chat-history-rail-popover"]'),
+    ).toHaveLength(1);
+
+    // Hover Rail A's tick strip past 140ms hover delay -> must NOT open a second dialog!
+    act(() => {
+      fireEvent.mouseEnter(rails[0]!);
+      vi.advanceTimersByTime(200);
+    });
+    expect(
+      document.querySelectorAll('[data-testid="chat-history-rail-popover"]'),
+    ).toHaveLength(1);
+
+    // Second Cmd+Alt+O must cleanly toggle Rail B closed (0 dialogs open)
+    act(() => {
+      fireEvent.keyDown(window, {
+        altKey: true,
+        code: "KeyO",
+        key: "o",
+        metaKey: true,
+      });
+    });
+    expect(
+      document.querySelectorAll('[data-testid="chat-history-rail-popover"]'),
+    ).toHaveLength(0);
+  });
+
+  it("P2 #1: detects same-object attachment and post-char-24 segment mutations through memoized ChatHistoryRail even when messages array reference is reused", async () => {
+    installViewportMatchMedia(1280);
+    const mutableAttachmentMsg = makeMessage({
+      attachments: [
+        {
+          available: true,
+          document_id: "doc-r4-a",
+          document_version_id: "ver-r4-a",
+          filename: "initial-brief.pdf",
+          id: "att-r4-1",
+          media_type: "application/pdf",
+          sha256: "sha-a",
+          size_bytes: 120,
+        },
+      ],
+      id: "user-1",
+      raw_message: "",
+      segments: [],
+    });
+    const mutableSegmentMsg = makeMessage({
+      id: "user-2",
+      raw_message: "",
+      segments: [
+        {
+          content:
+            "Prefix longer than twenty four chars: version alpha text here",
+          type: "text",
+        },
+      ],
+    });
+    const thirdMsg = makeMessage({
+      id: "user-3",
+      raw_message: "Third stable prompt for threshold",
+    });
+    const messages: TeamHubMessage[] = [
+      mutableAttachmentMsg,
+      mutableSegmentMsg,
+      thirdMsg,
+    ];
+    const timeline = createTimelineElement(messages);
+
+    const { rerender } = render(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-r4-p2-1"
+        timelineElement={timeline}
+      />,
+    );
+
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyO",
+      key: "o",
+      metaKey: true,
+    });
+    const popover = await screen.findByTestId("chat-history-rail-popover");
+    expect(popover).toHaveTextContent("initial-brief.pdf");
+    expect(popover).toHaveTextContent("version alpha text here");
+
+    // Mutate BOTH attachment and post-char-24 segment content in place on the SAME objects & SAME array ref!
+    mutableAttachmentMsg.attachments[0]!.filename = "final-brief.pdf";
+    (mutableSegmentMsg.segments[0] as { content: string }).content =
+      "Prefix longer than twenty four chars: version omega text here";
+
+    rerender(
+      <ChatHistoryRail
+        awayFromLatest={false}
+        messages={messages}
+        onJumpToMessage={() => makeJumpResult()}
+        onReturnToPosition={() => undefined}
+        roomId="room-r4-p2-1"
+        timelineElement={timeline}
+      />,
+    );
+
+    expect(screen.getByTestId("chat-history-rail-popover")).toHaveTextContent(
+      "final-brief.pdf",
+    );
+    expect(screen.getByTestId("chat-history-rail-popover")).toHaveTextContent(
+      "version omega text here",
+    );
+  });
+
+  it("P2 #2: reactively transfers mobile header portal and shortcut ownership when an ancestor wrapper becomes inert (with 0 streaming span re-renders)", async () => {
+    installViewportMatchMedia(390);
+    const msgsA = makeConversationTurns(4);
+    const msgsB = makeConversationTurns(5);
+
+    const surface = document.createElement("div");
+    surface.className = "app-room-surface";
+    const header = document.createElement("header");
+    const headerSlot = document.createElement("span");
+    headerSlot.setAttribute("data-history-rail-header-slot", "");
+    header.appendChild(headerSlot);
+    surface.appendChild(header);
+
+    const colA = document.createElement("div");
+    colA.className = "room-chat-column";
+    const tlA = createTimelineElement(msgsA, { clientWidth: 390 });
+    colA.appendChild(tlA);
+
+    const outerInertWrapperB = document.createElement("div");
+    const colB = document.createElement("div");
+    colB.className = "room-chat-column";
+    const tlB = createTimelineElement(msgsB, { clientWidth: 390 });
+    colB.appendChild(tlB);
+    outerInertWrapperB.appendChild(colB);
+
+    surface.appendChild(colA);
+    surface.appendChild(outerInertWrapperB);
+    document.body.appendChild(surface);
+
+    let railARenders = 0;
+    render(
+      <>
+        <Profiler
+          id="r4-inert-a"
+          onRender={() => {
+            railARenders += 1;
+          }}
+        >
+          <ChatHistoryRail
+            awayFromLatest={false}
+            messages={msgsA}
+            onJumpToMessage={() => makeJumpResult()}
+            onReturnToPosition={() => undefined}
+            roomId="room-r4-inert-a"
+            timelineElement={tlA}
+          />
+        </Profiler>
+        <ChatHistoryRail
+          awayFromLatest={false}
+          messages={msgsB}
+          onJumpToMessage={() => makeJumpResult()}
+          onReturnToPosition={() => undefined}
+          roomId="room-r4-inert-b"
+          timelineElement={tlB}
+        />
+      </>,
+    );
+
+    // Rail B (5 prompts) mounted last -> owns shared header slot (strictly 1 trigger)
+    await waitFor(() => {
+      const triggers = headerSlot.querySelectorAll(
+        '[data-testid="chat-history-rail-mobile-trigger"]',
+      );
+      expect(triggers).toHaveLength(1);
+      expect(triggers[0]).toHaveAttribute(
+        "aria-label",
+        "Open prompt history (5)",
+      );
+    });
+
+    // Toggling inert on Rail B's ancestor wrapper MUST reactively transfer header ownership to Rail A (4 prompts)
+    act(() => {
+      outerInertWrapperB.setAttribute("inert", "");
+    });
+    await waitFor(() => {
+      const triggers = headerSlot.querySelectorAll(
+        '[data-testid="chat-history-rail-mobile-trigger"]',
+      );
+      expect(triggers).toHaveLength(1);
+      expect(triggers[0]).toHaveAttribute(
+        "aria-label",
+        "Open prompt history (4)",
+      );
+    });
+
+    // Clicking the transferred header trigger opens Rail A's sheet cleanly
+    fireEvent.click(
+      headerSlot.querySelector(
+        '[data-testid="chat-history-rail-mobile-trigger"]',
+      )!,
+    );
+    expect(
+      await screen.findByTestId("chat-history-rail-sheet"),
+    ).toBeInTheDocument();
+
+    // Streaming 25 <span> nodes inside tlA still causes 0 rail re-renders
+    const rendersBefore = railARenders;
+    const lane = document.createElement("div");
+    tlA.appendChild(lane);
+    for (let i = 0; i < 25; i += 1) {
+      const span = document.createElement("span");
+      span.textContent = `tok-${i}`;
+      lane.appendChild(span);
+    }
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    });
+    expect(railARenders).toBe(rendersBefore);
+  });
+
+  it("P2 #3: rebases return-capsule origin threshold from live anchor row after +500px prepend (1200 -> 1006 -> prepend 1506 vs live origin 1700)", async () => {
+    installViewportMatchMedia(1280);
+    const messages = makeConversationTurns(6);
+    let currentScrollHeight = 3000;
+    let currentScrollTop = 1200;
+    let prependShift = 0;
+
+    const timeline = document.createElement("div");
+    timeline.className = "room-timeline";
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      get: () => currentScrollHeight,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      get: () => 600,
+    });
+    Object.defineProperty(timeline, "clientWidth", {
+      configurable: true,
+      get: () => 960,
+    });
+    Object.defineProperty(timeline, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+    timeline.getBoundingClientRect = () => ({
+      bottom: 600,
+      height: 600,
+      left: 0,
+      right: 960,
+      top: 0,
+      width: 960,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Place user-4 exactly at docTop 1200 (the starting origin row!)
+    const rowTops: Record<string, number> = {
+      "user-1": 200,
+      "user-2": 600,
+      "user-3": 1006,
+      "user-4": 1200,
+      "user-5": 1600,
+      "user-6": 2100,
+    };
+    messages.forEach((msg, idx) => {
+      const el = document.createElement("article");
+      el.dataset.messageId = msg.id;
+      const baseTop = rowTops[msg.id] ?? idx * 200;
+      el.getBoundingClientRect = () => {
+        const top = baseTop + prependShift - currentScrollTop;
+        return {
+          bottom: top + 120,
+          height: 120,
+          left: 0,
+          right: 760,
+          top,
+          width: 760,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        };
+      };
+      timeline.appendChild(el);
+    });
+    document.body.appendChild(timeline);
+
+    render(
+      <ChatHistoryRail
+        awayFromLatest
+        isAutoFollowingBottom={() => false}
+        isProgrammaticNavActive={() => false}
+        messages={messages}
+        onJumpToMessage={() => {
+          currentScrollTop = 1006;
+          return makeJumpResult({
+            startScrollTop: 1200,
+            targetScrollTop: 1006,
+          });
+        }}
+        onReturnToPosition={() => undefined}
+        roomId="room-r4-p2-3"
+        timelineElement={timeline}
+      />,
+    );
+
+    // 1. Start at 1200px (anchor = user-4 at offset 0), jump to 1006px -> capsule commits
+    const ticks = screen
+      .getByTestId("chat-history-rail")
+      .querySelectorAll<HTMLButtonElement>("[data-tick-message-id]");
+    fireEvent.click(ticks[2]!);
+    expect(
+      await screen.findByTestId("chat-history-rail-return"),
+    ).toBeInTheDocument();
+
+    // 2. +500px older messages prepend: viewport rebases 1006 -> 1506, user-4 shifts 1200 -> 1700!
+    // Even though 1506 > stale raw originScrollTop (1200), live origin is 1700 so capsule MUST stay!
+    prependShift = 500;
+    currentScrollHeight = 3500;
+    currentScrollTop = 1506;
+    act(() => {
+      timeline.dispatchEvent(new Event("wheel"));
+      timeline.dispatchEvent(new Event("scroll"));
+    });
+    expect(screen.getByTestId("chat-history-rail-return")).toBeInTheDocument();
+
+    // 3. Reader genuinely scrolls down to live origin row (1680 >= 1700 - 40) -> capsule dismisses!
+    currentScrollTop = 1680;
+    act(() => {
+      timeline.dispatchEvent(new Event("scroll"));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("chat-history-rail-return")).toBeNull();
+    });
+  });
+});
