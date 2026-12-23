@@ -1,19 +1,23 @@
 import {
   FileCodeIcon,
+  FileEditIcon,
   LaptopIcon,
   Layers01Icon,
   MagicWand01Icon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useLayoutEffect, useRef } from "react";
+import { lazy, startTransition, useLayoutEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { formatLocalSkillRuntimeLabel } from "@/features/skills/skill-frontmatter";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { RichMessage, useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { composerMessages } from "./composer.messages";
+import type { TemplateTarget } from "./fill-in-templates-lingerx/template-picker";
+import { templateMessages } from "./fill-in-templates-lingerx/templates.messages";
 import {
   lookupSkillToken,
   skillOptionIdentityKey,
@@ -24,6 +28,11 @@ import {
   type SkillSourceFilter,
   type SlashPickerItem,
 } from "./message-composer-references";
+
+const TemplatePicker = lazy(async () => ({
+  default: (await import("./fill-in-templates-lingerx/template-picker"))
+    .TemplatePicker,
+}));
 
 function skillSourceBadgeLabel(
   skill: MessageSkillOption,
@@ -82,6 +91,7 @@ export function ComposerSlashMenu({
   sectionLabel,
   skillQuery,
   sourceFilter,
+  templateTarget,
   tokenMap,
 }: {
   activeIndex: number;
@@ -96,6 +106,7 @@ export function ComposerSlashMenu({
   sectionLabel?: string;
   skillQuery: MessageSkillQuery | null;
   sourceFilter: SkillSourceFilter;
+  templateTarget: TemplateTarget | null;
   tokenMap: ReadonlyMap<string, string>;
 }) {
   const t = useT();
@@ -104,7 +115,50 @@ export function ComposerSlashMenu({
     listRef.current
       ?.querySelector<HTMLElement>('[aria-selected="true"]')
       ?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex]);
+  }, [activeIndex, templateTarget?.open]);
+
+  if (templateTarget?.open) {
+    return <TemplatePicker listId={listId} target={templateTarget} />;
+  }
+  const templateButton = templateTarget ? (
+    <button
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
+      onClick={(event) => {
+        if (templateTarget.isComposing.current) return;
+        // Keep Enter off the underlying Skill while the panel loads.
+        event.currentTarget.focus();
+        startTransition(() => templateTarget.setOpen(true));
+      }}
+      onKeyDown={(event) => {
+        if (templateTarget.isComposing.current || isImeComposition(event)) {
+          event.preventDefault();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          templateTarget.textareaRef.current?.focus();
+          templateTarget.close();
+        }
+      }}
+      onMouseDown={(event) => event.preventDefault()}
+      type="button"
+    >
+      <Icon icon={FileEditIcon} size={14} />
+      {t(templateMessages.templates)}
+    </button>
+  ) : null;
+
+  if (templateButton && items.length === 0 && sourceFilter === "all") {
+    return (
+      <div
+        className="absolute bottom-[calc(100%+8px)] left-0 z-30 rounded-lg border border-border/80 bg-popover p-1.5 shadow-md"
+        data-composer-slash-menu="true"
+        id={listId}
+      >
+        {templateButton}
+      </div>
+    );
+  }
 
   const onlyCommands =
     !skillQuery &&
@@ -122,8 +176,9 @@ export function ComposerSlashMenu({
         className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
         data-composer-slash-menu="true"
       >
-        <div className="border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
+        <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
           {heading}
+          {templateButton}
         </div>
         <div
           aria-label={heading}
@@ -494,7 +549,7 @@ export function ComposerSlashMenu({
       </div>
 
       <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-app-surface-soft/70 px-3 py-1.5 text-[11px] text-app-muted">
-        <span className="truncate">
+        <span className="flex-1 truncate [@media(pointer:coarse)]:hidden">
           {t(composerMessages.slashPickerKeyboardHint)}
         </span>
         {onManageSkills ? (
@@ -508,6 +563,7 @@ export function ComposerSlashMenu({
             <span>{t(composerMessages.manageSkillsAction)}</span>
           </button>
         ) : null}
+        {templateButton}
       </div>
     </div>
   );

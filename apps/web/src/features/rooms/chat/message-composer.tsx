@@ -106,6 +106,7 @@ import {
 import { buildMentionTokenMap } from "./message-mentions";
 import {
   composerSkillHighlights,
+  findMessageSkillQuery,
   type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
@@ -329,7 +330,23 @@ export const MessageComposer = forwardRef<
   MessageComposerProps
 >(function MessageComposer(props, ref) {
   const session = useOptionalVoiceModeSession();
-  const content = <MessageComposerContent {...props} ref={ref} />;
+  // Scope the native textarea undo stack and any open picker to this draft.
+  const scope = props.historyScope;
+  const content = (
+    <MessageComposerContent
+      {...props}
+      key={
+        scope &&
+        JSON.stringify([
+          scope.accountId,
+          scope.tenantId,
+          scope.roomId,
+          scope.threadId,
+        ])
+      }
+      ref={ref}
+    />
+  );
   // The app shell owns Voice Mode across Rooms; a composer rendered on its
   // own keeps a session scoped to itself, as before.
   return props.voiceModeTarget && !session ? (
@@ -573,6 +590,58 @@ function useMessageComposer(
   const focusScopeKey = historyScope
     ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}`
     : "";
+  const slashQuery = picker.skillQuery ?? picker.slashCommandQuery;
+  const [templateQuery, setTemplateQuery] = useState<typeof slashQuery>(null);
+  const templateTarget =
+    chatComposer &&
+    !submitLabel &&
+    !disabled &&
+    !draft.submitting &&
+    !voice.voiceMode.entered &&
+    slashQuery &&
+    !picker.skillQuery?.explicitAgent
+      ? {
+          query: slashQuery,
+          open: templateQuery === slashQuery,
+          setOpen: (open: boolean) =>
+            setTemplateQuery(open ? slashQuery : null),
+          remaining:
+            TEAMHUB_MESSAGE_MAX_LENGTH -
+            draft.body.length +
+            slashQuery.end -
+            slashQuery.start,
+          body: draft.body,
+          textareaRef: draft.textareaRef,
+          isComposing: draft.isComposing,
+          editBody: draft.editBody,
+          close: picker.closePicker,
+        }
+      : null;
+  const slashPickerOpen = picker.slashPickerOpen || Boolean(templateTarget);
+
+  // The regular picker skips Skill queries entirely without a catalog. Keep
+  // a bare slash available mid-draft too, without adding a selectable command.
+  function updateMentionQuery(value: string, cursor: number) {
+    picker.updateMentionQuery(value, cursor);
+    if (
+      chatComposer &&
+      !submitLabel &&
+      !skillOptions.length &&
+      value[cursor - 1] === "/" &&
+      (!slashCommands?.length || value.slice(0, cursor - 1).trim())
+    ) {
+      const query = findMessageSkillQuery(
+        value,
+        cursor,
+        draft.selectedMentionsRef.current,
+        {
+          allowUnscoped: true,
+          mentionTokens: draft.selectedMentionTokensRef.current,
+        },
+      );
+      if (query && !query.explicitAgent) picker.setSkillQuery(query);
+    }
+  }
   const prevReplyFocusStateRef = useRef({
     scopeKey: focusScopeKey,
     working: agentWorking,
@@ -629,7 +698,7 @@ function useMessageComposer(
     if (disabled || draft.submitting || voice.voiceMode.entered) return;
     draft.pendingCaretRef.current = prefix.length;
     draft.updateBody(prefix);
-    picker.updateMentionQuery(prefix, prefix.length);
+    updateMentionQuery(prefix, prefix.length);
     draft.textareaRef.current?.focus();
   }
   const { handleKeyDown } = useComposerKeyDown({
@@ -639,7 +708,7 @@ function useMessageComposer(
     history,
     insertion,
     onSelectSlashCommand: selectSlashCommand,
-    picker,
+    picker: { ...picker, slashPickerOpen },
     quoteReply,
     sending,
   });
@@ -680,7 +749,7 @@ function useMessageComposer(
   return {
     ...voiceTurn,
     activeMentionIndex: picker.activeMentionIndex,
-    activePickerLength: picker.activePickerLength,
+    activePickerLength: templateTarget?.open ? 0 : picker.activePickerLength,
     availableMentionTabs: picker.availableMentionTabs,
     availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
@@ -762,13 +831,14 @@ function useMessageComposer(
     slashCommandQuery: picker.slashCommandQuery,
     slashCommands,
     slashPickerItems: picker.slashPickerItems,
-    slashPickerOpen: picker.slashPickerOpen,
+    slashPickerOpen,
+    templateTarget,
     stagedQuoteReply: quoteReply.stagedQuoteReply,
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
     editBody: draft.editBody,
-    updateMentionQuery: picker.updateMentionQuery,
+    updateMentionQuery,
     voiceMode: voice.voiceMode,
     visibleBody: draft.visibleBody,
     voiceModeTarget,
@@ -1017,6 +1087,7 @@ function ComposerPickerMenus({
     skillTokenMap,
     slashPickerItems,
     slashPickerOpen,
+    templateTarget,
   },
   slashSectionLabel,
 }: {
@@ -1068,6 +1139,7 @@ function ComposerPickerMenus({
             sectionLabel={slashSectionLabel}
             skillQuery={skillQuery}
             sourceFilter={effectiveSkillSourceFilter}
+            templateTarget={templateTarget}
             tokenMap={skillTokenMap}
           />
         </Suspense>
