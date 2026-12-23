@@ -333,6 +333,7 @@ extension LingerAppStore {
     }
 
     public func openRoomFromHelper(roomId: String, focusMessageId: String? = nil) async {
+        let generation = hubGeneration
         let cleanRoom = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanRoom.isEmpty else { return }
         if let msgId = focusMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !msgId.isEmpty {
@@ -341,6 +342,7 @@ extension LingerAppStore {
         } else {
             await refreshRoomDetail(roomId: cleanRoom)
         }
+        guard generation == hubGeneration else { return }
         let dest = HelpersNavDestination.roomChat(roomId: cleanRoom, focusMessageId: focusMessageId)
         if moreNavigationPath.last != dest {
             moreNavigationPath.append(dest)

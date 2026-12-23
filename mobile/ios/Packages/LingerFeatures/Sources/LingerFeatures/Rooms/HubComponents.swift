@@ -4,6 +4,11 @@ import LingerDomain
 import SwiftUI
 
 extension TownColors {
+    // System orange, yellow and green lose contrast against the light list and panels.
+    var hubAttention: Color { isDark ? .orange : Color(sRGBHex: 0xAD4600) }
+    var hubProgress: Color { isDark ? .yellow : Color(sRGBHex: 0x996600) }
+    var hubSuccess: Color { isDark ? .green : ok }
+    var hubAction: Color { isDark ? .blue : info }
     var hubCanvas: Color { isDark ? Color(sRGBHex: 0x0B0B0B) : .white }
     var hubDetail: Color { isDark ? Color(sRGBHex: 0x171717) : Color(uiColor: .systemGroupedBackground) }
     var hubPanel: Color { isDark ? Color(sRGBHex: 0x262626) : .white }
@@ -40,6 +45,7 @@ extension LingerAppStore {
 
     func selectHome(_ tab: HomeTab) {
         if tab == .more {
+            moreNavigationPath.removeAll()
             moreSubPage = .home
             selectTab(.more)
         } else {
@@ -48,6 +54,15 @@ extension LingerAppStore {
             }
             homeTab = tab
             if activeTab != .rooms { selectTab(.rooms) }
+        }
+    }
+
+    func showBotTasks(_ id: String) {
+        if let index = chatNavigationPath.lastIndex(of: .profile(id)) {
+            returnToBotTasks = id
+            chatNavigationPath.removeSubrange((index + 1)...)
+        } else {
+            chatNavigationPath.append(.profile(id))
         }
     }
 
@@ -128,19 +143,19 @@ struct HubAvatar: View {
             .padding(status ? 3 : 0)
             .overlay {
                 if status && waiting {
-                    Circle().stroke(.orange, lineWidth: 2)
+                    Circle().stroke(colors.hubAttention, lineWidth: 2)
                 } else if status && bot.working {
-                    Circle().stroke(Color.yellow.opacity(0.2), lineWidth: 2)
-                    Circle().trim(from: 0.55, to: 0.86).stroke(.yellow, lineWidth: 2)
+                    Circle().stroke(colors.hubProgress.opacity(0.2), lineWidth: 2)
+                    Circle().trim(from: 0.55, to: 0.86).stroke(colors.hubProgress, lineWidth: 2)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
                 if status && waiting {
                     Image(systemName: "questionmark").font(.system(size: size * 0.21, weight: .bold))
                         .foregroundStyle(.white).frame(width: size * 0.33, height: size * 0.33)
-                        .background(.orange, in: Circle()).overlay(Circle().stroke(colors.hubCanvas, lineWidth: 1.5))
+                        .background(colors.hubAttention, in: Circle()).overlay(Circle().stroke(colors.hubCanvas, lineWidth: 1.5))
                 } else if status && bot.isPresent && !store.isEffectivelyOffline && !bot.working {
-                    Circle().fill(.green).frame(width: 11, height: 11)
+                    Circle().fill(colors.hubSuccess).frame(width: 11, height: 11)
                         .overlay(Circle().stroke(colors.hubCanvas, lineWidth: 1.5))
                 }
             }
@@ -181,6 +196,7 @@ struct HubLines: View {
     var date: String?
     var source: String?
     var unread = false
+    var titleLines = 1
 
     var body: some View {
         let layout = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -188,7 +204,7 @@ struct HubLines: View {
         layout {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.callout.weight(.medium)).foregroundStyle(colors.ink)
-                    .lineLimit(type.isAccessibilitySize ? nil : 1)
+                    .lineLimit(type.isAccessibilitySize ? nil : titleLines)
                 if !summary.isEmpty {
                     Text(summary).font(.subheadline).foregroundStyle(colors.hubHint)
                         .lineLimit(type.isAccessibilitySize ? nil : 1)
@@ -200,7 +216,7 @@ struct HubLines: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 6) {
                 if unread {
-                    Circle().fill(.orange).frame(width: 7, height: 7)
+                    Circle().fill(colors.hubAttention).frame(width: 7, height: 7)
                 }
                 HubTime(value: date)
             }
@@ -244,7 +260,7 @@ struct HubNewButton: View {
             Image(systemName: "plus").font(.title3)
                 .frame(width: 44, height: 44)
                 .foregroundStyle(primary ? .white : colors.ink)
-                .background(primary ? Color.blue : colors.hubControl, in: Circle())
+                .background(primary ? colors.hubAction : colors.hubControl, in: Circle())
         }
         .accessibilityLabel(label).accessibilityIdentifier("hub.create")
     }
@@ -265,6 +281,7 @@ struct HubDeviceButton: View {
 }
 
 struct HubDisclosure: View {
+    @Environment(\.townLanguage) private var language
     @Environment(\.townColors) private var colors
     let title: String
     let count: Int
@@ -282,6 +299,7 @@ struct HubDisclosure: View {
             }
             .frame(minHeight: 44).contentShape(Rectangle())
         }
+        .accessibilityValue(TownL10n.string(expanded ? "mode_expanded" : "mode_collapsed", language: language))
         .buttonStyle(.plain)
     }
 }

@@ -210,13 +210,10 @@ extension LingerAppStore {
         companionSurfacesController.dismissQuickTalk()
         activeTab = .rooms
         route = .main(.rooms)
+        let generation = hubGeneration
         Task {
-            if let messageId, !messageId.isEmpty {
-                await ensureSourceMessageLoaded(roomId: cleanRoom, messageId: messageId)
-                await openRoom(cleanRoom, focusMessageId: messageId)
-            } else {
-                await openRoom(cleanRoom)
-            }
+            guard generation == hubGeneration else { return }
+            await openRoom(cleanRoom, focusMessageId: messageId)
         }
     }
 

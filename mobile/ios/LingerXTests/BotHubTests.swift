@@ -147,9 +147,11 @@ final class BotHubTests: XCTestCase {
                                     "action_digest": .string(String(repeating: "a", count: 64)),
                                    ]))
         let item = PendingDecisionDTO(roomId: "room", roomName: "Team\u{202E}", card: card)
+        let helper = HelperDTO(id: "helper", tenantId: "team", agentId: actor.id, roomId: "room", name: "Alias")
         let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(pendingDecisions: [item]),
-                         live: LiveScopeDTO(), helpers: [], agents: [])
+                         live: LiveScopeDTO(), helpers: [helper], agents: [])
         let owner = try XCTUnwrap(hub.requester(for: item))
+        XCTAssertEqual(owner.name, "Alias")
         for candidate in [nil, owner] {
             let preview = HubRequestPreview(item: item, bot: candidate, language: .en)
             XCTAssertNotEqual(preview.title, card.title)
@@ -157,6 +159,43 @@ final class BotHubTests: XCTestCase {
             XCTAssertEqual(preview.requester, "Sa m")
             XCTAssertEqual(preview.room, "Team")
         }
+    }
+
+    func testOrdinaryPreviewSanitizesControlsAndKeepsTheActualActor() throws {
+        let actor = ActorRefDTO(id: "a", tenantId: "team", displayName: "Sa\u{202E}m\u{061c}")
+        let item = PendingDecisionDTO(roomId: "room", roomName: "Team",
+            card: DecisionCardDTO(decisionId: "review", kind: "question", title: "Review\u{202E}\nnow\r", requester: actor))
+        let helper = HelperDTO(id: "helper", tenantId: "team", agentId: actor.id, roomId: "room", name: "Alias")
+        let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(pendingDecisions: [item]),
+                         live: LiveScopeDTO(), helpers: [helper], agents: [])
+        let owner = try XCTUnwrap(hub.requester(for: item))
+        let preview = HubRequestPreview(item: item, bot: owner, language: .en)
+        XCTAssertEqual(preview.title, "Review now")
+        XCTAssertEqual(preview.requester, "Alias (Sa m)")
+        XCTAssertEqual(HubRequestPreview(item: item, bot: nil, language: .en).requester, "Sa m")
+    }
+
+    func testSharedRoomPreviewAndUnlistedRunRequireScopedAuthor() throws {
+        let actor = ActorRefDTO(id: "a", tenantId: "team", displayName: "One")
+        let other = ActorRefDTO(id: "b", tenantId: "team", displayName: "Two")
+        let room = RoomListItemDTO(id: "group", tenantId: "team", name: "Shared", memberPreview: [actor, other],
+                                   latestMessage: LatestMessageSummaryDTO(rawMessage: "Sent by One", author: actor))
+        let helper = HelperDTO(id: "helper", agentId: "a", roomId: "group", name: " \u{202E} ")
+        let run = RoomRunStatusDTO(runId: "job", roomId: "thread", agent: RoomRunStatusAgentRefDTO(id: "a"))
+        let foreign = RoomListItemDTO(id: "foreign", tenantId: "other", name: "Hidden")
+        let otherRun = RoomRunStatusDTO(runId: "wrong", roomId: "foreign", agent: run.agent)
+        let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(rooms: [room, foreign]),
+                         live: LiveScopeDTO(activeRuns: [run, otherRun]), helpers: [helper], agents: [])
+        let first = try XCTUnwrap(hub.bot(for: actor, in: room.id))
+        XCTAssertEqual(first.name, "One")
+        XCTAssertEqual(first.summary, "Sent by One")
+        XCTAssertEqual(hub.bot(for: other, in: room.id)?.summary, "")
+        XCTAssertTrue(first.working)
+        XCTAssertEqual(first.activeRuns.map(\.id), ["job"])
+        XCTAssertEqual(hub.bot(for: run, in: "thread")?.id, first.id)
+        XCTAssertNil(hub.bot(for: run, in: "group"))
+        XCTAssertNil(hub.bot(for: otherRun, in: "foreign"))
+        XCTAssertFalse(hub.acceptsAgent(ActorRefDTO(id: "a", tenantId: "other")))
     }
 
     func testSharedAgentMustNotCombineSeparateHelpers() {
@@ -230,6 +269,9 @@ final class BotHubTests: XCTestCase {
         XCTAssertTrue(store.helpersController.helpers.isEmpty)
         XCTAssertTrue(store.helpersController.actorAvatars.isEmpty)
         XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        await store.workspaceController.loadWorkspaces()
+        XCTAssertEqual(store.workspaceController.accessState, .notConnected)
+        XCTAssertTrue(store.workspaceController.workspaces.isEmpty)
         await store.switchHost(original)
         XCTAssertFalse(store.helpersController.helpers.isEmpty)
         XCTAssertEqual(store.activeHostProfile?.id, original.id)

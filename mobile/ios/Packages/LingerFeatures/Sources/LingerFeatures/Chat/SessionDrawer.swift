@@ -14,7 +14,8 @@ struct SessionDrawer: View {
     let dismiss: () -> Void
 
     var body: some View {
-        let running = store.hub.workingIDs
+        let hub = store.hub
+        let running = hub.workingIDs
         GeometryReader { proxy in
             ZStack(alignment: .trailing) {
                 Color.black.opacity(0.57).ignoresSafeArea()
@@ -38,7 +39,7 @@ struct SessionDrawer: View {
                     Divider()
                     Button {
                         dismiss()
-                        store.chatNavigationPath.append(.profile(bot.id))
+                        store.showBotTasks(bot.id)
                     } label: {
                         Label(store.hubText("tasks"), systemImage: "checklist")
                             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
@@ -47,8 +48,8 @@ struct SessionDrawer: View {
                     Divider()
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 3) {
-                            section("working", rooms.filter { running.contains($0.id) })
-                            section("otherChats", rooms.filter { !running.contains($0.id) })
+                            section("working", hub: hub, rooms.filter { running.contains($0.id) })
+                            section("otherChats", hub: hub, rooms.filter { !running.contains($0.id) })
                         }.padding(.horizontal, 8)
                     }
                     Divider()
@@ -57,9 +58,15 @@ struct SessionDrawer: View {
                         store.createSession(for: bot)
                     } label: {
                         Label(store.hubText("newSession"), systemImage: "plus")
-                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                            .contentShape(Rectangle()).padding(.horizontal, 16)
-                    }.accessibilityIdentifier("drawer.new")
+                            .font(.callout.weight(.semibold)).foregroundStyle(.white)
+                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 18).padding(.vertical, 10).frame(minHeight: 44)
+                            .background(TownColors.light.info, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .accessibilityIdentifier("drawer.new")
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
                 }
                 .frame(width: min(proxy.size.width * 0.82, 460))
                 .frame(maxHeight: .infinity)
@@ -76,19 +83,20 @@ struct SessionDrawer: View {
         .onAppear { closeFocused = true }
     }
 
-    @ViewBuilder private func section(_ key: String, _ subset: [RoomListItemDTO]) -> some View {
+    @ViewBuilder private func section(_ key: String, hub: BotHub, _ subset: [RoomListItemDTO]) -> some View {
         if !subset.isEmpty {
             Text(store.hubText(key)).font(.footnote).foregroundStyle(colors.hubHint)
                 .padding(.top, 20).padding(.leading, 8).padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             ForEach(subset) { room in
                 let selected = room.id == current
+                let title = hub.sessionTitle(room)
                 HStack(spacing: 0) {
                     Button {
                         dismiss()
                         if !selected { switchRoom(room.id) }
                     } label: {
-                        Text(room.name).font(.callout).lineLimit(2)
+                        Text(title).font(.callout).lineLimit(2)
                             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                             .padding(.leading, 12).contentShape(Rectangle())
                     }
@@ -105,7 +113,7 @@ struct SessionDrawer: View {
                         Image(systemName: "xmark").font(.caption).foregroundStyle(colors.hubHint)
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .accessibilityLabel(TownL10n.format("ios_hub_closeTab", language: language, room.name))
+                    .accessibilityLabel(TownL10n.format("ios_hub_closeTab", language: language, title))
                     .accessibilityIdentifier("drawer.close." + room.id)
                 }
                 .background(selected ? colors.hubPanel : .clear, in: RoundedRectangle(cornerRadius: 11))

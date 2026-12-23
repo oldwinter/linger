@@ -67,6 +67,7 @@ extension LingerAppStore {
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()
         chatNavigationPath.removeAll()
+        returnToBotTasks = nil
         hubGeneration &+= 1
         dismissToast()
         homeTab = .feed
@@ -242,7 +243,12 @@ extension LingerAppStore {
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
         if let focusMessageId, !focusMessageId.isEmpty,
            !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
-            await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId)
+            await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId, pageLoaded: true)
+            guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
+            if focusCoordinator.activeRequest?.messageId == focusMessageId,
+               !roomDetail(for: roomId).messages.contains(where: { $0.id == focusMessageId }) {
+                showToast(TownL10n.string("graphite_missing", language: languagePreference))
+            }
         }
         guard generation == hubGeneration else { return }
         await refreshPinnedMessages(roomId: roomId)
@@ -942,21 +948,37 @@ extension LingerAppStore {
         }
     }
 
-    public func openDirectConversation(with peer: ActorRefDTO) async {
+    public func openDirectConversation(with peer: ActorRefDTO, botID: String? = nil) async {
         let generation = hubGeneration
-        if let existing = roomsScope.rooms.first(where: { $0.isDirect && $0.directPeer?.id == peer.id }) {
-            await openRoom(existing.id)
+        let tenant = core.tenantId ?? activeHostProfile?.tenantId ?? ""
+        func allowed(_ id: String) -> Bool { id.isEmpty || tenant.isEmpty || id == tenant }
+        func matches(_ room: RoomListItemDTO) -> Bool {
+            guard room.isDirect, !room.isArchived, !room.isLeft, allowed(room.tenantId),
+                  let other = room.directPeer else { return false }
+            return other.id == peer.id && other.kind == peer.kind && allowed(other.tenantId)
+        }
+        guard !peer.id.isEmpty, allowed(peer.tenantId) else { return }
+        if let existing = roomsScope.rooms.first(where: matches) {
+            await openRoom(existing.id, botID: botID)
             return
         }
+        guard !isEffectivelyOffline else { return }
         let resp = await bridge.dispatch(
             type: "rooms.openDirect",
             payload: .object(["peer_actor_id": .string(peer.id)])
         )
         guard generation == hubGeneration else { return }
-        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
+        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self),
+           room.isDirect, !room.id.isEmpty, !room.isArchived, !room.isLeft, allowed(room.tenantId),
+           room.directPeer == nil || matches(room) {
             await refreshAllScopes(scopes: ["core", "rooms"])
             guard generation == hubGeneration else { return }
-            await openRoom(room.id)
+            // Older bridges may return the room without its direct peer. Confirm it in the refreshed list.
+            guard matches(roomsScope.rooms.first { $0.id == room.id } ?? room) else {
+                showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
+                return
+            }
+            await openRoom(room.id, botID: botID)
         } else if core.demoMode {
             let created = RoomListItemDTO(
                 id: "room_dm_\(peer.id)",
@@ -969,7 +991,7 @@ extension LingerAppStore {
             )
             demoExtraRooms.insert(created, at: 0)
             roomsScope = enrichedRoomsScope(roomsScope)
-            await openRoom(created.id)
+            await openRoom(created.id, botID: botID)
         } else {
             showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
         }

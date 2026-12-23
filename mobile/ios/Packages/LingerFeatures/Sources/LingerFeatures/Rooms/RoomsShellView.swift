@@ -17,7 +17,7 @@ public struct RoomsShellView: View {
                 case .feed:
                     header {
                         Button {
-                            store.selectTab(.more)
+                            store.selectHome(.more)
                             store.moreSubPage = .settings
                         } label: {
                             Image(systemName: "gearshape").frame(width: 44, height: 44)
@@ -53,8 +53,9 @@ public struct RoomsShellView: View {
                 }
             }
         }
-        .task(id: store.hubGeneration) {
-            guard !store.helpersController.loaded, !store.helpersController.loading else { return }
+        .task(id: store.hubLoadGeneration) {
+            guard store.hubLoadGeneration != nil, !store.helpersController.loaded,
+                  !store.helpersController.loading else { return }
             await store.helpersController.loadHelpers()
         }
         .sheet(isPresented: $store.showRoomCreateSheet, onDismiss: { store.newSessionActorID = nil }) {
@@ -99,7 +100,7 @@ struct HubSessionRow: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: waiting ? "questionmark.circle" : running ? "circle.dotted" : "checkmark.circle")
-                    .foregroundStyle(waiting ? Color.orange : running ? .yellow : .green)
+                    .foregroundStyle(waiting ? colors.hubAttention : running ? colors.hubProgress : colors.hubSuccess)
                     .accessibilityLabel(status)
                 HubLines(title: hub.sessionTitle(room), summary: showHost ? store.headerHostLabel : summary)
                 if room.unreadMessageCount > 0 && !showHost {
@@ -330,7 +331,7 @@ private struct SessionsView: View {
                         }
                     } label: {
                         Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                            .foregroundStyle(effectiveFilter == .all ? colors.ink : .blue)
+                            .foregroundStyle(effectiveFilter == .all ? colors.ink : colors.hubAction)
                             .background(colors.hubControl, in: Circle())
                     }
                     .accessibilityLabel(TownL10n.string("mode_search_filter", language: language))
@@ -354,8 +355,10 @@ private struct SessionsView: View {
                 if ctrl.loadingWorkspaces { ProgressView() }
                 if !ctrl.loadingWorkspaces && (matches.isEmpty || ctrl.accessState != .ready) {
                     Text(ctrl.workspacesError ?? TownL10n.string(
-                        ctrl.accessState != .ready ? "status_disconnected" : "workspace_empty_none_title", language: language))
+                        ctrl.accessState != .ready ? "status_disconnected" :
+                            workspaceQuery.isEmpty ? "workspace_empty_none_title" : "ios_hub_empty", language: language))
                         .foregroundStyle(colors.hubHint)
+                        .accessibilityIdentifier("workspace.empty")
                 } else {
                     ForEach(matches) { ws in
                         Button {
@@ -370,7 +373,7 @@ private struct SessionsView: View {
                             Label(ws.name, systemImage: "folder")
                                 .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                                 .contentShape(Rectangle())
-                        }
+                        }.accessibilityIdentifier("workspace.row." + ws.id)
                     }
                 }
             }.padding(16)

@@ -49,7 +49,7 @@ struct FeedView: View {
                 } else if store.helpersController.loaded {
                     Button { store.helpersShowCreateSheet = true } label: {
                         Label(store.hubText("createBot"), systemImage: "plus.circle")
-                            .frame(minHeight: 44).foregroundStyle(.blue)
+                            .frame(minHeight: 44).foregroundStyle(colors.hubAction)
                     }.padding(.horizontal, 16)
                 }
                 VStack(alignment: .leading, spacing: 0) {
@@ -75,11 +75,12 @@ struct FeedView: View {
                     }
                     if otherRequests {
                         Button {
+                            store.updateLiveNavigation([])
                             store.liveSubTab = .needsYou
                             store.selectTab(.live)
                         } label: {
                             Label(store.hubText("moreRequests"), systemImage: "arrow.right.circle")
-                                .foregroundStyle(.orange).frame(minHeight: 44)
+                                .foregroundStyle(colors.hubAttention).frame(minHeight: 44)
                         }
                     }
                     devices
@@ -147,7 +148,7 @@ struct FeedView: View {
             if otherHosts {
                 ForEach(other) { host in
                     Button { store.showHostSwitcher = true } label: {
-                        Label(host.name, systemImage: "desktopcomputer")
+                        Label(host.name.isEmpty ? host.id : host.name, systemImage: "desktopcomputer")
                             .frame(minHeight: 44).foregroundStyle(colors.hubHint)
                     }
                 }
@@ -155,7 +156,7 @@ struct FeedView: View {
         }
         Button { store.openConnect(returnTo: store.route) } label: {
             Label(TownL10n.string("ios_host_switcher_add", language: language), systemImage: "plus")
-                .frame(minHeight: 44).foregroundStyle(.blue)
+                .frame(minHeight: 44).foregroundStyle(colors.hubAction)
         }.accessibilityIdentifier("feed.pair")
     }
 }
@@ -169,14 +170,15 @@ public struct HubRequestPreview {
     public init(item: PendingDecisionDTO, bot: HubBot?, language: AppLanguagePreference) {
         let decoded = item.card.decodeTyped()
         room = sanitizeCliActionSingleLine(item.roomName, maxScalars: 120)
-        let name = decoded.safeRequesterDisplayName(fallback: room)
-        requester = bot.flatMap { $0.name.isEmpty ? nil : $0.name } ?? name
+        let name = decisionRequesterName(decoded: decoded, botName: bot?.name)
+        requester = name.isEmpty ? room : name
         let trusted = decisionCardDisplayTitle(decoded: decoded, language: language)
         title = trusted.isEmpty ? room : trusted
     }
 }
 
 struct RequestRow: View {
+    @Environment(\.townColors) private var colors
     let store: LingerAppStore
     let hub: BotHub
     let item: PendingDecisionDTO
@@ -190,11 +192,11 @@ struct RequestRow: View {
                 if let bot {
                     HubAvatar(store: store, bot: bot, size: large ? 32 : 24, status: large, requested: true)
                 } else {
-                    Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
+                    Image(systemName: "questionmark.circle.fill").foregroundStyle(colors.hubAttention)
                         .frame(width: large ? 38 : 24)
                 }
                 HubLines(title: preview.requester, summary: preview.title,
-                         date: item.createdAt, source: large ? preview.room : nil)
+                         date: item.createdAt, source: large ? preview.room : nil, titleLines: 2)
             }.contentShape(Rectangle())
         }
         .accessibilityIdentifier("request." + item.card.decisionId)

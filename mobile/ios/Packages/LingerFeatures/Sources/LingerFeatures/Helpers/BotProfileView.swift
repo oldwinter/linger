@@ -54,6 +54,12 @@ struct BotProfileView: View {
                         } else { await store.refreshHub() }
                     }
                 }
+                .onAppear {
+                    if store.returnToBotTasks == botID {
+                        segment = "tasks"
+                        store.returnToBotTasks = nil
+                    }
+                }
                 .task(id: bot.id) {
                     if let helper = bot.helper { await store.helpersController.loadDetail(helperId: helper.id) }
                 }
@@ -94,16 +100,15 @@ struct BotProfileView: View {
                 ForEach(requests) { item in RequestRow(store: store, hub: hub, item: item) }
             }
         }
-        let runs = store.liveScope.activeRuns.filter { run in
-            run.isActive && run.agent.id == bot.actor.id && bot.rooms.contains { $0.id == run.roomId }
-        }
+        let runs = bot.activeRuns
         if !runs.isEmpty {
             panel("runs", count: runs.count) {
                 ForEach(runs) { run in
                     Button {
                         store.showChat(run.roomId, focus: run.sourceMessageId, bot: bot)
                     } label: {
-                        HubLines(title: run.visibilityTitle ?? store.roomDisplayName(forRoomId: run.roomId),
+                        let title = run.visibilityTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        HubLines(title: title.isEmpty ? store.roomDisplayName(forRoomId: run.roomId) : title,
                                  summary: store.hubText("working"), date: run.updatedAt)
                     }
                 }
@@ -152,23 +157,30 @@ struct BotProfileView: View {
     }
 
     @ViewBuilder private func chats(_ bot: HubBot, hub: BotHub) -> some View {
+        let listed = store.libraryScope.agents.contains { $0.id == bot.actor.id && hub.acceptsAgent($0.actor) }
         if let id = bot.mainRoomID {
             Button {
                 store.showChat(id, bot: bot)
             } label: { Label(store.hubText("main"), systemImage: "bubble.left").frame(minHeight: 44) }
-                .foregroundStyle(.blue).accessibilityIdentifier("bot.chat")
-        } else if store.libraryScope.agents.contains(where: { $0.id == bot.actor.id }) {
-            Button { Task { await store.openDirectConversation(with: bot.actor) } } label: {
+                .foregroundStyle(colors.hubAction).accessibilityIdentifier("bot.chat")
+        } else if listed {
+            Button {
+                let generation = store.hubGeneration
+                Task {
+                    guard generation == store.hubGeneration else { return }
+                    await store.openDirectConversation(with: bot.actor, botID: bot.id)
+                }
+            } label: {
                 Label(store.hubText("direct"), systemImage: "bubble.left").frame(minHeight: 44)
-            }.foregroundStyle(.blue)
+            }.foregroundStyle(colors.hubAction).disabled(store.isEffectivelyOffline)
         }
         ForEach(bot.rooms.filter { $0.id != bot.mainRoomID }) { room in
             HubSessionRow(store: store, hub: hub, room: room, selectedBot: bot)
         }
-        if store.libraryScope.agents.contains(where: { $0.id == bot.actor.id }) {
+        if listed {
             Button { store.createSession(for: bot) } label: {
                 Label(store.hubText("newSession"), systemImage: "plus").frame(minHeight: 44)
-            }.foregroundStyle(.blue)
+            }.foregroundStyle(colors.hubAction).disabled(store.isEffectivelyOffline)
         }
     }
 
@@ -189,7 +201,7 @@ struct BotProfileView: View {
                             if !source.originMessageId.isEmpty, bot.rooms.contains(where: { $0.id == source.originRoomId }) {
                                 Button(store.hubText("source")) {
                                     store.showChat(source.originRoomId, focus: source.originMessageId, bot: bot)
-                                }.foregroundStyle(.blue).frame(minHeight: 44)
+                                }.foregroundStyle(colors.hubAction).frame(minHeight: 44)
                             }
                         }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                     } label: {
@@ -218,7 +230,8 @@ struct BotProfileView: View {
     private func add(_ key: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(TownL10n.string(key, language: language), systemImage: key == "helpers_goal_complete_action" ? "checkmark" : "plus")
-                .frame(minHeight: 44).foregroundStyle(.blue)
+                .frame(minHeight: 44).foregroundStyle(colors.hubAction)
         }
+        .disabled(store.isEffectivelyOffline || store.helpersController.busyAction != nil)
     }
 }

@@ -140,12 +140,7 @@ extension LingerAppStore {
         case .room(let roomId, let focusMessageId):
             activeTab = .rooms
             route = .main(.rooms)
-            if let focusMessageId, !focusMessageId.isEmpty {
-                await ensureSourceMessageLoaded(roomId: roomId, messageId: focusMessageId)
-                await openRoom(roomId, focusMessageId: focusMessageId)
-            } else {
-                await openRoom(roomId)
-            }
+            await openRoom(roomId, focusMessageId: focusMessageId)
         case .document(let docId, let title):
             openDocumentReader(docId: docId, title: title, fromLibraryStack: !dismissModal && activeTab == .library)
         case .work(let entityId, let kind):

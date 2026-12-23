@@ -101,7 +101,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.libraryNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, toastBottomInset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -792,13 +792,22 @@ public struct RootShellView: View {
         store.activeTab == .rooms ? store.homeTab : .more
     }
 
-    private var compactBottomBarShell: some View {
-        let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
+    private var hideBottomBar: Bool { (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
             || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
             || (store.activeTab == .work && !store.workNavigationPath.isEmpty)
             || (store.activeTab == .library && !store.libraryNavigationPath.isEmpty)
             || (store.activeTab == .more && !store.moreNavigationPath.isEmpty)
-        return VStack(spacing: 0) {
+    }
+
+    private var toastBottomInset: CGFloat {
+        guard store.route != .connect, !hideBottomBar else { return 20 }
+        let bottomBar: CGFloat = horizontalSizeClass == .regular ? 0 : 54
+        let controls: CGFloat = store.activeTab == .rooms ? 64 : 0
+        return bottomBar + controls + 18
+    }
+
+    private var compactBottomBarShell: some View {
+        VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if !hideBottomBar {
@@ -840,7 +849,8 @@ public struct RootShellView: View {
     private var regularSplitShell: some View {
         NavigationSplitView {
             List(HomeTab.allCases, selection: Binding<HomeTab?>(
-                get: { primaryTab },
+                get: { store.activeTab == .rooms || (store.activeTab == .more && store.moreSubPage == .home &&
+                    store.moreNavigationPath.isEmpty) ? primaryTab : nil },
                 set: { if let next = $0 { store.selectHome(next) } }
             )) { tab in
                 Label(TownL10n.string(tab.titleKey, language: store.languagePreference), systemImage: tab.symbol)

@@ -146,11 +146,7 @@ public struct DecisionCardView: View {
                     .foregroundStyle(colors.ink)
                     .fixedSize(horizontal: false, vertical: true)
 
-                let requester = dec.safeRequesterDisplayName()
-                // Keep the actual requester visible when a helper has a different display name.
-                let actorName = if !isCliAction, let requesterBotName, !requester.isEmpty, requesterBotName != requester {
-                    "\(requesterBotName) (\(requester))"
-                } else { requester }
+                let actorName = decisionRequesterName(decoded: dec, botName: requesterBotName)
                 if !actorName.isEmpty {
                     let reqPrefix = TownL10n.format("decisions_requested_by", language: language, actorName)
                     let intentPart: String = {
@@ -2295,11 +2291,20 @@ private struct DecisionStatusBadge: View {
 
 // MARK: - Localized Tier C Action Titles, Labels & Diff Formatters
 
+/// Never substitute a helper alias for the actual requester of a protected action.
+func decisionRequesterName(decoded: DecodedDecisionCard, botName: String?) -> String {
+    let requester = sanitizeCliActionSingleLine(decoded.safeRequesterDisplayName(), maxScalars: 120)
+    guard decoded.kind != .cliActionConfirmation else { return requester }
+    let name = sanitizeCliActionSingleLine(botName ?? "", maxScalars: 120)
+    guard !name.isEmpty, name != requester else { return requester }
+    return requester.isEmpty ? name : "\(name) (\(requester))"
+}
+
 public func decisionCardDisplayTitle(decoded: DecodedDecisionCard, language: AppLanguagePreference) -> String {
     if case .cliActionConfirmation(let cli) = decoded.payload {
         return cliActionTitle(payload: cli, language: language)
     }
-    let trimmed = decoded.raw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = sanitizeCliActionSingleLine(decoded.raw.title, maxScalars: 160)
     return trimmed.isEmpty ? TownL10n.string(decoded.kind.labelKey, language: language) : trimmed
 }
 

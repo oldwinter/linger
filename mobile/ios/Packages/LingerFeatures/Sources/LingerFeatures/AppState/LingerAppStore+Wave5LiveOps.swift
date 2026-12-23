@@ -274,29 +274,20 @@ extension LingerAppStore {
         }
     }
 
-    internal func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
+    internal func ensureSourceMessageLoaded(roomId: String, messageId: String, pageLoaded: Bool = false) async {
         let generation = hubGeneration
-        await refreshRoomDetail(roomId: roomId)
-        guard !core.demoMode else { return }
-        var attempts = 0
-        while attempts < 3 && generation == hubGeneration {
-            let detail = roomDetailsById[roomId]
-            if detail?.messages.contains(where: { $0.id == messageId }) == true {
-                return
-            }
-            guard detail?.hasMore == true, let oldestId = detail?.messages.first?.id, !oldestId.isEmpty else {
-                return
-            }
-            let resp = await bridge.dispatch(
-                type: "rooms.loadOlder",
-                payload: .object([
-                    "room_id": .string(roomId),
-                    "before_message_id": .string(oldestId),
-                ])
-            )
-            guard resp.ok, generation == hubGeneration else { return }
-            await refreshRoomDetail(roomId: roomId)
-            attempts += 1
+        if !pageLoaded && roomDetailsById[roomId]?.messages.contains(where: { $0.id == messageId }) != true {
+            await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+        }
+        // The bridge owns the cursor. Reuse the manual history path and stop on a stalled page.
+        var visited = Set<String>()
+        for _ in 0..<3 {
+            guard generation == hubGeneration, !Task.isCancelled,
+                  let detail = roomDetailsById[roomId], detail.hasMore,
+                  !detail.messages.contains(where: { $0.id == messageId }),
+                  let oldest = detail.messages.first?.id, !oldest.isEmpty,
+                  visited.insert(oldest).inserted else { return }
+            await loadEarlierMessages(roomId: roomId)
         }
     }
 

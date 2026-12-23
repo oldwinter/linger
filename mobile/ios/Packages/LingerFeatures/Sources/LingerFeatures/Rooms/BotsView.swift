@@ -77,7 +77,8 @@ struct BotsView: View {
             ForEach(bot.requests) { item in
                 let preview = HubRequestPreview(item: item, bot: bot, language: store.languagePreference)
                 Button { store.showSource(item, bot: bot) } label: {
-                    HubLines(title: preview.title, summary: preview.room, date: item.createdAt)
+                    HubLines(title: preview.title, summary: preview.room, date: item.createdAt,
+                             source: preview.requester == bot.name ? nil : preview.requester)
                         .padding(.leading, 49)
                         .overlay(alignment: .leading) {
                             Rectangle().fill(colors.hubHint.opacity(0.26)).frame(width: 1).padding(.leading, 19)
@@ -115,6 +116,7 @@ struct BotsView: View {
                 }
             }.padding(.vertical, 5).frame(minHeight: 54).contentShape(Rectangle())
         }.accessibilityIdentifier("bots.group." + kind.rawValue)
+        .accessibilityValue(TownL10n.string(expanded ? "mode_expanded" : "mode_collapsed", language: store.languagePreference))
         if expanded {
             ForEach(members) { bot in
                 row(bot).padding(.leading, 44).overlay(alignment: .leading) {
@@ -165,7 +167,7 @@ struct ActivityView: View {
                     Text(TownL10n.string("rooms_filter_unread", language: language))
                         .font(.subheadline.weight(.medium)).padding(.horizontal, 18).frame(minHeight: 44)
                         .foregroundStyle(unreadOnly ? Color.white : colors.hubCanvas)
-                        .background(unreadOnly ? Color.blue : colors.ink, in: Capsule())
+                        .background(unreadOnly ? colors.hubAction : colors.ink, in: Capsule())
                 }
                 .padding(14).accessibilityIdentifier("activity.filter")
                 .accessibilityAddTraits(unreadOnly ? .isSelected : [])
@@ -191,7 +193,9 @@ struct ActivityView: View {
                 }.padding(.top, 9)
                 HubLines(title: hub.sessionTitle(room), summary: MarkdownParser.stripMarkdownPreview(latest?.rawMessage ?? ""),
                          date: latest?.createdAt ?? room.updatedAt,
-                         source: [bot?.name ?? author?.displayName, store.headerHostLabel].compactMap { $0 }.joined(separator: " · "),
+                         source: [bot?.name ?? author?.displayName ?? "", store.headerHostLabel]
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }.joined(separator: " · "),
                          unread: unread)
             }.contentShape(Rectangle())
         }

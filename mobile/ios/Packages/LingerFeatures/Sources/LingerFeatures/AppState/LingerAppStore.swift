@@ -84,6 +84,16 @@ public final class LingerAppStore {
     public var chatNavigationPath: [HubDestination] = []
     var hubGeneration: UInt64 = 0
     private var hostSwitchSequence: UInt64 = 0
+    private var connectingHost = false
+    var returnToBotTasks: String?
+
+    // Only a reconciled, unlocked snapshot may start a new helper request.
+    var hubLoadGeneration: UInt64? {
+        guard !connectingHost, !core.biometricLocked, !lockController.isLocked,
+              core.demoMode || (core.isConnected && core.online && helpersController.scopeKey != nil)
+        else { return nil }
+        return hubGeneration
+    }
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
     var newSessionActorID: String?
@@ -410,6 +420,7 @@ public final class LingerAppStore {
         )
         self.helpersController = HelpersController(
             bridge: bridge,
+            canLoadList: { [weak self] in self?.hubLoadGeneration != nil },
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
             isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
@@ -498,7 +509,10 @@ public final class LingerAppStore {
         )
         self.workspaceController = WorkspaceController(
             bridge: bridge,
-            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            isOffline: { [weak self] in
+                guard let self else { return true }
+                return self.isEffectivelyOffline || self.simulatedActiveHostOverride != nil || self.connectingHost
+            },
             onRecordWorkspaces: { [weak self] ids in
                 self?.isolation.recordDevToolsState(workspaceIDs: ids)
             }
@@ -973,6 +987,7 @@ public final class LingerAppStore {
     }
 
     public func refreshAllScopes(scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"]) async {
+        guard !connectingHost else { return }
         let generation = hubGeneration
         let resp = await bridge.snapshot(scopes: scopes)
         guard generation == hubGeneration else { return }
@@ -1436,11 +1451,14 @@ public final class LingerAppStore {
             return
         }
 
+        // Dirty events can arrive before the bridge has left the previous computer.
+        connectingHost = true
         let resp = await bridge.dispatch(
             type: "host.connect",
             payload: .object(["host_id": .string(host.id)])
         )
         guard sequence == hostSwitchSequence else { return }
+        connectingHost = false
         await refreshAllScopes()
         guard sequence == hostSwitchSequence, !core.biometricLocked, !lockController.isLocked else { return }
         if resp.ok {
@@ -1617,6 +1635,7 @@ public final class LingerAppStore {
 
     public func disconnectHost() async {
         hostSwitchSequence &+= 1
+        connectingHost = false
         isBusy = true
         defer { isBusy = false }
         isolation.reset(reason: .disconnected)

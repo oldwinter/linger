@@ -25,6 +25,7 @@ struct BotIdentity: View {
 }
 
 struct BotSchedules: View {
+    @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
     let store: LingerAppStore
     let helper: HelperDTO
@@ -44,7 +45,7 @@ struct BotSchedules: View {
                             if active { pausing = reminder } else { editing = reminder }
                         } label: {
                             Text(store.hubText(active ? "enabled" : "paused"))
-                                .font(.subheadline).foregroundStyle(.blue).frame(minWidth: 44, minHeight: 44)
+                                .font(.subheadline).foregroundStyle(colors.hubAction).frame(minWidth: 44, minHeight: 44)
                         }
                         .accessibilityHint(TownL10n.string(active ? "helpers_detail_reminder_pause_action" :
                             "helpers_detail_reminder_enable_action", language: language))
@@ -89,7 +90,8 @@ struct BotSettingsView: View {
                     if let helper = bot.helper {
                         group("profile") {
                             if !helper.readOnly {
-                                action("identity", icon: "person.crop.circle", value: helper.name) { editing = true }
+                                action("identity", icon: "person.crop.circle", value: bot.name) { editing = true }
+                                    .disabled(store.isEffectivelyOffline)
                                 Divider()
                             }
                             action("manageBot", icon: "slider.horizontal.3") { store.openHelperDetail(helper.id) }
@@ -158,7 +160,10 @@ struct BotSettingsView: View {
                         await store.opsController.refreshAgents()
                     }
                 }
-            } else { Text(store.hubText("unavailable")) }
+            } else {
+                Text(store.hubText("unavailable")).foregroundStyle(colors.hubHint)
+                    .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding()
+            }
         }
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -174,13 +179,15 @@ struct BotSettingsView: View {
 
     private func agent(for bot: HubBot) -> OpsAgentDTO? {
         guard !store.isSimpleMode, !bot.actor.id.isEmpty else { return nil }
+        let hub = store.hub
         return store.opsController.state.agents.first { agent in
-            agent.actor.id == bot.actor.id && (agent.actor.tenantId.isEmpty || agent.actor.tenantId == bot.actor.tenantId)
+            agent.actor.id == bot.actor.id && hub.acceptsAgent(agent.actor)
         }
     }
 
     private func open(_ agent: OpsAgentDTO) {
         let generation = store.hubGeneration
+        store.updateLiveNavigation([])
         store.liveSubTab = .agents
         store.selectTab(.live)
         Task {

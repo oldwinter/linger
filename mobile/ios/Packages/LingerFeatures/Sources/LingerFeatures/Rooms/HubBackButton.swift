@@ -43,6 +43,7 @@ private struct PopGestureBridge: UIViewControllerRepresentable {
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             guard let gesture = navigationController?.interactivePopGestureRecognizer else { return }
+            guard gesture.delegate !== self else { return }
             pop = gesture
             wasEnabled = gesture.isEnabled
             originalDelegate = gesture.delegate

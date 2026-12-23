@@ -1,6 +1,5 @@
 import Foundation
 import LingerCoreBridge
-import LingerDesignSystem
 
 /// Kept separate from RootTab. Its raw values are part of the bridge's lifecycle contract.
 public enum HomeTab: String, CaseIterable, Identifiable, Sendable {
@@ -37,17 +36,12 @@ public struct HubBot: Identifiable, Sendable {
     public let rooms: [RoomListItemDTO]
     public fileprivate(set) var requests: [PendingDecisionDTO] = []
     public var needsYou: Bool { !requests.isEmpty }
-    public let working: Bool
-
-    public var mainRoomID: String? {
-        if let id = helper?.roomId, !id.isEmpty { return id }
-        return rooms.first { $0.isDirect && $0.directPeer?.id == actor.id }?.id
-    }
-    public var summary: String {
-        if let text = rooms.first?.latestMessage?.rawMessage, !text.isEmpty { return text }
-        return helper?.latestSummary ?? ""
-    }
-    public var timestamp: String? { rooms.first?.latestMessage?.createdAt ?? helper?.updatedAt }
+    public fileprivate(set) var activeRuns: [RoomRunStatusDTO] = []
+    fileprivate let hasRunningWork: Bool
+    public var working: Bool { hasRunningWork || !activeRuns.isEmpty }
+    public let mainRoomID: String?
+    public fileprivate(set) var summary: String
+    public fileprivate(set) var timestamp: String?
     public var isPresent: Bool {
         rooms.contains { $0.isDirect && $0.directPeer?.id == actor.id && $0.directPeerActive == true }
     }
@@ -131,6 +125,12 @@ public struct BotHub: Sendable {
                 memberships[actor.id, default: []].insert(decision.roomId)
             }
         }
+        // Run snapshots provide an agent ID and label only. Require an independently
+        // scoped agent and unambiguous room membership before attributing a run.
+        for run in live.activeRuns where run.isActive && !run.agent.id.isEmpty && !excluded.contains(run.roomId) {
+            memberships[run.agent.id, default: []].insert(run.roomId)
+        }
+        let unavailable = excluded.union(scoped.filter { $0.isArchived || $0.isLeft }.map(\.id))
         var owners = [Source: [String]]()
         func entry(_ actor: ActorRefDTO, _ helper: HelperDTO?) -> HubBot {
             var ids = Set(helper?.collaborationRooms.map(\.roomId) ?? [])
@@ -145,13 +145,16 @@ public struct BotHub: Sendable {
             for roomID in ids where !roomID.isEmpty && !actor.id.isEmpty && !excluded.contains(roomID) {
                 owners[Source(roomID: roomID, actorID: actor.id), default: []].append(id)
             }
-            let name = sanitizeCliActionSingleLine(helper?.name ?? actor.displayName, maxScalars: 120)
+            let name = [helper?.name, actor.displayName, actor.id, helper?.id].compactMap { $0 }
+                .lazy.map { sanitizeCliActionSingleLine($0, maxScalars: 120) }.first { !$0.isEmpty } ?? ""
+            let primary = (helper?.roomId).flatMap { $0.isEmpty || unavailable.contains($0) ? nil : $0 }
             return HubBot(
                 id: id, helper: helper, actor: actor, name: name,
                 avatarKey: keys[actor.id], rooms: linked,
-                working: (helper?.runningCount ?? 0) > 0 ||
-                    live.activeRuns.contains { $0.isActive && $0.agent.id == actor.id && ids.contains($0.roomId) } ||
-                    linked.contains { $0.isDirect && running.contains($0.id) }
+                hasRunningWork: (helper?.runningCount ?? 0) > 0 ||
+                    linked.contains { $0.isDirect && running.contains($0.id) },
+                mainRoomID: primary ?? linked.first { $0.isDirect && $0.directPeer?.id == actor.id }?.id,
+                summary: helper?.latestSummary ?? "", timestamp: helper?.updatedAt
             )
         }
         var entries = owned.map { helper in
@@ -174,6 +177,21 @@ public struct BotHub: Sendable {
                   let index = resolved[Source(roomID: request.roomId, actorID: actor.id)] else { continue }
             entries[index].requests.append(request)
         }
+        for run in live.activeRuns where run.isActive {
+            guard let index = resolved[Source(roomID: run.roomId, actorID: run.agent.id)] else { continue }
+            entries[index].activeRuns.append(run)
+        }
+        for index in entries.indices {
+            for room in entries[index].rooms {
+                guard let message = room.latestMessage, !message.rawMessage.isEmpty else { continue }
+                let speaker = room.isDirect ? room.directPeer : message.author
+                guard let speaker, speaker.kind == "agent", allowed(speaker.tenantId),
+                      resolved[Source(roomID: room.id, actorID: speaker.id)] == index else { continue }
+                entries[index].summary = message.rawMessage
+                entries[index].timestamp = message.createdAt
+                break
+            }
+        }
         bySource = resolved.mapValues { entries[$0] }
         bots = entries.sorted {
             if $0.needsYou != $1.needsYou { return $0.needsYou }
@@ -195,9 +213,19 @@ public struct BotHub: Sendable {
 
     /// A missing author, a person or an agent from another tenant is never the room's default Bot.
     public func bot(for actor: ActorRefDTO?, in roomID: String) -> HubBot? {
-        guard let actor, actor.kind == "agent", !actor.id.isEmpty,
-              actor.tenantId.isEmpty || tenant == nil || tenant == "" || tenant == actor.tenantId else { return nil }
+        guard let actor, acceptsAgent(actor) else { return nil }
         return bot(in: roomID, actorID: actor.id)
+    }
+
+    public func acceptsAgent(_ actor: ActorRefDTO) -> Bool {
+        actor.kind == "agent" && !actor.id.isEmpty &&
+            (actor.tenantId.isEmpty || tenant == nil || tenant == "" || tenant == actor.tenantId)
+    }
+
+    public func bot(for run: RoomRunStatusDTO, in roomID: String) -> HubBot? {
+        guard run.roomId == roomID, let owner = bot(in: roomID, actorID: run.agent.id),
+              acceptsAgent(owner.actor) else { return nil }
+        return owner
     }
 
     public func bot(in roomID: String, actorID: String? = nil) -> HubBot? {

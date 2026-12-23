@@ -120,7 +120,7 @@ public struct RoomChatView: View {
         if let botID {
             return hub.bots.first {
                 $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }
-                    || $0.requests.contains { $0.roomId == roomId })
+                    || $0.requests.contains { $0.roomId == roomId } || $0.activeRuns.contains { $0.roomId == roomId })
             }
         }
         if let peer = room?.directPeer { return hub.bot(for: peer, in: roomId) }
@@ -153,7 +153,7 @@ public struct RoomChatView: View {
             if let bannerRun = store.chatBannerRun(forRoomId: roomId) {
                 RunWatchChatBanner(
                     run: bannerRun,
-                    botName: store.hub.bot(in: roomId, actorID: bannerRun.agent.id)?.name,
+                    botName: store.hub.bot(for: bannerRun, in: roomId)?.name,
                     busy: store.runWatchBusyByRunId[bannerRun.id] == true,
                     onOpenRunWatch: {
                         store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
@@ -677,8 +677,8 @@ public struct RoomChatView: View {
         let activeName: String
         if let author = store.streamingMessageByRoom[roomId]?.author {
             activeName = hub.bot(for: author, in: roomId)?.name ?? author.displayName
-        } else if let actor = detail.runStatuses.first(where: \.isActive)?.agent {
-            activeName = hub.bot(in: roomId, actorID: actor.id)?.name ?? actor.displayName
+        } else if let run = detail.runStatuses.first(where: \.isActive) {
+            activeName = hub.bot(for: run, in: roomId)?.name ?? run.agent.displayName
         } else {
             activeName = TownL10n.string("common_default_agent", language: language)
         }
