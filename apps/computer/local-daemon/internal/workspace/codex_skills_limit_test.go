@@ -10074,19 +10074,25 @@ func TestCodexSkillRound4BlindReviewRegressions(t *testing.T) {
 
 		if runtime.GOOS != "windows" {
 			// 2) Tab ('\t') Url::join mismatch error byte accounting:
-			// Verify classifyCodexCLIEntryCost charges stripped URI + ENOENT error bytes,
-			// and 11,500 tab files with 180 'a's exceed 4 MiB byte budget.
+			// Normalize targetTab to ~78 bytes so 10,500 tab files with 180 'a's
+			// total ~3.84 MiB (< 4 MiB) WITHOUT the 38-byte ENOENT error message,
+			// but ~4.22 MiB (> 4 MiB) WITH it -- proving error bytes are charged
+			// on both Linux (/tmp) and macOS (/private/var/folders).
 			userTab, mkErr := os.MkdirTemp("", "tb-")
 			if mkErr != nil {
 				t.Fatal(mkErr)
 			}
 			t.Cleanup(func() { _ = os.RemoveAll(userTab) })
 			sharedTab := filepath.Join(userTab, "s")
-			targetTab := filepath.Join(userTab, "c")
+			targetTabName := "c"
+			if resolvedBase, rErr := resolveRealDirPath(userTab); rErr == nil && len(resolvedBase)+2 < 78 {
+				targetTabName = strings.Repeat("c", 78-len(resolvedBase)-1)
+			}
+			targetTab := filepath.Join(userTab, targetTabName)
 			tA := writeSyntheticCodexSkill(t, filepath.Join(sharedTab, "skills", "skill-a"), "skill-a", "Tab A")
 			writeSyntheticCodexSkill(t, filepath.Join(sharedTab, "skills", "skill-b"), "skill-b", "Tab B")
 			tabPad := strings.Repeat("a", 180)
-			for i := 0; i < 11500; i++ {
+			for i := 0; i < 10500; i++ {
 				if err := os.WriteFile(filepath.Join(tA, fmt.Sprintf("0-\t-%s-%05d", tabPad, i)), nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
