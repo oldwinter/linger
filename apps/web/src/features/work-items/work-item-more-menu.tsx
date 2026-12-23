@@ -63,7 +63,7 @@ export function WorkItemMoreMenu({
       {moreFiltersOpen ? (
         <div
           aria-label={t(vm.moreFiltersPanel)}
-          className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
+          className="app-popover-card absolute left-0 top-full z-50 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
           role="dialog"
         >
           {dialogAction && (

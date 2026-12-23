@@ -556,13 +556,19 @@
   --app-atmosphere-dot: transparent;
 }
 
+/* Full-window sky micro-glow layered above docked shell chrome (.app-navigation
+   z-40, .app-web-topbar / top controls z-45) and strictly below non-modal
+   floating helpers (PocketNotePanel / mobile BtwSideCabin / FileDropOverlay
+   z-47), ActivityPopoverShell (anchored z-48/49, overlay z-58/59), modal
+   drawers & top-zone popovers (z-50+), menus (z-100+), toasts (z-200), and
+   native top-layer <dialog> modals / mobile navigation drawer. */
 .app-shell::after {
   content: "";
   position: fixed;
   inset: 0 0 auto 0;
   height: 240px;
   pointer-events: none;
-  z-index: 35;
+  z-index: 46;
   background-image: var(--app-atmosphere-glow);
   opacity: 0;
   transition: opacity 600ms ease;
@@ -580,5 +586,202 @@
 @media (prefers-reduced-motion: reduce) {
   .app-shell::after {
     transition: none;
+  }
+}
+
+/* Plan B sidebar immersion: strictly scoped to desktop viewports (>= 48rem),
+   active Live Atmosphere, non-black themes, and non-World-Radio shells so
+   non-room pages (Settings/Library/Automations), right detail panels, embedded
+   HTML fragments, World Radio, OLED Black, Atmosphere Off, and mobile drawers
+   remain completely untouched. */
+@media (min-width: 48rem) {
+  :root[data-desktop-shell][data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation
+    .room-secondary-navigation-list,
+  :root[data-desktop-shell][data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation
+    .live-center-sidebar-surface {
+    background: color-mix(in srgb, var(--app-surface) 52%, var(--app-sidebar));
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 3.2%),
+      0 1px 2px rgb(0 0 0 / 2.2%),
+      0 6px 18px rgb(0 0 0 / 3.5%);
+  }
+
+  :root[data-desktop-shell][data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage)):has(
+      .app-navigation[data-secondary-navigation]
+    )
+    .room-surface-card {
+    border-left-color: rgb(0 0 0 / 5%);
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 3.2%),
+      0 1px 2px rgb(0 0 0 / 2.2%),
+      0 6px 18px rgb(0 0 0 / 3.5%);
+  }
+
+  :root[data-desktop-shell][data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage)):has(
+      .app-navigation[data-secondary-navigation]
+    )
+    .app-room-surface
+    > .room-header {
+    border-left-color: rgb(0 0 0 / 3.5%);
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation
+    .app-secondary-navigation {
+    background: transparent;
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation
+    .room-secondary-navigation-list,
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation
+    .live-center-sidebar-surface {
+    background: color-mix(in srgb, var(--app-sidebar) 88%, var(--app-canvas));
+    box-shadow:
+      0 0 0 1px rgb(255 255 255 / 4.8%),
+      0 2px 6px rgb(0 0 0 / 34%),
+      0 8px 22px rgb(0 0 0 / 42%);
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage)):has(
+      .app-navigation[data-secondary-navigation]
+    )
+    .room-surface-card {
+    border-left-color: rgb(255 255 255 / 5.5%);
+    box-shadow:
+      0 0 0 1px rgb(255 255 255 / 4.8%),
+      0 2px 6px rgb(0 0 0 / 34%),
+      0 8px 22px rgb(0 0 0 / 42%);
+  }
+
+  :root[data-desktop-shell][data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage)):has(
+      .app-navigation[data-secondary-navigation]
+    )
+    .app-room-surface
+    > .room-header {
+    border-left-color: rgb(255 255 255 / 4%);
+  }
+
+  :root[data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .another-me-card:not([data-active="true"]) {
+    background-color: hsl(var(--town-card) / 0.88);
+    box-shadow:
+      0 0 0 1px rgb(26 25 26 / 4.2%),
+      0 1px 2px rgb(0 0 0 / 2%);
+  }
+
+  :root[data-theme="dark"][data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .another-me-card:not([data-active="true"]) {
+    background-color: hsl(var(--town-card) / 0.8);
+    box-shadow: 0 0 0 1px rgb(255 255 255 / 5.5%);
+  }
+
+  /* Light-mode WCAG AA (>= 4.5:1) contrast compensation under the full-window
+     top atmosphere overlay for active Another Me cards across every curated
+     avatar palette color and every solar phase. */
+  :root[data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .another-me-card[data-active="true"][data-am-ink="light"] {
+    background-color: color-mix(in srgb, var(--am-brand) 74%, var(--app-ink));
+  }
+
+  :root[data-atmosphere="on"]:not([data-theme="dark"]):not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .another-me-card[data-active="true"][data-am-ink="dark"] {
+    background-color: color-mix(
+      in srgb,
+      var(--am-brand) 80%,
+      var(--app-surface)
+    );
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation:not([data-workspace-adjoined]) {
+    border-right-color: hsl(var(--town-border) / 0.42);
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme-variant="black"]
+    )
+    .app-shell:not(:has(.wr-stage))
+    .app-web-topbar {
+    border-bottom-color: hsl(var(--town-border) / 0.45);
+    background: hsl(var(--town-card) / 0.9);
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme="dark"]
+    ):not([data-theme-variant="black"])
+    .app-shell:not(:has(.wr-stage))
+    .app-web-topbar
+    .app-web-topbar-search,
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme="dark"]
+    ):not([data-theme-variant="black"])
+    .app-shell:not(:has(.wr-stage))
+    .app-web-topbar
+    .app-web-topbar-search-kbd {
+    color: hsl(var(--town-secondary-foreground));
+  }
+
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme="dark"]
+    ):not([data-theme-variant="black"])
+    .app-shell:not(:has(.wr-stage))
+    .app-navigation,
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme="dark"]
+    ):not([data-theme-variant="black"])
+    .app-shell:not(:has(.wr-stage))
+    .app-primary-navigation,
+  :root:not([data-desktop-shell])[data-atmosphere="on"]:not(
+      [data-theme="dark"]
+    ):not([data-theme-variant="black"])
+    .app-shell:not(:has(.wr-stage))
+    .app-secondary-navigation {
+    background: color-mix(in srgb, var(--app-surface) 74%, var(--app-sidebar));
   }
 }

@@ -1245,6 +1245,7 @@ export function LiveCenterPanel({
         {filterOpen ? (
           <LiveCenterFilterPopover
             agentOptions={model.agentOptions}
+            anchorRef={filterTriggerRef}
             counts={model.counts}
             filter={filter}
             filterActive={filterActive}

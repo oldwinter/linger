@@ -3572,6 +3572,7 @@ function AnotherMeCard({
       <div
         className="another-me-card group relative flex flex-wrap items-center"
         data-active={active ? "true" : undefined}
+        data-am-ink={darkText ? "dark" : "light"}
         data-parent-active={
           !active && treeModel.rollup.hasActiveChild ? "true" : undefined
         }
