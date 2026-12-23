@@ -24,11 +24,16 @@ import (
 type CodexHomeOptions struct {
 	SharedHome, UserHome, CodexVersion string
 	// WorkingDirectory is the Codex session working directory when known.
-	// When it resolves to UserHome or lies inside a Git repository rooted at
-	// UserHome, Codex CLI scans $HOME/.codex/skills as scope=repo, so
-	// PrepareCodexHome enforces native visibility safety on that root too.
+	// When it resolves to UserHome or lies inside a project root matched by
+	// ProjectRootMarkers, Codex CLI scans <anchor>/.codex/skills as scope=repo,
+	// so PrepareCodexHome enforces native visibility safety on that root too.
 	WorkingDirectory string
-	CodexCustomArgs  []string
+	// ProjectRootMarkers overrides Codex CLI's project_root_markers setting
+	// when non-nil (e.g., []string{} matching production CodexAppServerArgs
+	// --config project_root_markers=[]). When nil, project_root_markers from
+	// config.toml is honored (defaulting to [".git"] if unset).
+	ProjectRootMarkers []string
+	CodexCustomArgs    []string
 	// ReadOnlySweep selects sandbox_mode="read-only" for autonomous Look Around
 	// sweeps instead of workspace-write.
 	ReadOnlySweep bool
@@ -36,6 +41,7 @@ type CodexHomeOptions struct {
 	// nothing.
 	ModelsCache *CodexModelsCachePeers
 	probeOnly   bool
+	testHooks   *codexSkillTestHooks
 }
 
 const projectionState = ".linger-projection.json"
@@ -239,7 +245,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, opts.ProjectRootMarkers, config, logger, opts.testHooks)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {
@@ -265,14 +271,19 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			if marshalErr != nil {
 				return CodexProjection{}, marshalErr
 			}
-			if int64(len(merged)) > maxCodexConfigBytes {
-				if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
-					return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(ErrCodexConfigLimitExceeded, cleanErr))
-				}
-				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", ErrCodexConfigLimitExceeded)
-			}
 			files["config.toml"] = merged
 		}
+	}
+	// Enforce the 4 MiB config.toml cap uniformly on the final encoded bytes
+	// whether or not skill rules were appended (e.g. TOML re-encoding growth).
+	if int64(len(files["config.toml"])) > maxCodexConfigBytes {
+		if !opts.probeOnly {
+			if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
+				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(ErrCodexConfigLimitExceeded, sanitizeCodexSkillSyncError(cleanErr)))
+			}
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", ErrCodexConfigLimitExceeded)
+		}
+		return CodexProjection{}, ErrCodexConfigLimitExceeded
 	}
 	if previous.Configuration != record.Configuration {
 		if err := removeProjectionFile(root, "models_cache.json"); err != nil {

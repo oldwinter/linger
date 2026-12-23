@@ -105,7 +105,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	allowedCanonicalRoots := make([]string, 0, len(specs))
 	for _, spec := range specs {
-		resolved, err := filepath.EvalSymlinks(spec.dir)
+		resolved, err := resolveRealDirPath(spec.dir)
 		if err != nil {
 			if isPermissionError(err) {
 				return nil, ErrSkillDirectoryUnreadable
@@ -118,7 +118,18 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	seen := map[string]bool{}
 	scannedEntries := 0
 	scan := func(root, source, rootLabel string) error {
-		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
+		resolvedRoot, resolveErr := resolveRealDirPath(root)
+		if errors.Is(resolveErr, os.ErrNotExist) {
+			return nil
+		}
+		if resolveErr != nil {
+			if isPermissionError(resolveErr) {
+				return ErrSkillDirectoryUnreadable
+			}
+			return nil
+		}
+		resolvedRoot = filepath.Clean(resolvedRoot)
+		entries, exceeded, err := readBoundedDirEntries(resolvedRoot, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
@@ -130,7 +141,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
-			entryPath := filepath.Join(root, entry.Name())
+			entryPath := filepath.Join(resolvedRoot, entry.Name())
 			entryInfo, lstatErr := os.Lstat(entryPath)
 			if lstatErr != nil {
 				if isPermissionError(lstatErr) {
@@ -229,7 +240,7 @@ func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error)
 		}
 		return nil, false, nil
 	}
-	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+	if isLinkFileInfo(info) || !info.Mode().IsRegular() || info.Size() > 64*1024 {
 		return nil, false, nil
 	}
 	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags, 0)

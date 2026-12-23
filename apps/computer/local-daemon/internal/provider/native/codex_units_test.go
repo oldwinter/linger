@@ -177,6 +177,22 @@ func TestCodexManagedProjection(t *testing.T) {
 	if err := codexProjectMCP("", raw); !errors.Is(err, errCodexMissingHome) {
 		t.Fatalf("missing home = %v", err)
 	}
+
+	// Encoded config.toml exceeding the 4 MiB cap must be rejected without
+	// overwriting existing config.toml.
+	bigHome := t.TempDir()
+	bigConfig := filepath.Join(bigHome, codexConfigName)
+	initialBody := "model = \"gpt-5\"\n"
+	if err := os.WriteFile(bigConfig, []byte(initialBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hugePayload := fmt.Sprintf(`{"mcpServers":{"giant":{"url":"https://example.invalid/mcp","httpHeaders":{"X-Pad":"%s"}}}}`, strings.Repeat("a", codexConfigLimit))
+	if err := codexProjectMCP(bigHome, json.RawMessage(hugePayload)); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized encoded MCP config = %v, want too large error", err)
+	}
+	if after, _ := os.ReadFile(bigConfig); string(after) != initialBody {
+		t.Fatalf("oversized encoded MCP config mutated existing config.toml")
+	}
 }
 
 func TestCodexMemoryPolicy(t *testing.T) {

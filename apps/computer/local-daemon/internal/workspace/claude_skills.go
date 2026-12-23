@@ -40,7 +40,18 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	seen := map[string]bool{}
 	scannedEntries := 0
 	scan := func(root, source, rootLabel string) error {
-		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
+		resolvedRoot, resolveErr := resolveRealDirPath(root)
+		if errors.Is(resolveErr, os.ErrNotExist) {
+			return nil
+		}
+		if resolveErr != nil {
+			if isPermissionError(resolveErr) {
+				return ErrSkillDirectoryUnreadable
+			}
+			return stripPathError(resolveErr)
+		}
+		resolvedRoot = filepath.Clean(resolvedRoot)
+		entries, exceeded, err := readBoundedDirEntries(resolvedRoot, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
@@ -56,7 +67,45 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			if !isCandidateDirEntryType(entryType) {
 				continue
 			}
-			path := filepath.Join(root, entry.Name(), "SKILL.md")
+			entryPath := filepath.Join(resolvedRoot, entry.Name())
+			entryInfo, lstatErr := os.Lstat(entryPath)
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				continue
+			}
+			if lstatErr != nil {
+				if isPermissionError(lstatErr) {
+					return ErrSkillDirectoryUnreadable
+				}
+				return stripPathError(lstatErr)
+			}
+			if entryInfo.Mode().IsRegular() || (entryInfo.Mode()&os.ModeIrregular != 0 && !isLinkFileInfo(entryInfo)) {
+				continue
+			}
+			canonicalDir, err := resolveDirEntryLinkTarget(entryPath, entryInfo)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
+				return stripPathError(err)
+			}
+			canonicalDir = filepath.Clean(canonicalDir)
+			dirInfo, err := os.Stat(canonicalDir)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
+				return stripPathError(err)
+			}
+			if !dirInfo.IsDir() {
+				continue
+			}
+			path := filepath.Join(canonicalDir, "SKILL.md")
 			info, err := os.Stat(path)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -70,23 +119,30 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
 				continue
 			}
-			raw, err := os.ReadFile(path)
+			canonical, err := resolveRealFilePath(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
 				}
 				return stripPathError(err)
+			}
+			canonical = filepath.Clean(canonical)
+			raw, err := os.ReadFile(canonical)
+			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
+				return stripPathError(err)
+			}
+			if len(raw) > 64*1024 {
+				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
 			if !ok {
 				continue
-			}
-			canonical, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				if isPermissionError(err) {
-					return ErrSkillDirectoryUnreadable
-				}
-				return stripPathError(err)
 			}
 			if seen[canonical] {
 				continue
@@ -266,13 +322,16 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	}
 	platform := map[string]bool{}
 	if platformSkillRoot != "" {
-		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
-		if exceeded {
-			return nil, fmt.Errorf("%w (%d entries in platform skills)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
-		}
-		if err == nil {
-			for _, entry := range entries {
-				platform[entry.Name()] = true
+		resolvedPlatformRoot, resolveErr := resolveRealDirPath(platformSkillRoot)
+		if resolveErr == nil {
+			entries, exceeded, err := readBoundedDirEntries(filepath.Clean(resolvedPlatformRoot), MaxCodexSkillScanEntries)
+			if exceeded {
+				return nil, fmt.Errorf("%w (%d entries in platform skills)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+			}
+			if err == nil {
+				for _, entry := range entries {
+					platform[entry.Name()] = true
+				}
 			}
 		}
 	}

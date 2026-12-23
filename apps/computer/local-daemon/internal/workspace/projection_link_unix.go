@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 func recoverProjectionLink(_, _ string, _ bool, linkError error) error { return linkError }
@@ -18,12 +19,41 @@ func isLinkFileInfo(info os.FileInfo) bool {
 	return info != nil && info.Mode()&os.ModeSymlink != 0
 }
 
-func resolveDirEntryLinkTarget(entryPath string, _ os.FileInfo) (string, error) {
+func statFieldToUint64[T ~int32 | ~uint32 | ~int64 | ~uint64](v T) uint64 {
+	return uint64(v)
+}
+
+func platformFileIdentityKey(info os.FileInfo) (uint64, uint64, bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false
+	}
+	return statFieldToUint64(st.Dev), statFieldToUint64(st.Ino), true
+}
+
+func resolveDirEntryLinkTargetPlatform(entryPath string, _ os.FileInfo) (string, error) {
 	return filepath.EvalSymlinks(entryPath)
 }
 
-func resolveRealDirPath(path string) (string, error) {
+func resolveRealDirPathPlatform(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
+}
+
+func resolveRealFilePathPlatform(path string) (string, error) {
+	return filepath.EvalSymlinks(path)
+}
+
+// openDirNonBlocking opens dir strictly as a directory without blocking on
+// FIFOs even if a symlink is swapped concurrently before open.
+func openDirNonBlocking(dir string) (*os.File, error) {
+	return os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+}
+
+func isNotDirError(err error) bool {
+	return errors.Is(err, syscall.ENOTDIR)
 }
 
 // CreateDirectoryLink creates link as a symbolic link to the target directory.

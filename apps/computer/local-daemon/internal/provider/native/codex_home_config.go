@@ -18,7 +18,7 @@ import (
 
 const (
 	codexConfigName           = "config.toml"
-	codexConfigLimit          = 32 << 20
+	codexConfigLimit          = 4 << 20
 	codexDefaultModelProvider = "openai"
 	// codexOAuthStoreKey selects where Codex keeps MCP OAuth credentials.
 	codexOAuthStoreKey = "mcp_oauth_credentials_store"
@@ -66,6 +66,9 @@ func codexProjectMCP(home string, raw json.RawMessage) error {
 	encoded, err := toml.Marshal(config)
 	if err != nil {
 		return fmt.Errorf("encode Codex configuration: %w", err)
+	}
+	if len(encoded) > codexConfigLimit {
+		return errors.New("Codex configuration is too large")
 	}
 	return codexReplaceConfig(root, encoded)
 }

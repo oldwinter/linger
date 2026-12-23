@@ -133,9 +133,10 @@ func PrepareCodexRuntimeHomeForWorkingDir(ctx context.Context, root, sharedHome 
 	}
 	projection, err := PrepareCodexHome(home.Path, CodexHomeOptions{
 		SharedHome: sharedHome, UserHome: userHome, CodexVersion: codexVersion,
-		WorkingDirectory: workingDirectory,
-		ReadOnlySweep:    readOnlySweep,
-		ModelsCache:      &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
+		WorkingDirectory:   workingDirectory,
+		ProjectRootMarkers: []string{},
+		ReadOnlySweep:      readOnlySweep,
+		ModelsCache:        &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
 	}, logger)
 	if err != nil {
 		_ = home.Close()

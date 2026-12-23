@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/Microsoft/go-winio"
@@ -34,6 +33,10 @@ func isLinkFileInfo(info os.FileInfo) bool {
 		return false
 	}
 	return info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || isWindowsReparsePoint(info)
+}
+
+func platformFileIdentityKey(_ os.FileInfo) (uint64, uint64, bool) {
+	return 0, 0, false
 }
 
 func windowsFinalPath(path string) (string, error) {
@@ -63,33 +66,37 @@ func windowsFinalPath(path string) (string, error) {
 		return "", errors.New("final path name exceeds buffer")
 	}
 	resolved := windows.UTF16ToString(buf[:n])
-	switch {
-	case strings.HasPrefix(resolved, `\\?\UNC\`):
-		resolved = `\\` + strings.TrimPrefix(resolved, `\\?\UNC\`)
-	case strings.HasPrefix(resolved, `\\?\`):
-		resolved = strings.TrimPrefix(resolved, `\\?\`)
-	}
-	return filepath.Clean(resolved), nil
+	return normalizeWindowsFinalPath(resolved)
 }
 
-func resolveDirEntryLinkTarget(entryPath string, _ os.FileInfo) (string, error) {
-	if finalPath, finalErr := windowsFinalPath(entryPath); finalErr == nil && finalPath != "" {
-		return finalPath, nil
-	} else if finalErr != nil {
-		if resolved, evalErr := filepath.EvalSymlinks(entryPath); evalErr == nil {
-			return resolved, nil
-		}
-		return "", finalErr
-	}
-	return filepath.EvalSymlinks(entryPath)
+// resolveDirEntryLinkTargetPlatform strictly requires GetFinalPathNameByHandle
+// on Windows and never falls back to filepath.EvalSymlinks (which can retain an
+// unresolved ModeIrregular junction path when final-path resolution fails).
+func resolveDirEntryLinkTargetPlatform(entryPath string, _ os.FileInfo) (string, error) {
+	return windowsFinalPath(entryPath)
 }
 
-func resolveRealDirPath(path string) (string, error) {
-	info, err := os.Lstat(path)
+func resolveRealDirPathPlatform(path string) (string, error) {
+	return windowsFinalPath(path)
+}
+
+func resolveRealFilePathPlatform(path string) (string, error) {
+	return windowsFinalPath(path)
+}
+
+func openDirNonBlocking(dir string) (*os.File, error) {
+	info, err := os.Stat(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return resolveDirEntryLinkTarget(path, info)
+	if !info.IsDir() {
+		return nil, syscall.ENOTDIR
+	}
+	return os.Open(dir)
+}
+
+func isNotDirError(err error) bool {
+	return errors.Is(err, syscall.ENOTDIR) || errors.Is(err, windows.ERROR_DIRECTORY)
 }
 
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and
