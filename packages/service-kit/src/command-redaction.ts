@@ -20,17 +20,21 @@ export function redactCommandCredentials(value: string): string {
   const R = COMMAND_REDACTED_PLACEHOLDER;
   return (
     value
-      // PEM private key blocks.
+      // PEM private key blocks (case-insensitive, including truncated blocks).
       .replace(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gu,
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/giu,
         R,
       )
       // Embedded URL credentials: both https://user:pass@host and http://token@host.
+      // Anchors scheme start and bounds scheme length to prevent quadratic backtracking.
       // Forbids '/' before '@' so paths like https://example.com/users/alice@example.com stay intact.
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/giu, `$1${R}@`)
+      .replace(
+        /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@"'<>]+@/giu,
+        `$1${R}@`,
+      )
       // Authorization / Proxy-Authorization headers with Bearer / Basic / Token scheme.
       .replace(
-        /(\b(?:proxy-)?authorization(?:%3A|[:=])(?:%20|\+|[ \t])*(?:Bearer|Basic|Token)(?:%20|\+|[ \t])+)[^\s,;"'&<>)}\]]+/giu,
+        /(\b(?:proxy-)?authorization(?:%3A|[:=])(?:%20|\+|[ \t])*(?:Bearer|Basic|Token)(?:%20|\+|[ \t])+)(?:\[REDACTED\]|[^\s,;"'&<>)}\]]+)/giu,
         `$1${R}`,
       )
       // Authorization / Proxy-Authorization headers with a raw (schemeless) secret value.
@@ -86,6 +90,35 @@ export function redactCommandCredentials(value: string): string {
       .replace(
         /((?:^|[\s;|&,('"])(?:[A-Za-z][A-Za-z0-9_]{0,40}_)?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:_(?:hex|b64))?[ \t]*=[ \t]*)(?!\[REDACTED\])(?!(?:true|false|null)(?=$|[\s,;&#"']))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&#"')}\]]+)/giu,
         `$1${R}`,
+      )
+      // Shell headers quote the whole field, including spaces in the value.
+      .replace(
+        /((["'])(?:[A-Za-z0-9_.-]{1,42}[._-])?(?:api[_-]?key|auth[_-]?token|access[_-]?token|token|password|secret)[ \t]*:[ \t]*)(?:\\.|(?!\2)[^\\\r\n])+/giu,
+        `$1${R}`,
+      )
+      // Quoted keys may occur inline. Unquoted fields need a structural
+      // boundary (including a preceding colon) to preserve ordinary prose.
+      .replace(
+        /((?:(["'])|(?:^|[\r\n,;{(:])[ \t]*(?:-[ \t]+)?)([A-Za-z0-9_.-]{0,42}?)(token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:[_-](?:hex|b64))?\2[ \t]*:[ \t]*)(?!(?:true|false|null)(?=$|[\s,;)}\]]))(?:"(?:\\.|[^"\\\r\n])*\\?(")?|'(?:\\.|[^'\\\r\n])*\\?(')?|[^\s,;"'{}[\])]+)/giu,
+        (
+          match,
+          prefix: string,
+          keyQuote: string | undefined,
+          namespace: string,
+          field: string,
+          doubleEnd: string | undefined,
+          singleEnd: string | undefined,
+        ) => {
+          // Recognize camelCase suffixes, but leave words like "nonsecret" alone.
+          if (namespace && !/[._-]$/u.test(namespace) && !/^[A-Z]/u.test(field))
+            return match;
+          if (!keyQuote) return prefix + R;
+          // Quote masked numbers to keep JSON valid. Do not invent the end
+          // of a truncated string or treat an escaped quote as its end.
+          const start = match[prefix.length];
+          if (start !== '"' && start !== "'") return prefix + JSON.stringify(R);
+          return prefix + start + R + (doubleEnd ?? singleEnd ?? "");
+        },
       )
   );
 }

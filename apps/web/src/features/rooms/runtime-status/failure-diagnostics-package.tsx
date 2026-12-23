@@ -1,13 +1,16 @@
 import { Cancel01Icon, Download04Icon } from "@hugeicons/core-free-icons";
+import { redactCommandText } from "@linger/service-kit/command-redaction";
 import { useMemo, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import type {
   TeamHubRuntimePresentationEventRecord,
   TeamHubRunVisibilityKind,
 } from "@/features/teamhub/teamhub-types";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
@@ -50,35 +53,29 @@ const DEFAULT_OPTIONS: FailureDiagnosticPackageOptions = {
   includeTimeline: true,
 };
 
-const SECRET_PATTERNS = [
-  /(Bearer\s+)[^\s]+/gi,
-  /(sk-|ghp_|github_pat_)[A-Za-z0-9_-]+/gi,
-  /([?&](?:access[_-]?token|token|api[_-]?key|password|secret)=)[^&#\s]+/gi,
-  /((?:["']?(?:access[_-]?token|token|api[_-]?key|password|secret)["']?\s*[:=]\s*["']?))[^"'\s,}]+/gi,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi,
-];
-
 export function redactDiagnosticText(value: string): string {
-  return SECRET_PATTERNS.reduce(
-    (current, pattern) => current.replace(pattern, "$1[REDACTED]"),
-    value,
-  );
+  return redactCommandText(value);
 }
 
 function contentText(
   content: readonly { content: string; label?: string }[] | undefined,
 ): string | undefined {
   const text = content
-    ?.map((block) =>
-      block.label ? `${block.label}: ${block.content}` : block.content,
-    )
+    ?.map((block) => {
+      // Keep each field's line boundaries until after redaction. The label
+      // itself can also be the key for the following value.
+      const body = redactDiagnosticText(block.content);
+      if (!block.label) return body;
+      const label = redactDiagnosticText(block.label);
+      return redactDiagnosticText(`${label}: ${body}`);
+    })
     .join(" · ")
     .trim();
-  return text ? redactDiagnosticText(text) : undefined;
+  return text || undefined;
 }
 
 function activityLabel(kind: string, title: string): string {
-  return `${kind.replaceAll("_", " ")} · ${title}`;
+  return `${kind.replaceAll("_", " ")} · ${redactDiagnosticText(title)}`;
 }
 
 /** Projects only committed public events into a diagnostic, preserving ordinal order. */
@@ -183,12 +180,11 @@ export function buildFailureDiagnosticTimeline(
   return rows;
 }
 
-export function buildFailureDiagnosticPackage(
-  records: readonly TeamHubRuntimePresentationEventRecord[],
+function buildFailureDiagnosticPackageFromTimeline(
+  timeline: readonly FailureDiagnosticTimelineRow[],
   metadata: FailureDiagnosticPackageMetadata,
   options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
 ) {
-  const timeline = buildFailureDiagnosticTimeline(records);
   const firstFailure = timeline.find((row) => row.kind === "failure");
   const hasDelivery = timeline.some((row) => row.kind === "delivery");
   const unfinished = timeline.filter(
@@ -285,6 +281,18 @@ export function buildFailureDiagnosticPackage(
   };
 }
 
+export function buildFailureDiagnosticPackage(
+  records: readonly TeamHubRuntimePresentationEventRecord[],
+  metadata: FailureDiagnosticPackageMetadata,
+  options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
+) {
+  return buildFailureDiagnosticPackageFromTimeline(
+    buildFailureDiagnosticTimeline(records),
+    metadata,
+    options,
+  );
+}
+
 export function FailureDiagnosticsPackageButton({
   metadata,
   records,
@@ -300,7 +308,10 @@ export function FailureDiagnosticsPackageButton({
       <button
         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
         data-testid="open-failure-diagnostics-package"
-        onClick={() => setOpen(true)}
+        onClick={(event) => {
+          event.currentTarget.focus();
+          setOpen(true);
+        }}
         type="button"
       >
         <Icon icon={Download04Icon} size={12} />
@@ -317,6 +328,29 @@ export function FailureDiagnosticsPackageButton({
   );
 }
 
+// The native modal owns cancellation and makes the background inert. Keep
+// Tab inside the window and Escape out of the sidebar's shortcut handlers.
+function bindDialogKeys(content: HTMLDivElement | null) {
+  if (!content) return;
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || isImeComposition(event)) return;
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      return;
+    }
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey)
+      return;
+    const buttons = content.querySelectorAll("button");
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (event.target !== (event.shiftKey ? first : last)) return;
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus();
+  };
+  content.addEventListener("keydown", onKeyDown);
+  return () => content.removeEventListener("keydown", onKeyDown);
+}
+
 function FailureDiagnosticsPackageDialog({
   metadata,
   onClose,
@@ -328,12 +362,19 @@ function FailureDiagnosticsPackageDialog({
 }) {
   const { t } = useTranslation();
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
-  const packageValue = useMemo(
-    () => buildFailureDiagnosticPackage(records, metadata, options),
-    [metadata, options, records],
+  const timeline = useMemo(
+    () => buildFailureDiagnosticTimeline(records),
+    [records],
   );
-  const preview = JSON.stringify(packageValue, null, 2);
-  const timeline = buildFailureDiagnosticTimeline(records);
+  const packageValue = useMemo(
+    () =>
+      buildFailureDiagnosticPackageFromTimeline(timeline, metadata, options),
+    [metadata, options, timeline],
+  );
+  const preview = useMemo(
+    () => JSON.stringify(packageValue, null, 2),
+    [packageValue],
+  );
   const exportPackage = () => {
     triggerArtifactDownload(
       new Blob([preview], { type: "application/json;charset=utf-8" }),
@@ -343,16 +384,16 @@ function FailureDiagnosticsPackageDialog({
     );
   };
   return (
-    <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4"
-      role="presentation"
+    <ModalDialog
+      ariaLabel={t(m.failureDiagnosticsPackage)}
+      closeOnBackdrop
+      onClose={onClose}
+      size="lg"
     >
       <div
-        aria-label={t(m.failureDiagnosticsPackage)}
-        aria-modal="true"
-        className="flex max-h-[min(760px,calc(100dvh-32px))] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-popover shadow-2xl"
+        className="flex max-h-[min(760px,calc(100dvh-32px))] flex-col overflow-hidden"
         data-testid="failure-diagnostics-package-dialog"
-        role="dialog"
+        ref={bindDialogKeys}
       >
         <header className="flex items-start gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0 flex-1">
@@ -365,7 +406,7 @@ function FailureDiagnosticsPackageDialog({
           </div>
           <button
             aria-label={t(m.closeFailureDiagnostics)}
-            className="flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
             data-voice-close
             onClick={onClose}
             type="button"
@@ -515,8 +556,9 @@ function FailureDiagnosticsPackageDialog({
             {t(m.closeFailureDiagnostics)}
           </button>
           <button
-            className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-2 text-xs font-medium text-background hover:opacity-90"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-2 text-xs font-medium text-background hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
             data-testid="export-failure-diagnostics"
+            data-voice-risk="never"
             onClick={exportPackage}
             type="button"
           >
@@ -525,6 +567,6 @@ function FailureDiagnosticsPackageDialog({
           </button>
         </footer>
       </div>
-    </div>
+    </ModalDialog>
   );
 }
