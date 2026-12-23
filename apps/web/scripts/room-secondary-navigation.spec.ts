@@ -2,6 +2,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { createServer, type ViteDevServer } from "vite";
 import { fileURLToPath } from "node:url";
+import zhCN from "../src/i18n/locales/zh-CN.json" with { type: "json" };
 
 let server: ViteDevServer;
 test.beforeAll(async () => {
@@ -250,17 +251,28 @@ for (const options of ["?web", "?single"]) {
     await size(row, 340);
     const title = row.getByText("Planning the autumn field trip");
     const preview = row.getByText("Meet at the trailhead.");
-    for (const scale of [100, 125, 150]) {
+    for (const scale of [100, 125, 150, 200]) {
       await page.mouse.move(600, 20);
       await page.evaluate((size) => {
         if (document.activeElement instanceof HTMLElement)
           document.activeElement.blur();
         document.documentElement.style.fontSize = size + "%";
       }, scale);
+      // Changing the font can push the row below the fold. Start with the
+      // whole row in view so keyboard focus does not scroll the list.
+      await row.evaluate((element) =>
+        element.scrollIntoView({ block: "center" }),
+      );
       const rest = await box(row);
       const text = await box(preview);
       const clock = await box(row.getByTestId("room-activity-time-room-all"));
       const name = await box(title);
+      const glyphs = await title.evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        return range.getBoundingClientRect().height;
+      });
+      expect(name.height).toBeGreaterThanOrEqual(glyphs);
       expect(clock.top + clock.bottom).toBeCloseTo(name.top + name.bottom, 0);
       await link.hover({ position: { x: 12, y: 15 } });
       expect(await box(row)).toEqual(rest);
@@ -304,10 +316,86 @@ test("a failed read update sits below the chat and its buttons", async ({
 
 test.describe("touch", () => {
   test.use({ hasTouch: true, viewport: { width: 375, height: 812 } });
+  for (const language of ["en", "zh-CN"]) {
+    test(`keeps touch titles and details clear of older dates in ${language}`, async ({
+      page,
+    }) => {
+      const zh = language === "zh-CN";
+      await openList(page, zh ? "?web&details&zh" : "?web&details");
+      if (zh)
+        await expect(page.locator("html")).toHaveAttribute("lang", language);
+      expect(
+        await page.evaluate(() => matchMedia("(pointer: coarse)").matches),
+      ).toBe(true);
+      for (const [id, name] of [
+        ["pinned", "Planning the autumn field trip"],
+        ["snoozed", "Map"],
+        ["Laptop", "Planner"],
+      ] as const) {
+        const row = page.locator(`[data-room-row="${id}"]`);
+        const title = row.getByText(name, { exact: true });
+        const draft = row.getByText(zh ? zhCN.roomList.draft : "Draft", {
+          exact: true,
+        });
+        const hint =
+          id === "Laptop"
+            ? row.locator("[data-agent-host-tag]")
+            : row.getByText(
+                id === "pinned"
+                  ? zh
+                    ? zhCN.roomList.muted
+                    : "Muted"
+                  : zh
+                    ? zhCN.roomList.snoozed
+                    : "Snoozed",
+                { exact: true },
+              );
+        await expect(hint).toBeAttached();
+        const time = row.getByText("2345d");
+        for (const width of [304, 320, 360]) {
+          await size(row, width);
+          const text = await box(title);
+          const clock = await box(time);
+          const detail = await box(hint);
+          const create = await box(
+            row.getByTestId(new RegExp("new-side-chat-" + id + "$")),
+          );
+          expect(text.width).toBeGreaterThanOrEqual(id === "snoozed" ? 24 : 40);
+          expect(text.right).toBeLessThanOrEqual(clock.left);
+          expect(clock.right).toBeLessThanOrEqual(create.left);
+          expect(create.width).toBe(40);
+          expect((await box(draft)).top).toBeGreaterThanOrEqual(clock.bottom);
+          expect(detail.top).toBeGreaterThanOrEqual(clock.bottom);
+          expect(detail.right).toBeLessThanOrEqual(create.left);
+          expect(detail.width).toBeGreaterThan(20);
+          if (id === "Laptop")
+            await expect(hint.getByText("·", { exact: true })).toBeHidden();
+        }
+      }
+    });
+  }
+
+  test("leaves a gap after four-digit ages next to stacked touch controls", async ({
+    page,
+  }) => {
+    await openList(page, "?web&details");
+    const row = page.locator('[data-room-row="project"]');
+    await row.getByTestId("agent-side-chats-toggle-project").tap();
+    const clock = row.getByText("2345d");
+    for (const width of [170, 175, 180, 184, 194]) {
+      await size(row, width);
+      const add = await box(row.getByTestId("group-new-side-chat-project"));
+      expect(add.left - (await box(clock)).right).toBeGreaterThanOrEqual(4);
+      expect((await box(row.getByRole("link"))).width).toBeGreaterThanOrEqual(
+        130,
+      );
+    }
+  });
+
   test("the gap next to the actions still belongs to the busy parent chat", async ({
     page,
   }) => {
-    await openList(page);
+    await openList(page, "?web");
     const row = page.locator('[data-room-row="project"]');
     await size(row, 194);
     await row.getByTestId("agent-side-chats-toggle-project").tap();
@@ -332,7 +420,7 @@ test.describe("touch", () => {
   test("keeps equal touch targets and the time, using a footer only when necessary", async ({
     page,
   }) => {
-    await openList(page);
+    await openList(page, "?web");
     const row = page.locator('[data-room-row="room-all"]');
     const time = row.getByTestId("room-activity-time-room-all");
     const more = row.getByRole("button", { name: /More actions/ });

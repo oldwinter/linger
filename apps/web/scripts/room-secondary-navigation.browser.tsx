@@ -1,6 +1,7 @@
 import "@fontsource-variable/geist";
 import "@/app/globals.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
@@ -10,11 +11,14 @@ import {
 } from "@/features/rooms/room-mention-snooze";
 import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 const options = new URLSearchParams(location.search);
 const quiet = options.has("quiet");
+const details = options.has("details");
+if (options.has("zh")) void setLanguage("zh-CN");
 const runtime = createTestTeamHubRuntime();
 if (options.has("single"))
   Object.defineProperty(runtime.client.api, "POST", { value: undefined });
@@ -51,7 +55,15 @@ const room = {
   read_through_room_seq: 2,
   unread_message_count: 2,
 };
-const project = { ...room, id: "project" };
+const oldMessage = {
+  ...room.latest_message,
+  created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
+};
+const project = {
+  ...room,
+  id: "project",
+  latest_message: details ? oldMessage : room.latest_message,
+};
 const empty = {
   ...room,
   id: "empty",
@@ -63,13 +75,16 @@ const pinned = {
   ...(quiet ? empty : room),
   id: "pinned",
   pinned_at: now.toISOString(),
-  latest_message: quiet
-    ? undefined
-    : {
-        ...room.latest_message,
-        created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
-      },
+  latest_message: quiet ? undefined : oldMessage,
 };
+const snoozed = { ...pinned, id: "snoozed", name: "Map" };
+if (details)
+  setRoomMentionSnooze(
+    accountId,
+    snoozed.id,
+    new Date(now.getTime() + 3_600_000),
+    now,
+  );
 if (quiet)
   setRoomMentionSnooze(
     accountId,
@@ -77,7 +92,10 @@ if (quiet)
     new Date(now.getTime() + 3_600_000),
     now,
   );
-for (const roomId of quiet ? [pinned.id, "Laptop"] : [pinned.id])
+const draftRooms = [pinned.id];
+if (quiet || details) draftRooms.push("Laptop");
+if (details) draftRooms.push(snoozed.id);
+for (const roomId of draftRooms)
   writeRoomComposerDraft(
     { accountId, roomId, tenantId: tenant.id },
     {
@@ -92,6 +110,7 @@ muteRoomMention(accountId, pinned.id, now);
 
 const peers = ["Studio", "Laptop"].map((name) => ({
   ...(quiet ? empty : room),
+  ...(details ? { latest_message: oldMessage } : {}),
   id: name,
   kind: "direct" as const,
   pinned_at: now.toISOString(),
@@ -116,8 +135,8 @@ runtime.server
         title: "Alternate route",
         unread_message_count: 1,
         run_state: "running",
-        created_at: now.toISOString(),
-        updated_at: now.toISOString(),
+        created_at: project.latest_message.created_at,
+        updated_at: project.latest_message.created_at,
       },
     ],
   }))
@@ -155,12 +174,28 @@ createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={new QueryClient()}>
     <TeamHubRuntimeProvider runtime={runtime}>
       <MemoryRouter>
-        <div style={{ display: "flex", height: "100vh" }}>
+        <div
+          className="app-navigation"
+          style={
+            {
+              display: "flex",
+              height: "100vh",
+              "--sidebar-width": "340px",
+            } as CSSProperties
+          }
+        >
           <RoomSecondaryNavigation
             accountId={accountId}
             onCloseMobile={() => undefined}
             onCreateRoom={() => undefined}
-            rooms={[room, pinned, ...peers, project, empty]}
+            rooms={[
+              room,
+              pinned,
+              ...peers,
+              project,
+              empty,
+              ...(details ? [snoozed] : []),
+            ]}
             runningTasks={[
               {
                 assignee_agent_id: "Studio",

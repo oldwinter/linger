@@ -52,7 +52,7 @@ import { cardPromptsMessages } from "./cards/card-prompts.messages";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { layoutKey } from "./living-ui/preference";
-import { setRoomMentionSnooze } from "./room-mention-snooze";
+import { muteRoomMention, setRoomMentionSnooze } from "./room-mention-snooze";
 import { writeCatchUpWalk } from "./catch-up";
 import { clearRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-storage";
 import { roomListMessages as roomList } from "./room-list.messages";
@@ -3205,6 +3205,47 @@ describe("Room navigation draft hint", () => {
     expect(within(link).getByText("Snoozed")).toBeVisible();
     expect(link).not.toHaveTextContent("Unsent");
     expect(within(link).queryByTestId("room-activity-time-Studio")).toBeNull();
+  });
+
+  it("preserves the pinned name, draft, quiet hint and original activity time together", () => {
+    const now = new Date();
+    const rooms = ["Map", "The autumn field trip"].map((name) => {
+      const item = room(name, 1, 0);
+      item.pinned_at = now.toISOString();
+      item.latest_message = {
+        author: item.created_by,
+        created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
+        id: "latest-" + name,
+        raw_message: "Shared route",
+        room_seq: 4,
+      };
+      writeRoomComposerDraft(
+        { ...scope, roomId: name },
+        draft("Private draft"),
+      );
+      return item;
+    });
+    muteRoomMention(scope.accountId, "Map", now);
+    setRoomMentionSnooze(
+      scope.accountId,
+      "The autumn field trip",
+      new Date(now.getTime() + 3_600_000),
+      now,
+    );
+    render(navigation(rooms));
+    for (const { name } of rooms) {
+      const link = screen.getByRole("link", { name });
+      const content = within(link);
+      expect(content.getByText(name)).toBeVisible();
+      expect(content.getByRole("img", { name: "Pinned" })).toBeVisible();
+      expect(content.getByText("Draft")).toBeVisible();
+      expect(
+        content.getByText(name === "Map" ? "Muted" : "Snoozed"),
+      ).toBeVisible();
+      expect(content.getByText("2345d")).toBeVisible();
+      expect(content.getByText("Shared route")).toBeVisible();
+      expect(link).not.toHaveTextContent("Private draft");
+    }
   });
 
   it("marks only the Rooms that hold a draft", () => {

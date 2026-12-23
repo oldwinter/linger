@@ -2910,9 +2910,9 @@ function NavRow({
     >
       <div
         className={cn(
-          // Leave space for the compact avatar, two touch targets and gutters.
+          // Two touch targets plus a four-digit date, padding and a small gap.
           // Even a wide rollup can wrap below the link instead of covering it.
-          "@container/room-row relative grid min-h-[56px] min-w-0 flex-1 basis-[calc(100px+1.25rem)] grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]",
+          "@container/room-row relative grid min-h-[56px] min-w-0 flex-1 basis-[calc(72px+3.75rem)] grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]",
           "grid-rows-[1fr_max-content_max-content]",
           draggable && "[&>.workspace-nav-row]:pl-4",
         )}
@@ -3015,13 +3015,13 @@ function RoomRowTitle({
           title: t(roomListMessages.mentionsSnoozedHint),
         }
       : undefined;
-  // Give text markers and host names the full second line in a narrow
-  // column. Its width must not change when the two buttons replace the time.
+  // Touch keeps the time and both buttons, so move details below the name
+  // sooner. On mouse, swapping the time for actions must not reflow the row.
   const hasDetails = Boolean(draftName || quietHint || host);
   return (
     <span
       className={cn(
-        "col-start-2 -col-end-1 row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center text-sm leading-[32px] font-medium text-foreground",
+        "col-start-2 -col-end-1 row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center text-sm leading-[max(32px,1.25rem)] font-medium text-foreground",
         "@max-[10rem]/room-row:leading-5 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:leading-5",
         "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
         className,
@@ -3031,7 +3031,8 @@ function RoomRowTitle({
         className={cn(
           "flex min-w-0 items-center gap-x-1",
           "@max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full",
-          hasDetails && "@max-[19rem]/room-row:contents",
+          hasDetails &&
+            "@max-[19rem]/room-row:contents [@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:contents",
         )}
       >
         <span className="my-[2px] flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full">
@@ -3041,10 +3042,12 @@ function RoomRowTitle({
         {hasDetails ? (
           <span
             className={cn(
-              "flex min-w-0 items-center gap-x-1 pr-1.5 @max-[19rem]/room-row:row-start-2 @max-[19rem]/room-row:mb-[2px] @max-[19rem]/room-row:flex-wrap @max-[19rem]/room-row:col-span-full @max-[19rem]/room-row:pl-1.5",
+              "col-span-full row-start-2 flex min-w-0 items-center gap-x-1 pr-1.5",
+              "@max-[19rem]/room-row:mb-[2px] @max-[19rem]/room-row:flex-wrap @max-[19rem]/room-row:pl-1.5",
+              "[@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:mb-[2px] [@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:flex-wrap [@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:pl-1.5",
               host
-                ? "@min-[19rem]/room-row:max-w-[55%]"
-                : "@min-[19rem]/room-row:shrink-0",
+                ? "[@media(hover:hover)_and_(pointer:fine)]:@min-[19rem]/room-row:max-w-[55%] @min-[24rem]/room-row:max-w-[55%]"
+                : "shrink-0",
             )}
           >
             {draftName ? (
@@ -3152,7 +3155,7 @@ function DirectRoomLink({
             host ? (
               <span id={`${labelId}-host`} className="contents">
                 <AgentHostTag
-                  className="max-w-full! shrink! [&>span:last-child]:truncate @max-[19rem]/room-row:[&>span:first-child]:hidden"
+                  className="max-w-full! shrink! [&>span:last-child]:truncate @max-[19rem]/room-row:[&>span:first-child]:hidden [@media(hover:none),(pointer:coarse)]:@max-[24rem]/room-row:[&>span:first-child]:hidden"
                   identity={host}
                   variant="quiet"
                   showLocalName={showLocalName}
