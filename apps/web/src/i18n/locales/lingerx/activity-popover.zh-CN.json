@@ -15,6 +15,8 @@
     "automationRunErrorSimple": "本次运行未能完成，你可以稍后重试或在对话中询问助手。",
     "automationRunNow": "立即运行",
     "automationRunQueued": "已加入自动化运行队列。",
+    "automationRunQuiet": "静默完成",
+    "automationRunQuietSummary": "没有变化，无需你处理。",
     "automationTriggerLabel": "触发方式",
     "cancelRun": "取消",
     "closePanel": "关闭面板",
