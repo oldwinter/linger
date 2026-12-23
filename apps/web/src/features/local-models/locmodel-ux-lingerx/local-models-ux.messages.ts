@@ -53,7 +53,8 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   logsCopiedButton: "Copied",
   logsCopyButton: "Copy logs",
   logsCopyFailedToast: "Could not copy logs to clipboard.",
-  logsCopySuccessToast: "Engine logs copied to clipboard.",
+  logsCopySuccessToast:
+    "Logs copied. Check for personal details before sharing.",
   logsDesktopOnlyBody:
     "Live local engine logs are read directly from the Desktop app's local daemon. Open LingerX Desktop on this machine to inspect sanitized logs offline.",
   logsDesktopOnlyTitle: "Available in LingerX Desktop",
@@ -61,14 +62,14 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "No log lines recorded for {source} yet. Load or run a local model to populate runtime output.",
   logsJumpToBottom: "Jump to bottom",
   logsLineCount: "{count} lines",
-  logsOfflineRedactedBadge: "Offline · Redacted",
+  logsOfflineRedactedBadge: "Local · Read only",
   logsOpenButton: "Engine logs",
   logsPausePolling: "Pause",
   logsRefreshButton: "Refresh",
   logsResumePolling: "Resume",
   logsSourceUnavailable: "No log file yet",
   logsSubtitle:
-    "Read-only sanitized tail from local inference engines on this computer.",
+    "Common email addresses and home folders are masked. Check filenames and other personal details before sharing.",
   logsTitle: "Local engine logs",
   logsTruncatedNotice: "Showing latest tail",
   makeRoomVariantNoLongerFitsNotice:

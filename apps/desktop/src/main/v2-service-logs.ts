@@ -101,6 +101,8 @@ export async function readSanitizedLogTail(
     readonly maxBytes?: number;
     readonly maxLines?: number;
     readonly maxChars?: number;
+    // The model log panel must never render a clipped identity or path.
+    readonly maskPartialLines?: boolean;
   } = {},
 ): Promise<string | undefined> {
   const maxBytes = options.maxBytes ?? DEFAULT_SERVICE_LOG_TAIL_BYTES;
@@ -122,6 +124,8 @@ export async function readSanitizedLogTail(
         const firstNewline = raw.indexOf("\n");
         if (firstNewline >= 0) {
           raw = raw.slice(firstNewline + 1);
+        } else if (options.maskPartialLines) {
+          return "[REDACTED]";
         }
       }
     } finally {
@@ -141,7 +145,13 @@ export async function readSanitizedLogTail(
   if (lines.length === 0) return undefined;
   const joined = lines.join("\n");
   if (joined.length <= maxChars) return joined;
-  return `…${joined.slice(-(maxChars - 1))}`;
+  const tail = joined.slice(-(maxChars - 1));
+  if (options.maskPartialLines) {
+    // Credential replacement can expand the result past the character cap.
+    const newline = tail.indexOf("\n");
+    return newline < 0 ? "[REDACTED]" : tail.slice(newline + 1);
+  }
+  return `…${tail}`;
 }
 
 export interface FailedServiceLogReaderOptions {

@@ -26,6 +26,28 @@ afterEach(async () => {
 });
 
 describe("v2-service-logs", () => {
+  it("can withhold clipped model log lines at both limits without changing other readers", async () => {
+    const file = path.join(await makeTempDir("model-log-"), "test.log");
+    await writeFile(file, "/Users/Example Person/model   ");
+    expect(await readSanitizedLogTail(file, { maxBytes: 18 })).toContain(
+      "Person",
+    );
+    expect(
+      await readSanitizedLogTail(file, {
+        maxBytes: 18,
+        maskPartialLines: true,
+      }),
+    ).toBe("[REDACTED]");
+    await writeFile(file, "/Users/Example Person/model\ntoken=a\nlast");
+    const maxChars = 38;
+    expect(await readSanitizedLogTail(file, { maxChars })).toMatch(
+      /^….*Person/,
+    );
+    expect(
+      await readSanitizedLogTail(file, { maxChars, maskPartialLines: true }),
+    ).toBe("token=[REDACTED]\nlast");
+  });
+
   it("maps known health probes to native service log names and ignores unknown probes", () => {
     expect(probeNameToServiceLog("teamhub-healthz")).toBe("teamhub");
     expect(probeNameToServiceLog("node-services-healthz")).toBe(

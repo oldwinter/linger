@@ -16,6 +16,7 @@ import type {
   LocalModelTrashDeleteData,
   LocalModelTrashDeleteRequest,
 } from "../shared/local-models-ux-api.js";
+import { redactLocalModelLogLine } from "./local-models-log-privacy.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { readSanitizedLogTail } from "./v2-service-logs.js";
 
@@ -255,6 +256,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
             maxBytes: 128 * 1024,
             maxLines: lines,
             maxChars: 128 * 1024,
+            maskPartialLines: true,
           });
           if (fallbackTail) {
             mappedSources = mappedSources.map((item) =>
@@ -270,7 +272,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           available,
           source: resolvedSource,
           sources: mappedSources,
-          lines: mappedLines,
+          lines: mappedLines.map(redactLocalModelLogLine),
           truncated: data.truncated === true,
           redacted: true,
           updatedAt:
@@ -287,6 +289,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       maxBytes: 128 * 1024,
       maxLines: lines,
       maxChars: 128 * 1024,
+      maskPartialLines: true,
     });
     const fallbackLines = fallbackTail ? fallbackTail.split("\n") : [];
     const daemonAvailable = fallbackLines.length > 0;
@@ -319,7 +322,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           ? "local-daemon"
           : "omlx",
       sources,
-      lines: daemonAvailable ? fallbackLines : [],
+      lines: fallbackLines.map(redactLocalModelLogLine),
       truncated: false,
       redacted: true,
       updatedAt: new Date().toISOString(),
