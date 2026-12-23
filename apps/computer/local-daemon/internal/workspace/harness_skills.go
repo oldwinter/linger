@@ -225,34 +225,26 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 }
 
 func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
-	dirRoot, _, err := openDirRootNonBlocking(canonicalDir, nil)
+	dir, err := openPinnedDir(canonicalDir, nil)
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err
 		}
 		return nil, false, nil
 	}
-	defer dirRoot.Close()
-	info, err := dirRoot.Lstat("SKILL.md")
+	defer dir.Close()
+	file, statInfo, isSymlink, err := dir.openChildRegularNoFollow("SKILL.md")
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err
 		}
 		return nil, false, nil
 	}
-	if isLinkFileInfo(info) || !info.Mode().IsRegular() || info.Size() > 64*1024 {
-		return nil, false, nil
-	}
-	file, err := dirRoot.OpenFile("SKILL.md", antigravitySeedReadFlags|nonBlockOpenFlag, 0)
-	if err != nil {
-		if isPermissionError(err) {
-			return nil, false, err
-		}
+	if isSymlink || file == nil {
 		return nil, false, nil
 	}
 	defer file.Close()
-	statInfo, err := file.Stat()
-	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
+	if statInfo.Size() > 64*1024 {
 		return nil, false, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))

@@ -5,6 +5,7 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -36,7 +37,6 @@ func isLinkFileInfo(info os.FileInfo) bool {
 }
 
 const (
-	nonBlockOpenFlag        = 0
 	codexCLINOENTErrorBytes = len("The system cannot find the file specified. (os error 2)")
 )
 
@@ -139,6 +139,132 @@ func openDirNonBlocking(dir string) (*os.File, error) {
 
 func isNotDirError(err error) bool {
 	return errors.Is(err, syscall.ENOTDIR) || errors.Is(err, windows.ERROR_DIRECTORY)
+}
+
+type pinnedDir struct {
+	path string
+	file *os.File
+	root *os.Root
+	info os.FileInfo
+}
+
+func openPinnedDir(dir string, expectedInfo os.FileInfo) (*pinnedDir, error) {
+	f, err := openDirNonBlocking(dir)
+	if err != nil {
+		return nil, err
+	}
+	fdInfo, statErr := f.Stat()
+	if statErr != nil || !fdInfo.IsDir() {
+		_ = f.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, syscall.ENOTDIR
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, fdInfo) {
+		_ = f.Close()
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	dirRoot, rootErr := os.OpenRoot(dir)
+	if rootErr != nil {
+		_ = f.Close()
+		return nil, rootErr
+	}
+	rootInfo, rootStatErr := dirRoot.Stat(".")
+	if rootStatErr != nil || !rootInfo.IsDir() || !os.SameFile(fdInfo, rootInfo) {
+		_ = dirRoot.Close()
+		_ = f.Close()
+		if rootStatErr != nil {
+			return nil, rootStatErr
+		}
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	return &pinnedDir{path: dir, file: f, root: dirRoot, info: fdInfo}, nil
+}
+
+func (d *pinnedDir) Close() error {
+	if d == nil {
+		return nil
+	}
+	var errs []error
+	if d.root != nil {
+		if err := d.root.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if d.file != nil {
+		if err := d.file.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *pinnedDir) Info() os.FileInfo { return d.info }
+
+func (d *pinnedDir) ReadDir(n int) ([]os.DirEntry, error) { return d.file.ReadDir(n) }
+
+func (d *pinnedDir) lstatChildIdentity(name string) (childEntryIdentity, bool, error) {
+	info, err := d.root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return childEntryIdentity{}, false, nil
+	}
+	if err != nil {
+		return childEntryIdentity{}, false, err
+	}
+	return childEntryIdentity{
+		key:  fileIdentityKeyOf(info, filepath.Join(d.path, name)),
+		info: info,
+	}, true, nil
+}
+
+func (d *pinnedDir) openChildRegularNoFollow(name string) (file *os.File, info os.FileInfo, isSymlink bool, err error) {
+	linfo, lerr := d.root.Lstat(name)
+	if lerr != nil {
+		return nil, nil, false, lerr
+	}
+	if isLinkFileInfo(linfo) {
+		return nil, linfo, true, nil
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, linfo, false, nil
+	}
+	f, openErr := d.root.OpenFile(name, antigravitySeedReadFlags, 0)
+	if openErr != nil {
+		return nil, nil, false, openErr
+	}
+	st, statErr := f.Stat()
+	if statErr != nil || !st.Mode().IsRegular() || !os.SameFile(linfo, st) {
+		_ = f.Close()
+		if statErr != nil {
+			return nil, nil, false, statErr
+		}
+		return nil, nil, false, ErrSkillDirectoryUnreadable
+	}
+	return f, st, false, nil
+}
+
+func readRegularFileNonBlocking(path string, maxBytes int64) (raw []byte, regularAndBounded bool, err error) {
+	f, openErr := os.Open(path)
+	if openErr != nil {
+		return nil, false, openErr
+	}
+	defer f.Close()
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return nil, false, statErr
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, false, nil
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, nil
+	}
+	return data, true, nil
 }
 
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and

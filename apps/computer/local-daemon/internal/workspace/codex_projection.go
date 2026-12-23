@@ -213,6 +213,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	var (
 		skillDigest       string
 		skillsRoot        *os.Root
+		pinnedSkillsInfo  os.FileInfo
 		createdSkillLinks []string
 		committed         bool
 	)
@@ -259,6 +260,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", sanitizedErr)
 		}
 		skillDigest = syncResult.SkillDigest
+		pinnedSkillsInfo = syncResult.PinnedSkillsInfo
 		createdSkillLinks = syncResult.CreatedLinks
 		if len(syncResult.DisableConfigs) > 0 {
 			skillsTable, _ := settings["skills"].(map[string]any)
@@ -299,6 +301,17 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			if err := removeProjectionFile(root, name); err != nil {
 				return CodexProjection{}, err
 			}
+		}
+	}
+	if !opts.probeOnly {
+		if opts.testHooks != nil && opts.testHooks.onBeforePublishConfig != nil {
+			opts.testHooks.onBeforePublishConfig()
+		}
+		if _, verifyErr := verifyPinnedSkillsDirUnchanged(filepath.Join(home, "skills"), pinnedSkillsInfo, opts.testHooks); verifyErr != nil {
+			if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
+				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(verifyErr, sanitizeCodexSkillSyncError(cleanErr)))
+			}
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", verifyErr)
 		}
 	}
 	for name, data := range files {

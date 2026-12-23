@@ -83,41 +83,39 @@ func fileIdentityKeyOf(info os.FileInfo, fallbackPath string) fileIdentityKey {
 	return fileIdentityKey{pathFold: strings.ToLower(filepath.Clean(fallbackPath))}
 }
 
-// openDirRootNonBlocking verifies dir is a real directory via a non-blocking
-// directory open (O_DIRECTORY|O_NONBLOCK on Unix) before opening an os.Root
-// handle and confirms the opened root matches both the opened fd and any
-// expected FileInfo. This guarantees write-less FIFOs never block os.OpenRoot
-// and detects concurrent directory swaps.
-func openDirRootNonBlocking(dir string, expectedInfo os.FileInfo) (*os.Root, os.FileInfo, error) {
-	f, err := openDirNonBlocking(dir)
-	if err != nil {
-		return nil, nil, err
+// OpenDirNonBlocking opens dir strictly as a directory without blocking on
+// write-less FIFOs (O_DIRECTORY|O_NONBLOCK on Unix).
+func OpenDirNonBlocking(dir string) (*os.File, error) {
+	return openDirNonBlocking(dir)
+}
+
+// IsNotDirError reports whether err indicates a path is not a directory
+// (e.g. a regular file or write-less FIFO rejected by O_DIRECTORY).
+func IsNotDirError(err error) bool {
+	return isNotDirError(err)
+}
+
+// childEntryIdentity holds the physical identity of a child entry obtained
+// directly from an opened pinnedDir handle (unix.Fstatat on Unix, os.Root.Lstat
+// on Windows) without re-opening parent paths.
+type childEntryIdentity struct {
+	key  fileIdentityKey
+	info os.FileInfo // populated on Windows; Unix compares (dev, ino) directly
+}
+
+func (c childEntryIdentity) matches(targetInfo os.FileInfo, targetPath string) bool {
+	if targetInfo == nil {
+		return false
 	}
-	defer f.Close()
-	fdInfo, err := f.Stat()
-	if err != nil {
-		return nil, nil, err
+	if c.info != nil {
+		return os.SameFile(c.info, targetInfo)
 	}
-	if !fdInfo.IsDir() {
-		return nil, nil, ErrSkillDirectoryUnreadable
+	if c.key.useDevIno {
+		if dev, ino, ok := platformFileIdentityKey(targetInfo, targetPath); ok {
+			return c.key.dev == dev && c.key.ino == ino
+		}
 	}
-	if expectedInfo != nil && !os.SameFile(expectedInfo, fdInfo) {
-		return nil, nil, ErrSkillDirectoryUnreadable
-	}
-	dirRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	rootInfo, err := dirRoot.Stat(".")
-	if err != nil {
-		_ = dirRoot.Close()
-		return nil, nil, err
-	}
-	if !rootInfo.IsDir() || !os.SameFile(fdInfo, rootInfo) {
-		_ = dirRoot.Close()
-		return nil, nil, ErrSkillDirectoryUnreadable
-	}
-	return dirRoot, rootInfo, nil
+	return false
 }
 
 func sameDirCacheState(a, b os.FileInfo) bool {

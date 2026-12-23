@@ -72,15 +72,10 @@ func skillRoots(home, runtimeType, piAgentDir string) []string {
 }
 
 func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bool, error) {
-	dirRoot, err := os.OpenRoot(root)
-	if errors.Is(err, os.ErrNotExist) {
+	f, err := workspace.OpenDirNonBlocking(root)
+	if errors.Is(err, os.ErrNotExist) || workspace.IsNotDirError(err) {
 		return []string{}, 0, false, nil
 	}
-	if err != nil {
-		return nil, 0, false, err
-	}
-	defer dirRoot.Close()
-	f, err := dirRoot.Open(".")
 	if err != nil {
 		return nil, 0, false, err
 	}

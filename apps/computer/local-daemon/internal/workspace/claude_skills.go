@@ -129,14 +129,17 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 				return stripPathError(err)
 			}
 			canonical = filepath.Clean(canonical)
-			raw, err := os.ReadFile(canonical)
+			raw, regularAndBounded, err := readRegularFileNonBlocking(canonical, 64*1024)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
 				}
 				return stripPathError(err)
 			}
-			if len(raw) > 64*1024 {
+			if !regularAndBounded {
 				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
@@ -178,8 +181,8 @@ type installedClaudePlugin struct {
 // unreadable or malformed record means no plugin Skills are inherited; it never
 // fails discovery, because personal Skills are still perfectly inheritable.
 func installedClaudePlugins(configHome string) []installedClaudePlugin {
-	raw, err := os.ReadFile(filepath.Join(configHome, "plugins", "installed_plugins.json"))
-	if err != nil || len(raw) > 4*1024*1024 {
+	raw, ok, err := readRegularFileNonBlocking(filepath.Join(configHome, "plugins", "installed_plugins.json"), 4*1024*1024)
+	if err != nil || !ok {
 		return nil
 	}
 	var record struct {
@@ -325,11 +328,27 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	skillsRoot, _, err := openDirRootNonBlocking(root, nil)
+	// Verify daemon-owned skills dir non-blockingly before opening os.Root.
+	fCheck, checkErr := openDirNonBlocking(root)
+	if checkErr != nil {
+		return nil, stripPathError(checkErr)
+	}
+	fdInfo, fdStatErr := fCheck.Stat()
+	_ = fCheck.Close()
+	if fdStatErr != nil {
+		return nil, stripPathError(fdStatErr)
+	}
+	if !fdInfo.IsDir() {
+		return nil, ErrSkillDirectoryUnreadable
+	}
+	skillsRoot, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, stripPathError(err)
 	}
 	defer skillsRoot.Close()
+	if rootInfo, rErr := skillsRoot.Stat("."); rErr != nil || !os.SameFile(fdInfo, rootInfo) {
+		return nil, ErrSkillDirectoryUnreadable
+	}
 	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
 		linked, linkErr := skillsRoot.Readlink(name)
