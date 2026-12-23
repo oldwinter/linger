@@ -27,6 +27,7 @@ public enum Wave3DebugDestination: Equatable, Sendable {
     case roomsSearch(String)
     case roomsCreate
     case roomsOrganize
+    case botProfile(String)
     case chat(roomId: String, focusMessageId: String? = nil)
     case chatLightbox(roomId: String)
     case chatActions(roomId: String, messageId: String)
@@ -256,6 +257,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
         let wave3Destination: Wave3DebugDestination
         let routeParts = rawRoute.split(separator: ":").map(String.init)
         switch routeParts.first?.lowercased() {
+        case "bot" where routeParts.count >= 2:
+            wave3Destination = .botProfile(routeParts.dropFirst().joined(separator: ":"))
         case "rooms":
             switch routeParts.dropFirst().first?.lowercased() {
             case "create": wave3Destination = .roomsCreate

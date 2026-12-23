@@ -210,7 +210,9 @@ extension LingerAppStore {
         )
         workPresentedIssueDetailId = nil
         workPresentedRoutineDetailId = nil
+        let generation = hubGeneration
         await refreshRoomDetail(roomId: cleanRoom)
+        guard generation == hubGeneration else { return }
         let dest = WorkNavDestination.sourceChat(roomId: cleanRoom)
         if workNavigationPath.last != dest {
             workNavigationPath.append(dest)
@@ -253,7 +255,9 @@ extension LingerAppStore {
         focusCoordinator.requestFocus(roomId: roomId, messageId: messageId)
         workRoundTripFocusCount &+= 1
 
+        let generation = hubGeneration
         await ensureSourceMessageLoaded(roomId: roomId, messageId: messageId)
+        guard generation == hubGeneration else { return false }
 
         let destination = WorkNavDestination.sourceChat(roomId: roomId)
         if workNavigationPath.last != destination {
@@ -265,10 +269,15 @@ extension LingerAppStore {
     /// Returns from a Source Chat pushed from Work, preserving segment, filters, search query,
     /// scroll anchor, and re-opening the Automation / Issue detail sheet the user came from.
     public func popWorkNavigation() {
-        if !workNavigationPath.isEmpty {
-            workNavigationPath.removeLast()
-        }
-        guard workNavigationPath.isEmpty, let ret = workReturnState else { return }
+        guard !workNavigationPath.isEmpty else { return }
+        updateWorkNavigation(Array(workNavigationPath.dropLast()))
+    }
+
+    /// Restore the source even when UIKit initiated the pop instead of the toolbar button.
+    public func updateWorkNavigation(_ path: [WorkNavDestination]) {
+        guard path != workNavigationPath else { return }
+        workNavigationPath = path
+        guard path.isEmpty, let ret = workReturnState else { return }
         workActiveSegment = ret.activeSegment
         workController.setIssueFilter(ret.issueFilter)
         workController.issueSearchQuery = ret.issueSearchQuery

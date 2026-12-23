@@ -4244,6 +4244,7 @@
 "ios_hub_closeTab" = "Close tab for %1$@";
 "ios_hub_completed" = "Completed";
 "ios_hub_count" = "%1$lld Bots";
+"ios_hub_countOne" = "%1$lld Bot";
 "ios_hub_createBot" = "New Bot";
 "ios_hub_devices" = "Devices";
 "ios_hub_direct" = "Start a direct chat";
@@ -4279,6 +4280,8 @@
 "ios_hub_planned" = "Open tasks";
 "ios_hub_profile" = "Bot";
 "ios_hub_requestsCount" = "%1$lld requests";
+"ios_hub_queue" = "Send when reconnected";
+"ios_hub_queueHint" = "Queue this message on this device? It will be sent when this computer reconnects.";
 "ios_hub_rule" = "Rules and preferences";
 "ios_hub_runs" = "Active runs";
 "ios_hub_schedules" = "Schedules";

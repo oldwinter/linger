@@ -43,9 +43,6 @@ public struct HubBot: Identifiable, Sendable {
         if let id = helper?.roomId, !id.isEmpty { return id }
         return rooms.first { $0.isDirect && $0.directPeer?.id == actor.id }?.id
     }
-    fileprivate func includes(_ roomID: String) -> Bool {
-        mainRoomID == roomID || rooms.contains { $0.id == roomID }
-    }
     public var summary: String {
         if let text = rooms.first?.latestMessage?.rawMessage, !text.isEmpty { return text }
         return helper?.latestSummary ?? ""
@@ -69,7 +66,11 @@ public struct BotHub: Sendable {
     public let activity: [RoomListItemDTO]
     public let unread: Int
     private let tenant: String?
-    private let byActor: [String: [HubBot]]
+    private struct Source: Hashable, Sendable {
+        let roomID: String
+        let actorID: String
+    }
+    private let bySource: [Source: HubBot]
 
     public init(tenant: String?, roomScope: RoomsScopeDTO, live: LiveScopeDTO,
                 helpers: [HelperDTO], agents: [TenantAgentDTO], viewerID: String = "") {
@@ -130,16 +131,23 @@ public struct BotHub: Sendable {
                 memberships[actor.id, default: []].insert(decision.roomId)
             }
         }
+        var owners = [Source: [String]]()
         func entry(_ actor: ActorRefDTO, _ helper: HelperDTO?) -> HubBot {
             var ids = Set(helper?.collaborationRooms.map(\.roomId) ?? [])
             if let primary = helper?.roomId, !primary.isEmpty { ids.insert(primary) }
             if grouped[actor.id, default: []].count <= 1 {
                 ids.formUnion(memberships[actor.id] ?? [])
             }
+            // The inbox can contain a thread or a room outside the first page of sessions.
+            // Only visible rooms populate the drawer. A pending source can still identify its Bot.
             let linked = sorted.filter { ids.contains($0.id) }
+            let id = helper.map { "helper:" + $0.id } ?? "actor:" + actor.id
+            for roomID in ids where !roomID.isEmpty && !actor.id.isEmpty && !excluded.contains(roomID) {
+                owners[Source(roomID: roomID, actorID: actor.id), default: []].append(id)
+            }
+            let name = sanitizeCliActionSingleLine(helper?.name ?? actor.displayName, maxScalars: 120)
             return HubBot(
-                id: helper.map { "helper:" + $0.id } ?? "actor:" + actor.id,
-                helper: helper, actor: actor, name: helper?.name ?? actor.displayName,
+                id: id, helper: helper, actor: actor, name: name,
                 avatarKey: keys[actor.id], rooms: linked,
                 working: (helper?.runningCount ?? 0) > 0 ||
                     live.activeRuns.contains { $0.isActive && $0.agent.id == actor.id && ids.contains($0.roomId) } ||
@@ -155,13 +163,18 @@ public struct BotHub: Sendable {
         }
         // A requester is attributable only if exactly one identity owns this room for this actor.
         // Both the badge and the individual source links use these same, already deduplicated rows.
-        let indices = Dictionary(grouping: entries.indices, by: { entries[$0].actor.id })
-        for request in requests {
-            guard let actor = request.card.requester, actor.kind == "agent", !actor.id.isEmpty,
-                  let candidates = indices[actor.id] else { continue }
-            let matches = candidates.filter { entries[$0].includes(request.roomId) }
-            if matches.count == 1, let index = matches.first { entries[index].requests.append(request) }
+        let unique = owners.compactMapValues { $0.count == 1 ? $0.first : nil }
+        let indices = Dictionary(grouping: entries.indices, by: { entries[$0].id })
+        let resolved = unique.compactMapValues { id -> Int? in
+            guard let matches = indices[id], matches.count == 1 else { return nil }
+            return matches.first
         }
+        for request in requests {
+            guard let actor = request.card.requester, actor.kind == "agent",
+                  let index = resolved[Source(roomID: request.roomId, actorID: actor.id)] else { continue }
+            entries[index].requests.append(request)
+        }
+        bySource = resolved.mapValues { entries[$0] }
         bots = entries.sorted {
             if $0.needsYou != $1.needsYou { return $0.needsYou }
             if $0.working != $1.working { return $0.working }
@@ -169,7 +182,6 @@ public struct BotHub: Sendable {
             return $0.id < $1.id
         }
         waitingBots = bots.filter(\.needsYou)
-        byActor = Dictionary(grouping: bots, by: \.actor.id)
     }
 
     public func sessionTitle(_ room: RoomListItemDTO) -> String {
@@ -191,9 +203,7 @@ public struct BotHub: Sendable {
     public func bot(in roomID: String, actorID: String? = nil) -> HubBot? {
         if let actorID {
             guard !actorID.isEmpty else { return nil }
-            let matches = byActor[actorID, default: []]
-            let linked = matches.filter { $0.includes(roomID) }
-            return linked.count == 1 ? linked.first : nil
+            return bySource[Source(roomID: roomID, actorID: actorID)]
         }
         let matches = bots.filter { $0.rooms.contains { $0.id == roomID } }
         return matches.count == 1 ? matches.first : nil

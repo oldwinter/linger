@@ -160,6 +160,22 @@ struct FeedView: View {
     }
 }
 
+/// Previews follow the same trusted title and requester rules as the full decision card.
+public struct HubRequestPreview {
+    public let requester: String
+    public let title: String
+    public let room: String
+
+    public init(item: PendingDecisionDTO, bot: HubBot?, language: AppLanguagePreference) {
+        let decoded = item.card.decodeTyped()
+        room = sanitizeCliActionSingleLine(item.roomName, maxScalars: 120)
+        let name = decoded.safeRequesterDisplayName(fallback: room)
+        requester = bot.flatMap { $0.name.isEmpty ? nil : $0.name } ?? name
+        let trusted = decisionCardDisplayTitle(decoded: decoded, language: language)
+        title = trusted.isEmpty ? room : trusted
+    }
+}
+
 struct RequestRow: View {
     let store: LingerAppStore
     let hub: BotHub
@@ -168,6 +184,7 @@ struct RequestRow: View {
 
     var body: some View {
         let bot = hub.requester(for: item)
+        let preview = HubRequestPreview(item: item, bot: bot, language: store.languagePreference)
         Button { store.showSource(item, bot: bot) } label: {
             HStack(spacing: 11) {
                 if let bot {
@@ -176,9 +193,8 @@ struct RequestRow: View {
                     Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
                         .frame(width: large ? 38 : 24)
                 }
-                HubLines(title: bot?.name ?? item.card.requester?.displayName ?? item.roomName,
-                         summary: item.card.title.isEmpty ? item.roomName : item.card.title,
-                         date: item.createdAt, source: large ? item.roomName : nil)
+                HubLines(title: preview.requester, summary: preview.title,
+                         date: item.createdAt, source: large ? preview.room : nil)
             }.contentShape(Rectangle())
         }
         .accessibilityIdentifier("request." + item.card.decisionId)

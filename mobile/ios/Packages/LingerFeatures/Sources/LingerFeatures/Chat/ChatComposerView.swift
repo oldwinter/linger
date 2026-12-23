@@ -16,6 +16,7 @@ public struct ChatComposerView: View {
     public let replyTarget: MessageDTO?
     public let isStreaming: Bool
     @Binding public var draft: String
+    @State private var queueGeneration: UInt64?
     public let onDraftChange: (String) -> Void
     public let onClearReply: () -> Void
     public let onOpenAttach: () -> Void
@@ -159,15 +160,7 @@ public struct ChatComposerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(TownL10n.string("ios_chat_stop_a11y", language: language))
             } else if canSend {
-                Button(action: onSend) {
-                    TownIcon(.townSendUp, size: 17, tint: .white)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(.blue))
-                        .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
-                }
-                .buttonStyle(.plain)
-                .disabled(store.isEffectivelyOffline)
-                .accessibilityLabel(TownL10n.string("chat_send_a11y", language: language))
+                sendButton
             } else {
                 Button(action: onStartVoice) {
                     TownIcon(.townWaveform, size: 18, tint: colors.ink)
@@ -178,6 +171,44 @@ public struct ChatComposerView: View {
                 .accessibilityLabel(TownL10n.string("chat_voice_a11y", language: language))
             }
         }
+    }
+
+    private var sendButton: some View {
+        let offline = store.isEffectivelyOffline
+        let canQueue = offline && store.canQueueOfflineMessage(in: room)
+        let disabled = offline && !canQueue
+        let queueTitle = store.hubText("queue")
+        return Button {
+            if canQueue { queueGeneration = store.hubGeneration }
+            else if !store.isEffectivelyOffline { onSend() }
+        } label: {
+            Group {
+                if canQueue {
+                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.white)
+                } else {
+                    TownIcon(.townSendUp, size: 17, tint: disabled ? colors.hubHint : .white)
+                }
+            }
+            .frame(width: 40, height: 40)
+            .background(Circle().fill(disabled ? colors.hubDetail : .blue))
+            .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityIdentifier("chat.send")
+        .accessibilityLabel(canQueue ? queueTitle : TownL10n.string("chat_send_a11y", language: language))
+        .accessibilityHint(disabled ? TownL10n.string("ios_chat_offline_bar", language: language) : "")
+        .confirmationDialog(queueTitle, isPresented: Binding(
+            get: { queueGeneration != nil },
+            set: { if !$0 { queueGeneration = nil } }
+        ), titleVisibility: .visible) {
+            Button(queueTitle) {
+                guard queueGeneration == store.hubGeneration, store.canQueueOfflineMessage(in: room),
+                      room?.id == roomId, canSend else { return }
+                onSend()
+            }
+            Button(TownL10n.string("common_cancel", language: language), role: .cancel) {}
+        } message: { Text(store.hubText("queueHint")) }
     }
 
     private func replyPreviewBanner(_ target: MessageDTO) -> some View {

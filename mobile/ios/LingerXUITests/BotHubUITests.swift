@@ -130,11 +130,18 @@ final class BotHubUITests: XCTestCase {
         app.segmentedControls.firstMatch.buttons.element(boundBy: 0).tap()
         tap("home.activity")
         capture("activity")
+        let unreadLabel = app.buttons["activity.filter"].label
+        XCTAssertFalse(app.buttons["activity.filter"].isSelected)
         tap("activity.filter")
+        XCTAssertTrue(app.buttons["activity.filter"].isSelected)
+        XCTAssertEqual(app.buttons["activity.filter"].label, unreadLabel)
         capture("unread")
         tap("event.room_weekly_report")
         back()
         XCTAssertTrue(app.buttons["activity.filter"].isSelected)
+        XCTAssertEqual(app.buttons["activity.filter"].label, unreadLabel)
+        tap("activity.filter")
+        XCTAssertFalse(app.buttons["activity.filter"].isSelected)
         tap("home.more")
         capture("more")
     }
@@ -149,6 +156,9 @@ final class BotHubUITests: XCTestCase {
         query.tap()
         query.typeText("Q4")
         query.typeText(XCUIKeyboardKey.return.rawValue)
+        let group = app.buttons["bots.group.goal"]
+        XCTAssertTrue(group.label.contains("1 Bot"))
+        XCTAssertFalse(group.label.contains("1 Bots"))
         capture("search")
         tap("bot.helper:hlp_w6_launch")
         app.segmentedControls.firstMatch.buttons.element(boundBy: 1).tap()
@@ -216,6 +226,60 @@ final class BotHubUITests: XCTestCase {
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.6))
         edge.press(forDuration: 0.06, thenDragTo: end)
         XCTAssertTrue(app.buttons["home.feed"].waitForExistence(timeout: 5))
+    }
+
+    func testUnavailableBotCanReturnByButtonAndEdge() {
+        for gesture in [false, true] {
+            app.launchArguments = ["--demo", "--theme", "dark", "--locale", "en", "--route", "bot:helper:archived"]
+            app.launch()
+            XCTAssertTrue(app.staticTexts["bot.unavailable"].waitForExistence(timeout: 15))
+            XCTAssertFalse(app.buttons["bot.settings"].exists)
+            if gesture {
+                let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.002, dy: 0.6))
+                edge.press(forDuration: 0.06, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.6)))
+            } else {
+                capture("unavailable")
+                back()
+            }
+            XCTAssertTrue(app.buttons["home.bots"].waitForExistence(timeout: 5))
+            if gesture { capture("bot-return") }
+            app.terminate()
+        }
+    }
+
+    func testSwitchHostAfterLoadingHelpers() {
+        launch()
+        assertCounts(requests: 2, bots: 1)
+        tap("feed.device")
+        let other = "switch.host.host_office_relay"
+        tap(other)
+        XCTAssertTrue(app.buttons[other].waitForNonExistence(timeout: 5))
+        assertCounts(requests: 0, bots: 0)
+        capture("other-host")
+        tap("home.bots")
+        XCTAssertFalse(app.buttons["bot.helper:hlp_w6_launch"].exists)
+        XCTAssertFalse(app.buttons["request.dec_tests"].exists)
+        capture("no-bots")
+        tap("home.feed")
+        tap("feed.device")
+        let original = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@",
+                                                        "switch.host.", other)).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 5))
+        original.tap()
+        XCTAssertTrue(app.buttons[other].waitForNonExistence(timeout: 5))
+        assertCounts(requests: 2, bots: 1)
+        capture("original-host")
+    }
+
+    func testOfflineDraftIsVisibleAndCannotBeSentInDemo() {
+        app.launchArguments = ["--demo", "--theme", "dark", "--locale", "en", "--mode", "expert",
+                               "--multi-host-demo", "--offline", "--route", "chat:room_acme", "--draft", "Keep this draft"]
+        app.launch()
+        let send = app.buttons["chat.send"].firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 15))
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertEqual(app.descendants(matching: .any)["chat.draft"].firstMatch.value as? String, "Keep this draft")
+        capture("offline-chat")
     }
 
     func testOfflineAndLight() {

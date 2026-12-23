@@ -51,7 +51,10 @@ public struct LiveShellView: View {
     }
 
     public var body: some View {
-        NavigationStack(path: $store.liveNavigationPath) {
+        NavigationStack(path: Binding(
+            get: { store.liveNavigationPath },
+            set: { store.updateLiveNavigation($0) }
+        )) {
             liveRootView
                 .navigationBarHidden(true)
                 .navigationDestination(for: LiveNavDestination.self) { dest in

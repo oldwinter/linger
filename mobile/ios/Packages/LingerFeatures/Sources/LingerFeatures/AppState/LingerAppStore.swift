@@ -83,6 +83,7 @@ public final class LingerAppStore {
     public var homeTab: HomeTab = .feed
     public var chatNavigationPath: [HubDestination] = []
     var hubGeneration: UInt64 = 0
+    private var hostSwitchSequence: UInt64 = 0
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
     var newSessionActorID: String?
@@ -233,7 +234,9 @@ public final class LingerAppStore {
     private var lastCoreTransientError: String?
     private var eventTask: Task<Void, Never>?
     internal var simulatedExtraHosts: [HostProfileDTO] = []
-    internal var simulatedActiveHostOverride: HostProfileDTO?
+    internal var simulatedActiveHostOverride: HostProfileDTO? {
+        didSet { helpersController.usePrimaryDemoFixtures = simulatedActiveHostOverride == nil }
+    }
     internal var simulatedOfflineOverride: Bool = false
     private var simulatedRelayPendingCode: String?
 
@@ -1016,6 +1019,7 @@ public final class LingerAppStore {
                 }
 
                 if prevDemo && !decodedCore.demoMode {
+                    simulatedActiveHostOverride = nil
                     isolation.reset(reason: .demoModeToggled)
                     clearWave3TransientChatState()
                     clearWave8VoiceAndCompanionState()
@@ -1049,13 +1053,14 @@ public final class LingerAppStore {
             if let decodedDiscovered = resp.decodeScope([DiscoveredHostDTO].self, forKey: "discovered") {
                 coreDiscoveredHosts = decodedDiscovered
             }
-            if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
+            // An extra demo host has no bridge snapshot of its own.
+            if simulatedActiveHostOverride == nil, let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
                 roomsScope = enrichedRoomsScope(decodedRooms)
             }
-            if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
+            if simulatedActiveHostOverride == nil, let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
                 liveScope = enrichedLiveScope(decodedLive)
             }
-            if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
+            if simulatedActiveHostOverride == nil, let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
                 libraryScope = enrichedLibraryScope(decodedLibrary)
             }
             if let decodedSettings = resp.decodeScope(SettingsScopeDTO.self, forKey: "settings") {
@@ -1400,9 +1405,12 @@ public final class LingerAppStore {
     // MARK: - Multi-Host Switching, Diagnostics & Isolation
 
     public func switchHost(_ host: HostProfileDTO) async {
+        // Reconciliation may legitimately advance hubGeneration again for the new identity.
+        hostSwitchSequence &+= 1
+        let sequence = hostSwitchSequence
         isBusy = true
         bannerError = nil
-        defer { isBusy = false }
+        defer { if sequence == hostSwitchSequence { isBusy = false } }
 
         // Atomic anti-leak barrier BEFORE activating the target host.
         isolation.reset(reason: .hostSwitched)
@@ -1413,28 +1421,30 @@ public final class LingerAppStore {
         simulatedOfflineOverride = false
 
         // Demo multi-host fixture switch (Simulator walkthrough / QA)
-        if simulatedExtraHosts.contains(where: { $0.id == host.id }) {
+        if core.demoMode && simulatedExtraHosts.contains(where: { $0.id == host.id }) {
             simulatedActiveHostOverride = host
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             rebindModeSession()
             return
         }
-        if core.demoMode && host.id == "host_studio_mac" {
+        if core.demoMode && (host.id == core.activeHost?.id || host.id == "host_studio_mac") {
             simulatedActiveHostOverride = nil
+            await refreshHub()
+            guard sequence == hostSwitchSequence, core.demoMode else { return }
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             rebindModeSession()
             return
         }
 
-        let generation = hubGeneration
         let resp = await bridge.dispatch(
             type: "host.connect",
             payload: .object(["host_id": .string(host.id)])
         )
-        guard generation == hubGeneration else { return }
+        guard sequence == hostSwitchSequence else { return }
         await refreshAllScopes()
-        guard generation == hubGeneration else { return }
+        guard sequence == hostSwitchSequence, !core.biometricLocked, !lockController.isLocked else { return }
         if resp.ok {
+            guard core.activeHost?.id == host.id else { return }
             simulatedActiveHostOverride = nil
             showToast(TownL10n.format("settings_toast_switched", language: languagePreference, host.name.isEmpty ? host.id : host.name))
             route = .main(activeTab)
@@ -1606,6 +1616,7 @@ public final class LingerAppStore {
     }
 
     public func disconnectHost() async {
+        hostSwitchSequence &+= 1
         isBusy = true
         defer { isBusy = false }
         isolation.reset(reason: .disconnected)

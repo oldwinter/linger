@@ -109,6 +109,56 @@ final class BotHubTests: XCTestCase {
         XCTAssertNil(hub.bot(for: actor, in: room.id))
     }
 
+    func testSharedCollaborationAndUnlistedThreadUseOneOwnershipRule() {
+        let actor = ActorRefDTO(id: "a", tenantId: "team", displayName: "Same")
+        let helpers = ["h1", "h2"].map {
+            HelperDTO(id: $0, tenantId: "team", agentId: actor.id, roomId: $0, name: "Same",
+                      collaborationRooms: [HelperCollaborationRoomDTO(roomId: "shared")])
+        }
+        let shared = request("review", room: "shared", actor: actor)
+        let main = request("direct", room: "h1", actor: actor)
+        let room = RoomListItemDTO(id: "shared", tenantId: "team", kind: "group", name: "Team", memberPreview: [actor])
+        let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(rooms: [room]),
+                         live: LiveScopeDTO(pendingDecisions: [shared, main]), helpers: helpers, agents: [])
+        XCTAssertEqual(hub.pending.map(\.messageId), ["message-review", "message-direct"])
+        XCTAssertNil(hub.requester(for: shared))
+        XCTAssertNil(hub.bot(for: actor, in: "shared"))
+        XCTAssertEqual(hub.waitingBots.map(\.id), ["helper:h1"])
+        XCTAssertEqual(hub.waitingBots.first?.requests.map(\.messageId), ["message-direct"])
+        XCTAssertEqual(hub.requester(for: main)?.id, "helper:h1")
+
+        let thread = PendingDecisionDTO(roomId: "off-page", roomName: "Thread", roomKind: "thread",
+                                        parentRoomId: room.id, messageId: "source", card: main.card)
+        let other = BotHub(tenant: "team", roomScope: RoomsScopeDTO(),
+                           live: LiveScopeDTO(pendingDecisions: [thread]), helpers: [helpers[0]], agents: [])
+        XCTAssertEqual(other.requester(for: thread)?.id, "helper:h1")
+        XCTAssertEqual(other.bot(in: thread.roomId, actorID: actor.id)?.requests.first?.messageId, "source")
+        XCTAssertEqual(other.waitingBots.count, 1)
+        XCTAssertTrue(other.rooms.isEmpty)
+        XCTAssertTrue(other.bots[0].rooms.isEmpty)
+    }
+
+    func testRequestPreviewUsesTrustedTitleAndSanitizesBothIdentityPaths() throws {
+        let actor = ActorRefDTO(id: "a", tenantId: "team", displayName: "Sa\u{202E}m\u{061c}")
+        let card = DecisionCardDTO(decisionId: "review", kind: "cli_action_confirmation",
+                                   title: "Untrusted override", requester: actor, cliActionConfirmation: .object([
+                                    "action_code": .string("privacy.vault.clear"),
+                                    "domain": .string("privacy"), "risk_level": .string("critical"),
+                                    "action_digest": .string(String(repeating: "a", count: 64)),
+                                   ]))
+        let item = PendingDecisionDTO(roomId: "room", roomName: "Team\u{202E}", card: card)
+        let hub = BotHub(tenant: "team", roomScope: RoomsScopeDTO(pendingDecisions: [item]),
+                         live: LiveScopeDTO(), helpers: [], agents: [])
+        let owner = try XCTUnwrap(hub.requester(for: item))
+        for candidate in [nil, owner] {
+            let preview = HubRequestPreview(item: item, bot: candidate, language: .en)
+            XCTAssertNotEqual(preview.title, card.title)
+            XCTAssertEqual(preview.title, decisionCardDisplayTitle(decoded: card.decodeTyped(), language: .en))
+            XCTAssertEqual(preview.requester, "Sa m")
+            XCTAssertEqual(preview.room, "Team")
+        }
+    }
+
     func testSharedAgentMustNotCombineSeparateHelpers() {
         let actor = ActorRefDTO(id: "agent", tenantId: "team", kind: "agent", displayName: "Two helpers")
         let rooms = ["first", "second", "third"].map {
@@ -156,6 +206,33 @@ final class BotHubTests: XCTestCase {
         store.popCurrentRoom()
         XCTAssertNil(store.activeOpenRoomId)
         XCTAssertEqual(store.chatNavigationPath, [.profile("helper")])
+    }
+
+    @MainActor
+    func testSimulatedHostRemainsIsolatedWhenHelpersAndRoomsReload() async throws {
+        let store = LingerAppStore(
+            bridge: MockCoreBridge(), launchConfig: LaunchConfiguration(demoMode: true),
+            modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
+        )
+        await store.ensureStarted(systemDark: true)
+        await store.helpersController.loadHelpers()
+        XCTAssertFalse(store.helpersController.helpers.isEmpty)
+        let original = try XCTUnwrap(store.activeHostProfile)
+        store.seedMultiHostDemoFixtures()
+        let other = try XCTUnwrap(store.savedHosts.first { $0.id == "host_office_relay" })
+        await store.switchHost(other)
+        await store.refreshAllScopes()
+        await store.helpersController.loadHelpers(refresh: true)
+        XCTAssertTrue(store.hub.bots.isEmpty)
+        XCTAssertTrue(store.hub.pending.isEmpty)
+        XCTAssertTrue(store.hub.activity.isEmpty)
+        XCTAssertTrue(store.helpersController.helpers.isEmpty)
+        XCTAssertTrue(store.helpersController.actorAvatars.isEmpty)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        await store.switchHost(original)
+        XCTAssertFalse(store.helpersController.helpers.isEmpty)
+        XCTAssertEqual(store.activeHostProfile?.id, original.id)
     }
 
     @MainActor

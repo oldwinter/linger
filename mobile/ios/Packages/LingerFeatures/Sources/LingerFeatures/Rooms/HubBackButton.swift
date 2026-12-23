@@ -6,6 +6,7 @@ struct HubBackButton: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.townLanguage) private var language
     var onBack: (() -> Void)?
+    var labelKey = "chat_back_a11y"
     var drawerOpen = false
 
     var body: some View {
@@ -17,7 +18,7 @@ struct HubBackButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("hub.back")
-        .accessibilityLabel(TownL10n.string("chat_back_a11y", language: language))
+        .accessibilityLabel(TownL10n.string(labelKey, language: language))
         .background(PopGestureBridge(drawerOpen: drawerOpen).frame(width: 0, height: 0))
     }
 }

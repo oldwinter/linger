@@ -110,6 +110,12 @@ extension LingerAppStore {
         switch launchConfig.wave3Destination {
         case .none:
             break
+        case .botProfile(let id):
+            guard core.demoMode else { return }
+            route = .main(.rooms)
+            activeTab = .rooms
+            homeTab = .bots
+            chatNavigationPath = [.profile(id)]
         case .roomsSearch(let q):
             homeTab = .sessions
             route = .main(.rooms)
@@ -400,6 +406,17 @@ extension LingerAppStore {
     }
 
     // MARK: - Sending, Retrying, Streaming & Stopping
+
+    /// Only a known, active conversation in the authenticated scope can opt into the native outbox.
+    public func canQueueOfflineMessage(in room: RoomListItemDTO?) -> Bool {
+        guard let room, !core.demoMode, !core.online, !simulatedOfflineOverride,
+              !lockController.isLocked, !core.biometricLocked,
+              core.phase == "reconnecting" || core.phase == "connected",
+              let host = core.activeHost, !host.id.isEmpty,
+              !core.currentActorId().isEmpty, !room.tenantId.isEmpty, room.tenantId == core.tenantId
+        else { return false }
+        return !room.isArchived && !room.isLeft
+    }
 
     public func sendMessage(
         roomId: String,

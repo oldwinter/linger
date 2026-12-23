@@ -140,7 +140,9 @@ extension LingerAppStore {
         liveRoundTripFocusCount &+= 1
 
         // Preload room detail & locate message across up to 3 history pages if needed.
+        let generation = hubGeneration
         await ensureSourceMessageLoaded(roomId: roomId, messageId: messageId)
+        guard generation == hubGeneration else { return false }
 
         let destination = LiveNavDestination.sourceChat(roomId: roomId)
         if liveNavigationPath.last != destination {
@@ -260,8 +262,14 @@ extension LingerAppStore {
     /// Pops the top Live navigation screen, restoring Live Ops with intact filters and scroll anchor.
     public func popLiveNavigation() {
         guard !liveNavigationPath.isEmpty else { return }
-        liveNavigationPath.removeLast()
-        if liveNavigationPath.isEmpty {
+        updateLiveNavigation(Array(liveNavigationPath.dropLast()))
+    }
+
+    /// The navigation stack also calls this setter on an interactive back gesture.
+    public func updateLiveNavigation(_ path: [LiveNavDestination]) {
+        guard path != liveNavigationPath else { return }
+        liveNavigationPath = path
+        if path.isEmpty {
             liveLastReturnedItemId = liveScrollAnchorId
         }
     }

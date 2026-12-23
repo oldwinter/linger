@@ -40,6 +40,7 @@ public final class HelpersController {
     private let onRefreshScopes: ([String]) async -> Void
     private let onRecordIsolation: ([String]) -> Void
 
+    var usePrimaryDemoFixtures = true
     private var demoSeedLanguage: AppLanguagePreference?
     private var demoMutated: Bool = false
     private var localSeq: Int = 100
@@ -125,10 +126,10 @@ public final class HelpersController {
 
     private func seedDemo(language: AppLanguagePreference) {
         demoSeedLanguage = language
-        let seeded = Wave6DemoFixtures.demoHelpers(language: language)
+        let seeded = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoHelpers(language: language) : []
         helpers = seeded
         recoveredDrafts = seeded.flatMap(\.recoveredDrafts)
-        actorAvatars = Wave6DemoFixtures.demoActorAvatars()
+        actorAvatars = usePrimaryDemoFixtures ? Wave6DemoFixtures.demoActorAvatars() : [:]
         offline = isOffline()
         loaded = true
         loading = false

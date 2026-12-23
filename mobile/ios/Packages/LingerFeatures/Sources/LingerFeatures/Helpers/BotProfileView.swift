@@ -16,16 +16,22 @@ struct BotProfileView: View {
 
     var body: some View {
         let hub = store.hub
-        Group {
-            if let bot = hub.bots.first(where: { $0.id == botID }) {
+        let bot = hub.bots.first { $0.id == botID }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                HubBackButton()
+                if let bot {
+                    BotIdentity(store: store, bot: bot)
+                    Button { store.chatNavigationPath.append(.preferences(botID)) } label: {
+                        Image(systemName: "gearshape").frame(width: 44, height: 44)
+                    }.accessibilityLabel(store.hubText("settings")).accessibilityIdentifier("bot.settings")
+                } else {
+                    Text(store.hubText("bots")).font(.headline)
+                    Spacer()
+                }
+            }.padding(.horizontal, 5)
+            if let bot {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 4) {
-                        HubBackButton()
-                        BotIdentity(store: store, bot: bot)
-                        Button { store.chatNavigationPath.append(.preferences(botID)) } label: {
-                            Image(systemName: "gearshape").frame(width: 44, height: 44)
-                        }.accessibilityLabel(store.hubText("settings")).accessibilityIdentifier("bot.settings")
-                    }.padding(.horizontal, 5)
                     Picker(bot.name, selection: $segment) {
                         ForEach(["tasks", "chats", "files"], id: \.self) { key in
                             Text(store.hubText(key)).tag(key)
@@ -71,6 +77,9 @@ struct BotProfileView: View {
                 }
             } else {
                 Text(store.hubText("unavailable"))
+                    .foregroundStyle(colors.hubHint).multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding()
+                    .accessibilityIdentifier("bot.unavailable")
             }
         }
         .toolbar(.hidden, for: .navigationBar)

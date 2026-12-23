@@ -95,7 +95,8 @@ public struct RoomChatView: View {
     }
 
     private var isThreadView: Bool {
-        !(room?.parentRoomId?.isEmpty ?? true) || room?.isThread == true
+        if let room { return !(room.parentRoomId?.isEmpty ?? true) || room.isThread }
+        return store.hub.pending.contains { $0.roomId == roomId && !($0.parentRoomId?.isEmpty ?? true) }
     }
 
     private var parentRoomName: String? {
@@ -117,7 +118,10 @@ public struct RoomChatView: View {
     private var currentBot: HubBot? {
         let hub = store.hub
         if let botID {
-            return hub.bots.first { $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }) }
+            return hub.bots.first {
+                $0.id == botID && ($0.mainRoomID == roomId || $0.rooms.contains { $0.id == roomId }
+                    || $0.requests.contains { $0.roomId == roomId })
+            }
         }
         if let peer = room?.directPeer { return hub.bot(for: peer, in: roomId) }
         if let single = hub.bot(in: roomId) { return single }
@@ -203,13 +207,16 @@ public struct RoomChatView: View {
                         Task { await store.retryUpload(roomId: roomId, localId: localId) }
                     },
                     onSend: {
+                        let epoch = store.hubGeneration
                         let textToSend = draftText
                         let replyId = replyTarget?.id
                         draftText = ""
                         replyTarget = nil
                         scrollState.jumpToLatest()
                         Task {
+                            guard epoch == store.hubGeneration else { return }
                             await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId)
+                            guard epoch == store.hubGeneration else { return }
                             draftText = store.draftText(for: roomId)
                         }
                     },
@@ -506,16 +513,21 @@ public struct RoomChatView: View {
         let bot = currentBot
         let tabs = bot.map { openTabs(for: $0) } ?? []
         let hasTabs = !tabs.isEmpty && onBackOverride == nil
+        let fallback = TownL10n.string(isThreadView ? "chat_actions_thread_title" : "rooms_title", language: language)
+        let roomName = room?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = roomName.isEmpty ? fallback : roomName
         return HStack(spacing: 0) {
             if showBackButton {
-                HubBackButton(onBack: onBackOverride, drawerOpen: drawerOpen)
+                HubBackButton(onBack: onBackOverride,
+                              labelKey: store.activeTab == .live ? "ios_live_return_live_a11y" : "chat_back_a11y",
+                              drawerOpen: drawerOpen)
             }
             Button { showInspector = true } label: {
                 VStack(spacing: 2) {
-                    Text(bot?.name ?? room?.name ?? roomId).font(.callout.weight(.semibold))
+                    Text(bot?.name ?? title).font(.callout.weight(.semibold))
                         .lineLimit(1).truncationMode(.middle)
                     let status = store.hubStatus(roomId)
-                    Text(bot == nil ? status : [room?.name, status].compactMap { $0 }.joined(separator: " · "))
+                    Text(bot == nil || room?.isDirect == true ? status : [title, status].joined(separator: " · "))
                         .font(.caption).foregroundStyle(colors.hubHint).lineLimit(1).truncationMode(.middle)
                 }
                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -717,12 +729,13 @@ public struct RoomChatView: View {
     // MARK: - Timeline Stream, Pagination, Anchor Highlight & Jump-to-Latest
 
     private func runSummary(_ run: RoomRunStatusDTO) -> some View {
-        let status = liveRunStatusLabel(run.failure == nil ? run.status : "failed", language: language)
+        let code = run.status.isEmpty && run.failure != nil ? "failed" : run.status
+        let status = liveRunStatusLabel(code, language: language)
         let elapsed = run.finishedAt.flatMap { TownTimestampFormatter.parseISO8601($0) }.flatMap {
             RunElapsed.label(for: run.createdAt, language: language, now: $0)
         }
         let parts = [status, elapsed, run.usage?.model].compactMap { $0 }.filter { !$0.isEmpty }
-        return Label(parts.joined(separator: " · "), systemImage: run.failure == nil ? "clock" : "exclamationmark.circle")
+        return Label(parts.joined(separator: " · "), systemImage: code == "failed" ? "exclamationmark.circle" : "clock")
             .font(.caption).foregroundStyle(colors.hubHint)
             .frame(maxWidth: .infinity, alignment: .leading)
     }

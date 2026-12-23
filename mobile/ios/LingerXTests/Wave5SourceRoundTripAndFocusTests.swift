@@ -143,7 +143,8 @@ final class Wave5SourceRoundTripAndFocusTests: XCTestCase {
 
         // 3. Return from source chat back to Live Ops -> verify exact filters & scroll anchor preserved!
         await MainActor.run {
-            store.popLiveNavigation()
+            // The first return uses the path binding of an interactive back gesture.
+            store.updateLiveNavigation([])
             XCTAssertTrue(store.liveNavigationPath.isEmpty)
             XCTAssertEqual(store.liveSubTab, .overview)
             XCTAssertEqual(store.liveFilterState.statusFilter, .inProgress)

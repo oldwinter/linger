@@ -12,10 +12,16 @@ extension TownColors {
 }
 
 extension LingerAppStore {
-    var hub: BotHub {
-        BotHub(tenant: core.tenantId ?? activeHostProfile?.tenantId,
-               roomScope: roomsScope, live: liveScope, helpers: helpersController.helpers,
-               agents: libraryScope.agents, viewerID: effectiveActorIdForDecisions)
+    public var hub: BotHub {
+        // A simulated computer has no backing snapshot. Never reuse even untagged data
+        // from the original host when a demo reload repopulates its fixtures.
+        if let target = simulatedActiveHostOverride {
+            return BotHub(tenant: target.tenantId, roomScope: RoomsScopeDTO(), live: LiveScopeDTO(),
+                          helpers: [], agents: [])
+        }
+        return BotHub(tenant: core.tenantId ?? activeHostProfile?.tenantId,
+                      roomScope: roomsScope, live: liveScope, helpers: helpersController.helpers,
+                      agents: libraryScope.agents, viewerID: effectiveActorIdForDecisions)
     }
 
     func hubText(_ key: String) -> String {

@@ -557,6 +557,7 @@
 "ios_hub_closeTab" = "关闭 %1$@ 的页签";
 "ios_hub_completed" = "已完成";
 "ios_hub_count" = "%1$lld 个 Bot";
+"ios_hub_countOne" = "%1$lld 个 Bot";
 "ios_hub_createBot" = "新建 Bot";
 "ios_hub_devices" = "设备";
 "ios_hub_direct" = "发起私聊";
@@ -592,6 +593,8 @@
 "ios_hub_planned" = "待办任务";
 "ios_hub_profile" = "Bot";
 "ios_hub_requestsCount" = "%1$lld 条请求";
+"ios_hub_queue" = "重连后发送";
+"ios_hub_queueHint" = "将这条消息加入本机发送队列？电脑重新连接后会自动发送。";
 "ios_hub_rule" = "规则与偏好";
 "ios_hub_runs" = "正在运行";
 "ios_hub_schedules" = "定时任务";

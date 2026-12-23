@@ -188,7 +188,8 @@ final class Wave6AutomationsEditorAndHistoryTests: XCTestCase {
 
         // 4. Return -> MUST preserve Automations tab, room filter, search query, scroll anchor, AND re-open detail
         await MainActor.run {
-            store.popWorkNavigation()
+            // The first return uses the path binding of an interactive back gesture.
+            store.updateWorkNavigation([])
             XCTAssertTrue(store.workNavigationPath.isEmpty)
             XCTAssertEqual(store.workActiveSegment, .routines)
             XCTAssertEqual(ctrl.routineRoomFilter, Wave3DemoFixtures.weeklyRoomId)

@@ -75,9 +75,9 @@ struct BotsView: View {
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }.accessibilityIdentifier("bots.requests." + bot.id)
             ForEach(bot.requests) { item in
+                let preview = HubRequestPreview(item: item, bot: bot, language: store.languagePreference)
                 Button { store.showSource(item, bot: bot) } label: {
-                    HubLines(title: item.card.title.isEmpty ? item.roomName : item.card.title,
-                             summary: item.roomName, date: item.createdAt)
+                    HubLines(title: preview.title, summary: preview.room, date: item.createdAt)
                         .padding(.leading, 49)
                         .overlay(alignment: .leading) {
                             Rectangle().fill(colors.hubHint.opacity(0.26)).frame(width: 1).padding(.leading, 19)
@@ -99,7 +99,8 @@ struct BotsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(HelperUIFormatters.kindTitle(kind, language: store.languagePreference)).font(.callout)
                     HStack {
-                        Text(TownL10n.format("ios_hub_count", language: store.languagePreference, Int64(members.count)))
+                        Text(TownL10n.format(members.count == 1 ? "ios_hub_countOne" : "ios_hub_count",
+                                             language: store.languagePreference, Int64(members.count)))
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     }.font(.caption).foregroundStyle(colors.hubHint)
                 }
@@ -161,9 +162,10 @@ struct ActivityView: View {
             .refreshable { await store.refreshHub() }
             .overlay(alignment: .bottomTrailing) {
                 Button { unreadOnly.toggle() } label: {
-                    Text(TownL10n.string(unreadOnly ? "rooms_filter_all" : "rooms_filter_unread", language: language))
+                    Text(TownL10n.string("rooms_filter_unread", language: language))
                         .font(.subheadline.weight(.medium)).padding(.horizontal, 18).frame(minHeight: 44)
-                        .foregroundStyle(colors.hubCanvas).background(colors.ink, in: Capsule())
+                        .foregroundStyle(unreadOnly ? Color.white : colors.hubCanvas)
+                        .background(unreadOnly ? Color.blue : colors.ink, in: Capsule())
                 }
                 .padding(14).accessibilityIdentifier("activity.filter")
                 .accessibilityAddTraits(unreadOnly ? .isSelected : [])
