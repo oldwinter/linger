@@ -36,7 +36,7 @@ import {
 } from "./evolution-release-videos";
 import {
   evolutionReleaseVideoMessages as vm,
-  getReleaseVideoMessages,
+  getReleaseVideoCopy,
 } from "./evolution-release-videos.messages";
 
 export interface MilestoneTick {
@@ -817,7 +817,7 @@ function SpineVideoPreviewPopover({
   readonly onMouseLeave: () => void;
 }) {
   const t = useT();
-  const msgs = getReleaseVideoMessages(entry.version);
+  const copy = getReleaseVideoCopy(entry.version, t);
   const baselineLabel =
     entry.baselineVersion === "edc9f5de"
       ? t(vm.baselineUpstreamFork)
@@ -825,6 +825,11 @@ function SpineVideoPreviewPopover({
   const clampedPercent = Math.min(Math.max((tickX / 960) * 100, 18), 82);
   const isReady = availability === "ready";
   const isUpdateRequired = availability === "daemon_update_required";
+  const detail = isReady
+    ? copy.subtitle
+    : isUpdateRequired
+      ? t(vm.hoverUpdateRequiredNote)
+      : t(vm.hoverUpcomingNote);
 
   return (
     <div
@@ -868,15 +873,13 @@ function SpineVideoPreviewPopover({
 
         <div className="space-y-0.5">
           <p className="text-xs font-semibold text-foreground">
-            {t(msgs.motif)}
+            {copy.heading}
           </p>
-          <p className="line-clamp-2 text-[11px] text-muted-foreground">
-            {isReady
-              ? t(msgs.title)
-              : isUpdateRequired
-                ? t(vm.hoverUpdateRequiredNote)
-                : t(vm.hoverUpcomingNote)}
-          </p>
+          {detail ? (
+            <p className="line-clamp-2 text-[11px] text-muted-foreground">
+              {detail}
+            </p>
+          ) : null}
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-0.5">

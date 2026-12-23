@@ -52,7 +52,7 @@ import {
 } from "./evolution-release-videos";
 import {
   evolutionReleaseVideoMessages as vm,
-  getReleaseVideoMessages,
+  getReleaseVideoCopy,
 } from "./evolution-release-videos.messages";
 
 function actionLabelMessage(key: EvolutionActionLabelKey) {
@@ -516,7 +516,7 @@ function SpecimenInspectorBody({
                   ? t(vm.inspectorUpcomingTitle, {
                       version: releaseVideo.version,
                     })
-                  : t(getReleaseVideoMessages(releaseVideo.version).motif)}
+                  : getReleaseVideoCopy(releaseVideo.version, t).heading}
               </p>
 
               {releaseVideoAvailability === "ready" ? (
