@@ -7,13 +7,89 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
-func isSymlinkLoopError(err error) bool {
-	return errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
+// isCandidateDirEntryType includes os.ModeIrregular on Windows because Go 1.26
+// reports NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT) as
+// ModeIrregular rather than ModeSymlink.
+func isCandidateDirEntryType(mode os.FileMode) bool {
+	return mode.IsDir() || mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
+}
+
+func isWindowsReparsePoint(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	attr, ok := info.Sys().(*syscall.Win32FileAttributeData)
+	return ok && attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+func isLinkFileInfo(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || isWindowsReparsePoint(info)
+}
+
+func windowsFinalPath(path string) (string, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	handle, err := windows.CreateFile(
+		name,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	buf := make([]uint16, 32768)
+	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
+	if err != nil {
+		return "", err
+	}
+	if n == 0 || n >= uint32(len(buf)) {
+		return "", errors.New("final path name exceeds buffer")
+	}
+	resolved := windows.UTF16ToString(buf[:n])
+	switch {
+	case strings.HasPrefix(resolved, `\\?\UNC\`):
+		resolved = `\\` + strings.TrimPrefix(resolved, `\\?\UNC\`)
+	case strings.HasPrefix(resolved, `\\?\`):
+		resolved = strings.TrimPrefix(resolved, `\\?\`)
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func resolveDirEntryLinkTarget(entryPath string, _ os.FileInfo) (string, error) {
+	if finalPath, finalErr := windowsFinalPath(entryPath); finalErr == nil && finalPath != "" {
+		return finalPath, nil
+	} else if finalErr != nil {
+		if resolved, evalErr := filepath.EvalSymlinks(entryPath); evalErr == nil {
+			return resolved, nil
+		}
+		return "", finalErr
+	}
+	return filepath.EvalSymlinks(entryPath)
+}
+
+func resolveRealDirPath(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	return resolveDirEntryLinkTarget(path, info)
 }
 
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and

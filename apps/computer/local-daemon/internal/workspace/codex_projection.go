@@ -23,7 +23,12 @@ import (
 // No process environment is consulted to choose a source home.
 type CodexHomeOptions struct {
 	SharedHome, UserHome, CodexVersion string
-	CodexCustomArgs                    []string
+	// WorkingDirectory is the Codex session working directory when known.
+	// When it resolves to UserHome or lies inside a Git repository rooted at
+	// UserHome, Codex CLI scans $HOME/.codex/skills as scope=repo, so
+	// PrepareCodexHome enforces native visibility safety on that root too.
+	WorkingDirectory string
+	CodexCustomArgs  []string
 	// ReadOnlySweep selects sandbox_mode="read-only" for autonomous Look Around
 	// sweeps instead of workspace-write.
 	ReadOnlySweep bool
@@ -234,7 +239,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, config, logger)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {
@@ -259,6 +264,12 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			merged, marshalErr := toml.Marshal(settings)
 			if marshalErr != nil {
 				return CodexProjection{}, marshalErr
+			}
+			if int64(len(merged)) > maxCodexConfigBytes {
+				if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
+					return CodexProjection{}, fmt.Errorf("project Codex skills: %w", errors.Join(ErrCodexConfigLimitExceeded, cleanErr))
+				}
+				return CodexProjection{}, fmt.Errorf("project Codex skills: %w", ErrCodexConfigLimitExceeded)
 			}
 			files["config.toml"] = merged
 		}

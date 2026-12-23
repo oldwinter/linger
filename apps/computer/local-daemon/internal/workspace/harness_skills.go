@@ -138,10 +138,10 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 				}
 				continue
 			}
-			if entryInfo.Mode()&os.ModeIrregular != 0 {
+			if entryInfo.Mode()&os.ModeIrregular != 0 && !isLinkFileInfo(entryInfo) {
 				continue
 			}
-			canonicalDir, err := filepath.EvalSymlinks(entryPath)
+			canonicalDir, err := resolveDirEntryLinkTarget(entryPath, entryInfo)
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable

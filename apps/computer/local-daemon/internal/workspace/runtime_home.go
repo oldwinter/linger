@@ -114,6 +114,13 @@ func PrepareCodexRuntimeHome(ctx context.Context, root, sharedHome string, ident
 // PrepareCodexRuntimeHomeForMode prepares a Codex Runtime home with the
 // appropriate sandbox mode for readOnlySweep or standard workspace-write runs.
 func PrepareCodexRuntimeHomeForMode(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, readOnlySweep bool, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
+	return PrepareCodexRuntimeHomeForWorkingDir(ctx, root, sharedHome, identity, codexVersion, readOnlySweep, "", logger, userHome, modelsCacheHomes...)
+}
+
+// PrepareCodexRuntimeHomeForWorkingDir prepares a Codex Runtime home while
+// passing the session's working directory so native repo-root visibility checks
+// align with Codex CLI's cwd discovery rules.
+func PrepareCodexRuntimeHomeForWorkingDir(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, readOnlySweep bool, workingDirectory string, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -126,8 +133,9 @@ func PrepareCodexRuntimeHomeForMode(ctx context.Context, root, sharedHome string
 	}
 	projection, err := PrepareCodexHome(home.Path, CodexHomeOptions{
 		SharedHome: sharedHome, UserHome: userHome, CodexVersion: codexVersion,
-		ReadOnlySweep: readOnlySweep,
-		ModelsCache:   &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
+		WorkingDirectory: workingDirectory,
+		ReadOnlySweep:    readOnlySweep,
+		ModelsCache:      &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
 	}, logger)
 	if err != nil {
 		_ = home.Close()

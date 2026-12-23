@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -931,5 +932,71 @@ func TestCatalogCodexScanSucceedsWithAssetHeavySkillsAndCrossRootSymlinks(t *tes
 	}
 	if heavy, ok := byName["asset-heavy"]; !ok || heavy.Importability != "unsupported" || heavy.ErrorCode != "LOCAL_SKILL_LIMIT_EXCEEDED" || heavy.NativeEnabled == nil || !*heavy.NativeEnabled {
 		t.Fatalf("asset-heavy = %+v, want unsupported/LOCAL_SKILL_LIMIT_EXCEEDED with native_enabled=true", heavy)
+	}
+}
+
+func TestCatalogScanCodexAlignsPerRootLimitAcrossAgentsAndCodexRoots(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+	target := filepath.Join(home, "context")
+
+	writeSkillFile(t, filepath.Join(agentsRoot, "alpha", "SKILL.md"),
+		"---\nname: alpha\ndescription: Agents root skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexRoot, "beta", "SKILL.md"),
+		"---\nname: beta\ndescription: Codex root skill\n---\n", 0o600)
+
+	// 2,048 hidden entries + 1 skill in EACH root = 2,049 per root (<= 4,096),
+	// 4,098 combined (> 4,096). Both PrepareCodexHome and Catalog.scan(codex)
+	// must succeed consistently while a single root exceeding 4,096 still fails.
+	for _, root := range []string{agentsRoot, codexRoot} {
+		for i := 0; i < maxLocalSkillScanEntries/2; i++ {
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if _, err := workspace.PrepareCodexHome(target, workspace.CodexHomeOptions{
+		SharedHome: filepath.Join(home, ".codex"),
+		UserHome:   home,
+	}, nil); err != nil {
+		t.Fatalf("PrepareCodexHome(2049 entries per Codex root) failed: %v", err)
+	}
+
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+	cmd := testCommand(now)
+	cmd.RuntimeType = "codex"
+	out := handleOutcome[scannedOutcome](t, catalog, cmd)
+	if out.Outcome != wire.OutcomeSucceeded {
+		t.Fatalf("Catalog.scan(codex, 2049 entries per root) failed: %+v", out)
+	}
+	byName := make(map[string]Candidate, len(out.Items))
+	for _, item := range out.Items {
+		byName[item.Name] = item
+	}
+	if _, ok := byName["alpha"]; !ok {
+		t.Fatalf("missing alpha from scan outcome: %+v", out.Items)
+	}
+	if _, ok := byName["beta"]; !ok {
+		t.Fatalf("missing beta from scan outcome: %+v", out.Items)
+	}
+
+	// Pushing a single root past 4,096 entries still fails with LOCAL_SKILL_LIMIT_EXCEEDED.
+	for i := maxLocalSkillScanEntries / 2; i < maxLocalSkillScanEntries+2; i++ {
+		if err := os.WriteFile(filepath.Join(agentsRoot, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmdOver := testCommand(now)
+	cmdOver.CommandID = "cmd-codex-single-root-over"
+	cmdOver.ScanID = "scan-codex-single-root-over"
+	cmdOver.RuntimeType = "codex"
+	failed := handleOutcome[failedOutcome](t, catalog, cmdOver)
+	if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_LIMIT_EXCEEDED" {
+		t.Fatalf("expected LOCAL_SKILL_LIMIT_EXCEEDED for >4096 single codex root, got %+v", failed)
 	}
 }
