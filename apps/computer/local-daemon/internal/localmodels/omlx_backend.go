@@ -1728,11 +1728,32 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	curGen := b.processGeneration
 	b.mu.Unlock()
 	genAfterStop, stopped, stopErr := b.stopForRecovery(ctx, curGen)
-	if stopErr != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
 	if !stopped {
 		return errOMLXGenerationChanged
+	}
+	// The private recovery stop transitioned deliberateStop. Before ANY
+	// cancellation return, clear that flag while this recovery still
+	// owns it (generation still at the recovery stamp, no external
+	// Stop/Close raced in): returning ctx.Err() with the still-owned
+	// private flag set would poison every later live load as
+	// deliberately stopped even though no external stop ever happened.
+	b.mu.Lock()
+	externalRaced := (b.externalStopGen != 0 && b.externalStopGen >= genAfterStop) || b.backendClosedLocked()
+	stillOwned := b.processGeneration == genAfterStop && b.recoveryStopGen == genAfterStop && !externalRaced
+	if stillOwned {
+		b.deliberateStop = false
+	}
+	b.mu.Unlock()
+	if externalRaced {
+		// An external Stop()/Close() raced the recovery stop: keep
+		// its deliberate intent intact and surface it.
+		return errOMLXDeliberateStop
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stopErr != nil {
+		return stopErr
 	}
 	b.mu.Lock()
 	if b.processGeneration != genAfterStop || b.externalStopGen == genAfterStop {
