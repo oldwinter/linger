@@ -296,10 +296,23 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 // entries answering to one name would let the model reach the wrong one.
 // Returned names are exactly the Skills that were linked.
 func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]string, error) {
-	root := filepath.Join(configRoot, "skills")
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		return nil, stripPathError(err)
 	}
+	cfgDir, err := openPinnedDirNoFollow(configRoot)
+	if err != nil {
+		return nil, stripPathError(err)
+	}
+	defer cfgDir.Close()
+	// Open or create <configRoot>/skills strictly as a real non-symlink
+	// directory without blocking on FIFOs so a symlinked .claude/skills can
+	// never have its target recursively removed (P1-6, P1-7).
+	skillsDir, err := cfgDir.ensureChildDirNoFollow("skills", 0o700)
+	if err != nil {
+		return nil, stripPathError(err)
+	}
+	defer skillsDir.Close()
+
 	skills, err := DiscoverClaudeSkills(configHome)
 	if err != nil {
 		// Inheritance is additive. An unreadable host tree leaves the Context's
@@ -328,39 +341,37 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	// Verify daemon-owned skills dir non-blockingly before opening os.Root.
-	fCheck, checkErr := openDirNonBlocking(root)
-	if checkErr != nil {
-		return nil, stripPathError(checkErr)
-	}
-	fdInfo, fdStatErr := fCheck.Stat()
-	_ = fCheck.Close()
-	if fdStatErr != nil {
-		return nil, stripPathError(fdStatErr)
-	}
-	if !fdInfo.IsDir() {
-		return nil, ErrSkillDirectoryUnreadable
-	}
-	skillsRoot, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, stripPathError(err)
-	}
-	defer skillsRoot.Close()
-	if rootInfo, rErr := skillsRoot.Stat("."); rErr != nil || !os.SameFile(fdInfo, rootInfo) {
-		return nil, ErrSkillDirectoryUnreadable
-	}
-	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+	alreadyLinked := make(map[string]bool, len(expected))
+	if err := skillsDir.forEachEntryBatched(skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
-		linked, linkErr := skillsRoot.Readlink(name)
-		if linkErr != nil {
-			// This directory is daemon-owned. Anything in it that is no longer a
-			// link is stale state to replace, not an Operation failure.
-			return stripPathError(os.RemoveAll(filepath.Join(root, name)))
+		info, lstatErr := skillsDir.lstatChild(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
 		}
-		if expected[name] != linked {
-			if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if lstatErr != nil {
+			return stripPathError(lstatErr)
+		}
+		if !isLinkFileInfo(info) {
+			// This directory is daemon-owned and verified non-symlink. Remove
+			// stale non-link state strictly relative to skillsDir without
+			// following symlinks (P1-7).
+			return stripPathError(skillsDir.removeChildTree(name))
+		}
+		linked, linkErr := skillsDir.readlinkChild(name)
+		if linkErr != nil {
+			// On Windows an NTFS directory junction may fail Readlink; treat
+			// unreadable links as stale and replace strictly via removeChild.
+			if removeErr := skillsDir.removeChild(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return stripPathError(removeErr)
 			}
+			return nil
+		}
+		if target, ok := expected[name]; ok && linked == target {
+			alreadyLinked[name] = true
+			return nil
+		}
+		if removeErr := skillsDir.removeChild(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return stripPathError(removeErr)
 		}
 		return nil
 	}); err != nil {
@@ -368,8 +379,10 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	}
 	names := make([]string, 0, len(expected))
 	for name, source := range expected {
-		if err := ensureSymlink(source, filepath.Join(root, name)); err != nil {
-			return nil, stripPathError(err)
+		if !alreadyLinked[name] {
+			if err := createExclusiveDirectoryLinkInDir(skillsDir, name, source); err != nil {
+				return nil, stripPathError(err)
+			}
 		}
 		names = append(names, name)
 	}

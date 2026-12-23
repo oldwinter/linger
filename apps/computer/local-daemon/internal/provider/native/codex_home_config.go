@@ -7,13 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"regexp"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 const (
@@ -41,12 +40,12 @@ func codexProjectMCP(home string, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(home)
+	dir, err := localworkspace.OpenPinnedDirNoFollow(home)
 	if err != nil {
 		return fmt.Errorf("open Codex home: %w", err)
 	}
-	defer root.Close()
-	data, err := codexReadConfig(root)
+	defer dir.Close()
+	data, err := codexReadConfig(dir)
 	if err != nil {
 		return err
 	}
@@ -70,65 +69,32 @@ func codexProjectMCP(home string, raw json.RawMessage) error {
 	if len(encoded) > codexConfigLimit {
 		return errors.New("Codex configuration is too large")
 	}
-	return codexReplaceConfig(root, encoded)
+	return codexReplaceConfig(dir, encoded)
 }
 
 // codexReadConfig returns config.toml, or nothing when it does not exist.
-// A symlink or other non-regular file is refused.
-func codexReadConfig(root *os.Root) ([]byte, error) {
-	info, err := root.Lstat(codexConfigName)
+// A symlink, FIFO, oversized, or other non-regular file is refused via a single
+// non-blocking O_NOFOLLOW|O_NONBLOCK openat + fstat (P1-6).
+func codexReadConfig(dir *localworkspace.PinnedDir) ([]byte, error) {
+	data, regularAndBounded, err := dir.ReadChildRegularNoFollow(codexConfigName, codexConfigLimit)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("inspect Codex configuration: %w", err)
+		return nil, fmt.Errorf("read Codex configuration: %w", err)
 	}
-	if !info.Mode().IsRegular() {
+	if !regularAndBounded {
 		return nil, errors.New("Codex configuration must be a bounded regular file")
-	}
-	if info.Size() > codexConfigLimit {
-		return nil, errors.New("Codex configuration is too large")
-	}
-	file, err := root.Open(codexConfigName)
-	if err != nil {
-		return nil, fmt.Errorf("read Codex configuration: %w", err)
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, codexConfigLimit+1))
-	if err != nil {
-		return nil, fmt.Errorf("read Codex configuration: %w", err)
-	}
-	if len(data) > codexConfigLimit {
-		return nil, errors.New("Codex configuration is too large")
 	}
 	return data, nil
 }
 
-func codexReplaceConfig(root *os.Root, data []byte) (err error) {
+func codexReplaceConfig(dir *localworkspace.PinnedDir, data []byte) error {
 	suffix, err := freshToken(12)
 	if err != nil {
 		return err
 	}
-	name := ".mcp-" + suffix
-	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("write Codex configuration: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = root.Remove(name)
-		}
-	}()
-	if _, err = file.Write(data); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return fmt.Errorf("write Codex configuration: %w", err)
-	}
-	if err = root.Rename(name, codexConfigName); err != nil {
+	if err := dir.ReplaceFile(codexConfigName, ".mcp-"+suffix, data, true); err != nil {
 		return fmt.Errorf("replace Codex configuration: %w", err)
 	}
 	return nil

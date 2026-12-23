@@ -152,7 +152,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if entryInfo.Mode()&os.ModeIrregular != 0 && !isLinkFileInfo(entryInfo) {
 				continue
 			}
-			canonicalDir, err := resolveDirEntryLinkTarget(entryPath, entryInfo)
+			canonicalDir, dirID, err := resolveRealDirPathWithIdentity(entryPath)
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
@@ -163,17 +163,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
 				continue
 			}
-			dirInfo, err := os.Stat(canonicalDir)
-			if err != nil {
-				if isPermissionError(err) {
-					return ErrSkillDirectoryUnreadable
-				}
-				continue
-			}
-			if !dirInfo.IsDir() {
-				continue
-			}
-			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir)
+			raw, ok, permErr := readConfinedSkillManifestChecked(canonicalDir, dirID)
 			if permErr != nil {
 				return ErrSkillDirectoryUnreadable
 			}
@@ -224,8 +214,8 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 	return false
 }
 
-func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
-	dir, err := openPinnedDir(canonicalDir, nil)
+func readConfinedSkillManifestChecked(canonicalDir string, expectedDirID dirIdentity) ([]byte, bool, error) {
+	dir, err := openPinnedDir(canonicalDir, expectedDirID)
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err

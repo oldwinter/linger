@@ -72,7 +72,7 @@ func PrepareCodexInvokeHome(home, sourceHome, codexVersion string, modelsCache C
 	if err != nil {
 		return CodexInvokeHome{}, err
 	}
-	root, err := openProjectionRoot(home)
+	root, err := openCodexProjectionRoot(home)
 	if err != nil {
 		return CodexInvokeHome{}, err
 	}
@@ -86,7 +86,7 @@ func PrepareCodexInvokeHome(home, sourceHome, codexVersion string, modelsCache C
 	seedCodexModelsCache(root, home, sourceHome, codexVersion, modelsCache, nil)
 	result := CodexInvokeHome{Model: configuredCodexModel(kept)}
 	if codexAuthRequired(kept, nil) {
-		if _, err := root.Lstat("auth.json"); errors.Is(err, os.ErrNotExist) {
+		if _, err := root.lstatChild("auth.json"); errors.Is(err, os.ErrNotExist) {
 			result.AuthenticationMissing = true
 		}
 	}

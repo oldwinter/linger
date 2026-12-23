@@ -129,7 +129,7 @@ type codexSkillRoot struct {
 	sourcePriority          int
 	isNativeRoot            bool
 	suppressOnlyNative      bool
-	pinnedInfo              os.FileInfo
+	pinnedID                dirIdentity
 	requiredContainmentRoot string
 }
 
@@ -148,6 +148,7 @@ type codexDiscoveredSkill struct {
 	nativeEntryPathSet  map[string]struct{}
 	manifestInfo        os.FileInfo
 	dirInfo             os.FileInfo
+	dirID               dirIdentity
 }
 
 func (s *codexDiscoveredSkill) addNativeEntryPath(candidate string, track bool) {
@@ -203,6 +204,12 @@ func (u *codexUnprojectedManifest) addNativeEntryPath(candidate string, track bo
 	return true
 }
 
+type codexSuppressedIdentity struct {
+	manifestInfo os.FileInfo
+	dirInfo      os.FileInfo
+	graphDir     string
+}
+
 type codexSkillCatalog struct {
 	ProjectedEnabled      []CodexSkill
 	ProjectedRecords      []*codexDiscoveredSkill
@@ -210,6 +217,8 @@ type codexSkillCatalog struct {
 	Omitted               []CodexSkill
 	SuppressedDuplicates  []CodexSkill
 	UnprojectedSuppressed []codexUnprojectedManifest
+	SuppressedIdentities  []codexSuppressedIdentity
+	ManifestCache         map[fileIdentityKey][]confinedManifestInspection
 	SuppressedPaths       []string
 	AllowedCanonicalRoots []string
 	UserRules             []compiledCodexSkillRule
@@ -221,11 +230,25 @@ type codexSkillCatalog struct {
 	Truncated             bool
 }
 
+type codexSelectedManifestCheck struct {
+	linkName   string
+	graphDir   string
+	dirID      dirIdentity
+	contentSHA string
+}
+
+type codexAuditedSnapshot struct {
+	allNames      []string
+	managedLinks  map[string]string
+	selectedItems []codexSelectedManifestCheck
+}
+
 type codexSkillSyncResult struct {
-	SkillDigest      string
-	DisableConfigs   []map[string]any
-	CreatedLinks     []string
-	PinnedSkillsInfo os.FileInfo
+	SkillDigest     string
+	DisableConfigs  []map[string]any
+	CreatedLinks    []string
+	PinnedSkillsID  dirIdentity
+	AuditedSnapshot codexAuditedSnapshot
 }
 
 // DiscoverCodexSkills reads user-owned Skill trees, without importing their files
@@ -277,21 +300,41 @@ const (
 )
 
 type skillDirScanResult struct {
-	dirInfo            os.FileInfo
-	entriesRead        int
-	nonManifestRegular int
-	hasExactManifest   bool
-	subdirs            []os.DirEntry
-	limitKind          skillScanLimitKind
+	dirInfo                  os.FileInfo
+	entriesRead              int
+	nonManifestRegular       int
+	hasExactManifest         bool
+	hasLiteralManifest       bool
+	hasControlShadowManifest bool
+	foldedManifestName       string
+	subdirs                  []os.DirEntry
+	limitKind                skillScanLimitKind
+}
+
+func (r skillDirScanResult) manifestFileName() string {
+	if !r.hasLiteralManifest && r.hasControlShadowManifest && r.foldedManifestName != "" {
+		return r.foldedManifestName
+	}
+	return "SKILL.md"
 }
 
 type cachedDirScan struct {
-	dirInfo            os.FileInfo
-	entriesRead        int
-	nonManifestRegular int
-	hasExactManifest   bool
-	subdirsLoaded      bool
-	subdirs            []os.DirEntry
+	dirInfo                  os.FileInfo
+	entriesRead              int
+	nonManifestRegular       int
+	hasExactManifest         bool
+	hasLiteralManifest       bool
+	hasControlShadowManifest bool
+	foldedManifestName       string
+	subdirsLoaded            bool
+	subdirs                  []os.DirEntry
+}
+
+func (c *cachedDirScan) manifestFileName() string {
+	if c != nil && !c.hasLiteralManifest && c.hasControlShadowManifest && c.foldedManifestName != "" {
+		return c.foldedManifestName
+	}
+	return "SKILL.md"
 }
 
 type manifestCheckState int
@@ -1243,14 +1286,15 @@ type codexSkillTestHooks struct {
 }
 
 // inspectConfinedManifestCached reads and parses a regular SKILL.md inside
-// canonicalDir using a single non-blocking pinned directory FD and relative
-// O_NOFOLLOW|O_NONBLOCK open (openat on Unix). Parsed metadata (both valid and
-// invalid) is cached by physical file identity validated against the opened
-// file's fstat metadata (SameFile, ModTime, Size, Mode), without retaining raw
-// manifest bytes or invalid long names in memory. Any non-ENOENT low-level I/O
-// or permission error returns manifestUnreadable so callers fail closed.
-func inspectConfinedManifestCached(canonicalDir string, cache map[fileIdentityKey][]confinedManifestInspection, hooks *codexSkillTestHooks) confinedManifestInspection {
-	dir, err := openPinnedDir(canonicalDir, nil)
+// canonicalDir using a single non-blocking pinned directory FD verified
+// against expectedDirID (P1-8) and relative O_NOFOLLOW|O_NONBLOCK open (openat
+// on Unix). Parsed metadata (both valid and invalid) is cached by physical file
+// identity validated against the opened file's fstat metadata (SameFile,
+// ModTime, Size, Mode), without retaining raw manifest bytes or invalid long
+// names in memory. Any non-ENOENT low-level I/O or permission error returns
+// manifestUnreadable so callers fail closed.
+func inspectConfinedManifestCached(canonicalDir string, expectedDirID dirIdentity, cache map[fileIdentityKey][]confinedManifestInspection, hooks *codexSkillTestHooks) confinedManifestInspection {
+	dir, err := openPinnedDir(canonicalDir, expectedDirID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 			return confinedManifestInspection{state: manifestMissing}
@@ -1541,6 +1585,24 @@ func discoverCodexSkillCatalogFromConfig(
 	if hooks != nil && hooks.resolveRealDirPath != nil {
 		resolveRealDir = hooks.resolveRealDirPath
 	}
+	resolveDirWithIdentity := func(path string) (string, dirIdentity, error) {
+		if hooks == nil || hooks.resolveRealDirPath == nil {
+			return resolveRealDirPathWithIdentity(path)
+		}
+		resolved, err := hooks.resolveRealDirPath(path)
+		if err != nil {
+			return "", dirIdentity{}, err
+		}
+		if resolved == "" {
+			return "", dirIdentity{}, ErrSkillDirectoryUnreadable
+		}
+		resolved = filepath.Clean(resolved)
+		_, id, idErr := resolveRealDirPathWithIdentity(resolved)
+		if idErr != nil {
+			return "", dirIdentity{}, idErr
+		}
+		return resolved, id, nil
+	}
 
 	rules, rulesErr := compileCodexSkillRules(config.Skills.Config, sharedHome, userHome)
 	if rulesErr != nil {
@@ -1669,7 +1731,7 @@ func discoverCodexSkillCatalogFromConfig(
 					continue
 				}
 				candidateSkillsDir := filepath.Join(resolvedPluginDir, version.Name(), "skills")
-				resolvedSkillsDir, err := resolveRealDir(candidateSkillsDir)
+				resolvedSkillsDir, skillsID, err := resolveDirWithIdentity(candidateSkillsDir)
 				if err != nil {
 					if errors.Is(err, os.ErrNotExist) {
 						if _, statErr := os.Stat(candidateSkillsDir); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
@@ -1683,8 +1745,7 @@ func discoverCodexSkillCatalogFromConfig(
 				if !isWithinAnyCanonicalRoot([]string{canonicalPluginsCache}, resolvedSkillsDir) {
 					break
 				}
-				skillsInfo, statErr := os.Stat(resolvedSkillsDir)
-				if statErr != nil || !skillsInfo.IsDir() {
+				if !skillsID.valid() {
 					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 				}
 				roots = append(roots, codexSkillRoot{
@@ -1692,7 +1753,7 @@ func discoverCodexSkillCatalogFromConfig(
 					label:                   "Codex plugin skills",
 					source:                  parts[0],
 					sourcePriority:          codexSourcePriorityPlugin,
-					pinnedInfo:              skillsInfo,
+					pinnedID:                skillsID,
 					requiredContainmentRoot: canonicalPluginsCache,
 				})
 				break
@@ -1841,7 +1902,7 @@ func discoverCodexSkillCatalogFromConfig(
 		if parent == "" || parent == curPath || curInfo == nil {
 			return filepath.Base(curPath), nil
 		}
-		pdir, openErr := openPinnedDir(parent, nil)
+		pdir, openErr := openPinnedDirFresh(parent)
 		if openErr != nil {
 			if !strict || errors.Is(openErr, os.ErrNotExist) || isNotDirError(openErr) {
 				return filepath.Base(curPath), nil
@@ -1959,19 +2020,19 @@ func discoverCodexSkillCatalogFromConfig(
 	rootCanonicalByIndex := make([]string, len(roots))
 	for i := range roots {
 		root := &roots[i]
-		resolved, err := resolveRealDir(root.dir)
+		resolved, rootID, err := resolveDirWithIdentity(root.dir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				if _, statErr := os.Stat(root.dir); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
 					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 				}
-				if root.pinnedInfo != nil {
+				if root.pinnedID.valid() {
 					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 				}
 				continue
 			}
 			if isNotDirError(err) {
-				if root.pinnedInfo != nil {
+				if root.pinnedID.valid() {
 					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 				}
 				continue
@@ -1982,21 +2043,16 @@ func discoverCodexSkillCatalogFromConfig(
 		if root.requiredContainmentRoot != "" && !isWithinAnyCanonicalRoot([]string{root.requiredContainmentRoot}, resolved) {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			if isPermissionError(err) || root.pinnedInfo != nil {
-				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
-			}
-			continue
-		}
-		if !info.IsDir() {
-			if root.pinnedInfo != nil {
-				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
-			}
-			continue
-		}
-		if root.pinnedInfo != nil && !os.SameFile(root.pinnedInfo, info) {
+		if root.pinnedID.valid() && !root.pinnedID.matches(rootID) {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+		}
+		info := rootID.info
+		if info == nil {
+			var statErr error
+			info, statErr = os.Stat(resolved)
+			if statErr != nil || !info.IsDir() {
+				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+			}
 		}
 		onDiskRoot, leafErr := resolveOnDiskLeafDir(resolved, info)
 		if leafErr != nil {
@@ -2004,7 +2060,7 @@ func discoverCodexSkillCatalogFromConfig(
 		}
 		resolved = canonicalDirByIdentity(info, onDiskRoot)
 		recordDirectDir(info, resolved)
-		root.pinnedInfo = info
+		root.pinnedID = rootID
 		rootCanonicalByIndex[i] = resolved
 		if root.source == "user" {
 			canonicalUserSkills = resolved
@@ -2038,11 +2094,11 @@ func discoverCodexSkillCatalogFromConfig(
 				return ErrSkillDirectoryUnreadable
 			}
 			if !errors.Is(resolveErr, os.ErrNotExist) {
-				nativeVisibilityErr = fmt.Errorf("%w: unresolvable repo-visible Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable repo-visible Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
 			} else if _, statErr := os.Stat(skillsDir); isPermissionError(statErr) {
 				return ErrSkillDirectoryUnreadable
 			} else if !errors.Is(statErr, os.ErrNotExist) {
-				nativeVisibilityErr = fmt.Errorf("%w: unresolvable repo-visible Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable repo-visible Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
 			}
 			return nil
 		}
@@ -2120,11 +2176,11 @@ func discoverCodexSkillCatalogFromConfig(
 				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 			}
 			if !errors.Is(resolveErr, os.ErrNotExist) {
-				nativeVisibilityErr = fmt.Errorf("%w: unresolvable default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
 			} else if _, statErr := os.Stat(homeCodexSkillsDir); isPermissionError(statErr) {
 				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 			} else if !errors.Is(statErr, os.ErrNotExist) {
-				nativeVisibilityErr = fmt.Errorf("%w: unresolvable default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
 			}
 		} else {
 			resolved = filepath.Clean(resolved)
@@ -2156,7 +2212,7 @@ func discoverCodexSkillCatalogFromConfig(
 						sourcePriority:     codexSourcePriorityCodex,
 						isNativeRoot:       true,
 						suppressOnlyNative: true,
-						pinnedInfo:         info,
+						pinnedID:           dirIdentityOf(info, canonicalHomeCodexSkills),
 					})
 					rootCanonicalByIndex = append(rootCanonicalByIndex, canonicalHomeCodexSkills)
 				}
@@ -2169,7 +2225,7 @@ func discoverCodexSkillCatalogFromConfig(
 	recordUnsafeDir := func(ownerDir string, isNative bool, reason string) {
 		if isNative {
 			if nativeVisibilityErr == nil {
-				nativeVisibilityErr = fmt.Errorf("%w: %s", ErrCodexNativeVisibilityUnsafe, reason)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: %s", ErrCodexNativeVisibilityUnsafe, reason)
 			}
 			return
 		}
@@ -2245,6 +2301,9 @@ func discoverCodexSkillCatalogFromConfig(
 				cached.entriesRead = scanRes.entriesRead
 				cached.nonManifestRegular = scanRes.nonManifestRegular
 				cached.hasExactManifest = scanRes.hasExactManifest
+				cached.hasLiteralManifest = scanRes.hasLiteralManifest
+				cached.hasControlShadowManifest = scanRes.hasControlShadowManifest
+				cached.foldedManifestName = scanRes.foldedManifestName
 				cached.subdirs = scanRes.subdirs
 				cached.subdirsLoaded = true
 				return cached, nil
@@ -2276,12 +2335,15 @@ func discoverCodexSkillCatalogFromConfig(
 			return nil, formatSkillScanTotalEntriesLimitErr(rootLabel)
 		}
 		entry := &cachedDirScan{
-			dirInfo:            scanRes.dirInfo,
-			entriesRead:        scanRes.entriesRead,
-			nonManifestRegular: scanRes.nonManifestRegular,
-			hasExactManifest:   scanRes.hasExactManifest,
-			subdirsLoaded:      collectSubdirs,
-			subdirs:            scanRes.subdirs,
+			dirInfo:                  scanRes.dirInfo,
+			entriesRead:              scanRes.entriesRead,
+			nonManifestRegular:       scanRes.nonManifestRegular,
+			hasExactManifest:         scanRes.hasExactManifest,
+			hasLiteralManifest:       scanRes.hasLiteralManifest,
+			hasControlShadowManifest: scanRes.hasControlShadowManifest,
+			foldedManifestName:       scanRes.foldedManifestName,
+			subdirsLoaded:            collectSubdirs,
+			subdirs:                  scanRes.subdirs,
 		}
 		scannedDirCache[canonicalDir] = entry
 		return entry, nil
@@ -2328,18 +2390,21 @@ func discoverCodexSkillCatalogFromConfig(
 			return nil, formatSkillScanTotalEntriesLimitErr(rootLabel)
 		}
 		entry := &cachedDirScan{
-			dirInfo:            scanRes.dirInfo,
-			entriesRead:        scanRes.entriesRead,
-			nonManifestRegular: scanRes.nonManifestRegular,
-			hasExactManifest:   scanRes.hasExactManifest,
-			subdirsLoaded:      collectSubdirs,
-			subdirs:            scanRes.subdirs,
+			dirInfo:                  scanRes.dirInfo,
+			entriesRead:              scanRes.entriesRead,
+			nonManifestRegular:       scanRes.nonManifestRegular,
+			hasExactManifest:         scanRes.hasExactManifest,
+			hasLiteralManifest:       scanRes.hasLiteralManifest,
+			hasControlShadowManifest: scanRes.hasControlShadowManifest,
+			foldedManifestName:       scanRes.foldedManifestName,
+			subdirsLoaded:            collectSubdirs,
+			subdirs:                  scanRes.subdirs,
 		}
 		scannedDirCache[canonicalDir] = entry
 		return entry, nil
 	}
 	getOrBuildParentIndex := func(parentOnDisk, parentGraphDir, rootLabel string, needHidden bool) (*parentDirEntryIndex, error) {
-		pdir, openErr := openPinnedDir(parentOnDisk, nil)
+		pdir, openErr := openPinnedDirFresh(parentOnDisk)
 		if errors.Is(openErr, os.ErrNotExist) || isNotDirError(openErr) {
 			return nil, nil
 		}
@@ -2382,10 +2447,22 @@ func discoverCodexSkillCatalogFromConfig(
 			}
 		}
 
+		// Reuse physical directory entry credit when parentOnDisk was already
+		// enumerated in Phase 1 (P2-2) so hidden-target parent indexing does
+		// not double-count entries against the 65,536 total budget.
+		prevEntries := 0
+		fdKey := fileIdentityKeyOf(fdInfo, parentOnDisk)
+		for _, c := range countedPhysicalDirs[fdKey] {
+			if os.SameFile(c.dirInfo, fdInfo) {
+				prevEntries = c.entries
+				break
+			}
+		}
 		readCount := 0
 		for readCount <= maxCodexSkillNestedDirEntries {
 			remainingDir := maxCodexSkillNestedDirEntries + 1 - readCount
-			remainingTotal := MaxCodexSkillTotalScanEntries + 1 - totalScannedEntries
+			chargedSoFar := max(0, readCount-prevEntries)
+			remainingTotal := MaxCodexSkillTotalScanEntries + 1 - (totalScannedEntries + chargedSoFar)
 			if remainingTotal <= 0 {
 				return nil, formatSkillScanTotalEntriesLimitErr(rootLabel)
 			}
@@ -2393,11 +2470,10 @@ func discoverCodexSkillCatalogFromConfig(
 			chunk, readErr := pdir.ReadDir(batch)
 			for _, entry := range chunk {
 				readCount++
-				totalScannedEntries++
 				if readCount > maxCodexSkillNestedDirEntries {
 					return nil, formatSkillScanEntriesLimitErr(maxCodexSkillNestedDirEntries, rootLabel)
 				}
-				if totalScannedEntries > MaxCodexSkillTotalScanEntries {
+				if totalScannedEntries+max(0, readCount-prevEntries) > MaxCodexSkillTotalScanEntries {
 					return nil, formatSkillScanTotalEntriesLimitErr(rootLabel)
 				}
 				if isCandidateDirEntryType(entry.Type()) {
@@ -2415,6 +2491,11 @@ func discoverCodexSkillCatalogFromConfig(
 			if len(chunk) == 0 {
 				break
 			}
+		}
+		_, delta := recordCountedPhysicalDir(fdInfo, parentOnDisk, readCount)
+		totalScannedEntries += delta
+		if totalScannedEntries > MaxCodexSkillTotalScanEntries {
+			return nil, formatSkillScanTotalEntriesLimitErr(rootLabel)
 		}
 		idx.includesHidden = true
 		parentDiskIndexCache[parentGraphDir] = idx
@@ -2498,12 +2579,18 @@ func discoverCodexSkillCatalogFromConfig(
 		return curOnDisk, true, nil
 	}
 
-	recordUnprojected := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, insp confinedManifestInspection, nativeEntryManifest string) error {
-		manifestPath := filepath.Join(graphDir, "SKILL.md")
+	recordUnprojected := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, insp confinedManifestInspection, nativeEntryManifest, manifestBase string) error {
+		if manifestBase == "" {
+			manifestBase = "SKILL.md"
+		}
+		manifestPath := filepath.Join(graphDir, manifestBase)
 		dirName := filepath.Base(graphDir)
 		if isDirect && directDir != "" {
-			manifestPath = filepath.Join(directDir, "SKILL.md")
+			manifestPath = filepath.Join(directDir, manifestBase)
 			dirName = filepath.Base(directDir)
+		}
+		if nativeEntryManifest != "" && manifestBase != "SKILL.md" {
+			nativeEntryManifest = filepath.Join(filepath.Dir(nativeEntryManifest), manifestBase)
 		}
 		nativeVisible := root.isNativeRoot ||
 			(canonicalUserSkills != "" && isWithinOrEqualCanonicalRoot(canonicalUserSkills, graphDir)) ||
@@ -2520,7 +2607,7 @@ func discoverCodexSkillCatalogFromConfig(
 			if existing.addNativeEntryPath(nativeEntryManifest, forProjection) {
 				unprojectedNativeRuleEntries++
 				if existing.nativeEntryOverflow || unprojectedNativeRuleEntries > maxCodexProjectedSkillRules {
-					return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+					return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 				}
 			}
 			return nil
@@ -2540,40 +2627,45 @@ func discoverCodexSkillCatalogFromConfig(
 		if item.addNativeEntryPath(nativeEntryManifest, forProjection) {
 			unprojectedNativeRuleEntries++
 			if item.nativeEntryOverflow || unprojectedNativeRuleEntries > maxCodexProjectedSkillRules {
-				return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+				return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 			}
 		}
 		unprojectedByGraph[graphDir] = item
 		return nil
 	}
-	inspectDirectoryManifest := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, nativeEntryManifest string) error {
-		graphManifestKey := filepath.Join(graphDir, "SKILL.md")
+	inspectDirectoryManifest := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, nativeEntryManifest, manifestBase string, controlShadowOnly bool) error {
+		if manifestBase == "" {
+			manifestBase = "SKILL.md"
+		}
+		graphManifestKey := filepath.Join(graphDir, manifestBase)
 		canonicalManifest := graphManifestKey
 		if isDirect && directDir != "" {
-			canonicalManifest = filepath.Join(directDir, "SKILL.md")
+			canonicalManifest = filepath.Join(directDir, manifestBase)
 		}
 		// Fast path: physical directory already discovered as a valid Skill.
-		if existing := seenCanonical[graphManifestKey]; existing != nil {
-			if !root.suppressOnlyNative {
-				duplicateCount++
-			}
-			if isDirect && !existing.directOnDisk {
-				existing.skill.Path = canonicalManifest
-				if existing.nameFromDir && directDir != "" {
-					if upgraded := collapseSkillWhitespace(filepath.Base(directDir)); upgraded != "" && len([]rune(upgraded)) <= 64 {
-						existing.skill.Name = upgraded
+		if !controlShadowOnly {
+			if existing := seenCanonical[graphManifestKey]; existing != nil {
+				if !root.suppressOnlyNative {
+					duplicateCount++
+				}
+				if isDirect && !existing.directOnDisk {
+					existing.skill.Path = canonicalManifest
+					if existing.nameFromDir && directDir != "" {
+						if upgraded := collapseSkillWhitespace(filepath.Base(directDir)); upgraded != "" && len([]rune(upgraded)) <= 64 {
+							existing.skill.Name = upgraded
+						}
+					}
+					existing.directOnDisk = true
+				}
+				if root.isNativeRoot && nativeEntryManifest != "" {
+					existing.nativeDiscoverable = true
+					existing.addNativeEntryPath(nativeEntryManifest, forProjection)
+					if existing.nativeEntryOverflow && forProjection {
+						return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 					}
 				}
-				existing.directOnDisk = true
+				return nil
 			}
-			if root.isNativeRoot && nativeEntryManifest != "" {
-				existing.nativeDiscoverable = true
-				existing.addNativeEntryPath(nativeEntryManifest, forProjection)
-				if existing.nativeEntryOverflow && forProjection {
-					return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
-				}
-			}
-			return nil
 		}
 		// Fast path: physical directory already recorded as an unprojected/invalid
 		// manifest (already validated against its true on-disk directory name).
@@ -2582,10 +2674,11 @@ func discoverCodexSkillCatalogFromConfig(
 				info:    existingUnproj.manifestInfo,
 				size:    existingUnproj.size,
 				headSHA: existingUnproj.headSHA,
-			}, nativeEntryManifest)
+			}, nativeEntryManifest, manifestBase)
 		}
 
-		insp := inspectConfinedManifestCached(graphDir, inspectedManifestCache, hooks)
+		dirID := dirIdentityOf(dirInfo, graphDir)
+		insp := inspectConfinedManifestCached(graphDir, dirID, inspectedManifestCache, hooks)
 		switch insp.state {
 		case manifestMissing:
 			return nil
@@ -2601,8 +2694,17 @@ func discoverCodexSkillCatalogFromConfig(
 			if unprojectedByGraph[graphDir] == nil {
 				skippedInvalidCount++
 			}
-			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest)
+			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest, manifestBase)
 		case manifestRegularValid:
+		}
+		// A directory containing only a control-character shadow (e.g.
+		// "\tSKILL.md" resolving onto lowercase "skill.md" on APFS) must never
+		// be promoted as an enabled Skill; always suppress and digest it (P1-4).
+		if controlShadowOnly {
+			if unprojectedByGraph[graphDir] == nil {
+				skippedInvalidCount++
+			}
+			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest, manifestBase)
 		}
 
 		dirKey := fileIdentityKeyOf(dirInfo, graphDir)
@@ -2633,7 +2735,7 @@ func discoverCodexSkillCatalogFromConfig(
 				existingSameFile.nativeDiscoverable = true
 				existingSameFile.addNativeEntryPath(nativeEntryManifest, forProjection)
 				if existingSameFile.nativeEntryOverflow && forProjection {
-					return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+					return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 				}
 			}
 			return nil
@@ -2653,11 +2755,11 @@ func discoverCodexSkillCatalogFromConfig(
 			}
 			directDir = trueDir
 			isDirect = true
-			canonicalManifest = filepath.Join(trueDir, "SKILL.md")
+			canonicalManifest = filepath.Join(trueDir, manifestBase)
 		}
 
 		if root.suppressOnlyNative {
-			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest)
+			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest, manifestBase)
 		}
 
 		fallbackDirName := filepath.Base(graphDir)
@@ -2669,7 +2771,7 @@ func discoverCodexSkillCatalogFromConfig(
 			if unprojectedByGraph[graphDir] == nil {
 				skippedInvalidCount++
 			}
-			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest)
+			return recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, nativeEntryManifest, manifestBase)
 		}
 		nativeDiscoverable := root.isNativeRoot ||
 			(canonicalUserSkills != "" && isWithinOrEqualCanonicalRoot(canonicalUserSkills, graphDir)) ||
@@ -2691,6 +2793,7 @@ func discoverCodexSkillCatalogFromConfig(
 			nameFromDir:        nameFromDir,
 			manifestInfo:       insp.info,
 			dirInfo:            dirInfo,
+			dirID:              dirID,
 		}
 		rec.addNativeEntryPath(nativeEntryManifest, forProjection)
 		seenCanonical[graphManifestKey] = rec
@@ -2753,7 +2856,8 @@ func discoverCodexSkillCatalogFromConfig(
 		}
 		exactManifestByGraph[currentCanonicalDir] = scanRes.hasExactManifest
 		if scanRes.hasExactManifest {
-			if err := inspectDirectoryManifest(root, currentCanonicalDir, currentDirectDir, directFromRoot, currentDirInfo, currentNativeManifest); err != nil {
+			controlShadowOnly := !scanRes.hasLiteralManifest && scanRes.hasControlShadowManifest
+			if err := inspectDirectoryManifest(root, currentCanonicalDir, currentDirectDir, directFromRoot, currentDirInfo, currentNativeManifest, scanRes.manifestFileName(), controlShadowOnly); err != nil {
 				return err
 			}
 		}
@@ -2896,7 +3000,9 @@ func discoverCodexSkillCatalogFromConfig(
 			}
 			if skipWalk {
 				if exactManifestByGraph[canonicalDir] {
-					if err := inspectDirectoryManifest(root, canonicalDir, childDirectDir, childDirectFromRoot, dirInfo, nativeEntryManifest); err != nil {
+					cachedScan := scannedDirCache[canonicalDir]
+					controlShadowOnly := cachedScan != nil && !cachedScan.hasLiteralManifest && cachedScan.hasControlShadowManifest
+					if err := inspectDirectoryManifest(root, canonicalDir, childDirectDir, childDirectFromRoot, dirInfo, nativeEntryManifest, cachedScan.manifestFileName(), controlShadowOnly); err != nil {
 						return err
 					}
 				}
@@ -2924,7 +3030,7 @@ func discoverCodexSkillCatalogFromConfig(
 		if cleanRoot == "" {
 			continue
 		}
-		resolvedRoot, resolveErr := resolveRealDir(root.dir)
+		resolvedRoot, rootID, resolveErr := resolveDirWithIdentity(root.dir)
 		if resolveErr != nil {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 		}
@@ -2932,12 +3038,16 @@ func discoverCodexSkillCatalogFromConfig(
 		if root.requiredContainmentRoot != "" && !isWithinAnyCanonicalRoot([]string{root.requiredContainmentRoot}, resolvedRoot) {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 		}
-		rootInfo, statErr := os.Stat(resolvedRoot)
-		if statErr != nil || !rootInfo.IsDir() {
+		if root.pinnedID.valid() && !root.pinnedID.matches(rootID) {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 		}
-		if root.pinnedInfo != nil && !os.SameFile(root.pinnedInfo, rootInfo) {
-			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+		rootInfo := rootID.info
+		if rootInfo == nil {
+			var statErr error
+			rootInfo, statErr = os.Stat(resolvedRoot)
+			if statErr != nil || !rootInfo.IsDir() {
+				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+			}
 		}
 		recordDirectDir(rootInfo, cleanRoot)
 		rootKey := fileIdentityKeyOf(rootInfo, cleanRoot)
@@ -2990,7 +3100,11 @@ func discoverCodexSkillCatalogFromConfig(
 			if !ok {
 				return ErrSkillDirectoryUnreadable
 			}
-			unproj.canonicalPath = filepath.Join(trueDir, "SKILL.md")
+			unprojBase := filepath.Base(unproj.canonicalPath)
+			if unprojBase == "" || unprojBase == "." {
+				unprojBase = "SKILL.md"
+			}
+			unproj.canonicalPath = filepath.Join(trueDir, unprojBase)
 			unproj.dirName = filepath.Base(trueDir)
 			unproj.directOnDisk = true
 		}
@@ -3233,7 +3347,7 @@ func discoverCodexSkillCatalogFromConfig(
 			recordDirectDir(currentDirInfo, currentDirectDir)
 		}
 		if projectedDepth > 1 && scanRes.hasExactManifest {
-			insp := inspectConfinedManifestCached(currentCanonicalDir, inspectedManifestCache, hooks)
+			insp := inspectConfinedManifestCached(currentCanonicalDir, dirIdentityOf(currentDirInfo, currentCanonicalDir), inspectedManifestCache, hooks)
 			switch insp.state {
 			case manifestUnreadable:
 				return ErrSkillDirectoryUnreadable
@@ -3243,7 +3357,7 @@ func discoverCodexSkillCatalogFromConfig(
 				}
 			case manifestRegularValid, manifestUnprojectedRegular:
 				if !isAlreadyDiscoveredManifest(currentCanonicalDir, insp.info, currentDirInfo) {
-					if err := recordUnprojected(codexSkillRoot{source: rec.skill.Source}, currentCanonicalDir, currentDirectDir, directFromRoot, currentDirInfo, insp, ""); err != nil {
+					if err := recordUnprojected(codexSkillRoot{source: rec.skill.Source}, currentCanonicalDir, currentDirectDir, directFromRoot, currentDirInfo, insp, "", scanRes.manifestFileName()); err != nil {
 						return err
 					}
 				}
@@ -3417,12 +3531,12 @@ func discoverCodexSkillCatalogFromConfig(
 
 	reachableProjectedRoots := computeReachableDirRoots(projectedDirs, dirAliasEdges)
 	if nativeVisibilityErr == nil && hasReachableAliasCycle(projectedDirs, dirAliasEdges) {
-		nativeVisibilityErr = fmt.Errorf("%w: projected Skill subtree contains symlink directory cycle", ErrCodexNativeVisibilityUnsafe)
+		nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill subtree contains symlink directory cycle", ErrCodexNativeVisibilityUnsafe)
 	}
 	if nativeVisibilityErr == nil && len(unsafeSubtreeDirs) > 0 {
 		for _, unsafeDir := range unsafeSubtreeDirs {
 			if isReachableFromDirRoots(reachableProjectedRoots, unsafeDir) {
-				nativeVisibilityErr = fmt.Errorf("%w: projected Skill subtree contains unsafe symlink", ErrCodexNativeVisibilityUnsafe)
+				nativeVisibilityErr = wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill subtree contains unsafe symlink", ErrCodexNativeVisibilityUnsafe)
 				break
 			}
 		}
@@ -3492,7 +3606,7 @@ func discoverCodexSkillCatalogFromConfig(
 				return nil
 			}
 			if len(suppressedPaths) >= maxCodexProjectedSkillRules {
-				return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+				return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 			}
 			suppressedPathSet[p] = struct{}{}
 			suppressedPaths = append(suppressedPaths, p)
@@ -3504,7 +3618,7 @@ func discoverCodexSkillCatalogFromConfig(
 					continue
 				}
 				if rec.nativeEntryOverflow {
-					return codexSkillCatalog{}, fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+					return codexSkillCatalog{}, wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 				}
 				if err := addSuppressed(rec.skill.Path); err != nil {
 					return codexSkillCatalog{}, err
@@ -3521,7 +3635,7 @@ func discoverCodexSkillCatalogFromConfig(
 				continue
 			}
 			if unproj.nativeEntryOverflow {
-				return codexSkillCatalog{}, fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+				return codexSkillCatalog{}, wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 			}
 			if err := addSuppressed(unproj.canonicalPath); err != nil {
 				return codexSkillCatalog{}, err
@@ -3535,6 +3649,30 @@ func discoverCodexSkillCatalogFromConfig(
 		sort.Strings(suppressedPaths)
 	}
 
+	var suppressedIdentities []codexSuppressedIdentity
+	if forProjection {
+		for _, list := range [][]*codexDiscoveredSkill{disabledEntries, omittedRecs, suppressedDuplicateRecs} {
+			for _, rec := range list {
+				if rec.manifestInfo != nil && rec.dirInfo != nil {
+					suppressedIdentities = append(suppressedIdentities, codexSuppressedIdentity{
+						manifestInfo: rec.manifestInfo,
+						dirInfo:      rec.dirInfo,
+						graphDir:     rec.graphDir,
+					})
+				}
+			}
+		}
+		for _, unproj := range unprojectedSuppressed {
+			if unproj.manifestInfo != nil && unproj.dirInfo != nil {
+				suppressedIdentities = append(suppressedIdentities, codexSuppressedIdentity{
+					manifestInfo: unproj.manifestInfo,
+					dirInfo:      unproj.dirInfo,
+					graphDir:     unproj.graphDir,
+				})
+			}
+		}
+	}
+
 	return codexSkillCatalog{
 		ProjectedEnabled:      projectedEnabled,
 		ProjectedRecords:      orderedEnabled[:selectedCount],
@@ -3542,6 +3680,8 @@ func discoverCodexSkillCatalogFromConfig(
 		Omitted:               omitted,
 		SuppressedDuplicates:  suppressedDuplicates,
 		UnprojectedSuppressed: unprojectedSuppressed,
+		SuppressedIdentities:  suppressedIdentities,
+		ManifestCache:         inspectedManifestCache,
 		SuppressedPaths:       suppressedPaths,
 		AllowedCanonicalRoots: allowedCanonicalRoots,
 		UserRules:             rules,
@@ -3577,67 +3717,88 @@ func isPermissionError(err error) bool {
 	return err != nil && (errors.Is(err, os.ErrPermission) || os.IsPermission(err))
 }
 
-// stripPathError recursively removes host filesystem paths from *os.LinkError
-// and *os.PathError across arbitrarily nested single-unwrap and multi-unwrap
-// (errors.Join) error trees while preserving every branch for errors.Is.
-func stripPathError(err error) error {
-	sanitized, _ := stripPathErrorWalk(err)
-	return sanitized
+// trustedSkillError explicitly marks a path-free, symbolic-label error message
+// constructed by this package so stripPathError preserves it while dropping
+// every untrusted wrapper string (including inside mixed errors.Join trees, P2-5).
+type trustedSkillError struct {
+	msg string
+	err error
 }
 
-func stripPathErrorWalk(err error) (error, bool) {
+func (e *trustedSkillError) Error() string { return e.msg }
+func (e *trustedSkillError) Unwrap() error { return e.err }
+
+func wrapTrustedSkillErr(err error, format string, args ...any) error {
+	return &trustedSkillError{
+		msg: fmt.Sprintf(format, args...),
+		err: err,
+	}
+}
+
+// stripPathError recursively removes host filesystem paths from *os.LinkError,
+// *os.PathError, and any untrusted single-unwrap wrapper across arbitrarily
+// nested single-unwrap and multi-unwrap (errors.Join) error trees while
+// preserving every leaf branch for errors.Is (P2-5).
+func stripPathError(err error) error {
+	return stripPathErrorWalk(err)
+}
+
+func stripPathErrorWalk(err error) error {
 	if err == nil {
-		return nil, false
+		return nil
+	}
+	if trusted, ok := err.(*trustedSkillError); ok { //nolint:errorlint // intentionally inspect direct concrete trusted wrapper before Unwrap
+		inner := stripPathErrorWalk(trusted.err)
+		if inner == nil {
+			return errors.New(trusted.msg)
+		}
+		return &trustedSkillError{msg: trusted.msg, err: inner}
 	}
 	if linkErr, ok := err.(*os.LinkError); ok { //nolint:errorlint // intentionally inspect direct concrete wrapper before recursing through Unwrap
-		inner, _ := stripPathErrorWalk(linkErr.Err)
+		inner := stripPathErrorWalk(linkErr.Err)
 		if inner == nil {
-			return errors.New(linkErr.Op), true
+			return errors.New(linkErr.Op)
 		}
-		return fmt.Errorf("%s: %w", linkErr.Op, inner), true
+		return &trustedSkillError{msg: fmt.Sprintf("%s: %v", linkErr.Op, inner), err: inner}
 	}
 	if pathErr, ok := err.(*os.PathError); ok { //nolint:errorlint // intentionally inspect direct concrete wrapper before recursing through Unwrap
-		inner, _ := stripPathErrorWalk(pathErr.Err)
+		inner := stripPathErrorWalk(pathErr.Err)
 		if inner == nil {
-			return errors.New(pathErr.Op), true
+			return errors.New(pathErr.Op)
 		}
-		return fmt.Errorf("%s: %w", pathErr.Op, inner), true
+		return &trustedSkillError{msg: fmt.Sprintf("%s: %v", pathErr.Op, inner), err: inner}
+	}
+	if sysErr, ok := err.(*os.SyscallError); ok { //nolint:errorlint // intentionally inspect direct concrete wrapper before recursing through Unwrap
+		inner := stripPathErrorWalk(sysErr.Err)
+		if inner == nil {
+			return errors.New(sysErr.Syscall)
+		}
+		return &trustedSkillError{msg: fmt.Sprintf("%s: %v", sysErr.Syscall, inner), err: inner}
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		parts := multi.Unwrap()
 		sanitized := make([]error, 0, len(parts))
-		changed := false
 		for _, part := range parts {
 			if part == nil {
 				continue
 			}
-			sp, partChanged := stripPathErrorWalk(part)
-			if partChanged {
-				changed = true
-			}
-			sanitized = append(sanitized, sp)
+			sanitized = append(sanitized, stripPathErrorWalk(part))
 		}
-		if !changed {
-			return err, false
-		}
-		return errors.Join(sanitized...), true
+		return errors.Join(sanitized...)
 	}
 	if single, ok := err.(interface{ Unwrap() error }); ok {
 		inner := single.Unwrap()
 		if inner == nil {
-			return err, false
-		}
-		sanitizedInner, changed := stripPathErrorWalk(inner)
-		if !changed {
-			return err, false
+			return err
 		}
 		// Never copy untrusted outer wrapper prefix text (e.g.
-		// fmt.Errorf("scan %s: %w", secretPath, pathErr)) which could embed
-		// host paths (P2-3); returning sanitizedInner preserves the entire
-		// errors.Is chain safely.
-		return sanitizedInner, true
+		// fmt.Errorf("scan %s: %w", secretPath, os.ErrPermission)) whether
+		// standalone or inside a mixed errors.Join (P2-5); drop the untrusted
+		// wrapper string and recurse into the underlying error so errors.Is
+		// chains remain intact with zero host path leakage.
+		return stripPathErrorWalk(inner)
 	}
-	return err, false
+	return err
 }
 
 // computeReachableDirRoots expands startDirs across normal directory containment
@@ -3769,7 +3930,7 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 	// Reject oversized [[skills.config]] tables immediately before running
 	// symlink resolution, Stat, or O(N*M) rule matching (P2-3).
 	if len(entries) > maxCodexProjectedSkillRules {
-		return nil, fmt.Errorf("%w: Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+		return nil, wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 	}
 	homeDir := userHome
 	if homeDir == "" && sharedHome != "" {
@@ -3875,7 +4036,7 @@ func resolveCodexSkillEnabled(rules []compiledCodexSkillRule, canonicalManifest,
 }
 
 func readBoundedRegularFile(path string, maxBytes int64, limitErr error) ([]byte, error) {
-	file, err := os.OpenFile(path, antigravitySeedReadFlags, 0)
+	file, err := openFileReadNonBlocking(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -3930,11 +4091,101 @@ func stripCodexURLTabNewline(s string) string {
 	return b.String()
 }
 
+// rustLossyUTF8 implements Rust's String::from_utf8_lossy / WHATWG UTF-8
+// maximal-subpart-of-an-ill-formed-subsequence replacement rule (Unicode
+// Standard Table 3-7). Unlike Go's strings.ToValidUTF8 (which collapses runs
+// of invalid bytes into one U+FFFD), 200 consecutive 0xFF bytes produce 200
+// U+FFFD code points (1,800 percent-encoded URI bytes, P1-5).
+func rustLossyUTF8(raw string) string {
+	if utf8.ValidString(raw) {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		c0 := raw[i]
+		if c0 < 0x80 {
+			b.WriteByte(c0)
+			i++
+			continue
+		}
+		// 2-byte sequence: C2..DF, 80..BF
+		if c0 >= 0xC2 && c0 <= 0xDF {
+			if i+1 < len(raw) && raw[i+1] >= 0x80 && raw[i+1] <= 0xBF {
+				b.WriteString(raw[i : i+2])
+				i += 2
+				continue
+			}
+			b.WriteString("\ufffd")
+			i++
+			continue
+		}
+		// 3-byte sequence: E0 A0..BF 80..BF | E1..EC/EE..EF 80..BF 80..BF | ED 80..9F 80..BF
+		if c0 >= 0xE0 && c0 <= 0xEF {
+			lo1, hi1 := byte(0x80), byte(0xBF)
+			switch c0 {
+			case 0xE0:
+				lo1 = 0xA0
+			case 0xED:
+				hi1 = 0x9F
+			}
+			if i+1 < len(raw) && raw[i+1] >= lo1 && raw[i+1] <= hi1 {
+				if i+2 < len(raw) && raw[i+2] >= 0x80 && raw[i+2] <= 0xBF {
+					b.WriteString(raw[i : i+3])
+					i += 3
+					continue
+				}
+				// Maximal valid prefix of length 2 -> single U+FFFD.
+				b.WriteString("\ufffd")
+				i += 2
+				continue
+			}
+			b.WriteString("\ufffd")
+			i++
+			continue
+		}
+		// 4-byte sequence: F0 90..BF | F1..F3 80..BF | F4 80..8F, followed by two 80..BF
+		if c0 >= 0xF0 && c0 <= 0xF4 {
+			lo1, hi1 := byte(0x80), byte(0xBF)
+			switch c0 {
+			case 0xF0:
+				lo1 = 0x90
+			case 0xF4:
+				hi1 = 0x8F
+			}
+			if i+1 < len(raw) && raw[i+1] >= lo1 && raw[i+1] <= hi1 {
+				if i+2 < len(raw) && raw[i+2] >= 0x80 && raw[i+2] <= 0xBF {
+					if i+3 < len(raw) && raw[i+3] >= 0x80 && raw[i+3] <= 0xBF {
+						b.WriteString(raw[i : i+4])
+						i += 4
+						continue
+					}
+					// Maximal valid prefix of length 3 -> single U+FFFD.
+					b.WriteString("\ufffd")
+					i += 3
+					continue
+				}
+				// Maximal valid prefix of length 2 -> single U+FFFD.
+				b.WriteString("\ufffd")
+				i += 2
+				continue
+			}
+			b.WriteString("\ufffd")
+			i++
+			continue
+		}
+		// Invalid lead byte (80..C1, F5..FF): maximal subpart length is 1.
+		b.WriteString("\ufffd")
+		i++
+	}
+	return b.String()
+}
+
 // codexTransformURLJoinName mirrors Rust local_file_system.rs's UTF-8 lossy
 // conversion (OsStr::to_string_lossy) followed by WHATWG Url::join stripping
 // ASCII tab/LF/CR (0x09, 0x0A, 0x0D).
 func codexTransformURLJoinName(rawName string) string {
-	return stripCodexURLTabNewline(strings.ToValidUTF8(rawName, "\ufffd"))
+	return stripCodexURLTabNewline(rustLossyUTF8(rawName))
 }
 
 // codexPathURISegmentEncodedLen returns the exact byte length of a single path
@@ -3970,30 +4221,32 @@ const (
 )
 
 // codexBFSClassifyRawEntry executes the single unified Rust
-// codex-rs/exec-server/src/local_file_system.rs pipeline for one sorted
-// directory entry:
-//  1. Pre-filter dangling symlinks (Lstat is symlink && Stat is ENOENT -> skip).
-//  2. Apply Rust OsStr::to_string_lossy + WHATWG Url::join control stripping.
-//  3. Classify and Stat at the transformed joinedPath (never the pre-join raw
-//     path) so "\tzz" pointing onto sibling dir "zz" classifies as a directory
-//     and non-UTF-8 Linux names incur ENOENT error-message bytes (P1-3).
-func codexBFSClassifyRawEntry(dir, rawName string, entryType os.FileMode) (kind codexBFSEntryKind, joinedName, joinedPath string, encodedJoinedLen, errBytes int, joinedStat os.FileInfo) {
-	// Step 1: Pre-filter dangling symlinks on the raw entry.
+// codex-rs/exec-server/src/local_file_system.rs pipeline for one directory entry:
+//  1. Pre-filter entries whose raw Stat returns any metadata error (matching
+//     Rust entry.metadata() skip, P2-1: dangling symlinks and ENOTDIR symlinks
+//     do not consume the 20,000 CLI quota; security auditing enforces safety
+//     independently).
+//  2. Apply exact Rust String::from_utf8_lossy (P1-5) and return lossyName so
+//     hidden-dot checks run BEFORE Url::join control stripping (P1-4).
+//  3. Apply WHATWG Url::join control stripping and classify/Stat at joinedPath.
+func codexBFSClassifyRawEntry(dir, rawName string, entryType os.FileMode) (kind codexBFSEntryKind, lossyName, joinedName, joinedPath string, encodedJoinedLen, errBytes int, joinedStat os.FileInfo) {
+	// Step 1: Pre-filter symlink/junction metadata errors on the raw entry (P2-1).
 	rawPath := filepath.Join(dir, rawName)
-	rawIsSymlink := entryType&os.ModeSymlink != 0
+	rawIsSymlink := entryType&(os.ModeSymlink|os.ModeIrregular) != 0
 	if entryType == 0 {
 		if li, lerr := os.Lstat(rawPath); lerr == nil {
-			rawIsSymlink = li.Mode()&os.ModeSymlink != 0
+			rawIsSymlink = isLinkFileInfo(li)
 		}
 	}
 	if rawIsSymlink {
-		if _, stErr := os.Stat(rawPath); errors.Is(stErr, os.ErrNotExist) {
-			return codexBFSSkip, "", "", 0, 0, nil
+		if _, stErr := os.Stat(rawPath); stErr != nil {
+			return codexBFSSkip, "", "", "", 0, 0, nil
 		}
 	}
 
-	// Step 2: Lossy UTF-8 + Url::join tab/LF/CR transform.
-	joinedName = codexTransformURLJoinName(rawName)
+	// Step 2: Exact Rust lossy UTF-8 + Url::join tab/LF/CR transform.
+	lossyName = rustLossyUTF8(rawName)
+	joinedName = stripCodexURLTabNewline(lossyName)
 	joinedPath = filepath.Join(dir, joinedName)
 	encodedJoinedLen = codexPathURISegmentEncodedLen(joinedName)
 
@@ -4001,11 +4254,11 @@ func codexBFSClassifyRawEntry(dir, rawName string, entryType os.FileMode) (kind 
 	if joinedName == rawName && !rawIsSymlink {
 		switch {
 		case entryType.IsRegular():
-			return codexBFSRegular, joinedName, joinedPath, encodedJoinedLen, 0, nil
+			return codexBFSRegular, lossyName, joinedName, joinedPath, encodedJoinedLen, 0, nil
 		case entryType.IsDir():
-			return codexBFSDir, joinedName, joinedPath, encodedJoinedLen, 0, nil
+			return codexBFSDir, lossyName, joinedName, joinedPath, encodedJoinedLen, 0, nil
 		case entryType&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0:
-			return codexBFSEntryOnly, joinedName, joinedPath, 0, 0, nil
+			return codexBFSEntryOnly, lossyName, joinedName, joinedPath, 0, 0, nil
 		}
 	}
 
@@ -4013,18 +4266,18 @@ func codexBFSClassifyRawEntry(dir, rawName string, entryType os.FileMode) (kind 
 	st, statErr := os.Stat(joinedPath)
 	if statErr != nil {
 		if joinedName == rawName && errors.Is(statErr, os.ErrNotExist) {
-			return codexBFSSkip, "", "", 0, 0, nil
+			return codexBFSSkip, "", "", "", 0, 0, nil
 		}
-		return codexBFSError, joinedName, joinedPath, encodedJoinedLen, codexCLIStatErrBytes(statErr), nil
+		return codexBFSError, lossyName, joinedName, joinedPath, encodedJoinedLen, codexCLIStatErrBytes(statErr), nil
 	}
 	if st.IsDir() {
-		return codexBFSDir, joinedName, joinedPath, encodedJoinedLen, 0, st
+		return codexBFSDir, lossyName, joinedName, joinedPath, encodedJoinedLen, 0, st
 	}
 	linfo, lerr := os.Lstat(joinedPath)
 	if lerr == nil && linfo.Mode().IsRegular() {
-		return codexBFSRegular, joinedName, joinedPath, encodedJoinedLen, 0, st
+		return codexBFSRegular, lossyName, joinedName, joinedPath, encodedJoinedLen, 0, st
 	}
-	return codexBFSEntryOnly, joinedName, joinedPath, 0, 0, st
+	return codexBFSEntryOnly, lossyName, joinedName, joinedPath, 0, 0, st
 }
 
 // codexPathURIDirPrefixLen returns the exact byte length of the percent-encoded
@@ -4100,6 +4353,13 @@ func readBoundedSkillDirEntries(f *os.File, perDirLimit, remainingTotal int, col
 			entryType := entry.Type()
 			if name == "SKILL.md" {
 				res.hasExactManifest = true
+				res.hasLiteralManifest = true
+			} else if codexTransformURLJoinName(name) == "SKILL.md" {
+				res.hasExactManifest = true
+				res.hasControlShadowManifest = true
+			}
+			if name != "SKILL.md" && strings.EqualFold(name, "SKILL.md") && res.foldedManifestName == "" {
+				res.foldedManifestName = name
 			}
 			if strings.HasPrefix(name, ".") {
 				continue
@@ -4161,19 +4421,19 @@ func normalizeSkillScanScopeLabel(rootLabel string) string {
 }
 
 func formatSkillScanEntriesLimitErr(limit int, rootLabel string) error {
-	return fmt.Errorf("%w (%d entries in %s)", ErrSkillScanLimitExceeded, limit, normalizeSkillScanScopeLabel(rootLabel))
+	return wrapTrustedSkillErr(ErrSkillScanLimitExceeded, "%v (%d entries in %s)", ErrSkillScanLimitExceeded, limit, normalizeSkillScanScopeLabel(rootLabel))
 }
 
 func formatSkillScanTotalEntriesLimitErr(rootLabel string) error {
-	return fmt.Errorf("%w (%d total entries in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillTotalScanEntries, normalizeSkillScanScopeLabel(rootLabel))
+	return wrapTrustedSkillErr(ErrSkillScanLimitExceeded, "%v (%d total entries in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillTotalScanEntries, normalizeSkillScanScopeLabel(rootLabel))
 }
 
 func formatSkillScanDirLimitErr(rootLabel string) error {
-	return fmt.Errorf("%w (%d directories in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillScanDirs, normalizeSkillScanScopeLabel(rootLabel))
+	return wrapTrustedSkillErr(ErrSkillScanLimitExceeded, "%v (%d directories in %s)", ErrSkillScanLimitExceeded, MaxCodexSkillScanDirs, normalizeSkillScanScopeLabel(rootLabel))
 }
 
 func formatSkillScanProjectedReachabilityErr(detail string) error {
-	return fmt.Errorf("%w (%s in projected Codex skills)", ErrSkillScanLimitExceeded, detail)
+	return wrapTrustedSkillErr(ErrSkillScanLimitExceeded, "%v (%s in projected Codex skills)", ErrSkillScanLimitExceeded, detail)
 }
 
 // readBoundedDirEntries reads at most maxEntries directory entries from dir in
@@ -4212,40 +4472,9 @@ func readBoundedDirEntries(dir string, maxEntries int) ([]os.DirEntry, bool, err
 		return nil, true, nil
 	}
 	slices.SortFunc(entries, func(a, b os.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
+		return strings.Compare(rustLossyUTF8(a.Name()), rustLossyUTF8(b.Name()))
 	})
 	return entries, false, nil
-}
-
-// forEachRootDirEntryBatched streams entries of dirRoot in bounded batches so
-// cleanup and reconciliation never read an unbounded directory into memory at
-// once (P2-4).
-func forEachRootDirEntryBatched(dirRoot *os.Root, batchSize int, visit func(os.DirEntry) error) error {
-	f, err := dirRoot.Open(".")
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if batchSize <= 0 {
-		batchSize = skillDirReadBatchSize
-	}
-	for {
-		chunk, readErr := f.ReadDir(batchSize)
-		for _, entry := range chunk {
-			if err := visit(entry); err != nil {
-				return err
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
-		if readErr != nil {
-			return readErr
-		}
-		if len(chunk) == 0 {
-			return nil
-		}
-	}
 }
 
 func safeSkillComponent(value string) bool {
@@ -4289,28 +4518,37 @@ func isManagedCodexSkillLinkName(name string) bool {
 }
 
 // cleanupProjectedCodexSkills removes all daemon-owned `linger-local-<24hex>`
-// symbolic links inside the pinned skillsRoot handle in bounded batches while
-// preserving Codex-owned entries (such as .system) and any unknown non-symlink
-// files or directories. Removal continues past individual failures and returns
-// all errors via errors.Join.
-func cleanupProjectedCodexSkills(skillsRoot *os.Root, logger *slog.Logger) error {
-	if skillsRoot == nil {
+// links inside the pinned skillsDir handle in bounded batches while preserving
+// Codex-owned entries (such as .system) and any unknown non-link files or
+// directories. Uses Lstat to strictly distinguish missing (ENOENT), genuine
+// non-link entries, and read/remove I/O errors so non-missing errors are always
+// aggregated and returned (P2-6).
+func cleanupProjectedCodexSkills(skillsDir *pinnedDir, logger *slog.Logger) error {
+	if skillsDir == nil {
 		return nil
 	}
 	var errs []error
-	readErr := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+	readErr := skillsDir.forEachEntryBatched(skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
 		if !isManagedCodexSkillLinkName(name) {
 			return nil
 		}
-		if _, linkErr := skillsRoot.Readlink(name); linkErr != nil {
+		info, lstatErr := skillsDir.lstatChild(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+		if lstatErr != nil {
+			errs = append(errs, wrapTrustedSkillErr(lstatErr, "inspect stale inherited Skill link %s: %v", name, stripPathError(lstatErr)))
+			return nil
+		}
+		if !isLinkFileInfo(info) {
 			if logger != nil {
 				logger.Warn("Preserving non-symlink entry in Codex skills directory", "entry", name)
 			}
 			return nil
 		}
-		if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("remove stale inherited Skill link %s: %w", name, stripPathError(err)))
+		if err := skillsDir.removeChild(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, wrapTrustedSkillErr(err, "remove stale inherited Skill link %s: %v", name, stripPathError(err)))
 		}
 		return nil
 	})
@@ -4321,10 +4559,11 @@ func cleanupProjectedCodexSkills(skillsRoot *os.Root, logger *slog.Logger) error
 }
 
 // rollbackCreatedCodexSkillLinks removes only the managed links created during
-// the current PrepareCodexHome attempt using the same pinned skillsRoot handle
-// so a concurrent directory rename cannot orphan links in the moved directory.
-func rollbackCreatedCodexSkillLinks(skillsRoot *os.Root, createdLinks []string) error {
-	if skillsRoot == nil || len(createdLinks) == 0 {
+// the current PrepareCodexHome attempt using the same pinned skillsDir handle
+// so a concurrent directory rename cannot orphan links in the moved directory,
+// while propagating Lstat/Remove I/O errors (P2-6).
+func rollbackCreatedCodexSkillLinks(skillsDir *pinnedDir, createdLinks []string) error {
+	if skillsDir == nil || len(createdLinks) == 0 {
 		return nil
 	}
 	var errs []error
@@ -4332,11 +4571,19 @@ func rollbackCreatedCodexSkillLinks(skillsRoot *os.Root, createdLinks []string) 
 		if !isManagedCodexSkillLinkName(name) {
 			continue
 		}
-		if _, linkErr := skillsRoot.Readlink(name); linkErr != nil {
+		info, lstatErr := skillsDir.lstatChild(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
 			continue
 		}
-		if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("rollback Skill link %s: %w", name, stripPathError(err)))
+		if lstatErr != nil {
+			errs = append(errs, wrapTrustedSkillErr(lstatErr, "inspect Skill link %s for rollback: %v", name, stripPathError(lstatErr)))
+			continue
+		}
+		if !isLinkFileInfo(info) {
+			continue
+		}
+		if err := skillsDir.removeChild(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, wrapTrustedSkillErr(err, "rollback Skill link %s: %v", name, stripPathError(err)))
 		}
 	}
 	return errors.Join(errs...)
@@ -4357,7 +4604,7 @@ func buildCodexSkillRules(catalog codexSkillCatalog, target string, linkNameByCa
 	var out []projectedSkillRuleEntry
 	appendRule := func(entry projectedSkillRuleEntry) error {
 		if len(out) >= maxCodexProjectedSkillRules {
-			return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+			return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 		}
 		out = append(out, entry)
 		return nil
@@ -4489,54 +4736,160 @@ func formatCodexRulesDigest(entries []projectedSkillRuleEntry) string {
 }
 
 // verifyPinnedSkillsDirUnchanged confirms that skillsDirPath on disk still
-// refers to the exact non-symlink directory pinned by pinnedInfo (P1-7) and
-// returns its verified canonical final path.
-func verifyPinnedSkillsDirUnchanged(skillsDirPath string, pinnedInfo os.FileInfo, hooks *codexSkillTestHooks) (string, error) {
-	if pinnedInfo == nil {
+// refers to the exact non-symlink directory pinned by pinnedID (P1-7, P1-9)
+// and returns its verified canonical final path.
+func verifyPinnedSkillsDirUnchanged(skillsDirPath string, pinnedID dirIdentity, hooks *codexSkillTestHooks) (string, error) {
+	if !pinnedID.valid() {
 		return "", ErrSkillDirectoryUnreadable
-	}
-	resolveRealDir := resolveRealDirPath
-	if hooks != nil && hooks.resolveRealDirPath != nil {
-		resolveRealDir = hooks.resolveRealDirPath
 	}
 	linfo, lerr := os.Lstat(skillsDirPath)
 	if lerr != nil {
-		return "", fmt.Errorf("%w: Codex skills directory could not be verified", ErrCodexNativeVisibilityUnsafe)
+		return "", wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex skills directory could not be verified", ErrCodexNativeVisibilityUnsafe)
 	}
-	if !linfo.IsDir() || isLinkFileInfo(linfo) || !os.SameFile(pinnedInfo, linfo) {
-		return "", fmt.Errorf("%w: Codex skills directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
+	if !linfo.IsDir() || isLinkFileInfo(linfo) || !pinnedID.matches(dirIdentityOf(linfo, skillsDirPath)) {
+		return "", wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex skills directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
 	}
-	resolved, rErr := resolveRealDir(skillsDirPath)
+	var (
+		resolved string
+		resID    dirIdentity
+		rErr     error
+	)
+	if hooks != nil && hooks.resolveRealDirPath != nil {
+		resolved, rErr = hooks.resolveRealDirPath(skillsDirPath)
+		if rErr != nil || resolved == "" {
+			return "", ErrSkillDirectoryUnreadable
+		}
+		resolved = filepath.Clean(resolved)
+		_, resID, rErr = resolveRealDirPathWithIdentity(resolved)
+	} else {
+		resolved, resID, rErr = resolveRealDirPathWithIdentity(skillsDirPath)
+	}
 	if rErr != nil || resolved == "" {
 		return "", ErrSkillDirectoryUnreadable
 	}
-	resolved = filepath.Clean(resolved)
-	st, stErr := os.Stat(resolved)
-	if stErr != nil || !st.IsDir() || !os.SameFile(pinnedInfo, st) {
-		return "", fmt.Errorf("%w: Codex skills directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
+	if !pinnedID.matches(resID) {
+		return "", wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex skills directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
 	}
-	return resolved, nil
+	return filepath.Clean(resolved), nil
 }
 
-// auditPreservedSkillsRootEntries audits every preserved non-managed entry in
-// CODEX_HOME/skills up to Codex CLI's 6-level scan horizon using strict
-// breadth-first search (depth 1..6, P1-5) without deleting user files. Because
-// BFS visits every directory at its shallowest depth first, a deep alias
-// (e.g. a/b/c/d/e/link -> zz at depth 6) can never shadow a top-level zz visit
-// at depth 1. Directories named "SKILL.md" are audited as directories rather
-// than skipped as invalid manifests. Escaping symlinks, cycles, and unreadable
-// or unconfirmed ENOENT link targets fail closed (P1-6); unmanaged SKILL.md
-// files not matching an already-selected enabled managed Skill are returned
-// for exact-path suppression and SkillDigest coverage.
-func auditPreservedSkillsRootEntries(
+// verifyFinalProjectionBeforePublish re-validates the pinned skills directory,
+// its exact entry snapshot, managed link targets, plugins/cache target, and
+// every selected projected SKILL.md's SHA-256 content digest right before
+// publishing config.toml (P1-3, P2-3).
+func verifyFinalProjectionBeforePublish(
+	skillsDir, pluginsDir *pinnedDir,
+	skillsDirPath, expectedPluginsCacheTarget string,
+	syncResult codexSkillSyncResult,
+	hooks *codexSkillTestHooks,
+) error {
+	resolvedSkillsDir, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, syncResult.PinnedSkillsID, hooks)
+	if verifyErr != nil {
+		return verifyErr
+	}
+	if pluginsDir != nil {
+		cacheInfo, cacheErr := pluginsDir.lstatChild("cache")
+		if expectedPluginsCacheTarget == "" {
+			if cacheErr == nil {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex plugins cache changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			}
+			if !errors.Is(cacheErr, os.ErrNotExist) {
+				return ErrSkillDirectoryUnreadable
+			}
+		} else {
+			if cacheErr != nil || !isLinkFileInfo(cacheInfo) {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex plugins cache changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			}
+			if linked, readErr := pluginsDir.readlinkChild("cache"); readErr == nil && filepath.Clean(linked) != filepath.Clean(expectedPluginsCacheTarget) {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex plugins cache changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			}
+			cachePath := filepath.Join(pluginsDir.Path(), "cache")
+			expectedStat, stErr := os.Stat(expectedPluginsCacheTarget)
+			if stErr != nil {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex plugins cache changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			}
+			if expectedStat.IsDir() {
+				resolvedCache, cacheID, resErr := resolveRealDirPathWithIdentity(cachePath)
+				expectedResolved, expectedID, expErr := resolveRealDirPathWithIdentity(expectedPluginsCacheTarget)
+				if resErr != nil || expErr != nil || filepath.Clean(resolvedCache) != filepath.Clean(expectedResolved) || !cacheID.matches(expectedID) {
+					return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex plugins cache changed during preparation", ErrCodexNativeVisibilityUnsafe)
+				}
+			}
+		}
+	}
+
+	var currentNames []string
+	if err := skillsDir.forEachEntryBatched(skillDirReadBatchSize, func(entry os.DirEntry) error {
+		if len(currentNames) >= MaxCodexSkillTotalScanEntries {
+			return formatSkillScanTotalEntriesLimitErr("projected Codex skills")
+		}
+		currentNames = append(currentNames, entry.Name())
+		return nil
+	}); err != nil {
+		return stripPathError(err)
+	}
+	slices.Sort(currentNames)
+	if !slices.Equal(currentNames, syncResult.AuditedSnapshot.allNames) {
+		return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: Codex skills directory entries changed during preparation", ErrCodexNativeVisibilityUnsafe)
+	}
+	for linkName, expectedTarget := range syncResult.AuditedSnapshot.managedLinks {
+		info, lstatErr := skillsDir.lstatChild(linkName)
+		if lstatErr != nil || !isLinkFileInfo(info) {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+		if linked, readErr := skillsDir.readlinkChild(linkName); readErr == nil && filepath.Clean(linked) != filepath.Clean(expectedTarget) {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+		resolvedSlot, _, resErr := resolveRealDirPathWithIdentity(filepath.Join(resolvedSkillsDir, linkName))
+		if resErr != nil || filepath.Clean(resolvedSlot) != filepath.Clean(expectedTarget) {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+	}
+
+	// Re-read every selected projected SKILL.md through its pinned directory
+	// identity and verify its full SHA-256 matches SkillDigest (P2-3), defeating
+	// equal-length/equal-mtime tampering between discovery and publish.
+	for _, item := range syncResult.AuditedSnapshot.selectedItems {
+		pdir, openErr := openPinnedDir(item.graphDir, item.dirID)
+		if openErr != nil {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill source directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+		raw, regularAndBounded, readErr := pdir.ReadChildRegularNoFollow("SKILL.md", 64*1024)
+		_ = pdir.Close()
+		if readErr != nil || !regularAndBounded {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill manifest changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+		sum := sha256.Sum256(raw)
+		if hex.EncodeToString(sum[:]) != item.contentSHA {
+			return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill manifest content changed during preparation", ErrCodexNativeVisibilityUnsafe)
+		}
+	}
+	return nil
+}
+
+// auditFinalProjectedSkillsGraph audits the COMPLETE materialized link graph
+// under resolvedSkillsDir (BOTH managed linger-local-<24hex> slots AND all
+// preserved non-managed entries, AFTER plugins/cache and managed links are on
+// disk) up to Codex CLI's 6-level scan horizon using strict monotonic BFS
+// (P1-1, P1-2, P1-3, P1-4, P1-5, P1-6). All directed directory edges are
+// recorded so same-level mutual symlink cycles (A/toB -> B and B/toA -> A) are
+// detected in addition to ancestor cycles (P2-4).
+func auditFinalProjectedSkillsGraph(
 	resolvedSkillsDir string,
+	skillsRootID dirIdentity,
 	allowedCanonicalRoots []string,
+	expected map[string]string,
 	expectedRecordByLink map[string]*codexDiscoveredSkill,
-	preservedNonManaged []preservedSkillsRootEntry,
+	alreadySuppressed []codexSuppressedIdentity,
+	manifestCache map[fileIdentityKey][]confinedManifestInspection,
+	finalEntries []preservedSkillsRootEntry,
 	hooks *codexSkillTestHooks,
 ) (extraSuppressedPaths []string, extraUnprojected []codexUnprojectedManifest, err error) {
-	if len(preservedNonManaged) == 0 {
+	if len(finalEntries) == 0 {
 		return nil, nil, nil
+	}
+	if manifestCache == nil {
+		manifestCache = make(map[fileIdentityKey][]confinedManifestInspection)
 	}
 	resolveEntryLink := resolveDirEntryLinkTarget
 	if hooks != nil && hooks.resolveDirEntryLinkTarget != nil {
@@ -4565,7 +4918,14 @@ func auditPreservedSkillsRootEntries(
 			projectedWinnerByKey[k] = append(projectedWinnerByKey[k], rec)
 		}
 	}
-	matchesProjectedWinner := func(manifestInfo, dirInfo os.FileInfo, dirPath string) bool {
+	alreadySuppressedByKey := make(map[fileIdentityKey][]codexSuppressedIdentity, len(alreadySuppressed))
+	for _, sup := range alreadySuppressed {
+		if sup.dirInfo != nil && sup.manifestInfo != nil {
+			k := fileIdentityKeyOf(sup.dirInfo, sup.graphDir)
+			alreadySuppressedByKey[k] = append(alreadySuppressedByKey[k], sup)
+		}
+	}
+	matchesKnownCatalogManifest := func(manifestInfo, dirInfo os.FileInfo, dirPath string) bool {
 		if manifestInfo == nil || dirInfo == nil {
 			return false
 		}
@@ -4573,6 +4933,11 @@ func auditPreservedSkillsRootEntries(
 		for _, w := range projectedWinnerByKey[k] {
 			if w.manifestInfo != nil && w.dirInfo != nil &&
 				os.SameFile(w.manifestInfo, manifestInfo) && os.SameFile(w.dirInfo, dirInfo) {
+				return true
+			}
+		}
+		for _, s := range alreadySuppressedByKey[k] {
+			if os.SameFile(s.manifestInfo, manifestInfo) && os.SameFile(s.dirInfo, dirInfo) {
 				return true
 			}
 		}
@@ -4588,21 +4953,29 @@ func auditPreservedSkillsRootEntries(
 			return nil
 		}
 		if len(extraSuppressedPaths) >= maxCodexProjectedSkillRules {
-			return fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+			return wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 		}
 		suppressedSet[p] = struct{}{}
 		extraSuppressedPaths = append(extraSuppressedPaths, p)
 		return nil
 	}
 	unprojectedByKey := make(map[string]bool)
-	recordPreservedManifest := func(canonicalDir, entryDir string, dirInfo os.FileInfo, insp confinedManifestInspection) error {
-		if matchesProjectedWinner(insp.info, dirInfo, canonicalDir) {
+	recordPreservedManifest := func(canonicalDir, entryDir string, dirInfo os.FileInfo, insp confinedManifestInspection, manifestBase string) error {
+		if manifestBase == "" {
+			manifestBase = "SKILL.md"
+		}
+		if matchesKnownCatalogManifest(insp.info, dirInfo, canonicalDir) {
 			return nil
 		}
-		canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
-		entryManifest := filepath.Join(entryDir, "SKILL.md")
+		canonicalManifest := filepath.Join(canonicalDir, manifestBase)
+		entryManifest := filepath.Join(entryDir, manifestBase)
 		if err := addSuppressed(canonicalManifest); err != nil {
 			return err
+		}
+		if manifestBase != "SKILL.md" {
+			if err := addSuppressed(filepath.Join(canonicalDir, "SKILL.md")); err != nil {
+				return err
+			}
 		}
 		if entryManifest != canonicalManifest {
 			if err := addSuppressed(entryManifest); err != nil {
@@ -4627,48 +5000,50 @@ func auditPreservedSkillsRootEntries(
 		return nil
 	}
 
-	resolvePreservedTarget := func(entryPath string, entryInfo os.FileInfo) (canonicalDir string, dirInfo os.FileInfo, ok bool, err error) {
+	resolvePreservedTarget := func(entryPath string, entryInfo os.FileInfo) (canonicalDir string, dirInfo os.FileInfo, dirID dirIdentity, ok bool, err error) {
 		resolved, resolveErr := resolveEntryLink(entryPath, entryInfo)
 		if resolveErr != nil {
 			if isPermissionError(resolveErr) {
-				return "", nil, false, ErrSkillDirectoryUnreadable
+				return "", nil, dirIdentity{}, false, ErrSkillDirectoryUnreadable
 			}
 			// Only treat ENOENT from final-path resolution as genuinely absent
 			// when Stat also confirms os.ErrNotExist (P1-6).
 			if errors.Is(resolveErr, os.ErrNotExist) {
 				_, stErr := os.Stat(entryPath)
 				if errors.Is(stErr, os.ErrNotExist) {
-					return "", nil, false, nil
+					return "", nil, dirIdentity{}, false, nil
 				}
 				if isPermissionError(stErr) {
-					return "", nil, false, ErrSkillDirectoryUnreadable
+					return "", nil, dirIdentity{}, false, ErrSkillDirectoryUnreadable
 				}
-				return "", nil, false, fmt.Errorf("%w: unresolvable preserved link in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+				return "", nil, dirIdentity{}, false, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable link in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 			}
-			return "", nil, false, fmt.Errorf("%w: unresolvable preserved link in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+			return "", nil, dirIdentity{}, false, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unresolvable link in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 		}
 		resolved = filepath.Clean(resolved)
 		st, statErr := os.Stat(resolved)
 		if errors.Is(statErr, os.ErrNotExist) {
-			return "", nil, false, nil
+			return "", nil, dirIdentity{}, false, nil
 		}
 		if statErr != nil {
-			return "", nil, false, ErrSkillDirectoryUnreadable
+			return "", nil, dirIdentity{}, false, ErrSkillDirectoryUnreadable
 		}
 		if !st.IsDir() {
-			return "", nil, false, nil
+			return "", nil, dirIdentity{}, false, nil
 		}
-		return resolved, st, true, nil
+		return resolved, st, dirIdentityOf(st, resolved), true, nil
 	}
 
-	type preservedAuditNode struct {
+	type finalAuditNode struct {
 		entryDir     string
 		canonicalDir string
 		dirInfo      os.FileInfo
+		dirID        dirIdentity
 		depth        int
 		ancestors    []os.FileInfo
 	}
-	var queue []preservedAuditNode
+	var queue []finalAuditNode
+	var depth1Canonicals []string
 	walked := make(map[fileIdentityKey][]os.FileInfo)
 	markWalked := func(dirKey fileIdentityKey, dirInfo os.FileInfo) bool {
 		for _, prior := range walked[dirKey] {
@@ -4679,42 +5054,82 @@ func auditPreservedSkillsRootEntries(
 		walked[dirKey] = append(walked[dirKey], dirInfo)
 		return true
 	}
-
-	manifestCache := make(map[fileIdentityKey][]confinedManifestInspection)
-	sortedPreserved := append([]preservedSkillsRootEntry(nil), preservedNonManaged...)
-	slices.SortFunc(sortedPreserved, func(a, b preservedSkillsRootEntry) int {
-		return strings.Compare(a.name, b.name)
-	})
-
-	skillsRootInfo, rootStatErr := os.Stat(resolvedSkillsDir)
-	if rootStatErr != nil || !skillsRootInfo.IsDir() {
-		return nil, nil, ErrSkillDirectoryUnreadable
+	// Track all directed directory edges so same-level mutual symlink cycles
+	// (A/toB -> B and B/toA -> A) are caught in addition to ancestor cycles (P2-4).
+	graphEdges := make(map[string][]string)
+	graphEdgeSet := make(map[string]map[string]struct{})
+	addGraphEdge := func(from, to string) {
+		if from == "" || to == "" {
+			return
+		}
+		if graphEdgeSet[from] == nil {
+			graphEdgeSet[from] = make(map[string]struct{})
+		}
+		if _, exists := graphEdgeSet[from][to]; exists {
+			return
+		}
+		graphEdgeSet[from][to] = struct{}{}
+		graphEdges[from] = append(graphEdges[from], to)
 	}
 
-	// Seed BFS queue with all depth-1 preserved directories/links first.
-	for _, p := range sortedPreserved {
+	sortedEntries := append([]preservedSkillsRootEntry(nil), finalEntries...)
+	slices.SortFunc(sortedEntries, func(a, b preservedSkillsRootEntry) int {
+		return strings.Compare(rustLossyUTF8(a.name), rustLossyUTF8(b.name))
+	})
+
+	skillsRootInfo := skillsRootID.info
+	if skillsRootInfo == nil {
+		var rootStatErr error
+		skillsRootInfo, rootStatErr = os.Stat(resolvedSkillsDir)
+		if rootStatErr != nil || !skillsRootInfo.IsDir() {
+			return nil, nil, ErrSkillDirectoryUnreadable
+		}
+	}
+
+	// Pre-scan depth-0 names for any case-folded "skill.md" on APFS alongside
+	// a control-char shadow such as "\tSKILL.md" (P1-4).
+	hasLiteralRootManifest := false
+	foldedRootManifest := ""
+	for _, p := range sortedEntries {
+		if p.name == "SKILL.md" {
+			hasLiteralRootManifest = true
+		} else if strings.EqualFold(p.name, "SKILL.md") && foldedRootManifest == "" {
+			foldedRootManifest = p.name
+		}
+	}
+
+	// Seed BFS queue with ALL depth-1 directories/links (both materialized
+	// managed slots and preserved non-managed entries).
+	rootManifestChecked := false
+	for _, p := range sortedEntries {
 		// WHATWG Url::join resolves "\t.." / "..\n" etc. to the parent of
 		// target/skills, allowing Codex CLI to climb out of the skills root.
-		if codexTransformURLJoinName(p.name) == ".." {
-			return nil, nil, fmt.Errorf("%w: preserved entry climbs out of projected Codex skills root via URL join", ErrCodexNativeVisibilityUnsafe)
+		transformed := codexTransformURLJoinName(p.name)
+		if transformed == ".." {
+			return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: preserved entry climbs out of projected Codex skills root via URL join", ErrCodexNativeVisibilityUnsafe)
 		}
-		if p.name == "SKILL.md" {
-			insp := inspectConfinedManifestCached(resolvedSkillsDir, manifestCache, hooks)
+		if !rootManifestChecked && (p.name == "SKILL.md" || transformed == "SKILL.md") {
+			rootManifestChecked = true
+			manifestBase := "SKILL.md"
+			if !hasLiteralRootManifest && foldedRootManifest != "" {
+				manifestBase = foldedRootManifest
+			}
+			insp := inspectConfinedManifestCached(resolvedSkillsDir, skillsRootID, manifestCache, hooks)
 			switch insp.state {
 			case manifestUnreadable:
 				return nil, nil, ErrSkillDirectoryUnreadable
 			case manifestSymlink:
 				if insp.symlinkStatErr == nil {
-					return nil, nil, fmt.Errorf("%w: preserved SKILL.md manifest is a symlink in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+					return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: preserved SKILL.md manifest is a symlink in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 				}
 				if isPermissionError(insp.symlinkStatErr) {
 					return nil, nil, ErrSkillDirectoryUnreadable
 				}
 				if !errors.Is(insp.symlinkStatErr, os.ErrNotExist) {
-					return nil, nil, fmt.Errorf("%w: preserved SKILL.md symlink could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+					return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: preserved SKILL.md symlink could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 				}
 			case manifestRegularValid, manifestUnprojectedRegular:
-				if err := recordPreservedManifest(resolvedSkillsDir, resolvedSkillsDir, skillsRootInfo, insp); err != nil {
+				if err := recordPreservedManifest(resolvedSkillsDir, resolvedSkillsDir, skillsRootInfo, insp, manifestBase); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -4734,33 +5149,39 @@ func auditPreservedSkillsRootEntries(
 			if isPermissionError(lstatErr) {
 				return nil, nil, ErrSkillDirectoryUnreadable
 			}
-			return nil, nil, fmt.Errorf("%w: preserved entry could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+			return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: entry could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 		}
 		isLink := isLinkFileInfo(entryInfo)
 		if !entryInfo.IsDir() && !isLink {
 			continue
 		}
-		canonicalDir, dirInfo, ok, resolveErr := resolvePreservedTarget(entryPath, entryInfo)
+		canonicalDir, dirInfo, dirID, ok, resolveErr := resolvePreservedTarget(entryPath, entryInfo)
 		if resolveErr != nil {
 			return nil, nil, resolveErr
 		}
 		if !ok {
+			if _, isExpectedManaged := expected[p.name]; isExpectedManaged {
+				return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target disappeared during audit", ErrCodexNativeVisibilityUnsafe)
+			}
 			continue
 		}
 		if os.SameFile(skillsRootInfo, dirInfo) {
-			return nil, nil, fmt.Errorf("%w: preserved directory link forms cycle in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+			return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory link forms cycle in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 		}
 		if isLink && !isWithinAnyCanonicalRoot(preservedAllowedRoots, canonicalDir) && !seenAllowed[canonicalDir] {
-			return nil, nil, fmt.Errorf("%w: preserved directory link in projected Codex skills resolves outside allowed Skill roots", ErrCodexNativeVisibilityUnsafe)
+			return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory link in projected Codex skills resolves outside allowed Skill roots", ErrCodexNativeVisibilityUnsafe)
 		}
+		addGraphEdge(resolvedSkillsDir, canonicalDir)
+		depth1Canonicals = append(depth1Canonicals, canonicalDir)
 		dirKey := fileIdentityKeyOf(dirInfo, canonicalDir)
 		if !markWalked(dirKey, dirInfo) {
 			continue
 		}
-		queue = append(queue, preservedAuditNode{
+		queue = append(queue, finalAuditNode{
 			entryDir:     entryPath,
 			canonicalDir: canonicalDir,
 			dirInfo:      dirInfo,
+			dirID:        dirID,
 			depth:        1,
 			ancestors:    []os.FileInfo{skillsRootInfo, dirInfo},
 		})
@@ -4787,22 +5208,22 @@ func auditPreservedSkillsRootEntries(
 			return nil, nil, formatSkillScanTotalEntriesLimitErr("projected Codex skills")
 		}
 		if scanRes.hasExactManifest {
-			insp := inspectConfinedManifestCached(node.canonicalDir, manifestCache, hooks)
+			insp := inspectConfinedManifestCached(node.canonicalDir, node.dirID, manifestCache, hooks)
 			switch insp.state {
 			case manifestUnreadable:
 				return nil, nil, ErrSkillDirectoryUnreadable
 			case manifestSymlink:
 				if insp.symlinkStatErr == nil {
-					return nil, nil, fmt.Errorf("%w: preserved SKILL.md manifest is a symlink in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+					return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: SKILL.md manifest is a symlink in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 				}
 				if isPermissionError(insp.symlinkStatErr) {
 					return nil, nil, ErrSkillDirectoryUnreadable
 				}
 				if !errors.Is(insp.symlinkStatErr, os.ErrNotExist) {
-					return nil, nil, fmt.Errorf("%w: preserved SKILL.md symlink could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+					return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: SKILL.md symlink could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 				}
 			case manifestRegularValid, manifestUnprojectedRegular:
-				if err := recordPreservedManifest(node.canonicalDir, node.entryDir, scanRes.dirInfo, insp); err != nil {
+				if err := recordPreservedManifest(node.canonicalDir, node.entryDir, scanRes.dirInfo, insp, scanRes.manifestFileName()); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -4820,13 +5241,13 @@ func auditPreservedSkillsRootEntries(
 				if isPermissionError(lstatErr) {
 					return nil, nil, ErrSkillDirectoryUnreadable
 				}
-				return nil, nil, fmt.Errorf("%w: preserved directory entry could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+				return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory entry could not be verified in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 			}
 			isLink := isLinkFileInfo(childInfo)
 			if !childInfo.IsDir() && !isLink {
 				continue
 			}
-			childCanonical, childDirInfo, ok, resolveErr := resolvePreservedTarget(childEntryPath, childInfo)
+			childCanonical, childDirInfo, childDirID, ok, resolveErr := resolvePreservedTarget(childEntryPath, childInfo)
 			if resolveErr != nil {
 				return nil, nil, resolveErr
 			}
@@ -4834,13 +5255,16 @@ func auditPreservedSkillsRootEntries(
 				continue
 			}
 			if !isWithinAnyCanonicalRoot(preservedAllowedRoots, childCanonical) && !seenAllowed[childCanonical] {
-				return nil, nil, fmt.Errorf("%w: preserved directory link in projected Codex skills resolves outside allowed Skill roots", ErrCodexNativeVisibilityUnsafe)
+				return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory link in projected Codex skills resolves outside allowed Skill roots", ErrCodexNativeVisibilityUnsafe)
 			}
 			for _, anc := range node.ancestors {
 				if os.SameFile(anc, childDirInfo) {
-					return nil, nil, fmt.Errorf("%w: preserved directory link forms cycle in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
+					return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory link forms cycle in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 				}
 			}
+			// Always record directed edge BEFORE deduping BFS queue so
+			// same-level mutual cycles (A/toB -> B and B/toA -> A) are caught (P2-4).
+			addGraphEdge(node.canonicalDir, childCanonical)
 			childKey := fileIdentityKeyOf(childDirInfo, childCanonical)
 			if !markWalked(childKey, childDirInfo) {
 				continue
@@ -4848,30 +5272,36 @@ func auditPreservedSkillsRootEntries(
 			nextAncestors := make([]os.FileInfo, len(node.ancestors)+1)
 			copy(nextAncestors, node.ancestors)
 			nextAncestors[len(node.ancestors)] = childDirInfo
-			queue = append(queue, preservedAuditNode{
+			queue = append(queue, finalAuditNode{
 				entryDir:     childEntryPath,
 				canonicalDir: childCanonical,
 				dirInfo:      childDirInfo,
+				dirID:        childDirID,
 				depth:        node.depth + 1,
 				ancestors:    nextAncestors,
 			})
 		}
+	}
+	if hasReachableAliasCycle(depth1Canonicals, graphEdges) {
+		return nil, nil, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: directory links form cycle in projected Codex skills", ErrCodexNativeVisibilityUnsafe)
 	}
 	return extraSuppressedPaths, extraUnprojected, nil
 }
 
 // verifyCodexProjectedBFSReachability mirrors Codex CLI's sorted-BFS per-root
 // budgets (20,000 entries, 2,000 directories, 4 MiB response bytes) using the
-// single unified local_file_system.rs pipeline (raw-name sort -> dangling
-// symlink pre-filter -> lossy UTF-8 + Url::join transform -> Stat at joined
-// path -> physical dedup enqueue -> entry/byte/error charging, P1-3). Raw
+// single unified local_file_system.rs pipeline (lossy UTF-8 sort -> Stat
+// metadata-error pre-filter -> pre-join hidden check -> Url::join transform ->
+// Stat at joined path -> physical dedup enqueue -> entry/byte/error charging,
+// P1-3, P1-4, P1-5, P2-1). Reads directly from materialized on-disk entries in
+// resolvedSkillsDir rather than bypassing to expected source paths (P1-3). Raw
 // directory reading uses an independent local read cap separated from the
 // post-filter 20,000 CLI entry budget (P2-2).
 func verifyCodexProjectedBFSReachability(
 	resolvedSkillsDir string,
 	expected map[string]string,
 	expectedRecordByLink map[string]*codexDiscoveredSkill,
-	preservedNonManaged []preservedSkillsRootEntry,
+	finalEntries []preservedSkillsRootEntry,
 	hooks *codexSkillTestHooks,
 ) error {
 	if len(expected) == 0 {
@@ -4884,30 +5314,32 @@ func verifyCodexProjectedBFSReachability(
 
 	type depth0Entry struct {
 		name      string
+		lossyName string
 		entryType os.FileMode
 		isManaged bool
 		isSynth   bool
 	}
-	entries := make([]depth0Entry, 0, len(expected)+len(preservedNonManaged)+1)
+	entries := make([]depth0Entry, 0, len(finalEntries)+1)
 	hasSystem := false
-	for _, p := range preservedNonManaged {
+	for _, p := range finalEntries {
 		if p.name == ".system" {
 			hasSystem = true
 		}
+		_, isManaged := expected[p.name]
 		entries = append(entries, depth0Entry{
 			name:      p.name,
+			lossyName: rustLossyUTF8(p.name),
 			entryType: p.entryType,
+			isManaged: isManaged,
 		})
 	}
 	// Reserve one hidden entry for .system in case bundled skills exist on disk.
 	if !hasSystem {
-		entries = append(entries, depth0Entry{name: ".system", entryType: os.ModeDir, isSynth: true})
+		entries = append(entries, depth0Entry{name: ".system", lossyName: ".system", entryType: os.ModeDir, isSynth: true})
 	}
-	for name := range expected {
-		entries = append(entries, depth0Entry{name: name, entryType: os.ModeDir, isManaged: true})
-	}
+	// Sort by lossy UTF-8 name BEFORE Url::join (matching Rust local_file_system.rs, P1-5).
 	slices.SortFunc(entries, func(a, b depth0Entry) int {
-		return strings.Compare(a.name, b.name)
+		return strings.Compare(a.lossyName, b.lossyName)
 	})
 
 	rootPrefixFixed := codexPathURIDirPrefixLen(resolvedSkillsDir) + 1 + codexCLIEntryOverheadBytes
@@ -4919,8 +5351,6 @@ func verifyCodexProjectedBFSReachability(
 	type queuedBFSDir struct {
 		name         string
 		dirPath      string
-		targetPath   string
-		isManaged    bool
 		managedLinks []string
 	}
 	managedLinksByKey := make(map[fileIdentityKey][]struct {
@@ -4949,55 +5379,6 @@ func verifyCodexProjectedBFSReachability(
 	reachedLink := make(map[string]bool, len(expected))
 
 	for _, e := range entries {
-		if e.isManaged {
-			visitedEntries++
-			visitedBytes += rootPrefixFixed + codexPathURISegmentEncodedLen(e.name)
-			if visitedEntries > codexCLIMaxEntriesPerRoot {
-				return formatSkillScanProjectedReachabilityErr(fmt.Sprintf("exceeds %d Codex CLI entries", codexCLIMaxEntriesPerRoot))
-			}
-			if visitedBytes > codexCLIMaxResponseBytesPerRoot {
-				return formatSkillScanProjectedReachabilityErr("exceeds Codex CLI response byte budget")
-			}
-			rec := expectedRecordByLink[e.name]
-			var dirInfo os.FileInfo
-			var keyPath string
-			if rec != nil {
-				dirInfo = rec.dirInfo
-				keyPath = rec.graphDir
-			}
-			if dirInfo == nil {
-				var err error
-				dirInfo, err = os.Stat(expected[e.name])
-				if err != nil {
-					return ErrSkillDirectoryUnreadable
-				}
-				keyPath = expected[e.name]
-			}
-			key := fileIdentityKeyOf(dirInfo, keyPath)
-			dupIdx := -1
-			for _, prior := range queuedByKey[key] {
-				if prior.queueIdx >= 0 && os.SameFile(prior.dirInfo, dirInfo) {
-					dupIdx = prior.queueIdx
-					break
-				}
-			}
-			if dupIdx >= 0 {
-				if !slices.Contains(queue[dupIdx].managedLinks, e.name) {
-					queue[dupIdx].managedLinks = append(queue[dupIdx].managedLinks, e.name)
-				}
-				continue
-			}
-			idx := len(queue)
-			queue = append(queue, queuedBFSDir{
-				name:         e.name,
-				dirPath:      filepath.Join(resolvedSkillsDir, e.name),
-				targetPath:   expected[e.name],
-				isManaged:    true,
-				managedLinks: []string{e.name},
-			})
-			queuedByKey[key] = append(queuedByKey[key], queuedIdentity{dirInfo: dirInfo, queueIdx: idx})
-			continue
-		}
 		if e.isSynth {
 			visitedEntries++
 			visitedBytes += rootPrefixFixed + codexPathURISegmentEncodedLen(e.name)
@@ -5010,10 +5391,14 @@ func verifyCodexProjectedBFSReachability(
 			continue
 		}
 
-		// Preserved non-managed entry: run exact Rust single pipeline.
-		kind, joinedName, joinedPath, encodedJoinedLen, errBytes, joinedStat := codexBFSClassifyRawEntry(resolvedSkillsDir, e.name, e.entryType)
+		// Run exact Rust single pipeline on ALL actual depth-0 entries
+		// (materialized managed links and preserved entries alike, P1-3).
+		kind, lossyName, joinedName, joinedPath, encodedJoinedLen, errBytes, joinedStat := codexBFSClassifyRawEntry(resolvedSkillsDir, e.name, e.entryType)
 		switch kind {
 		case codexBFSSkip:
+			if e.isManaged {
+				return ErrSkillDirectoryUnreadable
+			}
 			continue
 		case codexBFSEntryOnly:
 			visitedEntries++
@@ -5030,7 +5415,12 @@ func verifyCodexProjectedBFSReachability(
 		if visitedBytes > codexCLIMaxResponseBytesPerRoot {
 			return formatSkillScanProjectedReachabilityErr("exceeds Codex CLI response byte budget")
 		}
-		if kind != codexBFSDir || strings.HasPrefix(joinedName, ".") {
+		// Check hidden prefix on pre-join lossyName (P1-4): "\t.zz" does NOT
+		// start with "." so Codex CLI enqueues sibling dir ".zz" into BFS.
+		if kind != codexBFSDir || strings.HasPrefix(lossyName, ".") {
+			if e.isManaged {
+				return ErrSkillDirectoryUnreadable
+			}
 			continue
 		}
 		info := joinedStat
@@ -5038,18 +5428,21 @@ func verifyCodexProjectedBFSReachability(
 			var statErr error
 			info, statErr = os.Stat(joinedPath)
 			if statErr != nil {
-				if isPermissionError(statErr) {
+				if isPermissionError(statErr) || e.isManaged {
 					return ErrSkillDirectoryUnreadable
 				}
 				continue
 			}
 		}
 		if !info.IsDir() {
+			if e.isManaged {
+				return ErrSkillDirectoryUnreadable
+			}
 			continue
 		}
 		resolvedTarget, resolveErr := resolveRealDir(joinedPath)
 		if resolveErr != nil {
-			if errors.Is(resolveErr, os.ErrNotExist) {
+			if !e.isManaged && errors.Is(resolveErr, os.ErrNotExist) {
 				if _, stErr := os.Stat(joinedPath); errors.Is(stErr, os.ErrNotExist) {
 					continue
 				}
@@ -5062,28 +5455,35 @@ func verifyCodexProjectedBFSReachability(
 		}
 		canonicalTarget := filepath.Clean(resolvedTarget)
 		key := fileIdentityKeyOf(info, canonicalTarget)
+		dupIdx := -1
 		alreadyQueued := false
 		for _, prior := range queuedByKey[key] {
 			if os.SameFile(prior.dirInfo, info) {
 				alreadyQueued = true
+				dupIdx = prior.queueIdx
 				break
 			}
 		}
 		if alreadyQueued {
+			if e.isManaged && dupIdx >= 0 && !slices.Contains(queue[dupIdx].managedLinks, e.name) {
+				queue[dupIdx].managedLinks = append(queue[dupIdx].managedLinks, e.name)
+			}
 			continue
 		}
 		var matchingManaged []string
-		for _, ml := range managedLinksByKey[key] {
-			if os.SameFile(ml.dirInfo, info) {
-				matchingManaged = append(matchingManaged, ml.linkName)
+		if e.isManaged {
+			matchingManaged = append(matchingManaged, e.name)
+		} else {
+			for _, ml := range managedLinksByKey[key] {
+				if os.SameFile(ml.dirInfo, info) {
+					matchingManaged = append(matchingManaged, ml.linkName)
+				}
 			}
 		}
 		idx := len(queue)
 		queue = append(queue, queuedBFSDir{
 			name:         joinedName,
 			dirPath:      joinedPath,
-			targetPath:   canonicalTarget,
-			isManaged:    false,
 			managedLinks: matchingManaged,
 		})
 		queuedByKey[key] = append(queuedByKey[key], queuedIdentity{dirInfo: info, queueIdx: idx})
@@ -5097,10 +5497,9 @@ func verifyCodexProjectedBFSReachability(
 		if visitedDirs > codexCLIMaxDirsPerRoot {
 			break
 		}
+		// Read directly through the materialized entry path inside
+		// resolvedSkillsDir (never bypassing to expected source paths, P1-3).
 		readDirPath := item.dirPath
-		if item.isManaged {
-			readDirPath = item.targetPath
-		}
 		// Independent local raw read cap (separated from the post-filter 20,000
 		// CLI entry budget, P2-2) so 5,000 FIFOs + 15,000 broken symlinks do
 		// not exhaust the read cap before broken symlinks are filtered out.
@@ -5118,7 +5517,7 @@ func verifyCodexProjectedBFSReachability(
 		perEntryFixed := codexPathURIDirPrefixLen(entryParentPath) + 1 + codexCLIEntryOverheadBytes
 		budgetExhausted := false
 		for _, rawEntry := range rawEntries {
-			kind, joinedName, _, encodedJoinedLen, errBytes, _ := codexBFSClassifyRawEntry(readDirPath, rawEntry.Name(), rawEntry.Type())
+			kind, _, joinedName, _, encodedJoinedLen, errBytes, _ := codexBFSClassifyRawEntry(readDirPath, rawEntry.Name(), rawEntry.Type())
 			switch kind {
 			case codexBFSSkip:
 				continue
@@ -5170,13 +5569,14 @@ type preservedSkillsRootEntry struct {
 // executors, hooks and credentials remain outside this projection. It returns
 // the digest, merged skills.config rules to serialize atomically into
 // config.toml, newly created link names for rollback, and the pinned skills
-// directory FileInfo for final pre-publish verification (P1-7). Entries
-// outside the Daemon's exact linger-local-<24hex> symlink namespace are never
-// removed. Managed links are written first and then audited on the FINAL link
-// graph (P1-6); on any error, all daemon-owned links are cleaned up atomically
-// and all errors are joined so callers fail closed.
+// directory identity + audited snapshot for final pre-publish verification
+// (P1-1, P1-2, P1-3, P1-7, P2-3). Entries outside the Daemon's exact
+// linger-local-<24hex> symlink namespace are never removed. Managed links are
+// materialized first and then the COMPLETE final link graph (managed slots +
+// preserved entries + already-linked plugins/cache) is audited; on any error,
+// all daemon-owned links are cleaned up atomically and all errors are joined.
 func syncCodexSkills(
-	skillsRoot *os.Root,
+	skillsDir *pinnedDir,
 	target, sharedHome, userHome, workingDir string,
 	projectRootMarkers []string,
 	rawConfig []byte,
@@ -5185,16 +5585,16 @@ func syncCodexSkills(
 ) (result codexSkillSyncResult, retErr error) {
 	defer func() {
 		if retErr != nil {
-			if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("cleanup stale Codex Skill projections: %w", stripPathError(cleanErr)))
+			if cleanErr := cleanupProjectedCodexSkills(skillsDir, logger); cleanErr != nil {
+				retErr = errors.Join(retErr, wrapTrustedSkillErr(cleanErr, "cleanup stale Codex Skill projections: %v", stripPathError(cleanErr)))
 			}
 		}
 	}()
 
-	pinnedSkillsInfo, pinErr := skillsRoot.Stat(".")
-	if pinErr != nil || !pinnedSkillsInfo.IsDir() {
+	if skillsDir == nil || !skillsDir.Identity().valid() {
 		return codexSkillSyncResult{}, ErrSkillDirectoryUnreadable
 	}
+	pinnedSkillsID := skillsDir.Identity()
 	skillsDirPath := filepath.Join(target, "skills")
 
 	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, projectRootMarkers, true, rawConfig, hooks)
@@ -5221,7 +5621,7 @@ func syncCodexSkills(
 	alreadyLinked := make(map[string]bool, len(expected))
 	var removeErrs []error
 	preservedCount := 0
-	readErr := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+	readErr := skillsDir.forEachEntryBatched(skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
 		// Catch case-insensitive slot collisions (e.g. LINGER-LOCAL-<24HEX>)
 		// without ever deleting the existing non-managed entry.
@@ -5229,7 +5629,7 @@ func syncCodexSkills(
 			if logger != nil {
 				logger.Warn("Preserving colliding entry in Codex skills directory", "entry", name, "slot", expectedName)
 			}
-			removeErrs = append(removeErrs, fmt.Errorf("projected Skill slot %s collides with existing entry %s", expectedName, name))
+			removeErrs = append(removeErrs, wrapTrustedSkillErr(nil, "projected Skill slot %s collides with existing entry %s", expectedName, name))
 			return nil
 		}
 		if !isManagedCodexSkillLinkName(name) {
@@ -5239,13 +5639,20 @@ func syncCodexSkills(
 			}
 			return nil
 		}
-		linked, linkErr := skillsRoot.Readlink(name)
-		if linkErr != nil {
+		info, lstatErr := skillsDir.lstatChild(name)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+		if lstatErr != nil {
+			removeErrs = append(removeErrs, wrapTrustedSkillErr(lstatErr, "inspect projected Skill slot %s: %v", name, stripPathError(lstatErr)))
+			return nil
+		}
+		if !isLinkFileInfo(info) {
 			if logger != nil {
 				logger.Warn("Preserving non-symlink entry in Codex skills directory", "entry", name)
 			}
 			if _, needed := expected[name]; needed {
-				removeErrs = append(removeErrs, fmt.Errorf("projected Skill slot %s is occupied by a non-symlink entry", name))
+				removeErrs = append(removeErrs, wrapTrustedSkillErr(nil, "projected Skill slot %s is occupied by a non-symlink entry", name))
 			} else {
 				preservedCount++
 				if preservedCount > MaxCodexSkillTotalScanEntries {
@@ -5254,12 +5661,14 @@ func syncCodexSkills(
 			}
 			return nil
 		}
-		if targetDir, needed := expected[name]; needed && linked == targetDir {
-			alreadyLinked[name] = true
-			return nil
+		if linked, linkErr := skillsDir.readlinkChild(name); linkErr == nil {
+			if targetDir, needed := expected[name]; needed && linked == targetDir {
+				alreadyLinked[name] = true
+				return nil
+			}
 		}
-		if err := skillsRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			removeErrs = append(removeErrs, fmt.Errorf("remove stale inherited Skill link %s: %w", name, stripPathError(err)))
+		if err := skillsDir.removeChild(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, wrapTrustedSkillErr(err, "remove stale inherited Skill link %s: %v", name, stripPathError(err)))
 		}
 		return nil
 	})
@@ -5272,7 +5681,7 @@ func syncCodexSkills(
 
 	// Verify target/skills is still the exact pinned directory and re-verify
 	// source directory & manifest identities before writing managed links (P1-7).
-	if _, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsInfo, hooks); verifyErr != nil {
+	if _, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsID, hooks); verifyErr != nil {
 		return codexSkillSyncResult{}, verifyErr
 	}
 	names := make([]string, 0, len(expected))
@@ -5287,50 +5696,82 @@ func syncCodexSkills(
 		}
 		curDirInfo, statErr := os.Stat(expected[name])
 		if statErr != nil || !curDirInfo.IsDir() || (rec.dirInfo != nil && !os.SameFile(curDirInfo, rec.dirInfo)) {
-			return codexSkillSyncResult{}, fmt.Errorf("%w: projected Skill source directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			return codexSkillSyncResult{}, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill source directory changed during preparation", ErrCodexNativeVisibilityUnsafe)
 		}
 		curManifestInfo, lstatErr := os.Lstat(rec.skill.Path)
 		if lstatErr != nil || isLinkFileInfo(curManifestInfo) || !curManifestInfo.Mode().IsRegular() || (rec.manifestInfo != nil && !sameFileCacheState(curManifestInfo, rec.manifestInfo)) {
-			return codexSkillSyncResult{}, fmt.Errorf("%w: projected Skill manifest changed during preparation", ErrCodexNativeVisibilityUnsafe)
+			return codexSkillSyncResult{}, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill manifest changed during preparation", ErrCodexNativeVisibilityUnsafe)
 		}
 	}
 
-	// Materialize managed links first so preserved-entry auditing and BFS
-	// reachability inspect the FINAL link graph (P1-6); any subsequent error
-	// rolls back all daemon-owned links via defer.
+	// Materialize managed links first so final-graph auditing and BFS
+	// reachability inspect the COMPLETE materialized link graph (P1-1, P1-2,
+	// P1-6); any subsequent error rolls back all daemon-owned links via defer.
 	var createdLinks []string
 	for _, name := range names {
 		if alreadyLinked[name] {
 			continue
 		}
-		if _, statErr := skillsRoot.Lstat(name); statErr == nil {
-			return codexSkillSyncResult{}, fmt.Errorf("projected Skill slot %s already occupied by non-managed entry", name)
+		if _, statErr := skillsDir.lstatChild(name); statErr == nil {
+			return codexSkillSyncResult{}, wrapTrustedSkillErr(nil, "projected Skill slot %s already occupied by non-managed entry", name)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return codexSkillSyncResult{}, fmt.Errorf("inspect projected Skill slot %s: %w", name, stripPathError(statErr))
+			return codexSkillSyncResult{}, wrapTrustedSkillErr(statErr, "inspect projected Skill slot %s: %v", name, stripPathError(statErr))
 		}
-		if err := createExclusiveDirectoryLinkInRoot(skillsRoot, name, expected[name], skillsDirPath); err != nil {
-			return codexSkillSyncResult{}, fmt.Errorf("create projected Skill link %s: %w", name, stripPathError(err))
+		if err := createExclusiveDirectoryLinkInDir(skillsDir, name, expected[name]); err != nil {
+			return codexSkillSyncResult{}, wrapTrustedSkillErr(err, "create projected Skill link %s: %v", name, stripPathError(err))
 		}
 		createdLinks = append(createdLinks, name)
 	}
 
-	// Collect the final preserved non-managed entries from the pinned handle
-	// after managed links are in place.
-	var preservedNonManaged []preservedSkillsRootEntry
-	if finalReadErr := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+	if hooks != nil && hooks.onBeforePreservedAudit != nil {
+		hooks.onBeforePreservedAudit()
+	}
+	resolvedSkillsDir, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsID, hooks)
+	if verifyErr != nil {
+		return codexSkillSyncResult{}, verifyErr
+	}
+
+	// Re-read ALL entries directly from the pinned skillsDir handle AFTER
+	// managed links are in place (and after onBeforePreservedAudit), verifying
+	// that EVERY managed slot matches expected target & physical identity (P1-3).
+	var (
+		finalEntries []preservedSkillsRootEntry
+		allNames     []string
+		seenManaged  = make(map[string]bool, len(expected))
+	)
+	if finalReadErr := skillsDir.forEachEntryBatched(skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
-		if isManagedCodexSkillLinkName(name) {
-			if _, needed := expected[name]; needed {
-				return nil
-			}
-			if _, linkErr := skillsRoot.Readlink(name); linkErr == nil {
-				return nil
-			}
-		}
-		if len(preservedNonManaged) >= MaxCodexSkillTotalScanEntries {
+		if len(finalEntries) >= MaxCodexSkillTotalScanEntries {
 			return formatSkillScanTotalEntriesLimitErr("projected Codex skills")
 		}
-		preservedNonManaged = append(preservedNonManaged, preservedSkillsRootEntry{
+		allNames = append(allNames, name)
+		if isManagedCodexSkillLinkName(name) {
+			info, lstatErr := skillsDir.lstatChild(name)
+			if lstatErr != nil {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill slot could not be verified", ErrCodexNativeVisibilityUnsafe)
+			}
+			expectedTarget, isExpected := expected[name]
+			if isExpected {
+				if !isLinkFileInfo(info) {
+					return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill slot replaced with non-link", ErrCodexNativeVisibilityUnsafe)
+				}
+				if linked, readErr := skillsDir.readlinkChild(name); readErr == nil && filepath.Clean(linked) != filepath.Clean(expectedTarget) {
+					return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target changed during preparation", ErrCodexNativeVisibilityUnsafe)
+				}
+				slotPath := filepath.Join(resolvedSkillsDir, name)
+				resolvedSlot, slotID, resErr := resolveRealDirPathWithIdentity(slotPath)
+				if resErr != nil || filepath.Clean(resolvedSlot) != filepath.Clean(expectedTarget) {
+					return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target changed during preparation", ErrCodexNativeVisibilityUnsafe)
+				}
+				if rec := expectedRecordByLink[name]; rec != nil && rec.dirID.valid() && !rec.dirID.matches(slotID) {
+					return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill link target identity changed during preparation", ErrCodexNativeVisibilityUnsafe)
+				}
+				seenManaged[name] = true
+			} else if isLinkFileInfo(info) {
+				return wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: unexpected managed Skill link appeared during preparation", ErrCodexNativeVisibilityUnsafe)
+			}
+		}
+		finalEntries = append(finalEntries, preservedSkillsRootEntry{
 			name:           name,
 			entryType:      entry.Type(),
 			isCandidateDir: isCandidateDirEntryType(entry.Type()),
@@ -5339,21 +5780,23 @@ func syncCodexSkills(
 	}); finalReadErr != nil {
 		return codexSkillSyncResult{}, stripPathError(finalReadErr)
 	}
-
-	if hooks != nil && hooks.onBeforePreservedAudit != nil {
-		hooks.onBeforePreservedAudit()
+	if len(seenManaged) != len(expected) {
+		return codexSkillSyncResult{}, wrapTrustedSkillErr(ErrCodexNativeVisibilityUnsafe, "%v: projected Skill slot missing during preparation", ErrCodexNativeVisibilityUnsafe)
 	}
-	resolvedSkillsDir, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsInfo, hooks)
-	if verifyErr != nil {
-		return codexSkillSyncResult{}, verifyErr
-	}
+	slices.Sort(allNames)
 
-	// Audit ALL preserved non-managed entries on the FINAL link graph (P1-5, P1-6).
-	extraSuppressed, extraUnprojected, auditErr := auditPreservedSkillsRootEntries(
+	// Audit the COMPLETE materialized link graph (managed slots + preserved
+	// entries + already-materialized plugins/cache) in one unified BFS pass
+	// (P1-1, P1-2, P1-3, P1-4, P1-5, P1-6, P2-4).
+	extraSuppressed, extraUnprojected, auditErr := auditFinalProjectedSkillsGraph(
 		resolvedSkillsDir,
+		pinnedSkillsID,
 		catalog.AllowedCanonicalRoots,
+		expected,
 		expectedRecordByLink,
-		preservedNonManaged,
+		catalog.SuppressedIdentities,
+		catalog.ManifestCache,
+		finalEntries,
 		hooks,
 	)
 	if auditErr != nil {
@@ -5369,7 +5812,7 @@ func syncCodexSkills(
 				continue
 			}
 			if len(catalog.SuppressedPaths) >= maxCodexProjectedSkillRules {
-				return codexSkillSyncResult{}, fmt.Errorf("%w: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
+				return codexSkillSyncResult{}, wrapTrustedSkillErr(ErrCodexConfigLimitExceeded, "%v: projected Skill rule count exceeds %d", ErrCodexConfigLimitExceeded, maxCodexProjectedSkillRules)
 			}
 			seenSup[p] = struct{}{}
 			catalog.SuppressedPaths = append(catalog.SuppressedPaths, p)
@@ -5388,12 +5831,30 @@ func syncCodexSkills(
 		return codexSkillSyncResult{}, ruleErr
 	}
 
-	if err := verifyCodexProjectedBFSReachability(resolvedSkillsDir, expected, expectedRecordByLink, preservedNonManaged, hooks); err != nil {
+	if err := verifyCodexProjectedBFSReachability(resolvedSkillsDir, expected, expectedRecordByLink, finalEntries, hooks); err != nil {
 		return codexSkillSyncResult{}, err
 	}
 
-	if _, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsInfo, hooks); verifyErr != nil {
+	if _, verifyErr := verifyPinnedSkillsDirUnchanged(skillsDirPath, pinnedSkillsID, hooks); verifyErr != nil {
 		return codexSkillSyncResult{}, verifyErr
+	}
+
+	selectedItems := make([]codexSelectedManifestCheck, 0, len(names))
+	for _, name := range names {
+		rec := expectedRecordByLink[name]
+		if rec == nil {
+			continue
+		}
+		dirID := rec.dirID
+		if !dirID.valid() && rec.dirInfo != nil {
+			dirID = dirIdentityOf(rec.dirInfo, rec.graphDir)
+		}
+		selectedItems = append(selectedItems, codexSelectedManifestCheck{
+			linkName:   name,
+			graphDir:   rec.graphDir,
+			dirID:      dirID,
+			contentSHA: rec.skill.contentSHA,
+		})
 	}
 
 	disableConfigs := buildCodexSkillDisableConfigs(ruleEntries)
@@ -5415,10 +5876,15 @@ func syncCodexSkills(
 		)
 	}
 	return codexSkillSyncResult{
-		SkillDigest:      codexSkillDigest(catalog.ProjectedEnabled, expected, catalog.UnprojectedSuppressed, rulesDigest),
-		DisableConfigs:   disableConfigs,
-		CreatedLinks:     createdLinks,
-		PinnedSkillsInfo: pinnedSkillsInfo,
+		SkillDigest:    codexSkillDigest(catalog.ProjectedEnabled, expected, catalog.UnprojectedSuppressed, rulesDigest),
+		DisableConfigs: disableConfigs,
+		CreatedLinks:   createdLinks,
+		PinnedSkillsID: pinnedSkillsID,
+		AuditedSnapshot: codexAuditedSnapshot{
+			allNames:      allNames,
+			managedLinks:  expected,
+			selectedItems: selectedItems,
+		},
 	}, nil
 }
 

@@ -71,7 +71,7 @@ type codexModelsCacheReport struct {
 // seedCodexModelsCache is best effort. It writes at most one models_cache.json
 // into home and logs exactly one record, at Info only when it wrote or failed;
 // it never fails the caller.
-func seedCodexModelsCache(root *os.Root, home, sourceHome, codexVersion string, peers CodexModelsCachePeers, logger *slog.Logger) {
+func seedCodexModelsCache(root projectionDirHandle, home, sourceHome, codexVersion string, peers CodexModelsCachePeers, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -98,7 +98,7 @@ func seedCodexModelsCache(root *os.Root, home, sourceHome, codexVersion string, 
 	logger.Log(context.Background(), level, "codex models cache seed", attrs...)
 }
 
-func planCodexModelsCacheSeed(root *os.Root, home, sourceHome, codexVersion string, peers CodexModelsCachePeers, now time.Time, report *codexModelsCacheReport) error {
+func planCodexModelsCacheSeed(root projectionDirHandle, home, sourceHome, codexVersion string, peers CodexModelsCachePeers, now time.Time, report *codexModelsCacheReport) error {
 	identity, ok := readCodexAuthIdentity(filepath.Join(home, "auth.json"))
 	if !ok {
 		report.outcome = "no_auth"

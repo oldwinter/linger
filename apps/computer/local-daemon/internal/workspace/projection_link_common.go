@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 func resolveDirEntryLinkTarget(entryPath string, entryInfo os.FileInfo) (string, error) {
@@ -15,6 +16,10 @@ func resolveDirEntryLinkTarget(entryPath string, entryInfo os.FileInfo) (string,
 
 func resolveRealDirPath(path string) (string, error) {
 	return resolveRealDirPathPlatform(path)
+}
+
+func resolveRealDirPathWithIdentity(path string) (string, dirIdentity, error) {
+	return resolveRealDirPathWithIdentityPlatform(path)
 }
 
 func resolveRealFilePath(path string) (string, error) {
@@ -66,9 +71,10 @@ func isASCIILetter(b byte) bool {
 }
 
 // fileIdentityKey provides an O(1) lookup bucket for physical filesystem
-// objects. On Unix (macOS APFS NFC/NFD, Linux), it uses (dev, ino) so
-// Unicode normalization and case variants always land in the exact same bucket.
-// Callers always confirm exact identity via os.SameFile.
+// objects. On Unix (macOS APFS NFC/NFD, Linux), it uses (dev, ino); on Windows
+// it uses (VolumeSerialNumber, FileIndex) captured synchronously from an open
+// handle. Callers always confirm exact identity via dirIdentity.matches or
+// os.SameFile.
 type fileIdentityKey struct {
 	dev       uint64
 	ino       uint64
@@ -83,6 +89,51 @@ func fileIdentityKeyOf(info os.FileInfo, fallbackPath string) fileIdentityKey {
 	return fileIdentityKey{pathFold: strings.ToLower(filepath.Clean(fallbackPath))}
 }
 
+// dirIdentity captures a directory's physical identity eagerly at open/resolve
+// time (on Windows via GetFileInformationByHandle on the same handle used by
+// GetFinalPathNameByHandle, avoiding Go's lazy os.Stat file-ID loading, P1-9).
+type dirIdentity struct {
+	info      os.FileInfo
+	dev       uint64
+	ino       uint64
+	useDevIno bool
+}
+
+func (d dirIdentity) valid() bool {
+	return d.useDevIno || d.info != nil
+}
+
+func (d dirIdentity) matches(other dirIdentity) bool {
+	if !d.valid() || !other.valid() {
+		return false
+	}
+	if d.useDevIno && other.useDevIno {
+		return d.dev == other.dev && d.ino == other.ino
+	}
+	if d.info != nil && other.info != nil {
+		return os.SameFile(d.info, other.info)
+	}
+	return false
+}
+
+func dirIdentityOf(info os.FileInfo, fallbackPath string) dirIdentity {
+	if dev, ino, ok := platformFileIdentityKey(info, fallbackPath); ok {
+		return dirIdentity{info: info, dev: dev, ino: ino, useDevIno: true}
+	}
+	return dirIdentity{info: info}
+}
+
+// PinnedDir is an open, non-blocking directory handle that executes all child
+// inspection, reading, link, and atomic-replace operations relative to the
+// pinned handle without path re-open TOCTOU or FIFO blocking.
+type PinnedDir = pinnedDir
+
+// OpenPinnedDirNoFollow opens dir strictly as an existing real (non-symlink,
+// non-junction) directory without blocking on write-less FIFOs.
+func OpenPinnedDirNoFollow(dir string) (*PinnedDir, error) {
+	return openPinnedDirNoFollow(dir)
+}
+
 // OpenDirNonBlocking opens dir strictly as a directory without blocking on
 // write-less FIFOs (O_DIRECTORY|O_NONBLOCK on Unix).
 func OpenDirNonBlocking(dir string) (*os.File, error) {
@@ -93,6 +144,16 @@ func OpenDirNonBlocking(dir string) (*os.File, error) {
 // (e.g. a regular file or write-less FIFO rejected by O_DIRECTORY).
 func IsNotDirError(err error) bool {
 	return isNotDirError(err)
+}
+
+// projectionDirHandle is satisfied by both *os.Root (used in legacy cache
+// tests) and *pinnedDir (used in production projection code without os.OpenRoot).
+type projectionDirHandle interface {
+	Open(name string) (*os.File, error)
+	OpenFile(name string, flag int, perm os.FileMode) (*os.File, error)
+	Remove(name string) error
+	Rename(oldname, newname string) error
+	Chtimes(name string, atime, mtime time.Time) error
 }
 
 // childEntryIdentity holds the physical identity of a child entry obtained
@@ -130,4 +191,9 @@ func sameFileCacheState(a, b os.FileInfo) bool {
 		return false
 	}
 	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size() && a.Mode() == b.Mode()
+}
+
+func isValidSinglePathComponent(name string) bool {
+	return name != "" && name != "." && name != ".." &&
+		!strings.ContainsRune(name, '/') && !strings.ContainsRune(name, '\\') && !strings.ContainsRune(name, 0)
 }
