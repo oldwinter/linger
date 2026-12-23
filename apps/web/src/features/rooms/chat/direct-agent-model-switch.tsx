@@ -1,6 +1,14 @@
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
+import {
+  lazy,
+  type MutableRefObject,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -41,8 +49,10 @@ const ModelSwitchCheckupDot = lazy(() =>
 interface Props {
   client: TeamHubClient;
   currentActorId?: string;
+  externalOpenNonce?: number;
   registration: TeamHubTenantAgent;
   roomId?: string;
+  sharedUpdateInFlightRef?: MutableRefObject<boolean>;
   tenantId: string;
   busy?: boolean;
 }
@@ -56,8 +66,10 @@ export function DirectAgentModelSwitch(props: Props) {
 
 function RuntimeSettingsEntry({
   client,
+  externalOpenNonce = 0,
   registration,
   roomId,
+  sharedUpdateInFlightRef,
   tenantId,
   busy,
 }: Props) {
@@ -157,7 +169,9 @@ function RuntimeSettingsEntry({
     }
   }
 
-  const updateInFlightRef = useRef(false);
+  const localUpdateInFlightRef = useRef(false);
+  const updateInFlightRef = sharedUpdateInFlightRef ?? localUpdateInFlightRef;
+  const lastHandledOpenNonceRef = useRef(externalOpenNonce);
   const update = useMutation({
     mutationFn: (input: AgentRuntimeUpdateInput) =>
       teamHubData(
@@ -222,6 +236,28 @@ function RuntimeSettingsEntry({
       updateInFlightRef.current = false;
     },
   });
+
+  const openDialogRef = useRef(() => {
+    update.reset();
+    preloadDialog();
+    setOpen(true);
+  });
+  useLayoutEffect(() => {
+    openDialogRef.current = () => {
+      update.reset();
+      preloadDialog();
+      setOpen(true);
+    };
+  });
+  useEffect(() => {
+    if (
+      externalOpenNonce > 0 &&
+      externalOpenNonce !== lastHandledOpenNonceRef.current
+    ) {
+      lastHandledOpenNonceRef.current = externalOpenNonce;
+      openDialogRef.current();
+    }
+  }, [externalOpenNonce]);
 
   return (
     <div className="agent-model-switch flex-wrap gap-1">

@@ -63,7 +63,11 @@ import {
 } from "../side-chat/another-me-channels-lingerx/use-channel-runtime-status";
 import { cn } from "@/lib/cn";
 import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
-import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import {
+  hasStoredLocalQueue,
+  readRoomComposerDraft,
+  writeRoomComposerDraft,
+} from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
 import { useRoomComposeWarmup } from "../use-room-presence";
 import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
@@ -127,6 +131,11 @@ const StarterCards = lazy(async () => ({
 }));
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
+}));
+const ModelRecoveryComposerSlot = lazy(async () => ({
+  default: (
+    await import("./model-recovery-lingerx/model-recovery-composer-slot")
+  ).ModelRecoveryComposerSlot,
 }));
 
 const ComposerNetwork = lazy(
@@ -385,8 +394,70 @@ export function RoomChatComposerSection({
     runStatuses: agentStreaming.runStatuses,
     tenantId,
   });
+  const localQueueScope = useMemo(
+    () => ({
+      accountId: draftScope.accountId,
+      roomId: room.side_chat_of_room_id ?? roomId,
+      sideChatId: room.side_chat_of_room_id ? roomId : null,
+      tenantId,
+    }),
+    [draftScope.accountId, room.side_chat_of_room_id, roomId, tenantId],
+  );
+  const localQueueEnqueueRef = useRef<
+    | ((
+        composition: MessageComposition,
+      ) =>
+        | { readonly ok: true }
+        | { readonly ok: false; readonly reason: "empty" | "limit_exceeded" })
+    | null
+  >(null);
+  const sharedModelSwitchInFlightRef = useRef(false);
+  const [modelSwitcherOpenNonce, setModelSwitcherOpenNonce] = useState(0);
+  const localQueueScopeKey = `${localQueueScope.accountId}:${localQueueScope.tenantId}:${localQueueScope.roomId}:${localQueueScope.sideChatId ?? "main"}`;
+  const [activatedQueueScopeKey, setActivatedQueueScopeKey] = useState<
+    string | null
+  >(null);
+  const [localQueueItemsState, setLocalQueueItemsState] = useState<{
+    readonly hasItems: boolean;
+    readonly scopeKey: string;
+  }>(() => ({ hasItems: false, scopeKey: localQueueScopeKey }));
+  const hasStoredQueueForScope = useMemo(
+    () => hasStoredLocalQueue(localQueueScope),
+    [localQueueScope],
+  );
+  const localQueueActivated =
+    activatedQueueScopeKey === localQueueScopeKey || hasStoredQueueForScope;
+  const hasLocalQueueItems =
+    localQueueItemsState.scopeKey === localQueueScopeKey &&
+    localQueueItemsState.hasItems;
+  const handleHasLocalQueueItemsChange = useCallback(
+    (hasItems: boolean) => {
+      setLocalQueueItemsState((current) =>
+        current.scopeKey === localQueueScopeKey && current.hasItems === hasItems
+          ? current
+          : { hasItems, scopeKey: localQueueScopeKey },
+      );
+    },
+    [localQueueScopeKey],
+  );
+  const hasTerminalFailureCandidate = useMemo(
+    () =>
+      agentStreaming.runStatuses.some(
+        (run) =>
+          Boolean(run.failure) ||
+          (!isRunWorking(run) &&
+            !run.replied &&
+            run.stop_reason !== "canceled" &&
+            run.stop_reason !== "cancelled"),
+      ),
+    [agentStreaming.runStatuses],
+  );
+  const shouldMountModelRecoverySlot =
+    localQueueActivated || hasLocalQueueItems || hasTerminalFailureCandidate;
   const peekSuppressedWithQueue =
-    peekSuppressed || queuedMessages.visibleItems.length > 0;
+    peekSuppressed ||
+    queuedMessages.visibleItems.length > 0 ||
+    hasLocalQueueItems;
   const agentPeek = useMemo(
     () => ({
       busyAgentIds,
@@ -801,9 +872,36 @@ export function RoomChatComposerSection({
         }
       }
       setPendingHighRiskSend(null);
+      if (
+        composition.deliveryMode === "queue" &&
+        composition.files.length === 0 &&
+        !(composition.documentContexts?.length ?? 0) &&
+        !composition.voiceLiveTurn
+      ) {
+        if (localQueueEnqueueRef.current) {
+          const queuedResult = localQueueEnqueueRef.current(composition);
+          if (!queuedResult.ok) return false;
+          setActivatedQueueScopeKey(localQueueScopeKey);
+          return;
+        }
+        return import("./model-recovery-lingerx/model-recovery-composer-slot").then(
+          ({ enqueueLocalQueueItem }) => {
+            const queuedResult = enqueueLocalQueueItem(localQueueScope, {
+              body: composition.body,
+              documentReferences: composition.documentReferences,
+              mentionTokens: composition.mentionTokens,
+              mentions: composition.mentions,
+              skillReferences: composition.skillReferences,
+            });
+            if (!queuedResult.ok) return false;
+            setActivatedQueueScopeKey(localQueueScopeKey);
+            return undefined;
+          },
+        );
+      }
       return commitSend(composition);
     },
-    [commitSend, slashCommands],
+    [commitSend, localQueueScope, localQueueScopeKey, slashCommands],
   );
 
   const handleAutoResumeAfterDecision = useCallback(async () => {
@@ -962,6 +1060,7 @@ export function RoomChatComposerSection({
     directPeerState.directoryUnavailable ||
     directPeerState.deleted ||
     queuedMessages.visibleItems.length ||
+    hasLocalQueueItems ||
     agentWorking ||
     backgroundTasks.length ||
     dockVisible ||
@@ -1072,6 +1171,45 @@ export function RoomChatComposerSection({
         pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
         showTargetAgents={room.kind !== "direct"}
       />
+      {shouldMountModelRecoverySlot ? (
+        <Suspense fallback={null}>
+          <ModelRecoveryComposerSlot
+            agentWorking={agentWorking}
+            canCompose={
+              !directPeerState.deleted && !directPeerState.directoryUnavailable
+            }
+            client={client}
+            computers={localComputers.data?.items}
+            currentActorId={currentActorId}
+            directAgentRegistration={directAgentRegistration}
+            directPeerDeleted={directPeerState.deleted}
+            directPeerUnavailable={directPeerState.directoryUnavailable}
+            enqueueRef={localQueueEnqueueRef}
+            eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
+            onHasLocalQueueItemsChange={handleHasLocalQueueItemsChange}
+            onOpenLocalModels={() =>
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/settings/models`,
+              )
+            }
+            onOpenModelSwitcher={
+              directAgentRegistration &&
+              currentActorId &&
+              directAgentRegistration.created_by?.id === currentActorId
+                ? () => setModelSwitcherOpenNonce((n) => n + 1)
+                : undefined
+            }
+            onSendMessage={commitSend}
+            orderedMessages={orderedMessages}
+            queueScope={localQueueScope}
+            room={room}
+            roomStatus={status}
+            runStatuses={agentStreaming.runStatuses}
+            sharedUpdateInFlightRef={sharedModelSwitchInFlightRef}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
       {airlockOverview &&
       airlockOverview.computer_id &&
       pendingAirlockDecisions.length > 0 ? (
@@ -1305,8 +1443,10 @@ export function RoomChatComposerSection({
                   <DirectAgentModelSwitch
                     client={client}
                     currentActorId={currentActorId}
+                    externalOpenNonce={modelSwitcherOpenNonce}
                     registration={directAgentRegistration}
                     roomId={roomId}
+                    sharedUpdateInFlightRef={sharedModelSwitchInFlightRef}
                     busy={
                       (agentAvailability.data?.items.find(
                         (item) =>

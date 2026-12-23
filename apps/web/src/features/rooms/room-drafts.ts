@@ -12,6 +12,8 @@ const roomComposerDraftPrefix = "linger.room-composer-draft:";
 const composerDraftFormat = "linger-composer-draft-v3";
 const roomComposerHistoryPrefix = "linger.room-composer-history:";
 const composerHistoryFormat = "linger-composer-history-v1";
+const localQueuedPromptsPrefix = "linger.local-queued-prompts.v1:";
+const localQueuedPromptsOwnerKey = "linger.local-queued-prompts-owner.v1";
 const composerHistoryLimit = 50;
 // Pasted logs and documents stay out of history, so a scope holds at most
 // about 100K characters and history cannot crowd drafts out of storage.
@@ -169,6 +171,47 @@ export function clearRoomDrafts() {
 /** Whether this browser holds a Room composer draft for any Account. */
 export function hasRoomDrafts(): boolean {
   return draftStorageEntries().length > 0;
+}
+
+/**
+ * Lightweight probe used by RoomChatComposerSection so the lazy local-queue
+ * bundle only loads on mount when persisted follow-up items exist for this
+ * scope or an owner switch needs cleanup.
+ */
+export function hasStoredLocalQueue(scope: {
+  readonly accountId: string;
+  readonly roomId: string;
+  readonly sideChatId?: string | null;
+  readonly tenantId: string;
+}): boolean {
+  if (!scope.accountId || !scope.tenantId || !scope.roomId) return false;
+  try {
+    const storage = resolveLocalStorage();
+    if (!storage) return false;
+    const ownerRaw = storage.getItem(localQueuedPromptsOwnerKey);
+    if (ownerRaw) {
+      const parsed: unknown = JSON.parse(ownerRaw);
+      if (
+        !isRecord(parsed) ||
+        parsed.accountId !== scope.accountId ||
+        parsed.tenantId !== scope.tenantId
+      ) {
+        return true;
+      }
+    }
+    const sideChat = scope.sideChatId?.trim() || "main";
+    const key = `${localQueuedPromptsPrefix}${[
+      scope.accountId,
+      scope.tenantId,
+      scope.roomId,
+      sideChat,
+    ]
+      .map(encodeURIComponent)
+      .join(":")}`;
+    return storage.getItem(key) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /** One snapshot of this tab's saved composer drafts, one entry per storage
