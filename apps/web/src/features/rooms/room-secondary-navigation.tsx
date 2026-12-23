@@ -22,6 +22,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -2824,24 +2825,26 @@ function NavSection({
   );
 }
 
-// The link and the buttons share tracks, so a click between controls still opens
-// the chat. Keep the heading and preview together for the Desktop text styles.
+// The first track centers the title, time and actions together. Details and
+// previews each have their own content-sized track, which collapses when empty.
+// The link spans the optional action footer so gaps still open the chat.
 const roomNavClass = cn(
-  "workspace-nav-row col-span-full row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center gap-0! rounded-lg py-0! pl-2 text-foreground",
-  "[&>:first-child]:row-span-2",
+  "workspace-nav-row col-span-full row-start-1 row-end-4 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center gap-0! rounded-lg py-0! pl-2 text-foreground",
+  "[&>:first-child]:row-span-3",
   "@max-[11rem]/room-row:[&>:first-child]:size-[28px]! @max-[11rem]/room-row:[&>:first-child]:mr-0!",
-  "@max-[10rem]/room-row:row-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-end-4",
+  "@max-[10rem]/room-row:row-end-5 @max-[10rem]/room-row:py-1!",
+  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-end-5 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:py-1!",
 );
 
 const roomRowTime = cn(
   "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:is(:hover,:has(:focus-visible),[data-menu-open])]/room:hidden",
-  "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-start pr-2 pt-[13px] text-2xs leading-4 tabular-nums text-app-muted",
-  "@max-[10rem]/room-row:col-start-1 @max-[10rem]/room-row:col-end-4 @max-[10rem]/room-row:row-start-3 @max-[10rem]/room-row:justify-self-start @max-[10rem]/room-row:self-center @max-[10rem]/room-row:pt-0",
-  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-start-3 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:self-center [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pt-0",
+  "room-row-time col-start-3 row-start-1 min-w-0 justify-self-end self-center pr-2 text-2xs leading-4 tabular-nums text-app-muted",
+  "@max-[10rem]/room-row:col-start-1 @max-[10rem]/room-row:col-end-4 @max-[10rem]/room-row:row-start-4 @max-[10rem]/room-row:justify-self-start @max-[10rem]/room-row:pr-0",
+  "[@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-start-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-end-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:justify-self-start [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pr-0",
 );
 
 const roomRowPreview = cn(
-  "room-row-preview col-start-2 -col-end-1 row-start-2 flex min-w-0 flex-wrap items-center gap-x-1.5 self-start pr-2 pb-2 pl-1.5 empty:hidden @max-[10rem]/room-row:pb-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pb-1",
+  "room-row-preview col-start-2 -col-end-1 row-start-3 flex min-w-0 flex-wrap items-center gap-x-1.5 self-start pr-2 pb-1 pl-1.5 empty:hidden",
   "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
   "[&>.row-reveal-hide]:max-w-full [&>.row-reveal-hide]:flex-wrap [&>.row-reveal-hide]:justify-end [&>.row-reveal-hide>.flex]:min-w-0",
 );
@@ -2910,9 +2913,7 @@ function NavRow({
           // Leave space for the compact avatar, two touch targets and gutters.
           // Even a wide rollup can wrap below the link instead of covering it.
           "@container/room-row relative grid min-h-[56px] min-w-0 flex-1 basis-[calc(100px+1.25rem)] grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]",
-          // An empty preview must not leave a phantom line under the name.
-          "has-[.room-row-preview:empty]:grid-rows-[auto_0] has-[.room-row-preview:empty]:[&_.room-row-heading]:self-center has-[.room-row-preview:empty]:[&_.room-row-heading]:py-0",
-          "[&:has(.room-row-heading+.room-row-preview:empty)_.room-row-actions>button]:self-center",
+          "grid-rows-[1fr_max-content_max-content]",
           draggable && "[&>.workspace-nav-row]:pl-4",
         )}
       >
@@ -2934,16 +2935,16 @@ function NavRow({
         <div
           className={cn(
             "room-row-actions contents [&>span]:col-span-full [&>span]:min-w-0 [&>span]:px-2 [&>span]:wrap-anywhere",
-            "[&>button]:z-1 [&>button]:col-start-4 [&>button]:row-start-1 [&>button]:size-[32px] [&>button]:self-start [&>button:last-child]:col-start-5 [&>button:last-child]:mr-1",
+            "[&>button]:z-1 [&>button]:col-start-4 [&>button]:row-start-1 [&>button]:size-[32px] [&>button]:self-center [&>button:last-child]:col-start-5 [&>button:last-child]:mr-1",
             // Keep both buttons tabbable without reserving the space at rest.
             "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:absolute",
             "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:right-0",
             "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:pointer-events-none",
             "[@media(hover:hover)_and_(pointer:fine)]:@min-[10rem]/room-row:group-[:not(:hover,:has(:focus-visible),[data-menu-open])]/room:[&>button]:opacity-0",
             // Coarse pointers and the smallest columns keep actions visible.
-            "@max-[10rem]/room-row:[&>button]:row-start-3",
-            "[@media(hover:none),(pointer:coarse)]:[&>button]:size-[36px] [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:row-start-3",
-            "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:size-[40px] [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:row-end-3 [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:self-center",
+            "@max-[10rem]/room-row:[&>button]:row-start-4 @max-[10rem]/room-row:[&>button]:mb-1",
+            "[@media(hover:none),(pointer:coarse)]:[&>button]:size-[36px] [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:row-start-4 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:[&>button]:mb-1",
+            "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:size-[40px] [@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:[&>button]:row-end-4",
           )}
         >
           {actions}
@@ -2996,7 +2997,7 @@ function RoomRowTitle({
   className?: string;
   /** The Room's name while it holds an unsent draft. */
   draftName?: string;
-  host?: AgentComputerIdentity;
+  host?: ReactNode;
   muted?: boolean;
   pinned: boolean;
   snoozed?: boolean;
@@ -3016,12 +3017,12 @@ function RoomRowTitle({
       : undefined;
   // Give text markers and host names the full second line in a narrow
   // column. Its width must not change when the two buttons replace the time.
-  const hasDetails = draftName || quietHint || host;
+  const hasDetails = Boolean(draftName || quietHint || host);
   return (
     <span
       className={cn(
-        !hasDetails && "room-row-heading",
-        "col-start-2 -col-end-1 row-start-1 grid min-w-0 grid-cols-subgrid self-end pt-[12px] pb-[2px] @max-[10rem]/room-row:pt-1 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:pt-1 text-sm leading-[18px] font-medium text-foreground",
+        "col-start-2 -col-end-1 row-start-1 row-end-3 grid min-w-0 grid-cols-subgrid grid-rows-subgrid items-center text-sm leading-[32px] font-medium text-foreground",
+        "@max-[10rem]/room-row:leading-5 [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:leading-5",
         "[@media(hover:none),(pointer:coarse)]:@min-[16rem]/room-row:col-end-4",
         className,
       )}
@@ -3033,14 +3034,14 @@ function RoomRowTitle({
           hasDetails && "@max-[19rem]/room-row:contents",
         )}
       >
-        <span className="flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full">
+        <span className="my-[2px] flex min-w-0 items-center gap-1 px-1.5 @max-[10rem]/room-row:col-span-full [@media(hover:none),(pointer:coarse)]:@max-[16rem]/room-row:col-span-full">
           <span className="min-w-0 truncate">{children}</span>
           {pinned ? <RoomPinnedMarker /> : null}
         </span>
         {hasDetails ? (
           <span
             className={cn(
-              "flex min-w-0 items-center gap-x-1 pr-1.5 @max-[19rem]/room-row:mt-[2px] @max-[19rem]/room-row:flex-wrap @max-[19rem]/room-row:col-span-full @max-[19rem]/room-row:pl-1.5",
+              "flex min-w-0 items-center gap-x-1 pr-1.5 @max-[19rem]/room-row:row-start-2 @max-[19rem]/room-row:mb-[2px] @max-[19rem]/room-row:flex-wrap @max-[19rem]/room-row:col-span-full @max-[19rem]/room-row:pl-1.5",
               host
                 ? "@min-[19rem]/room-row:max-w-[55%]"
                 : "@min-[19rem]/room-row:shrink-0",
@@ -3063,14 +3064,7 @@ function RoomRowTitle({
                 {quietHint.label}
               </span>
             ) : null}
-            {host ? (
-              <AgentHostTag
-                className="max-w-full! [&>span:last-child]:truncate @max-[19rem]/room-row:[&>span:first-child]:hidden"
-                identity={host}
-                variant="quiet"
-                showLocalName
-              />
-            ) : null}
+            {host}
           </span>
         ) : null}
       </span>
@@ -3117,16 +3111,17 @@ function DirectRoomLink({
   );
   const hasSecondLine = inactive || Boolean(room.latest_message);
   const host = showHostTag && !inactive ? computerIdentity : undefined;
+  const labelId = useId();
   return (
     <Link
       aria-current={active ? "page" : undefined}
       aria-label={
         inactive
           ? t(roomListMessages.deletedChat, { name: displayName })
-          : host
-            ? `${displayName} · ${host.computer.displayName}`
-            : displayName
+          : displayName
       }
+      id={host ? labelId : undefined}
+      aria-labelledby={host ? `${labelId} ${labelId}-host` : undefined}
       className={cn(roomNavClass, isOfflineComputer && "opacity-60")}
       aria-description={
         showLocalName && !host
@@ -3153,7 +3148,18 @@ function DirectRoomLink({
         <RoomRowTitle
           className={isOfflineComputer ? "text-app-muted" : undefined}
           draftName={draftName}
-          host={host}
+          host={
+            host ? (
+              <span id={`${labelId}-host`} className="contents">
+                <AgentHostTag
+                  className="max-w-full! shrink! [&>span:last-child]:truncate @max-[19rem]/room-row:[&>span:first-child]:hidden"
+                  identity={host}
+                  variant="quiet"
+                  showLocalName={showLocalName}
+                />
+              </span>
+            ) : null
+          }
           pinned={Boolean(room.pinned_at)}
         >
           {displayName}

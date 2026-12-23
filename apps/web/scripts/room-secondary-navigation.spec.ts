@@ -1,5 +1,5 @@
 // pnpm exec playwright test apps/web/scripts/room-secondary-navigation.spec.ts --workers=1
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { createServer, type ViteDevServer } from "vite";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +15,7 @@ test.afterAll(async () => {
   await server?.close();
 });
 
-test.beforeEach(async ({ page }) => {
+async function openList(page: Page, options = "") {
   const origin = server.resolvedUrls!.local[0]!;
   const html = await server.transformIndexHtml(
     "/index.html",
@@ -23,16 +23,16 @@ test.beforeEach(async ({ page }) => {
   );
   await page.route("**/*", (route) => {
     const url = route.request().url();
-    if (url === origin)
+    if (url === origin + options)
       return route.fulfill({ contentType: "text/html", body: html });
     if (!url.startsWith(origin) || url.startsWith(origin + "v0/"))
       return route.abort();
     return route.continue();
   });
-  await page.goto(origin);
+  await page.goto(origin + options);
   await expect(page.getByTestId("room-activity-time-room-all")).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
-});
+}
 
 async function box(locator: Locator) {
   return locator.evaluate((element) => {
@@ -52,6 +52,7 @@ async function size(row: Locator, width: number) {
 test("invisible controls leave space for the title and return focus after Escape", async ({
   page,
 }) => {
+  await openList(page);
   for (const id of ["room-all", "pinned"]) {
     const row = page.locator(`[data-room-row="${id}"]`);
     const title = row.getByText("Planning the autumn field trip", {
@@ -124,13 +125,12 @@ test("invisible controls leave space for the title and return focus after Escape
 test("same-name Agents keep visible and spoken computer names at the old cutoff", async ({
   page,
 }) => {
+  await openList(page, "?web");
   for (const name of ["Studio", "Laptop"]) {
     const row = page.locator(`[data-room-row="${name}"]`);
     const link = row.getByRole("link");
     await expect(link).toHaveAccessibleName(
-      name === "Studio"
-        ? "Planner · Studio"
-        : "Planner · Laptop on the far end of the shared studio",
+      name === "Studio" ? "Planner Studio" : "Planner Laptop on the…",
     );
     const host = row.locator("[data-agent-host-tag]");
     await expect(host).toHaveCSS("font-size", "11px");
@@ -160,6 +160,7 @@ test("same-name Agents keep visible and spoken computer names at the old cutoff"
 test("stacked task and Side Chat badges occupy just their widest control", async ({
   page,
 }) => {
+  await openList(page);
   const row = page.locator('[data-room-row="project"]');
   await size(row, 244);
   const toggle = row.getByTestId("agent-side-chats-toggle-project");
@@ -177,6 +178,7 @@ test("stacked task and Side Chat badges occupy just their widest control", async
 test("a chat without a preview keeps its title centered on a narrow mouse window", async ({
   page,
 }) => {
+  await openList(page);
   await page.setViewportSize({ width: 600, height: 812 });
   const row = page.locator('[data-room-row="empty"]');
   await size(row, 198);
@@ -192,11 +194,120 @@ test("a chat without a preview keeps its title centered on a narrow mouse window
   expect(more.top + more.bottom).toBeCloseTo(rest.top + rest.bottom, 0);
 });
 
+test("empty titles stay aligned with actions beside or above their details", async ({
+  page,
+}) => {
+  await openList(page, "?quiet");
+  const local = page.locator('[data-room-row="Laptop"]');
+  await expect(local.getByRole("link")).toHaveAccessibleName(
+    "Planner This computer",
+  );
+  await expect(local.getByText("This computer", { exact: true })).toBeVisible();
+  await expect(local.getByText("Draft")).toBeVisible();
+  await expect(page.getByText("Snoozed")).toBeVisible();
+  for (const id of ["empty", "pinned", "Laptop", "Studio"]) {
+    const row = page.locator(`[data-room-row="${id}"]`);
+    const title = row.getByText(/^(Planning the autumn field trip|Planner)$/);
+    const more = row.getByRole("button", { name: /More actions/ });
+    for (const width of [240, 340]) {
+      await page.mouse.move(600, 20);
+      await size(row, width);
+      const rest = await box(row);
+      const name = await box(title);
+      await row.hover({ position: { x: 12, y: 15 } });
+      await expect(more).toHaveCSS("opacity", "1");
+      const menu = await box(more);
+      expect(await box(row)).toEqual(rest);
+      expect((await box(title)).top).toBe(name.top);
+      expect(menu.top + menu.bottom).toBeCloseTo(name.top + name.bottom, 0);
+      if (width === 340) {
+        expect(name.top + name.bottom).toBeCloseTo(rest.top + rest.bottom, 0);
+        if (id === "Laptop") {
+          const host = await box(local.locator("[data-agent-host-tag]"));
+          expect(host.right).toBeLessThanOrEqual(
+            (await box(local.getByRole("button", { name: /New Side Chat/ })))
+              .left,
+          );
+        }
+      } else {
+        const detail = row.getByText(/^(Draft|Snoozed|Studio)$/).first();
+        expect((await box(detail)).top).toBeGreaterThanOrEqual(menu.bottom);
+      }
+    }
+  }
+});
+
+for (const options of ["?web", "?single"]) {
+  test(`larger text keeps the preview still and keyboard rings inside the row ${options}`, async ({
+    page,
+  }) => {
+    await openList(page, options);
+    const row = page.locator('[data-room-row="room-all"]');
+    const link = row.getByRole("link");
+    await expect(row.getByRole("button")).toHaveCount(
+      options === "?single" ? 1 : 2,
+    );
+    await size(row, 340);
+    const title = row.getByText("Planning the autumn field trip");
+    const preview = row.getByText("Meet at the trailhead.");
+    for (const scale of [100, 125, 150]) {
+      await page.mouse.move(600, 20);
+      await page.evaluate((size) => {
+        if (document.activeElement instanceof HTMLElement)
+          document.activeElement.blur();
+        document.documentElement.style.fontSize = size + "%";
+      }, scale);
+      const rest = await box(row);
+      const text = await box(preview);
+      const clock = await box(row.getByTestId("room-activity-time-room-all"));
+      const name = await box(title);
+      expect(clock.top + clock.bottom).toBeCloseTo(name.top + name.bottom, 0);
+      await link.hover({ position: { x: 12, y: 15 } });
+      expect(await box(row)).toEqual(rest);
+      expect(await box(preview)).toEqual(text);
+      await page.mouse.move(600, 20);
+      await link.focus();
+      await page.keyboard.press("Tab");
+      const focused = row.getByRole("button").first();
+      await expect(focused).toBeFocused();
+      await expect(focused).toHaveCSS("opacity", "1");
+      const button = await box(focused);
+      expect(button.top - rest.top).toBeGreaterThanOrEqual(2);
+      expect(button.top + button.bottom).toBeCloseTo(name.top + name.bottom, 0);
+      expect(await box(row)).toEqual(rest);
+      expect(await box(preview)).toEqual(text);
+    }
+  });
+}
+
+test("a failed read update sits below the chat and its buttons", async ({
+  page,
+}) => {
+  await openList(page, "?web");
+  const row = page.locator('[data-room-row="room-all"]');
+  await size(row, 198);
+  const link = row.getByRole("link");
+  await link.hover({ position: { x: 12, y: 15 } });
+  const more = row.getByRole("button", { name: /More actions/ });
+  const before = await box(link);
+  await more.click();
+  await page.getByRole("menuitem", { name: /Mark as read/i }).click();
+  const alert = row.getByRole("alert");
+  await expect(alert).toBeVisible();
+  await link.hover({ position: { x: 12, y: 15 } });
+  expect(await box(link)).toEqual(before);
+  const feedback = await box(alert);
+  expect(feedback.top).toBeGreaterThanOrEqual(before.bottom);
+  expect(feedback.top).toBeGreaterThanOrEqual((await box(more)).bottom);
+  expect(feedback.right).toBeLessThanOrEqual(before.right);
+});
+
 test.describe("touch", () => {
   test.use({ hasTouch: true, viewport: { width: 375, height: 812 } });
   test("the gap next to the actions still belongs to the busy parent chat", async ({
     page,
   }) => {
+    await openList(page);
     const row = page.locator('[data-room-row="project"]');
     await size(row, 194);
     await row.getByTestId("agent-side-chats-toggle-project").tap();
@@ -221,6 +332,7 @@ test.describe("touch", () => {
   test("keeps equal touch targets and the time, using a footer only when necessary", async ({
     page,
   }) => {
+    await openList(page);
     const row = page.locator('[data-room-row="room-all"]');
     const time = row.getByTestId("room-activity-time-room-all");
     const more = row.getByRole("button", { name: /More actions/ });
@@ -234,10 +346,12 @@ test.describe("touch", () => {
       expect(create.top).toBe(menu.top);
       expect((await box(time)).right).toBeLessThanOrEqual(create.left);
       if (width === 320) expect((await box(row)).height).toBe(56);
-      else
+      else {
+        expect((await box(row)).bottom - menu.bottom).toBeGreaterThanOrEqual(4);
         expect(create.top).toBeGreaterThanOrEqual(
           (await box(row.getByText("Meet at the trailhead."))).bottom,
         );
+      }
       await more.tap();
       await expect(page.getByRole("menu")).toBeVisible();
       await page.keyboard.press("Escape");

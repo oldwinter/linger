@@ -4,12 +4,36 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
-import { muteRoomMention } from "@/features/rooms/room-mention-snooze";
+import {
+  muteRoomMention,
+  setRoomMentionSnooze,
+} from "@/features/rooms/room-mention-snooze";
 import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+const options = new URLSearchParams(location.search);
+const quiet = options.has("quiet");
 const runtime = createTestTeamHubRuntime();
+if (options.has("single"))
+  Object.defineProperty(runtime.client.api, "POST", { value: undefined });
+if (!options.has("web")) {
+  document.documentElement.dataset.desktopShell = "";
+  Object.defineProperty(window, "lingerDesktop", {
+    value: {
+      computer: {
+        getStatus: async () => ({
+          activeOperations: 0,
+          bridge: "connected",
+          computerId: "Laptop",
+          runtime: "running",
+        }),
+        onStatus: () => () => {},
+      },
+    },
+  });
+}
 const { rooms, tenant, identity } = runtime.seed;
 const accountId = identity.account.id;
 const now = new Date();
@@ -23,6 +47,8 @@ const room = {
     raw_message: "Meet at the trailhead.",
     room_seq: 4,
   },
+  latest_room_seq: 4,
+  read_through_room_seq: 2,
   unread_message_count: 2,
 };
 const project = { ...room, id: "project" };
@@ -30,31 +56,42 @@ const empty = {
   ...room,
   id: "empty",
   latest_message: undefined,
+  read_through_room_seq: 4,
   unread_message_count: 0,
 };
 const pinned = {
-  ...room,
+  ...(quiet ? empty : room),
   id: "pinned",
   pinned_at: now.toISOString(),
-  latest_message: {
-    ...room.latest_message,
-    created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
-  },
+  latest_message: quiet
+    ? undefined
+    : {
+        ...room.latest_message,
+        created_at: new Date(now.getTime() - 2345 * 86_400_000).toISOString(),
+      },
 };
-writeRoomComposerDraft(
-  { accountId, roomId: pinned.id, tenantId: tenant.id },
-  {
-    body: "Unsent",
-    documentContexts: [],
-    documentReferences: [],
-    mentions: [],
-    skillReferences: [],
-  },
-);
+if (quiet)
+  setRoomMentionSnooze(
+    accountId,
+    empty.id,
+    new Date(now.getTime() + 3_600_000),
+    now,
+  );
+for (const roomId of quiet ? [pinned.id, "Laptop"] : [pinned.id])
+  writeRoomComposerDraft(
+    { accountId, roomId, tenantId: tenant.id },
+    {
+      body: "Unsent",
+      documentContexts: [],
+      documentReferences: [],
+      mentions: [],
+      skillReferences: [],
+    },
+  );
 muteRoomMention(accountId, pinned.id, now);
 
 const peers = ["Studio", "Laptop"].map((name) => ({
-  ...room,
+  ...(quiet ? empty : room),
   id: name,
   kind: "direct" as const,
   pinned_at: now.toISOString(),
@@ -67,6 +104,9 @@ const peers = ["Studio", "Laptop"].map((name) => ({
   },
 }));
 runtime.server
+  .on("PUT", "/v0/rooms/{roomId}/read-state", () =>
+    teamHubErrorResponse(503, "unavailable"),
+  )
   .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
     items: [
       {
@@ -85,7 +125,9 @@ runtime.server
     items: peers.map(({ id }) => ({
       computer_id: id,
       display_name:
-        id === "Laptop" ? "Laptop on the far end of the shared studio" : id,
+        id === "Laptop"
+          ? "Laptop on the far end of the shared studio"
+          : "Studio.local",
       status: "online",
       platform: "darwin",
       runtimes: [],
@@ -109,7 +151,6 @@ runtime.server
     })),
     page: { has_more: false },
   }));
-document.documentElement.dataset.desktopShell = "true";
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={new QueryClient()}>
     <TeamHubRuntimeProvider runtime={runtime}>

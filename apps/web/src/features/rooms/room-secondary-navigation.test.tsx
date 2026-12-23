@@ -50,6 +50,9 @@ import * as avatarImages from "./members/actor-avatar-image";
 import { agentOpeningMessages } from "./cards/agent-opening.messages";
 import { cardPromptsMessages } from "./cards/card-prompts.messages";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
+import { layoutKey } from "./living-ui/preference";
+import { setRoomMentionSnooze } from "./room-mention-snooze";
 import { writeCatchUpWalk } from "./catch-up";
 import { clearRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-storage";
 import { roomListMessages as roomList } from "./room-list.messages";
@@ -3180,6 +3183,30 @@ describe("Room navigation draft hint", () => {
     );
   }
 
+  it("keeps a draft and snoozed mentions on a chat without a message when the menu closes", async () => {
+    const empty = room("Studio", 0, 0);
+    writeRoomComposerDraft({ ...scope, roomId: empty.id }, draft("Unsent"));
+    const now = new Date();
+    setRoomMentionSnooze(
+      scope.accountId,
+      empty.id,
+      new Date(now.getTime() + 3_600_000),
+      now,
+    );
+    render(navigation([empty]));
+    const link = screen.getByRole("link", { name: empty.name });
+    const more = screen.getByRole("button", {
+      name: "More actions for Studio",
+    });
+    fireEvent.click(more);
+    fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+    expect(within(link).getByText("Draft")).toBeVisible();
+    expect(within(link).getByText("Snoozed")).toBeVisible();
+    expect(link).not.toHaveTextContent("Unsent");
+    expect(within(link).queryByTestId("room-activity-time-Studio")).toBeNull();
+  });
+
   it("marks only the Rooms that hold a draft", () => {
     writeRoomComposerDraft(
       { ...scope, roomId: "room-drafted" },
@@ -4522,6 +4549,114 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       name,
     };
   }
+
+  it("names same-name Agent links with the localized local label or the teammate and short computer name", async () => {
+    const local = makeDirectAgent("mini", "Planner");
+    const remote = makeDirectAgent("studio", "Planner");
+    const rooms = [local, remote].map((item) => ({
+      ...item,
+      pinned_at: item.created_at,
+    }));
+    const server = new TeamHubTestServer()
+      .allowUnhandledRoutes()
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [
+          {
+            computer_id: local.id,
+            display_name: "Mini.local",
+            platform: "darwin",
+            status: "online",
+            runtimes: [],
+            workspace_grants: [],
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: rooms.map((item) => ({
+          actor: item.direct_peer,
+          agent_type: "general",
+          created_by: item.created_by,
+          status: "active",
+          runtime: {
+            placement: {
+              type: "local",
+              computer_id: item.id,
+              runtime_type: "codex",
+              workspace_grant_id: "grant",
+            },
+          },
+        })),
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agent-availability", () => ({
+        items: [
+          {
+            actor_id: remote.direct_peer!.id,
+            availability: {
+              active_task_count: 0,
+              label: "Online",
+              status: "online",
+            },
+            local_runtime_status: {
+              computer_id: remote.id,
+              computer_status: "online",
+              display_name: "Jenny-Studio.local",
+              runtime_type: "codex",
+              status: "ready",
+            },
+          },
+        ],
+        page: { has_more: false },
+      }));
+    vi.stubGlobal("lingerDesktop", {
+      computer: {
+        getStatus: async () => ({
+          activeOperations: 0,
+          bridge: "connected",
+          computerId: local.id,
+          runtime: "running",
+        }),
+        onStatus: () => () => {},
+      },
+    });
+    try {
+      renderPinnedNavigation(rooms, server);
+      const mine = await screen.findByRole("link", {
+        name: "Planner This computer",
+      });
+      const theirs = await screen.findByRole("link", {
+        name: "Planner Jenny · Studio",
+      });
+      expect(within(mine).getByText("This computer")).toBeVisible();
+      expect(within(theirs).getByText("Jenny · Studio")).toBeVisible();
+      await act(() => setLanguage("zh-CN"));
+      expect(mine).toHaveAccessibleName(
+        `Planner ${zhCN.agentComputer.thisComputer}`,
+      );
+      expect(
+        within(mine).getByText(zhCN.agentComputer.thisComputer),
+      ).toBeVisible();
+      expect(theirs).toHaveAccessibleName("Planner Jenny · Studio");
+
+      localStorage.setItem(
+        layoutKey(local.tenant_id, undefined, local.id),
+        JSON.stringify({ variant: "A", reveal: false, expiresAt: null }),
+      );
+      act(() => {
+        setExperimentalFeatureEnabled(undefined, "living-ui", true);
+      });
+      const named = zhCN.agentComputer.hostTagLocalNamed.replace(
+        "{name}",
+        "Mini",
+      );
+      const labeled = await screen.findByRole("link", {
+        name: `Planner ${named}`,
+      });
+      expect(within(labeled).getByText(named)).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("keeps Room actions beside the link and unread state in the preview, even without a creation action", () => {
     const direct = makeDirectAgent("dm-a", "Design", new Date().toISOString());
