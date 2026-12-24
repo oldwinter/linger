@@ -1,0 +1,3715 @@
+{
+  "base": "a90f34534859355ccd25616486ac6b28c4d7a157",
+  "head": "3043deef7188de321b3f12ed1fd77ee10590fac6",
+  "source": "Chromium Accessibility.getFullAXTree and exact link role queries in the production Web client using synthetic TeamHub responses. URL origins and tenant segments removed. Keyboard entry was scoped by row on the baseline and by accessible name on the head. Unavailable states use a synthetic desktop bridge. No native screen reader was tested.",
+  "runs": [
+    {
+      "before": {
+        "browser": "149.0.7827.55",
+        "lang": "zh-CN",
+        "theme": "light",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          }
+        ],
+        "navigation": [
+          {
+            "name": "打开",
+            "expected": "/settings/voice",
+            "actual": "/settings/voice"
+          },
+          {
+            "name": "打开",
+            "expected": "/settings/computers",
+            "actual": "/settings/computers"
+          },
+          {
+            "name": "打开",
+            "expected": "/automations",
+            "actual": "/automations"
+          },
+          {
+            "name": "打开",
+            "expected": "/rooms/catch-up",
+            "actual": "/rooms/catch-up"
+          },
+          {
+            "name": "打开",
+            "expected": "/library/wiki",
+            "actual": "/library/wiki"
+          },
+          {
+            "name": "打开",
+            "expected": "/moments",
+            "actual": "/moments"
+          },
+          {
+            "name": "打开",
+            "expected": "/dashboard",
+            "actual": "/dashboard"
+          },
+          {
+            "name": "打开",
+            "expected": "/apps",
+            "actual": "/apps"
+          },
+          {
+            "name": "打开",
+            "expected": "/settings/phones",
+            "actual": "/settings/phones"
+          }
+        ],
+        "errors": [],
+        "switchRestored": true
+      },
+      "after": {
+        "browser": "149.0.7827.55",
+        "lang": "zh-CN",
+        "theme": "light",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 5
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          }
+        ],
+        "navigation": [
+          {
+            "name": "打开语音与实时转写",
+            "expected": "/settings/voice",
+            "actual": "/settings/voice"
+          },
+          {
+            "name": "打开电脑自动化操控",
+            "expected": "/settings/computers",
+            "actual": "/settings/computers"
+          },
+          {
+            "name": "打开自动化与主动巡检",
+            "expected": "/automations",
+            "actual": "/automations"
+          },
+          {
+            "name": "打开会话卡片（Room Deck）",
+            "expected": "/rooms/catch-up",
+            "actual": "/rooms/catch-up"
+          },
+          {
+            "name": "打开个人知识库 Wiki",
+            "expected": "/library/wiki",
+            "actual": "/library/wiki"
+          },
+          {
+            "name": "打开个人脉搏",
+            "expected": "/moments",
+            "actual": "/moments"
+          },
+          {
+            "name": "打开工作项看板",
+            "expected": "/dashboard",
+            "actual": "/dashboard"
+          },
+          {
+            "name": "打开外部连接器与 IM 渠道",
+            "expected": "/apps",
+            "actual": "/apps"
+          },
+          {
+            "name": "打开移动端伴侣与多端 Mesh",
+            "expected": "/settings/phones",
+            "actual": "/settings/phones"
+          }
+        ],
+        "errors": [],
+        "switchRestored": true
+      }
+    },
+    {
+      "before": {
+        "browser": "149.0.7827.55",
+        "lang": "zh-CN",
+        "theme": "dark",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "打开",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          }
+        ],
+        "navigation": [],
+        "errors": []
+      },
+      "after": {
+        "browser": "149.0.7827.55",
+        "lang": "zh-CN",
+        "theme": "dark",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 5
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "桌面灵动岛 HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "全局快问与随手记",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "集成终端工作空间",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "语音与实时转写",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "电脑自动化操控",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "自动化与主动巡检",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "会话卡片（Room Deck）",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人知识库 Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "个人脉搏",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "工作项看板",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "外部连接器与 IM 渠道",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "移动端伴侣与多端 Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "打开语音与实时转写",
+                "switch": "语音与实时转写",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开电脑自动化操控",
+                "switch": "电脑自动化操控",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开自动化与主动巡检",
+                "switch": "自动化与主动巡检",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开会话卡片（Room Deck）",
+                "switch": "会话卡片（Room Deck）",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人知识库 Wiki",
+                "switch": "个人知识库 Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开个人脉搏",
+                "switch": "个人脉搏",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开工作项看板",
+                "switch": "工作项看板",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开外部连接器与 IM 渠道",
+                "switch": "外部连接器与 IM 渠道",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "打开移动端伴侣与多端 Mesh",
+                "switch": "移动端伴侣与多端 Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          }
+        ],
+        "navigation": [],
+        "errors": []
+      }
+    },
+    {
+      "before": {
+        "browser": "149.0.7827.55",
+        "lang": "en",
+        "theme": "light",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          }
+        ],
+        "navigation": [
+          {
+            "name": "Open",
+            "expected": "/settings/voice",
+            "actual": "/settings/voice"
+          },
+          {
+            "name": "Open",
+            "expected": "/settings/computers",
+            "actual": "/settings/computers"
+          },
+          {
+            "name": "Open",
+            "expected": "/automations",
+            "actual": "/automations"
+          },
+          {
+            "name": "Open",
+            "expected": "/rooms/catch-up",
+            "actual": "/rooms/catch-up"
+          },
+          {
+            "name": "Open",
+            "expected": "/library/wiki",
+            "actual": "/library/wiki"
+          },
+          {
+            "name": "Open",
+            "expected": "/moments",
+            "actual": "/moments"
+          },
+          {
+            "name": "Open",
+            "expected": "/dashboard",
+            "actual": "/dashboard"
+          },
+          {
+            "name": "Open",
+            "expected": "/apps",
+            "actual": "/apps"
+          },
+          {
+            "name": "Open",
+            "expected": "/settings/phones",
+            "actual": "/settings/phones"
+          }
+        ],
+        "errors": [],
+        "switchRestored": true
+      },
+      "after": {
+        "browser": "149.0.7827.55",
+        "lang": "en",
+        "theme": "light",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 5
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          }
+        ],
+        "navigation": [
+          {
+            "name": "Open Voice & Transcription",
+            "expected": "/settings/voice",
+            "actual": "/settings/voice"
+          },
+          {
+            "name": "Open Computer Automation",
+            "expected": "/settings/computers",
+            "actual": "/settings/computers"
+          },
+          {
+            "name": "Open Automations & Look Around",
+            "expected": "/automations",
+            "actual": "/automations"
+          },
+          {
+            "name": "Open Room Deck",
+            "expected": "/rooms/catch-up",
+            "actual": "/rooms/catch-up"
+          },
+          {
+            "name": "Open Personal Wiki",
+            "expected": "/library/wiki",
+            "actual": "/library/wiki"
+          },
+          {
+            "name": "Open Personal Pulse",
+            "expected": "/moments",
+            "actual": "/moments"
+          },
+          {
+            "name": "Open Work Dashboard",
+            "expected": "/dashboard",
+            "actual": "/dashboard"
+          },
+          {
+            "name": "Open External Connectors & IM",
+            "expected": "/apps",
+            "actual": "/apps"
+          },
+          {
+            "name": "Open Mobile Companion & Mesh",
+            "expected": "/settings/phones",
+            "actual": "/settings/phones"
+          }
+        ],
+        "errors": [],
+        "switchRestored": true
+      }
+    },
+    {
+      "before": {
+        "browser": "149.0.7827.55",
+        "lang": "en",
+        "theme": "dark",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": false
+              },
+              {
+                "role": "link",
+                "name": "Open",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": false
+              }
+            ],
+            "uniqueTarget": 0
+          }
+        ],
+        "navigation": [],
+        "errors": []
+      },
+      "after": {
+        "browser": "149.0.7827.55",
+        "lang": "en",
+        "theme": "dark",
+        "groups": [
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          },
+          {
+            "group": "workspace",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 5
+          },
+          {
+            "group": "automation",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "connectivity",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 2
+          },
+          {
+            "group": "all",
+            "sizes": [
+              1440,
+              1440
+            ],
+            "switches": [
+              {
+                "title": "Dynamic Island HUD",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Quick Ask & Quick Note",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Terminal Workspace",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Voice & Transcription",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Computer Automation",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Automations & Look Around",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Room Deck",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Wiki",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Personal Pulse",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Work Dashboard",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "External Connectors & IM",
+                "checked": true,
+                "disabled": false
+              },
+              {
+                "title": "Mobile Companion & Mesh",
+                "checked": true,
+                "disabled": false
+              }
+            ],
+            "links": [
+              {
+                "role": "link",
+                "name": "Open Voice & Transcription",
+                "switch": "Voice & Transcription",
+                "target": "/settings/voice",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Computer Automation",
+                "switch": "Computer Automation",
+                "target": "/settings/computers",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Automations & Look Around",
+                "switch": "Automations & Look Around",
+                "target": "/automations",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Room Deck",
+                "switch": "Room Deck",
+                "target": "/rooms/catch-up",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Wiki",
+                "switch": "Personal Wiki",
+                "target": "/library/wiki",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Personal Pulse",
+                "switch": "Personal Pulse",
+                "target": "/moments",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Work Dashboard",
+                "switch": "Work Dashboard",
+                "target": "/dashboard",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open External Connectors & IM",
+                "switch": "External Connectors & IM",
+                "target": "/apps",
+                "uniqueTarget": true
+              },
+              {
+                "role": "link",
+                "name": "Open Mobile Companion & Mesh",
+                "switch": "Mobile Companion & Mesh",
+                "target": "/settings/phones",
+                "uniqueTarget": true
+              }
+            ],
+            "uniqueTarget": 9
+          }
+        ],
+        "navigation": [],
+        "errors": []
+      }
+    }
+  ],
+  "availability": [
+    {
+      "lang": "zh-CN",
+      "before": [
+        {
+          "title": "电脑自动化操控",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"打开\":"
+        },
+        {
+          "title": "移动端伴侣与多端 Mesh",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"打开\":"
+        },
+        {
+          "title": "工作项看板",
+          "checked": false,
+          "disabled": false,
+          "link": null
+        }
+      ],
+      "after": [
+        {
+          "title": "电脑自动化操控",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"打开电脑自动化操控\":"
+        },
+        {
+          "title": "移动端伴侣与多端 Mesh",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"打开移动端伴侣与多端 Mesh\":"
+        },
+        {
+          "title": "工作项看板",
+          "checked": false,
+          "disabled": false,
+          "link": null
+        }
+      ]
+    },
+    {
+      "lang": "en",
+      "before": [
+        {
+          "title": "Computer Automation",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"Open\":"
+        },
+        {
+          "title": "Mobile Companion & Mesh",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"Open\":"
+        },
+        {
+          "title": "Work Dashboard",
+          "checked": false,
+          "disabled": false,
+          "link": null
+        }
+      ],
+      "after": [
+        {
+          "title": "Computer Automation",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"Open Computer Automation\":"
+        },
+        {
+          "title": "Mobile Companion & Mesh",
+          "checked": true,
+          "disabled": true,
+          "link": "- link \"Open Mobile Companion & Mesh\":"
+        },
+        {
+          "title": "Work Dashboard",
+          "checked": false,
+          "disabled": false,
+          "link": null
+        }
+      ]
+    }
+  ]
+}
