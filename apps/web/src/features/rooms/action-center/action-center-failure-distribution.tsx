@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/telemetry-viz";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubTenantUsageFailureCodeCount as FailureCount } from "@/features/teamhub/teamhub-types";
 import {
   tenantUsageSummaryQueryOptions,
   type TenantUsageSummaryFilters,
@@ -20,6 +21,7 @@ import type { RuntimeExecutionFailure } from "../runtime-status/runtime-presenta
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import { actionCenterMessages as m } from "./action-center.messages";
 import { liveCenterFailureCodesMessages as fm } from "./live-center-failure-codes.messages";
+import { liveCenterFailureScopeMessages as scope } from "./live-center-failure-scope.messages";
 
 interface AttentionFailureEntry {
   readonly failed?: boolean;
@@ -153,9 +155,7 @@ function collectLocalFailureDistribution(
       if (thread.failed) addFailure(thread.failedRun);
     }
   }
-  return [...counts.entries()]
-    .map(([code, count]) => ({ code, count }))
-    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+  return [...counts].map(([code, count]) => ({ code, count }));
 }
 
 export function ActionCenterFailureDistribution({
@@ -214,10 +214,7 @@ function ActionCenterWeeklyFailureDistribution({
   tenantId,
 }: {
   readonly client: TeamHubClient;
-  readonly fallbackItems: readonly {
-    readonly code: string;
-    readonly count: number;
-  }[];
+  readonly fallbackItems: readonly FailureCount[];
   readonly tenantId: string;
 }) {
   const weeklyUsageSummary = useQuery({
@@ -226,44 +223,80 @@ function ActionCenterWeeklyFailureDistribution({
     retry: false,
     staleTime: 30_000,
   });
-  const items = useMemo(() => {
-    const fromSummary = weeklyUsageSummary.data?.by_failure_code ?? [];
-    if (fromSummary.length > 0) {
-      return fromSummary
-        .filter((item) => item.count > 0)
-        .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
-    }
-    return fallbackItems;
-  }, [fallbackItems, weeklyUsageSummary.data?.by_failure_code]);
-  return <ActionCenterFailureDistributionStrip items={items} />;
+  const summary = weeklyUsageSummary.data;
+  if (
+    !Array.isArray(summary?.by_failure_code) ||
+    !summary.by_failure_code.length
+  ) {
+    return <ActionCenterFailureDistributionStrip items={fallbackItems} />;
+  }
+  if (summary.tenant_id !== tenantId || summary.range !== WEEKLY_RANGE.range)
+    return null;
+  return (
+    <ActionCenterFailureDistributionStrip
+      failedRuns={summary.kpi?.failed_runs}
+      items={summary.by_failure_code}
+    />
+  );
+}
+
+function failureDistribution(items: readonly FailureCount[]) {
+  const codes = new Set<string>();
+  let total = 0;
+  for (const item of items) {
+    if (typeof item?.code !== "string") return null;
+    const code = item.code.trim().toLowerCase();
+    if (
+      !code ||
+      codes.has(code) ||
+      !Number.isSafeInteger(item.count) ||
+      item.count <= 0
+    )
+      return null;
+    codes.add(code);
+    total += item.count;
+  }
+  if (!Number.isSafeInteger(total) || total === 0) return null;
+
+  const visible = [...items]
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+    .slice(0, MAX_VISIBLE_FAILURE_CODES);
+  return { total, visible };
 }
 
 function ActionCenterFailureDistributionStrip({
+  failedRuns,
   items,
 }: {
-  readonly items: readonly { readonly code: string; readonly count: number }[];
+  readonly failedRuns?: number;
+  readonly items: readonly FailureCount[];
 }) {
   const t = useT();
-  const positiveItems = items.filter(
-    (item) => Number.isFinite(item.count) && item.count > 0,
-  );
-  const total = positiveItems.reduce((sum, item) => sum + item.count, 0);
-  if (total <= 0) return null;
+  const distribution = useMemo(() => failureDistribution(items), [items]);
+  if (!distribution) return null;
+  const { total, visible } = distribution;
+  // The bar is based on code counts. The separately aggregated weekly KPI
+  // can confirm their completeness, but never supplies missing categories.
+  const omitted = total - visible.reduce((sum, item) => sum + item.count, 0);
+  const note =
+    omitted > 0
+      ? failedRuns === total
+        ? t(scope.unlisted, { visible: visible.length, count: omitted })
+        : t(scope.shown, { visible: visible.length })
+      : null;
 
-  const visibleItems = positiveItems
-    .slice(0, MAX_VISIBLE_FAILURE_CODES)
-    .map((item, idx) => {
-      const label = formatFailureCodeBadge(item.code, t);
-      const color =
-        FAILURE_DISTRIBUTION_COLORS[idx % FAILURE_DISTRIBUTION_COLORS.length] ??
-        FAILURE_DISTRIBUTION_COLORS[0];
-      return {
-        code: item.code,
-        color,
-        count: item.count,
-        label,
-      };
-    });
+  const visibleItems = visible.map((item, idx) => {
+    const label = formatFailureCodeBadge(item.code, t);
+    const color =
+      FAILURE_DISTRIBUTION_COLORS[idx % FAILURE_DISTRIBUTION_COLORS.length] ??
+      FAILURE_DISTRIBUTION_COLORS[0];
+    return {
+      code: item.code,
+      color,
+      count: item.count,
+      label,
+    };
+  });
 
   const segments: SegmentedBarSegment[] = visibleItems.map((item) => ({
     id: item.code,
@@ -286,9 +319,9 @@ function ActionCenterFailureDistributionStrip({
       }),
     )
     .join(t(fm.failureDistributionAriaSeparator));
-  const ariaLabel = ariaSummary
-    ? t(fm.failureDistributionAriaSummary, { summary: ariaSummary })
-    : t(m.failureDistributionAria);
+  const ariaLabel = t(fm.failureDistributionAriaSummary, {
+    summary: ariaSummary,
+  });
 
   return (
     <div
@@ -304,7 +337,9 @@ function ActionCenterFailureDistributionStrip({
         </span>
       </div>
       <SegmentedBar
-        ariaLabel={ariaLabel}
+        ariaLabel={
+          note ? t(scope.withNote, { summary: ariaLabel, note }) : ariaLabel
+        }
         height="xs"
         segments={segments}
         total={total}
@@ -323,6 +358,11 @@ function ActionCenterFailureDistributionStrip({
           </span>
         ))}
       </div>
+      {note ? (
+        <p aria-hidden="true" className="mt-2 text-[11px] text-app-muted">
+          {note}
+        </p>
+      ) : null}
     </div>
   );
 }

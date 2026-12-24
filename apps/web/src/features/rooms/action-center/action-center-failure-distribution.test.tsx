@@ -4,6 +4,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
@@ -11,10 +12,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { tenantUsageSummaryQueryKey } from "@/features/usage-telemetry/usage-telemetry-queries";
 import { formatWakeSource } from "@/features/work-items/work-item-external-links";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import dismissZhCN from "@/i18n/locales/lingerx/live-center-dismiss.zh-CN.json";
 import failureCodesZhCN from "@/i18n/locales/lingerx/live-center-failure-codes.zh-CN.json";
+import failureScopeZhCN from "@/i18n/locales/lingerx/live-center-failure-scope.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { emptyTenantUsageSummary } from "@/test/teamhub-usage-summary-fixture";
@@ -57,7 +60,175 @@ function makeRoom(
   };
 }
 
+const codes = [
+  "rate_limited",
+  "execution_failed",
+  "interrupted",
+  "computer_unavailable",
+  "reply_undelivered",
+  "model_unavailable",
+  "reply_not_sent",
+  "network_error",
+  "model_service_error",
+];
+
+function failureRows(counts: number[]) {
+  return counts.map((count, i) => ({ code: codes[i], count })).reverse();
+}
+
+async function renderWeeklyDistribution(
+  rows: unknown,
+  failed: unknown,
+  overrides: Record<string, unknown> = {},
+) {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const queryClient = new QueryClient();
+  const summary = emptyTenantUsageSummary(tenantId, "7d");
+  queryClient.setQueryData(tenantUsageSummaryQueryKey(tenantId), {
+    ...summary,
+    kpi: { ...summary.kpi, failed_runs: failed, total_runs: failed },
+    by_failure_code: rows,
+    ...overrides,
+  });
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LiveCenterPanel
+            failedRoomIds={[]}
+            rooms={[]}
+            runningRoomIds={[]}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  await waitFor(() =>
+    expect(screen.queryByTestId("live-center-loading")).toBeNull(),
+  );
+}
+
 describe("ActionCenterFailureDistribution", () => {
+  it.each([
+    { total: 396, counts: [170, 134, 40, 22, 16, 7, 4, 2, 1], omitted: 7 },
+    { total: 375, counts: [157, 134, 40, 22, 16, 3, 2, 1], omitted: 3 },
+    { total: 390, counts: [170, 134, 40, 22, 16, 7, 1], omitted: 1 },
+  ])(
+    "explains the unlisted share of $total failures on both tabs (#2060)",
+    async ({ total, counts, omitted }) => {
+      await renderWeeklyDistribution(failureRows(counts), total);
+      const note = `Top 6 error codes shown. ${omitted} ${omitted === 1 ? "failure" : "failures"} not listed.`;
+      for (const tab of ["all", "needs-you"]) {
+        fireEvent.click(screen.getByTestId(`live-center-tab-${tab}`));
+        const strip = screen.getByTestId("action-center-failure-distribution");
+        expect(strip).toHaveTextContent(`${total} failures`);
+        expect(within(strip).getByText(note)).toBeVisible();
+        const bar = within(strip).getByRole("img");
+        expect(bar.getAttribute("aria-label")).toContain(note);
+        const segments = bar.querySelectorAll<HTMLElement>("[data-segment-id]");
+        expect(segments).toHaveLength(6);
+        expect(
+          within(strip).getAllByTestId(/^action-center-failure-code-/),
+        ).toHaveLength(6);
+        segments.forEach((segment, i) => {
+          expect(segment.dataset.segmentId).toBe(codes[i]);
+          expect(parseFloat(segment.style.width)).toBeCloseTo(
+            (counts[i]! / total) * 100,
+          );
+          expect(
+            within(strip).getByTestId(`action-center-failure-code-${codes[i]}`),
+          ).toHaveTextContent(String(counts[i]));
+        });
+      }
+    },
+  );
+
+  it("keeps the same localized scope in the legend and accessible name", async () => {
+    await setLanguage("zh-CN");
+    await renderWeeklyDistribution(
+      failureRows([170, 134, 40, 22, 16, 7, 4, 2, 1]),
+      396,
+    );
+    const note = failureScopeZhCN.liveCenterFailureScopeLingerx.unlisted.other
+      .replace("{visible}", "6")
+      .replace("{count}", "7");
+    for (const tab of ["all", "needs-you"]) {
+      fireEvent.click(screen.getByTestId(`live-center-tab-${tab}`));
+      const strip = screen.getByTestId("action-center-failure-distribution");
+      expect(within(strip).getByText(note)).toBeVisible();
+      expect(
+        within(strip).getByRole("img").getAttribute("aria-label"),
+      ).toContain(note);
+    }
+  });
+
+  it.each([
+    { counts: [9, 8, 7, 6, 5, 4], total: 39 },
+    { counts: [9, 8], total: 17 },
+    { counts: [9, 8], total: 20 },
+  ])(
+    "does not infer omitted categories from $counts and KPI $total",
+    async ({ counts, total }) => {
+      await renderWeeklyDistribution(failureRows(counts), total);
+      const strip = screen.getByTestId("action-center-failure-distribution");
+      expect(strip).not.toHaveTextContent("error codes shown");
+      expect(within(strip).getByRole("img")).not.toHaveAccessibleName(
+        /shown|not listed/,
+      );
+    },
+  );
+
+  it.each([undefined, null, 0, -1, 34, 36, 35.5, "35", Number.NaN, Infinity])(
+    "does not quantify an unverified remainder with failed_runs=%s",
+    async (failed) => {
+      await renderWeeklyDistribution(
+        failureRows([8, 7, 6, 5, 4, 3, 2]),
+        failed,
+      );
+      const strip = screen.getByTestId("action-center-failure-distribution");
+      expect(strip).toHaveTextContent("35 failures");
+      expect(strip).toHaveTextContent("6 error codes shown.");
+      expect(strip).not.toHaveTextContent("not listed");
+      expect(within(strip).getByRole("img")).not.toHaveAccessibleName(
+        /not listed/,
+      );
+    },
+  );
+
+  it.each([
+    { rows: [], failed: 0 },
+    { rows: undefined, failed: 35 },
+    { rows: null, failed: 35 },
+    { rows: [{ code: "timeout", count: 0 }], failed: 0 },
+    { overrides: { tenant_id: "other" } },
+    { overrides: { range: "30d" } },
+    ...[
+      null,
+      { count: 2 },
+      { code: " ", count: 2 },
+      { code: "timeout" },
+      { code: "rate_limited", count: 2 },
+      { code: " RATE_LIMITED ", count: 2 },
+      ...[0, -2, 1.5, "2", Number.NaN, Infinity, Number.MAX_SAFE_INTEGER].map(
+        (count) => ({ code: "timeout", count }),
+      ),
+    ].map((row) => ({ rows: [...failureRows([8, 7, 6, 5, 4, 3, 2]), row] })),
+  ])(
+    "rejects an empty, invalid or out-of-scope distribution %j",
+    async (sample) => {
+      await renderWeeklyDistribution(
+        "rows" in sample ? sample.rows : failureRows([8, 7, 6, 5, 4, 3, 2]),
+        "failed" in sample ? sample.failed : 35,
+        "overrides" in sample ? sample.overrides : {},
+      );
+      expect(
+        screen.queryByTestId("action-center-failure-distribution"),
+      ).toBeNull();
+    },
+  );
+
   it("renders a 7-day failure code distribution strip above failed rooms", () => {
     const failedRoomA = makeRoom("room-fail-a", { name: "Deploy Ops" });
     const failedRoomB = makeRoom("room-fail-b", { name: "Release Check" });
