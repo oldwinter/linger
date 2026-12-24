@@ -339,6 +339,9 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 		out.Error = withStderr(out.Error, "codex", proc.stderr.Tail())
 		if diagnostics := proc.exitDiagnostics(); !diagnostics.empty() {
 			out.Diagnostics.ExitCode, out.Diagnostics.Signal = diagnostics.ExitCode, diagnostics.Signal
+			if proc.readOnlySweep && failure.initExit && confirmed && ctx.Err() == nil {
+				out.PublicDetail = "Codex exited while initializing the read-only sweep. Check Local Computer diagnostics and whether this Codex version supports read-only sweeps."
+			}
 		}
 	}
 	if failure.setup && setupMethod != "" {
