@@ -1013,3 +1013,84 @@ func TestRelayLiveKeyEditRetiresOldClient(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayPendingPairingEdits(t *testing.T) {
+	for _, edit := range []string{"route", "replace", "clear"} {
+		t.Run(edit, func(t *testing.T) {
+			key, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{key: key, code: "901234", apiHandler: testTeamHubMux(0)}
+			uri, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+				Name: "Pending", Invite: "pending_edit", HostKey: relaytransport.EncodeKey(key.Public),
+				Relay: "ws" + strings.TrimPrefix(gw.start(t).URL, "http"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+			t.Cleanup(s.Close)
+			h, err := s.PairWithRelayURI(t.Context(), uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := s.ConnectionContext()
+			s.mu.RLock()
+			client, gen := s.client, s.connGen
+			s.mu.RUnlock()
+			if client == nil || s.Snapshot().RelayPendingCode != gw.code || s.Client() != nil {
+				t.Fatal("expected approval wait without workspace access")
+			}
+			tr := client.RelayTransport()
+			pending := tr.Session()
+			if pending == nil || !pending.Pending() {
+				t.Fatal("missing pending Noise session")
+			}
+			if edit == "route" {
+				// Explicit withdrawal removes the invite URL from the advertised
+				// fallbacks. A manual preference alone should leave fallbacks intact.
+				s.mergeRelayWelcome(h.ID, gen, h.AddedAt, relaytransport.WelcomePayload{Relays: []relaytransport.RelayEndpoint{}})
+				replacement := &pendingTestGateway{key: key, code: "901235", apiHandler: testTeamHubMux(0)}
+				route := "ws" + strings.TrimPrefix(replacement.start(t).URL, "http")
+				if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &route, PreferredRoute: new(config.RoutePreferenceRelay)}); err != nil {
+					t.Fatal(err)
+				}
+				if tr.Session() == pending || tr.Diagnostics().PreferredRoute != relaytransport.RouteRelay {
+					t.Fatal("pending client kept withdrawn route or old preference")
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for s.Snapshot().RelayPendingCode != replacement.code && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if snap := s.Snapshot(); snap.RelayPendingCode != replacement.code || snap.ActiveEndpoint != route || snap.WorkspaceVerified || s.Client() != nil {
+					t.Fatal("approval wait did not move to the new relay in isolation")
+				}
+				return
+			}
+			publicKey := ""
+			if edit == "replace" {
+				next, err := relaytransport.GenerateKeyPair()
+				if err != nil {
+					t.Fatal(err)
+				}
+				publicKey = relaytransport.EncodeKey(next.Public)
+			}
+			if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &publicKey}); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() == nil || tr.Session() != nil {
+				t.Fatal("retired computer still awaiting approval")
+			}
+			// Deliver an approval already read by the old waiter before cancellation.
+			s.activateApprovedRelayHost(ctx, gen, h, client)
+			if saved, ok := cfg.Host(h.ID); !ok || !saved.LastConnectedAt.Equal(h.LastConnectedAt) {
+				t.Fatal("late approval recorded a connection on the replacement profile")
+			}
+			if snap := s.Snapshot(); snap.Phase != PhaseDisconnected || snap.RelayPendingCode != "" || snap.WorkspaceVerified || s.Client() != nil {
+				t.Fatal("late approval activated the retired computer")
+			}
+		})
+	}
+}

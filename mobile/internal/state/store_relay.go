@@ -460,13 +460,13 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 
 func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) {
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 
 	s.mu.Lock()
 	if s.connGen != myGen || s.client != client {
 		s.mu.Unlock()
 		return
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 	s.identityHostID = profile.ID
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
@@ -784,13 +784,17 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	s.transientError = ""
 	s.statusMessage = i18n.T("state.toast.host_updated")
 	h, active := s.cfg.ActiveHost()
-	if !active || h.ID != hostID || s.identityHostID != hostID || !s.profileAddedAt.Equal(before.AddedAt) {
+	// PairWithRelayURI installs the active profile before desktop approval
+	// supplies identityHostID. Its connection still owns this profile version.
+	pending := s.phase == PhaseConnecting && s.identityHostID == ""
+	if !active || h.ID != hostID || !s.profileAddedAt.Equal(before.AddedAt) || (!pending && s.identityHostID != hostID) {
 		s.mu.Unlock()
 		s.notify()
 		return nil
 	}
 	client, gen := s.client, s.connGen
-	if before.HostPublicKey != h.HostPublicKey || (client == nil && before.ManualRelayURL != h.ManualRelayURL) {
+	routingChanged := before.ManualRelayURL != h.ManualRelayURL || before.EffectivePreferredRoute() != h.EffectivePreferredRoute()
+	if before.HostPublicKey != h.HostPublicKey || (client == nil && routingChanged) {
 		// Never let an old client verify a different computer, or a pending
 		// probe install a client for a withdrawn route.
 		s.selection++
