@@ -189,6 +189,7 @@ export const wikiMessages = defineMessages("wiki", {
   // The Profile tab.
   background: "Background",
   employment: "Employment",
+  ongoingPeriod: "Present",
   education: "Education",
   communicationStyle: "Communication style",
   workingStyle: "Working style",

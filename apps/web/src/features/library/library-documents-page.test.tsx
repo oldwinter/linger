@@ -645,7 +645,12 @@ describe("Library Documents", () => {
             .map((request) =>
               Object.fromEntries(new URL(request.url).searchParams),
             ),
-        ).toContainEqual(expect.objectContaining({ limit: "50", view })),
+        ).toContainEqual(
+          expect.objectContaining({
+            limit: view === "recent" ? "12" : "50",
+            view,
+          }),
+        ),
       );
     },
   );
@@ -719,10 +724,15 @@ describe("Library Documents", () => {
     ).toBeNull();
   });
 
-  it("keeps the guides in Recent on Shared with me while nothing is owned", async () => {
+  it("limits Recent to the first twelve opened files without appending example pages", async () => {
     const runtime = await signedInRuntime();
+    const base = seedNativeDocument(runtime, "my-page");
     runtime.server.on("GET", "/v0/library/documents", () => ({
-      items: [],
+      items: Array.from({ length: 15 }, (_, i) => ({
+        ...base,
+        id: "open-" + i,
+        title: "Opened " + i,
+      })),
       page: { has_more: false },
     }));
     renderPage(runtime);
@@ -752,12 +762,6 @@ describe("Library Documents", () => {
     expect(links.at(-1)).toHaveAccessibleName(/How your Wiki learns/);
     expect(links.length).toBeGreaterThan(2);
     expect(screen.queryByText("Add your first page")).toBeNull();
-    // Recent keeps them after whatever was opened.
-    expect(
-      within(screen.getByRole("region", { name: "Recent" })).getByRole("link", {
-        name: /Getting started with Linger/,
-      }),
-    ).toBeVisible();
   });
 
   it("does not expose Favorite controls or views", async () => {
@@ -2372,6 +2376,33 @@ describe("Library Documents", () => {
     });
   });
 
+  function mockAtomicMove(
+    runtime: Awaited<ReturnType<typeof signedInRuntime>>,
+  ) {
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/me/library/documents/move",
+      ({ body }) => {
+        const { selection, destination } = body as {
+          selection: { document_ids: string[]; source_folder_id?: string };
+          destination: { parent_id?: string; move_to_root?: boolean };
+        };
+        const items = documentSeeds(runtime).tree.items;
+        for (const item of items) {
+          if (
+            item.node_kind === "document" &&
+            selection.document_ids.includes(item.document_id)
+          ) {
+            expect(item.parent_id).toBe(selection.source_folder_id);
+            item.parent_id = destination.move_to_root
+              ? undefined
+              : destination.parent_id;
+          }
+        }
+      },
+    );
+  }
+
   it("moves selected Library documents with one folder picker and rereads once", async () => {
     const runtime = await signedInRuntime();
     const alpha = seedNativeDocument(runtime, "bulk-move-alpha");
@@ -2379,6 +2410,7 @@ describe("Library Documents", () => {
     const bravo = seedNativeDocument(runtime, "bulk-move-bravo");
     bravo.title = "Bravo plan";
     const folder = seedFolder(runtime, "bulk-move-folder", { name: "Archive" });
+    mockAtomicMove(runtime);
     renderPage(runtime);
 
     const files = await screen.findByLabelText("My pages documents");
@@ -2432,6 +2464,7 @@ describe("Library Documents", () => {
       parent_id: folder.id,
     });
     note.title = "Nested note";
+    mockAtomicMove(runtime);
     renderPage(runtime);
 
     fireEvent.click(
@@ -2471,37 +2504,16 @@ describe("Library Documents", () => {
     expect(await screen.findByText("Moved 1 document.")).toBeVisible();
   });
 
-  it("keeps failed rows selected when a bulk trash partially fails", async () => {
+  it("keeps all rows selected when an atomic trash fails", async () => {
     const runtime = await signedInRuntime();
     const alpha = seedNativeDocument(runtime, "bulk-trash-alpha");
     alpha.title = "Alpha plan";
     const bravo = seedNativeDocument(runtime, "bulk-trash-bravo");
     bravo.title = "Bravo plan";
-    const trashed: string[] = [];
-    runtime.server.on("POST", "/v0/documents/batch-trash", ({ body }) => {
-      const ids = (body as { document_ids: string[] }).document_ids;
-      const succeeded: string[] = [];
-      const failed: Array<{
-        code: string;
-        document_id: string;
-        message: string;
-      }> = [];
-      for (const documentId of ids) {
-        if (documentId === alpha.id) {
-          failed.push({
-            code: "DOCUMENT_DELETION_UNAVAILABLE",
-            document_id: documentId,
-            message: "Unavailable",
-          });
-          continue;
-        }
-        trashed.push(documentId);
-        succeeded.push(documentId);
-        const document = documentSeeds(runtime).documents.get(documentId);
-        if (document) showDocument(runtime, { ...document, status: "trashed" });
-      }
-      return { failed, succeeded };
-    });
+    const path = "/v0/tenants/{tenantId}/me/library/documents/trash";
+    runtime.server.on("POST", path, () =>
+      teamHubErrorResponse(409, "DOCUMENT_DELETION_UNAVAILABLE", "Unavailable"),
+    );
     renderPage(runtime);
 
     const files = await screen.findByLabelText("My pages documents");
@@ -2517,26 +2529,28 @@ describe("Library Documents", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog", {
-      name: "Delete Document?",
+      name: "Delete 2 files?",
     });
     expect(dialog).toHaveTextContent("2 documents will be deleted");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Deleted 1 of 2 documents. Failed: Alpha plan.",
-    );
-    expect(trashed).toEqual([bravo.id]);
+    expect(await within(dialog).findByRole("alert")).toBeVisible();
+    expect(await sentBodies(runtime, "POST", path)).toEqual([
+      {
+        view: "owned",
+        document_ids: expect.arrayContaining([alpha.id, bravo.id]),
+      },
+    ]);
+    expect(
+      runtime.server.requestsTo("POST", "/v0/documents/batch-trash"),
+    ).toHaveLength(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     const remaining = await screen.findByLabelText("My pages documents");
-    expect(
-      within(remaining).getByRole("checkbox", {
-        name: selectFile("Alpha plan.md"),
-      }),
-    ).toBeChecked();
-    expect(
-      within(remaining).queryByRole("checkbox", {
-        name: "Select Bravo plan.md",
-      }),
-    ).toBeNull();
+    for (const title of ["Alpha plan.md", "Bravo plan.md"]) {
+      expect(
+        within(remaining).getByRole("checkbox", { name: selectFile(title) }),
+      ).toBeChecked();
+    }
   });
 
   it("copies the selected documents as ordered Markdown links and keeps them selected", async () => {
@@ -2866,6 +2880,502 @@ describe("Library Documents", () => {
     expect(
       screen.queryByRole("treeitem", { name: "product-v0-brief.md" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps both phone tabs browsable without desktop selection or folder actions", async () => {
+    stubTouchBrowser();
+    const runtime = await signedInRuntime();
+    const file = seedNativeDocument(runtime, "phone-file");
+    const folder = seedFolder(runtime, "phone-folder", { name: "Plans" });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({
+        items: [folder, treeDocumentNode(file)],
+      }),
+    );
+    renderPage(runtime);
+    for (const view of ["My pages", "Shared with me"]) {
+      if (view === "Shared with me")
+        fireEvent.click(screen.getByRole("tab", { name: view }));
+      const listing = within(await screen.findByLabelText(`${view} documents`));
+      expect(screen.queryByRole("button", { name: "Select" })).toBeNull();
+      expect(listing.queryByRole("checkbox")).toBeNull();
+      expect(
+        listing.queryByRole("button", { name: "Actions for Plans" }),
+      ).toBeNull();
+      expect(
+        listing.getByRole("button", { name: "Open folder Plans" }),
+      ).toBeVisible();
+      expect(
+        listing.getByRole("button", { name: `Actions for ${file.title}` }),
+      ).toBeVisible();
+      expect(
+        listing.getByRole("link", { name: documentFileName(file) }),
+      ).toHaveAttribute("href", `/t/tenant-northstar/documents/${file.id}`);
+      expect(
+        screen.getByRole("combobox", { name: "Sort documents" }),
+      ).toBeVisible();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Open folder Plans" }));
+    expect(await screen.findByText("This folder is empty")).toBeVisible();
+  });
+
+  it("keeps selection and folder actions in the Desktop shell with a touch display", async () => {
+    vi.stubGlobal("lingerDesktop", { platform: "win32" });
+    stubTouchBrowser();
+    const runtime = await signedInRuntime();
+    seedNativeDocument(runtime, "desktop-file");
+    seedFolder(runtime, "desktop-folder", { name: "Plans" });
+    renderPage(runtime);
+    const listing = within(await screen.findByLabelText("My pages documents"));
+    expect(
+      listing.getByRole("button", { name: "Actions for Plans" }),
+    ).toBeVisible();
+    const boxes = listing.getAllByRole("checkbox");
+    expect(boxes).toHaveLength(2);
+    fireEvent.click(boxes[1]!);
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(boxes[1]).not.toBeChecked();
+  });
+
+  it("selects only visible files in display order and clears on folder, tab and Escape", async () => {
+    const runtime = await signedInRuntime();
+    const base = (await listOwnedDocuments(runtime)).items[0]!;
+    const folder = seedFolder(runtime, "level", { name: "Specs" });
+    const documents = ["Delta", "Alpha", "Charlie", "Bravo"].map((title) =>
+      treeDocumentNode({
+        ...base,
+        id: title,
+        title,
+        format: "blocknote",
+        representation_format: "markdown",
+      }),
+    );
+    documentSeeds(runtime).tree.items = [
+      folder,
+      ...documents,
+      treeDocumentNode({ ...base, id: "inside", title: "Nested" }, folder.id),
+    ];
+    renderPage(runtime);
+    const root = await screen.findByLabelText("My pages documents");
+    const boxes = () =>
+      within(root).getAllByRole("checkbox", { name: /\.md$/ });
+    const file = within(root).getByRole("link", { name: "Delta.md" });
+    expect(file).toHaveAttribute("href", "/t/tenant-northstar/documents/Delta");
+    fireEvent.mouseOver(file);
+    file.focus();
+    expect(
+      within(root).getByRole("checkbox", { name: "Select Specs" }),
+    ).not.toBeChecked();
+    expect(boxes()).toHaveLength(4);
+    fireEvent.click(boxes()[0]!);
+    expect(
+      screen.getByRole("checkbox", { name: "Select all" }),
+    ).toBePartiallyChecked();
+    fireEvent.click(screen.getByRole("combobox", { name: "Sort documents" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Sort by name" }),
+    );
+    expect(boxes()[3]).toBeChecked();
+    fireEvent.click(boxes()[0]!, { shiftKey: true });
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toHaveTextContent("2 selected");
+    fireEvent.click(boxes()[1]!, { shiftKey: true });
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toHaveTextContent("3 selected");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toHaveTextContent("1 folder · 4 files");
+    fireEvent.click(screen.getByRole("button", { name: "Open folder Specs" }));
+    const nested = within(await screen.findByLabelText("Specs documents"));
+    expect(
+      screen.queryByRole("group", { name: "Selected documents" }),
+    ).toBeNull();
+    expect(nested.getByRole("checkbox")).not.toBeChecked();
+    fireEvent.click(nested.getByRole("checkbox"));
+    expect(nested.getByRole("checkbox")).toBeChecked();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("group", { name: "Selected documents" }),
+    ).toBeNull();
+    expect(nested.getByRole("checkbox")).not.toBeChecked();
+    fireEvent.click(nested.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("tab", { name: "Shared with me" }));
+    expect(
+      screen.queryByRole("group", { name: "Selected documents" }),
+    ).toBeNull();
+  });
+
+  it("moves the selected IDs in one request, keeping read-only shared files movable", async () => {
+    const runtime = await signedInRuntime();
+    const base = (await listOwnedDocuments(runtime)).items[0]!;
+    const folder = seedFolder(runtime, "archive", { name: "Archive" });
+    const rows = [
+      treeDocumentNode({ ...base, id: "a" }),
+      treeDocumentNode({
+        ...base,
+        id: "b",
+        capabilities: { ...base.capabilities, delete: false },
+      }),
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: [folder, ...rows] }),
+    );
+    const path = "/v0/tenants/{tenantId}/me/library/documents/move";
+    runtime.server.on("POST", path, () => {
+      for (const row of rows) row.parent_id = folder.id;
+    });
+    renderPage(runtime);
+    fireEvent.click(await screen.findByRole("tab", { name: "Shared with me" }));
+    const shared = within(
+      await screen.findByLabelText("Shared with me documents"),
+    );
+    const files = shared
+      .getAllByRole("checkbox")
+      .filter((box) => box.getAttribute("aria-label") !== "Select Archive");
+    expect(files).toHaveLength(2);
+    for (const box of files) fireEvent.click(box);
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Deselect these files" }),
+    );
+    expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toHaveTextContent("1 selected");
+    fireEvent.click(files[1]!);
+    fireEvent.click(screen.getByRole("button", { name: "Move to folder" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select Archive" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Move here" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("group", { name: "Selected documents" }),
+      ).toBeNull(),
+    );
+    expect(await sentBodies(runtime, "POST", path)).toEqual([
+      {
+        selection: { view: "shared", document_ids: ["a", "b"] },
+        destination: { parent_id: folder.id },
+      },
+    ]);
+    expect(
+      within(screen.getByLabelText("Shared with me documents")).getByRole(
+        "checkbox",
+        { name: "Select Archive" },
+      ),
+    ).not.toBeChecked();
+  });
+
+  it("confirms once for originals, preserves the selection on failure, and prevents a changed retry", async () => {
+    const runtime = await signedInRuntime();
+    const base = (await listOwnedDocuments(runtime)).items[0]!;
+    const folder = seedFolder(runtime, "drafts", { name: "Drafts" });
+    const tree = documentSeeds(runtime).tree;
+    tree.items = [
+      folder,
+      treeDocumentNode({ ...base, id: "first", title: "First" }, folder.id),
+      treeDocumentNode({ ...base, id: "second", title: "Second" }, folder.id),
+    ];
+    const path = "/v0/tenants/{tenantId}/me/library/documents/trash";
+    runtime.server.on("POST", path, () => {
+      tree.items = tree.items.slice(0, 2);
+      return teamHubErrorResponse(
+        409,
+        "DOCUMENT_TREE_CONFLICT",
+        "Concurrent change",
+      );
+    });
+    renderPage(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open folder Drafts" }),
+    );
+    const listing = await screen.findByLabelText("Drafts documents");
+    for (const box of within(listing).getAllByRole("checkbox"))
+      fireEvent.click(box);
+    const remove = screen.getByRole("button", { name: "Delete" });
+    expect(remove).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete 2 files?",
+    });
+    expect(dialog).toHaveTextContent("all Rooms");
+    expect(dialog).toHaveTextContent("First");
+    expect(dialog).toHaveTextContent("Second");
+    expect(runtime.server.requestsTo("POST", path)).toHaveLength(0);
+    const confirm = within(dialog).getByRole("button", { name: "Delete" });
+    expect(confirm).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(
+        "selection or your access has changed",
+      ),
+    );
+    expect(confirm).toBeDisabled();
+    expect(await sentBodies(runtime, "POST", path)).toEqual([
+      {
+        view: "owned",
+        source_folder_id: folder.id,
+        document_ids: ["first", "second"],
+      },
+    ]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByRole("group", { name: "Selected documents" }),
+    ).toHaveTextContent("1 selected");
+    runtime.server.on("POST", path, () => {
+      tree.items = [folder];
+    });
+    fireEvent.click(remove);
+    fireEvent.click(
+      within(
+        await screen.findByRole("dialog", { name: "Delete 1 file?" }),
+      ).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("group", { name: "Selected documents" }),
+      ).toBeNull(),
+    );
+    expect(await screen.findByText("This folder is empty")).toBeVisible();
+  });
+
+  it("keeps a failed deletion visible when the refreshed folder is empty", async () => {
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "drafts", { name: "Drafts" });
+    const file = (await listOwnedDocuments(runtime)).items[0]!;
+    const tree = documentSeeds(runtime).tree;
+    tree.items = [folder, treeDocumentNode(file, folder.id)];
+    const path = "/v0/tenants/{tenantId}/me/library/documents/trash";
+    runtime.server.on("POST", path, () => {
+      tree.items = [folder];
+      return teamHubErrorResponse(
+        409,
+        "DOCUMENT_TREE_CONFLICT",
+        "Concurrent change",
+      );
+    });
+    renderPage(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open folder Drafts" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Select all" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Delete" });
+    fireEvent.click(confirm);
+    expect(await screen.findByText("This folder is empty")).toBeVisible();
+    expect(await within(dialog).findByRole("alert")).toBeVisible();
+    expect(confirm).toBeDisabled();
+    expect(
+      screen.queryByRole("group", { name: "Selected documents" }),
+    ).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(runtime.server.requestsTo("POST", path)).toHaveLength(1);
+  });
+
+  it("blocks a pending move confirmation if a refresh removes every file", async () => {
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "archive", { name: "Archive" });
+    const file = (await listOwnedDocuments(runtime)).items[0]!;
+    const tree = documentSeeds(runtime).tree;
+    tree.items = [folder, treeDocumentNode(file)];
+    const { queryClient } = renderPage(runtime);
+    fireEvent.click(
+      await screen.findByRole("checkbox", {
+        name: selectFile(documentFileName(file)),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Move to folder" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select Archive" }),
+    );
+    const move = screen.getByRole("button", { name: "Move here" });
+    expect(move).toBeEnabled();
+    tree.items = [folder];
+    await queryClient.invalidateQueries({
+      queryKey: ["teamhub", "tenant-northstar", "document-tree"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "selection or your access has changed",
+    );
+    expect(move).toBeDisabled();
+    fireEvent.click(move);
+    expect(
+      runtime.server.requestsTo(
+        "POST",
+        "/v0/tenants/{tenantId}/me/library/documents/move",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("invalidates every submitted document even if a refresh prunes the selection during trash", async () => {
+    const runtime = await signedInRuntime();
+    const file = (await listOwnedDocuments(runtime)).items[0]!;
+    const tree = documentSeeds(runtime).tree;
+    const files = ["first", "second"].map((id) => ({ ...file, id }));
+    tree.items = files.map((doc) => treeDocumentNode(doc));
+    const path = "/v0/tenants/{tenantId}/me/library/documents/trash";
+    let complete!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    runtime.server.on("POST", path, () => gate);
+    const { queryClient } = renderPage(runtime);
+    const key = (id: string) => ["teamhub", "tenant-northstar", "document", id];
+    for (const doc of files) queryClient.setQueryData(key(doc.id), doc);
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Select all" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() =>
+      expect(runtime.server.requestsTo("POST", path)).toHaveLength(1),
+    );
+    tree.items = tree.items.slice(0, 1);
+    await queryClient.invalidateQueries({
+      queryKey: ["teamhub", "tenant-northstar", "document-tree"],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("group", { name: "Selected documents" }),
+      ).toHaveTextContent("1 selected"),
+    );
+    complete();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    for (const doc of files)
+      expect(queryClient.getQueryState(key(doc.id))?.isInvalidated).toBe(true);
+    expect(
+      screen.queryByRole("group", { name: "Selected documents" }),
+    ).toBeNull();
+  });
+
+  it("keeps folder moves acyclic and requires separate confirmation for nonempty folders", async () => {
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "specs", { name: "Specs" });
+    seedFolder(runtime, "child", { name: "Child", parent_id: folder.id });
+    const spare = seedFolder(runtime, "spare", { name: "Spare" });
+    const path = "/v0/tenants/{tenantId}/me/document-folders/{placementId}";
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
+      ({ params }) => ({
+        deletable_document_count: 0,
+        document_count: 0,
+        total_size_bytes: 0,
+        folder_count: params.placementId === folder.id ? 1 : 0,
+      }),
+    );
+    runtime.server.on("DELETE", path, ({ params, query }) => {
+      expect(query.has("recursive")).toBe(false);
+      expect(params.placementId).toBe(spare.id);
+      const tree = documentSeeds(runtime).tree;
+      tree.items = tree.items.filter((item) => item.id !== spare.id);
+    });
+    renderPage(runtime);
+    await screen.findByLabelText("My pages documents");
+    await chooseMenuAction("Actions for Specs", "Move");
+    const picker = await screen.findByRole("dialog", {
+      name: "Move Specs to…",
+    });
+    expect(
+      within(picker).queryByRole("button", { name: /Select (Specs|Child)/ }),
+    ).toBeNull();
+    expect(
+      within(picker).getByRole("button", { name: "Select Spare" }),
+    ).toBeVisible();
+    fireEvent.click(within(picker).getByRole("button", { name: "Cancel" }));
+    await chooseMenuAction("Actions for Specs", "Delete");
+    const blocked = await screen.findByRole("dialog");
+    expect(await within(blocked).findByText(/1 folder/)).toBeVisible();
+    fireEvent.click(within(blocked).getByRole("button", { name: "Cancel" }));
+    expect(runtime.server.requestsTo("DELETE", path)).toHaveLength(0);
+    await chooseMenuAction("Actions for Spare", "Delete");
+    const confirm = within(await screen.findByRole("dialog")).getByRole(
+      "button",
+      { name: "Delete folder" },
+    );
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Open folder Spare" }),
+      ).toBeNull(),
+    );
+    expect(runtime.server.requestsTo("DELETE", path)).toHaveLength(1);
+  });
+
+  it("renames a shared folder from Home and moves its files back to the shared root", async () => {
+    const runtime = await signedInRuntime();
+    const base = (await listOwnedDocuments(runtime)).items[0]!;
+    const folder = seedFolder(runtime, "partner", { name: "Partner" });
+    const child = treeDocumentNode({ ...base, id: "report" }, folder.id);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: [folder, child] }),
+    );
+    const edit = "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}";
+    runtime.server.on("PATCH", edit, ({ params, body }) => {
+      expect(params.folderId).toBe(folder.id);
+      expect(body).toEqual({ name: "Archive" });
+      folder.name = "Archive";
+      return folder;
+    });
+    const move = "/v0/tenants/{tenantId}/me/library/documents/move";
+    runtime.server.on("POST", move, () => {
+      child.parent_id = undefined;
+    });
+    renderPage(runtime);
+    fireEvent.click(await screen.findByRole("tab", { name: "Shared with me" }));
+    await screen.findByLabelText("Shared with me documents");
+    await chooseMenuAction("Actions for Partner", "Rename");
+    const input = await screen.findByRole("textbox", { name: "Folder name" });
+    expect(input).toHaveValue("Partner");
+    fireEvent.change(input, { target: { value: " Archive " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open folder Archive" }),
+    );
+    const listing = await screen.findByLabelText("Archive documents");
+    fireEvent.click(within(listing).getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Move to folder" }));
+    const picker = await screen.findByRole("dialog");
+    expect(
+      within(picker).getByRole("button", { name: "Move here" }),
+    ).toBeDisabled();
+    fireEvent.click(
+      within(picker).getByRole("button", { name: "Select Shared with me" }),
+    );
+    fireEvent.click(within(picker).getByRole("button", { name: "Move here" }));
+    await screen.findByText("This folder is empty");
+    expect(await sentBodies(runtime, "POST", move)).toEqual([
+      {
+        selection: {
+          view: "shared",
+          source_folder_id: folder.id,
+          document_ids: ["report"],
+        },
+        destination: { move_to_root: true },
+      },
+    ]);
   });
 
   it("lists one folder level at a time, matching the My pages tree", async () => {
@@ -3964,10 +4474,16 @@ describe("Library Documents", () => {
       failed: [],
       succeeded: [largeDoc.id],
     }));
+    const trashPath = "/v0/tenants/{tenantId}/me/library/documents/trash";
     runtime.server.on(
       "DELETE",
       "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
       deleteFolderSpy,
+    );
+    runtime.server.on(
+      "POST",
+      trashPath,
+      vi.fn(() => undefined),
     );
     runtime.server.on("POST", "/v0/documents/batch-trash", batchTrashSpy);
     renderPage(runtime);
@@ -4001,12 +4517,15 @@ describe("Library Documents", () => {
       ),
     );
     const confirmDialog = await screen.findByRole("dialog", {
-      name: "Delete Document?",
+      name: "Delete 1 file?",
     });
     fireEvent.click(
       within(confirmDialog).getByRole("button", { name: "Delete" }),
     );
-    await waitFor(() => expect(batchTrashSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(runtime.server.requestsTo("POST", trashPath)).toHaveLength(1),
+    );
+    expect(batchTrashSpy).not.toHaveBeenCalled();
     expect(deleteFolderSpy).not.toHaveBeenCalled();
     clearToasts();
   });
@@ -4783,8 +5302,8 @@ describe("Library Documents", () => {
       updated_at: nestedDoc.updated_at,
     }));
     runtime.server.on(
-      "PATCH",
-      "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+      "POST",
+      "/v0/tenants/{tenantId}/me/library/documents/move",
       patchSpy,
     );
     renderPage(runtime);
@@ -4820,7 +5339,14 @@ describe("Library Documents", () => {
     fireEvent.click(within(picker).getByRole("button", { name: "Move here" }));
 
     await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
-    expect(patchSpy.mock.calls[0]?.[0].body).toEqual({ move_to_root: true });
+    expect(patchSpy.mock.calls[0]?.[0].body).toEqual({
+      selection: {
+        view: "owned",
+        source_folder_id: folder.id,
+        document_ids: [nestedDoc.id],
+      },
+      destination: { move_to_root: true },
+    });
     clearToasts();
   });
 
@@ -5034,7 +5560,7 @@ describe("Library Documents", () => {
     clearToasts();
   });
 
-  it("bulk-moves Shared with me files using shared folders and PUT shared-documents endpoint", async () => {
+  it("bulk-moves Shared with me files using shared folders and the atomic shared view endpoint", async () => {
     clearToasts();
     const runtime = await signedInRuntime();
     seedFolder(runtime, "personal-folder-wrong", { name: "Personal Only" });
@@ -5085,7 +5611,7 @@ describe("Library Documents", () => {
       }),
     );
     const personalPatchSpy = vi.fn();
-    const sharedPutSpy = vi.fn(
+    const sharedMoveSpy = vi.fn(
       (_request: { body: unknown; params: Record<string, string> }) => ({
         created_at: sharedDoc.created_at,
         document_id: sharedDoc.id,
@@ -5102,9 +5628,9 @@ describe("Library Documents", () => {
       personalPatchSpy,
     );
     runtime.server.on(
-      "PUT",
-      "/v0/tenants/{tenantId}/me/shared-documents/{documentId}",
-      sharedPutSpy,
+      "POST",
+      "/v0/tenants/{tenantId}/me/library/documents/move",
+      sharedMoveSpy,
     );
     renderPage(runtime);
 
@@ -5131,12 +5657,13 @@ describe("Library Documents", () => {
     fireEvent.click(within(picker).getByText("Team Archive"));
     fireEvent.click(within(picker).getByRole("button", { name: "Move here" }));
 
-    await waitFor(() => expect(sharedPutSpy).toHaveBeenCalledTimes(1));
-    expect(sharedPutSpy.mock.calls[0]?.[0].params.documentId).toBe(
-      sharedDoc.id,
+    await waitFor(() => expect(sharedMoveSpy).toHaveBeenCalledTimes(1));
+    expect(sharedMoveSpy.mock.calls[0]?.[0].params.tenantId).toBe(
+      "tenant-northstar",
     );
-    expect(sharedPutSpy.mock.calls[0]?.[0].body).toEqual({
-      parent_id: sharedTarget.id,
+    expect(sharedMoveSpy.mock.calls[0]?.[0].body).toEqual({
+      selection: { view: "shared", document_ids: [sharedDoc.id] },
+      destination: { parent_id: sharedTarget.id },
     });
     expect(personalPatchSpy).not.toHaveBeenCalled();
     clearToasts();
@@ -5739,6 +6266,14 @@ function treeDocumentNode(
     sort_key: document.id,
     updated_at: document.updated_at,
   };
+}
+
+function stubTouchBrowser() {
+  const matchMedia = window.matchMedia.bind(window);
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    ...matchMedia(media),
+    matches: media === "(pointer: coarse) and (hover: none)",
+  }));
 }
 
 async function signedInRuntime() {

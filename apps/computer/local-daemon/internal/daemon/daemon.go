@@ -202,6 +202,10 @@ type Options struct {
 	// version, and environment selected by runtime discovery so extension
 	// management shares the same binary as chat and probes.
 	LookupDSHRuntime dshplugins.DSHRuntimeLookup
+	// PinnedMinimalSkills holds minimal-tier Pi skill entries currently pinned
+	// by prefix warm-up so matching Runs align their <skills> block before the
+	// static-prefix boundary.
+	PinnedMinimalSkills *native.PinnedMinimalSkillsCache
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -541,8 +545,9 @@ type Daemon struct {
 	telemetryTracker         *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
-	dialNetwork  func(ctx context.Context, network, address string) error
-	runtimeSetup RuntimeSetupManager
+	dialNetwork         func(ctx context.Context, network, address string) error
+	runtimeSetup        RuntimeSetupManager
+	pinnedMinimalSkills *native.PinnedMinimalSkillsCache
 	// localModelsMu orders runner.local_models sends with their revision.
 	localModelsMu             sync.Mutex
 	localModelsRevision       uint64
@@ -753,6 +758,7 @@ func New(options Options) (*Daemon, error) {
 	}
 	d := &Daemon{
 		controlPlane:                   options.ControlPlane,
+		pinnedMinimalSkills:            options.PinnedMinimalSkills,
 		identityStore:                  options.IdentityStore,
 		executor:                       executor,
 		antigravityInspector:           antigravityInspector,

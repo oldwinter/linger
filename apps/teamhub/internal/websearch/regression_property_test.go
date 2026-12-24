@@ -145,7 +145,7 @@ func TestPropertyProviderEndpointSSRFAndRetryAfter(t *testing.T) {
 				hdr.Set("X-RateLimit-Reset", pad+rawVal+pad+", "+secondWindow)
 			}
 
-			got := retryAfter(hdr)
+			got := retryAfter(hdr, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 			if got < 0 || got > maxRetryAfterSeconds*time.Second {
 				t.Fatalf("retryAfter(%v) = %v out of [0, %ds]", hdr, got, maxRetryAfterSeconds)
 			}

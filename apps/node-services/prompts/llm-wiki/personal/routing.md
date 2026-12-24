@@ -108,9 +108,9 @@ alias in the note.
 - `refs`: the exact `raw:S…` references of every message or Document in this
   evidence that supports a fact about the entity. Cite the messages that carry
   the facts, not the whole conversation.
-- `note`: one or two sentences, in the main language of the evidence, on what
-  the evidence adds about the entity, so the writer knows what to look for. The
-  note is a pointer, not evidence: the page is written from the cited sources.
+- `note`: one or two sentences, in the output language, on what
+  the evidence adds about the entity, so the writer knows what to look for. The note is a pointer, not evidence: the
+  page is written from the cited sources.
 
 Route each entity once per task, with all of its references. Finish when every
 supported entity has a todo.

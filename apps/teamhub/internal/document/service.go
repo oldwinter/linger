@@ -211,8 +211,7 @@ func NewWithRuntime(pool *pgxpool.Pool, runtime Runtime, objects artifactstore.O
 	return &Service{pool: pool, runtime: runtime, objects: objects, assetOptions: defaultAssetOptions()}
 }
 
-// Get reads one active Document in a consistent read-only snapshot and records
-// its recent open separately under READ COMMITTED.
+// Get reads metadata without changing Recent. Card loads and polling use it too.
 func (s *Service) Get(ctx context.Context, accountID, documentID string) (Document, error) {
 	if accountID == "" || documentID == "" || invalidDocumentText(accountID) || invalidDocumentText(documentID) {
 		return Document{}, ErrInvalidInput
@@ -228,11 +227,6 @@ func (s *Service) Get(ctx context.Context, accountID, documentID string) (Docume
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Document{}, err
-	}
-	if value.Status == "active" {
-		if err := upsertRecentOpen(ctx, s.pool, value.ID); err != nil {
-			return Document{}, err
-		}
 	}
 	return value, nil
 }

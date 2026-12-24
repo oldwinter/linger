@@ -542,11 +542,11 @@ it("rejects removing #1768, replacing, duplicating or skipping a Vitest identity
       writeFileSync(path, JSON.stringify({ testResults }));
       return checkReport(stages.unit, path, [], 0, { name: "unit" });
     };
-    expect(check(tests)).toHaveLength(37);
+    expect(check(tests)).toHaveLength(38);
     const rest = tests.filter(
       (t) => !t.assertionResults[0].title?.includes("#1768"),
     );
-    expect(rest).toHaveLength(36);
+    expect(rest).toHaveLength(37);
     expect(() => check(rest)).toThrow();
     expect(() => check([...rest, rest[0]])).toThrow();
     const changed = structuredClone(tests);

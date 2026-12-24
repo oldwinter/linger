@@ -283,9 +283,16 @@ export interface RunnerSocket {
     event: "message",
     listener: (data: RawData, isBinary: boolean) => void,
   ): unknown;
+  on(event: "ping", listener: (data: Buffer) => void): unknown;
+  on(event: "pong", listener: (data: Buffer) => void): unknown;
   once(event: "close", listener: (code: number) => void): unknown;
   once(event: "error", listener: (error: Error) => void): unknown;
   send(data: string, callback: (error?: Error) => void): void;
+  ping?(
+    data?: unknown,
+    mask?: boolean,
+    callback?: (error: Error) => void,
+  ): void;
   close(code: number, reason: string): void;
   terminate(): void;
 }
@@ -370,6 +377,8 @@ export class RunnerSocketSession {
         this.#fail(error);
       }
     });
+    this.#webSocket.on("ping", () => this.#recordTransportActivity());
+    this.#webSocket.on("pong", () => this.#recordTransportActivity());
     this.#webSocket.once("close", (code) => {
       logAgentEvent("info", "runner.connection.closed", {
         computerId: this.#credential.runnerId,
@@ -403,6 +412,14 @@ export class RunnerSocketSession {
     timer.unref();
     await closed;
     clearTimeout(timer);
+  }
+
+  #recordTransportActivity(): void {
+    if (this.#isClosingOrClosed()) {
+      return;
+    }
+    this.#lastFrameReceivedAtMs = Date.now();
+    this.#gatewayConnection?.recordTransportActivity?.();
   }
 
   #enqueue(value: string): void {
@@ -844,6 +861,17 @@ export class WebSocketPeer implements RunnerGatewayPeer {
     if (guardWrite) await guardWrite(write);
     else write();
     await sent;
+  }
+
+  ping(): void {
+    if (this.webSocket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      this.webSocket.ping?.(undefined, undefined, () => undefined);
+    } catch {
+      // Transport liveness probing is best-effort; the grace timer handles silence.
+    }
   }
 
   close(code: number, reason: string): void {

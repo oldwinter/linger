@@ -146,6 +146,10 @@ import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import {
+  SetupTelemetryController,
+  type SetupTelemetryChannel,
+} from "./setup-telemetry.js";
+import {
   createDesktopBusyQuitConfirm,
   createDesktopBusyRestartFromLanguage,
 } from "./restart-app-guard.js";
@@ -372,6 +376,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ?.currentRelease()
       .catch(() => undefined);
     return release?.appVersion ?? shellVersion;
+  };
+  const activeReleaseChannel = async (): Promise<
+    SetupTelemetryChannel | undefined
+  > => {
+    const release = await bundleStoreRef.current
+      ?.currentRelease()
+      .catch(() => undefined);
+    return release?.channel;
   };
   const effectiveRuntimeRefs: StagedRuntimeEnvRefs = {
     computerToolsDir: computerToolsDirectory(),
@@ -1486,6 +1498,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }),
         openDevTools: () => windows.openDevTools(),
       },
+      setupTelemetry: new SetupTelemetryController({
+        config,
+        currentVersion: activeAppVersion,
+        currentChannel: activeReleaseChannel,
+        fetch: outboundFetch,
+        log,
+      }),
       imessage: imessage !== undefined,
     }),
   ];

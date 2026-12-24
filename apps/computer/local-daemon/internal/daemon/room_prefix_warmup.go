@@ -428,6 +428,8 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 		return roomPrefixWarmupTarget{}, false
 	}
 
+	d.applyPinnedMinimalSkills(&spec)
+
 	runSpec := native.RunSpec{
 		Dir:                workingDir,
 		Model:              spec.Model,
@@ -435,6 +437,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 		ContextWindow:      spec.ContextWindow,
 		DisableMicroPrefix: d.executor.DisableMicroPrefix,
 		SystemPrompt:       spec.SystemPrompt,
+		SkillsIndexed:      spec.SkillsIndexed,
 	}
 	var skillsDir string
 	if !native.UsesMinimalSkillIndex(runSpec) {

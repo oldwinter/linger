@@ -22,12 +22,14 @@ import (
 )
 
 const (
-	antigravitySeedFileLimit      = 4 << 20
-	antigravityAuthSourceFile     = ".linger-auth-source.sha256"
-	antigravityOAuthTokenFile     = "antigravity-oauth-token" //nolint:gosec // filename constant, not a credential
-	antigravitySettingsFile       = "settings.json"
-	antigravityInstallationIDFile = "installation_id"
-	antigravityKeyringMarkerRel   = "cache/" + AntigravityKeyringUnavailableFile
+	antigravitySeedFileLimit           = 4 << 20
+	antigravityAuthSourceFile          = ".linger-auth-source.sha256"
+	antigravityOAuthTokenFile          = "antigravity-oauth-token"                 //nolint:gosec // filename constant, not a credential
+	antigravityUnifiedOAuthTokenFile   = "antigravity-oauth-token-unified"         //nolint:gosec // filename constant, not a credential
+	antigravityUnifiedOAuthSessionFile = "antigravity-oauth-token-unified-session" //nolint:gosec // filename constant, not a credential
+	antigravitySettingsFile            = "settings.json"
+	antigravityInstallationIDFile      = "installation_id"
+	antigravityKeyringMarkerRel        = "cache/" + AntigravityKeyringUnavailableFile
 
 	// FailureCodeRuntimeHomeUnwritable classifies failures where an isolated
 	// Runtime home directory or required startup file (such as installation_id)
@@ -42,6 +44,8 @@ var ErrRuntimeHomeUnwritable = errors.New(FailureCodeRuntimeHomeUnwritable)
 
 var antigravitySeedFiles = []string{
 	antigravityOAuthTokenFile,
+	antigravityUnifiedOAuthTokenFile,
+	antigravityUnifiedOAuthSessionFile,
 	antigravitySettingsFile,
 }
 
@@ -252,6 +256,14 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	if err != nil {
 		return nil, err
 	}
+	unifiedTokenSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthTokenFile)
+	if err != nil {
+		return nil, err
+	}
+	unifiedSessionSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityUnifiedOAuthSessionFile)
+	if err != nil {
+		return nil, err
+	}
 	settingsSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravitySettingsFile)
 	if err != nil {
 		return nil, err
@@ -275,6 +287,12 @@ func PrepareAntigravityRuntimeHomeWithOptions(
 	}
 
 	if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
+		return nil, err
+	}
+	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthTokenFile, unifiedTokenSource, retireOnce); err != nil {
+		return nil, err
+	}
+	if err := reconcileAntigravityAuxAuthFile(homeRoot, appDataRel, antigravityUnifiedOAuthSessionFile, unifiedSessionSource, retireOnce); err != nil {
 		return nil, err
 	}
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
@@ -459,6 +477,8 @@ func antigravityCredentialRevision(environment map[string]string, sourceDir stri
 
 	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
 	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
+	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthTokenFile)
+	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityUnifiedOAuthSessionFile, antigravityUnifiedOAuthSessionFile)
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
@@ -1264,6 +1284,52 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 		return err
 	}
 	if err := replaceProjectionFile(homeRoot, tokenRel, source); err != nil {
+		return err
+	}
+	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+}
+
+func reconcileAntigravityAuxAuthFile(homeRoot *os.Root, appDataRel, name string, source []byte, retireOnce func() error) error {
+	fileRel := filepath.Join(appDataRel, name)
+	markerRel := filepath.Join(appDataRel, antigravityAuthSourceFile+"."+name)
+	sourceDigest := antigravityAuthSourceDigest(source)
+	var previousMarker string
+	if markerInfo, err := homeRoot.Lstat(markerRel); err == nil {
+		if markerInfo.Mode().IsRegular() && markerInfo.Size() <= 256 {
+			if data, readErr := homeRoot.ReadFile(markerRel); readErr == nil {
+				previousMarker = strings.TrimSpace(string(data))
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	destInfo, destErr := homeRoot.Lstat(fileRel)
+	destExists := destErr == nil
+	if destErr != nil && !errors.Is(destErr, os.ErrNotExist) {
+		return destErr
+	}
+	if previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() {
+		return nil
+	}
+	if source == nil {
+		if !destExists {
+			if previousMarker != sourceDigest {
+				return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+			}
+			return nil
+		}
+		if err := retireOnce(); err != nil {
+			return err
+		}
+		if err := removeProjectionFile(homeRoot, fileRel); err != nil {
+			return err
+		}
+		return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+	}
+	if err := retireOnce(); err != nil {
+		return err
+	}
+	if err := replaceProjectionFile(homeRoot, fileRel, source); err != nil {
 		return err
 	}
 	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))

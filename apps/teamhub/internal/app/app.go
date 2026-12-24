@@ -208,6 +208,7 @@ type App struct {
 	memoryTidy                     *agentruntimestate.MemoryTidyCoordinator
 	localModelRuntimeReader        localModelRuntimeReader
 	localModelAgents               localModelAgentController
+	staticMetricsDeps              *staticMetricsHandlerDeps
 	recordLocalSpeech              func(context.Context, agentruntimestate.RecordLocalSpeechInput) (bool, error)
 	recordLocalTts                 func(context.Context, agentruntimestate.RecordLocalTtsInput) error
 	resolveRoomSpeech              func(context.Context, string, string, bool) (voice.SpeechResolution, error)

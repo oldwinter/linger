@@ -91,13 +91,21 @@ export function resolveQueueEndpoint(
 
 /** How long interactive work waits for a place before the log says who
  * holds the places and why none of them yields. */
+/** Raised when speculative work skips queueing on a busy single-slot endpoint. */
+export class ModelQueueSkippedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelQueueSkippedError";
+  }
+}
+
 export const INTERACTIVE_STALL_MS = 30_000;
 
 /** Locality protection after a completed background chain step. */
 export const CHAIN_NEXT_STEP_MS = 1_000;
 
 /** Cache protection between interactive turns on constrained local models. */
-export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
+export { CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS } from "./model-queue-helpers.js";
 
 const GATE_BACKOFF_INITIAL_MS = 5_000;
 const GATE_BACKOFF_MAX_MS = 60_000;
@@ -123,6 +131,8 @@ interface Waiter {
   readonly affinity?: string;
   readonly enqueuedAt: number;
   readonly model?: string;
+  readonly warmGroup?: string;
+  readonly shareWarmGroup?: boolean;
   readonly kind: string;
   readonly key: string;
   readonly botId?: string;
@@ -352,6 +362,27 @@ export class ModelQueue {
         ? AbortSignal.any([signal, work.chain])
         : signal;
     waitSignal.throwIfAborted();
+    if (work.skipWhenSingleSlotBusy) {
+      const state = this.#state(endpoint);
+      const limit = this.#limit(state.key, state.endpoint);
+      const now = this.now();
+      state.places.reconcile(limit.value, now);
+      const gate = isByokManagedRange(limit.range)
+        ? this.#gates.get(state.key)
+        : undefined;
+      if (
+        limit.value === 1 &&
+        (state.active > 0 ||
+          (gate !== undefined &&
+            (now < gate.cooldownUntil || gate.halfOpenLeaseId !== undefined)))
+      ) {
+        this.#prune(state);
+        throw new ModelQueueSkippedError(
+          "Skipped speculative warmup on busy single-slot endpoint",
+        );
+      }
+    }
+
     const queuedAt = this.now();
     const seq = this.#seq++;
     const state = this.#state(endpoint);
@@ -403,6 +434,8 @@ export class ModelQueue {
           ...(work.botId ? { botId: work.botId } : {}),
           affinity: work.affinity,
           ...this.#waiterLocality(endpoint, queuedAt),
+          ...(work.warmGroup ? { warmGroup: work.warmGroup } : {}),
+          ...(work.shareWarmGroup ? { shareWarmGroup: true } : {}),
           ...(work.batchKey ? { batchKey: work.batchKey } : {}),
           priority: value,
           seq,
@@ -464,7 +497,9 @@ export class ModelQueue {
         if (
           !becameLoaded &&
           (locality.modelIdentity !== state.locality.modelIdentity ||
-            locality.foregroundHoldMs !== state.locality.foregroundHoldMs)
+            locality.foregroundHoldMs !== state.locality.foregroundHoldMs ||
+            locality.singleSlotForegroundHoldMs !==
+              state.locality.singleSlotForegroundHoldMs)
         )
           state.places.invalidate();
         state.locality = locality;
@@ -577,12 +612,24 @@ export class ModelQueue {
     };
   }
 
-  #waiterLocalityDeadlineAt(state: EndpointState, waiter: Waiter): number {
-    const holdMs =
+  #effectiveForegroundHoldMs(
+    locality: EndpointLocality,
+    limit: AdaptiveLimit | undefined,
+  ): number {
+    if (locality.foregroundHoldMs > 0) return locality.foregroundHoldMs;
+    return limit?.value === 1 ? (locality.singleSlotForegroundHoldMs ?? 0) : 0;
+  }
+
+  #waiterLocalityDeadlineAt(
+    state: EndpointState,
+    waiter: Waiter,
+    limit: AdaptiveLimit | undefined,
+  ): number {
+    const locality =
       waiter.model === state.model
-        ? state.locality.foregroundHoldMs
-        : this.#locality({ ...state.endpoint, model: waiter.model })
-            .foregroundHoldMs;
+        ? state.locality
+        : this.#locality({ ...state.endpoint, model: waiter.model });
+    const holdMs = this.#effectiveForegroundHoldMs(locality, limit);
     return waiter.enqueuedAt + Math.max(CHAIN_NEXT_STEP_MS, holdMs);
   }
 
@@ -821,8 +868,21 @@ export class ModelQueue {
         this.#releaseHalfOpenLease(state, leaseId, result.outcome);
       } else {
         const now = this.now();
-        state.places.finish(leaseId, warmUntil, () =>
-          this.#drainAfterAbort(state),
+        const limit =
+          this.#limits.get(state.key) ?? this.#limit(state.key, endpoint);
+        const locality =
+          normalizeLocalPiModel(endpoint.model) === state.model
+            ? state.locality
+            : this.#locality(endpoint);
+        const restoreInheritedWarm =
+          !this.#gates.has(state.key) &&
+          this.#effectiveForegroundHoldMs(locality, limit) > 0;
+        state.places.finish(
+          leaseId,
+          warmUntil,
+          () => this.#drainAfterAbort(state),
+          restoreInheritedWarm,
+          now,
         );
         state.activeBatchLeases.delete(leaseId);
         state.activeInteractiveLeases.delete(leaseId);
@@ -918,6 +978,8 @@ export class ModelQueue {
             key: work.key,
             ...(work.botId ? { botId: work.botId } : {}),
             affinity: work.affinity,
+            ...(work.warmGroup ? { warmGroup: work.warmGroup } : {}),
+            ...(work.shareWarmGroup ? { shareWarmGroup: true } : {}),
             batchKey: work.batchKey,
             ...this.#waiterLocality(endpoint, this.now()),
             priority: () => priorityOf(work),
@@ -1000,27 +1062,32 @@ export class ModelQueue {
     work: ModelWork,
     outcome: string,
   ): number {
-    if (
-      this.#gates.has(state.key) ||
-      (outcome !== "completed" && outcome !== "operation.completed")
-    )
-      return 0;
+    if (this.#gates.has(state.key)) return 0;
+    const limit =
+      this.#limits.get(state.key) ?? this.#limit(state.key, endpoint);
+    const isSingleSlotVoiceLive =
+      work.kind === "voice_live" && limit.value === 1;
+    const warmOutcome =
+      outcome === "completed" ||
+      outcome === "operation.completed" ||
+      (isSingleSlotVoiceLive &&
+        (outcome === "failed" || outcome === "output_limited"));
+    if (!warmOutcome) return 0;
     if (isBackgroundModelCall(work.kind)) {
-      if (
-        state.batchCohort !== undefined ||
-        this.#limits.get(state.key)?.probing !== undefined
-      )
+      if (state.batchCohort !== undefined || limit.probing !== undefined)
         return 0;
       return work.chain ? CHAIN_NEXT_STEP_MS : 0;
     }
     if (
       priorityOf(work) > INTERACTIVE_PRIORITY ||
-      (isModelCallKind(work.kind) && !work.affinity)
+      (isModelCallKind(work.kind) && !work.affinity && !isSingleSlotVoiceLive)
     )
       return 0;
-    return normalizeLocalPiModel(endpoint.model) === state.model
-      ? state.locality.foregroundHoldMs
-      : this.#locality(endpoint).foregroundHoldMs;
+    const locality =
+      normalizeLocalPiModel(endpoint.model) === state.model
+        ? state.locality
+        : this.#locality(endpoint);
+    return this.#effectiveForegroundHoldMs(locality, limit);
   }
 
   /** All admission paths walk the same sorted queue. A protected place or a
@@ -1056,7 +1123,7 @@ export class ModelQueue {
       }
       earliestTakeoverDeadline = Math.min(
         earliestTakeoverDeadline,
-        this.#waiterLocalityDeadlineAt(state, waiter),
+        this.#waiterLocalityDeadlineAt(state, waiter, limit),
       );
     }
     // Once the fast lane hits its aging streak while an offline batch waiter is
@@ -1293,7 +1360,7 @@ export class ModelQueue {
       state.model = next.model;
       state.locality = this.#locality({ ...state.endpoint, model: next.model });
     }
-    state.places.occupy(place, leaseId, next);
+    state.places.occupy(place, leaseId, next, now);
     if (next.botId) {
       this.#botActive.set(
         next.botId,
@@ -1530,6 +1597,15 @@ export class ModelQueue {
       logModelQueueLimitChanged(state.endpoint, recovered, limit.ceiling);
     }
     state.places.reconcile(limit.value, now);
+    if (limit.value >= 2) {
+      state.places.clearForegroundWarm((model) => {
+        const locality =
+          model === state.model
+            ? state.locality
+            : this.#locality({ ...state.endpoint, model });
+        return locality.foregroundHoldMs === 0;
+      });
+    }
     const gate = isByokManagedRange(limit.range)
       ? this.#gates.get(state.key)
       : undefined;
@@ -1609,7 +1685,7 @@ export class ModelQueue {
     let wakeAt = state.places.nextExpiry;
     if (Number.isFinite(wakeAt)) {
       for (const waiter of state.waiting) {
-        const deadline = this.#waiterLocalityDeadlineAt(state, waiter);
+        const deadline = this.#waiterLocalityDeadlineAt(state, waiter, limit);
         if (
           !isWaiterAborted(waiter) &&
           state.active < waiterCap(limit, waiter) &&

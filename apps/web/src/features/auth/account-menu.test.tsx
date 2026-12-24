@@ -350,7 +350,7 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     runtime.server.on("POST", "/v0/auth/logout", revoke);
     vi.spyOn(browserRoomMessageOutbox, "clearAccount").mockResolvedValue();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const unregister = registerOpenDocumentSession({
+    const { unregister } = registerOpenDocumentSession({
       actorId: runtime.seed.identity.actors[0]!.id,
       close: async () => undefined,
       documentId: "document-1",

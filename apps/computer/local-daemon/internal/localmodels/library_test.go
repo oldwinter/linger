@@ -96,6 +96,7 @@ func modelState(snapshot wire.LocalModelsSnapshot, id string) *wire.LocalModel {
 func soon() time.Time { return time.Now().Add(15 * time.Second) }
 
 func TestRefreshMapsLibraryStatusToTheWireSnapshot(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	unfit := model("giant-405b:Q4_K_M", "absent")
 	unfit["fit"], unfit["pool"] = "none", ""
@@ -135,6 +136,7 @@ func TestRefreshMapsLibraryStatusToTheWireSnapshot(t *testing.T) {
 }
 
 func TestRefreshDerivesModelsDirFallbackWhenToolOmitsIt(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	wantDir := filepath.Join(filepath.Clean(fake.tool.BaseDirectory), "models")
@@ -169,6 +171,7 @@ func TestRefreshDerivesModelsDirFallbackWhenToolOmitsIt(t *testing.T) {
 }
 
 func TestRefreshDerivesModelsDirFallbackPreservesSymlinkBaseDir(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink test")
 	}
@@ -204,6 +207,7 @@ func TestRefreshDerivesModelsDirFallbackPreservesSymlinkBaseDir(t *testing.T) {
 }
 
 func TestRefreshRejectsStatusOutsideTheContract(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	badSchema := status(model(testModel, "idle"))
 	badSchema["schema"] = "localmodels.library-status/v99-warming"
@@ -239,6 +243,7 @@ func TestRefreshRejectsStatusOutsideTheContract(t *testing.T) {
 }
 
 func TestRefreshDegradesUnknownDisplayAndDiagnosticEnumsForwardCompatibly(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	future := model("future-model:Q4_K_M", "absent")
 	future["family"] = "unknown_vendor"
@@ -280,6 +285,7 @@ func TestRefreshDegradesUnknownDisplayAndDiagnosticEnumsForwardCompatibly(t *tes
 }
 
 func TestFailedStatusReportsToolFailedWithoutLocalDetail(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	if err := os.WriteFile(filepath.Join(fake.state, "status-exit"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -296,10 +302,12 @@ func TestFailedStatusReportsToolFailedWithoutLocalDetail(t *testing.T) {
 }
 
 func TestComputerWithoutTheToolReportsToolNotInstalled(t *testing.T) {
+	t.Parallel()
 	missing := newFakeTool(t)
 	missing.tool.Python = filepath.Join(t.TempDir(), "python3")
 	for name, fake := range map[string]*fakeTool{"no config": nil, "missing interpreter": missing} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			record := &recorder{}
 			library := newLibrary(t, fake, record, time.Second)
 			snapshot := library.Refresh(context.Background())
@@ -317,6 +325,7 @@ func TestComputerWithoutTheToolReportsToolNotInstalled(t *testing.T) {
 }
 
 func TestDownloadIsAcceptedAtItsFirstProgressAndThrottlesProgress(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	lines := []fakeLine{{Line: progressLine(testModel, "download", 0, 3000)}}
@@ -396,6 +405,7 @@ func TestDownloadIsAcceptedAtItsFirstProgressAndThrottlesProgress(t *testing.T) 
 }
 
 func TestLoadRefusalBeforeWorkStartsIsTheAnswer(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	fake.script("load", fakeScript{
@@ -421,6 +431,7 @@ func TestLoadRefusalBeforeWorkStartsIsTheAnswer(t *testing.T) {
 }
 
 func TestDownloadRefusalCarriesWhatTheDiskHas(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	fake.script("download", fakeScript{
@@ -433,6 +444,7 @@ func TestDownloadRefusalCarriesWhatTheDiskHas(t *testing.T) {
 }
 
 func TestUnloadAndRemoveAnswerWhenTheToolFinishes(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idle, _ := json.Marshal(status(model(testModel, "idle")))
@@ -460,6 +472,7 @@ func TestUnloadAndRemoveAnswerWhenTheToolFinishes(t *testing.T) {
 }
 
 func TestCancelStopsARunningDownload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	lines := []fakeLine{{Line: progressLine(testModel, "download", 0, 100)}}
@@ -496,6 +509,7 @@ func TestCancelStopsARunningDownload(t *testing.T) {
 }
 
 func TestJobThatExitsWithoutEventsIsRefusedAndOneThatCrashesIsReread(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	fake.script("download", fakeScript{Exit: 1})
@@ -520,6 +534,7 @@ func TestJobThatExitsWithoutEventsIsRefusedAndOneThatCrashesIsReread(t *testing.
 }
 
 func TestAnswerAfterTheDeadlineIsNotAGuessAndShowsInASnapshot(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []struct {
 		name   string
 		action Action
@@ -531,6 +546,7 @@ func TestAnswerAfterTheDeadlineIsNotAGuessAndShowsInASnapshot(t *testing.T) {
 			fakeScript{Lines: []fakeLine{{Line: errorLine(testModel, "INVALID_STATE", ""), WaitFile: "release-refusal"}}, Exit: 2}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			fake := newFakeTool(t)
 			fake.write("status.json", status(model(testModel, "idle")))
 			fake.script(scenario.action.Name, scenario.script)
@@ -573,7 +589,9 @@ func TestAnswerAfterTheDeadlineIsNotAGuessAndShowsInASnapshot(t *testing.T) {
 }
 
 func TestCloseWaitsCleanlyAfterStartJobDeadlineTimeout(t *testing.T) {
+	t.Parallel()
 	t.Run("while gated job is running", func(t *testing.T) {
+		t.Parallel()
 		fake := newFakeTool(t)
 		fake.write("status.json", status(model(testModel, "idle")))
 		fake.script("load", fakeScript{
@@ -639,6 +657,7 @@ func TestCloseWaitsCleanlyAfterStartJobDeadlineTimeout(t *testing.T) {
 	})
 
 	t.Run("racing immediate deadline and Close during launch", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		nonExec := filepath.Join(root, "not-a-binary")
 		if err := os.WriteFile(nonExec, []byte("not executable"), 0o600); err != nil {
@@ -677,6 +696,7 @@ func TestCloseWaitsCleanlyAfterStartJobDeadlineTimeout(t *testing.T) {
 }
 
 func TestFollowingAJobSurvivesAFailedStatusRead(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "downloading")))
 	record := &recorder{}
@@ -695,6 +715,7 @@ func TestFollowingAJobSurvivesAFailedStatusRead(t *testing.T) {
 }
 
 func TestAFailedFirstReadIsRetried(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	failStatus(t, fake, true)
@@ -728,6 +749,7 @@ func failStatus(t *testing.T, fake *fakeTool, fail bool) {
 }
 
 func TestALoadingSnapshotShowsWhatTheLoadReservedAndFreed(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	other := model("gemma3-4b:Q4_K_M", "loaded")
 	fake.write("status.json", status(model(testModel, "idle"), other))
@@ -774,6 +796,7 @@ func TestALoadingSnapshotShowsWhatTheLoadReservedAndFreed(t *testing.T) {
 }
 
 func TestAFailedPhaseReadIsRetriedWithinThePhase(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	other := "gemma3-4b:Q4_K_M"
 	fake.write("status.json", status(model(testModel, "idle"), model(other, "loaded")))
@@ -817,6 +840,7 @@ func TestAFailedPhaseReadIsRetriedWithinThePhase(t *testing.T) {
 }
 
 func TestRestartedLibraryFollowsAJobFromStatus(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "downloading")))
 	record := &recorder{}
@@ -837,6 +861,7 @@ func TestRestartedLibraryFollowsAJobFromStatus(t *testing.T) {
 }
 
 func TestPiModelPassesThroughAndTheEndpointKeepsOnlyItsURL(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	idle := model(testModel, "idle")
 	// An endpoint outside the loaded state is not the contract's.
@@ -860,6 +885,7 @@ func TestPiModelPassesThroughAndTheEndpointKeepsOnlyItsURL(t *testing.T) {
 }
 
 func TestChangeOfTheLoadedModelsAsksForRuntimeDiagnostics(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	record := &recorder{}
@@ -882,6 +908,7 @@ func TestChangeOfTheLoadedModelsAsksForRuntimeDiagnostics(t *testing.T) {
 }
 
 func TestRefreshMapsRichModelCardMetadataAndKeepsItAcrossProgress(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	rich := model(testModel, "absent")
 	rich["family"] = "qwen"
@@ -918,6 +945,7 @@ func TestRefreshMapsRichModelCardMetadataAndKeepsItAcrossProgress(t *testing.T) 
 // the job's error line; the snapshot's failed row carries it until another
 // job for that model ends.
 func TestAFailedLoadKeepsTheGatewayCauseOnItsRow(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	failed := model(testModel, "failed")
@@ -959,6 +987,7 @@ func TestAFailedLoadKeepsTheGatewayCauseOnItsRow(t *testing.T) {
 }
 
 func TestDownloadPublishesDownloadingBeforeSlowPhaseStatusReturns(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	lines := []fakeLine{
@@ -1007,6 +1036,7 @@ func TestDownloadPublishesDownloadingBeforeSlowPhaseStatusReturns(t *testing.T) 
 }
 
 func TestLibraryRefreshSyncsDirectLocalPiProfile(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	keyFile := filepath.Join(t.TempDir(), "api-key")
 	if err := os.WriteFile(keyFile, []byte("local-secret-$key\n"), 0o600); err != nil {
@@ -1081,6 +1111,7 @@ func TestLibraryRefreshSyncsDirectLocalPiProfile(t *testing.T) {
 }
 
 func TestLibraryEmitsRuntimeChangedWhenEffectiveContextTokensChange(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	first := model(testModel, "loaded")
 	first["context_tokens"] = 131072
@@ -1121,6 +1152,7 @@ func TestLibraryEmitsRuntimeChangedWhenEffectiveContextTokensChange(t *testing.T
 }
 
 func TestLoadPhaseStartedPublishesImmediatelyDespiteProgressThrottle(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	record := &recorder{}
@@ -1180,6 +1212,7 @@ func TestLoadPhaseStartedPublishesImmediatelyDespiteProgressThrottle(t *testing.
 }
 
 func TestRetiredInvalidStateModelIsExcludedFromCatalogStandbyAndFailsFast(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	retired := model(testModel, "failed")
 	retired["error"] = map[string]any{
@@ -1225,6 +1258,7 @@ func TestRetiredInvalidStateModelIsExcludedFromCatalogStandbyAndFailsFast(t *tes
 }
 
 func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	llama := model(testModel, "loaded")
 	llama["engine"] = "llama.cpp"
@@ -1310,6 +1344,7 @@ func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
 }
 
 func TestManagedPolyStrataStatusCapabilities(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, fields      string
 		native, streaming bool
@@ -1324,6 +1359,7 @@ func TestManagedPolyStrataStatusCapabilities(t *testing.T) {
 		{"streaming", `"service":"polystrata","thinking_control":"qwen_chat_template","structured_output":{"constrained_decoding":true,"stream_buffered":false}`, true, true, piThinkingControlQwenChatTemplate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.URL.Path != "/v1/status" {
 					t.Errorf("unexpected probe %s %s", r.Method, r.URL.Path)
@@ -1374,6 +1410,7 @@ func TestManagedPolyStrataStatusCapabilities(t *testing.T) {
 }
 
 func TestEngineForModelColdStartDiskFastPath(t *testing.T) {
+	t.Parallel()
 	engine := startHealthServer(t)
 	fake := newFakeTool(t)
 	keyFile := filepath.Join(t.TempDir(), "api-key")
@@ -1798,6 +1835,7 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 }
 
 func TestLibraryDownloadMonotonicAcrossVerifyRefreshAndSiblingPhaseStarted(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const modelA = "qwen3-4b:Q4_K_M"
 	const modelB = "gemma3-4b:Q4_K_M"
@@ -1897,6 +1935,7 @@ func TestLibraryDownloadMonotonicAcrossVerifyRefreshAndSiblingPhaseStarted(t *te
 }
 
 func TestLibraryEvictsStaleThinkingControlsOnUnloadReloadAndStop(t *testing.T) {
+	t.Parallel()
 	lib := New(Options{})
 	defer lib.Close()
 
@@ -1973,6 +2012,7 @@ func TestLibraryEvictsStaleThinkingControlsOnUnloadReloadAndStop(t *testing.T) {
 }
 
 func TestEnrichLocalSpecsThinkingControlGuardsAgainstStopGenBump(t *testing.T) {
+	t.Parallel()
 	probeEntered := make(chan struct{})
 	probeRelease := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2054,6 +2094,7 @@ func TestEnrichLocalSpecsThinkingControlGuardsAgainstStopGenBump(t *testing.T) {
 }
 
 func TestBootstrapDiskFastPathFencedByStopAllDuringPropsProbe(t *testing.T) {
+	t.Parallel()
 	propsEntered := make(chan struct{})
 	propsRelease := make(chan struct{})
 	var propsOnce sync.Once
@@ -2148,6 +2189,7 @@ func TestBootstrapDiskFastPathFencedByStopAllDuringPropsProbe(t *testing.T) {
 }
 
 func TestLibraryDownloadPostFinalVerifyRetryExitsVerifyAndSurfacesStall(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const modelID = "qwen3-4b:Q4_K_M"
 	fake.write("status.json", status(model(modelID, "absent")))

@@ -105,6 +105,11 @@ type Options struct {
 	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	// WarmupOMLXPrefix runs post-load static prefix warm-up for loaded oMLX models.
 	WarmupOMLXPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	// OnPrefixWarmupInvalidated runs after releasing Library locks whenever a
+	// model's prefix warm-up state is semantically invalidated (empty piModel
+	// invalidates all models). Process teardown via Close does not invoke it so
+	// persisted pins survive restarts while local model engines stay running.
+	OnPrefixWarmupInvalidated func(piModel string)
 	// IdleUnloadTTL is how long a loaded model may sit unused before automatic
 	// `library unload`. Zero or negative disables idle auto-unload (the default);
 	// a positive duration enables the idle sweeper for that idle span.
@@ -211,10 +216,12 @@ type Library struct {
 	warmupPrefix                 func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	warmupOMLXPrefix             func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	beforeModelTeardown          func()
+	onPrefixWarmupInvalidated    func(piModel string)
 	prefetchCancel               context.CancelFunc
 	prefetchActive               bool
 	prefetchUserPreempt          int
 	stagedPrefetchTargets        map[string]string
+	prefixWarmupInFlight         map[string][]<-chan struct{}
 	prefixWarmups                map[string]*activePrefixWarmup
 	prefixWarmed                 map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
@@ -380,20 +387,21 @@ func New(options Options) *Library {
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		onModelUnloaded:  options.OnModelUnloaded,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
-		ensureLoadTimeout:        options.EnsureLoadTimeout,
-		warmupPrefix:             options.WarmupPrefix,
-		warmupOMLXPrefix:         options.WarmupOMLXPrefix,
-		beforeModelTeardown:      options.BeforeModelTeardown,
-		idleUnloadTTL:            idleUnloadTTL,
-		idleSweepInterval:        idleSweepInterval,
-		hostTotalMemoryBytes:     options.HostTotalMemoryBytes,
-		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
-		managedPiRoots:           options.ManagedPiRoots,
-		withPiSettingsSync:       options.WithPiSettingsSync,
-		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
+		ensureLoadTimeout:         options.EnsureLoadTimeout,
+		warmupPrefix:              options.WarmupPrefix,
+		warmupOMLXPrefix:          options.WarmupOMLXPrefix,
+		beforeModelTeardown:       options.BeforeModelTeardown,
+		onPrefixWarmupInvalidated: options.OnPrefixWarmupInvalidated,
+		idleUnloadTTL:             idleUnloadTTL,
+		idleSweepInterval:         idleSweepInterval,
+		hostTotalMemoryBytes:      options.HostTotalMemoryBytes,
+		hostMetalWorkingSetBytes:  options.HostMetalWorkingSetBytes,
+		managedPiRoots:            options.ManagedPiRoots,
+		withPiSettingsSync:        options.WithPiSettingsSync,
+		now:                       nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
 		polySlots:           make(map[string]polySlotResult),
 		polySlotGenerations: make(map[string]uint64),
-		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
+		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
@@ -597,7 +605,7 @@ func (l *Library) Close() {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
 	}
-	l.cancelAllPrefixWarmupsLocked()
+	l.stopAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
 	clear(l.pendingEngineUpgrades)
 	closeCrashLogs := l.crashAutoRestartCancelAllLocked("close")
@@ -1966,9 +1974,10 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 				targetRow = *row
 			}
 		}
-		l.cancelPrefixWarmupLocked(modelID)
+		invalidated := l.cancelPrefixWarmupLocked(modelID)
 		l.mu.Unlock()
 		l.cancelProbe(modelID)
+		l.notifyPrefixWarmupInvalidatedModels(invalidated)
 
 		backend := l.idleUnloadBackendFor(targetRow)
 		if backend == nil && !hasLegacyTool {
@@ -3913,18 +3922,20 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 			// Registered before the answer: a caller that waits for the
 			// accepted job must find it running.
 			if accepted {
+				var invalidated []string
 				l.mu.Lock()
 				if action.Name == ActionLoad {
 					l.cancelProbeLocked(action.Model)
-					l.cancelPrefixWarmupLocked(action.Model)
+					invalidated = append(invalidated, l.cancelPrefixWarmupLocked(action.Model)...)
 					for _, unloadModel := range action.UnloadFirst {
 						l.cancelProbeLocked(unloadModel)
-						l.cancelPrefixWarmupLocked(unloadModel)
+						invalidated = append(invalidated, l.cancelPrefixWarmupLocked(unloadModel)...)
 					}
 				}
 				l.jobs[action.Model] = &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
 				delete(l.causes, action.Model)
 				l.mu.Unlock()
+				l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			}
 			answer.give(refusal)
 		}

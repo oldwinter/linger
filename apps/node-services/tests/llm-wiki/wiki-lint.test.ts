@@ -1227,6 +1227,7 @@ describe("wiki-candidate-validation lint_warnings guards", () => {
       refs,
       undefined,
       new Date("2026-12-13T00:00:00.000Z"),
+      undefined,
       "claude-sonnet-4-6",
     );
 

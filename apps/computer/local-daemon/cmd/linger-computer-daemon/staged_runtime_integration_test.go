@@ -71,7 +71,7 @@ func writeStagedComputerToolsFixture(t *testing.T, toolsDir, piLauncherBin strin
 		"versions": map[string]string{
 			"Playwright": "0.0.86",
 			"Pi":         "1.5.2",
-			"Cua":        "0.35.4",
+			"Cua":        "0.84.1",
 			"QuickJS":    "3.6.2",
 		},
 		"playwright_entry": "node_modules/@playwright/mcp/cli.js",

@@ -90,6 +90,8 @@ import {
 import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
 import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
+import { matchStaticMetricsForModel } from "./local-model-performance";
+import { localModelsStaticMetricsQueryOptions } from "./local-models-static-metrics-queries";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
@@ -1466,6 +1468,17 @@ function Library({
     [view],
   );
   const sections = useMemo(() => buildModelGroups(entries), [entries]);
+  const hasExpandedInstalledModel = sections.myModels.some((group) =>
+    expandedKeys.has(group.key),
+  );
+  const staticMetricsQuery = useQuery({
+    ...localModelsStaticMetricsQueryOptions(client, tenantId, computerId),
+    enabled:
+      view.available &&
+      view.viewer_is_owner &&
+      !offline &&
+      hasExpandedInstalledModel,
+  });
   const [blockedOpen, setBlockedOpen] = useState(false);
   const [cleanupOpen, setCleanupOpen] = useState(false);
   const cleanupPanelId = useId();
@@ -2092,6 +2105,7 @@ function Library({
         : undefined;
     return (
       <ModelRow
+        agents={agentsQuery.data?.items}
         assignableAgents={assignableAgents}
         autoSwitchedForFit={autoSwitchedForFit}
         computer={computer}
@@ -2140,6 +2154,10 @@ function Library({
         }
         requested={requests.get(modelId)}
         selectedForAgents={selectedForAgents}
+        staticMetrics={matchStaticMetricsForModel(
+          entry.model,
+          staticMetricsQuery.data,
+        )}
         switchingForAgents={switchingModelId === modelId}
         useReplacesStart={status?.direct_pi !== true}
         variantControls={variantControls}

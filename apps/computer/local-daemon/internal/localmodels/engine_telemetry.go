@@ -1957,20 +1957,22 @@ func engineFromPlan(raw json.RawMessage, launchRuntime string) string {
 		}
 	}
 	var doc struct {
-		Build   string `json:"build"`
-		Binary  string `json:"binary"`
-		Runtime string `json:"runtime"`
+		Build      string `json:"build"`
+		Binary     string `json:"binary"`
+		BinaryName string `json:"binary_name"`
+		Name       string `json:"name"`
+		Runtime    string `json:"runtime"`
 	}
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return engineFromLaunch(launchRuntime)
 	}
 	build := strings.ToLower(strings.TrimSpace(doc.Build))
-	binary := strings.ToLower(strings.TrimSpace(doc.Binary))
+	binary := strings.ToLower(strings.TrimSpace(doc.Binary + " " + doc.BinaryName + " " + doc.Name))
 	runtimeNorm := normalizeEngineName(doc.Runtime)
 	switch {
-	case strings.HasPrefix(build, "strata-poly"):
+	case strings.HasPrefix(build, "strata-poly") || strings.Contains(binary, "polystrata") || strings.Contains(binary, "strata-poly"):
 		return "polystrata"
-	case strings.HasPrefix(build, "strata"):
+	case strings.HasPrefix(build, "strata") || strings.Contains(binary, "strata"):
 		return "strata"
 	case strings.HasPrefix(build, "omlx") || strings.HasPrefix(build, "o-mlx") || strings.Contains(binary, "omlx") || runtimeNorm == EngineOMLX:
 		return EngineOMLX
@@ -1979,6 +1981,9 @@ func engineFromPlan(raw json.RawMessage, launchRuntime string) string {
 	}
 	if strings.TrimSpace(doc.Runtime) != "" {
 		return runtimeNorm
+	}
+	if strings.Contains(binary, "llama") {
+		return "llama.cpp"
 	}
 	return engineFromLaunch(launchRuntime)
 }

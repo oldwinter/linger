@@ -17,7 +17,6 @@ import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
-import { RoomChatComposerSection } from "./room-chat-composer-section";
 import { MediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 import { ReadAloudRoomDock } from "../read-aloud-lingerx/read-aloud-slot";
 import type { DecisionDraftSelection } from "@/features/helpers/helper-selection-control";
@@ -54,6 +53,10 @@ const LazyDecisionDraftDialog = lazy(async () => ({
   default: (
     await import("@/features/helpers/decision-drafts/decision-draft-dialog")
   ).DecisionDraftDialog,
+}));
+const LazyRoomChatComposerSection = lazy(async () => ({
+  default: (await import("./room-chat-composer-section"))
+    .RoomChatComposerSection,
 }));
 const LazySimpleChatActionStrip = lazy(() =>
   import("@/features/action-home/action-home-hosts").then((mod) => ({
@@ -278,13 +281,15 @@ export function RoomChatImpl() {
             </Suspense>
           ) : null}
           <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
-          <RoomChatComposerSection
-            onStarterAvailabilityChange={setCanStart}
-            actions={actions}
-            data={data}
-            state={state}
-            initialChat={initialChat}
-          />
+          <Suspense fallback={null}>
+            <LazyRoomChatComposerSection
+              onStarterAvailabilityChange={setCanStart}
+              actions={actions}
+              data={data}
+              state={state}
+              initialChat={initialChat}
+            />
+          </Suspense>
           <RoomReadStateSync
             roomId={roomId}
             tenantId={tenantId}

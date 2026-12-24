@@ -24,6 +24,9 @@ export function LibraryFloatingBulkBar({
   canTrash,
   documentCount,
   folderCount,
+  locked,
+  selectionWarning,
+  onDeselectLocked,
   onClear,
   onCopyLinks,
   onMove,
@@ -37,6 +40,9 @@ export function LibraryFloatingBulkBar({
   canTrash: boolean;
   documentCount: number;
   folderCount: number;
+  locked: number;
+  selectionWarning?: string;
+  onDeselectLocked: () => void;
   onClear: () => void;
   onCopyLinks: () => void;
   onMove: () => void;
@@ -77,6 +83,24 @@ export function LibraryFloatingBulkBar({
           data-testid="library-floating-bulk-bar"
           role="group"
         >
+          {selectionWarning || locked ? (
+            <div
+              className="basis-full text-center text-xs text-app-body"
+              role="status"
+            >
+              {selectionWarning ?? t(m.cannotDeleteFiles, { count: locked })}
+              {!selectionWarning && locked > 0 ? (
+                <button
+                  className="ml-2 font-medium underline"
+                  disabled={pending}
+                  onClick={onDeselectLocked}
+                  type="button"
+                >
+                  {t(m.deselectLocked)}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <span className="inline-flex items-center gap-1.5 pr-1 text-xs font-medium text-app-ink tabular-nums">
             <span>
               {folderCount > 0
@@ -93,9 +117,9 @@ export function LibraryFloatingBulkBar({
             aria-hidden="true"
             className="hidden h-4 w-px bg-border sm:inline-block"
           />
-          {canMove ? (
+          {canMove || selectionWarning ? (
             <Button
-              disabled={pending}
+              disabled={pending || !canMove}
               onClick={onMove}
               size="compact"
               tone="secondary"

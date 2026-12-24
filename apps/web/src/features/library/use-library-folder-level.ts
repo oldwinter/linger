@@ -141,7 +141,7 @@ export function useLibraryDocuments(
             query: {
               view,
               ...(pageParam ? { cursor: pageParam } : {}),
-              limit: 50,
+              limit: view === "recent" ? 12 : 50,
             },
           },
         }),

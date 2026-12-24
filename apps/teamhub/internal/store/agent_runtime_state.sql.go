@@ -75,23 +75,44 @@ func (q *Queries) AdvanceAgentRuntimeSessionProfileRevision(ctx context.Context,
 	return result.RowsAffected(), nil
 }
 
-const agentContextHasInputBefore = `-- name: AgentContextHasInputBefore :one
+const agentLocalRunClaimContext = `-- name: AgentLocalRunClaimContext :one
 SELECT EXISTS(
     SELECT 1 FROM agent_runtime_inputs
     WHERE context_key=$1::text AND input_sequence<$2::bigint
-)::boolean
+)::boolean AS continues_context,
+    CASE
+        WHEN $3::boolean THEN agent_local_run_serves_chat($4::text)
+        ELSE false
+    END::boolean AS serves_chat,
+    CASE
+        WHEN $3::boolean THEN agent_local_run_is_background_only($4::text)
+        ELSE false
+    END::boolean AS background_only
 `
 
-type AgentContextHasInputBeforeParams struct {
+type AgentLocalRunClaimContextParams struct {
 	ContextKey    string `json:"context_key"`
 	InputSequence int64  `json:"input_sequence"`
+	Reclaimed     bool   `json:"reclaimed"`
+	RunID         string `json:"run_id"`
 }
 
-func (q *Queries) AgentContextHasInputBefore(ctx context.Context, arg AgentContextHasInputBeforeParams) (bool, error) {
-	row := q.db.QueryRow(ctx, agentContextHasInputBefore, arg.ContextKey, arg.InputSequence)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
+type AgentLocalRunClaimContextRow struct {
+	ContinuesContext bool `json:"continues_context"`
+	ServesChat       bool `json:"serves_chat"`
+	BackgroundOnly   bool `json:"background_only"`
+}
+
+func (q *Queries) AgentLocalRunClaimContext(ctx context.Context, arg AgentLocalRunClaimContextParams) (AgentLocalRunClaimContextRow, error) {
+	row := q.db.QueryRow(ctx, agentLocalRunClaimContext,
+		arg.ContextKey,
+		arg.InputSequence,
+		arg.Reclaimed,
+		arg.RunID,
+	)
+	var i AgentLocalRunClaimContextRow
+	err := row.Scan(&i.ContinuesContext, &i.ServesChat, &i.BackgroundOnly)
+	return i, err
 }
 
 const agentRuntimeContextHasPendingWork = `-- name: AgentRuntimeContextHasPendingWork :one
@@ -101,6 +122,7 @@ SELECT EXISTS(
     UNION ALL
     SELECT 1 FROM agent_local_runs
     WHERE context_key=$1::text AND status IN ('queued','running')
+      AND (status='running' OR claim_not_before IS NULL OR claim_not_before<=clock_timestamp())
 )::boolean
 `
 
@@ -326,12 +348,14 @@ UPDATE agent_local_runs
 SET status='running',epoch=$1::text,claim_id=$2::text,
     claim_configuration_revision=$3::bigint,
     attempt_count=attempt_count+1,
+    claim_not_before=NULL,
     started_at=clock_timestamp(),updated_at=clock_timestamp()
 WHERE run_id=$4::text
   AND context_key=$5::text
   AND status='queued'
+  AND (claim_not_before IS NULL OR claim_not_before<=clock_timestamp())
   AND agent_document_run_claimable(agent_local_runs.run_id,agent_local_runs.context_key)
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown, claim_not_before
 `
 
 type ClaimAgentLocalRunParams struct {
@@ -377,6 +401,7 @@ func (q *Queries) ClaimAgentLocalRun(ctx context.Context, arg ClaimAgentLocalRun
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }
@@ -732,7 +757,7 @@ SELECT
     )
 FROM agent_execution_contexts ctx
 WHERE ctx.context_key = $2::text
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown, claim_not_before
 `
 
 type CreateAgentLocalRunParams struct {
@@ -769,6 +794,7 @@ func (q *Queries) CreateAgentLocalRun(ctx context.Context, arg CreateAgentLocalR
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }
@@ -1051,7 +1077,7 @@ func (q *Queries) GetAgentExecutionContextRuntimeEventCount(ctx context.Context,
 }
 
 const getAgentLocalRun = `-- name: GetAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown, claim_not_before
 FROM agent_local_runs
 WHERE context_key=$1::text
   AND run_id=$2::text
@@ -1091,6 +1117,7 @@ func (q *Queries) GetAgentLocalRun(ctx context.Context, arg GetAgentLocalRunPara
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }
@@ -2007,7 +2034,7 @@ func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRun
 }
 
 const getRunningAgentLocalRun = `-- name: GetRunningAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown FROM agent_local_runs
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown, claim_not_before FROM agent_local_runs
 WHERE context_key=$1::text AND status='running'
 LIMIT 1
 `
@@ -2041,6 +2068,7 @@ func (q *Queries) GetRunningAgentLocalRun(ctx context.Context, contextKey string
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }
@@ -2049,6 +2077,7 @@ const hasClaimableAgentRun = `-- name: HasClaimableAgentRun :one
 SELECT EXISTS (
     SELECT 1 FROM agent_local_runs run
     WHERE run.context_key=$1::text AND run.status='queued'
+      AND (run.claim_not_before IS NULL OR run.claim_not_before<=clock_timestamp())
       AND agent_document_run_claimable(run.run_id,run.context_key)
 )::boolean
 `
@@ -2692,7 +2721,9 @@ func (q *Queries) ListAgentContextRunsOfEarlierEpoch(ctx context.Context, arg Li
 const listAgentContextsWithQueuedWork = `-- name: ListAgentContextsWithQueuedWork :many
 SELECT DISTINCT waiting.context_key::text AS context_key
 FROM (
-    SELECT run.context_key FROM agent_local_runs run WHERE run.status='queued'
+    SELECT run.context_key FROM agent_local_runs run
+    WHERE run.status='queued'
+      AND (run.claim_not_before IS NULL OR run.claim_not_before<=clock_timestamp())
     UNION ALL
     SELECT input.context_key FROM agent_runtime_inputs input
     WHERE input.status='steering'
@@ -2703,8 +2734,8 @@ ORDER BY 1
 LIMIT 1000
 `
 
-// Contexts a newly started process takes up at once: queued Runs and Message
-// steers, however recent.
+// Contexts a newly started process takes up at once: claimable queued Runs and
+// Message steers, however recent.
 func (q *Queries) ListAgentContextsWithQueuedWork(ctx context.Context) ([]string, error) {
 	rows, err := q.db.Query(ctx, listAgentContextsWithQueuedWork)
 	if err != nil {
@@ -5841,9 +5872,10 @@ func (q *Queries) LockMetaContextsForRoomMemberships(ctx context.Context, arg Lo
 }
 
 const lockNextQueuedAgentLocalRun = `-- name: LockNextQueuedAgentLocalRun :one
-SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids, run.visibility_kind, run.queue_ahead, run.visibility_title, run.context_kind, run.context_id, run.policy_mode, run.external_taint, run.estimated_context_breakdown
+SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids, run.visibility_kind, run.queue_ahead, run.visibility_title, run.context_kind, run.context_id, run.policy_mode, run.external_taint, run.estimated_context_breakdown, run.claim_not_before
 FROM agent_local_runs run
 WHERE run.context_key=$1::text AND run.status='queued'
+  AND (run.claim_not_before IS NULL OR run.claim_not_before<=clock_timestamp())
   AND agent_document_run_claimable(run.run_id,run.context_key)
 ORDER BY agent_local_run_serves_chat(run.run_id) DESC,created_at,run_id
 LIMIT 1
@@ -5880,6 +5912,7 @@ func (q *Queries) LockNextQueuedAgentLocalRun(ctx context.Context, contextKey st
 		&i.PolicyMode,
 		&i.ExternalTaint,
 		&i.EstimatedContextBreakdown,
+		&i.ClaimNotBefore,
 	)
 	return i, err
 }
@@ -6066,6 +6099,7 @@ const nextClaimableAgentLocalRunID = `-- name: NextClaimableAgentLocalRunID :one
 SELECT run.run_id
 FROM agent_local_runs run
 WHERE run.context_key=$1::text AND run.status='queued'
+  AND (run.claim_not_before IS NULL OR run.claim_not_before<=clock_timestamp())
   AND agent_document_run_claimable(run.run_id,run.context_key)
 ORDER BY agent_local_run_serves_chat(run.run_id) DESC,created_at,run_id
 LIMIT 1
@@ -6321,6 +6355,15 @@ SET status='queued',epoch=NULL,claim_id=NULL,claim_configuration_revision=NULL,
     started_at=NULL,
     visibility_kind=CASE WHEN visibility_kind='foreground' THEN 'starting' ELSE visibility_kind END,
     queue_ahead=NULL,
+    claim_not_before=CASE
+        WHEN NOT cancellation_requested
+         AND attempt_count>0
+         AND agent_local_run_is_background_only(run_id)
+        THEN clock_timestamp() + make_interval(
+            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(attempt_count - 1, 10)))
+        )
+        ELSE NULL
+    END,
     updated_at=clock_timestamp()
 WHERE run_id=$1::text
   AND context_key=$2::text

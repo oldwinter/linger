@@ -1,13 +1,93 @@
 @import "tailwindcss" source(none);
 @import "./visual-theme.css";
+
+/* Generate utilities once. A second scan in a lazy chunk would append base
+   classes after responsive variants, overriding desktop navigation layout. */
 @source "../**/*.{ts,tsx}";
 @source not "../features/world-radio";
+@source "./live-studio.css";
 @source "../../index.html";
 @source not "../**/*.test.*";
 @source not "../**/*.spec.*";
 @source not "../**/*.tear.*";
 @source not "../**/*.messages.ts";
 @source not "../test";
+
+/* Room cards share a pure-white porcelain surface across decisions, receipts,
+   deliveries and rich embeds. Keep these defaults independent of chat copy and
+   login typography. */
+:root {
+  --chat-card-file-width: 340px;
+  --chat-card-compact-width: 420px;
+  --chat-card-width: 500px;
+  --chat-card-radius: 18px;
+  --chat-card-padding: 16px 18px 16px;
+  --chat-file-padding: 14px;
+
+  --chat-card-title-size: 15px;
+  --chat-card-text-size: 14px;
+  --chat-card-label-size: 0.875rem;
+  --chat-card-meta-size: 0.78125rem;
+
+  --chat-card-bg: light-dark(#ffffff, var(--app-surface));
+  --chat-card-row: light-dark(#f6f6f2, #ffffff0f);
+  --chat-card-line: light-dark(
+    rgba(23, 23, 21, 0.065),
+    rgba(255, 255, 255, 0.1)
+  );
+  --chat-card-shadow:
+    0 0 0 1px rgba(23, 23, 21, 0.055), 0 2px 6px rgba(23, 23, 21, 0.03),
+    0 12px 28px -12px rgba(23, 23, 21, 0.09);
+
+  --chat-card-button-height: 34px;
+  --chat-card-button-gap: 8px;
+  --chat-card-button-radius: var(--app-pill-radius);
+  --chat-card-primary-bg: linear-gradient(180deg, #292926 0%, #161614 100%);
+  --chat-card-primary-shadow:
+    0 1px 2px rgba(23, 23, 21, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --chat-card-button: light-dark(#ffffff, #ffffff14);
+  --chat-card-button-shadow:
+    0 0 0 1px rgba(23, 23, 21, 0.1), 0 1px 2px rgba(23, 23, 21, 0.04);
+
+  --chat-card-tile-brand-bg: light-dark(#ffffff, rgba(255, 255, 255, 0.94));
+  --chat-card-tile-brand-shadow:
+    0 0 0 1px rgba(23, 23, 21, 0.06), 0 2px 6px rgba(23, 23, 21, 0.045);
+  --chat-card-tile-system-bg: light-dark(#f5f5f1, #ffffff12);
+
+  --chat-card-receipt-bg: light-dark(rgba(255, 255, 255, 0.88), #ffffff0a);
+  --chat-card-receipt-hover-bg: light-dark(#ffffff, #ffffff12);
+  --chat-card-receipt-shadow:
+    0 0 0 1px rgba(23, 23, 21, 0.06), 0 1px 3px rgba(23, 23, 21, 0.025);
+  --chat-card-receipt-hover-shadow:
+    0 0 0 1px rgba(23, 23, 21, 0.1), 0 2px 8px rgba(23, 23, 21, 0.045);
+
+  --chat-card-account-pill-bg: light-dark(#f7f7f4, #ffffff12);
+  --chat-card-account-pill-hover-bg: light-dark(#efefea, #ffffff1a);
+  --chat-card-account-pill-shadow: inset 0 0 0 1px rgba(23, 23, 21, 0.065);
+
+  --chat-card-ease-state: cubic-bezier(0.4, 0, 0.2, 1);
+  --chat-card-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+:root[data-theme="dark"] {
+  --chat-card-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.1), 0 4px 16px rgba(0, 0, 0, 0.36);
+  --chat-card-primary-bg: linear-gradient(180deg, #242422 0%, #111110 100%);
+  --chat-card-primary-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+  --chat-card-button-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.25);
+  --chat-card-tile-brand-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.12), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --chat-card-receipt-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --chat-card-receipt-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
+  --chat-card-account-pill-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11);
+}
+
+/* Keep these utilities variable-backed so a card can set its own type scale. */
+@theme {
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+}
 
 @theme inline {
   --color-app-canvas: var(--app-canvas);
@@ -137,11 +217,9 @@
   --text-2xs--line-height: 1.5em;
   --text-2xs--letter-spacing: 0.03em;
   --text-2xs--font-weight: 400;
-  --text-xs: 0.75rem;
   --text-xs--line-height: 1.5em;
   --text-xs--letter-spacing: 0.02em;
   --text-xs--font-weight: 400;
-  --text-sm: 0.875rem;
   --text-sm--line-height: 1.5em;
   --text-sm--letter-spacing: 0.02em;
   --text-sm--font-weight: 400;
@@ -209,8 +287,8 @@
   --app-panel-radius: 16px;
   --app-modal-radius: 16px;
 
-  /* Chat component tokens: the one place to tune how the chat looks.
-     Message rows, bubbles, cards and quotes read only these. */
+  /* Chat rows, bubbles and quotes. Room cards have a separate type scale. */
+  --chat-message-width: 500px;
   --chat-avatar-size: 36px;
   --chat-avatar-gap: 4px;
   --chat-own-avatar-gap: 8px;
@@ -225,33 +303,13 @@
   --chat-bubble-bg: hsl(var(--town-muted) / 0.7);
   --chat-own-bubble-bg: var(--app-ink);
   --chat-own-bubble-text: var(--app-surface);
-  /* Every chat card (decisions, files, message cards) shares one width. */
-  --chat-card-width: 500px;
-  /* A file in a Message is a compact card, narrower than the other cards. */
-  --chat-file-width: 360px;
-  --chat-card-radius: 12px;
-  /* Every card sits 16px in from its border, like a file card. */
-  --chat-card-padding: 16px;
-  /* Card type: primary text matches chat body copy; secondary is one step down. */
-  --chat-card-text-size: 15px;
-  --chat-card-text-leading: 22px;
-  --chat-card-meta-size: 13px;
-  --chat-card-meta-leading: 18px;
-  --chat-card-border: var(--app-border);
-  --chat-card-bg: var(--app-surface);
   /* An Agent reply's bubble: a lighter tint than the person's own. */
   --chat-agent-bubble-bg: hsl(var(--town-muted) / 0.7);
-  /* A soft lift so a decision card reads above the chat. */
-  --chat-card-shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 4px 14px rgb(0 0 0 / 6%);
-  --chat-row-min-height: 32px;
-  --chat-row-radius: 8px;
-  --chat-row-padding: 6px 8px;
   --chat-quote-bg: hsl(var(--town-muted) / 0.4);
   --chat-quote-padding: 6px 12px;
   --chat-quote-font-size: 13px;
   --chat-quote-line-height: 18px;
-  /* Chat motion: a new Message's pop, a card collapsing or growing, a
-     question's next step, a button press. */
+  /* Chat motion for new messages, resizing and button presses. */
   --chat-pop-duration: 0.45s;
   --chat-pop-fade-duration: 0.18s;
   /* Critically-damped, zero-overshoot rise for the person's own sends. */
@@ -290,7 +348,6 @@
     1
   );
   --chat-resize-duration: 0.28s;
-  --chat-step-duration: 0.15s;
   --chat-press-scale: 0.97;
   --app-floating-shadow: var(--town-shadow-md);
   --app-nav-selected-shadow: none;
@@ -385,9 +442,9 @@ a[href][aria-disabled="true"],
 
 @layer components {
   .ui-field-control {
-    min-height: 2.25rem;
+    min-height: var(--app-field-min-height, 2.25rem);
     border: 1px solid var(--app-field-border);
-    border-radius: 6px;
+    border-radius: var(--app-field-radius, 6px);
     background: var(--app-field-surface);
     padding: 0.375rem 0.75rem;
     outline: none;
@@ -428,7 +485,7 @@ a[href][aria-disabled="true"],
      quiet field inside a Settings card, which reads the same as a select. */
   button.ui-field-control[role="combobox"]:not([aria-invalid="true"]),
   .ui-field-control.ui-field-quiet:not([aria-invalid="true"]) {
-    border-color: transparent;
+    border-color: var(--app-field-quiet-border, transparent);
   }
 
   button.ui-field-control[role="combobox"]:hover:not(:disabled),
@@ -1190,6 +1247,21 @@ a[href][aria-disabled="true"],
     width: 1.75rem;
     height: 1.75rem;
     border-radius: 8px;
+  }
+
+  /* Adjacent actions keep their full hit areas on touch screens. */
+  .ui-button-icon.card-icon-action {
+    margin: 0;
+    border-radius: 50%;
+    box-shadow: var(--chat-card-button-shadow);
+    background: var(--chat-card-button);
+  }
+
+  /* Only a real pointer hover should reveal the control's own feedback color. */
+  @media (hover: hover) {
+    .ui-button-icon.card-icon-action:hover {
+      background: revert-layer;
+    }
   }
 
   @media (pointer: coarse), (max-width: 47.999rem) {
@@ -2604,7 +2676,10 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
   }
 }
 
-.route-loading-surface {
+/* The Wiki route stays mounted across the open and preview requests, so
+   the delay runs once even when the placeholder changes parents. */
+.route-loading-surface,
+.wiki-document-route:has(.document-body-skeleton) {
   animation: app-route-loading-enter 0.2s ease-out 0.12s both;
 }
 
@@ -2773,6 +2848,7 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
 @media (prefers-reduced-motion: reduce) {
   .app-floating-enter,
   .route-loading-surface,
+  .wiki-document-route:has(.document-body-skeleton),
   .workspace-route-enter,
   .dropdown-options {
     animation: none;
@@ -2974,529 +3050,6 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
 .panel-tab-scroll {
   overscroll-behavior-x: contain;
   padding-block: 4px;
-}
-
-/* Town icon rail: 56px card column padded 12px top and bottom, the brand and
-   32px circular targets 8px apart, utilities pinned to the bottom. */
-.app-primary-navigation {
-  position: relative;
-  z-index: 30;
-  width: var(--app-rail-width);
-  background: var(--app-rail);
-}
-.app-navigation[data-expanded="true"] .app-primary-navigation {
-  width: 220px;
-  max-width: 86vw;
-}
-.primary-navigation-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 44px;
-  flex-shrink: 0;
-  padding: 12px 12px 0;
-  margin-bottom: 28px;
-}
-.app-navigation[data-expanded="true"] .primary-navigation-topbar {
-  justify-content: space-between;
-  gap: 8px;
-}
-.primary-navigation-topbar .room-brand-mark,
-.primary-navigation-toggle {
-  width: 32px;
-  height: 32px;
-}
-.primary-navigation-toggle {
-  border-radius: 999px;
-  color: var(--app-muted);
-}
-.primary-navigation-toggle:is(:hover, :focus-visible) {
-  color: var(--app-ink);
-}
-.primary-navigation-toggle:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--app-ring);
-}
-
-/* Collapsed, the brand and the expand control share one spot and cross-fade:
-   the brand shrinks away as the control grows in under the pointer. */
-.primary-navigation-toggle:has(.primary-navigation-toggle-logo) {
-  display: grid;
-  place-items: center;
-}
-
-.primary-navigation-toggle-logo,
-.primary-navigation-toggle-glyph {
-  grid-area: 1 / 1;
-  transition:
-    opacity var(--app-floating-duration) var(--app-out-quint),
-    scale var(--app-floating-duration) var(--app-out-quint);
-}
-
-.primary-navigation-toggle-glyph {
-  display: grid;
-  place-items: center;
-  opacity: 0;
-  scale: 0.7;
-}
-
-.primary-navigation-toggle:is(:hover, :focus-visible)
-  .primary-navigation-toggle-logo {
-  opacity: 0;
-  scale: 0.7;
-}
-
-.primary-navigation-toggle:is(:hover, :focus-visible)
-  .primary-navigation-toggle-glyph {
-  opacity: 1;
-  scale: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .primary-navigation-toggle-logo,
-  .primary-navigation-toggle-glyph {
-    transition: none;
-  }
-}
-
-/* Pocket Notes and Meetings are icon-only, sized like the list's collapse
-   toggle beside them; their names live in the tooltip and accessible name. */
-.xs-nav-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  color: var(--app-muted);
-  cursor: pointer;
-  transition:
-    background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1),
-    color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-.xs-nav-btn:hover {
-  background: var(--app-hover);
-  color: var(--app-ink);
-}
-.xs-nav-btn-label {
-  display: none;
-}
-/* The quick-access row names each entry; the header toolbar stays icons. */
-.xs-nav-quick {
-  flex-wrap: wrap;
-}
-.xs-nav-quick .xs-nav-btn {
-  flex: 1 1 0;
-  min-width: 0;
-  gap: 6px;
-  min-width: 36px;
-  width: auto;
-  height: 36px;
-  padding: 0 8px;
-  border: 1px solid var(--app-border);
-  border-radius: 8px;
-  background: var(--app-surface);
-  color: var(--app-ink);
-}
-.xs-nav-quick .xs-nav-btn:has(.xs-nav-btn-label) {
-  min-width: max-content;
-}
-.xs-nav-quick .xs-nav-btn:hover {
-  background: var(--app-hover);
-}
-.xs-nav-quick .xs-nav-btn:not(:has(.xs-nav-btn-label)) {
-  flex: none;
-  width: 36px;
-  padding: 0;
-}
-.xs-nav-quick .xs-nav-btn-label {
-  display: block;
-  font-size: 13px;
-  font-weight: 470;
-  line-height: 16px;
-  white-space: nowrap;
-}
-.xs-nav-btn:disabled {
-  cursor: default;
-}
-
-/* While Meetings records, a warm light circles its edge. The ring and its
-   blurred glow are pseudo-elements under the button's isolated content, so the
-   glow needs no stacking context from the sidebar around it. */
-@property --xs-nav-orbit {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
-@keyframes xs-nav-orbit {
-  to {
-    --xs-nav-orbit: 360deg;
-  }
-}
-
-.xs-nav-btn.is-recording {
-  --xs-nav-ring:
-    hsl(38 95% 50% / 0.14) 0 50%, hsl(45 100% 60%) 70%, hsl(22 95% 55%) 88%,
-    hsl(38 95% 50% / 0.14) 100%;
-  isolation: isolate;
-}
-.xs-nav-btn.is-recording::before,
-.xs-nav-btn.is-recording::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  animation: xs-nav-orbit 3s linear infinite;
-}
-.xs-nav-quick .xs-nav-btn.is-recording::before,
-.xs-nav-quick .xs-nav-btn.is-recording::after {
-  inset: -1px;
-}
-.xs-nav-btn.is-recording::before {
-  background: conic-gradient(from var(--xs-nav-orbit), var(--xs-nav-ring));
-  filter: blur(6px);
-  opacity: 0.45;
-}
-.xs-nav-btn.is-recording::after {
-  border: 1px solid transparent;
-  background:
-    linear-gradient(var(--app-surface), var(--app-surface)) padding-box,
-    conic-gradient(from var(--xs-nav-orbit), var(--xs-nav-ring)) border-box;
-}
-.xs-nav-btn.is-recording:hover::after {
-  background:
-    linear-gradient(var(--app-hover), var(--app-hover)) padding-box,
-    linear-gradient(var(--app-surface), var(--app-surface)) padding-box,
-    conic-gradient(from var(--xs-nav-orbit), var(--xs-nav-ring)) border-box;
-}
-.xs-nav-btn.is-recording svg {
-  color: hsl(28 90% 45%);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .xs-nav-btn.is-recording::before,
-  .xs-nav-btn.is-recording::after {
-    animation: none;
-    --xs-nav-orbit: 300deg;
-  }
-}
-.xs-nav-btn svg,
-.xs-nav-search svg {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-}
-.xs-nav-search {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 36px;
-  flex-shrink: 0;
-  border-radius: 8px;
-  color: hsl(var(--town-muted-foreground));
-  cursor: pointer;
-  transition:
-    background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1),
-    color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-.xs-nav-search:hover {
-  background: hsl(var(--town-muted) / 0.5);
-  color: hsl(var(--town-foreground));
-}
-.xs-nav-btn:focus-visible,
-.xs-nav-search:focus-visible,
-.chat-list-persistent-toggle:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--app-ring);
-}
-
-/* The compact labels float above the list instead of resizing it. */
-.primary-navigation-items {
-  padding: 0 12px;
-  overflow: visible;
-}
-
-.primary-navigation-divider {
-  width: 24px;
-  height: 1px;
-  margin: 4px auto 12px;
-  flex-shrink: 0;
-  background: hsl(var(--town-border) / 0.85);
-}
-.app-navigation[data-expanded="true"] .primary-navigation-divider {
-  width: 100%;
-  margin-inline: 0;
-}
-.primary-navigation-contextual-zone {
-  padding-top: 2px;
-}
-.primary-navigation-utility-zone {
-  padding-top: 2px;
-  border-radius: 10px;
-  transition: background-color var(--app-micro-duration) var(--app-out-quint);
-}
-@keyframes reveal-highlight-pulse {
-  0% {
-    box-shadow: 0 0 0 2px var(--app-focus);
-    background-color: color-mix(in srgb, var(--app-focus) 14%, transparent);
-  }
-  70% {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-focus) 55%, transparent);
-    background-color: color-mix(in srgb, var(--app-focus) 8%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 0 transparent;
-  }
-}
-[data-reveal-highlight="true"] {
-  border-radius: 8px;
-  animation: reveal-highlight-pulse 1.35s var(--app-out-quint) 1;
-}
-@media (prefers-reduced-motion: reduce) {
-  [data-reveal-highlight="true"] {
-    animation: none;
-    box-shadow: 0 0 0 2px var(--app-focus);
-  }
-}
-.primary-navigation-utility-zone[data-drop-zone-active="true"] {
-  background: hsl(var(--town-sidebar-muted) / 0.65);
-}
-.primary-navigation-items .room-rail-link[data-drop-position="before"] {
-  box-shadow: inset 0 2px 0 0 var(--app-focus);
-}
-.primary-navigation-items .room-rail-link[data-drop-position="after"] {
-  box-shadow: inset 0 -2px 0 0 var(--app-focus);
-}
-.primary-navigation-items .room-rail-link[data-temporary-active="true"] {
-  box-shadow: inset 0 0 0 1px hsl(var(--town-border));
-}
-
-.primary-navigation-items .room-rail-link {
-  position: relative;
-  justify-content: flex-start;
-  width: 32px;
-  height: 32px;
-  gap: 8px;
-  margin: 0 0 8px;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font-size: 14px;
-  font-weight: 400;
-  letter-spacing: 0.02em;
-  line-height: 20px;
-  transition:
-    width var(--app-emphasized-duration) var(--app-out-quint),
-    background-color var(--app-micro-duration) var(--app-out-quint),
-    color var(--app-micro-duration) var(--app-out-quint),
-    box-shadow var(--app-floating-duration) var(--app-out-quint);
-}
-
-.primary-navigation-items
-  .room-rail-link:is([aria-current="page"], [data-active="true"]) {
-  background: hsl(var(--town-sidebar-muted));
-  color: hsl(var(--town-sidebar-foreground));
-}
-
-.primary-navigation-items .room-rail-link > svg {
-  width: 20px;
-  height: 20px;
-  margin-inline: 6px;
-  transition:
-    width 340ms ease,
-    height 340ms ease,
-    margin 340ms ease;
-}
-
-.primary-navigation-label {
-  position: absolute;
-  left: 34px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: block;
-  opacity: 0;
-  white-space: nowrap;
-  transition: opacity 220ms ease;
-}
-
-.app-navigation[data-expanded="true"]
-  .primary-navigation-items
-  .room-rail-link {
-  width: 100%;
-  padding-inline: 0;
-}
-
-.app-navigation[data-expanded="true"] .primary-navigation-label {
-  position: static;
-  transform: none;
-  opacity: 1;
-}
-
-.primary-navigation-items .room-rail-link:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--app-ring);
-}
-
-/* Keyboard focus gets the same readable label as pointer hover, drawn as a
-   Town tooltip: inverted primary pill, 12px caption, a short ringed shadow. */
-.app-navigation[data-expanded="false"] .room-rail-link:focus-visible {
-  width: max-content;
-  padding-right: 10px;
-  background: hsl(var(--town-primary));
-  color: hsl(var(--town-primary-foreground));
-  font-size: 12px;
-  font-weight: 400;
-  box-shadow:
-    0 0 0 2px var(--app-ring),
-    var(--town-shadow-md);
-}
-.app-navigation[data-expanded="false"] .room-rail-link:focus-visible > svg {
-  margin-inline: 8px 0;
-}
-.app-navigation[data-expanded="false"]
-  .room-rail-link:focus-visible
-  .primary-navigation-label {
-  position: static;
-  transform: none;
-  opacity: 1;
-}
-.app-navigation[data-expanded="false"]
-  .room-rail-link:focus-visible
-  .room-rail-badge {
-  position: static;
-  margin-left: 2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  /* Keep targets anchored: moving a hovered link or its neighbours can move
-     an edge out from under a stationary pointer and toggle hover endlessly. */
-  .app-navigation[data-expanded="false"] .room-rail-link:hover {
-    width: max-content;
-    padding-right: 10px;
-    background: hsl(var(--town-primary));
-    color: hsl(var(--town-primary-foreground));
-    font-size: 12px;
-    font-weight: 400;
-    box-shadow: var(--town-shadow-md);
-  }
-  .app-navigation[data-expanded="false"] .room-rail-link:hover > svg {
-    margin-inline: 8px 0;
-  }
-  .app-navigation[data-expanded="false"]
-    .room-rail-link:hover
-    .primary-navigation-label {
-    position: static;
-    transform: none;
-    opacity: 1;
-  }
-  .app-navigation[data-expanded="false"]
-    .room-rail-link:hover
-    .room-rail-badge {
-    position: static;
-    margin-left: 2px;
-  }
-  .app-navigation[data-expanded="true"]
-    .room-rail-link:not([aria-current="page"], [data-active="true"]):hover {
-    background: hsl(var(--town-sidebar-muted) / 0.6);
-    color: hsl(var(--town-sidebar-foreground));
-  }
-}
-
-.app-navigation {
-  border-right: 1px solid hsl(var(--town-border) / 0.6);
-}
-@media (min-width: 48rem) {
-  .app-navigation[data-workspace-adjoined] {
-    border-right-color: transparent;
-  }
-}
-.app-navigation .app-secondary-navigation {
-  margin-inline: 10px 6px;
-}
-
-.room-secondary-navigation-list {
-  --app-scrollbar: hsl(var(--town-foreground) / 0.1);
-  /* Extend through the navigation's end margin while preserving row spacing. */
-  margin-right: -6px;
-  padding-right: 2px;
-  scrollbar-gutter: stable;
-}
-.app-secondary-navigation .workspace-nav-row > [role="img"] {
-  width: 36px;
-  height: 36px;
-  margin-right: 4px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .primary-navigation-items .room-rail-link,
-  .primary-navigation-items .room-rail-link > svg,
-  .primary-navigation-label {
-    transition: none;
-    transform: none !important;
-  }
-  .app-navigation[data-expanded="false"] .primary-navigation-label {
-    transform: translateY(-50%) !important;
-  }
-}
-
-.primary-navigation-footer {
-  align-items: center;
-  padding: 12px 0;
-}
-.app-navigation[data-expanded="true"] .primary-navigation-footer {
-  align-items: flex-start;
-  padding-inline: 12px;
-}
-
-@media (max-width: 767px), (pointer: coarse) {
-  .primary-navigation-items {
-    padding-inline: 6px;
-  }
-  .room-nav-rename-btn::before {
-    content: "";
-    position: absolute;
-    inset: -9px;
-  }
-  .app-navigation[data-expanded="true"] .primary-navigation-items {
-    padding-inline: 12px;
-  }
-  .primary-navigation-items .room-rail-link {
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .app-navigation[data-expanded="false"]
-    .primary-navigation-items
-    .room-rail-link:not(:focus-visible)
-    > svg {
-    margin-inline: 12px;
-  }
-}
-
-@media (max-width: 767px) {
-  .app-navigation .app-secondary-navigation {
-    width: 100%;
-    margin-inline: 0;
-  }
-  .app-navigation[data-expanded="true"][data-secondary-navigation="true"]
-    .app-primary-navigation {
-    width: 120px;
-  }
-  .app-navigation[data-expanded="true"][data-secondary-navigation="true"]
-    .primary-navigation-items {
-    padding-inline: 4px;
-  }
-  .app-navigation[data-expanded="true"][data-secondary-navigation="true"]
-    .room-rail-link {
-    gap: 6px;
-    font-size: 12px;
-  }
 }
 
 .agent-status-popover > div:first-child {

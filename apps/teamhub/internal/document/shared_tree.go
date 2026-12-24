@@ -161,7 +161,7 @@ func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInpu
 		return Placement{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, input.AccountID+"|"+input.TenantID+"|shared-tree"); err != nil {
+	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
 	actor, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
@@ -205,7 +205,7 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 		return Placement{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, input.AccountID+"|"+input.TenantID+"|shared-tree"); err != nil {
+	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
 	item, err := getSharedFolder(ctx, tx, input.AccountID, input.TenantID, input.FolderID)
@@ -269,7 +269,7 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 		return Placement{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, input.AccountID+"|"+input.TenantID+"|shared-tree"); err != nil {
+	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
 	actor, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
@@ -315,6 +315,11 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 		return Placement{}, treeWriteError(err)
 	}
 	return item, nil
+}
+
+func lockSharedTree(ctx context.Context, tx pgx.Tx, accountID, tenantID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, accountID+"|"+tenantID+"|shared-tree")
+	return err
 }
 
 func getSharedFolder(ctx context.Context, tx pgx.Tx, accountID, tenantID, id string) (Placement, error) {

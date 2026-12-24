@@ -37,6 +37,7 @@ import {
   type MessageSkillReference,
 } from "./message-markdown";
 import { MessageTimeline } from "./message-timeline";
+import { resolveLocalModelMetricsTarget } from "./local-model-message-metrics";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
@@ -192,6 +193,8 @@ export function RoomChatTimelineSection({
   } = data;
   const {
     agentComputerByActorId,
+    agentDirectory,
+    localComputers,
     agentStreaming,
     backgroundTasks,
     conversation,
@@ -584,6 +587,16 @@ export function RoomChatTimelineSection({
       <MessageSkillOpenProvider onOpenSkill={onOpenSkill}>
         <RoomTimelineViewport
           agentComputerByActorId={agentComputerByActorId}
+          resolveLocalModelMetricsTarget={(message, context) =>
+            resolveLocalModelMetricsTarget({
+              agents: agentDirectory.data?.items,
+              computers: localComputers,
+              currentActorId,
+              message,
+              ...context,
+            })
+          }
+          roomCreatedAt={room.created_at}
           agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
           agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
           awayFromLatest={asOf !== undefined || timeline.awayFromLatest}

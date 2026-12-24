@@ -11,6 +11,15 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["GET", "/v0/events"],
   ["GET", "/v0/tenants/:/rooms"],
   ["GET", "/v0/tenants/:/another-me"],
+  // Paired IM channel lifecycle only. Provider configuration, secrets and
+  // external-channel administration remain outside the Companion API.
+  ["GET", "/v0/channels"],
+  ["PATCH", "/v0/channels/:"],
+  ["DELETE", "/v0/channels/:"],
+  ["POST", "/v0/channels/:/pairings"],
+  ["GET", "/v0/channels/pairings/:"],
+  ["POST", "/v0/channels/pairings/:/verify-code"],
+  ["POST", "/v0/tenants/:/another-me/channels/:"],
   ["GET", "/v0/tenants/:/crew/overview"],
   ["POST", "/v0/tenants/:/crew/diagnose"],
   ["POST", "/v0/tenants/:/crew/diagnose/cancel"],

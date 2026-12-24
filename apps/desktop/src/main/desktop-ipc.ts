@@ -124,6 +124,7 @@ import {
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { applyShellTheme } from "./shell-theme.js";
+import type { SetupTelemetryHost } from "./setup-telemetry.js";
 import {
   readDesktopPermissionOverview,
   runDesktopPermissionStep,
@@ -463,6 +464,7 @@ const artifactFileDownloadInput = artifactFileInput
   .strict();
 
 const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
+const setupTelemetryDecisionInput = z.enum(["share", "dismiss"]);
 const imessagePatchInput = z
   .object({
     enabled: z.boolean().optional(),
@@ -533,6 +535,7 @@ export class DesktopIpcModule implements Module {
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
   readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #developerModeHost: DesktopDeveloperModeHost | undefined;
+  readonly #setupTelemetry: SetupTelemetryHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -559,6 +562,7 @@ export class DesktopIpcModule implements Module {
     companionAirGap?: CompanionAirGapAdapter;
     localVaultsHost?: DesktopLocalVaultsIpcHost;
     developerModeHost?: DesktopDeveloperModeHost;
+    setupTelemetry?: SetupTelemetryHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -595,6 +599,7 @@ export class DesktopIpcModule implements Module {
     this.#companionAirGap = options.companionAirGap;
     this.#localVaultsHost = options.localVaultsHost;
     this.#developerModeHost = options.developerModeHost;
+    this.#setupTelemetry = options.setupTelemetry;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -1689,6 +1694,18 @@ export class DesktopIpcModule implements Module {
       }
       return getConsoleSettings();
     };
+    const setupTelemetry = this.#setupTelemetry;
+    if (setupTelemetry) {
+      void setupTelemetry.recordBaselineIfMissing().catch((error) => {
+        ctx.log.warn("setup_telemetry.baseline_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      handleMainFrame(IPC.setupTelemetryState, () => setupTelemetry.getState());
+      handleMainFrame(IPC.setupTelemetryRespond, (decision) =>
+        setupTelemetry.respond(setupTelemetryDecisionInput.parse(decision)),
+      );
+    }
 
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");

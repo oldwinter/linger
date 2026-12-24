@@ -75,6 +75,7 @@ type modelInvokeRequest struct {
 	WakeLocalModel            *bool                      `json:"wake_local_model,omitempty"`
 	StreamDeltas              bool                       `json:"stream_deltas,omitempty"`
 	QueueWaitMs               *uint64                    `json:"queue_wait_ms,omitempty"`
+	Warmup                    bool                       `json:"warmup,omitempty"`
 }
 
 func (r modelInvokeRequest) wakeLocalModel() bool {
@@ -419,7 +420,18 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
 		Environment:             envOverrides,
 		StreamDeltas:            request.StreamDeltas,
+		Warmup:                  request.Warmup,
 		OnDelta:                 onDelta,
+	}
+	if specs, ok := d.localModels.(localModelPiSpecProvider); ok && invokeReq.LocalEngine == "polystrata" &&
+		localmodels.IsLocalRuntimeModel(model) && request.Mode == provider.ModelInvokeStructured &&
+		!request.StreamDeltas && request.SessionKey == "" {
+		if spec, found := specs.PiSpecForModel(model); found {
+			if limit := d.resolveLocalModelContextWindow(command.RuntimeType, model, int(spec.ContextTokens)); limit > 0 {
+				spec.ContextTokens = uint64(limit)
+			}
+			invokeReq.PiPromptExceedsContext = spec.PolyStrataPromptExceedsContext
+		}
 	}
 	result := d.networkUnavailableModelInvoke(ctx, entry.id, command.RuntimeType, model, d.modelInvoker.Invoke(ctx, invokeReq))
 	if piNativeJSONSchema &&
@@ -605,7 +617,7 @@ func (d *Daemon) sendModelInvokedWithFailureCode(ctx context.Context, stream tra
 		payload["runtime_version"] = result.RuntimeVersion
 	}
 	if d.modelInvokeDelta.Load() {
-		if outcome == provider.ModelInvokeCompleted && result.StatefulSession {
+		if result.StatefulSession && !result.SessionMismatch {
 			payload["stateful_session"] = true
 			if result.SessionInstanceID != "" && len(result.SessionInstanceID) <= 128 {
 				payload["session_instance_id"] = result.SessionInstanceID

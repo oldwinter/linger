@@ -15,7 +15,10 @@ import { Hint } from "@/features/local-computer/computer-hint";
 import { systemTownPolishMessages } from "@/features/resource-manager/town-tokens-lingerx/system-town-polish.messages";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import type { CalmStatusTone } from "@/features/rooms/calm-status-lingerx/calm-status-model";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -28,6 +31,7 @@ import {
   usedByAgentNames,
 } from "./local-model-agents";
 import { ModelBrandIcon } from "./local-model-brand-icon";
+import type { LocalModelStaticMetrics } from "./local-models-static-metrics-queries";
 import {
   ApiAddress,
   ModelFacts,
@@ -380,6 +384,7 @@ function DownloadProgress({
  * Tier-A Model Anatomy & Variant Explorer.
  */
 export function ModelRow({
+  agents,
   assignableAgents = [],
   autoSwitchedForFit = false,
   computer,
@@ -393,6 +398,7 @@ export function ModelRow({
   onUpgradeEngine,
   requested,
   selectedForAgents = false,
+  staticMetrics,
   switchingForAgents = false,
   useReplacesStart = false,
   variantControls,
@@ -400,6 +406,7 @@ export function ModelRow({
   view,
   ...handlers
 }: Handlers & {
+  agents?: readonly TeamHubTenantAgent[];
   assignableAgents?: readonly AssignableLocalModelAgent[];
   /** The Fits filter automatically substituted this variant for the default pick (`#1992` parity). */
   autoSwitchedForFit?: boolean;
@@ -418,6 +425,7 @@ export function ModelRow({
   requested?: LocalModelAction;
   /** Whether this model is currently selected as the Computer's active local model. */
   selectedForAgents?: boolean;
+  staticMetrics?: LocalModelStaticMetrics;
   switchingForAgents?: boolean;
   /**
    * Agents follow only the Computer's one model, and Use loads it when they
@@ -874,6 +882,7 @@ export function ModelRow({
           role="region"
         >
           <ModelFacts
+            agents={agents}
             boundAgentNames={boundAgentNames}
             disabled={disabled}
             entry={entry}
@@ -882,6 +891,7 @@ export function ModelRow({
             onSelectVariant={onSelectVariant}
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
+            staticMetrics={staticMetrics}
             variantControls={variantControls}
             variants={variants}
             view={view}

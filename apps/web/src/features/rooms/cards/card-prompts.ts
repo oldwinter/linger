@@ -34,20 +34,6 @@ export function decisionCardHeading(
     case "question":
       if (isBlankAgentOpeningCard(card)) return t(agentOpeningMessages.title);
       break;
-    case "profile_setup_apps":
-      return t(m.profileSetupApps);
-    case "profile_setup_web_search":
-      return t(m.profileSetupWebSearch);
-    case "profile_setup_sources":
-      return t(m.profileSetupSources);
-    case "connection_auth": {
-      const view = card.connection_auth;
-      if (!view?.app_key) break;
-      const app = names.app ?? connectedAppDisplayName(view.app_key);
-      return view.account
-        ? t(m.connectionAuthAccount, { account: view.account, app })
-        : t(m.connectionAuth, { app });
-    }
     case "provider_key": {
       const appKey = card.provider_key?.app_key;
       return appKey
@@ -71,7 +57,7 @@ export function decisionCardHeading(
             ? t(m.searchKeyFreeLimitSuggested, { backend })
             : t(m.searchKeyFreeLimit, { backend });
         case "setup_tip":
-          return t(m.searchKeySetupTip, { backend });
+          return t(m.searchKeySetupTip);
         case "quota_tip":
           return t(m.searchKeyQuotaTip, { backend });
       }

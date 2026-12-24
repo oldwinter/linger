@@ -14,6 +14,7 @@ const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 export const EVERYTHING_PATHS = [
   "Makefile",
   "scripts/check-plan.mjs",
+  "scripts/ci/resolve-push-base.mjs",
   ".github/",
   "package.json",
   "pnpm-lock.yaml",
@@ -27,16 +28,50 @@ export const EVERYTHING_PATHS = [
   ".golangci.yml",
 ];
 
+export const WIRE_CONTRACT_ROOT = "contracts/generated/typescript";
+const WIRE_CONTRACT_PREFIX = `${WIRE_CONTRACT_ROOT}/`;
+const WIRE_CONTRACT_DOMAIN_PATTERN =
+  /^contracts\/generated\/typescript\/src\/(?:generated\/)?([^/]+)\//;
+
+export const WIRE_CONTRACT_DOMAINS = [
+  "teamhub-public",
+  "teamhub-agent-api",
+  "teamhub-internal",
+  "node-services-internal",
+  "linger-installer",
+  "runner-gateway",
+];
+const WIRE_CONTRACT_DOMAIN_SET = new Set(WIRE_CONTRACT_DOMAINS);
+
+const OPENAPI_ROOT = "contracts/openapi";
+const OPENAPI_PREFIX = `${OPENAPI_ROOT}/`;
+const OPENAPI_REF_PATTERN =
+  /(?:^|[\s{,])(?:"\$ref"|'\$ref'|\$ref)\s*:\s*(?:"([^"]+)"|'([^']+)'|([^\s#,}]+))/gm;
+
+export const OPENAPI_ENTRYPOINTS = {
+  "teamhub-public": "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml",
+  "teamhub-agent-api": "contracts/openapi/teamhub-agent-api/openapi.yaml",
+  "teamhub-internal": "contracts/openapi/teamhub-internal/openapi.yaml",
+  "node-services-internal":
+    "contracts/openapi/node-services-internal/openapi.yaml",
+  "linger-installer": "contracts/openapi/linger-installer/openapi.yaml",
+};
+
 const COMPUTER_GO_PATHS = [
   // The Daemon's Runtime minimums are checked against the Runtime versions
   // the pinned localmodels kit installs.
   "apps/desktop/distribution/",
+  "apps/desktop/scripts/build-daemon.mjs",
+  "apps/computer/package.json",
   "apps/computer/",
-  "contracts/generated/go/runnergateway/",
-  "contracts/runner-gateway/fixtures/",
+  "apps/computer/local-daemon/",
+  "apps/computer/run-test.sh",
+  "contracts/fixtures/localmodels-manifest-vectors.json",
   "packages/localmodels-multimodal/",
   "packages/secguard-go/",
   "scripts/computer-tool-bundle.mjs",
+  "contracts/generated/go/runnergateway/",
+  "contracts/runner-gateway/fixtures/",
   "scripts/managed-tools-",
   "scripts/local-computer-node-distributions.mjs",
   "scripts/test-fixtures/managed-tools-fixture.mjs",
@@ -44,9 +79,13 @@ const COMPUTER_GO_PATHS = [
 
 // Make targets in the order `make check` runs them. `packages` are workspace
 // package directories; the plan adds every transitive `workspace:*`
-// dependency's directory. `paths` are extra prefixes the target reads.
-// `ci` is the CI `changes` output key; `local: false` keeps a CI-only target
-// out of `make check`; `always` targets run on every local plan.
+// dependency's directory. `wireContracts` scopes `@linger/wire-contracts`
+// changes to the listed contract domains (unmapped paths under that package
+// fail closed). `openApiSpecs` scopes `contracts/openapi/` changes by `$ref`
+// reachability from OPENAPI_ENTRYPOINTS (unmapped or unreadable specs fail
+// closed). `paths` are extra prefixes the target reads. `ci` is the CI
+// `changes` output key; `local: false` keeps a CI-only target out of
+// `make check`; `always` targets run on every local plan.
 export const TARGETS = [
   { target: "check-repository", lane: "fast", always: true },
   { target: "check-docs", lane: "fast", always: true },
@@ -71,6 +110,11 @@ export const TARGETS = [
     lane: "fast",
     ci: "voice-runtime",
     packages: ["apps/voice-runtime"],
+    wireContracts: [
+      "teamhub-internal",
+      "node-services-internal",
+      "teamhub-public",
+    ],
   },
   {
     target: "check-relay",
@@ -83,17 +127,12 @@ export const TARGETS = [
     ],
   },
   {
-    target: "check-companion-cloud",
-    lane: "fast",
-    ci: "companion-cloud",
-    paths: ["services/companion-cloud/"],
-  },
-  {
     target: "check-teamhub-cli",
     lane: "fast",
     ci: "teamhub-cli",
     packages: ["apps/teamhub-cli"],
-    paths: ["contracts/"],
+    wireContracts: ["teamhub-agent-api", "node-services-internal"],
+    openApiSpecs: ["teamhub-agent-api", "teamhub-public"],
   },
   {
     target: "check-chrome-extension",
@@ -106,18 +145,21 @@ export const TARGETS = [
     lane: "fast",
     ci: "installer",
     packages: ["apps/linger-installer"],
+    wireContracts: ["linger-installer"],
   },
   {
     target: "check-desktop",
     lane: "fast",
     ci: "desktop",
     packages: ["apps/desktop"],
+    wireContracts: ["teamhub-public"],
     paths: [
       "apps/computer/local-daemon/",
       "apps/computer/package.json",
       "apps/teamhub/internal/mobilegateway/allowlist.go",
       "packages/localmodels-multimodal/",
       "packages/secguard-go/",
+      "apps/computer/local-daemon/internal/linger/localtools/mac_cg_query_darwin.swift",
     ],
   },
   {
@@ -130,7 +172,9 @@ export const TARGETS = [
       "packages/secguard-go/",
       "contracts/generated/go/",
       "contracts/fixtures/",
+      "contracts/mobile-session/",
     ],
+    openApiSpecs: ["teamhub-public", "teamhub-agent-api", "teamhub-internal"],
   },
   {
     // apps/teamhub test-scripts: its fixtures build their own repositories.
@@ -148,9 +192,7 @@ export const TARGETS = [
     lane: "fast",
     paths: [
       "scripts/",
-      ".agents/skills/linger-perf-audit/scripts/",
       ".agents/skills/linger-release/scripts/",
-      ".agents/skills/verify/scripts/",
       ".agents/skills/verify-linger/scripts/",
       "contracts/",
       ".dockerignore",
@@ -162,13 +204,34 @@ export const TARGETS = [
       "apps/node-services/Dockerfile",
       "apps/node-services/package.json",
       "apps/node-services/release-lockfiles/",
+      "apps/node-services/scripts/dev-supervisor.ts",
+      "apps/node-services/scripts/generate-feature-catalog.ts",
+      "apps/node-services/src/teamhub-health.ts",
+      "apps/node-services/src/teamhub-base-url.ts",
       "apps/computer/package.json",
       "apps/teamhub/Dockerfile",
       "apps/teamhub/Makefile",
       "apps/teamhub/deployments/compose/",
       "apps/desktop/packaging/",
-      "apps/desktop/src/",
       "apps/web-installer/scripts/",
+      "apps/linger-installer/src/",
+      "apps/node-services/src/",
+      "apps/node-services/scripts/dev-supervisor.ts",
+      "apps/desktop/src/",
+      "packages/local-installation/src/localmodels-active.ts",
+      "packages/local-installation/src/",
+      "packages/service-kit/src/",
+      "packages/secguard-go/",
+      ".agents/skills/linger-perf-audit/scripts/",
+      ".agents/skills/verify/scripts/",
+    ],
+  },
+  {
+    // Verifies every Windows background child_process spawn hides its console.
+    target: "check-windows-console-spawns",
+    lane: "fast",
+    paths: [
+      "apps/desktop/src/",
       "apps/linger-installer/src/",
       "apps/node-services/src/",
       "apps/node-services/scripts/dev-supervisor.ts",
@@ -176,7 +239,6 @@ export const TARGETS = [
       "apps/teamhub-cli/src/",
       "apps/computer/tools/",
       "packages/local-installation/src/",
-      "packages/secguard-go/",
       "packages/service-kit/src/",
     ],
   },
@@ -185,6 +247,8 @@ export const TARGETS = [
     lane: "heavy",
     ci: "web",
     packages: ["apps/web"],
+    wireContracts: ["teamhub-public", "node-services-internal"],
+    paths: ["contracts/openapi/components/human-events.yaml"],
   },
   {
     // Tests read daemon sources and the Pi extension, run daemon Go tests,
@@ -193,6 +257,11 @@ export const TARGETS = [
     lane: "heavy",
     ci: "node-services",
     packages: ["apps/node-services"],
+    wireContracts: [
+      "teamhub-internal",
+      "node-services-internal",
+      "runner-gateway",
+    ],
     paths: [
       "apps/computer/local-daemon/",
       "apps/computer/tools/pi-mcp.mjs",
@@ -210,8 +279,15 @@ export const TARGETS = [
     target: "check-computer",
     lane: "heavy",
     packages: ["apps/computer", "apps/node-services", "apps/teamhub-cli"],
+    wireContracts: [
+      "runner-gateway",
+      "teamhub-internal",
+      "node-services-internal",
+      "teamhub-agent-api",
+    ],
     paths: [
       ...COMPUTER_GO_PATHS,
+      "scripts/computer-tool-bundle.mjs",
       "scripts/prepare-local-computer-release.mjs",
       "scripts/test-fixtures/",
     ],
@@ -222,6 +298,27 @@ export const TARGETS = [
     ci: "computer-go",
     local: false,
     paths: COMPUTER_GO_PATHS,
+  },
+  {
+    target: "check-companion-cloud",
+    lane: "fast",
+    ci: "companion-cloud",
+    paths: ["services/companion-cloud/"],
+  },
+  {
+    // CI-only filter for the Windows teamhub.exe native launcher compiled in
+    // check (teamhub-cli-windows).
+    target: "teamhub-launcher-go",
+    lane: "fast",
+    ci: "teamhub-launcher-go",
+    local: false,
+    paths: [
+      "apps/computer/local-daemon/cmd/linger-teamhub-launcher/",
+      "apps/computer/local-daemon/internal/platform/privatefs/",
+      "apps/computer/local-daemon/internal/platform/winprocess/",
+      "apps/computer/local-daemon/go.mod",
+      "apps/computer/local-daemon/go.sum",
+    ],
   },
   {
     target: "check-tear",
@@ -244,6 +341,20 @@ export const TARGETS = [
     suffixes: [".tear.ts", ".tear.tsx", ".system.ts"],
   },
   {
+    // CI-only gate for the protected Agent Runtime upgrade path.
+    target: "p0-agent-runtime",
+    lane: "fast",
+    ci: "p0-agent-runtime",
+    local: false,
+    paths: [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
+      "scripts/ci/test-upgrade-resume-live.mjs",
+      "scripts/ci/test-upgrade-resume-live.test.ts",
+      "apps/node-services/tests/agent/runner-gateway/",
+    ],
+  },
+  {
     // CI-only job with no Make target: applies every TeamHub migration to an
     // empty PostgreSQL. The paths are the migrations and what applies them.
     target: "teamhub-fresh-migration",
@@ -262,22 +373,6 @@ export const TARGETS = [
       "apps/teamhub/scripts/with-test-database.sh",
       "apps/teamhub/go.mod",
       "apps/teamhub/go.sum",
-    ],
-  },
-  {
-    // CI-only job with no Make target: ensures edits to the P0 Agent Runtime
-    // gate script, live smoke runner, or P0 E2E test harness always run the
-    // macOS + Linux P0 Agent Runtime Gate even without app source changes.
-    target: "p0-agent-runtime",
-    lane: "fast",
-    ci: "p0-agent-runtime",
-    local: false,
-    paths: [
-      "scripts/ci/p0-agent-runtime-gate.sh",
-      "scripts/ci/p0-agent-runtime-local-smoke.mjs",
-      "scripts/ci/test-upgrade-resume-live.mjs",
-      "scripts/ci/test-upgrade-resume-live.test.ts",
-      "apps/node-services/tests/agent/runner-gateway/",
     ],
   },
 ];
@@ -341,6 +436,48 @@ export function readWorkspace(root = repositoryRoot) {
   return packages;
 }
 
+// Maps each reachable `contracts/openapi/**/*.yaml` file (repo-relative POSIX
+// path) to the set of OpenAPI contract domain IDs that reach it via `$ref`.
+// Uses only Node builtins because CI's `changes` job runs before `pnpm install`.
+export function readOpenApiDomains(root = repositoryRoot) {
+  const domainsByFile = new Map();
+  for (const [domain, entrypoint] of Object.entries(OPENAPI_ENTRYPOINTS)) {
+    const visited = new Set();
+    const visit = (file) => {
+      if (visited.has(file)) return;
+      visited.add(file);
+      let domains = domainsByFile.get(file);
+      if (!domains) {
+        domains = new Set();
+        domainsByFile.set(file, domains);
+      }
+      domains.add(domain);
+      const source = readFileSync(path.join(root, file), "utf8");
+      for (const match of source.matchAll(OPENAPI_REF_PATTERN)) {
+        const reference = match[1] ?? match[2] ?? match[3] ?? "";
+        const filePart = reference.split("#", 1)[0];
+        if (!filePart) continue;
+        if (
+          /^[a-z][a-z0-9+.-]*:/iu.test(filePart) ||
+          filePart.startsWith("/")
+        ) {
+          continue;
+        }
+        const target = path.posix.normalize(
+          path.posix.join(
+            path.posix.dirname(file),
+            decodeURIComponent(filePart),
+          ),
+        );
+        if (!target.startsWith(OPENAPI_PREFIX)) continue;
+        visit(target);
+      }
+    };
+    visit(entrypoint);
+  }
+  return domainsByFile;
+}
+
 // Directories of the given package directories and all their transitive
 // workspace dependencies.
 export function workspaceClosure(directories, workspace) {
@@ -365,18 +502,41 @@ export function workspaceClosure(directories, workspace) {
 }
 
 function targetPrefixes(entry, workspace) {
-  const packageDirectories = entry.packages
+  const closure = entry.packages
     ? workspaceClosure(entry.packages, workspace)
     : [];
-  return [
-    ...packageDirectories.map((directory) => `${directory}/`),
-    ...(entry.paths ?? []),
-  ];
+  const dependsOnWireContracts = closure.includes(WIRE_CONTRACT_ROOT);
+  const packageDirectories =
+    dependsOnWireContracts && entry.wireContracts
+      ? closure.filter((directory) => directory !== WIRE_CONTRACT_ROOT)
+      : closure;
+  return {
+    dependsOnWireContracts,
+    prefixes: [
+      ...packageDirectories.map((directory) => `${directory}/`),
+      ...(entry.paths ?? []),
+    ],
+  };
+}
+
+function matchesWireContract(file, wireContracts) {
+  const match = WIRE_CONTRACT_DOMAIN_PATTERN.exec(file);
+  if (!match) return true;
+  const domain = match[1];
+  if (!WIRE_CONTRACT_DOMAIN_SET.has(domain)) return true;
+  return wireContracts.includes(domain);
+}
+
+function matchesOpenApiSpec(file, openApiSpecs, openApiDomains) {
+  if (!openApiDomains) return true;
+  const domains = openApiDomains.get(file);
+  if (!domains || domains.size === 0) return true;
+  return openApiSpecs.some((domain) => domains.has(domain));
 }
 
 // Returns { all, reason, selected: [{ target, ci, lane, match }], skipped }.
 // `changed` is a list of repository-relative paths or the string "ALL".
-export function planChecks(changed, workspace) {
+export function planChecks(changed, workspace, options = {}) {
   const everything = (reason) => ({
     all: true,
     reason,
@@ -389,6 +549,19 @@ export function planChecks(changed, workspace) {
     EVERYTHING_PATHS.some((prefix) => file.startsWith(prefix)),
   );
   if (global) return everything(global);
+  let openApiDomains;
+  if (files.some((file) => file.startsWith(OPENAPI_PREFIX))) {
+    try {
+      openApiDomains =
+        typeof options.openApiDomains === "function"
+          ? options.openApiDomains()
+          : options.openApiDomains !== undefined
+            ? options.openApiDomains
+            : readOpenApiDomains();
+    } catch {
+      openApiDomains = null;
+    }
+  }
   const selected = [];
   const skipped = [];
   for (const entry of TARGETS) {
@@ -396,13 +569,31 @@ export function planChecks(changed, workspace) {
       selected.push({ ...entry, match: "always" });
       continue;
     }
-    const prefixes = targetPrefixes(entry, workspace);
-    const suffixes = entry.suffixes ?? [];
-    const match = files.find(
-      (file) =>
-        prefixes.some((prefix) => file.startsWith(prefix)) ||
-        suffixes.some((suffix) => file.endsWith(suffix)),
+    const { dependsOnWireContracts, prefixes } = targetPrefixes(
+      entry,
+      workspace,
     );
+    const suffixes = entry.suffixes ?? [];
+    const match = files.find((file) => {
+      if (prefixes.some((prefix) => file.startsWith(prefix))) return true;
+      if (suffixes.some((suffix) => file.endsWith(suffix))) return true;
+      if (
+        dependsOnWireContracts &&
+        entry.wireContracts &&
+        file.startsWith(WIRE_CONTRACT_PREFIX) &&
+        matchesWireContract(file, entry.wireContracts)
+      ) {
+        return true;
+      }
+      if (
+        entry.openApiSpecs &&
+        file.startsWith(OPENAPI_PREFIX) &&
+        matchesOpenApiSpec(file, entry.openApiSpecs, openApiDomains)
+      ) {
+        return true;
+      }
+      return false;
+    });
     if (match) selected.push({ ...entry, match });
     else skipped.push(entry);
   }
@@ -431,11 +622,22 @@ export function planFromBase(base, { git, workspace }) {
   }
 }
 
-export function planFromList(text, workspace) {
-  const lines = text.split("\n").map((line) => line.trim());
-  if (lines.includes("ALL")) return planChecks("ALL", {});
+export function planFromList(text, workspace, options = {}) {
+  let entries;
+  if (options.nullDelimited) {
+    entries = text.split("\0").filter((entry) => entry !== "");
+  } else {
+    entries = text.split("\n").map((line) => line.trim());
+    if (entries.some((line) => line.startsWith('"'))) {
+      return {
+        ...planChecks("ALL", {}),
+        reason: "quoted path input requires -z/--null",
+      };
+    }
+  }
+  if (entries.includes("ALL")) return planChecks("ALL", {});
   try {
-    return planChecks(lines, workspace());
+    return planChecks(entries, workspace());
   } catch (error) {
     return {
       ...planChecks("ALL", {}),
@@ -494,7 +696,9 @@ function parseArguments(argv) {
     else if (argument === "--files-from") options.filesFrom = value();
     else if (argument === "--format") options.format = value();
     else if (argument === "--all") options.all = true;
-    else throw new Error(`unknown argument ${argument}`);
+    else if (argument === "-z" || argument === "--null") {
+      options.nullDelimited = true;
+    } else throw new Error(`unknown argument ${argument}`);
   }
   if (options.filesFrom !== undefined && options.filesFrom !== "-") {
     throw new Error("--files-from supports only - (stdin)");
@@ -516,7 +720,7 @@ function main() {
     options = parseArguments(process.argv.slice(2));
   } catch (error) {
     console.error(
-      `${error.message}\nUsage: node scripts/check-plan.mjs (--base <ref> | --files-from - | --all) [--format human|make|github|scope]`,
+      `${error.message}\nUsage: node scripts/check-plan.mjs (--base <ref> | --files-from - [-z|--null] | --all) [--format human|make|github|scope]`,
     );
     process.exit(2);
   }
@@ -533,9 +737,15 @@ function main() {
   else if (options.base !== undefined) {
     plan = planFromBase(options.base, { git, workspace });
   } else {
-    plan = planFromList(readFileSync(0, "utf8"), workspace);
+    plan = planFromList(readFileSync(0, "utf8"), workspace, {
+      nullDelimited: Boolean(options.nullDelimited),
+    });
   }
-  if (plan.all && plan.reason?.startsWith("could not")) {
+  if (
+    plan.all &&
+    (plan.reason?.startsWith("could not") ||
+      plan.reason?.startsWith("quoted path"))
+  ) {
     console.error(`check-plan: ${plan.reason}; selecting every check`);
   }
   console.log(formatPlan(plan, options.format));

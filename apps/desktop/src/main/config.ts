@@ -611,6 +611,12 @@ const desktopDiagnosticsUploadUrlField = z
   .string()
   .refine(isUploadUrl)
   .optional();
+const desktopSetupTelemetryBaselineVersionField = z
+  .string()
+  .min(1)
+  .max(64)
+  .optional();
+const desktopSetupTelemetryPromptedField = z.boolean().optional();
 const desktopPendingDriverUpdateField = z
   .object({
     targetVersion: z.string().min(1),
@@ -743,6 +749,9 @@ export const strictDesktopConfig = z.object({
   lastSeenChangelogVersion: desktopLastSeenChangelogVersionField,
   lastUpdateInstall: desktopLastUpdateInstallField,
   diagnosticsUploadUrl: desktopDiagnosticsUploadUrlField,
+  setupTelemetryUrl: desktopDiagnosticsUploadUrlField,
+  setupTelemetryBaselineVersion: desktopSetupTelemetryBaselineVersionField,
+  setupTelemetryPrompted: desktopSetupTelemetryPromptedField,
   pendingDriverUpdate: desktopPendingDriverUpdateField,
   airgap: desktopAirgapField,
   coreModules: desktopCoreModulesField,
@@ -821,6 +830,17 @@ export const desktopConfig = z.object({
   // hand for a self-hosted receiver. An invalid value is dropped, not the
   // whole file.
   diagnosticsUploadUrl: desktopDiagnosticsUploadUrlField.catch(undefined),
+  // Optional self-hosted/dev override for one-time anonymous setup telemetry
+  // (docs/setup-telemetry.md). Invalid values are dropped safely.
+  setupTelemetryUrl: desktopDiagnosticsUploadUrlField.catch(undefined),
+  // App version recorded on first launch so the one-time anonymous setup
+  // telemetry prompt never triggers on first install and only becomes eligible
+  // after a subsequent update.
+  setupTelemetryBaselineVersion:
+    desktopSetupTelemetryBaselineVersionField.catch(undefined),
+  // Permanently set to true as soon as the user interacts with the one-time
+  // setup telemetry prompt (Share, No thanks, Close, Esc, or backdrop).
+  setupTelemetryPrompted: desktopSetupTelemetryPromptedField.catch(undefined),
   // Persisted when a Windows NVIDIA driver update requires a reboot, so the
   // next launch after reboot can auto-recheck local models and surface a ready
   // notice for the model the person tried to unlock.
@@ -864,6 +884,18 @@ export function configuredUpdateFeedUrl(
 }
 
 /**
+ * Effective V2 update channel override from `LINGER_UPDATE_CHANNEL`, if valid.
+ * Kept inside the config boundary so callers do not read raw `process.env`.
+ */
+export function configuredUpdateChannelEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): DesktopConfig["updateChannel"] | undefined {
+  const raw = env.LINGER_UPDATE_CHANNEL?.trim();
+  if (!raw) return undefined;
+  return desktopUpdateChannelField.safeParse(raw).data;
+}
+
+/**
  * Whether local loopback HTTP update/changelog feeds are permitted for
  * verification runs. Kept inside `config.ts` so updaters do not read raw
  * `process.env`.
@@ -882,14 +914,7 @@ export function configuredUpdateChannel(
   config: Partial<Pick<DesktopConfig, "updateChannel">>,
   env: NodeJS.ProcessEnv = process.env,
 ): ConfiguredUpdateChannel {
-  const fromEnv = env.LINGER_UPDATE_CHANNEL?.trim();
-  if (
-    fromEnv &&
-    (CONFIGURED_UPDATE_CHANNELS as readonly string[]).includes(fromEnv)
-  ) {
-    return fromEnv as ConfiguredUpdateChannel;
-  }
-  return config.updateChannel ?? "stable";
+  return configuredUpdateChannelEnv(env) ?? config.updateChannel ?? "stable";
 }
 
 /**

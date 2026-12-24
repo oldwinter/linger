@@ -173,6 +173,7 @@ describe("CI outputs", () => {
     "desktop",
     "contracts",
     "tear",
+    "teamhub-launcher-go",
   ];
 
   it("lists the CI output keys", () => {
@@ -304,6 +305,7 @@ describe("local plan", () => {
       "check-installer",
       "check-desktop",
       "check-scripts-fast",
+      "check-windows-console-spawns",
       "check-web",
       "check-node-services",
       "check-computer",
@@ -317,6 +319,7 @@ describe("local plan", () => {
       "check-repository",
       "check-docs",
       "check-scripts-fast",
+      "check-windows-console-spawns",
       "check-node-services",
       "check-computer",
     ]);
@@ -330,6 +333,7 @@ describe("local plan", () => {
       "check-installer",
       "check-desktop",
       "check-scripts-fast",
+      "check-windows-console-spawns",
     ]);
     expect(ci(["packages/local-installation/src/index.ts"])).toMatchObject({
       packages: "true",
@@ -399,6 +403,7 @@ describe("local plan", () => {
       "check-installer",
       "check-desktop",
       "check-scripts-fast",
+      "check-windows-console-spawns",
       "check-web",
       "check-node-services",
       "check-computer",

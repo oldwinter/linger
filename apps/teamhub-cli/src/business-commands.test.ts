@@ -455,6 +455,171 @@ describe("business command normalization", () => {
       }),
     ).toContain("Updated routine routine_one");
   });
+  it("lists shorthand schedule flags before --schedule and documents routine create examples", () => {
+    const definition = command("routine create");
+    const optionKeys = Object.keys(definition.options);
+    const scheduleIndex = optionKeys.indexOf("--schedule");
+    expect(scheduleIndex).toBeGreaterThan(-1);
+    for (const shorthand of [
+      "--at",
+      "--daily",
+      "--weekly",
+      "--every-minutes",
+    ]) {
+      const shorthandIndex = optionKeys.indexOf(shorthand);
+      expect(shorthandIndex).toBeGreaterThan(-1);
+      expect(shorthandIndex).toBeLessThan(scheduleIndex);
+    }
+    const notesText = (definition.notes ?? []).join("\n");
+    expect(notesText).toContain("--at");
+    expect(notesText).toContain("--daily");
+    expect(notesText).toContain('"run_at"');
+  });
+  it("adds actionable self-healing hints on routine create schedule validation errors only", async () => {
+    const definition = command("routine create");
+
+    expect(
+      (
+        await definition.normalize(
+          args({
+            "--name": "Trip reminder",
+            "--content": "Check bags",
+            "--at": "2026-10-22T08:00:00+08:00",
+          }),
+          reader,
+        )
+      ).input.schedule,
+    ).toEqual({
+      kind: "once",
+      run_at: "2026-10-22T08:00:00+08:00",
+    });
+
+    await expect(
+      definition.normalize(
+        args({
+          "--name": "Trip reminder",
+          "--content": "Check bags",
+          "--schedule": JSON.stringify({
+            kind: "once",
+            time: "2026-10-22T08:00:00+08:00",
+          }),
+        }),
+        reader,
+      ),
+    ).rejects.toMatchObject({
+      code: "invalid_input",
+      origin: "local",
+      message: expect.stringMatching(/--at[\s\S]*"run_at"/u),
+      details: {
+        issues: expect.arrayContaining([
+          expect.objectContaining({
+            path: "--schedule.run_at",
+            code: "missing",
+          }),
+          expect.objectContaining({
+            path: "--schedule.time",
+            code: "unknown_field",
+            message: "not allowed. Allowed: kind, run_at, timezone.",
+          }),
+        ]),
+      },
+    });
+
+    const dailyErr = await definition
+      .normalize(
+        args({
+          "--name": "Standup",
+          "--content": "Check in",
+          "--schedule": JSON.stringify({ kind: "daily", time: "bad" }),
+        }),
+        reader,
+      )
+      .catch((error: unknown) => error);
+    expect(dailyErr).toMatchObject({
+      code: "invalid_input",
+      origin: "local",
+      details: {
+        issues: expect.arrayContaining([
+          expect.objectContaining({
+            path: "--schedule.time",
+            code: "invalid_format",
+          }),
+          expect.objectContaining({
+            path: "--schedule.timezone",
+            code: "missing",
+          }),
+        ]),
+      },
+    });
+    expect((dailyErr as Error).message).toContain(
+      "Prefer --at <RFC3339>, --daily HH:MM --timezone <IANA>, --weekly HH:MM --weekday <day> --timezone <IANA>, or --every-minutes <10-10080>.",
+    );
+    expect((dailyErr as Error).message).not.toContain('use "run_at"');
+
+    const blankNameErr = await definition
+      .normalize(
+        args({
+          "--name": "   ",
+          "--content": "Check bags",
+          "--at": "2026-10-22T08:00:00+08:00",
+        }),
+        reader,
+      )
+      .catch((error: unknown) => error);
+    expect(blankNameErr).toMatchObject({ code: "invalid_input" });
+    expect((blankNameErr as Error).message).not.toContain("--at <RFC3339>");
+
+    const trackingErr = await definition
+      .normalize(
+        args({
+          "--name": "Trip reminder",
+          "--content": "Check bags",
+          "--at": "2026-10-22T08:00:00+08:00",
+          "--tracking-item": "not-a-tracking-id",
+          "--purpose": "Remind",
+        }),
+        reader,
+      )
+      .catch((error: unknown) => error);
+    expect(trackingErr).toMatchObject({
+      code: "invalid_input",
+      details: {
+        issues: [
+          expect.objectContaining({
+            path: "tracking_item_id",
+            code: "invalid_format",
+          }),
+        ],
+      },
+    });
+    expect((trackingErr as Error).message).not.toContain("--at <RFC3339>");
+
+    const badTimezoneErr = await definition
+      .normalize(
+        args({
+          "--name": "Trip reminder",
+          "--content": "Check bags",
+          "--at": "2026-10-22T08:00:00+08:00",
+          "--timezone": "Bad/Zone",
+        }),
+        reader,
+      )
+      .catch((error: unknown) => error);
+    expect(badTimezoneErr).toMatchObject({
+      code: "invalid_input",
+      origin: "local",
+      details: {
+        issues: [
+          expect.objectContaining({
+            path: "--schedule.timezone",
+            code: "invalid_value",
+          }),
+        ],
+      },
+    });
+    expect((badTimezoneErr as Error).message).not.toContain("prefer --at");
+    expect((badTimezoneErr as Error).message).not.toContain('use "run_at"');
+  });
   it("maps read section handles and only permits an offset with one section", async () => {
     const definition = command("knowledge read");
     const evidence = "raw_0123456789abcdef_0123456789abcdef";
@@ -601,6 +766,7 @@ describe("owner profile commands", () => {
         await write.normalize(
           args({
             "--base-revision": "personal_profile_revision_one",
+            "--language": "zh-CN",
             "--file": "profile.json",
           }),
           reader,
@@ -608,6 +774,7 @@ describe("owner profile commands", () => {
       ).input,
     ).toEqual({
       base_revision_id: "personal_profile_revision_one",
+      language: "zh-CN",
       profile: personalProfileDocument,
     });
     const inline = JSON.stringify(personalProfileDocument);
@@ -865,6 +1032,14 @@ describe("profile command text output", () => {
       "No Personal Profile yet. Write one with teamhub personal-profile write (omit --base-revision).",
     );
   });
+  it("shows the output language before a first Profile exists", () => {
+    expect(
+      renderBusinessResult("personal-profile show", {
+        current: null,
+        output_language: "zh-CN",
+      }),
+    ).toContain("Output language: zh-CN");
+  });
   it("renders the current Personal Profile as its editable JSON document", () => {
     const profile = {
       ...personalProfileDocument,
@@ -872,7 +1047,10 @@ describe("profile command text output", () => {
     };
     expect(
       renderBusinessResult("personal-profile show", {
+        output_language: "en",
         current: {
+          language: "zh-CN",
+          translate_on_update: true,
           revision_id: "revision_one",
           profile,
           markdown: "# rendered",
@@ -880,7 +1058,7 @@ describe("profile command text output", () => {
         },
       }),
     ).toBe(
-      `Revision: revision_one\nCreated at: 2026-10-30T00:00:00Z\nSource apps: unknown\nProfile (edit this JSON and write the complete document back):\n${JSON.stringify(profile, null, 2)}`,
+      `Output language: en\nRevision: revision_one\nRevision language: zh-CN\nTranslate the entire Profile on the next substantive update.\nCreated at: 2026-10-30T00:00:00Z\nSource apps: unknown\nProfile (edit this JSON and write the complete document back):\n${JSON.stringify(profile, null, 2)}`,
     );
   });
   it("renders a published Personal Profile revision", () => {
@@ -905,6 +1083,37 @@ describe("profile command text output", () => {
       ).toBe("Name: Alice\nBio: Line one\\nLine two\nOrganization: ");
     },
   );
+  it("shows Tracking Item evidence, edit revision, Routines and the next page", () => {
+    const result = {
+      items: [
+        {
+          id: "ti_1",
+          revision: 3,
+          status: "open",
+          kind: "question",
+          content: "Wait for pricing",
+          due_at: null,
+          due_text: "next week",
+          source_ref: "message:quote",
+          notified_message_ids: ["first", "later"],
+          routines: [{ routine_id: "routine_1", purpose: "Check inbox" }],
+        },
+      ],
+      next_cursor: "ti_1",
+    };
+    const text = renderBusinessResult("tracking-items list", result);
+    expect(text).toContain(
+      "ti_1  3  open  question  next week  Wait for pricing  message:quote  routine_1 (Check inbox)",
+    );
+    expect(text).toContain("Next cursor: ti_1");
+    expect(text).toContain("first, later");
+    expect(
+      renderBusinessResult("tracking-items list", {
+        ...result,
+        next_cursor: "",
+      }),
+    ).not.toContain("Next cursor");
+  });
   it("renders a written Tracking Item with the revision for later edits", () => {
     expect(
       renderBusinessResult("tracking-items add", {

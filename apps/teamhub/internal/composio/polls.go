@@ -365,8 +365,11 @@ func (c *Client) ListGmailNewMessagesPage(ctx context.Context, connectedAccountI
 		}
 		return GmailMessagePage{}, err
 	}
-	if wire.HistoryID == "" || (pageToken != "" && wire.NextPageToken == pageToken) {
+	if wire.HistoryID == "" {
 		return GmailMessagePage{}, errors.New("Gmail history returned an invalid continuation")
+	}
+	if err := googlePageTokenError(pageToken, wire.NextPageToken); err != nil {
+		return GmailMessagePage{}, err
 	}
 	var messageIDs []string
 	seen := map[string]bool{}
@@ -419,7 +422,7 @@ func (c *Client) ListGmailNewMessagesPage(ctx context.Context, connectedAccountI
 		if err != nil {
 			return GmailMessagePage{}, err
 		}
-		if oversized || (bodyOversized && strings.TrimSpace(body) == "") {
+		if oversized || (bodyOversized && !hasVisibleMailText(body)) {
 			body = oversizedMailBody
 		} else {
 			truncated = truncated || bodyOversized
@@ -747,8 +750,8 @@ func (c *Client) ListGoogleCalendarChanges(ctx context.Context, connectedAccount
 		}
 		return nil, "", err
 	}
-	if pageToken != "" && pageToken == wire.NextPageToken {
-		return nil, "", errors.New("Google Calendar returned a repeated page token")
+	if err := googlePageTokenError(pageToken, wire.NextPageToken); err != nil {
+		return nil, "", err
 	}
 	out := make([]GoogleCalendarChange, 0, len(wire.Items))
 	for _, item := range wire.Items {
@@ -767,6 +770,21 @@ func (c *Client) ListGoogleCalendarChanges(ctx context.Context, connectedAccount
 		out = append(out, change)
 	}
 	return out, wire.NextPageToken, nil
+}
+
+// ErrGooglePageTokenStalled marks a successful response that cannot advance
+// pagination. Unlike an expired token, the same request may succeed after backoff.
+var ErrGooglePageTokenStalled = errors.New("Google pagination stalled")
+
+func googlePageTokenError(current, next string) error {
+	if next == "" || (next != current && strings.TrimSpace(next) != "") {
+		return nil
+	}
+	// Replaying an invalid first page would skip backoff without resetting any state.
+	if current == "" {
+		return errors.New("Google returned an invalid initial page token")
+	}
+	return ErrGooglePageTokenStalled
 }
 
 func googleCalendarTime(primary, fallback googleCalendarDateWire) string {

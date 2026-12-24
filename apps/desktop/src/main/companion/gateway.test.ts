@@ -1623,6 +1623,10 @@ describe("CompanionGateway end-to-end", () => {
       ["POST", "/v0/tenants/t1/mcp-servers"],
       ["POST", "/v0/agents/ag_1/mcp-servers"],
       ["GET", "/v0/tenants/t1/external-channels"],
+      ["PUT", "/v0/channels/wechat/config"],
+      ["POST", "/v0/channels/wechat/pairing-code"],
+      ["DELETE", "/v0/channels/pairings/pair_1"],
+      ["GET", "/v0/tenants/t1/another-me/channels/wechat"],
       ["POST", "/v0/agents/ag_1/external-channels/bindings"],
       ["DELETE", "/v0/me"],
     ];

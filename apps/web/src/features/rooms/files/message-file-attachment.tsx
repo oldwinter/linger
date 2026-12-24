@@ -30,6 +30,7 @@ import {
 } from "./artifact-renderer-policy";
 import {
   artifactFileTypeLabel,
+  fileItemDetail,
   type ArtifactFileKind,
 } from "./artifact-file-kind";
 import { useDesktopArtifactFileActions } from "./desktop-artifact-files";
@@ -38,7 +39,7 @@ import {
   FileDownloadProgressBar,
 } from "./file-download-control";
 import { filePreviewMessages } from "./file-preview.messages";
-import { fileItemDetail, MessageFileItem } from "./message-file-item";
+import { MessageFileItem } from "./message-file-item";
 import { useFileDownload, type FileDownloadState } from "./use-file-download";
 import { chatMessages } from "../chat/chat.messages";
 import { FileVoiceMaterialButton } from "../chat/voice-mode/file-voice-material-button";
@@ -63,6 +64,7 @@ export function MessageFileAttachment({
   downloadFilename,
   filename,
   iconKind,
+  isOnlineDocument = false,
   mediaType,
   onOpen,
   previewEnabled = true,
@@ -80,6 +82,8 @@ export function MessageFileAttachment({
   /** The name people see, such as a Document's current title. */
   filename: string;
   iconKind?: ArtifactFileKind;
+  /** Native collaborative Online Document rendered as a pure-white card. */
+  isOnlineDocument?: boolean;
   mediaType?: string;
   onOpen: () => void;
   previewEnabled?: boolean;
@@ -143,57 +147,72 @@ export function MessageFileAttachment({
       mediaType={mediaType}
     />
   );
+  const voiceAction =
+    documentId && !disabled ? (
+      <FileVoiceMaterialButton
+        documentId={documentId}
+        filename={filename}
+        versionId={versionId}
+      />
+    ) : null;
+  const overlay = (
+    <span className="absolute top-2 right-2 [--chat-card-button:var(--app-surface)] empty:hidden">
+      {voiceAction}
+    </span>
+  );
   const item = (
-    <MessageFileItem
-      actionLabel={
-        actionLabel ?? (renderer === "download" ? "Open" : "Preview")
+    <div
+      className={
+        isOnlineDocument
+          ? "w-(--chat-card-width) max-w-full min-w-0"
+          : "w-(--chat-card-file-width) max-w-full min-w-0"
       }
-      desktopActions={desktopActions}
-      detail={fileItemDetail(
-        typeLabel ?? artifactFileTypeLabel(sourceFilename, mediaType, t),
-        sizeBytes,
-      )}
-      disabled={disabled}
+    >
+      <MessageFileItem
+        actionLabel={
+          actionLabel ?? (renderer === "download" ? "Open" : "Preview")
+        }
+        extraAction={voiceAction}
+        desktopActions={desktopActions}
+        detail={fileItemDetail(
+          typeLabel ?? artifactFileTypeLabel(sourceFilename, mediaType, t),
+          sizeBytes,
+        )}
+        disabled={disabled}
+        downloadState={download.state}
+        iconKind={iconKind}
+        mediaType={mediaType}
+        name={filename}
+        onCancelDownload={download.cancel}
+        onDownload={download.start}
+        onOpen={canOpen ? onOpen : undefined}
+        sourceFilename={sourceFilename}
+        variant={isOnlineDocument ? "online-document" : "attachment"}
+        visual={icon}
+      />
+    </div>
+  );
+  return image ? (
+    <MessageImage
+      {...image}
       downloadState={download.state}
-      name={filename}
+      fallback={item}
+      action={overlay}
+      filename={filename}
+      key={`${image.documentId}:${image.versionId}`}
       onCancelDownload={download.cancel}
       onDownload={download.start}
-      onOpen={canOpen ? onOpen : undefined}
-      visual={icon}
     />
-  );
-  return (
-    // The hover group is as wide as what it shows, so Add to voice centres
-    // under a file item and under a narrower image alike.
-    <div className="group/file relative w-fit max-w-full">
-      {image ? (
-        <MessageImage
-          {...image}
-          downloadState={download.state}
-          fallback={item}
-          filename={filename}
-          key={`${image.documentId}:${image.versionId}`}
-          onCancelDownload={download.cancel}
-          onDownload={download.start}
-        />
-      ) : video ? (
-        <MessageVideo
-          fallback={item}
-          filename={filename}
-          key={video}
-          versionId={video}
-        />
-      ) : (
-        item
-      )}
-      {documentId && !disabled ? (
-        <FileVoiceMaterialButton
-          documentId={documentId}
-          filename={filename}
-          versionId={versionId}
-        />
-      ) : null}
-    </div>
+  ) : video ? (
+    <MessageVideo
+      fallback={item}
+      action={overlay}
+      filename={filename}
+      key={video}
+      versionId={video}
+    />
+  ) : (
+    item
   );
 }
 
@@ -202,10 +221,12 @@ export function MessageFileAttachment({
  * content URL, so only its metadata loads before someone plays it.
  */
 function MessageVideo({
+  action,
   fallback,
   filename,
   versionId,
 }: {
+  action: ReactNode;
   fallback: ReactNode;
   filename: string;
   versionId: string;
@@ -372,6 +393,7 @@ function MessageVideo({
           phase={hoverPreview.phase}
           scrubTrackRef={hoverPreview.scrubTrackRef}
         />
+        {action}
       </div>
       {mediaAnnotation?.canAnnotate && url ? (
         <div className="flex flex-col border-t border-app-border bg-app-surface">
@@ -422,6 +444,7 @@ function MessageVideo({
 function MessageImage({
   documentId,
   downloadState,
+  action,
   fallback,
   filename,
   onCancelDownload,
@@ -430,6 +453,7 @@ function MessageImage({
 }: {
   documentId: string;
   downloadState: FileDownloadState;
+  action: ReactNode;
   fallback: ReactNode;
   filename: string;
   onCancelDownload?: () => void;
@@ -542,8 +566,9 @@ function MessageImage({
               src={imageSrc}
             />
           </button>
+          {action}
           {handleAnnotateImage ? (
-            <div className="absolute top-2 right-2 z-10 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/img:opacity-100 group-focus-within/img:opacity-100 [@media(hover:none)]:opacity-100">
+            <div className="absolute top-2 left-2 z-10 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/img:opacity-100 group-focus-within/img:opacity-100 [@media(hover:none)]:opacity-100">
               <Button
                 aria-label={t(mediaAnnotationEntryMessages.annotateFile, {
                   name: filename,

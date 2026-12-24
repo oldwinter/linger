@@ -161,16 +161,20 @@ type RunSpec struct {
 	// OfferedModels lists the model IDs last discovered for this Runtime; empty
 	// when discovery has no catalog. Used for diagnostics and user-facing
 	// guidance when a requested model is rejected.
-	OfferedModels         []string
-	Budget                time.Duration
-	ResumeID              string
-	AssignSessionID       string
-	ResumeRequired        bool
-	PrepareOnly           bool
-	WarmMCP               bool
-	MCPReady              func(context.Context) error
-	Title                 string
-	SystemPrompt          string
+	OfferedModels   []string
+	Budget          time.Duration
+	ResumeID        string
+	AssignSessionID string
+	ResumeRequired  bool
+	PrepareOnly     bool
+	WarmMCP         bool
+	MCPReady        func(context.Context) error
+	Title           string
+	SystemPrompt    string
+	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
+	// skill index (aligned with a warmed prefix), so piEffectiveSystemPrompt
+	// must not append a duplicate <skills> block.
+	SkillsIndexed         bool
 	BaseInstructions      *string
 	DeveloperInstructions *string
 	ComputerArgs          []string
@@ -286,6 +290,13 @@ type Outcome struct {
 	ExitConfirmed        bool
 	ExitUnconfirmed      bool
 	ResumeRefused        bool
+	// StopReason is the runtime's structured stopReason on the final assistant
+	// message when reported (for example "stop", "length", "aborted", "error").
+	StopReason string
+	// InternalReason is a structured, secret-free failure cause sentinel
+	// ("length", "aborted", "unsettled", "no_assistant", "prompt_error") for
+	// deterministic background model-call classification.
+	InternalReason string
 
 	// retrySafe is Codex-internal: the attempt may be retried once.
 	retrySafe bool

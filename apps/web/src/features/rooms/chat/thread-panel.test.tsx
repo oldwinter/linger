@@ -1312,6 +1312,7 @@ describe("ThreadPanel", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: "Ship it" }));
+    expect(decide).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() =>
@@ -1329,11 +1330,14 @@ describe("ThreadPanel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Ship it" })).toBeNull(),
     );
-    await vi.waitFor(() =>
-      expect(screen.getByRole("note")).toHaveTextContent(
-        /Ship the release\?.*Answered.*Ship it/,
-      ),
-    );
+    // Settled, the card collapses in place into a 40px receipt with the chosen answer.
+    await vi.waitFor(() => {
+      const receipt = screen.getByRole("button", {
+        name: /Answered Ship the release\?/,
+      });
+      expect(receipt).toBeVisible();
+      expect(receipt).toHaveTextContent("Ship it");
+    });
   });
 
   it("copies the Thread as Markdown from its header", async () => {

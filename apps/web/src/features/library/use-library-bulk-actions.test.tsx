@@ -87,21 +87,15 @@ function setup(
 }
 
 describe("useLibraryBulkActions", () => {
-  it("moves every selected document through its placement and rereads once", async () => {
+  it("moves every selected document atomically and rereads once", async () => {
     const scripts = treeDocument("document-1", "Alpha");
     const notes = treeDocument("document-2", "Bravo");
-    const movePlacement = vi.fn(
-      ({ params }: { params: Record<string, string> }) => ({
-        ...placement(scripts),
-        id: params.placementId,
-        parent_id: "folder-1",
-      }),
-    );
+    const movePlacement = vi.fn(() => undefined);
     const { onChanged, result } = setup(
       (server) =>
         server.on(
-          "PATCH",
-          "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/move",
           movePlacement,
         ),
       [scripts, notes],
@@ -117,11 +111,14 @@ describe("useLibraryBulkActions", () => {
       await result.current.moveTo("folder-1");
     });
 
-    expect(movePlacement).toHaveBeenCalledTimes(2);
+    expect(movePlacement).toHaveBeenCalledTimes(1);
     expect(movePlacement).toHaveBeenCalledWith(
       expect.objectContaining({
-        body: { parent_id: "folder-1" },
-        params: { placementId: "placement-document-1", tenantId },
+        body: {
+          selection: { view: "owned", document_ids: [scripts.id, notes.id] },
+          destination: { parent_id: "folder-1" },
+        },
+        params: { tenantId },
       }),
     );
     expect(onChanged).toHaveBeenCalledTimes(1);
@@ -132,22 +129,16 @@ describe("useLibraryBulkActions", () => {
     });
   });
 
-  it("keeps the failed documents selected and names them", async () => {
+  it("keeps the entire selection and dialog on an atomic move failure", async () => {
     const scripts = treeDocument("document-1", "Alpha");
     const notes = treeDocument("document-2", "Bravo");
     const { onChanged, result } = setup(
       (server) =>
         server.on(
-          "PATCH",
-          "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
-          ({ params }) =>
-            params.placementId === "placement-document-2"
-              ? teamHubErrorResponse(503, "PLACEMENT_UNAVAILABLE")
-              : {
-                  ...placement(notes),
-                  id: params.placementId,
-                  parent_id: "folder-1",
-                },
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/move",
+          () =>
+            teamHubErrorResponse(503, "PLACEMENT_UNAVAILABLE", "Please retry"),
         ),
       [scripts, notes],
     );
@@ -160,18 +151,77 @@ describe("useLibraryBulkActions", () => {
     });
 
     expect(onChanged).toHaveBeenCalledTimes(1);
-    expect([...result.current.selectedDocumentIds]).toEqual([notes.id]);
-    expect(result.current.outcome).toEqual({
-      failed: true,
-      message: "Moved 1 of 2 documents. Failed: Bravo.",
+    expect([...result.current.selectedDocumentIds]).toEqual([
+      scripts.id,
+      notes.id,
+    ]);
+    expect(result.current.moving).toEqual([scripts, notes]);
+    expect(result.current.conflictError).toBeTruthy();
+    expect(result.current.outcome).toBeNull();
+  });
+
+  it("allows exactly 500 files and blocks oversized submissions without truncating", async () => {
+    const docs = Array.from({ length: 501 }, (_, i) =>
+      treeDocument(String(i), String(i)),
+    );
+    const move = vi.fn(() => undefined);
+    const { result } = setup(
+      (server) =>
+        server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/move",
+          move,
+        ),
+      docs,
+    );
+    act(() =>
+      result.current.selectAll(
+        [],
+        docs.map((doc) => doc.id),
+      ),
+    );
+    expect(result.current.count).toBe(501);
+    expect(result.current.selectionWarning).toContain("500");
+    expect(result.current.canMove).toBe(false);
+    expect(result.current.canTrash).toBe(false);
+    act(() => {
+      result.current.beginMove();
+      result.current.beginTrash();
     });
+    expect(result.current.moving).toBeNull();
+    expect(result.current.trashing).toBeNull();
+    expect(move).not.toHaveBeenCalled();
+    act(() => result.current.toggle("500"));
+    expect(result.current.canMove).toBe(true);
+    expect(result.current.canTrash).toBe(true);
+    act(() => result.current.beginMove());
+    await act(async () => {
+      await result.current.moveTo("folder-1");
+    });
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(move).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: {
+          selection: {
+            view: "owned",
+            document_ids: docs.slice(0, 500).map((doc) => doc.id),
+          },
+          destination: { parent_id: "folder-1" },
+        },
+      }),
+    );
   });
 
   it("trashes selected documents and reports the count", async () => {
     const scripts = treeDocument("document-1", "Alpha");
     const trash = vi.fn(() => undefined);
     const { result } = setup(
-      (server) => server.on("DELETE", "/v0/documents/{documentId}", trash),
+      (server) =>
+        server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/trash",
+          trash,
+        ),
       [scripts],
     );
 
@@ -184,7 +234,8 @@ describe("useLibraryBulkActions", () => {
 
     expect(trash).toHaveBeenCalledWith(
       expect.objectContaining({
-        params: { documentId: "document-1" },
+        params: { tenantId },
+        body: { view: "owned", document_ids: [scripts.id] },
       }),
     );
     await waitFor(() =>
@@ -278,10 +329,14 @@ describe("useLibraryBulkActions", () => {
 
     const { result } = setup(
       (server) => {
-        server.on("DELETE", "/v0/documents/{documentId}", trashSpy);
         server.on(
-          "PATCH",
-          "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/trash",
+          trashSpy,
+        );
+        server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/me/library/documents/move",
           moveSpy,
         );
       },
@@ -300,12 +355,12 @@ describe("useLibraryBulkActions", () => {
       trashRun1 = result.current.trash();
       trashRun2 = result.current.trash();
     });
-    await waitFor(() => expect(trashSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(trashSpy).toHaveBeenCalledTimes(1));
     for (const resolve of deleteResolvers) resolve();
     await act(async () => {
       await Promise.all([trashRun1, trashRun2]);
     });
-    expect(trashSpy).toHaveBeenCalledTimes(2);
+    expect(trashSpy).toHaveBeenCalledTimes(1);
 
     act(() => {
       result.current.toggle(alpha.id);
@@ -319,11 +374,11 @@ describe("useLibraryBulkActions", () => {
       moveRun1 = result.current.moveTo("folder-1");
       moveRun2 = result.current.moveTo("folder-1");
     });
-    await waitFor(() => expect(moveSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(moveSpy).toHaveBeenCalledTimes(1));
     for (const resolve of moveResolvers) resolve();
     await act(async () => {
       await Promise.all([moveRun1, moveRun2]);
     });
-    expect(moveSpy).toHaveBeenCalledTimes(2);
+    expect(moveSpy).toHaveBeenCalledTimes(1);
   });
 });

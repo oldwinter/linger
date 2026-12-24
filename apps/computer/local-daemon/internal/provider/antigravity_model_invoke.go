@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"path/filepath"
@@ -115,22 +114,19 @@ func antigravityModelInvokeEffort(models []RuntimeModel, modelID, requested stri
 	return ""
 }
 
-// antigravityStructuredRequest chooses between native `agy --json-schema` and
-// prompt-guided JSON text streaming. `agy --json-schema` routes the final
-// object through an internal `finish` tool call that emits no text_delta chunks
-// during generation and spawns a PreToolUse hook subprocess on every turn.
-// Streaming structured calls (OnDelta != nil, such as cascaded live voice)
-// therefore embed the schema once in cached instructions so `agy` streams JSON
-// text_delta incrementally while all tools stay denied.
-func antigravityStructuredRequest(request ModelInvokeRequest) (string, json.RawMessage) {
-	instructions := request.Instructions
+const antigravityNoToolsNotice = "All external, CLI, IDE, and file tools are disabled for this call. Do not invoke any native tools; reply directly in a single message with only the required JSON object."
+
+// antigravityModelInstructions prepares instructions for Antigravity
+// model_invoke calls. Structured calls embed the JSON schema and no-tools
+// directive in prompt-guided instructions instead of passing `agy
+// --json-schema`, avoiding internal finish-tool round trips and PreToolUse
+// hook subprocesses while preserving request.Instructions at byte 0 for prefix
+// caching.
+func antigravityModelInstructions(request ModelInvokeRequest) string {
 	if request.Mode != ModelInvokeStructured || len(bytes.TrimSpace(request.OutputSchema)) == 0 {
-		return instructions, nil
+		return request.Instructions
 	}
-	if request.OnDelta != nil {
-		return structuredModelInvokeInstructions(instructions, request.OutputSchema), nil
-	}
-	return instructions, request.OutputSchema
+	return structuredModelInvokeInstructions(request.Instructions, request.OutputSchema) + "\n\n" + antigravityNoToolsNotice
 }
 
 func invokeAntigravityModel(
@@ -154,7 +150,7 @@ func invokeAntigravityModel(
 	offeredModels := antigravityRuntimeModelIDs(installed.Models)
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
-	instructions, schema := antigravityStructuredRequest(request)
+	instructions := antigravityModelInstructions(request)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
 	answer, model, err := native.InvokeAntigravityModel(
@@ -168,7 +164,6 @@ func invokeAntigravityModel(
 			Model:          requestedModel,
 			OfferedModels:  offeredModels,
 			Effort:         effort,
-			OutputSchema:   schema,
 			MaxOutputChars: request.MaxOutputChars,
 			OnDelta:        request.OnDelta,
 		},
@@ -230,7 +225,7 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	offeredModels := antigravityRuntimeModelIDs(installed.Models)
 	effectiveModel := cmp.Or(requestedModel, installed.DefaultModel)
 	effort := antigravityModelInvokeEffort(installed.Models, effectiveModel, request.ReasoningEffort)
-	instructions, schema := antigravityStructuredRequest(request)
+	instructions := antigravityModelInstructions(request)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
 	auth, credential := localworkspace.AntigravitySessionFingerprints(environment)
@@ -249,7 +244,6 @@ func (m ModelInvoker) antigravitySessionInvoke(
 		ExpectedSessionInstanceID: request.ExpectedSessionInstanceID,
 		Instructions:              instructions,
 		Input:                     request.Input,
-		OutputSchema:              schema,
 		Effort:                    effort,
 		MaxOutputChars:            request.MaxOutputChars,
 		OnDelta:                   request.OnDelta,
@@ -377,6 +371,11 @@ func classifyAntigravityModelInvokeFailure(err error, answer native.Outcome) Mod
 			return ModelInvokeResult{Outcome: ModelInvokeContextTooLong, Reason: "Model invocation prompt exceeds the model context window"}
 		case "output_limited":
 			return ModelInvokeResult{Outcome: ModelInvokeOutputLimited, Reason: "Antigravity background reply exceeds output limit", Text: answer.Output}
+		case "tool_loop":
+			return ModelInvokeResult{
+				Outcome: ModelInvokeFailed,
+				Reason:  cmp.Or(truncateRunes(redact.Text(strings.TrimSpace(answer.Error)), 300), "Antigravity background call exceeded internal step limit"),
+			}
 		}
 	}
 	return classifyNativeModelInvokeFailure("Antigravity", err, answer, true)

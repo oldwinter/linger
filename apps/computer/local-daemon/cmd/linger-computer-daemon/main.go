@@ -345,6 +345,14 @@ func run(args []string) (resultErr error) {
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	var onLocalModelUnloaded atomic.Pointer[func(string)]
+	pinnedMinimalSkills := native.NewPinnedMinimalSkillsCacheWithPath(filepath.Join(computer.StateDirectory, "pinned-minimal-skills.json"))
+	invalidatePinnedMinimalSkills := func(piModel string) {
+		if strings.TrimSpace(piModel) == "" {
+			pinnedMinimalSkills.InvalidateAll()
+			return
+		}
+		pinnedMinimalSkills.Invalidate(piModel)
+	}
 	localModels := localmodels.New(localmodels.Options{
 		ToolHandle: localModelsToolHandle, Environment: baseProviderEnvironment,
 		Backends:                 localBackends,
@@ -378,6 +386,7 @@ func run(args []string) (resultErr error) {
 			}
 			return warmupOMLXPrefixFn(warmupCtx, target)
 		},
+		OnPrefixWarmupInvalidated: invalidatePinnedMinimalSkills,
 	})
 	defer localModels.Close()
 	localModels.StartSettling()
@@ -766,8 +775,11 @@ func run(args []string) (resultErr error) {
 			}
 			return localDaemon.WindowsGitBashReport()
 		},
-		TempBase:         operationTempBase,
-		WarmupMCPServers: warmupMCPServers,
+		ContextViewsDir:    filepath.Join(computer.StateDirectory, "context-views"),
+		DisableMicroPrefix: !computer.UIFeatures.MicroPrefix,
+		PinnedSkills:       pinnedMinimalSkills,
+		TempBase:           operationTempBase,
+		WarmupMCPServers:   warmupMCPServers,
 	}).Warmup
 	warmupOMLXPrefixFn = (&omlxPrefixWarmupRunner{
 		ContentURL: func() string {
@@ -1056,6 +1068,7 @@ func run(args []string) (resultErr error) {
 			}
 			return installed.ExecutablePath, installed.Version, installed.Environment, true, nil
 		},
+		PinnedMinimalSkills: pinnedMinimalSkills,
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
@@ -2163,6 +2176,8 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 		files["claude"] = filepath.Join(claudeHome, ".credentials.json")
 	}
 	if antigravityAppData := localworkspace.AntigravityUserAppDataDir(environment); antigravityAppData != "" {
+		// The detailed identity fingerprint includes legacy and unified OAuth files.
+		// Keep the legacy path here for the metadata fallback used before the custom probe.
 		files["antigravity"] = filepath.Join(antigravityAppData, "antigravity-oauth-token")
 	}
 	return files

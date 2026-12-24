@@ -414,6 +414,12 @@ func (a *App) claimAgentLocalRun(c *gin.Context) {
 			mode := teamhubinternal.RoutineResultsToMode(result.Run.ResultsToMode)
 			response.Run.ResultsToMode = &mode
 		}
+		if result.Run.AttemptCount > 1 {
+			servesChat := result.Run.ServesChat
+			backgroundOnly := result.Run.BackgroundOnly
+			response.Run.ServesChat = &servesChat
+			response.Run.BackgroundOnly = &backgroundOnly
+		}
 		if update := result.Run.ProfileUpdate; update != nil {
 			response.Run.ProfileUpdate = &teamhubinternal.AgentProfileUpdate{
 				ConfigurationRevision: update.ConfigurationRevision, Name: update.Name, Instructions: update.Instructions,

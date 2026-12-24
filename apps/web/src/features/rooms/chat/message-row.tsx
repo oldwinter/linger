@@ -23,11 +23,14 @@ import {
   Undo03Icon,
   VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
-import { useQueryClient } from "@tanstack/react-query";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   Fragment,
+  lazy,
   memo,
   Suspense,
+  useCallback,
+  useContext,
   type MouseEvent as ReactMouseEvent,
   useEffect,
   useLayoutEffect,
@@ -80,11 +83,11 @@ import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
-import type { RoomCardDecision } from "../cards/room-message-card-contract";
 import {
   knownRoomMessageCard,
-  RoomMessageCard,
-} from "../cards/room-message-card";
+  type RoomCardDecision,
+} from "../cards/room-message-card-contract";
+import { RoomMessageCard } from "../cards/room-message-card";
 import {
   documentCardPresentation,
   type DocumentCardMetadata,
@@ -92,7 +95,7 @@ import {
 import { cn } from "@/lib/cn";
 import { formatDateTime, formatShortTime } from "@/lib/date-format";
 import { artifactFileTypeLabel } from "../files/artifact-file-kind";
-import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
+
 import { selectArtifactRenderer } from "../files/artifact-renderer-policy";
 import { chatImageSize, useDecodedImage } from "../files/local-message-images";
 import { FolderFanCard } from "../files/folder-fan-card";
@@ -142,7 +145,14 @@ import {
   messageSupportsReactions,
 } from "./message-reactions/reaction-state";
 import { applySearchTermHighlight } from "./search-term-highlight";
+import {
+  isDecisionCardSettled,
+  useEffectiveDecisionCard,
+} from "../cards/card-lifecycle";
+import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { settledCardNotice } from "../cards/settled-card-notice";
+import { SettledCardNotice } from "./decision-answer-receipt-bubble";
+import { SettledCardReceipt } from "../cards/card-receipt";
 import type { PendingMessageFailure } from "./pending-message-failure";
 import { ReplyContext } from "./reply-context";
 import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
@@ -154,8 +164,13 @@ import {
   useOwnBotBubblePresentation,
 } from "./bot-bubble-theme";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
+import type { LocalModelMetricsTarget } from "./local-model-message-metrics";
 
-import { SettledCardNotice } from "./decision-answer-receipt-bubble";
+const LocalModelRequestMetricsPopover = lazy(async () => ({
+  default: (await import("./local-model-request-metrics-popover"))
+    .LocalModelRequestMetricsPopover,
+}));
+
 import {
   LazyMessageMailCanvas as MessageMailCanvas,
   LazyMessageReactionPicker,
@@ -167,7 +182,6 @@ import {
 } from "./message-row-lazy";
 
 const SENDING_NOTICE_DELAY_MS = 1000;
-const SETTLED_CARD_TRANSITION_MS = 180;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
 
@@ -253,6 +267,8 @@ interface MessageRowProps {
   focused?: boolean;
   /** Keyword the global search matched; shown as selected text while focused. */
   focusHighlight?: string | null;
+  /** Present only for owned local-library Pi Agent reply messages. */
+  localModelMetricsTarget?: LocalModelMetricsTarget;
   focusNonce?: number | null;
   workspaceAgentIds: ReadonlySet<string>;
 }
@@ -273,16 +289,20 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  // A settled card reads as system lines: the card eases shut, then its line
-  // fades in. A card that was settled when it loaded just shows the line.
   const card = knownRoomMessageCard(message.card);
-  const notice = card ? settledCardNotice(card, props.currentActorId) : null;
+  // Preserve settled receipts without bypassing payload validation.
   if (card) {
-    return <CardSettlementTransition notice={notice} props={props} />;
+    return (
+      <CardSettlementTransition
+        notice={settledCardNotice(card, props.currentActorId)}
+        props={props}
+      />
+    );
   }
-
   return <ConversationMessageRow {...props} />;
 });
+
+const SETTLED_CARD_TRANSITION_MS = 180;
 
 type CardTransitionPhase = "card" | "exiting" | "notice-entering" | "notice";
 
@@ -361,6 +381,7 @@ function CardSettlementTransition({
     return (
       <div
         aria-hidden="true"
+        inert
         className="pointer-events-none scale-[0.98] opacity-0 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.4,0,0.2,1)] motion-reduce:transition-none"
         key="card"
         onTransitionEnd={(event) => {
@@ -440,6 +461,7 @@ function ConversationMessageRow({
   focused = false,
   focusHighlight,
   focusNonce,
+  localModelMetricsTarget,
   workspaceAgentIds,
 }: MessageRowProps) {
   const t = useT();
@@ -503,6 +525,33 @@ function ConversationMessageRow({
     ? agentDisplayName(storedAuthorName, t)
     : storedAuthorName;
   const card = knownRoomMessageCard(message.card);
+  const { card: displayCard } = useEffectiveDecisionCard(card);
+  const cardProps = displayCard && {
+    actorDisplayNames,
+    card: displayCard,
+    currentActorId,
+    messageId: message.id,
+    onDecision: onCardDecision,
+    roomId: message.room_id,
+    roomMemberDecisionAllowed:
+      isAgent && workspaceAgentIds.has(message.author.id),
+    tenantId,
+  };
+  // The owner needs the expired approval view to request a fresh confirmation.
+  const canRequestAgain =
+    displayCard?.status === "expired" &&
+    Boolean(currentActorId) &&
+    currentActorId === displayCard.decision_owner?.id &&
+    [
+      "connector_write",
+      "runtime_permission",
+      "cli_action_confirmation",
+      "room_creation",
+      "agent_change",
+    ].includes(displayCard.kind);
+  const settled =
+    displayCard && isDecisionCardSettled(displayCard) && !canRequestAgain;
+  const [initiallySettled] = useState(Boolean(settled));
   // Only a card sent as the Personal Profile delivery (card_kind) links to
   // Wiki Profile; the body's wording never decides it.
   const profileDelivery =
@@ -575,11 +624,16 @@ function ConversationMessageRow({
       : null,
     renderedTextKey,
   );
-  const hasHtmlFragment = bodyBlocks.some(
-    (block) => block.kind === "html_fragment" || block.kind === "meeting_notes",
+  const hasRichContent = bodyBlocks.some(
+    (block) =>
+      block.kind === "html_fragment" ||
+      block.kind === "meeting_notes" ||
+      block.kind === "artifact_tree" ||
+      (block.kind === "document_card" &&
+        block.segment.presentation === "canvas"),
   );
   // Cards and inline HTML take the full lane on narrow screens.
-  const wideCard = Boolean(card || message.card_title || hasHtmlFragment);
+  const wideCard = Boolean(card || message.card_title || hasRichContent);
   const hasReactions =
     Array.isArray(message.reactions) && message.reactions.length > 0;
   const reactionBar =
@@ -657,6 +711,9 @@ function ConversationMessageRow({
       contextMenu={contextMenu}
       currentActorId={currentActorId}
       hasCardPayload={hasCardPayload}
+      localModelMetricsTarget={
+        openingGreeting !== undefined ? undefined : localModelMetricsTarget
+      }
       isPinned={isPinned}
       message={message}
       onCloseContextMenu={() => setContextMenu(null)}
@@ -705,8 +762,8 @@ function ConversationMessageRow({
       ),
     [safeSegments],
   );
-  // A typed card shows its own content, and a delivery card only its title,
-  // so neither shows the Message text; their files still show once each.
+  // Cards lay out their own text. Keep it out of the surrounding bubbles
+  // and let the regular file runs deduplicate inline and attached files.
   const bodyRuns = messageBodyRuns(
     card || message.card_title
       ? bodyBlocks.filter((block) => block.kind !== "text")
@@ -832,13 +889,16 @@ function ConversationMessageRow({
             {...documentFile(block.segment.document_id, documentName)}
             // A live Document opens in its editor rather than previewing.
             actionLabel={metadata?.format === "blocknote" ? "Open" : undefined}
+            isOnlineDocument={metadata?.format === "blocknote"}
             key={block.segment.document_id}
             mediaType={metadata?.version?.media_type ?? attachment?.mediaType}
             onOpen={() => onOpenMessageFile(block.segment)}
             sourceFilename={
               metadata?.version?.filename ??
               attachment?.filename ??
-              `document.${metadata?.representation_format}`
+              (metadata?.representation_format
+                ? `document.${metadata.representation_format}`
+                : undefined)
             }
             versionId={
               metadata?.current_version?.id ??
@@ -909,7 +969,19 @@ function ConversationMessageRow({
     (run): run is Exclude<(typeof bodyRuns)[number], { kind: "bubble" }> =>
       run.kind !== "bubble" && (!profileDelivery || isFileRun(run)),
   );
-  // A Profile delivery's text, folders, and fragments read inside its card.
+  // Ordinary deliveries render non-text runs in their file area. A
+  // Profile keeps folders and fragments in its original body order.
+  const deliveryText =
+    message.card_title && !profileDelivery
+      ? bodyBlocks.filter(
+          (block): block is MessageTextBlock =>
+            block.kind === "text" &&
+            Boolean(
+              block.segments ||
+              block.body.trim() !== message.card_title?.trim(),
+            ),
+        )
+      : [];
   const profileBlocks = bodyBlocks.filter(
     (block) => block.kind !== "document_card" && block.kind !== "file",
   );
@@ -1022,12 +1094,17 @@ function ConversationMessageRow({
                     : undefined
                 }
                 title={message.card_title}
+                wide={hasRichContent}
               >
-                {profileDelivery ? profileBlocks.map(renderProfileBlock) : null}
+                {profileDelivery
+                  ? profileBlocks.map(renderProfileBlock)
+                  : deliveryText.length
+                    ? deliveryText.map(renderText)
+                    : null}
               </MessageCard>
             ) : (
               bodyRuns.map((run, index) => {
-                const spaced = index > 0 && "mt-1.5";
+                const spaced = !card && index > 0 && "mt-1.5";
                 if (run.kind !== "bubble") {
                   return (
                     <div
@@ -1098,20 +1175,20 @@ function ConversationMessageRow({
               })
             )}
 
-            {card ? (
-              <RoomMessageCard
-                actorDisplayNames={actorDisplayNames}
-                card={card}
-                currentActorId={currentActorId}
-                messageId={message.id}
-                onDecision={onCardDecision}
-                roomId={message.room_id}
-                roomMemberDecisionAllowed={
-                  message.author.kind === "agent" &&
-                  workspaceAgentIds.has(message.author.id)
+            {/* Retire pending controls immediately, even while the receipt animates. */}
+            {cardProps && !settled ? (
+              <RoomMessageCard {...cardProps} showSettled={canRequestAgain} />
+            ) : null}
+            {cardProps && settled ? (
+              <div
+                className={
+                  initiallySettled
+                    ? undefined
+                    : "card-step-in motion-reduce:animate-none"
                 }
-                tenantId={tenantId}
-              />
+              >
+                <SettledCardReceipt {...cardProps} />
+              </div>
             ) : null}
           </div>
           {bubbled ? null : messageSideMeta}
@@ -1220,6 +1297,7 @@ function ConversationMessageActions({
   contextMenu,
   currentActorId,
   hasCardPayload,
+  localModelMetricsTarget,
   isPinned,
   message,
   onCloseContextMenu,
@@ -1239,6 +1317,7 @@ function ConversationMessageActions({
   MessageRowProps,
   | "message"
   | "currentActorId"
+  | "localModelMetricsTarget"
   | "onOpenThread"
   | "onCreateIssueMessage"
   | "onForkToSideChat"
@@ -1270,8 +1349,13 @@ function ConversationMessageActions({
     status: "copied" | "failed";
   } | null>(null);
   const [reactionPickerOpen, setReactionPickerOpen] = useState(false);
+  const [metricsAnchorEl, setMetricsAnchorEl] = useState<HTMLElement | null>(
+    null,
+  );
+  const metricsAnchorRef = useRef<HTMLSpanElement>(null);
+  const closeMetricsPopover = useCallback(() => setMetricsAnchorEl(null), []);
   const runtime = useOptionalTeamHubRuntime();
-  const queryClient = useQueryClient();
+  const queryClient = useContext(QueryClientContext);
   const [pocketSave, setPocketSave] = useState<
     "idle" | "saving" | "saved" | "failed"
   >("idle");
@@ -1298,7 +1382,7 @@ function ConversationMessageActions({
   }, [copyFeedback]);
 
   function saveToPocketNote() {
-    if (!runtime || pocketSaving.current) return;
+    if (!runtime || !queryClient || pocketSaving.current) return;
     pocketSaving.current = true;
     setPocketSave("saving");
     void import("../pocket-notes/save-message-to-pocket-note")
@@ -1352,7 +1436,7 @@ function ConversationMessageActions({
   const readAloudEligible = readAloudText.length > 0;
   const isReadingAloud = useIsMessageReadingAloud(message.id);
   const handleToggleReadAloud = () => {
-    if (!readAloudEligible) return;
+    if (!readAloudEligible || !queryClient) return;
     toggleMessageReadAloud({
       client: runtime?.client,
       fallbackLanguage: language === "zh-CN" ? "zh" : "en",
@@ -1620,6 +1704,7 @@ function ConversationMessageActions({
           ? pocketSave
           : undefined
       }
+      data-metrics-popover-open={metricsAnchorEl !== null || undefined}
       data-text-copy-status={copyFeedback?.status}
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
@@ -1687,6 +1772,47 @@ function ConversationMessageActions({
           <Icon icon={Copy01Icon} size={16} />
         )}
       </MessageActionButton>
+      {localModelMetricsTarget ? (
+        <span className="inline-flex items-center" ref={metricsAnchorRef}>
+          <MessageActionButton
+            aria-label={t(chatMessages.requestMetrics)}
+            onClick={() => {
+              const targetEl = metricsAnchorRef.current;
+              setMetricsAnchorEl((current) => (current ? null : targetEl));
+            }}
+            tooltip={t(chatMessages.requestMetrics)}
+          >
+            <svg
+              aria-hidden="true"
+              fill="none"
+              height="16"
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth="1.75"
+              viewBox="0 0 24 24"
+              width="16"
+            >
+              <path d="M12 14l4-4" />
+              <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+              <path d="M12 6v1" />
+              <path d="M6.34 9.34l.71.71" />
+            </svg>
+          </MessageActionButton>
+          {metricsAnchorEl ? (
+            <Suspense fallback={null}>
+              <LocalModelRequestMetricsPopover
+                anchor={metricsAnchorEl}
+                messageCreatedAt={message.created_at}
+                onClose={closeMetricsPopover}
+                roomId={message.room_id}
+                target={localModelMetricsTarget}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          ) : null}
+        </span>
+      ) : null}
       {menuSections.length ? (
         <ActionMenu
           anchorPoint={anchorPoint}
@@ -1857,7 +1983,10 @@ export function PendingMessageRow({
         {attachments.map((attachment, index) => (
           // Spaced like the committed row, whose first block has no margin.
           <div
-            className={cn("flex justify-end", (index > 0 || body) && "mt-1.5")}
+            className={cn(
+              "flex min-w-0 justify-end",
+              (index > 0 || message.body) && "mt-1.5",
+            )}
             key={attachment.clientId}
           >
             {selectArtifactRenderer({
@@ -1873,6 +2002,7 @@ export function PendingMessageRow({
                   attachment.sizeBytes,
                 )}
                 name={attachment.filename}
+                sourceFilename={attachment.filename}
                 visual={<FileTypeIcon filename={attachment.filename} />}
               />
             )}

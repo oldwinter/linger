@@ -26,6 +26,7 @@ import type {
 import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import {
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
+  FIRST_LOCAL_MODELS_METRICS_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
@@ -50,11 +51,13 @@ import {
   type LocalRoutinePrecheckResult,
   type LocalLookAroundProbeCommand,
   type LocalLookAroundProbeResult,
+  type LocalModelRequestMetricsCommand,
   type LocalModelSourceCommand,
   type LocalAiControlCommand,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
   type LocalSystemTelemetryCommand,
+  type LocalModelsStaticMetricsCommand,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
   type LocalRuntimeModelDefinition,
@@ -100,6 +103,7 @@ import type {
   RunnerGatewayPeer,
 } from "./runner-gateway-context.js";
 import {
+  type ConnectedRunner,
   createRunnerGatewayContext,
   validateRunnerGatewayContext,
 } from "./runner-gateway-context.js";
@@ -112,10 +116,16 @@ import {
   type LocalModelActionCommand,
 } from "./runner-local-models.js";
 import {
+  RunnerLocalModelsStaticMetrics,
+  type LocalModelRequestMetricsResponse,
+  type LocalModelsStaticMetricsResponse,
+} from "./runner-local-models-static-metrics.js";
+import {
   RunnerLocalModelsKit,
   type LocalModelsKitActionAck,
   type LocalModelsKitActionCommand,
 } from "./runner-local-models-kit.js";
+
 import {
   RunnerLocalSpeech,
   type LocalAsrTranscribeCommand,
@@ -171,6 +181,7 @@ import {
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
 import { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
 import { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
+export { RUNNER_HEARTBEAT_TIMEOUT_CLOSE_CODE } from "./runner-connections.js";
 export type {
   AgentRunnerIdentity,
   AgentRunnerPlacement,
@@ -249,6 +260,7 @@ export class RunnerGateway
   readonly #herdrCore: RunnerHerdrCore;
   readonly #localModels: RunnerLocalModels;
   readonly #localModelsKit: RunnerLocalModelsKit;
+  readonly #localModelsStaticMetrics: RunnerLocalModelsStaticMetrics<ConnectedRunner>;
   readonly #localSpeech: RunnerLocalSpeech;
   readonly #localTts: RunnerLocalTts;
   readonly #lookAround: RunnerLookAround;
@@ -275,6 +287,7 @@ export class RunnerGateway
       herdrCore: () => this.#herdrCore,
       localModels: () => this.#localModels,
       localModelsKit: () => this.#localModelsKit,
+      localModelsStaticMetrics: () => this.#localModelsStaticMetrics,
       localSpeech: () => this.#localSpeech,
       localTts: () => this.#localTts,
       antigravityVault: () => this.#antigravityVault,
@@ -310,7 +323,7 @@ export class RunnerGateway
           endpoint.runtimeType,
         );
       },
-      options.now ?? Date.now,
+      context.now,
       // A background model call is below every Run, so it is swapped out first.
       (endpoint, priority, count) => {
         if (
@@ -349,6 +362,22 @@ export class RunnerGateway
     this.#herdrCore = new RunnerHerdrCore(context, owners);
     this.#localModels = new RunnerLocalModels(context, owners);
     this.#localModelsKit = new RunnerLocalModelsKit(context, owners);
+    this.#localModelsStaticMetrics = new RunnerLocalModelsStaticMetrics({
+      logDirectory: context.options.logDirectory,
+      createId: context.createId,
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      isServingConnection,
+      supportsMetrics: (version) =>
+        isComputerVersionAtLeast(
+          version,
+          FIRST_LOCAL_MODELS_METRICS_COMPUTER_VERSION,
+        ),
+      sendToCurrentRunner: (envelope) =>
+        this.#connections.sendToCurrentRunner(envelope),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+    });
     this.#localSpeech = new RunnerLocalSpeech(context, owners);
     this.#localTts = new RunnerLocalTts(context, owners);
     this.#lookAround = new RunnerLookAround({
@@ -904,6 +933,18 @@ export class RunnerGateway
     command: LocalModelsKitActionCommand,
   ): Promise<LocalModelsKitActionAck> {
     return this.#localModelsKit.act(command);
+  }
+
+  async readLocalModelsStaticMetrics(
+    command: LocalModelsStaticMetricsCommand,
+  ): Promise<LocalModelsStaticMetricsResponse> {
+    return this.#localModelsStaticMetrics.readStaticMetrics(command);
+  }
+
+  async readLocalModelRequestMetrics(
+    command: LocalModelRequestMetricsCommand,
+  ): Promise<LocalModelRequestMetricsResponse> {
+    return this.#localModelsStaticMetrics.readRequestMetrics(command);
   }
 
   async ensureLocalModelLoaded(

@@ -1,3 +1,5 @@
+import { isManagedLocalOrByokPiModel } from "@linger/service-kit/local-pi-model";
+
 /**
  * Prompt sizing tier for the Runtime's placed model context window:
  * - "minimal": up to 64K tokens (covers 16K-64K local models on 24 GB Apple Silicon),
@@ -13,12 +15,15 @@ export type InstructionTier = "full" | "compact" | "minimal";
 // apps/computer/local-daemon/internal/provider/native/pi_skills.go so the 64K
 // minimal prompt tier and minimal Pi threshold stay aligned across TS and Go.
 export const MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = 64 * 1024;
+export const LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = 64 * 1024;
+export { isManagedLocalOrByokPiModel as isManagedLocalOrByokModelId };
 export const COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW = 128 * 1024;
 
 /** Default instruction tier for cloud and large-window (>64K) models. */
 export const DEFAULT_CLOUD_INSTRUCTION_TIER: InstructionTier = "compact";
 
 export interface InstructionTierOptions {
+  readonly modelId?: string | undefined;
   /**
    * Explicit escape hatch for callers or tests that want `"full"` above 128K
    * (or another tier above 64K). Defaults to `DEFAULT_CLOUD_INSTRUCTION_TIER`.
@@ -34,6 +39,7 @@ export function instructionTierForContextWindow(
     options?.defaultCloudTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER;
   if (
     contextWindow !== undefined &&
+    contextWindow > 0 &&
     contextWindow <= MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW
   ) {
     return "minimal";
@@ -41,6 +47,7 @@ export function instructionTierForContextWindow(
   if (
     defaultCloudTier === "full" &&
     contextWindow !== undefined &&
+    contextWindow > 0 &&
     contextWindow <= COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW
   ) {
     return "compact";

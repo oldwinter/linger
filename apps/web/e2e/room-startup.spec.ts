@@ -412,8 +412,11 @@ test("Room sending releases the next draft and Document opening avoids the crede
         releaseOpen = resolve;
       });
       await page.route(
-        `**/v0/documents/${fixture.document_id}/open`,
+        (url) =>
+          url.pathname === `/v0/documents/${fixture.document_id}/open` &&
+          url.search === "?background=true",
         async (route) => {
+          expect(route.request().method()).toBe("POST");
           openRequests++;
           const started = Date.now();
           const response = await route.fetch();

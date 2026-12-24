@@ -249,6 +249,7 @@ function ProfileSection({ id, part }: { id?: string; part: ProfilePart }) {
 }
 
 function ProfileTimeline({ groups }: { groups: TimelineGroup[] }) {
+  const t = useT();
   const hasAnyPeriod = groups.some((group) =>
     group.entries.some(({ entry }) =>
       Boolean(formatTimelinePeriod(entry.period)),
@@ -269,7 +270,7 @@ function ProfileTimeline({ groups }: { groups: TimelineGroup[] }) {
           ) : null}
           <ol aria-label={group.label} className="wiki-profile-timeline">
             {group.entries.map(({ key, entry }) => {
-              const period = formatTimelinePeriod(entry.period);
+              const period = formatTimelinePeriod(entry.period, t);
               return (
                 <li className="wiki-profile-timeline-entry" key={key}>
                   {hasAnyPeriod ? (

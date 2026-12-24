@@ -26,6 +26,7 @@ import { pinnedWidgetsMessages } from "@/features/pinned-widgets/pinned-widgets.
 
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
@@ -215,7 +216,7 @@ export function HtmlFragmentFrame({
 
   return (
     <div
-      // An explicit width, the chat card width like every other card: the
+      // An explicit width for rich content: the
       // Message column shrinks to fit, so a percentage alone would leave the
       // frame at an iframe's default 300px. A fragment that caps its own
       // width narrower gets a frame that hugs it (plus the 1px border on
@@ -232,7 +233,7 @@ export function HtmlFragmentFrame({
     >
       {nearViewport ? (
         <iframe
-          className="block w-full rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
+          className="block card-surface card-wide"
           data-html-fragment=""
           name={outerFrameName}
           onLoad={syncTheme}
@@ -247,7 +248,7 @@ export function HtmlFragmentFrame({
       ) : (
         <div
           aria-label={title}
-          className="w-full rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
+          className="card-surface card-wide"
           data-html-fragment-placeholder=""
           role="img"
           style={{ height: height + 2 }}

@@ -5,6 +5,7 @@ import { useNavigate } from "react-router";
 import { clearVaultCitations } from "@/features/local-vaults/impact/storage";
 import {
   deleteRoomDocumentLocalCopies,
+  hasUnsavedAccountDocuments,
   hasUnsavedRoomDocumentChanges,
 } from "@/features/rooms/documents/room-document-local-copies";
 import {
@@ -32,6 +33,7 @@ export const LOGOUT_UNSAVED_DOCUMENT_MESSAGE =
   authMessages.logoutUnsavedDocuments.source;
 
 export interface PendingLogoutConfirmation {
+  readonly unverified?: boolean;
   readonly cancel: () => void;
   readonly confirm: () => void;
 }
@@ -69,10 +71,23 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
 
   const mutation = useMutation({
     retry: false,
-    mutationFn: async () => {
+    mutationFn: async (confirmed: boolean) => {
       const identity = await queryClient.ensureQueryData(
         teamHubIdentityQueryOptions(client),
       );
+      if (!confirmed) {
+        const actorIds = Array.isArray(identity.actors)
+          ? identity.actors.flatMap((actor) => (actor?.id ? [actor.id] : []))
+          : [];
+        const warning = await hasUnsavedAccountDocuments(actorIds).then(
+          (unsaved) => (unsaved ? "unsaved" : undefined),
+          () => "unverified",
+        );
+        if (warning) {
+          requestConfirmation(warning === "unverified");
+          return;
+        }
+      }
       const { browserRoomMessageOutbox } =
         await import("@/features/rooms/chat/room-message-outbox");
       await browserRoomMessageOutbox.clearAccount(identity.account.id);
@@ -145,32 +160,33 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
     setConfirmingUnsavedDocuments(false);
   }
 
-  function runLogout() {
+  function requestConfirmation(unverified = false) {
+    if (confirmationRef.current) return;
+    const request: PendingLogoutConfirmation = {
+      unverified,
+      cancel: clearConfirmation,
+      confirm: () => runLogout(true),
+    };
+    confirmationRef.current = request;
+    setConfirmingUnsavedDocuments(true);
+    setPendingLogoutConfirmation(request);
+  }
+  function runLogout(confirmed = false) {
     if (pending.current) return;
     clearConfirmation();
     pending.current = true;
-    mutation.mutate();
+    mutation.mutate(confirmed);
   }
 
   return {
     cancelLogout: clearConfirmation,
-    confirmLogout: runLogout,
+    confirmLogout: () => runLogout(true),
     confirmingUnsavedDocuments,
     error: mutation.error,
     isPending: mutation.isPending,
     mutate: () => {
       if (pending.current) return;
-      if (hasUnsavedRoomDocumentChanges()) {
-        if (confirmationRef.current) return;
-        const request: PendingLogoutConfirmation = {
-          cancel: () => clearConfirmation(),
-          confirm: () => runLogout(),
-        };
-        confirmationRef.current = request;
-        setConfirmingUnsavedDocuments(true);
-        setPendingLogoutConfirmation(request);
-        return;
-      }
+      if (hasUnsavedRoomDocumentChanges()) return requestConfirmation();
       runLogout();
     },
   };

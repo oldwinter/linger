@@ -21,6 +21,7 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { libraryFolderBackPath } from "./library-folder-back";
 import { MyDocumentsTree } from "./library-documents-page";
@@ -131,7 +132,10 @@ export function LibraryLayout() {
   const content = (
     <RouteContentBoundary>
       <div
-        className="workspace-route-enter flex min-h-0 min-w-0 flex-1"
+        className={cn(
+          "flex min-h-0 min-w-0 flex-1",
+          holdsWikiPage ? "wiki-document-route" : "workspace-route-enter",
+        )}
         key={location.pathname}
       >
         <Outlet />

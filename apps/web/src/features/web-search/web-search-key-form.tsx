@@ -23,24 +23,16 @@ export interface WebSearchKeyTarget {
 /**
  * One backend's key field with its Save button on the same line. TeamHub
  * checks the key before keeping it and never returns it, so the field
- * clears once it is saved. A key added from a search key card names the
- * card, and TeamHub checks it by running the card's request.
+ * clears once it is saved.
  */
 export function WebSearchKeyForm({
   backend,
-  compact = false,
-  decisionId,
-  onSaved,
   submitLabel,
-  tone = "primary",
+  submitClassName,
 }: {
   backend: WebSearchKeyTarget;
-  /** A row in a list: no visible label, and the hint is only the key link. */
-  compact?: boolean;
-  decisionId?: string;
-  onSaved?: () => void;
   submitLabel?: string;
-  tone?: "primary" | "secondary";
+  submitClassName?: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -53,15 +45,12 @@ export function WebSearchKeyForm({
       teamHubData(
         client.api.PUT("/v0/web-search/backends/{backend}/key", {
           params: { path: { backend: backend.id } },
-          body: decisionId
-            ? { api_key: key, decision_id: decisionId }
-            : { api_key: key },
+          body: { api_key: key },
         }),
       ),
     onSuccess: async () => {
       setApiKey("");
       await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
-      onSaved?.();
     },
     onSettled: () => {
       saveInFlightRef.current = false;
@@ -84,26 +73,26 @@ export function WebSearchKeyForm({
       onSubmit={(event) => {
         event.preventDefault();
         const trimmed = apiKey.trim();
-        if (!trimmed || saveInFlightRef.current) return;
+        if (!trimmed || mutation.isPending || saveInFlightRef.current) return;
         saveInFlightRef.current = true;
         mutation.mutate(trimmed);
       }}
     >
-      {compact ? null : (
-        <label className="text-xs font-medium text-app-body" htmlFor={inputId}>
-          {label}
-        </label>
-      )}
+      <label className="text-xs font-medium text-app-body" htmlFor={inputId}>
+        {label}
+      </label>
       <div className="flex min-w-0 gap-2">
         <input
           aria-describedby={describedBy}
           aria-invalid={error ? true : undefined}
-          aria-label={compact ? label : undefined}
           autoComplete="off"
           className={cn(fieldControlClassName, "min-w-0 flex-1")}
           disabled={mutation.isPending}
           id={inputId}
-          onChange={(event) => setApiKey(event.target.value)}
+          onChange={(event) => {
+            setApiKey(event.target.value);
+            if (mutation.error) mutation.reset();
+          }}
           spellCheck={false}
           type="password"
           value={apiKey}
@@ -112,7 +101,8 @@ export function WebSearchKeyForm({
           disabled={!apiKey.trim()}
           loading={mutation.isPending}
           size="large"
-          tone={tone}
+          className={submitClassName}
+          tone="primary"
           type="submit"
         >
           {mutation.isPending

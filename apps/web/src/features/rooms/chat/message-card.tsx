@@ -1,10 +1,10 @@
 import "@/app/room-chat-surface.css";
 import { lazy, Suspense, useState, type ReactNode } from "react";
+
 import { Link } from "react-router";
-
-import { commonMessages } from "@/i18n/common.messages";
+import { chatMessages } from "./chat.messages";
 import { useT } from "@/i18n/use-translation";
-
+import { CardBox } from "../cards/card-shell";
 import { ActorAvatar } from "../members/actor-avatar";
 
 const LazyProfileCardDelivery = lazy(async () => ({
@@ -44,6 +44,7 @@ export interface MessageCardProps {
   profile?: ProfileCardInfo;
   profileChildren?: ReactNode;
   title: string;
+  wide?: boolean;
 }
 
 export function MessageCard(props: MessageCardProps) {
@@ -57,7 +58,7 @@ export function MessageCard(props: MessageCardProps) {
       data-message-card
     >
       <MessageCardBody
-        children={null}
+        children={props.children}
         files={props.files}
         title={props.title}
       />
@@ -98,6 +99,7 @@ export function MessageCardBody({
   files,
   profile,
   title,
+  wide,
   profileContent,
 }: MessageCardProps & {
   profileContent?: ProfileCardRenderedContent;
@@ -111,7 +113,7 @@ export function MessageCardBody({
     return (
       <>
         {children || !files ? (
-          <p className="card-prompt [overflow-wrap:anywhere]">{title}</p>
+          <h3 className="card-prompt [overflow-wrap:anywhere]">{title}</h3>
         ) : null}
         {children ? (
           <div className="card-prompt mt-1 min-w-0 text-app-body">
@@ -127,7 +129,11 @@ export function MessageCardBody({
     );
   }
   return (
-    <>
+    <CardBox
+      label={title}
+      wide={wide || Boolean(profile)}
+      className="flex flex-col gap-3"
+    >
       <div className="flex items-center gap-3">
         <ActorAvatar
           actorId={profile.actorId}
@@ -146,7 +152,9 @@ export function MessageCardBody({
       </div>
       <div className="min-w-0 text-app-body">{profileContent?.body}</div>
       {files ? (
-        <div className="flex flex-col items-start gap-1.5">{files}</div>
+        <div className="card-delivery-content flex min-w-0 flex-col gap-2">
+          {files}
+        </div>
       ) : null}
       <div className="flex items-center justify-between gap-3 pt-3">
         {profileContent?.sources ?? <span />}
@@ -154,9 +162,9 @@ export function MessageCardBody({
           className="inline-flex min-h-9 items-center justify-center rounded-full border border-app-border px-4 text-sm font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
           to={profile.wikiPath}
         >
-          {t(commonMessages.open)}
+          {t(chatMessages.viewProfile)}
         </Link>
       </div>
-    </>
+    </CardBox>
   );
 }

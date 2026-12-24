@@ -103,6 +103,28 @@ export function createRoomCardDecisionController({
   };
 }
 
+type DecisionIdentity = Pick<
+  RoomCardDecision,
+  "messageId" | "requestId" | "expectedVersion"
+>;
+
+/** A decision may have changed outside this client, including during a key save. */
+export async function readDecisionMessage(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  roomId: string,
+  action: DecisionIdentity,
+) {
+  const message = await teamHubData(
+    client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
+      params: { path: { roomId, messageId: action.messageId } },
+    }),
+  );
+  assertDecisionIdentity(message, tenantId, roomId, action);
+  if (message.card!.version < action.expectedVersion) invalidDecisionResult();
+  return message;
+}
+
 function assertDecisionResult(
   message: TeamHubMessage,
   tenantId: string,
@@ -139,7 +161,7 @@ function assertDecisionIdentity(
   message: TeamHubMessage,
   tenantId: string,
   roomId: string,
-  action: RoomCardDecision,
+  action: DecisionIdentity,
 ) {
   if (
     message.id !== action.messageId ||

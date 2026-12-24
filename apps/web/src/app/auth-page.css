@@ -8,10 +8,6 @@
   overflow: hidden;
   background: hsl(var(--town-background));
   font-family: var(--app-room-font);
-  font-size: var(--chat-card-text-size);
-  font-weight: 400;
-  line-height: var(--chat-card-text-leading);
-  letter-spacing: 0.02em;
 }
 
 .auth-page ::selection {
@@ -66,7 +62,7 @@
   text-wrap: balance;
 }
 
-/* Login copy shares the Room's body and metadata type; titles keep their scale. */
+.auth-page,
 .auth-subtitle,
 .auth-art-lede,
 .auth-art-day-name,
@@ -76,17 +72,17 @@
 .auth-panel .ui-button-large,
 .auth-panel [role="alert"],
 .auth-panel [role="status"] {
-  font-size: var(--chat-card-text-size);
+  font-size: 15px;
   font-weight: 400;
-  line-height: var(--chat-card-text-leading);
+  line-height: 22px;
   letter-spacing: 0.02em;
 }
 
 .auth-footer,
 .auth-art-moment-time {
-  font-size: var(--chat-card-meta-size);
+  font-size: 13px;
   font-weight: 400;
-  line-height: var(--chat-card-meta-leading);
+  line-height: 18px;
   letter-spacing: 0.02em;
 }
 

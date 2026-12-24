@@ -35,6 +35,21 @@ export const libraryMessages = defineMessages("library", {
   uploadQueued: "{filename} upload queued",
   uploadUploading: "{filename} upload uploading",
 
+  // Atomic actions on files from one source folder.
+  cannotDeleteFiles: {
+    one: "You can’t delete {count} file.",
+    other: "You can’t delete {count} files.",
+  },
+  deselectLocked: "Deselect these files",
+  selectionFolder: "Select files from one folder at a time.",
+  selectionLimit: "Select up to {limit} files at a time.",
+  selectionChanged:
+    "The selection or your access has changed. Close this dialog and review your selection.",
+  deleteFilesTitle: {
+    one: "Delete {count} file?",
+    other: "Delete {count} files?",
+  },
+
   // Filters and one open folder.
   sortDocuments: "Sort documents",
   sortByModified: "Sort by last modified",

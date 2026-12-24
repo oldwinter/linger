@@ -14,8 +14,8 @@ import {
   type MemoryCalendarStore,
   type MemoryScheduledTask,
   type MemorySchedulerReason,
-  type SubjectLane,
 } from "./scheduler.js";
+import type { SubjectLane } from "./concurrency.js";
 
 type Act =
   | { op: "tick"; deltaMinutes: number }

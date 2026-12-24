@@ -2,6 +2,7 @@ import {
   ArrowRight01Icon,
   Doc02Icon,
   Loading03Icon,
+  Mic01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -22,6 +23,7 @@ import type {
   TeamHubMessageMeetingNotesSegment,
 } from "@/features/teamhub/teamhub-types";
 
+import { CardBox, CardHeader } from "../cards/card-shell";
 import { captureQuickNotesQueryKey } from "../room-queries";
 import { chatMessages } from "./chat.messages";
 
@@ -88,16 +90,13 @@ export function MessageMeetingNotes({
   // transcript stand alone, with where the full notes will appear.
   if (notes?.state === "failed" || gaveUp || capture.isError) {
     return (
-      <section
-        aria-label={t(chatMessages.meetingNotes)}
-        className="w-[var(--chat-card-width)] max-w-full rounded-xl border border-app-border bg-app-surface"
-      >
+      <CardBox wide label={t(chatMessages.meetingNotes)}>
         <FullNotesStatus
           captureId={segment.capture_id}
           tenantId={tenantId}
           recovery={recovery}
         />
-      </section>
+      </CardBox>
     );
   }
   const noteSections = Array.isArray(notes?.sections) ? notes.sections : null;
@@ -155,15 +154,28 @@ export function MessageMeetingNotes({
   }
 
   return (
-    <section
-      aria-label={t(chatMessages.meetingSummary)}
-      className="w-[var(--chat-card-width)] max-w-full overflow-hidden rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
+    <CardBox
+      wide
+      label={t(chatMessages.meetingSummary)}
+      context={
+        <CardHeader
+          icon={<Icon icon={Mic01Icon} size={19} />}
+          iconVariant="system"
+          subtitle={
+            notes?.state === "ready" && notes.title
+              ? t(chatMessages.meetingSummary)
+              : undefined
+          }
+          title={
+            notes?.state === "ready" && notes.title
+              ? notes.title
+              : t(chatMessages.meetingSummary)
+          }
+        />
+      }
     >
       {notes?.state === "ready" && notes.title && noteSections ? (
         <div className="px-4 pt-3 pb-1">
-          <h3 className="text-[16px] font-semibold leading-6 text-app-ink [overflow-wrap:anywhere]">
-            {notes.title}
-          </h3>
           {noteSections.map((section, index) => {
             const bullets = Array.isArray(section?.bullets)
               ? section.bullets
@@ -230,7 +242,7 @@ export function MessageMeetingNotes({
           </div>
         </div>
       ) : (
-        <div className="px-4 pt-3 pb-2" role="status">
+        <div className="mt-3" role="status">
           <div className="h-[3px] overflow-hidden rounded-full bg-app-surface-soft">
             <div className="h-full w-2/5 motion-safe:animate-pulse rounded-full bg-app-ink" />
           </div>
@@ -244,14 +256,14 @@ export function MessageMeetingNotes({
           </p>
         </div>
       )}
-      <div>
+      <div className="mt-4 border-t border-app-border pt-3">
         <FullNotesStatus
           captureId={segment.capture_id}
           tenantId={tenantId}
           recovery={recovery}
         />
       </div>
-    </section>
+    </CardBox>
   );
 }
 
@@ -273,7 +285,7 @@ function FullNotesStatus({
   const partial = recovery === "failed";
   const t = useT();
   return (
-    <div className="flex items-center gap-2.5 px-4 py-2.5 text-[13px] leading-[18px] text-app-muted">
+    <div className="flex items-center gap-2.5 text-[13px] leading-[18px] text-app-muted">
       {ready && meeting ? (
         <>
           <span className="grid size-4 shrink-0 place-items-center rounded-full bg-app-success text-primary-foreground">
@@ -289,7 +301,7 @@ function FullNotesStatus({
             </strong>
           </span>
           <Link
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-app-action px-3 py-1.5 text-[13px] font-medium text-app-action-foreground hover:bg-app-action-hover"
+            className="card-link card-primary"
             to={meetingPath(tenantId, meeting.id)}
           >
             {t(commonMessages.open)}

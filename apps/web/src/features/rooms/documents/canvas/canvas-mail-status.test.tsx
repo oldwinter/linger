@@ -66,7 +66,7 @@ describe("Mail canvas status", () => {
     );
 
     const { result, unmount } = renderHook(
-      () => useMailCanvasSend(runtime.client, "doc-mail-null", true),
+      () => useMailCanvasSend(runtime.client, "doc-mail-null"),
       { wrapper },
     );
 
@@ -122,7 +122,7 @@ describe("Mail canvas status", () => {
     );
 
     const hook2 = renderHook(
-      () => useMailCanvasSend(runtime2.client, "doc-mail-1", true),
+      () => useMailCanvasSend(runtime2.client, "doc-mail-1"),
       { wrapper: wrapper2 },
     );
     await waitFor(() => expect(hook2.result.current.canSend).toBe(true));

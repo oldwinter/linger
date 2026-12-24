@@ -33,15 +33,15 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { replaceLoadedRoomMessage } from "../../chat/room-projection";
 import { CancelTaskButton } from "../../chat/cancel-task-button";
 import { useCancelRoomBackgroundTask } from "../../chat/use-room-background-tasks";
 import { createRoomCardDecisionController } from "../../cards/room-card-decision-controller";
-import {
-  knownRoomMessageCard,
-  RoomMessageCard,
-} from "../../cards/room-message-card";
+import { knownRoomMessageCard } from "../../cards/room-message-card-contract";
+import { RoomMessageCard } from "../../cards/room-message-card";
 import { ActorAvatar } from "../../members/actor-avatar";
 import {
+  roomMessageQueryOptions,
   roomMessagesInfiniteQueryOptions,
   teamHubIdentityQueryOptions,
 } from "../../room-queries";
@@ -582,18 +582,9 @@ function TaskApprovalCard({
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const queryKey = useMemo(
-    () => ["teamhub", tenantId, "rooms", roomId, "messages", messageId],
-    [messageId, roomId, tenantId],
-  );
   const message = useQuery({
-    queryKey,
-    queryFn: () =>
-      teamHubData(
-        client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
-          params: { path: { roomId, messageId } },
-        }),
-      ),
+    ...roomMessageQueryOptions(client, tenantId, roomId, messageId),
+    staleTime: 0,
     retry: false,
   });
   const controller = useMemo(
@@ -601,7 +592,7 @@ function TaskApprovalCard({
       createRoomCardDecisionController({
         client,
         onResolved: (resolved) => {
-          queryClient.setQueryData(queryKey, resolved);
+          replaceLoadedRoomMessage(queryClient, tenantId, roomId, resolved);
           void queryClient.invalidateQueries({
             queryKey: ["teamhub", tenantId, "task-conversation"],
           });
@@ -609,7 +600,7 @@ function TaskApprovalCard({
         roomId,
         tenantId,
       }),
-    [client, queryClient, queryKey, roomId, tenantId],
+    [client, queryClient, roomId, tenantId],
   );
   const identity = useQuery(teamHubIdentityQueryOptions(client));
   const currentActorId = identity.data?.actors.find(

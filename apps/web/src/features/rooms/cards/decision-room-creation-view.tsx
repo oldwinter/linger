@@ -6,11 +6,63 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { cardsMessages } from "./cards.messages";
 import { CreationMessagePreview } from "./creation-message-preview";
-import type { DecisionMessageCard } from "./room-message-card-contract";
+import { ApprovalFooter } from "./approval-card";
+import { decisionCardHeading } from "./card-prompts";
+import { CardBox, CardHeader } from "./card-shell";
+import { useCardDecision } from "./use-card-decision";
+import type {
+  DecisionMessageCard,
+  RoomMessageCardProps,
+} from "./room-message-card-contract";
 
 type RoomCreationView = NonNullable<DecisionMessageCard["room_creation"]>;
 
 const emptyActorDisplayNames: Readonly<Record<string, string>> = {};
+
+export function RoomCreationDecision(props: RoomMessageCardProps) {
+  const t = useT();
+  const decision = useCardDecision(props);
+  const { card } = decision;
+  const view = card.room_creation;
+  if (!view) return null;
+  return (
+    <CardBox
+      label={t(cardsMessages.labelRoomCreation)}
+      context={
+        <CardHeader
+          icon={<Icon icon={UserGroupIcon} size={19} />}
+          iconVariant="system"
+          title={decisionCardHeading(card, t)}
+        />
+      }
+    >
+      <div className="mt-3">
+        <RoomCreationDecisionView
+          view={view}
+          actorDisplayNames={props.actorDisplayNames}
+        />
+      </div>
+      <ApprovalFooter
+        decision={decision}
+        reasonMode="required"
+        words={{
+          approve: cardsMessages.createRoom,
+          approved: cardsMessages.created,
+          deny: cardsMessages.dontCreate,
+          denied: cardsMessages.notCreated,
+          running: cardsMessages.creating,
+        }}
+      >
+        {view.created_room_id ? (
+          <OpenCreatedRoomLink
+            roomId={view.created_room_id}
+            tenantId={props.tenantId}
+          />
+        ) : null}
+      </ApprovalFooter>
+    </CardBox>
+  );
+}
 
 /**
  * The Room an Agent asked to create, as TeamHub froze it: its members and
@@ -24,19 +76,18 @@ export function RoomCreationDecisionView({
   view: RoomCreationView;
 }) {
   const t = useT();
-  const memberIds = Array.isArray(view.member_ids) ? view.member_ids : [];
   return (
-    <div className="space-y-1.5 text-xs text-app-muted">
+    <div className="space-y-1.5 text-sm text-app-body">
       <p className="[overflow-wrap:anywhere]">
         <RichMessage
           message={cardsMessages.membersLine}
           tags={{
             label: (text) => (
-              <span className="font-medium text-app-body">{text}</span>
+              <span className="mr-2 text-app-muted">{text}</span>
             ),
           }}
           values={{
-            names: memberIds
+            names: (Array.isArray(view.member_ids) ? view.member_ids : [])
               .map((actorId) => actorDisplayNames[actorId] ?? actorId)
               .join(t(cardsMessages.listSeparator)),
           }}
@@ -61,7 +112,7 @@ export function OpenCreatedRoomLink({
   const t = useT();
   return (
     <Link
-      className="typed-card-link"
+      className="card-link card-secondary max-w-[50%]"
       to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(
         roomId,
       )}/chat`}
