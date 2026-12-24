@@ -227,7 +227,25 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
           expect(screen.getByText(hint)).toBeVisible();
           expect(button).toHaveAccessibleDescription(hint);
         }
+        const before = onManageAction.mock.calls.length;
         fireEvent.click(button);
+        if (model.modality !== "retrieval") {
+          expect(onManageAction).toHaveBeenCalledTimes(before);
+          const dialog = screen.getByRole("dialog", {
+            name: (title) => title.includes(model.name),
+          });
+          expect(dialog).toHaveTextContent("2 GB");
+          fireEvent.click(
+            within(dialog).getByRole("button", {
+              name:
+                language === "en"
+                  ? "Continue download"
+                  : actionZh.multimodalActions.continueDownload,
+            }),
+          );
+        }
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(onManageAction).toHaveBeenCalledTimes(before + 1);
         expect(onManageAction).toHaveBeenLastCalledWith({
           action: "download",
           target_type: "model",
@@ -449,6 +467,51 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(onManageAction).not.toHaveBeenCalled();
   });
 
+  it("only pairs downloads and disk hints with matching nonblank IDs across computer switches", () => {
+    const view = mac24GbView();
+    const liveStatus = downloadCatalog();
+    const onManageAction = vi.fn();
+    const section = (selected?: string, reported?: string, free = gb(2)) => {
+      const computer = {
+        ...view.computer,
+        computer_id: selected!,
+        host: { ...view.computer.host!, disk_free_bytes: free },
+      };
+      return (
+        <MultimodalBudgetSection
+          view={{ ...view, computer }}
+          liveStatus={{ ...liveStatus, computer_id: reported! }}
+          onManageAction={onManageAction}
+        />
+      );
+    };
+    const { rerender } = render(section("first", "first"));
+    const download = () =>
+      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" });
+    expect(download()).toHaveAccessibleDescription(/2 GB/);
+    for (const [selected, reported] of [
+      ["second", "first"],
+      [undefined, "second"],
+      ["second", undefined],
+      [undefined, undefined],
+      ["", ""],
+      [" ", " "],
+    ] as const) {
+      rerender(section(selected, reported));
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(screen.queryByText(/512 MiB reserve/)).toBeNull();
+    }
+    rerender(section("second", "second", gb(8)));
+    expect(download()).not.toHaveAccessibleDescription();
+    fireEvent.click(download());
+    expect(onManageAction).toHaveBeenCalledTimes(1);
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "download",
+      target_type: "model",
+      target_id: "flux2-klein-4b",
+    });
+  });
+
   it("does not credit stale progress as reusable cache or override download permissions", () => {
     const liveStatus = downloadCatalog();
     const view = mac24GbView();
@@ -490,7 +553,14 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       }),
     );
     expect(retry).toHaveAccessibleDescription(/last download.*Previous check/);
-    expect(screen.queryByText(/512 MiB/)).toBeNull();
+    expect(retry).toHaveAccessibleDescription(/4\.8 GB.*2 GB/);
+    fireEvent.click(retry);
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Cancel",
+      }),
+    );
+    expect(onManageAction).not.toHaveBeenCalled();
     for (const size of [0, -1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER]) {
       rerender(section({ estimated_disk_bytes: size }));
       expect(
@@ -518,6 +588,78 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     );
     expect(screen.queryByText(/512 MiB/)).toBeNull();
     expect(onManageAction).not.toHaveBeenCalled();
+  });
+
+  it("discards pending approvals when the target, host, permission, or risk changes", () => {
+    const view = mac24GbView();
+    view.computer.host!.disk_free_bytes = gb(2);
+    const liveStatus = downloadCatalog();
+    const onManageAction = vi.fn();
+    const props = { view, liveStatus, onManageAction };
+    const { rerender } = render(<MultimodalBudgetSection {...props} />);
+    const model = liveStatus.models![2]!;
+    for (const change of [
+      { offline: true },
+      { readOnly: true },
+      { pendingTargetKey: `model:${model.id}` },
+      {
+        liveStatus: {
+          ...liveStatus,
+          models: [{ ...model, can_download: false }],
+        },
+      },
+      {
+        liveStatus: {
+          ...liveStatus,
+          models: [{ ...model, repo_id: "another-repo" }],
+        },
+      },
+      { view: mac24GbView() },
+      {
+        view: {
+          ...view,
+          computer: { ...view.computer, computer_id: "second" },
+        },
+        liveStatus: { ...liveStatus, computer_id: "second" },
+      },
+    ]) {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+      );
+      expect(screen.getByRole("dialog")).toHaveTextContent(/different drive/);
+      rerender(<MultimodalBudgetSection {...props} {...change} />);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      rerender(<MultimodalBudgetSection {...props} />);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    expect(onManageAction).not.toHaveBeenCalled();
+  });
+
+  it("only considers rendered rows for duplicate labels and the unknown capacity note", () => {
+    const view = mac24GbView();
+    view.computer.host = undefined;
+    const liveStatus = downloadCatalog();
+    const engines = liveStatus.engines!.filter(
+      (engine) => engine.id === "omlx",
+    );
+    const model = liveStatus.models![0]!;
+    const hidden = { ...liveStatus.models![2]!, name: model.name };
+    const section = (models: LocalMultimodalModelView[]) => (
+      <MultimodalBudgetSection
+        view={view}
+        liveStatus={{ ...liveStatus, engines, models }}
+        onManageAction={vi.fn()}
+      />
+    );
+    const { rerender } = render(section([model, hidden]));
+    expect(
+      screen.getByRole("button", { name: `Download ${model.name}` }),
+    ).toBeEnabled();
+    expect(screen.getByText(/Free disk space is unknown/)).toBeVisible();
+    for (const state of ["downloading", "removing"] as const) {
+      rerender(section([{ ...model, state }, hidden]));
+      expect(screen.queryByText(/Free disk space is unknown/)).toBeNull();
+    }
   });
 
   it("returns null on discrete-GPU computers without a unified pool or oMLX/MLX runtime", () => {

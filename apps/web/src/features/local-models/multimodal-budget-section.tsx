@@ -1,6 +1,7 @@
-import { type ComponentProps, useId, useMemo } from "react";
+import { type ComponentProps, useId, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -220,12 +221,16 @@ function controlLabels(
   t: Translate,
 ) {
   const presets = [...budget.imagePresets, budget.videoPreset];
+  const { omlx, mflux, "mlx-video": video } = budget.enginesById;
   const rows = [
-    budget.enginesById.omlx,
-    budget.enginesById.mflux,
-    budget.enginesById["mlx-video"],
-    ...budget.retrievalModels,
-    ...presets.map((preset) => budget.modelsById[preset.id]),
+    ...(omlx ? [omlx, ...budget.retrievalModels] : []),
+    ...(mflux
+      ? [
+          mflux,
+          ...budget.imagePresets.map((preset) => budget.modelsById[preset.id]),
+        ]
+      : []),
+    ...(video ? [video, budget.modelsById[budget.videoPreset.id]] : []),
   ];
   const groups = new Map<string, Control[]>();
   const labels = new Map<Control, ControlLabel>();
@@ -496,8 +501,18 @@ function downloadSpaceHint(
   });
 }
 
+function offersDownload(model: LocalMultimodalModelView) {
+  return (
+    model.can_download &&
+    !model.installed &&
+    model.state !== "downloading" &&
+    model.state !== "removing"
+  );
+}
+
 function ModelControlRow({
   canMutate,
+  computerId,
   diskFreeBytes,
   isSimpleMode = false,
   label: { name, target },
@@ -509,6 +524,7 @@ function ModelControlRow({
   t,
 }: {
   canMutate: boolean;
+  computerId: string;
   diskFreeBytes?: number;
   isSimpleMode?: boolean;
   label: ControlLabel;
@@ -524,14 +540,41 @@ function ModelControlRow({
   const downloading = model.state === "downloading";
   const removing = model.state === "removing";
   const busy = pending || downloading || removing;
-  const showDownload = !model.installed && !downloading && model.can_download;
+  const showDownload = offersDownload(model);
   const previousShortfall =
     model.state === "failed" && model.error?.code === "DISK_INSUFFICIENT";
   const hintId = useId();
+  const errorId = useId();
   const hint =
-    canMutate && showDownload && !removing && !previousShortfall
+    canMutate && showDownload
       ? downloadSpaceHint(model.estimated_disk_bytes, diskFreeBytes, t)
       : null;
+  const [confirmation, setConfirmation] = useState<{
+    key: string;
+    opener: HTMLButtonElement;
+  } | null>(null);
+  // Drop an open prompt as soon as the action or its target changes. A
+  // later refresh must not resurrect a stale approval on another computer.
+  const confirmationKey =
+    hint && !busy
+      ? JSON.stringify([
+          computerId,
+          model.engine,
+          model.id,
+          model.repo_id,
+          model.state,
+          target,
+        ])
+      : null;
+  if (confirmation && confirmation.key !== confirmationKey) {
+    setConfirmation(null);
+  }
+  const download = () =>
+    onManageAction?.({
+      action: "download",
+      target_id: model.id,
+      target_type: "model",
+    });
 
   const doneBytes = model.job?.done_bytes ?? 0;
   const totalBytes = model.job?.total_bytes ?? model.estimated_disk_bytes;
@@ -660,17 +703,23 @@ function ModelControlRow({
               <TargetButton
                 target={target}
                 aria-describedby={
-                  hint || previousShortfall ? hintId : undefined
+                  [hint && hintId, previousShortfall && errorId]
+                    .filter(Boolean)
+                    .join(" ") || undefined
                 }
+                aria-haspopup={hint ? "dialog" : undefined}
                 disabled={busy}
                 loading={pending}
-                onClick={() =>
-                  onManageAction({
-                    action: "download",
-                    target_id: model.id,
-                    target_type: "model",
-                  })
-                }
+                onClick={(event) => {
+                  if (confirmationKey) {
+                    setConfirmation({
+                      key: confirmationKey,
+                      opener: event.currentTarget,
+                    });
+                  } else {
+                    download();
+                  }
+                }}
                 size="compact"
                 tone="secondary"
               >
@@ -743,7 +792,7 @@ function ModelControlRow({
       {model.state === "failed" &&
       (previousShortfall || isSimpleMode || Boolean(model.error?.message)) ? (
         <p
-          id={previousShortfall ? hintId : undefined}
+          id={previousShortfall ? errorId : undefined}
           className="mt-1 text-[11px] text-(--app-status-danger-text)"
         >
           {previousShortfall
@@ -755,6 +804,20 @@ function ModelControlRow({
             ? ` ${model.error.message}`
             : null}
         </p>
+      ) : null}
+      {confirmation && hint && confirmation.key === confirmationKey ? (
+        <ConfirmDialog
+          title={t(actions.confirmTitle, { target })}
+          description={t(actions.confirmDetails, { estimate: hint })}
+          confirmLabel={t(actions.continueDownload)}
+          confirmTone="primary"
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => {
+            setConfirmation(null);
+            download();
+          }}
+          returnFocusTo={() => confirmation.opener}
+        />
       ) : null}
     </li>
   );
@@ -786,14 +849,25 @@ export function MultimodalBudgetSection({
 }) {
   const t = useT();
   const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
-  const currentStatus =
-    view.computer?.computer_id === liveStatus?.computer_id
-      ? liveStatus
-      : undefined;
-  const budget = useMemo(
-    () => computeUnifiedMultimodalBudget(view, currentStatus),
-    [currentStatus, view],
+  const computerId = view.computer?.computer_id;
+  const sameComputer = Boolean(
+    computerId?.trim() && computerId === liveStatus?.computer_id,
   );
+  const budget = useMemo(() => {
+    if (sameComputer) return computeUnifiedMultimodalBudget(view, liveStatus);
+    // The parent keys the runtime query by the selected computer even when
+    // older library snapshots omit its ID. Preserve only read-only telemetry.
+    if (computerId === undefined && liveStatus?.computer_id?.trim()) {
+      const { computer_id, online, available, arbiter } = liveStatus;
+      return computeUnifiedMultimodalBudget(view, {
+        computer_id,
+        online,
+        available,
+        arbiter,
+      });
+    }
+    return computeUnifiedMultimodalBudget(view);
+  }, [computerId, liveStatus, sameComputer, view]);
 
   if (!budget) return null;
 
@@ -903,6 +977,7 @@ export function MultimodalBudgetSection({
   const headroomText = formatGigabytes(budget.headroomBytes, t);
 
   const canMutate = Boolean(
+    sameComputer &&
     budget.managementAvailable &&
     view.available &&
     view.viewer_is_owner &&
@@ -911,7 +986,9 @@ export function MultimodalBudgetSection({
     !readOnly &&
     onManageAction,
   );
-  const reportedFree = view.computer?.host?.disk_free_bytes;
+  const reportedFree = sameComputer
+    ? view.computer.host?.disk_free_bytes
+    : undefined;
   const diskFreeBytes =
     reportedFree !== undefined &&
     Number.isSafeInteger(reportedFree) &&
@@ -1024,7 +1101,7 @@ export function MultimodalBudgetSection({
       {canMutate &&
       diskFreeBytes === undefined &&
       Array.from(labels.keys()).some(
-        (row) => "engine" in row && row.can_download && !row.installed,
+        (row) => "engine" in row && offersDownload(row),
       ) ? (
         <p className="mt-1 text-xs text-muted-foreground">
           {t(actions.freeUnknown)}
@@ -1220,6 +1297,7 @@ export function MultimodalBudgetSection({
                   {budget.retrievalModels.map((model) => (
                     <ModelControlRow
                       canMutate={canMutate}
+                      computerId={computerId}
                       diskFreeBytes={diskFreeBytes}
                       isSimpleMode={isSimpleMode}
                       key={model.id}
@@ -1324,6 +1402,7 @@ export function MultimodalBudgetSection({
                     return (
                       <ModelControlRow
                         canMutate={canMutate}
+                        computerId={computerId}
                         diskFreeBytes={diskFreeBytes}
                         isSimpleMode={isSimpleMode}
                         key={preset.id}
@@ -1433,6 +1512,7 @@ export function MultimodalBudgetSection({
                 <ul className="mt-2 space-y-1.5">
                   <ModelControlRow
                     canMutate={canMutate}
+                    computerId={computerId}
                     diskFreeBytes={diskFreeBytes}
                     isSimpleMode={isSimpleMode}
                     label={labels.get(videoModel)!}
