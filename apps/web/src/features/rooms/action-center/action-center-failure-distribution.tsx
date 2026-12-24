@@ -245,7 +245,8 @@ function failureDistribution(items: readonly FailureCount[]) {
   let total = 0;
   for (const item of items) {
     if (typeof item?.code !== "string") return null;
-    const code = item.code.trim().toLowerCase();
+    // Telemetry groups by the trimmed code. Only label lookup ignores case.
+    const code = item.code.trim();
     if (
       !code ||
       codes.has(code) ||

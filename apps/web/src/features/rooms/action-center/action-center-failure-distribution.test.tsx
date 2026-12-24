@@ -180,6 +180,68 @@ describe("ActionCenterFailureDistribution", () => {
     },
   );
 
+  it.each(["weekly", "local"])(
+    "preserves distinct case-sensitive %s codes with the same display label",
+    async (source) => {
+      const rows = [
+        { code: "Custom_A", count: 2 },
+        { code: "custom_a", count: 1 },
+      ];
+      if (source === "weekly") {
+        await renderWeeklyDistribution(rows, 3);
+      } else {
+        // Simulate a newer runtime sending codes outside today's local enum.
+        const failures = rows.flatMap(({ code, count }) =>
+          Array.from({ length: count }, (_, i) => ({
+            agent_actor_id: "agent-1",
+            agent_display_name: "Builder",
+            attempt_count: 1,
+            event_ordinal: 1,
+            failed_at: "2026-12-22T08:00:00Z",
+            failure: { code: code as RuntimeExecutionFailure["code"] },
+            room_id: `room-${code}-${i}`,
+            run_id: `run-${code}-${i}`,
+          })),
+        );
+        render(
+          <MemoryRouter>
+            <LiveCenterPanel
+              failedRoomIds={failures.map((run) => run.room_id)}
+              failedRoomsByRoomId={
+                new Map(failures.map((run) => [run.room_id, run]))
+              }
+              rooms={failures.map((run) => makeRoom(run.room_id))}
+              runningRoomIds={[]}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>,
+        );
+      }
+      for (const tab of ["all", "needs-you"]) {
+        fireEvent.click(screen.getByTestId(`live-center-tab-${tab}`));
+        const strip = screen.getByTestId("action-center-failure-distribution");
+        expect(strip).toHaveTextContent("3 failures");
+        expect(within(strip).getByRole("img")).toHaveAccessibleName(
+          "7-day failed runs grouped by error code: Custom A 2, Custom A 1",
+        );
+        const segments = strip.querySelectorAll("[data-segment-id]");
+        expect(segments).toHaveLength(rows.length);
+        rows.forEach(({ code, count }, index) => {
+          const badge = within(strip).getByTestId(
+            `action-center-failure-code-${code}`,
+          );
+          expect(badge).toHaveAttribute("title", code);
+          expect(badge).toHaveTextContent(`Custom A${count}`);
+          expect(segments[index]).toHaveAttribute("data-segment-id", code);
+          expect(segments[index]).toHaveAttribute(
+            "title",
+            `Custom A: ${count} (${code})`,
+          );
+        });
+      }
+    },
+  );
+
   it.each([undefined, null, 0, -1, 34, 36, 35.5, "35", Number.NaN, Infinity])(
     "does not quantify an unverified remainder with failed_runs=%s",
     async (failed) => {
@@ -210,7 +272,7 @@ describe("ActionCenterFailureDistribution", () => {
       { code: " ", count: 2 },
       { code: "timeout" },
       { code: "rate_limited", count: 2 },
-      { code: " RATE_LIMITED ", count: 2 },
+      { code: " rate_limited ", count: 2 },
       ...[0, -2, 1.5, "2", Number.NaN, Infinity, Number.MAX_SAFE_INTEGER].map(
         (count) => ({ code: "timeout", count }),
       ),
