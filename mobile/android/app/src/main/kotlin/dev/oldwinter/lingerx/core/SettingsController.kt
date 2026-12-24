@@ -190,7 +190,7 @@ class SettingsController(
     fun reportBiometricLocked(locked: Boolean) {
         if (locked) {
             onBiometricLocked()
-            updateState { st -> st.copy(core = st.core.copy(biometricLocked = true)) }
+            updateState { it.withBiometricWorkspaceLock() }
         }
         val generation = hostGeneration()
         scope.launch(ioDispatcher) {
@@ -242,7 +242,7 @@ class SettingsController(
         val st = currentState()
         val host = st.core.activeHost ?: return
         if (!nativeActive || st.core.demoMode || !st.core.isConnected || host.mode != "companion") return
-        scope.launch(Dispatchers.IO) {
+        scope.captureWorkspaceOnLaunch().launch(Dispatchers.IO) {
             if (dispatch("companion.devices", null).ok) refresh(listOf("settings"))
         }
     }
@@ -327,7 +327,8 @@ class SettingsController(
         }
         if (_ui.value.busy != null) return
         _ui.update { it.copy(busy = busy) }
-        scope.launch(ioDispatcher) {
+        val jobs = if (workspaceAction(type)) scope.captureWorkspaceOnLaunch() else scope
+        jobs.launch(ioDispatcher) {
             try {
                 fun execute() {
                     val resp = operation?.invoke() ?: dispatch(type, payload)

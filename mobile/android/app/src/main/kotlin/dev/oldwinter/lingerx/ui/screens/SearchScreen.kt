@@ -32,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,12 +95,12 @@ fun SearchScreen(
     val haptics = TownTheme.haptics
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
-    var query by rememberSaveable { mutableStateOf(initialQuery) }
+    var query by remember { mutableStateOf(initialQuery) }
     var state by remember { mutableStateOf(GlobalSearchState()) }
     var retryTick by remember { mutableIntStateOf(0) }
     var immediateTick by remember { mutableIntStateOf(0) }
     var selectedGroup by remember { mutableStateOf<SearchGroup?>(null) }
-    var recentQueries by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var recentQueries by remember { mutableStateOf(emptyList<String>()) }
 
     LaunchedEffect(nativeCoreActive) {
         if (nativeCoreActive) {

@@ -107,7 +107,8 @@ internal fun CoreScopeDto.modeAccount(): String? {
 }
 
 internal fun CoreScopeDto.draftTarget(owner: String) =
-    localKey(owner, activeHost?.id.orEmpty(), tenantId?.ifBlank { null } ?: activeHost?.tenantId.orEmpty())
+    if (usesWorkspaceContract && !demoMode) localKey("workspace", workspaceScope.orEmpty(), owner)
+    else localKey(owner, activeHost?.id.orEmpty(), tenantId?.ifBlank { null } ?: activeHost?.tenantId.orEmpty())
 
 internal fun legacyOwners(hosts: List<HostProfileDto>): Set<String> =
     hosts.map { host ->

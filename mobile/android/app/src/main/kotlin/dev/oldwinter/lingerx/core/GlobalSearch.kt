@@ -117,16 +117,24 @@ object GlobalSearch {
     }
 
     /** Runs `search.query`; returns either the decoded results or the core's error message. */
-    suspend fun query(query: String): Result<SearchResultsDto> = withContext(Dispatchers.IO) {
-        val resp = CoreBridge.dispatch("search.query", buildJsonObject {
-            put("query", query)
-            put("limit", RESULT_LIMIT)
-        })
-        val data = resp.data
-        if (!resp.ok || data == null) {
-            Result.failure(IllegalStateException(resp.message ?: resp.code ?: "search failed"))
-        } else {
-            runCatching { CoreBridgeJson.decodeFromJsonElement(SearchResultsDto.serializer(), data) }
+    suspend fun query(query: String): Result<SearchResultsDto> {
+        val visit = CoreBridge.capture("search.query") ?: return stale()
+        val result = withContext(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch(visit, "search.query", buildJsonObject {
+                put("query", query)
+                put("limit", RESULT_LIMIT)
+            })
+            runCatching {
+                val data = resp.data
+                check(resp.ok && data != null) { resp.message ?: resp.code ?: "search failed" }
+                val hits = CoreBridgeJson.decodeFromJsonElement(SearchResultsDto.serializer(), data)
+                check(visit.owner.workspaceVerified != false ||
+                    !hits.liveSearched && hits.results.all { it.isOfflineCache })
+                hits
+            }
         }
+        return if (CoreBridge.current(visit, "search.query")) result else stale()
     }
+
+    private fun stale() = Result.failure<SearchResultsDto>(IllegalStateException("STALE_SCOPE"))
 }

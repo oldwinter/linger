@@ -104,14 +104,20 @@ internal fun MessageDto.sourceBotId(tenantId: String): String? {
     return author.id.takeIf { it.isNotBlank() && author.kind == "agent" && author.tenantId == tenantId }
 }
 
-// The Go store opens the saved host cache before Me returns. Only the complete
-// persisted profile can identify that cache. A partial or conflicting Me never can.
+// A scoped core authenticates the cache independently of the saved profile.
+// Only the legacy bridge uses transport state as part of its fallback.
 internal fun CoreScopeDto.hasWorkspaceOwner(): Boolean {
     val host = activeHost ?: return false
     if (host.id.isBlank() || relayPendingCode.isNotBlank()) return false
     val tenant = tenantId ?: host.tenantId
     if (tenant.isNullOrBlank() || !host.tenantId.isNullOrBlank() && host.tenantId != tenant) return false
     if (demoMode) return currentActorId().isNotBlank()
+    if (usesWorkspaceContract) {
+        if (workspaceScope.isNullOrBlank() || workspaceGeneration == null || workspaceGeneration == 0uL ||
+            biometricLocked || phase == "expired" || workspaceVerified == null) return false
+        if (!workspaceVerified) return identity == null && host.identified() && host.tenantId == tenant
+        if (identity == null) return false
+    }
     if (identity == null) {
         return host.tenantId == tenant && !host.accountId.isNullOrBlank() &&
             (offlineViewingCache || phase == "connecting" || phase == "reconnecting" ||
@@ -270,7 +276,7 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
     val newKey = WorkIdentityScopeKey.from(nativeCoreActive, incoming)
     // Transport may recover before Me. Keep displaying the previously verified
     // local history even if this core snapshot omitted the optional SSE field.
-    val cached = core.identity == null && core.hasWorkspaceOwner() && oldKey == newKey &&
+    val cached = !incoming.usesWorkspaceContract && core.identity == null && core.hasWorkspaceOwner() && oldKey == newKey &&
         incoming.phase == "connected" && incoming.identity == null && !incoming.demoMode
     val next = copy(core = if (cached) incoming.copy(offlineViewingCache = true) else incoming,
         roomAccess = roomAccess?.takeIf { it.owner == newKey && incoming.hasWorkspaceOwner() })

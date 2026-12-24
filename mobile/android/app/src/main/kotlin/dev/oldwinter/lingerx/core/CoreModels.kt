@@ -88,7 +88,15 @@ data class ActionRequestDto(
     val id: String? = null,
     val type: String,
     val payload: JsonElement? = null,
-)
+    @SerialName("workspace_scope") val workspaceScope: String? = null,
+    @SerialName("workspace_generation") val workspaceGeneration: ULong? = null,
+) {
+    init { requireWorkspacePair(workspaceScope, workspaceGeneration) }
+}
+
+private fun requireWorkspacePair(scope: String?, generation: ULong?) {
+    require(scope == null && generation == null || !scope.isNullOrBlank() && generation != null && generation > 0uL)
+}
 
 @Serializable
 data class ActionResponseDto(
@@ -108,7 +116,11 @@ data class SnapshotRequestDto(
     @SerialName("room_id") val roomId: String? = null,
     @SerialName("run_id") val runId: String? = null,
     @SerialName("since_rev") val sinceRev: Long = 0L,
-)
+    @SerialName("workspace_scope") val workspaceScope: String? = null,
+    @SerialName("workspace_generation") val workspaceGeneration: ULong? = null,
+) {
+    init { requireWorkspacePair(workspaceScope, workspaceGeneration) }
+}
 
 @Serializable
 data class SnapshotResponseDto(
@@ -389,6 +401,9 @@ data class CoreScopeDto(
     @SerialName("pending_pair_uri") val pendingPairUri: String = "",
     @SerialName("pending_deep_link") val pendingDeepLink: String = "",
     @SerialName("composer_return_sends") val composerReturnSends: Boolean = false,
+    @SerialName("workspace_verified") val workspaceVerified: Boolean? = null,
+    @SerialName("workspace_scope") val workspaceScope: String? = null,
+    @SerialName("workspace_generation") val workspaceGeneration: ULong? = null,
 ) {
     val isConnected: Boolean
         get() = phase == "connected" || demoMode

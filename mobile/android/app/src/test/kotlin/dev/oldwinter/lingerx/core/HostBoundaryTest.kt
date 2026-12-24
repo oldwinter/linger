@@ -536,17 +536,28 @@ class HostBoundaryTest {
             assertFalse(cold.accepts(core(changed)))
             val originalPins = mutableMapOf<String, String>()
             fun knownStore() = HostCacheOwners(originalPins::get) { k, v -> originalPins[k] = v; true }
+            // The first reader has a matching profile but no proof. Neither
+            // a restart nor a live Me can turn the file name into a binding.
             knownStore().rememberSaved(listOf(a), cache)
-            val original = originalPins.toMap()
+            assertFalse(knownStore().permits(a))
+            assertFalse(knownStore().accepts(core(a)))
+            assertEquals(content, store.readText())
+
+            // A separate installation pinned its original owner before the
+            // store was populated. Only that pin can reopen the existing rows.
+            val pinned = mutableMapOf<String, String>()
+            fun verifiedStore() = HostCacheOwners(pinned::get) { k, v -> pinned[k] = v; true }
+            assertTrue(verifiedStore().accepts(core(a)))
+            val original = pinned.toMap()
             for (profile in listOf(changed, a.copy(tenantId = "other"), a.copy(accountId = null), a)) {
-                val reopened = knownStore()
+                val reopened = verifiedStore()
                 reopened.rememberSaved(listOf(profile), cache)
                 assertEquals(profile == a, reopened.permits(profile))
                 assertEquals(content, store.readText())
-                assertEquals(original, originalPins)
+                assertEquals(original, pinned)
             }
-            assertTrue(knownStore().accepts(core(a)))
-            assertFalse(knownStore().accepts(core(changed)))
+            assertTrue(verifiedStore().accepts(core(a)))
+            assertFalse(verifiedStore().accepts(core(changed)))
         } finally {
             cache.deleteRecursively()
         }

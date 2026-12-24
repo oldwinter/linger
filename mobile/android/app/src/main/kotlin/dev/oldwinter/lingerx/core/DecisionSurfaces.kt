@@ -108,9 +108,10 @@ data class MailCanvasUiState(
 )
 
 class MailCanvasController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val gateway: RunCoreGateway,
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(MailCanvasUiState())
     val state: StateFlow<MailCanvasUiState> = _state.asStateFlow()
 
@@ -420,9 +421,10 @@ data class JuryRunnerUiState(
 )
 
 class JuryRunnerController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val gateway: RunCoreGateway,
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(JuryRunnerUiState())
     val state: StateFlow<JuryRunnerUiState> = _state.asStateFlow()
 

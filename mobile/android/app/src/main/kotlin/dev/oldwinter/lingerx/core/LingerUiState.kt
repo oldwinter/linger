@@ -168,10 +168,31 @@ internal fun LingerUiState.canReleaseVoice(previous: LingerUiState): Boolean {
     val ended = previous.activeVoiceSession ?: return false
     if (!nativeCoreActive || restricted || core.demoMode || ended.demo || ended.sessionId.isNullOrBlank() ||
         activeVoiceSession?.sessionId == ended.sessionId) return false
-    if (identityKey() == previous.identityKey()) return true
+    val currentKey = identityKey()
+    val previousKey = previous.identityKey()
+    if (currentKey == previousKey) return true
+    if (previous.core.usesWorkspaceContract && previousKey.hasWorkspaceStamp()) {
+        val sameHost = previousKey.hostId != null && currentKey.hostId == previousKey.hostId
+        if (sameHost &&
+            currentKey.workspaceScope == previousKey.workspaceScope &&
+            currentKey.workspaceGeneration == previousKey.workspaceGeneration &&
+            currentKey.tenantId == previousKey.tenantId &&
+            currentKey.accountId == previousKey.accountId &&
+            (currentKey.actorId == null || currentKey.actorId == previousKey.actorId) &&
+            (cachedActorId == null || cachedActorId == previousKey.actorId)) {
+            return true
+        }
+        if (sameHost && core.biometricLocked &&
+            currentKey.workspaceScope == null && currentKey.workspaceGeneration == null &&
+            (currentKey.tenantId == null || currentKey.tenantId == previousKey.tenantId) &&
+            (currentKey.accountId == null || currentKey.accountId == previousKey.accountId) &&
+            currentKey.actorId == null) {
+            return true
+        }
+    }
     // VoiceClient drains the lease under the same client mutex. Only a
     // temporary loss of Me with the original actor retained can use it.
-    return core.identity == null && cachedActorId != null && cachedActorId == previous.identityKey().actorId &&
+    return core.identity == null && cachedActorId != null && cachedActorId == previousKey.actorId &&
         previous.sharesHistoryWith(this)
 }
 

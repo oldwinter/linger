@@ -29,6 +29,24 @@ object CoreBridge {
 
     @Volatile private var currentState: (() -> LingerUiState)? = null
 
+    @Volatile private var runtime = 0L
+
+    internal fun visit(): WorkspaceVisit? =
+        currentState?.invoke()?.let { WorkspaceVisit(it.identityKey(), runtime) }
+
+    internal fun capture(type: String): WorkspaceVisit? =
+        (queuedVisit.get() ?: visit())?.takeIf { current(it, type) }
+
+    internal fun current(visit: WorkspaceVisit, type: String): Boolean {
+        val state = currentState?.invoke() ?: return false
+        return runtime == visit.runtime && state.identityKey() == visit.owner && state.canAccessContent(type)
+    }
+
+    private fun canTeardown(visit: WorkspaceVisit): Boolean {
+        val state = currentState?.invoke() ?: return false
+        return state.canTeardownVisit(visit, runtime)
+    }
+
     fun start(config: StartConfigDto, hostBridge: HostBridge, state: () -> LingerUiState): Result<Unit> {
         if (!isNativeAvailable) {
             return Result.failure(IllegalStateException("Native liblingercore is not bundled"))
@@ -40,6 +58,7 @@ object CoreBridge {
             val parsed = runCatching { CoreBridgeJson.decodeFromString<ActionResponseDto>(raw) }.getOrNull()
             return Result.failure(IllegalStateException(parsed?.message ?: raw))
         }
+        runtime++
         currentState = state
         started = true
         return Result.success(Unit)
@@ -57,7 +76,48 @@ object CoreBridge {
                 message = "Native corebridge is not active",
             )
         }
-        val req = ActionRequestDto(id = id, type = type, payload = payload)
+        if (!workspaceAction(type)) return send(ActionRequestDto(id = id, type = type, payload = payload))
+        if (isNativeTeardownAction(type)) {
+            return dispatchTeardown(
+                visit = queuedVisit.get() ?: visit(),
+                type = type,
+                payload = payload,
+                id = id,
+                canTeardown = ::canTeardown,
+                send = ::send,
+            )
+        }
+        val visit = capture(type) ?: return staleAction(id)
+        return dispatchContent(visit, type, payload, id, ::current, ::send)
+    }
+
+    internal fun dispatch(visit: WorkspaceVisit, type: String, payload: JsonElement?): ActionResponseDto =
+        if (isNativeTeardownAction(type)) {
+            dispatchTeardown(visit, type, payload, null, ::canTeardown, ::send)
+        } else {
+            dispatchContent(visit, type, payload, null, ::current, ::send)
+        }
+
+    internal fun dispatchTeardown(
+        owner: WorkIdentityScopeKey,
+        type: String,
+        payload: JsonElement? = null,
+    ): ActionResponseDto {
+        if (currentState?.invoke()?.allowsNativeAction(type) == false) {
+            return staleAction(null)
+        }
+        if (!isNativeAvailable || !started) {
+            return ActionResponseDto(
+                ok = false,
+                code = "NATIVE_UNAVAILABLE",
+                message = "Native corebridge is not active",
+            )
+        }
+        return dispatchTeardown(WorkspaceVisit(owner, runtime), type, payload, null, ::canTeardown, ::send)
+    }
+
+    private fun send(req: ActionRequestDto): ActionResponseDto {
+        val id = req.id
         val bytes = CoreBridgeJson.encodeToString(req).toByteArray(StandardCharsets.UTF_8)
         val rawResp = nativeDispatch(bytes)
         if (rawResp == null || rawResp.isEmpty()) {
@@ -87,12 +147,19 @@ object CoreBridge {
                 message = "Native corebridge is not active",
             )
         }
-        val req = SnapshotRequestDto(
-            scopes = scopes,
-            roomId = roomId,
-            runId = runId,
-            sinceRev = sinceRev,
-        )
+        val content = roomId != null || runId != null || scopes.hasWorkspaceContent()
+        // Discovery of the first owner and transitions never needs content.
+        if (!content) return readSnapshot(SnapshotRequestDto(scopes = scopes, sinceRev = sinceRev))
+        val origin = queuedVisit.get() ?: visit() ?: return staleSnapshot()
+        // The bundled demo is populated before nativeCoreActive is published.
+        val initialDemo = origin.owner.demoMode && !origin.owner.nativeCoreActive && origin == visit()
+        if (!initialDemo && !current(origin, "snapshot")) return staleSnapshot()
+        val request = origin.snapshot(scopes, roomId, runId, sinceRev)
+        if (initialDemo) return readSnapshot(request)
+        return dispatchSnapshotContent(origin, request, ::current, ::readSnapshot)
+    }
+
+    private fun readSnapshot(req: SnapshotRequestDto): SnapshotResponseDto {
         val bytes = CoreBridgeJson.encodeToString(req).toByteArray(StandardCharsets.UTF_8)
         val rawResp = nativeSnapshot(bytes)
         if (rawResp == null || rawResp.isEmpty()) {

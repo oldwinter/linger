@@ -104,7 +104,7 @@ private class RoutineOperation(private val controller: WorkController) {
             controller.isSameActiveScope()
 
     fun launch(block: suspend () -> Unit) {
-        controller.routineScope.launch(controller.ioDispatcher) {
+        controller.routineScope.captureWorkspaceOnLaunch().launch(controller.ioDispatcher) {
             if (isCurrentScope()) block()
         }
     }

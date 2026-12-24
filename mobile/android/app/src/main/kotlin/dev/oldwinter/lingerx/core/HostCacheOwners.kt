@@ -2,7 +2,7 @@ package dev.oldwinter.lingerx.core
 
 import java.io.File
 
-// Go opens one SQLite file per sanitized host ID and updates the saved profile
+// Legacy cores open a SQLite file per sanitized host ID and update the saved profile
 // when Me returns. Pin the original owner separately so a reused ID cannot
 // relabel old messages, even after another app start. Persist opaque keys only.
 internal class HostCacheOwners(
@@ -73,8 +73,9 @@ internal class HostCacheOwners(
             if (fresh != null && (created == key || proof == fresh) && empty(existing.getValue(key))) {
                 return@filterTo !bind(receipt, fresh)
             }
-            val original = if (proof == null && previous == null) profile?.let(::owner) else null
-            !bind(key, original ?: "unverified")
+            // A matching filename and saved profile cannot prove who wrote
+            // existing rows. Retain the database and quarantine this slot.
+            !bind(key, "unverified")
         }
         if (previous != null && unowned.isEmpty()) finishPairing()
     }
@@ -111,5 +112,5 @@ internal class HostCacheOwners(
 internal fun LingerUiState.afterNativeDisconnect(): LingerUiState =
     withWorkspaceCore(CoreScopeDto(prefs = core.prefs, systemDark = core.systemDark,
         activeLocale = core.activeLocale, biometricLocked = core.biometricLocked, suspended = core.suspended,
-        online = false)).copy(workspaceBlocked = false, unverifiedStore = false, conflictingHost = null,
+        workspaceVerified = if (core.usesWorkspaceContract) false else null, online = false)).copy(workspaceBlocked = false, unverifiedStore = false, conflictingHost = null,
             verifyingHost = null, roomAccess = null, awaitingRelayApproval = false)

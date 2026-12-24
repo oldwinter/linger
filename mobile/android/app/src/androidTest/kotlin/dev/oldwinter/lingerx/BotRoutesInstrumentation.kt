@@ -21,7 +21,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 
 /**
@@ -118,7 +121,7 @@ class BotRoutesInstrumentation : Instrumentation() {
                 "warmTap", "savedDevices", "emptyLeft", "withdrawTap" -> checkReview()
                 "promoted", "lockChoice", "demoRead" -> checkReview()
                 "savedDeclined", "savedExpired", "savedCancel", "savedOriginal", "savedDemo", "revokedOpen",
-                "activeExpired" -> checkReview()
+                "activeExpired", "workspaceContract" -> checkReview()
                 "sse", "darkSse", "install", "offlineNew", "rejoin", "switch", "darkSwitch", "waiting", "relay" -> checkReview()
                 "blocked" -> checkBlockedCall()
                 "lockedVoice" -> checkLockedVoice()
@@ -390,6 +393,47 @@ class BotRoutesInstrumentation : Instrumentation() {
             check(vm.uiState.value.activeRoomDetail == null && vm.uiState.value.roomsScope.rooms.isEmpty())
         }
         when (scenario) {
+            "workspaceContract" -> {
+                // Use the same raw wire data on both APKs. The baseline does
+                // not know the new fields. All profiles and messages are fake.
+                fun wire(generation: Long, owned: Boolean): JsonObject {
+                    val data = CoreBridgeJson.encodeToJsonElement(offline.core).jsonObject.toMutableMap()
+                    data["workspace_verified"] = JsonPrimitive(false)
+                    data["workspace_generation"] = JsonPrimitive(generation)
+                    if (owned) data["workspace_scope"] = JsonPrimitive("synthetic-studio")
+                    return JsonObject(data)
+                }
+                val trusted = offline.copy(core = CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(wire(7, true)))
+                publish(trusted)
+                visible("The museum opens at ten.")
+                shot("trustedOffline")
+                val file = java.io.File(targetContext.cacheDir, "synthetic-workspace.png")
+                try {
+                    file.outputStream().use { out ->
+                        val bitmap = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
+                        check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                    }
+                    runBlocking { AttachmentImageLoader.loadLocalFile(file.path, 64).getOrThrow() }
+                    check(AttachmentImageLoader.cachedLocalFile(file.path, 64) != null)
+                    val renewed = trusted.copy(core = CoreBridgeJson.decodeFromJsonElement<CoreScopeDto>(wire(8, true)))
+                    publish(renewed)
+                    val reused = AttachmentImageLoader.cachedLocalFile(file.path, 64) != null
+                    val revoked = WorkspaceSnapshot(SnapshotResponseDto(ok = true, rev = 3, data = mapOf(
+                        "core" to wire(9, false),
+                        "rooms" to CoreBridgeJson.encodeToJsonElement(trusted.roomsScope),
+                    )), renewed.identityKey())
+                    val closed = checkNotNull(revoked.merge(renewed))
+                    publish(closed)
+                    shot("awaitingIdentity")
+                    if (Build.VERSION.SDK_INT >= 33) uiAutomation.clearCache()
+                    check(!reused && closed.activeRoomDetail == null && closed.roomsScope.rooms.isEmpty() &&
+                        node("The museum opens at ten.") == null) { "Previous workspace content is still accessible" }
+                    check(CoreBridge.dispatch("search.query").code == "STALE_SCOPE")
+                    check(AttachmentImageLoader.cachedLocalFile(file.path, 64) == null)
+                } finally {
+                    file.delete()
+                }
+            }
             "activeExpired" -> {
                 publish(online.copy(route = AppRoute.Main(), core = core.copy(phase = "expired"),
                     activeRoomDetail = null, settingsScope = SettingsScopeDto(activeHost = host, hosts = listOf(host))))

@@ -89,8 +89,9 @@ fun rememberRoomContextTelemetry(
                 put("room_id", detail.roomId)
             }
         }
+        val visit = CoreBridge.capture("rooms.contextTelemetry") ?: return@LaunchedEffect
         val fetched = withContext(Dispatchers.IO) {
-            val resp = CoreBridge.dispatch("rooms.contextTelemetry", payload)
+            val resp = CoreBridge.dispatch(visit, "rooms.contextTelemetry", payload)
             if (resp.ok && resp.data != null) {
                 runCatching {
                     CoreBridgeJson.decodeFromJsonElement<RoomContextTelemetryResponseDto>(resp.data)
@@ -99,7 +100,7 @@ fun rememberRoomContextTelemetry(
                 null
             }
         }
-        if (fetched != null) {
+        if (fetched != null && CoreBridge.current(visit, "rooms.contextTelemetry")) {
             items = if (fetched.supported) fetched.items else emptyList()
         }
     }

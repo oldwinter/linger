@@ -90,11 +90,12 @@ data class WorkspaceUiState(
  * (workspace list, directory tree, file reader, git changes/commits, and unified diff viewer).
  */
 class WorkspaceController(
-    private val scope: CoroutineScope,
+    scope: CoroutineScope,
     private val gateway: WorkspaceGateway,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
+    private val scope = scope.captureWorkspaceOnLaunch()
     private val _state = MutableStateFlow(WorkspaceUiState())
     val state: StateFlow<WorkspaceUiState> = _state.asStateFlow()
 

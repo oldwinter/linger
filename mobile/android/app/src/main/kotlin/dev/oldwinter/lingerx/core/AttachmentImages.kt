@@ -33,69 +33,70 @@ fun formatAttachmentSize(bytes: Long): String {
     return if (mb < 10) String.format(Locale.ROOT, "%.1f MB", mb) else "${mb.toLong()} MB"
 }
 
-/**
- * Loads message image attachments through the core's authenticated `media.fetch`
- * (which keeps its own on-disk cache) and keeps decoded bitmaps in a memory LRU.
- */
-object AttachmentImageLoader {
-    private val memory = object : LruCache<String, Bitmap>(memoryBudgetBytes()) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+internal data class BitmapKey(val visit: WorkspaceVisit, val source: String, val id: String, val maxSide: Int)
+
+// Never look up a path or URL outside the visit that produced it. A late
+// decode cannot satisfy another visit even if the URL and room ID are reused.
+internal class WorkspaceImages(private val action: String, budget: Int) {
+    private val memory = object : LruCache<BitmapKey, Bitmap>(budget) {
+        override fun sizeOf(key: BitmapKey, value: Bitmap): Int = value.byteCount
     }
 
-    private fun memoryBudgetBytes(): Int =
-        (Runtime.getRuntime().maxMemory() / 16).coerceIn(8L * 1024 * 1024, 48L * 1024 * 1024).toInt()
+    fun cached(source: String, id: String, maxSide: Int): ImageBitmap? {
+        val visit = CoreBridge.capture(action) ?: return null
+        return memory.get(BitmapKey(visit, source, id, maxSide))?.takeIf { CoreBridge.current(visit, action) }
+            ?.asImageBitmap()
+    }
 
-    private fun key(url: String, maxSide: Int) = "$maxSide|$url"
-
-    fun cached(url: String, maxSide: Int): ImageBitmap? = memory.get(key(url, maxSide))?.asImageBitmap()
-
-    fun cachedLocalFile(path: String, maxSide: Int): ImageBitmap? =
-        if (path.isBlank()) null else memory.get(key("file:$path", maxSide))?.asImageBitmap()
-
-    suspend fun loadLocalFile(path: String, maxSide: Int): Result<ImageBitmap> =
-        withContext(Dispatchers.IO) {
-            val cleanPath = path.trim()
-            if (cleanPath.isEmpty()) {
-                return@withContext Result.failure(IllegalArgumentException("empty image path"))
-            }
-            val cacheKey = key("file:$cleanPath", maxSide)
-            memory.get(cacheKey)?.let { return@withContext Result.success(it.asImageBitmap()) }
+    suspend fun load(source: String, id: String, maxSide: Int, forceRefresh: Boolean,
+        decode: (WorkspaceVisit) -> Bitmap): Result<ImageBitmap> {
+        val visit = CoreBridge.capture(action) ?: return stale()
+        val key = BitmapKey(visit, source, id, maxSide)
+        val result = withContext(Dispatchers.IO) {
+            if (!CoreBridge.current(visit, action)) return@withContext stale()
+            if (!forceRefresh) memory.get(key)?.let { return@withContext Result.success(it.asImageBitmap()) }
             runCatching {
-                val bitmap = decodeSampled(cleanPath, maxSide)
-                    ?: error("undecodable local image")
-                memory.put(cacheKey, bitmap)
+                val bitmap = decode(visit)
+                check(CoreBridge.current(visit, action))
+                memory.put(key, bitmap)
                 bitmap.asImageBitmap()
             }
         }
+        return if (CoreBridge.current(visit, action)) result else stale()
+    }
+
+    private fun stale() = Result.failure<ImageBitmap>(IllegalStateException("STALE_SCOPE"))
+}
+
+object AttachmentImageLoader {
+    private val images = WorkspaceImages("media.fetch",
+        (Runtime.getRuntime().maxMemory() / 16).coerceIn(8L * 1024 * 1024, 48L * 1024 * 1024).toInt())
+
+    fun cached(url: String, maxSide: Int) = images.cached("url", url, maxSide)
+
+    fun cachedLocalFile(path: String, maxSide: Int) = images.cached("file", path.trim(), maxSide)
+
+    suspend fun loadLocalFile(path: String, maxSide: Int): Result<ImageBitmap> =
+        images.load("file", path.trim(), maxSide, false) {
+            decodeSampled(path.trim(), maxSide) ?: error("undecodable local image")
+        }
 
     suspend fun load(url: String, maxSide: Int, forceRefresh: Boolean = false): Result<ImageBitmap> =
-        withContext(Dispatchers.IO) {
-            if (!forceRefresh) memory.get(key(url, maxSide))?.let { return@withContext Result.success(it.asImageBitmap()) }
+        images.load("url", url, maxSide, forceRefresh) { visit ->
             if (url.startsWith("data:image/", ignoreCase = true)) {
-                return@withContext runCatching {
-                    val comma = url.indexOf(',')
-                    require(comma > 0) { "malformed image data url" }
-                    val raw = Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
-                    val bitmap = decodeSampledBytes(raw, maxSide)
-                        ?: error("undecodable inline image")
-                    memory.put(key(url, maxSide), bitmap)
-                    bitmap.asImageBitmap()
-                }
-            }
-            val resp = CoreBridge.dispatch("media.fetch", buildJsonObject {
-                put("url", url)
-                put("force_refresh", forceRefresh)
-            })
-            val data = resp.data
-            if (!resp.ok || data == null) {
-                return@withContext Result.failure(IllegalStateException(resp.message ?: resp.code.orEmpty()))
-            }
-            runCatching {
+                val comma = url.indexOf(',')
+                require(comma > 0) { "malformed image data url" }
+                val raw = Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+                decodeSampledBytes(raw, maxSide) ?: error("undecodable inline image")
+            } else {
+                val resp = CoreBridge.dispatch(visit, "media.fetch", buildJsonObject {
+                    put("url", url)
+                    put("force_refresh", forceRefresh)
+                })
+                val data = resp.data
+                check(resp.ok && data != null) { resp.message ?: resp.code.orEmpty() }
                 val fetched = CoreBridgeJson.decodeFromJsonElement(MediaFetchResultDto.serializer(), data)
-                val bitmap = decodeSampled(fetched.path, maxSide)
-                    ?: error("undecodable image: ${fetched.mime}")
-                memory.put(key(url, maxSide), bitmap)
-                bitmap.asImageBitmap()
+                decodeSampled(fetched.path, maxSide) ?: error("undecodable image: ${fetched.mime}")
             }
         }
 
