@@ -74,6 +74,7 @@ fun LingerAppViewModel.enablePushAlertsAfterPermission(enabledToast: String = ""
         return
     }
     val hostId = snapshot.core.activeHost?.id.orEmpty()
+    val visit = CoreBridge.capture("push.configure") ?: return
     viewModelScope.launch(Dispatchers.IO) {
         val payload = buildJsonObject {
             if (hostId.isNotBlank()) put("host_id", hostId)
@@ -82,7 +83,7 @@ fun LingerAppViewModel.enablePushAlertsAfterPermission(enabledToast: String = ""
             put("decisions", true)
             put("when_active", false)
         }
-        val resp = CoreBridge.dispatch("push.configure", payload)
+        val resp = CoreBridge.dispatch(visit, "push.configure", payload)
         withContext(Dispatchers.Main) {
             refreshSettingsScope()
             if (resp.ok && enabledToast.isNotBlank()) {

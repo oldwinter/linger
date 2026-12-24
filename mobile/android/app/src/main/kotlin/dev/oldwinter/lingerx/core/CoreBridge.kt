@@ -72,7 +72,14 @@ object CoreBridge {
             )
         }
         if (!workspaceAction(type)) return send(ActionRequestDto(id = id, type = type, payload = payload))
-        val visit = capture(type) ?: return staleAction(id)
+        val visit = capture(type)
+        if (visit == null) {
+            return if (isNativeTeardownAction(type)) {
+                send(ActionRequestDto(id = id, type = type, payload = payload))
+            } else {
+                staleAction(id)
+            }
+        }
         return dispatchContent(visit, type, payload, id, ::current, ::send)
     }
 

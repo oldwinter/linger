@@ -190,12 +190,7 @@ class SettingsController(
     fun reportBiometricLocked(locked: Boolean) {
         if (locked) {
             onBiometricLocked()
-            updateState { st ->
-                val lockedCore = st.core.copy(biometricLocked = true)
-                if (!lockedCore.usesWorkspaceContract || lockedCore.demoMode) st.copy(core = lockedCore)
-                else st.withWorkspaceCore(lockedCore.copy(workspaceVerified = false, workspaceScope = null,
-                    workspaceGeneration = null, identity = null, offlineViewingCache = false))
-            }
+            updateState { it.withBiometricWorkspaceLock() }
         }
         val generation = hostGeneration()
         scope.launch(ioDispatcher) {

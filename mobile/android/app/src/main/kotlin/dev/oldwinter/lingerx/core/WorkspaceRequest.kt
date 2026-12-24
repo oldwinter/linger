@@ -21,12 +21,24 @@ internal fun JsonElement.decodeCoreScope(): CoreScopeDto {
     return core
 }
 
-// Keep this boundary aligned with corebridge.workspaceAction.
-internal fun workspaceAction(type: String) = when (type.substringBefore('.')) {
-    "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater",
-    "push", "settings", "diagnostics" -> false
-    else -> true
+// Keep this boundary aligned with corebridge.workspaceAction. The explicit
+// push/token actions are scoped even though most push actions are lifecycle
+// notifications and remain unscoped.
+internal fun workspaceAction(type: String): Boolean {
+    when (type) {
+        "push.configure", "push.syncGrant", "push.syncLiveActivityGrant",
+        "push.clearLiveActivityGrant", "push.register", "host.rotateToken" -> return true
+    }
+    return when (type.substringBefore('.')) {
+        "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater",
+        "push", "diagnostics" -> false
+        else -> true
+    }
 }
+
+// Voice media cleanup must reach native teardown even after Android has
+// suspended or scrubbed the visible workspace owner.
+internal fun isNativeTeardownAction(type: String): Boolean = type == "voice.endSession"
 
 internal fun LingerUiState.canAccessContent(type: String): Boolean {
     if (!nativeCoreActive || restricted || busy || core.biometricLocked || core.suspended) return false
@@ -40,6 +52,23 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
         "search.query", "media.fetch", "decisions.screenshot" -> true
         else -> false
     }
+}
+
+internal fun LingerUiState.withBiometricWorkspaceLock(): LingerUiState {
+    val lockedCore = core.copy(biometricLocked = true)
+    if (!lockedCore.usesWorkspaceContract || lockedCore.demoMode) return copy(core = lockedCore)
+    return withWorkspaceCore(lockedCore.copy(
+        workspaceVerified = false,
+        workspaceScope = null,
+        workspaceGeneration = null,
+        identity = null,
+        offlineViewingCache = false,
+    ))
+}
+
+internal fun LingerUiState.suspendForBackground(suspended: Boolean): LingerUiState {
+    val next = copy(core = core.copy(suspended = suspended))
+    return if (suspended && next.core.prefs.biometricLock) next.withBiometricWorkspaceLock() else next
 }
 
 internal data class WorkspaceVisit(val owner: WorkIdentityScopeKey, val runtime: Long) {

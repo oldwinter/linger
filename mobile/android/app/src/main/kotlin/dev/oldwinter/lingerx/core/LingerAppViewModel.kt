@@ -2768,15 +2768,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 voiceClient.retire()
             } else voiceClient.endCall()
         }
-        _uiState.update { st ->
-            val lockNow = suspended && st.core.prefs.biometricLock
-            st.copy(
-                core = st.core.copy(
-                    suspended = suspended,
-                    biometricLocked = if (lockNow) true else st.core.biometricLocked,
-                ),
-            )
-        }
+        _uiState.update { it.suspendForBackground(suspended) }
         if (_uiState.value.nativeCoreActive) syncSuspended(suspended)
         if (!suspended) resumeNavigation()
     }

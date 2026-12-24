@@ -155,9 +155,37 @@ class WorkspaceContractTest {
             assertFalse(type, state(offline).canAccessContent(type))
             assertFalse(type, state(live.copy(workspaceScope = null)).canAccessContent(type))
         }
-        for (type in listOf("host.disconnect", "settings.update", "prefs.setBiometric", "diagnostics.report")) {
+        for (type in listOf("host.disconnect", "prefs.setBiometric", "diagnostics.report")) {
             assertFalse(type, workspaceAction(type))
         }
+        for (type in listOf(
+            "settings.update", "settings.profile.get", "settings.companion.status", "settings.push.get",
+            "push.configure", "push.syncGrant", "push.syncLiveActivityGrant",
+            "push.clearLiveActivityGrant", "push.register", "host.rotateToken",
+        )) {
+            assertTrue(type, workspaceAction(type))
+        }
+        for (type in listOf("push.tokenRefreshed", "push.messageReceived", "push.notificationOpened")) {
+            assertFalse(type, workspaceAction(type))
+        }
+    }
+
+    @Test fun voiceTeardownRemainsReachableOutsideContentAccess() {
+        assertTrue(workspaceAction("voice.endSession"))
+        assertTrue(isNativeTeardownAction("voice.endSession"))
+        assertFalse(isNativeTeardownAction("voice.prepareSession"))
+    }
+
+    @Test fun suspendWithBiometricLockScrubsTheWorkspaceCore() {
+        val locked = state(live.copy(prefs = AppPreferencesDto(biometricLock = true))).suspendForBackground(true)
+        assertTrue(locked.core.suspended)
+        assertTrue(locked.core.biometricLocked)
+        assertFalse(locked.core.workspaceVerified!!)
+        assertNull(locked.core.workspaceScope)
+        assertNull(locked.core.workspaceGeneration)
+        assertNull(locked.core.identity)
+        assertFalse(locked.core.offlineViewingCache)
+        assertFalse(locked.core.hasWorkspaceOwner())
     }
 
     @Test fun snapshotRequiresCredentialContinuityEvenIfLegacyCacheFlagsAreSet() {
