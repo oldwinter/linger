@@ -494,33 +494,14 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	// transition on an intermediate RefreshActiveHost notification.
 	go func(bgCtx context.Context, prof config.HostProfile) {
 		if err := s.RefreshActiveHost(bgCtx); err != nil {
-			s.mu.RLock()
-			stale := s.connGen != myGen || s.client != client
-			s.mu.RUnlock()
-			if stale || bgCtx.Err() != nil {
+			if bgCtx.Err() != nil {
 				return
 			}
 			if identityDenied(err) {
-				var streamCancel context.CancelFunc
-				s.mu.Lock()
-				if s.connGen == myGen {
-					streamCancel = s.setRelayRefreshFailureLocked(err)
-				}
-				s.mu.Unlock()
-				if streamCancel != nil {
-					streamCancel()
-				}
+				s.handleRelayRefreshDenial(myGen, client, err)
+			} else if s.markInitialRefreshRetry(myGen, prof, client, err) {
 				s.notify()
-				return
 			}
-			s.mu.Lock()
-			if s.connGen == myGen {
-				s.phase = PhaseReconnecting
-				s.offlineViewingCache = len(s.rooms) > 0
-				s.transientError = api.PresentError(err)
-			}
-			s.mu.Unlock()
-			s.notify()
 			return
 		}
 		if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
@@ -544,20 +525,12 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.identityHostID = profile.ID
 	s.mu.Unlock()
 	if err := s.RefreshActiveHost(reqCtx); err != nil {
-		denied := identityDenied(err)
-		var streamCancel context.CancelFunc
-		s.mu.Lock()
-		if s.connGen == myGen {
-			streamCancel = s.setRelayRefreshFailureLocked(err)
-		}
-		s.mu.Unlock()
-		if streamCancel != nil {
-			streamCancel()
-		}
-		if !denied {
+		if identityDenied(err) {
+			s.handleRelayRefreshDenial(myGen, client, err)
+		} else if s.markInitialRefreshRetry(myGen, profile, client, err) {
 			s.startRealtime(client, myGen)
+			s.notify()
 		}
-		s.notify()
 		return err
 	}
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
@@ -592,20 +565,31 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	return nil
 }
 
-// setRelayRefreshFailureLocked preserves the access error while selecting a
-// terminal phase and clearing workspace proof for identity denial. Callers hold s.mu.
-func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
-	var streamCancel context.CancelFunc
-	if identityDenied(err) {
-		s.invalidateRefreshLocked()
-		s.expireWorkspaceLocked()
-		s.sseState = realtime.StateExpired
-		streamCancel = s.streamCancel
-		s.streamCancel = nil
-		s.stream = nil
-	} else {
-		s.phase = PhaseReconnecting
+// RefreshActiveHost can mark the workspace expired before returning the
+// denial. Still deliver its error for the same client, without enabling retry.
+func (s *AppStore) handleRelayRefreshDenial(gen uint64, client *api.Client, err error) {
+	s.mu.Lock()
+	if s.connGen != gen || s.client != client {
+		s.mu.Unlock()
+		return
 	}
+	streamCancel := s.setRelayRefreshFailureLocked(err)
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
+}
+
+// setRelayRefreshFailureLocked handles an authoritative access denial.
+// Transient failures use markInitialRefreshRetry with the original pairing.
+func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
+	s.invalidateRefreshLocked()
+	s.expireWorkspaceLocked()
+	s.sseState = realtime.StateExpired
+	streamCancel := s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
 	s.transientError = api.PresentError(err)
 	return streamCancel
 }

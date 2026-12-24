@@ -1479,14 +1479,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 					s.notify()
 					return
 				}
-				s.mu.Lock()
-				if s.connGen == myGen {
-					s.phase = PhaseReconnecting
-					s.offlineViewingCache = len(s.rooms) > 0
-					s.transientError = api.PresentError(err)
+				if s.markInitialRefreshRetry(myGen, prof, client, err) {
+					s.notify()
 				}
-				s.mu.Unlock()
-				s.notify()
 				return
 			}
 			if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
@@ -1546,13 +1541,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.notify()
 			return err
 		}
-		s.mu.Lock()
-		if s.connGen == myGen {
-			s.phase = PhaseReconnecting
-			s.offlineViewingCache = len(s.rooms) > 0
-			s.transientError = api.PresentError(err)
+		if !s.markInitialRefreshRetry(myGen, profile, client, err) {
+			return err
 		}
-		s.mu.Unlock()
 		// Start SSE realtime engine even after transient initial refresh failure
 		// so the store recovers automatically once the host comes back online.
 		s.startRealtime(client, myGen)
@@ -1612,6 +1603,20 @@ func (s *AppStore) currentConnectionLocked(gen uint64, profile config.HostProfil
 	active, ok := s.cfg.ActiveHost()
 	return ok && active.ID == profile.ID && active.AddedAt.Equal(profile.AddedAt) &&
 		s.profileAddedAt.Equal(active.AddedAt)
+}
+
+// A revoked pairing can cancel a refresh without replacing the client or
+// advancing connGen. Never turn its late error into a retryable connection.
+func (s *AppStore) markInitialRefreshRetry(gen uint64, profile config.HostProfile, client *api.Client, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.currentConnectionLocked(gen, profile, client) {
+		return false
+	}
+	s.phase = PhaseReconnecting
+	s.offlineViewingCache = len(s.rooms) > 0
+	s.transientError = api.PresentError(err)
+	return true
 }
 
 // recordRefreshedConnection serializes both asynchronous activation paths with

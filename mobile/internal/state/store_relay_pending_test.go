@@ -901,6 +901,11 @@ func TestMergeRelayWelcomeFencedAgainstStaleGenerationAndHostSwitch(t *testing.T
 // identity verification independently of the live Noise connection.
 func openEditableRelay(t *testing.T) (*AppStore, *api.Client, config.HostProfile) {
 	t.Helper()
+	return openEditableRelayWithHandler(t, testTeamHubMux(0))
+}
+
+func openEditableRelayWithHandler(t *testing.T, handler http.Handler) (*AppStore, *api.Client, config.HostProfile) {
+	t.Helper()
 	host, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -909,7 +914,7 @@ func openEditableRelay(t *testing.T) (*AppStore, *api.Client, config.HostProfile
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw := &pendingTestGateway{key: host, approved: true, apiHandler: testTeamHubMux(0)}
+	gw := &pendingTestGateway{key: host, approved: true, apiHandler: handler}
 	url := "ws" + strings.TrimPrefix(gw.start(t).URL, "http")
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	h := config.HostProfile{
@@ -1207,5 +1212,72 @@ func TestRelayRevokedBeforeRealtimeInstall(t *testing.T) {
 	defer s.mu.RUnlock()
 	if s.stream != nil || s.streamCancel != nil {
 		t.Fatal("installed a stream after pairing revocation")
+	}
+}
+
+func TestRelayRevokedDuringInitialRefresh(t *testing.T) {
+	for _, mode := range []string{"finishRelayActivation", "connectHost", "afterPair"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			// Revoke after the request is sent, before the initial identity response arrives.
+			started := make(chan struct{}, 1)
+			proceed := make(chan struct{})
+			base := testTeamHubMux(0)
+			var once sync.Once
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v0/me" {
+					once.Do(func() {
+						started <- struct{}{}
+						select {
+						case <-proceed:
+						case <-ctx.Done():
+						}
+					})
+				}
+				base.ServeHTTP(w, r)
+			})
+			s, client, h := openEditableRelayWithHandler(t, handler)
+			done := make(chan error, 1)
+			go func() {
+				switch mode {
+				case "finishRelayActivation":
+					done <- s.finishRelayActivation(ctx, ctx, s.connGen, h, client)
+				case "connectHost":
+					done <- s.ConnectHost(ctx, h.ID)
+				default:
+					done <- s.connectHost(s.beginSelection(ctx), h.ID, true)
+				}
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("ended before identity request: %v", err)
+			case <-ctx.Done():
+				t.Fatal("identity request timeout")
+			}
+			s.mu.RLock()
+			gen := s.connGen
+			s.mu.RUnlock()
+			errRevoked := &relaytransport.RefusedError{Code: "PHONE_REMOVED"}
+			s.handleRelayRevoked(h.ID, gen, errRevoked)
+			close(proceed)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("activation timeout")
+			}
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			if s.phase != PhaseExpired || s.sseState != realtime.StateExpired {
+				t.Errorf("lost expiry on refresh completion: phase=%s sse=%s", s.phase, s.sseState)
+			}
+			if s.stream != nil || s.streamCancel != nil {
+				t.Error("installed a new stream after revocation")
+			}
+			if s.transientError != api.PresentError(errRevoked) {
+				t.Error("late refresh replaced the revocation error")
+			}
+		})
 	}
 }
