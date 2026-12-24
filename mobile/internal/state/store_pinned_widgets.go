@@ -76,8 +76,8 @@ func (s *AppStore) applyPinnedWidgetListLocked(resp api.PinnedWidgetListResponse
 // RefreshPinnedWidgets fetches GET /v0/tenants/{tenantId}/pinned-widgets for the active host.
 func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	if client == nil || tenantID == "" {
 		s.pinnedWidgetsLoading = false
@@ -94,7 +94,7 @@ func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 	resp, err := client.ListPinnedWidgets(ctx, tenantID)
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -120,8 +120,8 @@ func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 // and prepends the created card to the in-memory list (newest first).
 func (s *AppStore) CreatePinnedWidget(ctx context.Context, req api.CreatePinnedWidgetRequest) (api.PinnedWidget, error) {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	s.mu.Unlock()
 	if client == nil || tenantID == "" {
@@ -134,7 +134,7 @@ func (s *AppStore) CreatePinnedWidget(ctx context.Context, req api.CreatePinnedW
 	}
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return api.PinnedWidget{}, context.Canceled
 	}
@@ -165,8 +165,8 @@ func (s *AppStore) CreatePinnedWidget(ctx context.Context, req api.CreatePinnedW
 // UpdatePinnedWidget patches metadata, size preset, summary, or desktop pin state.
 func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req api.UpdatePinnedWidgetRequest) (api.PinnedWidget, error) {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	s.mu.Unlock()
 	if client == nil || tenantID == "" {
@@ -179,7 +179,7 @@ func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req 
 	}
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return api.PinnedWidget{}, context.Canceled
 	}
@@ -210,8 +210,8 @@ func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req 
 // DeletePinnedWidget removes a pinned live card via DELETE /v0/tenants/{tenantId}/pinned-widgets/{id}.
 func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID, expected string) error {
 	s.mu.Lock()
-	client := s.client
-	gen := s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, gen := session.Client, session.Generation
 	tenantID := strings.TrimSpace(s.tenantID)
 	s.mu.Unlock()
 	if client == nil || tenantID == "" {
@@ -223,7 +223,7 @@ func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID, expected st
 	}
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -262,7 +262,8 @@ func (s Snapshot) FindPinnedWidgetBySource(roomID, messageID string) (api.Pinned
 // Transcripts and WAVs never enter the snapshot or offline cache.
 func (s *AppStore) RenderPinnedBriefing(ctx context.Context, id string, req api.RenderBriefingRequest) (api.RenderBriefingResponse, error) {
 	s.mu.Lock()
-	client, tenant, gen := s.client, s.tenantID, s.connGen
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, tenant, gen := session.Client, session.TenantID, session.Generation
 	s.mu.Unlock()
 	if client == nil {
 		return api.RenderBriefingResponse{}, errors.New("state: not connected")
@@ -270,7 +271,7 @@ func (s *AppStore) RenderPinnedBriefing(ctx context.Context, id string, req api.
 	out, err := client.RenderPinnedBriefing(ctx, tenant, id, req)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.connGen != gen || s.client != client {
+	if s.workspaceGen != gen || s.client != client {
 		return api.RenderBriefingResponse{}, context.Canceled
 	}
 	return out, err

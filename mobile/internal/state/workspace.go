@@ -1,0 +1,489 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
+)
+
+// The generation also changes when a single client is rebound by a refresh.
+// connGen alone cannot distinguish those sessions or a lock/unlock cycle.
+func (s *AppStore) advanceWorkspaceLocked() {
+	if s.workspaceCancel != nil {
+		s.workspaceCancel()
+	}
+	s.presentation = nil
+	s.workspaceGen++
+	s.workspaceCtx, s.workspaceCancel = context.WithCancel(context.Background())
+	if s.pushMgr != nil {
+		s.pushMgr.FenceWorkspace(s.workspaceGen)
+	}
+}
+
+func (s *AppStore) resetWorkspaceLocked() {
+	s.advanceWorkspaceLocked()
+	if s.workspaceScope != "" {
+		if s.workspaceDrafts == nil {
+			s.workspaceDrafts = make(map[string]map[string]string)
+		}
+		s.workspaceDrafts[s.workspaceScope] = s.roomDrafts
+	}
+	s.workspaceScope = ""
+	s.recheckIdentity = false
+	s.rechecking = nil
+	s.resetStudioStateLocked()
+	s.resetPinnedWidgetsLocked()
+	s.resetHelpersStateLocked()
+	s.roomBodies = roomBodySync{}
+	s.memQuickAsks = nil
+	s.memHandoffs = nil
+	s.liveHandoff = nil
+	if s.pushMgr != nil {
+		s.pushStatus = s.pushMgr.ResetWorkspaceState()
+	} else {
+		s.pushStatus = pushbridge.Status{}
+	}
+	s.allHelperAgents = nil
+	s.pendingQuickAsks = 0
+	s.pendingHandoffs = 0
+	s.cacheStats = cache.CacheStats{}
+	s.companionStatus = nil
+	s.identity = nil
+	s.tenants = nil
+	s.tenantID = ""
+	s.rooms = nil
+	s.activeRuns = nil
+	s.workItems = nil
+	s.routines = nil
+	s.routineSession = nil
+	s.pocketNotes = nil
+	s.documents = nil
+	s.computers = nil
+	s.localModels = nil
+	s.offlineViewingCache = false
+	s.actors = nil
+	s.agents = nil
+	s.agentAvailability = map[string]api.TenantAgentAvailabilitySnapshot{}
+	s.skillManifests = nil
+	s.modelSource = nil
+	s.roomMessages = map[string][]api.Message{}
+	s.roomHasMore = map[string]bool{}
+	s.roomNextCursor = map[string]string{}
+	s.roomDrafts = map[string]string{}
+	s.roomDraftSeq = map[string]uint64{}
+	s.runPresEvents = map[string][]api.RuntimePresentationEvent{}
+	s.pendingDecisions = nil
+	s.workingRoomIDs = map[string]bool{}
+	s.companionHealth = nil
+	s.companionDevices = nil
+	s.companionCloudStatus = nil
+	s.needsYouAvailable = false
+	s.needsYouCounts = api.NeedsYouInboxCounts{}
+	s.blockedTerminals = nil
+	s.waitingWorkItems = nil
+	s.needsYouDecisions = nil
+	s.snoozedDecisions = nil
+	s.snoozedWorkItems = nil
+	s.snoozedTerminals = nil
+	s.runningTasks = nil
+	s.runningTasksByRoom = nil
+}
+
+func (s *AppStore) outboxSessionLocked() OutboxSession {
+	v := OutboxSession{Generation: s.workspaceGen, Lifetime: s.workspaceCtx, connGen: s.connGen, offlineGen: s.offlineGen}
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return v
+	}
+	if s.workspaceScope != "" {
+		h, ok := s.cfg.ActiveHost()
+		if !ok || h.ID != s.identityHostID || s.workspaceScope != config.WorkspaceScope(h, h.AccountID, h.TenantID) || !s.profileAddedAt.Equal(h.AddedAt) {
+			return v
+		}
+		v.Scope = s.workspaceScope
+		v.hostID = h.ID
+		if (s.recheckIdentity || s.identity == nil) && s.client != nil {
+			v.MediaBase = s.client.BaseURL()
+		}
+		v.Verified = !s.recheckIdentity && s.identity != nil && s.identity.Account.ID == h.AccountID && s.tenantID == h.TenantID
+	} else if s.workspaceGen != 0 || s.identityHostID != "" {
+		return v
+	} else if s.cfg != nil {
+		if h, ok := s.cfg.ActiveHost(); ok {
+			v.hostID = h.ID
+		}
+	}
+	v.Cache, v.TenantID = s.cacheStore, s.tenantID
+	if v.Verified || s.workspaceGen == 0 {
+		v.Client, v.Online = s.client, s.online
+	}
+	return v
+}
+
+func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*cache.Store, error) {
+	if scope == "" {
+		return nil, errors.New("state: workspace owner unavailable")
+	}
+	path := ":memory:"
+	if s.dataDir != "" {
+		path = filepath.Join(s.dataDir, "cache", "workspaces-v1", scope+".sqlite")
+	}
+	var cs *cache.Store
+	var err error
+	cs, err = cache.OpenWorkspace(ctx, path, tenant, s.cacheOpener, func(op context.Context) bool {
+		v := s.SessionFor(op)
+		return v.Scope == scope && (cs == nil || v.Cache == cs)
+	})
+	if err == nil {
+		s.attachCacheEmbedder(cs)
+	}
+	return cs, err
+}
+
+// Only a current identity response or an exact match to a previously verified
+// credential can reach this point. A host-only database has no such proof.
+// Leave it untouched, including all drafts, queue rows and WAL files.
+func (s *AppStore) bindWorkspace(ctx context.Context, client *api.Client, gen, seq uint64, me *api.CurrentIdentity, tenant string) error {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+	s.mu.Lock()
+	h, ok := s.cfg.ActiveHost()
+	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked || ctx.Err() != nil || seq < s.appliedRefreshSeq {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	account := h.AccountID
+	if me == nil {
+		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		tenant = h.TenantID
+	} else {
+		account = strings.TrimSpace(me.Account.ID)
+		if account == "" {
+			s.mu.Unlock()
+			return errors.New("state: account identity unavailable")
+		}
+		current, err := s.cfg.UpdateActiveHostIdentity(h.ID, account, tenant)
+		if err != nil || !current {
+			s.expireWorkspaceLocked()
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		h.AccountID, h.TenantID = account, tenant
+		s.appliedRefreshSeq = seq
+	}
+	scope := config.WorkspaceScope(h, account, tenant)
+	if scope == "" {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	changed := s.workspaceScope != scope
+	old := s.cacheStore
+	if changed {
+		if s.workspaceScope != "" {
+			cancels := s.resetRoomOrgSyncLocked()
+			invokeCancelFuncs(cancels)
+		}
+		// The first bind follows a clean connection reset. Keep a room
+		// selected while the initial identity lookup was running.
+		current := s.roomBodies.current
+		first := s.workspaceScope == ""
+		s.resetWorkspaceLocked()
+		if first {
+			s.roomBodies.current = current
+		}
+		s.cacheStore = nil
+		s.workspaceScope = scope
+		s.profileAddedAt = h.AddedAt
+		s.routineSession = &routineSession{tenant: tenant}
+		if drafts := s.workspaceDrafts[scope]; drafts != nil {
+			s.roomDrafts = drafts
+			delete(s.workspaceDrafts, scope)
+		}
+	} else if s.identity == nil && me != nil {
+		s.advanceWorkspaceLocked()
+	}
+	s.identity = me
+	s.recheckIdentity = false
+	if me != nil && s.phase == PhaseExpired {
+		s.phase = PhaseReconnecting
+	}
+	s.tenantID = tenant
+	if me != nil && s.presentation == nil {
+		// Ordinals belong to the same workspace generation as the events.
+		// A late response can only advance its detached tracker's cursor.
+		bound := context.WithValue(s.workspaceCtx, workspaceContextKey{}, s.outboxSessionLocked())
+		s.presentation = realtime.NewRunPresentationTracker(client, func(_, runID string, ev api.RuntimePresentationEvent) {
+			s.appendRunPresentationEvent(bound, gen, runID, ev)
+			s.notify()
+		})
+	}
+	if me != nil && !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
+		_ = s.cfg.RememberWorkspace(h, s.workspaceKey)
+	}
+	open := s.cacheStore == nil
+	epoch := s.workspaceGen
+	s.mu.Unlock()
+	if changed && old != nil {
+		_ = old.Close()
+	}
+	if !open {
+		return nil
+	}
+	cs, err := s.openWorkspace(ctx, scope, tenant)
+	if err != nil {
+		return ctx.Err()
+	} // Online work remains available without storage.
+	s.mu.Lock()
+	if s.workspaceGen != epoch || s.connGen != gen || ctx.Err() != nil {
+		s.mu.Unlock()
+		_ = cs.Close()
+		return context.Canceled
+	}
+	s.cacheStore = cs
+	s.mu.Unlock()
+	s.hydrateFromCache(ctx, cs, tenant)
+	return nil
+}
+
+func (s *AppStore) resumeOffline(ctx context.Context, client *api.Client, gen uint64, h config.HostProfile) {
+	// The network deadline can expire after all transport candidates
+	// time out. Allow only bounded local work in that case. bindWorkspace
+	// still checks the selection, revocation, lock, generation and proof.
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	_ = s.bindWorkspace(ctx, client, gen, 0, nil, h.TenantID)
+}
+
+// A reachability or stream gap invalidates network authority, including
+// in-flight receipts. The proven local owner and queued work remain available.
+func (s *AppStore) pauseWorkspaceLocked() {
+	if s.workspaceScope == "" || s.recheckIdentity {
+		return
+	}
+	// Explicit reachability changes and the SSE callback can report the same
+	// loss together. One loss creates one new workspace lifetime.
+	s.invalidateRefreshLocked()
+	s.advanceWorkspaceLocked()
+	s.pauseRoomOrgLocked()
+	s.rechecking = nil
+	s.recheckIdentity = true
+}
+
+// ReplaySession joins an in-flight reachability check for an immediate
+// manual retry. A changed owner must never inherit the caller's intent.
+func (s *AppStore) ReplaySession(ctx context.Context) OutboxSession {
+	s.mu.RLock()
+	v, ready := sessionFor(ctx, s.outboxSessionLocked()), s.rechecking
+	s.mu.RUnlock()
+	if ready == nil || v.Client != nil || v.Scope == "" {
+		return v
+	}
+	select {
+	case <-ctx.Done():
+		return OutboxSession{}
+	case <-v.Lifetime.Done():
+		return OutboxSession{}
+	case <-ready:
+	}
+	now := s.SessionFor(ctx)
+	if now.Generation != v.Generation {
+		return OutboxSession{}
+	}
+	return now
+}
+
+func (s *AppStore) resumeWorkspace(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.RLock()
+	refresh := s.identityHostID != "" && !s.biometricLocked && s.online
+	s.mu.RUnlock()
+	if refresh && s.RefreshActiveHost(ctx) != nil {
+		return
+	}
+	s.drainOutboxes(ctx)
+}
+
+// BindWorkspace captures one immutable session for all stages of a bridge
+// action, including a fallback write after a failed request.
+type workspaceContextKey struct{}
+
+func (v OutboxSession) Bind(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, workspaceContextKey{}, v))
+	if v.Lifetime == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(v.Lifetime, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {
+	return sessionFor(ctx, s.OutboxSession())
+}
+
+// isWorkspaceContextStale reports whether ctx is canceled or bound to a
+// superseded workspace session.
+func (s *AppStore) isWorkspaceContextStale(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	if v, ok := ctx.Value(workspaceContextKey{}).(OutboxSession); ok {
+		current := s.OutboxSession()
+		return v.Generation != current.Generation || v.Scope != current.Scope || v.connGen != current.connGen
+	}
+	return false
+}
+
+// sessionWithHostFor captures the active workspace session and its matching
+// active host profile atomically under a single read lock, preventing split
+// ActiveHost/SessionFor reads across concurrent host switches.
+func (s *AppStore) sessionWithHostFor(ctx context.Context) (OutboxSession, config.HostProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	if s.cfg == nil {
+		return session, config.HostProfile{}, false
+	}
+	h, ok := s.cfg.ActiveHost()
+	if !ok {
+		return session, config.HostProfile{}, false
+	}
+	if s.identityHostID != "" && h.ID != s.identityHostID {
+		return session, config.HostProfile{}, false
+	}
+	if !s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt) {
+		return session, config.HostProfile{}, false
+	}
+	return session, h, true
+}
+
+// sameWorkspaceSessionLocked reports whether expected still matches the live
+// workspace session. Caller must hold s.mu (read or write).
+func (s *AppStore) sameWorkspaceSessionLocked(expected OutboxSession) bool {
+	current := s.outboxSessionLocked()
+	return current.Generation == expected.Generation &&
+		current.connGen == expected.connGen &&
+		current.Scope == expected.Scope &&
+		current.TenantID == expected.TenantID &&
+		current.Client == expected.Client &&
+		current.Cache == expected.Cache &&
+		current.hostID == expected.hostID
+}
+
+func (s *AppStore) setTransientErrorForSession(session OutboxSession, msg string) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.transientError = strings.TrimSpace(msg)
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+func (s *AppStore) clearTransientErrorForSession(session OutboxSession) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.statusMessage = strings.TrimSpace(msg)
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+func sessionFor(ctx context.Context, current OutboxSession) OutboxSession {
+	if v, ok := ctx.Value(workspaceContextKey{}).(OutboxSession); ok && (v.Generation != current.Generation || v.Scope != current.Scope || v.connGen != current.connGen) {
+		return OutboxSession{}
+	}
+	if ctx.Err() != nil {
+		return OutboxSession{}
+	}
+	return current
+}
+
+func (s *AppStore) CacheFor(ctx context.Context) *cache.Store { return s.SessionFor(ctx).Cache }
+
+func (s *AppStore) expireWorkspaceLocked() {
+	s.phase = PhaseExpired
+	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
+	old := s.cacheStore
+	s.cacheStore = nil
+	s.resetWorkspaceLocked()
+	if old != nil {
+		go old.Close()
+	}
+	if s.identityHostID != "" {
+		_ = s.cfg.ForgetWorkspaceProof(s.identityHostID)
+	}
+}
+
+// A stale response, including a permanent error, must not consume a
+// pending item. An authentication or phone revocation failure revokes replay
+// for the whole batch and clears workspace proof immediately.
+func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
+	s.mu.Lock()
+	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
+		s.mu.Unlock()
+		return false
+	}
+	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
+		s.mu.Unlock()
+		return true
+	}
+	s.invalidateRefreshLocked()
+	s.expireWorkspaceLocked()
+	if relaytransport.IsPhoneRevokedError(err) {
+		s.sseState = realtime.StateExpired
+		s.transientError = api.PresentError(err)
+	}
+	streamCancel := s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
+	return false
+}
+
+func (s *AppStore) invalidateRefreshLocked() {
+	s.refreshSeq++
+	s.appliedRefreshSeq = s.refreshSeq
+}

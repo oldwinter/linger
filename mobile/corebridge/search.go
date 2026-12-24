@@ -62,7 +62,8 @@ func (r *Runtime) globalSearch(ctx context.Context, query string, limit int) (Se
 	}
 
 	var offline []SearchHitDTO
-	if cs := r.store.Cache(); cs != nil {
+	session := r.store.SessionFor(ctx)
+	if cs := session.Cache; cs != nil {
 		hits, err := cs.Search(ctx, q, limit)
 		if err != nil {
 			return out, err
@@ -72,9 +73,12 @@ func (r *Runtime) globalSearch(ctx context.Context, query string, limit int) (Se
 
 	var live []SearchHitDTO
 	snap := r.store.Snapshot()
-	if client := r.store.Client(); client != nil && snap.Online && snap.Phase == state.PhaseConnected {
+	if client := session.Client; client != nil && snap.Online && snap.Phase == state.PhaseConnected {
 		out.LiveSearched = true
-		live, out.LiveError = liveSearch(ctx, client, snap.TenantID, q)
+		live, out.LiveError = liveSearch(ctx, client, session.TenantID, q)
+	}
+	if session.Generation != r.store.OutboxSession().Generation {
+		return SearchResultsDTO{}, context.Canceled
 	}
 	out.Results = mergeSearchHits(live, offline, limit)
 	return out, nil

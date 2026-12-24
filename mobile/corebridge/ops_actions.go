@@ -277,7 +277,7 @@ func (r *Runtime) handleOpsAgentsList(ctx context.Context) (any, string, error) 
 	if d := r.demoRef(); d != nil {
 		return opsDemoFor(d).listAgents(), "", nil
 	}
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		if len(snap.Agents) > 0 || len(snap.SkillManifests) > 0 {
@@ -400,7 +400,7 @@ func (r *Runtime) handleOpsAgentsCreate(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -482,7 +482,7 @@ func (r *Runtime) handleOpsAgentsUpdate(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -545,7 +545,7 @@ func (r *Runtime) handleOpsAgentsUpdateAvatar(ctx context.Context, payload json.
 		}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -581,7 +581,7 @@ func (r *Runtime) handleOpsAgentsDelete(ctx context.Context, payload json.RawMes
 		return OpsAgentDeleteDTO{Deleted: true, AgentID: agentID, Demo: true}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -617,7 +617,7 @@ func (r *Runtime) handleOpsAgentsSkillsList(ctx context.Context, payload json.Ra
 		}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -670,7 +670,7 @@ func (r *Runtime) handleOpsAgentsSkillsSet(ctx context.Context, payload json.Raw
 		}, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -745,7 +745,7 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		return withDemoLocalHealth(d, opsDemoFor(d).computeSnapshot(requestedID)), "", nil
 	}
 
-	client := r.store.Client()
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	if client == nil || strings.TrimSpace(snap.TenantID) == "" {
 		if len(snap.Computers) > 0 || snap.CompanionStatus != nil || snap.LocalModels != nil {
@@ -900,7 +900,7 @@ func (r *Runtime) handleOpsComputerPermissionsGet(ctx context.Context, payload j
 		}
 		return OpsPermissionsDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -941,7 +941,7 @@ func (r *Runtime) handleOpsComputerPermissionsAct(ctx context.Context, payload j
 		}
 		return OpsPermissionsDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -961,7 +961,7 @@ func (r *Runtime) handleOpsComputerGrantsList(ctx context.Context, payload json.
 		grants := opsDemoFor(d).listAppGrants(computerID)
 		return OpsAppGrantsDTO{ComputerID: computerID, Grants: nonNilSlice(grants), Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -995,7 +995,7 @@ func (r *Runtime) handleOpsComputerGrantsRevoke(ctx context.Context, payload jso
 			Demo:           true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1022,7 +1022,7 @@ func (r *Runtime) handleOpsComputerBrowserGet(ctx context.Context, payload json.
 		st := opsDemoFor(d).getBrowser(computerID)
 		return OpsBrowserDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1051,7 +1051,7 @@ func (r *Runtime) handleOpsComputerBrowserStartPairing(ctx context.Context, payl
 		st := opsDemoFor(d).startBrowserPairing(computerID, profile)
 		return OpsBrowserDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1071,7 +1071,7 @@ func (r *Runtime) handleOpsComputerBrowserCancelPairing(ctx context.Context, pay
 		st := opsDemoFor(d).cancelBrowserPairing(computerID)
 		return OpsBrowserDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1102,7 +1102,7 @@ func (r *Runtime) handleOpsComputerBrowserConnect(ctx context.Context, payload j
 		st := opsDemoFor(d).connectBrowser(computerID, profile)
 		return OpsBrowserDTO{ComputerID: computerID, Status: st, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1122,7 +1122,7 @@ func (r *Runtime) handleOpsComputerBrowserDisconnect(ctx context.Context, payloa
 		st := opsDemoFor(d).disconnectBrowser(computerID)
 		return OpsBrowserDTO{ComputerID: computerID, Status: st, Disconnected: true, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1153,7 +1153,7 @@ func (r *Runtime) handleOpsComputerSkillsScan(ctx context.Context, payload json.
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1183,7 +1183,7 @@ func (r *Runtime) handleOpsComputerRemove(ctx context.Context, payload json.RawM
 		r.coalescer.MarkDirty("live")
 		return OpsComputerRemoveDTO{Removed: true, ComputerID: computerID, Demo: true}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1235,7 +1235,7 @@ func (r *Runtime) handleOpsModelsAct(ctx context.Context, payload json.RawMessag
 		return res, "", nil
 	}
 
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1291,7 +1291,7 @@ func (r *Runtime) handleOpsModelsRecheck(ctx context.Context, payload json.RawMe
 			Demo:        true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1366,7 +1366,7 @@ func (r *Runtime) handleOpsModelSourceSwitch(ctx context.Context, payload json.R
 		}, "", nil
 	}
 
-	if _, _, err := r.requireOpsClient(); err != nil {
+	if _, _, err := r.requireOpsClient(ctx); err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
 	view, err := r.store.SwitchModelSource(ctx, computerID, req)
@@ -1408,7 +1408,7 @@ func (r *Runtime) handleOpsModelSourceTest(ctx context.Context, payload json.Raw
 			Demo:       true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1449,7 +1449,7 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 			Demo:            true,
 		}, "", nil
 	}
-	client, tenantID, err := r.requireOpsClient()
+	client, tenantID, err := r.requireOpsClient(ctx)
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
@@ -1467,9 +1467,10 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 
 // --- Shared Helpers ---
 
-func (r *Runtime) requireOpsClient() (*api.Client, string, error) {
-	client := r.store.Client()
-	tenantID := strings.TrimSpace(r.store.Snapshot().TenantID)
+func (r *Runtime) requireOpsClient(ctx context.Context) (*api.Client, string, error) {
+	session := r.store.SessionFor(ctx)
+	client := session.Client
+	tenantID := strings.TrimSpace(session.TenantID)
 	if client == nil || tenantID == "" {
 		return nil, "", errors.New("corebridge: connect to a host before performing operations")
 	}

@@ -271,16 +271,32 @@ func (f *FilePreferencesBackend) Set(key string, v any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.loadLocked()
+	old, existed := f.values[key]
 	f.values[key] = raw
-	return f.saveLocked()
+	if err := f.saveLocked(); err != nil {
+		if existed {
+			f.values[key] = old
+		} else {
+			delete(f.values, key)
+		}
+		return err
+	}
+	return nil
 }
 
 func (f *FilePreferencesBackend) Delete(key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.loadLocked()
+	old, existed := f.values[key]
 	delete(f.values, key)
-	return f.saveLocked()
+	if err := f.saveLocked(); err != nil {
+		if existed {
+			f.values[key] = old
+		}
+		return err
+	}
+	return nil
 }
 
 // FileSecretsBackend stores secrets in a mode-0600 file inside an explicit
@@ -463,8 +479,15 @@ func (s *Store) Load() {
 		s.hosts = nil
 	}
 
-	app := AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}
-	if s.prefs.Get(prefsAppKey, &app) {
+	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
+	found := s.prefs.Get(prefsAppKey, &saved)
+	app := saved.AppPreferences
+	// Older releases persisted an automatic fallback indistinguishably
+	// from an explicit selection. Require one deliberate choice on upgrade.
+	if app.ActiveHostID != saved.SelectedHostID || (app.ActiveHostID != "" && !s.PairingComplete(app.ActiveHostID)) {
+		app.ActiveHostID = ""
+	}
+	if found {
 		app.Theme = NormalizeThemePreference(string(app.Theme))
 		app.Language = NormalizeLanguagePreference(string(app.Language))
 		if app.EdgeAI != (EdgeAIPreferences{}) {
@@ -598,24 +621,26 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	hosts := slices.Clone(s.hosts)
 	updated := false
-	for i := range s.hosts {
+	for i := range hosts {
 		if s.hosts[i].ID == profile.ID {
 			if profile.AddedAt.IsZero() {
 				profile.AddedAt = s.hosts[i].AddedAt
 			}
-			if profile.AccountID == "" {
-				profile.AccountID = s.hosts[i].AccountID
-			}
-			s.hosts[i] = profile
+			hosts[i] = cloneHostProfile(profile)
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		s.hosts = append(s.hosts, profile)
+		hosts = append(hosts, cloneHostProfile(profile))
 	}
-	return s.prefs.Set(prefsHostsKey, s.hosts)
+	if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+		return err
+	}
+	s.hosts = hosts
+	return nil
 }
 
 // UpdateHostRTT atomically updates LastRTTMs on an existing host profile without
@@ -856,19 +881,18 @@ func (s *Store) RemoveHost(id string) error {
 			filtered = append(filtered, h)
 		}
 	}
-	s.hosts = filtered
-	if err := s.prefs.Set(prefsHostsKey, s.hosts); err != nil {
-		return err
-	}
+	// Persist deselection first. A crash between writes can leave a saved,
+	// disconnected host, but must never select a different account.
 	if s.app.ActiveHostID == id {
-		s.app.ActiveHostID = ""
-		if len(s.hosts) > 0 {
-			s.app.ActiveHostID = s.hosts[0].ID
-		}
-		if err := s.prefs.Set(prefsAppKey, s.app); err != nil {
+		if err := s.setActiveHostLocked(""); err != nil {
 			return err
 		}
 	}
+	if err := s.prefs.Set(prefsHostsKey, filtered); err != nil {
+		return err
+	}
+	s.hosts = filtered
+	_ = s.prefs.Delete(workspaceProofKey(id))
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
 	orgChanged := false
 	for key := range s.roomOrgs {
@@ -890,6 +914,15 @@ func (s *Store) RemoveHost(id string) error {
 	return nil
 }
 
+type storedPreferences struct {
+	AppPreferences
+	SelectedHostID string `json:"selected_host_id,omitempty"`
+}
+
+func (s *Store) persistPreferences(p AppPreferences) error {
+	return s.prefs.Set(prefsAppKey, storedPreferences{AppPreferences: p, SelectedHostID: p.ActiveHostID})
+}
+
 // SetActiveHost sets the active host ID and persists preferences.
 func (s *Store) SetActiveHost(id string) error {
 	s.mu.Lock()
@@ -906,8 +939,16 @@ func (s *Store) SetActiveHost(id string) error {
 			return fmt.Errorf("config: host %q not found", id)
 		}
 	}
-	s.app.ActiveHostID = id
-	return s.prefs.Set(prefsAppKey, s.app)
+	return s.setActiveHostLocked(id)
+}
+func (s *Store) setActiveHostLocked(id string) error {
+	next := s.app
+	next.ActiveHostID = id
+	if err := s.persistPreferences(next); err != nil {
+		return err
+	}
+	s.app = next
+	return nil
 }
 
 // Preferences returns a copy of current app preferences.
@@ -931,8 +972,14 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 	cloned := p.Clone()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Only explicit host selection may change the active host. Settings
+	// round trips can arrive after an unpair or a different selection.
+	cloned.ActiveHostID = s.app.ActiveHostID
+	if err := s.persistPreferences(cloned); err != nil {
+		return err
+	}
 	s.app = cloned
-	return s.prefs.Set(prefsAppKey, s.app)
+	return nil
 }
 
 // WorldRadioPreferences returns normalized World Radio preferences (with canonical defaults).
@@ -957,7 +1004,7 @@ func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) 
 	normalized := NormalizeWorldRadioPreferences(current)
 	prev := s.app.WorldRadio
 	s.app.WorldRadio = normalized.Clone()
-	if err := s.prefs.Set(prefsAppKey, s.app); err != nil {
+	if err := s.persistPreferences(s.app); err != nil {
 		s.app.WorldRadio = prev
 		return WorldRadioPreferences{}, err
 	}

@@ -23,8 +23,9 @@ type HelperBackend interface {
 
 type messageOutboxPayload struct {
 	api.CreateMessageRequest
-	TenantID string `json:"tenant_id,omitempty"`
-	HelperID string `json:"helper_id,omitempty"`
+	TenantID     string `json:"tenant_id,omitempty"`
+	HelperID     string `json:"helper_id,omitempty"`
+	DirectPeerID string `json:"direct_peer_id,omitempty"`
 }
 
 func (s *AppStore) resetHelpersStateLocked() {
@@ -60,6 +61,9 @@ func (s *AppStore) AgentConfigurationRevision(agentID string) int64 {
 func (s *AppStore) Helpers() []helpers.Helper {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return nil
+	}
 	return cloneHelpers(s.helpers)
 }
 
@@ -68,6 +72,10 @@ func (s *AppStore) Helpers() []helpers.Helper {
 // fails or returns an incomplete snapshot. Strictly guarded by client identity
 // and tenantID so a stale receipt can never leak across hosts or tenants.
 func (s *AppStore) ReconcileHelperReceipt(client *api.Client, tenantID string, h helpers.Helper) bool {
+	return s.ReconcileWorkspaceReceipt(context.Background(), client, tenantID, h)
+}
+
+func (s *AppStore) ReconcileWorkspaceReceipt(ctx context.Context, client *api.Client, tenantID string, h helpers.Helper) bool {
 	hid := strings.TrimSpace(h.ID)
 	tid := strings.TrimSpace(tenantID)
 	if client == nil || hid == "" || tid == "" {
@@ -82,7 +90,7 @@ func (s *AppStore) ReconcileHelperReceipt(client *api.Client, tenantID string, h
 	reconciled.RecoveredDrafts = append([]helpers.RecoveredDraft(nil), h.RecoveredDrafts...)
 
 	s.mu.Lock()
-	if s.client != client || (s.tenantID != "" && s.tenantID != tid) {
+	if sessionFor(ctx, s.outboxSessionLocked()).Client != client || s.tenantID != tid {
 		s.mu.Unlock()
 		return false
 	}
@@ -123,6 +131,9 @@ func (s *AppStore) ReconcileHelperReceipt(client *api.Client, tenantID string, h
 func (s *AppStore) HelperRecoveredDrafts() []helpers.RecoveredDraft {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return nil
+	}
 	return append([]helpers.RecoveredDraft(nil), s.helperRecoveredDrafts...)
 }
 
@@ -170,7 +181,11 @@ func (s *AppStore) DismissHelperRecoveredDraft(ctx context.Context, draftID stri
 		return nil
 	}
 	s.mu.Lock()
-	cs := s.cacheStore
+	cs := sessionFor(ctx, s.outboxSessionLocked()).Cache
+	if cs != s.cacheStore || s.biometricLocked {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	tid := s.tenantID
 	kept := make([]helpers.RecoveredDraft, 0, len(s.helperRecoveredDrafts))
 	for _, dr := range s.helperRecoveredDrafts {
@@ -194,9 +209,12 @@ func (s *AppStore) DismissHelperRecoveredDraft(ctx context.Context, draftID stri
 // remote archive so it can be displayed for manual copy/review and is never
 // re-sent automatically on reconnect or restore.
 func (s *AppStore) QuarantineArchivedOutboxDraft(ctx context.Context, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) {
+	s.quarantineDraft(ctx, s.SessionFor(ctx), tenantID, helperID, roomID, idempotencyKey, text, reasonCode)
+}
+func (s *AppStore) quarantineDraft(ctx context.Context, session OutboxSession, tenantID, helperID, roomID, idempotencyKey, text, reasonCode string) bool {
 	trimmedText := strings.TrimSpace(text)
 	if trimmedText == "" {
-		return
+		return false
 	}
 	tid := strings.TrimSpace(tenantID)
 	if tid == "" {
@@ -223,7 +241,11 @@ func (s *AppStore) QuarantineArchivedOutboxDraft(ctx context.Context, tenantID, 
 	}
 
 	s.mu.Lock()
-	cs := s.cacheStore
+	if s.workspaceGen != session.Generation || s.biometricLocked || s.tenantID != tid {
+		s.mu.Unlock()
+		return false
+	}
+	cs := session.Cache
 	if draft.HelperID == "" && draft.RoomID != "" {
 		for _, h := range s.helpers {
 			if h.RoomID == draft.RoomID {
@@ -246,9 +268,12 @@ func (s *AppStore) QuarantineArchivedOutboxDraft(ctx context.Context, tenantID, 
 	s.mu.Unlock()
 
 	if cs != nil && tid != "" {
-		_ = cs.SaveRecoveredDraft(ctx, draft)
+		if err := cs.SaveRecoveredDraft(ctx, draft); err != nil {
+			return false
+		}
 	}
 	s.notify()
+	return true
 }
 
 // isRoomOrHelperArchivedLocked reports whether roomID or helperID is archived

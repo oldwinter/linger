@@ -34,7 +34,7 @@ func (r *Runtime) changeTerminalControl(ctx context.Context, payload json.RawMes
 	if addr == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("an explicit mode and address are required")
 	}
-	isCompanion := r.store != nil && r.store.Client() != nil && r.store.Client().Mode() == api.AuthModeCompanion
+	isCompanion := r.store != nil && r.store.SessionFor(ctx).Client != nil && r.store.SessionFor(ctx).Client.Mode() == api.AuthModeCompanion
 
 	ts := r.terminalsState()
 	ts.mu.Lock()

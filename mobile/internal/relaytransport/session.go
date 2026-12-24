@@ -84,6 +84,39 @@ type RefusedError struct {
 	Code string
 }
 
+// PhoneRevokedCode returns the normalized revocation code ("PHONE_REMOVED" or
+// "PHONE_UNKNOWN") when err represents a host-side phone revocation delivered
+// either in a Noise_XK welcome refusal or via WebSocket close code 4403.
+func PhoneRevokedCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var refused *RefusedError
+	if errors.As(err, &refused) {
+		switch strings.ToUpper(strings.TrimSpace(refused.Code)) {
+		case "PHONE_REMOVED":
+			return "PHONE_REMOVED"
+		case "PHONE_UNKNOWN":
+			return "PHONE_UNKNOWN"
+		}
+	}
+	if ce, ok := AsCloseError(err); ok && ce.Code == CloseRefused {
+		switch strings.ToUpper(strings.TrimSpace(ce.Reason)) {
+		case "PHONE_REMOVED":
+			return "PHONE_REMOVED"
+		case "PHONE_UNKNOWN":
+			return "PHONE_UNKNOWN"
+		}
+	}
+	return ""
+}
+
+// IsPhoneRevokedError reports whether err indicates the computer revoked or no
+// longer recognizes this paired phone (PHONE_REMOVED or PHONE_UNKNOWN).
+func IsPhoneRevokedError(err error) bool {
+	return PhoneRevokedCode(err) != ""
+}
+
 // Error formats the session refusal code.
 func (e *RefusedError) Error() string {
 	if e == nil {
@@ -167,6 +200,9 @@ type DialConfig struct {
 	// OnRTTUpdated is invoked asynchronously whenever a control pong updates the
 	// measured round-trip latency of this session.
 	OnRTTUpdated func(time.Duration)
+	// OnRevoked is invoked when the session terminates because the host revoked
+	// or no longer recognizes this phone (PHONE_REMOVED or PHONE_UNKNOWN).
+	OnRevoked func(error)
 }
 
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
@@ -180,6 +216,7 @@ type Session struct {
 	endpoint     string
 	onApproved   func()
 	onRTTUpdated func(time.Duration)
+	onRevoked    func(error)
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -314,6 +351,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		endpoint:         cfg.EndpointURL,
 		onApproved:       cfg.OnApproved,
 		onRTTUpdated:     cfg.OnRTTUpdated,
+		onRevoked:        cfg.OnRevoked,
 		ctx:              sessionCtx,
 		cancel:           sessionCancel,
 		closed:           make(chan struct{}),
@@ -585,8 +623,12 @@ func (s *Session) shutdown(cause error) {
 		streams = append(streams, st)
 	}
 	s.streams = make(map[uint32]*clientStream)
+	onRevoked := s.onRevoked
 	s.mu.Unlock()
 
+	if onRevoked != nil && IsPhoneRevokedError(cause) {
+		onRevoked(cause)
+	}
 	s.cancel(cause)
 	for _, st := range streams {
 		st.abort(cause)

@@ -277,7 +277,8 @@ func TestRoomOrganizationMutationsAndStorePersistence(t *testing.T) {
 		t.Fatal("expected collapsed state persisted in snapshot")
 	}
 
-	// Verify persistence survives reconstructing a fresh AppStore over the same config backend.
+	// Verify cold-start does not expose host organization before a verified workspace lease,
+	// and restores persisted organization once the host reconnects.
 	cfgReload := config.NewStore(prefs, secrets)
 	storeReload := state.NewAppStore(state.Options{
 		ConfigStore: cfgReload,
@@ -285,8 +286,14 @@ func TestRoomOrganizationMutationsAndStorePersistence(t *testing.T) {
 	})
 	defer storeReload.Disconnect()
 
+	if coldOrg := storeReload.RoomOrganization(); !config.IsDefaultRoomSidebarOrganization(coldOrg) {
+		t.Fatalf("cold-start before ConnectHost exposed host room organization: %+v", coldOrg)
+	}
+	if err := storeReload.ConnectHost(context.Background(), "preview_host"); err != nil {
+		t.Fatalf("ConnectHost on reloaded store: %v", err)
+	}
 	reloadedOrg := storeReload.RoomOrganization()
 	if reloadedOrg.SortMode != config.RoomSortModeRunningFirst || len(reloadedOrg.CustomSections) != 1 || reloadedOrg.CustomSections[0].Name != "Daily" {
-		t.Fatalf("expected persisted room organization after reload even before network hydrate, got %+v", reloadedOrg)
+		t.Fatalf("expected persisted room organization after reload+connect, got %+v", reloadedOrg)
 	}
 }

@@ -41,20 +41,44 @@ func isTerminalRelayPendingError(err error) bool {
 }
 
 func relayPendingErrorPhase(err error) ConnectionPhase {
-	var refused *relaytransport.RefusedError
-	if errors.As(err, &refused) {
-		switch strings.ToUpper(strings.TrimSpace(refused.Code)) {
-		case "PHONE_REMOVED", "PHONE_UNKNOWN":
-			return PhaseExpired
-		}
-	}
-	if ce, ok := relaytransport.AsCloseError(err); ok && ce.Code == relaytransport.CloseRefused {
-		switch strings.ToUpper(strings.TrimSpace(ce.Reason)) {
-		case "PHONE_REMOVED", "PHONE_UNKNOWN":
-			return PhaseExpired
-		}
+	if relaytransport.IsPhoneRevokedError(err) {
+		return PhaseExpired
 	}
 	return PhaseDisconnected
+}
+
+func (s *AppStore) forgetWorkspaceProofForRelayError(hostID string, err error) {
+	if relayPendingErrorPhase(err) == PhaseExpired {
+		_ = s.cfg.ForgetWorkspaceProof(hostID)
+	}
+}
+
+func (s *AppStore) handleRelayRevoked(hostID string, gen uint64, err error) {
+	if !relaytransport.IsPhoneRevokedError(err) {
+		return
+	}
+	var streamCancel context.CancelFunc
+	s.mu.Lock()
+	if s.connGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	s.invalidateRefreshLocked()
+	s.expireWorkspaceLocked()
+	if hostID != "" && s.identityHostID != hostID {
+		_ = s.cfg.ForgetWorkspaceProof(hostID)
+	}
+	s.relayPendingCode = ""
+	s.sseState = realtime.StateExpired
+	s.transientError = api.PresentError(err)
+	streamCancel = s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
 }
 
 // PairWithRelayURI parses a TeamHub Noise_XK pairing URI (`linger://pair?d=...`
@@ -62,6 +86,9 @@ func relayPendingErrorPhase(err error) ConnectionPhase {
 // in OS keychain/SecretsBackend, completes the Noise_XK pairing handshake, and
 // activates the host (waiting asynchronously if desktop confirmation is pending).
 func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.HostProfile, error) {
+	if ctx.Value(selectionKey{}) == nil {
+		ctx = s.beginSelection(ctx)
+	}
 	payload, err := discovery.ParseRelayPairingURI(rawURI)
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -105,11 +132,20 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	connCtx, connCancel := context.WithCancel(ctx)
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if !s.selectionCurrentLocked(ctx) {
+		s.mu.Unlock()
+		connCancel()
+		sessCancel()
+		return config.HostProfile{}, context.Canceled
+	}
 	s.connGen++
+	s.appliedRefreshSeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
-	s.identity = nil
+	s.resetWorkspaceLocked()
+	s.workspaceKey = config.BindCredentials("", phoneKey.Private)
 	s.identityHostID = ""
+	s.profileAddedAt = profile.AddedAt
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -118,16 +154,10 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
-	s.roomBodies = roomBodySync{}
-	s.presentation = nil
 	prevClient := s.client
 	s.client = nil
 	prevCache := s.cacheStore
 	s.cacheStore = nil
-	s.routineSession = &routineSession{}
-	s.routines = nil
-	s.rooms = nil
-	s.tenantID = ""
 	s.pendingRoutines = nil
 	s.streamSeen = false
 	s.refreshRunning = false
@@ -176,7 +206,10 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(profileID, w)
+			s.mergeRelayWelcome(profileID, myGen, profile.AddedAt, w)
+		},
+		OnRelayRevoked: func(err error) {
+			s.handleRelayRevoked(profileID, myGen, err)
 		},
 	})
 	if err != nil {
@@ -235,30 +268,18 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	if err := s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+	s.mu.Lock()
+	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
+		err = context.Canceled
+	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
+		err = s.cfg.SetActiveHost(profile.ID)
+	}
+	s.mu.Unlock()
+	if err != nil {
 		_ = client.Close()
 		connCancel()
 		sessCancel()
-		s.SetTransientError(api.PresentError(err))
 		return config.HostProfile{}, err
-	}
-	if err := s.cfg.UpsertHost(profile); err != nil {
-		_ = client.Close()
-		connCancel()
-		sessCancel()
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	_ = s.cfg.SetActiveHost(profile.ID)
-
-	if cacheStore, cacheErr := s.openHostCache(connCtx, profile.ID); cacheErr == nil {
-		s.mu.Lock()
-		if s.connGen == myGen {
-			s.cacheStore = cacheStore
-		} else {
-			_ = cacheStore.Close()
-		}
-		s.mu.Unlock()
 	}
 
 	pending := sess.Pending()
@@ -304,14 +325,30 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 	defer waitCancel()
 
 	failPending := func(err error) {
+		var streamCancel context.CancelFunc
 		s.mu.Lock()
 		if s.connGen == myGen {
 			s.relayPendingCode = ""
-			s.phase = PhaseDisconnected
+			if relayPendingErrorPhase(err) == PhaseExpired {
+				s.invalidateRefreshLocked()
+				s.expireWorkspaceLocked()
+				if hostID != "" && s.identityHostID != hostID {
+					_ = s.cfg.ForgetWorkspaceProof(hostID)
+				}
+				s.sseState = realtime.StateExpired
+				streamCancel = s.streamCancel
+				s.streamCancel = nil
+				s.stream = nil
+			} else {
+				s.phase = PhaseDisconnected
+			}
 			s.transientError = api.PresentError(err)
 			s.statusMessage = ""
 		}
 		s.mu.Unlock()
+		if streamCancel != nil {
+			streamCancel()
+		}
 		s.notify()
 	}
 
@@ -465,13 +502,16 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 			if stale || bgCtx.Err() != nil {
 				return
 			}
-			if errors.Is(err, api.ErrUnauthorized) {
+			if identityDenied(err) {
+				var streamCancel context.CancelFunc
 				s.mu.Lock()
 				if s.connGen == myGen {
-					s.phase = PhaseExpired
-					s.transientError = i18n.T("state.err.session_expired_device")
+					streamCancel = s.setRelayRefreshFailureLocked(err)
 				}
 				s.mu.Unlock()
+				if streamCancel != nil {
+					streamCancel()
+				}
 				s.notify()
 				return
 			}
@@ -510,13 +550,19 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.identityHostID = profile.ID
 	s.mu.Unlock()
 	if err := s.RefreshActiveHost(reqCtx); err != nil {
+		denied := identityDenied(err)
+		var streamCancel context.CancelFunc
 		s.mu.Lock()
 		if s.connGen == myGen {
-			s.phase = PhaseReconnecting
-			s.transientError = api.PresentError(err)
+			streamCancel = s.setRelayRefreshFailureLocked(err)
 		}
 		s.mu.Unlock()
-		s.startRealtime(client, myGen)
+		if streamCancel != nil {
+			streamCancel()
+		}
+		if !denied {
+			s.startRealtime(client, myGen)
+		}
 		s.notify()
 		return err
 	}
@@ -541,6 +587,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	}
 	s.mu.Unlock()
+	go s.drainOutboxes(sessCtx)
 	if profile.PushEnabled {
 		go func() {
 			_, _ = s.SyncPushGrant(sessCtx)
@@ -550,9 +597,27 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	return nil
 }
 
+// setRelayRefreshFailureLocked preserves the access error while selecting a
+// terminal phase and clearing workspace proof for identity denial. Callers hold s.mu.
+func (s *AppStore) setRelayRefreshFailureLocked(err error) context.CancelFunc {
+	var streamCancel context.CancelFunc
+	if identityDenied(err) {
+		s.invalidateRefreshLocked()
+		s.expireWorkspaceLocked()
+		s.sseState = realtime.StateExpired
+		streamCancel = s.streamCancel
+		s.streamCancel = nil
+		s.stream = nil
+	} else {
+		s.phase = PhaseReconnecting
+	}
+	s.transientError = api.PresentError(err)
+	return streamCancel
+}
+
 func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if s.connGen != myGen || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		return
 	}
@@ -572,7 +637,7 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 	}
 
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if s.connGen != myGen || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		return
 	}
@@ -596,7 +661,7 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 
 func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) {
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if s.connGen != myGen || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		return
 	}
@@ -607,7 +672,7 @@ func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) 
 	if client != nil {
 		diag := client.RouteDiagnostics()
 		s.mu.Lock()
-		if s.connGen == myGen {
+		if s.connGen == myGen && s.phase != PhaseExpired {
 			s.activeVia = client.ActiveVia()
 			s.activeRouteTier = client.ActiveRouteTier()
 			if diag.ActiveEndpoint != "" {
@@ -629,7 +694,7 @@ func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) 
 
 func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if s.connGen != myGen || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		return
 	}
@@ -643,7 +708,7 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 	s.notify()
 }
 
-func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayload) {
+func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time.Time, w relaytransport.WelcomePayload) {
 	var relayURLs []string
 	var relayPins map[string][]string
 	for _, r := range w.Relays {
@@ -662,12 +727,40 @@ func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayl
 	if strings.TrimSpace(w.Relay) != "" {
 		relayURLs = append(relayURLs, w.Relay)
 	}
-	_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.connGen != connGen || s.phase == PhaseExpired {
+		return
+	}
+	if s.identityHostID != "" && s.identityHostID != hostID {
+		return
+	}
+	active, activeOK := s.cfg.ActiveHost()
+	if !activeOK || active.ID != hostID {
+		return
+	}
+	prof, ok := s.cfg.Host(hostID)
+	if !ok {
+		return
+	}
+	if !addedAt.IsZero() && !prof.AddedAt.Equal(addedAt) {
+		return
+	}
+	if !s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(prof.AddedAt) {
+		return
+	}
+	updated, _ := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
 	if len(relayPins) > 0 {
 		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
 	}
 	if len(relayStaticKeys) > 0 {
 		_, _ = s.cfg.UpdateHostRelayStaticPublicKeys(hostID, relayStaticKeys)
+	}
+	if updated && strings.TrimSpace(w.PhoneID) != "" && strings.TrimSpace(w.PhoneID) != prof.PhoneID && s.outboxSessionLocked().Verified {
+		if refreshed, exists := s.cfg.Host(hostID); exists {
+			_ = s.cfg.RememberWorkspace(refreshed, s.workspaceKey)
+		}
 	}
 }
 
@@ -710,10 +803,8 @@ func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferr
 	if relayHostID != "" {
 		_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, nil, nil, "", relayHostID)
 	}
-	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
-		if client := s.Client(); client != nil {
-			client.SetPreferredRoute(pref)
-		}
+	if session, ah, hasActive := s.sessionWithHostFor(context.Background()); hasActive && ah.ID == hostID && session.Client != nil {
+		session.Client.SetPreferredRoute(pref)
 	}
 	s.ClearTransientError()
 	s.SetStatusMessage(i18n.T("state.toast.host_updated"))
@@ -733,22 +824,38 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
-		if client := s.Client(); client != nil {
-			client.SetPreferredRoute(pref)
-			if res, err := client.ProbeAndSelectEndpoint(ctx, discovery.DefaultLANProbeTimeout); err == nil {
-				s.mu.Lock()
-				s.activeVia = client.ActiveVia()
-				s.activeRouteTier = client.ActiveRouteTier()
-				s.activeEndpoint = client.ActiveEndpoint()
-				s.relayEncrypted = client.IsRelayEncrypted()
-				s.routeDiag = client.RouteDiagnostics()
-				if !s.rttPinned {
-					s.rttMs = int(res.RTT.Milliseconds())
-				}
-				s.mu.Unlock()
+	session, ah, hasActive := s.sessionWithHostFor(ctx)
+	if hasActive && ah.ID == hostID && session.Client != nil {
+		client := session.Client
+		client.SetPreferredRoute(pref)
+		probeCtx, release := session.Bind(ctx)
+		defer release()
+		res, err := client.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout)
+		if err != nil {
+			if relaytransport.IsPhoneRevokedError(err) {
+				s.handleRelayRevoked(hostID, session.connGen, err)
+				return err
 			}
+			s.clearTransientErrorForSession(session)
+			return nil
 		}
+		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		s.activeVia = client.ActiveVia()
+		s.activeRouteTier = client.ActiveRouteTier()
+		s.activeEndpoint = client.ActiveEndpoint()
+		s.relayEncrypted = client.IsRelayEncrypted()
+		s.routeDiag = client.RouteDiagnostics()
+		if !s.rttPinned {
+			s.rttMs = int(res.RTT.Milliseconds())
+		}
+		s.transientError = ""
+		s.mu.Unlock()
+		s.notify()
+		return nil
 	}
 	s.ClearTransientError()
 	s.notify()
@@ -762,16 +869,24 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	s.mu.RLock()
 	awaitingApproval := s.relayPendingCode != ""
+	locked := s.biometricLocked
+	expired := s.phase == PhaseExpired
+	connGen := s.connGen
+	hostID := s.identityHostID
+	// Transport selection must remain available for identity revalidation.
+	client := s.client
+	ah, ok := s.cfg.ActiveHost()
+	if ok && hostID != "" && ah.ID != hostID {
+		ok = false
+	}
 	s.mu.RUnlock()
-	if awaitingApproval {
+	if awaitingApproval || locked || expired {
 		return false
 	}
-	ah, ok := s.cfg.ActiveHost()
 	if !ok || ah.EffectivePreferredRoute() != config.RoutePreferenceAuto {
 		return false
 	}
-	client := s.Client()
-	if client == nil {
+	if client == nil || ctx.Err() != nil {
 		return false
 	}
 	if client.ActiveRouteTier() == relaytransport.RouteLAN {
@@ -780,19 +895,27 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	upgraded, diag, err := client.TryLANUpgrade(probeCtx)
-	if err != nil || !upgraded {
+	if err != nil {
+		if relaytransport.IsPhoneRevokedError(err) {
+			s.handleRelayRevoked(ah.ID, connGen, err)
+		}
+		return false
+	}
+	if !upgraded {
 		return false
 	}
 	s.mu.Lock()
-	if s.client == client {
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.routeDiag = diag
-		if !s.rttPinned && diag.RTTMs > 0 {
-			s.rttMs = int(diag.RTTMs)
-		}
+	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired || s.biometricLocked {
+		s.mu.Unlock()
+		return false
+	}
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = diag
+	if !s.rttPinned && diag.RTTMs > 0 {
+		s.rttMs = int(diag.RTTMs)
 	}
 	s.mu.Unlock()
 	s.notify()
@@ -803,31 +926,28 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 // Companion sync, cloud snapshots, Relay posture, and entitlement summary from
 // TeamHub (`/v0/tenants/:tenantId/companion/status`) and caches it in state.
 func (s *AppStore) FetchCompanionCloudStatus(ctx context.Context) (companion.ReadOnlySummary, error) {
-	client := s.Client()
-	if client == nil {
+	session := s.SessionFor(ctx)
+	client := session.Client
+	if client == nil || session.Scope == "" {
 		return companion.ReadOnlySummary{}, errors.New("state: not connected")
 	}
-	s.mu.RLock()
-	tenantID := strings.TrimSpace(s.tenantID)
-	myGen := s.connGen
-	s.mu.RUnlock()
-	if tenantID == "" {
-		if ah, ok := s.cfg.ActiveHost(); ok {
-			tenantID = strings.TrimSpace(ah.TenantID)
-		}
-	}
+	tenantID := strings.TrimSpace(session.TenantID)
 	if tenantID == "" {
 		return companion.ReadOnlySummary{}, errors.New("state: active tenant ID is unavailable")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	summary, err := client.GetCompanionCloudStatus(ctx, tenantID)
 	if err != nil {
 		return companion.ReadOnlySummary{}, err
 	}
 	s.mu.Lock()
-	if s.connGen == myGen {
-		cp := cloneCompanionReadOnlySummary(summary)
-		s.companionCloudStatus = &cp
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return companion.ReadOnlySummary{}, context.Canceled
 	}
+	cp := cloneCompanionReadOnlySummary(summary)
+	s.companionCloudStatus = &cp
 	s.mu.Unlock()
 	s.notify()
 	return summary, nil
@@ -892,6 +1012,10 @@ func (s *AppStore) StartPushBridge() {
 		},
 		func(_ pushbridge.PushHandle) {
 			s.mu.RLock()
+			if s.biometricLocked || s.phase == PhaseExpired {
+				s.mu.RUnlock()
+				return
+			}
 			sessCtx := s.connSessionCtx
 			gen := s.connGen
 			s.mu.RUnlock()
@@ -903,8 +1027,8 @@ func (s *AppStore) StartPushBridge() {
 			s.HandlePushOpened(h)
 		},
 	)
-	nextStatus := s.pushMgr.Status()
 	s.mu.Lock()
+	nextStatus := s.pushMgr.Status()
 	changed := s.pushStatus != nextStatus
 	s.pushStatus = nextStatus
 	s.mu.Unlock()
@@ -999,13 +1123,35 @@ func (s *AppStore) RegisterOSPush(ctx context.Context, firebase *pushbridge.Fire
 	if s.pushMgr == nil {
 		return errors.ErrUnsupported
 	}
+	if s.IsBiometricLocked() {
+		return errors.New("state: workspace is biometric locked")
+	}
+	if s.isWorkspaceContextStale(ctx) {
+		return context.Canceled
+	}
+	session := s.SessionFor(ctx)
+	if session.Generation != 0 {
+		var release context.CancelFunc
+		ctx, release = session.Bind(ctx)
+		defer release()
+	}
 	if _, err := s.pushMgr.RegisterDevice(ctx, firebase); err != nil {
 		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return context.Canceled
+		}
 		s.pushStatus = s.pushMgr.Status()
+		s.transientError = api.PresentError(err)
 		s.mu.Unlock()
-		s.SetTransientError(api.PresentError(err))
 		s.notify()
 		return err
+	}
+	s.mu.RLock()
+	stillSame := s.sameWorkspaceSessionLocked(session)
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return context.Canceled
 	}
 	_, err := s.SyncPushGrant(ctx)
 	return err
@@ -1015,36 +1161,80 @@ func (s *AppStore) RegisterOSPush(ctx context.Context, firebase *pushbridge.Fire
 // optionally saves a manual Expo push token in keychain, and syncs the grant
 // and preferences with Push Service and TeamHub.
 func (s *AppStore) ConfigureHostPush(ctx context.Context, hostID string, enabled, replies, decisions, whenActive bool, serviceURL, manualToken string) (pushbridge.Status, error) {
+	if s.IsBiometricLocked() {
+		return pushbridge.Status{}, errors.New("state: workspace is biometric locked")
+	}
+	if s.isWorkspaceContextStale(ctx) {
+		return pushbridge.Status{}, context.Canceled
+	}
+	session, ah, hasActive := s.sessionWithHostFor(ctx)
+	if session.Generation != 0 {
+		if !hasActive || session.Scope == "" || session.hostID != hostID {
+			return pushbridge.Status{}, context.Canceled
+		}
+		var release context.CancelFunc
+		ctx, release = session.Bind(ctx)
+		defer release()
+	}
 	if _, ok := s.cfg.Host(hostID); !ok {
 		return pushbridge.Status{}, errors.New(i18n.T("state.err.host_not_found"))
 	}
 	if err := api.ValidatePushServiceURL(serviceURL, false); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.setTransientErrorForSession(session, api.PresentError(err))
 		return pushbridge.Status{}, err
+	}
+	s.mu.RLock()
+	stillSame := s.sameWorkspaceSessionLocked(session) && !s.biometricLocked
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return pushbridge.Status{}, context.Canceled
 	}
 	if strings.TrimSpace(manualToken) != "" && s.pushMgr != nil {
 		if err := s.pushMgr.SaveToken(manualToken); err != nil {
-			s.SetTransientError(api.PresentError(err))
+			s.setTransientErrorForSession(session, api.PresentError(err))
 			return pushbridge.Status{}, err
 		}
 	}
+	s.mu.RLock()
+	stillSame = s.sameWorkspaceSessionLocked(session) && !s.biometricLocked
+	s.mu.RUnlock()
+	if !stillSame || ctx.Err() != nil {
+		return pushbridge.Status{}, context.Canceled
+	}
 	if _, err := s.cfg.UpdateHostPushSettings(hostID, enabled, replies, decisions, whenActive, serviceURL); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.setTransientErrorForSession(session, api.PresentError(err))
 		return pushbridge.Status{}, err
 	}
-	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID && s.Client() != nil {
-		st, err := s.SyncPushGrant(ctx)
+	if hasActive && ah.ID == hostID && session.Client != nil {
+		updatedHost, ok := s.cfg.Host(hostID)
+		if !ok || !updatedHost.AddedAt.Equal(ah.AddedAt) {
+			return pushbridge.Status{}, context.Canceled
+		}
+		st, err := s.syncPushGrantForSession(ctx, session, updatedHost)
 		if err != nil {
-			s.SetTransientError(api.PresentError(err))
+			if !errors.Is(err, context.Canceled) {
+				s.setTransientErrorForSession(session, api.PresentError(err))
+			}
 			return st, err
 		}
-		s.ClearTransientError()
-		s.SetStatusMessage(i18n.T("settings.push.saved"))
+		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return pushbridge.Status{}, context.Canceled
+		}
+		s.transientError = ""
+		s.statusMessage = i18n.T("settings.push.saved")
+		s.mu.Unlock()
+		s.notify()
 		return st, nil
 	}
-	s.ClearTransientError()
-	s.notify()
-	return s.pushMgr.Status(), nil
+	if !s.clearTransientErrorForSession(session) {
+		return pushbridge.Status{}, context.Canceled
+	}
+	if s.pushMgr == nil {
+		return pushbridge.Status{}, nil
+	}
+	return s.Snapshot().PushStatus, nil
 }
 
 // SyncPushGrant reconciles the active host's push grant and preferences with
@@ -1053,19 +1243,54 @@ func (s *AppStore) SyncPushGrant(ctx context.Context) (pushbridge.Status, error)
 	if s.pushMgr == nil {
 		return pushbridge.Status{}, nil
 	}
-	ah, ok := s.cfg.ActiveHost()
-	client := s.Client()
-	if !ok || client == nil {
-		st := s.pushMgr.Status()
+	if s.isWorkspaceContextStale(ctx) {
+		return pushbridge.Status{}, context.Canceled
+	}
+	session, ah, ok := s.sessionWithHostFor(ctx)
+	if !ok || session.Client == nil {
+		if s.IsBiometricLocked() {
+			return pushbridge.Status{}, nil
+		}
 		s.mu.Lock()
-		s.pushStatus = st
+		if s.biometricLocked {
+			s.mu.Unlock()
+			return pushbridge.Status{}, nil
+		}
+		if s.client == nil || s.phase == PhaseExpired {
+			st := s.pushMgr.ResetHostStatus()
+			s.pushStatus = st
+			s.mu.Unlock()
+			return st, nil
+		}
+		st := s.pushStatus
 		s.mu.Unlock()
 		return st, nil
 	}
+	return s.syncPushGrantForSession(ctx, session, ah)
+}
+
+func (s *AppStore) syncPushGrantForSession(ctx context.Context, session OutboxSession, ah config.HostProfile) (pushbridge.Status, error) {
+	if s.pushMgr == nil {
+		return pushbridge.Status{}, nil
+	}
+	if session.Client == nil {
+		return pushbridge.Status{}, errors.New("state: not connected")
+	}
+	if session.Scope == "" || session.Generation == 0 || !session.Verified {
+		return pushbridge.Status{}, errors.New("state: workspace identity is unavailable")
+	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	locale := i18n.ActiveLocale()
-	st, err := s.pushMgr.SyncHostGrant(ctx, client, ah, locale)
+	st, err := s.pushMgr.SyncHostGrant(ctx, session.Client, ah, locale)
 	s.mu.Lock()
-	s.pushStatus = st
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return pushbridge.Status{}, context.Canceled
+	}
+	if err == nil || !errors.Is(err, context.Canceled) {
+		s.pushStatus = st
+	}
 	s.mu.Unlock()
 	s.notify()
 	return st, err

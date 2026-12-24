@@ -97,6 +97,7 @@ type TransportConfig struct {
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
 	OnApproved            func()
+	OnRevoked             func(error)
 }
 
 // Transport maintains a live Noise_XK Session and automatically dials or fails
@@ -114,6 +115,7 @@ type Transport struct {
 	onRTTUpdated      func(time.Duration)
 	onWelcome         func(WelcomePayload)
 	onApproved        func()
+	onRevoked         func(error)
 	closeCtx          context.Context
 	closeCancel       context.CancelFunc
 
@@ -187,6 +189,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
 		onApproved:            cfg.OnApproved,
+		onRevoked:             cfg.OnRevoked,
 		closeCtx:              closeCtx,
 		closeCancel:           closeCancel,
 		lanEndpoints:          dedupeStrings(cfg.LANEndpoints),
@@ -562,6 +565,10 @@ func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, 
 			return true, t.Diagnostics(), nil
 		}
 		lastErr = err
+		if IsPhoneRevokedError(err) {
+			t.notifyRevoked(err)
+			return false, t.Diagnostics(), err
+		}
 		var refused *RefusedError
 		if errors.As(err, &refused) {
 			return false, t.Diagnostics(), err
@@ -599,6 +606,12 @@ func (t *Transport) dialOne(
 			sessMu.Unlock()
 			t.handleSessionRTT(s, rtt)
 		},
+		OnRevoked: func(err error) {
+			sessMu.Lock()
+			s := sessRef
+			sessMu.Unlock()
+			t.handleSessionRevoked(s, err)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -624,6 +637,32 @@ func (t *Transport) handleSessionRTT(sess *Session, rtt time.Duration) {
 	}
 }
 
+func (t *Transport) handleSessionRevoked(sess *Session, err error) {
+	if !IsPhoneRevokedError(err) {
+		return
+	}
+	t.mu.RLock()
+	active := !t.closed && (sess == nil || t.session == sess)
+	cb := t.onRevoked
+	t.mu.RUnlock()
+	if active && cb != nil {
+		cb(err)
+	}
+}
+
+func (t *Transport) notifyRevoked(err error) {
+	if !IsPhoneRevokedError(err) {
+		return
+	}
+	t.mu.RLock()
+	active := !t.closed
+	cb := t.onRevoked
+	t.mu.RUnlock()
+	if active && cb != nil {
+		cb(err)
+	}
+}
+
 func (t *Transport) isClosed() bool {
 	t.mu.RLock()
 	closed := t.closed
@@ -632,6 +671,12 @@ func (t *Transport) isClosed() bool {
 }
 
 func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session, reason string) (*Session, error) {
+	var revokedErr error
+	defer func() {
+		if revokedErr != nil {
+			t.notifyRevoked(revokedErr)
+		}
+	}()
 	t.dialMu.Lock()
 	defer t.dialMu.Unlock()
 
@@ -709,6 +754,10 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		}
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
 		// INVITE_INVALID) applies identically on every route; fail fast.
+		if IsPhoneRevokedError(err) {
+			revokedErr = err
+			return nil, err
+		}
 		var refused *RefusedError
 		if errors.As(err, &refused) {
 			return nil, err
