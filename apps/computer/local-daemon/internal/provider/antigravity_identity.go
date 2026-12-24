@@ -31,7 +31,7 @@ func resolveAntigravityAdoptedAccountHash(tracker *QuotaCooldownTracker, spec Op
 		}
 	}
 	// Discovery may already have verified the wrapper before its first Run.
-	if spec.AccountIdentityKnown && pinned.customWrapper {
+	if spec.AccountIdentityKnown && pinned.fileWrapper {
 		return spec.AccountKeyHash
 	}
 	return ""
@@ -65,7 +65,7 @@ func prepareAntigravityOperationHome(
 		ws.AntigravityRuntimeHomeOptions{
 			ExpectedAccountKeyHash: expected,
 			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
-			UseHostKeychain:        pinned.hostKeychainActive && !pinned.customWrapper,
+			UseHostKeychain:        pinned.hostKeychainActive && !pinned.fileWrapper,
 		},
 	)
 }
@@ -114,7 +114,7 @@ type pinnedOperationIdentity struct {
 	hostActiveIdentity      ws.AntigravityPublicIdentity
 	hasHostActiveIdentity   bool
 	hostKeychainActive      bool
-	customWrapper           bool
+	fileWrapper             bool
 }
 
 func resolveRuntimeAccountIdentityState(
@@ -213,6 +213,24 @@ func resolveOperationFailureIdentity(
 	return accountEmail, identityKnown, overridePath, overrideSource
 }
 
+func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
+	// A native executable may have replaced the probed script in place.
+	if !ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		return false
+	}
+	if !p.hostKeychainActive {
+		return true
+	}
+	if spec.AntigravityLoginSource != "" {
+		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore
+	}
+	// Direct callers without a store can still pin the discovered file
+	// account, including a grant with the same subject as the Keychain.
+	return spec.AccountIdentityKnown && p.discoveryAccountKeyHash != "" &&
+		(p.discoveryAccountKeyHash != p.hostActiveIdentity.AccountKeyHash ||
+			p.discoveryAccountKeyHash == p.hostIdentity.AccountKeyHash)
+}
+
 func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationIdentity {
 	pinned := pinnedOperationIdentity{}
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") {
@@ -225,10 +243,10 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		var hostActiveState ws.AntigravityIdentityLookupState
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
-		pinned.customWrapper = ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride)
+		pinned.fileWrapper = pinned.usesFileWrapper(spec)
 		// A confirmed native Keychain login takes precedence over a script
 		// previously observed at this path, even before discovery catches up.
-		if pinned.hasHostActiveIdentity && !pinned.customWrapper && (pinned.hostKeychainActive || !pinned.adoptedIdentity) {
+		if pinned.hasHostActiveIdentity && !pinned.fileWrapper && (pinned.hostKeychainActive || !pinned.adoptedIdentity) {
 			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
 			if activeHash != "" && pinned.accountKeyHash != activeHash {
 				pinned.adoptedIdentity = false
@@ -255,7 +273,7 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 		// treat it as authoritative.
 		return false
 	}
-	if pinned.hostKeychainActive && !pinned.customWrapper &&
+	if pinned.hostKeychainActive && !pinned.fileWrapper &&
 		pinned.hasHostIdentity &&
 		ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
 		return true
@@ -385,7 +403,7 @@ func applyCompletedOperationIdentityAndCooldown(
 		}
 	}
 	isWrapperObserved := isAntigravity && hasObserved &&
-		(pinned.customWrapper ||
+		(pinned.fileWrapper ||
 			(shouldAdoptObserved && (!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
 				(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))))
 	if useSingleAccountCooldown && isWrapperObserved && !shouldAdoptObserved && !credChanged {
@@ -484,6 +502,7 @@ func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
 	return left.AccountEmail == right.AccountEmail &&
 		left.AccountKeyHash == right.AccountKeyHash &&
 		left.AccountIdentityKnown == right.AccountIdentityKnown &&
+		left.AntigravityLoginSource == right.AntigravityLoginSource &&
 		left.ExecutableOverride == right.ExecutableOverride &&
 		left.ExecutableOverrideSource == right.ExecutableOverrideSource
 }

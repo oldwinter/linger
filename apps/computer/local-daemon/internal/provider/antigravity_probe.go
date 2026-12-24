@@ -77,6 +77,7 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			accountIdentityKnown:        probe.AccountIdentityKnown,
 			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
 			accountKeyHash:              probe.AccountKeyHash,
+			antigravityLoginSource:      probe.LoginSource,
 		}
 	}
 	if len(probe.Models.Models) == 0 {
@@ -93,6 +94,7 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		accountIdentityKnown:        probe.AccountIdentityKnown,
 		accountIdentityInconclusive: probe.AccountIdentityInconclusive,
 		accountKeyHash:              probe.AccountKeyHash,
+		antigravityLoginSource:      probe.LoginSource,
 		catalog:                     &probe.Models,
 	}
 }

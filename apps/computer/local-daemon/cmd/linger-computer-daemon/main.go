@@ -2226,7 +2226,8 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
 			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
-			ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
+			AntigravityLoginSource: diagnostic.AntigravityLoginSource,
+			ExecutableOverride:     diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),

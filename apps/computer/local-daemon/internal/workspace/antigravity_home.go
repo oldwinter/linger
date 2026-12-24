@@ -500,8 +500,9 @@ func antigravityCredentialRevision(environment map[string]string, sourceDir stri
 }
 
 type antigravityConfirmedKeychainSegment struct {
-	gen     uint64
-	segment string
+	gen      uint64
+	segment  string
+	keychain bool
 }
 
 var (
@@ -515,7 +516,7 @@ func resetAntigravityConfirmedKeychainSegments() {
 	antigravityConfirmedKeychainMu.Unlock()
 }
 
-func storeAntigravityConfirmedKeychainSegment(sourceDir string, observedGen uint64, segment string) {
+func storeAntigravityConfirmedKeychainSegment(sourceDir string, observedGen uint64, segment string, keychain bool) {
 	if sourceDir == "" || segment == "" {
 		return
 	}
@@ -536,89 +537,60 @@ func storeAntigravityConfirmedKeychainSegment(sourceDir string, observedGen uint
 	}
 	antigravityConfirmedKeychainSegments[sourceDir] = antigravityConfirmedKeychainSegment{
 		gen:     observedGen,
-		segment: segment,
+		segment: segment, keychain: keychain,
 	}
 	antigravityConfirmedKeychainMu.Unlock()
 }
 
-func loadAntigravityConfirmedKeychainSegment(sourceDir string) (string, bool) {
-	if sourceDir == "" {
-		return "", false
-	}
+func loadAntigravityConfirmedKeychainSegment(sourceDir string) (antigravityConfirmedKeychainSegment, bool) {
 	antigravityConfirmedKeychainMu.Lock()
+	defer antigravityConfirmedKeychainMu.Unlock()
 	entry, ok := antigravityConfirmedKeychainSegments[sourceDir]
-	antigravityConfirmedKeychainMu.Unlock()
-	if !ok || entry.segment == "" {
-		return "", false
-	}
-	return entry.segment, true
+	return entry, ok
 }
 
-func writeAntigravityStableKeychainIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
-	_ = writeAntigravityStableKeychainIdentityHashChecked(sum, environment, sourceDir, false)
-}
-
-func writeAntigravityStableKeychainIdentityHashChecked(
-	sum io.Writer,
-	environment map[string]string,
-	sourceDir string,
-	failOnInconclusive bool,
-) (inconclusive bool) {
-	probeGen := currentAntigravityOrcaCacheGen()
+// Return the store along with the hashed observation. In particular, a
+// transient lookup failure must reuse both parts of the last confirmation.
+func writeAntigravityStableKeychainIdentityHash(
+	sum io.Writer, environment map[string]string, sourceDir string, failOnInconclusive bool,
+) (keychain, inconclusive bool) {
+	gen := currentAntigravityOrcaCacheGen()
 	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
-	if eligible {
+	var segment string
+	if !eligible {
+		segment = fmt.Sprintf("storage\x00%s\x00keychain\x00skipped\n", baseline)
+	} else {
 		meta, status, orcaID, orcaStatus, observedGen := probeAntigravityKeychainAndOrcaContextWithGen(context.Background(), environment)
+		gen = observedGen
 		switch status {
 		case AntigravityKeychainFound:
+			keychain = true
+			segment = fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s", AntigravityStorageKeychain, meta.StableIdentityFingerprint())
 			switch orcaStatus {
 			case antigravityOrcaIdentityFound:
-				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00account\x00%s\n",
-					AntigravityStorageKeychain, meta.StableIdentityFingerprint(), orcaID.AccountKeyHash)
-				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
-				_, _ = io.WriteString(sum, seg)
+				segment += "\x00orca\x00account\x00" + orcaID.AccountKeyHash
 			case antigravityOrcaIdentitySignedOut:
-				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00signed_out\n",
-					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
-				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
-				_, _ = io.WriteString(sum, seg)
+				segment += "\x00orca\x00signed_out"
 			case antigravityOrcaIdentityInconclusive:
-				if failOnInconclusive {
-					return true
-				}
-				if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
-					_, _ = io.WriteString(sum, prev)
-				} else {
-					_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
-						AntigravityStorageKeychain, meta.StableIdentityFingerprint())
-				}
-			default:
-				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\n",
-					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
-				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
-				_, _ = io.WriteString(sum, seg)
+				inconclusive = true
 			}
+			segment += "\n"
 		case AntigravityKeychainNotFound:
-			seg := fmt.Sprintf("storage\x00%s\x00keychain\x00not_found\n",
-				AntigravityStorageFileStore)
-			storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
-			_, _ = io.WriteString(sum, seg)
+			segment = fmt.Sprintf("storage\x00%s\x00keychain\x00not_found\n", AntigravityStorageFileStore)
 		default:
-			if failOnInconclusive {
-				return true
-			}
-			if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
-				_, _ = io.WriteString(sum, prev)
-			} else {
-				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
-					AntigravityStorageFileStore)
-			}
+			inconclusive = true
+			segment = fmt.Sprintf("storage\x00%s\x00keychain\x00unavailable\n", AntigravityStorageFileStore)
 		}
-		return false
 	}
-	seg := fmt.Sprintf("storage\x00%s\x00keychain\x00skipped\n", baseline)
-	storeAntigravityConfirmedKeychainSegment(sourceDir, probeGen, seg)
-	_, _ = io.WriteString(sum, seg)
-	return false
+	if !inconclusive {
+		storeAntigravityConfirmedKeychainSegment(sourceDir, gen, segment, keychain)
+	} else if failOnInconclusive {
+		return false, true
+	} else if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
+		segment, keychain = prev.segment, prev.keychain
+	}
+	_, _ = io.WriteString(sum, segment)
+	return keychain, inconclusive
 }
 
 // AntigravityAccountIdentityFingerprint returns a zero-prompt SHA-256
@@ -630,20 +602,8 @@ func writeAntigravityStableKeychainIdentityHashChecked(
 // still changing on account switches, Keychain logout/relogin (`cdat` or
 // absence), and storage mode changes.
 func AntigravityAccountIdentityFingerprint(environment map[string]string) string {
-	sourceDir := AntigravityUserAppDataDir(environment)
-	if sourceDir == "" {
-		return ""
-	}
-	sum := sha256.New()
-	writeAntigravityStableKeychainIdentityHash(sum, environment, sourceDir)
-	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
-	writeAntigravityStableTokenIdentityHash(sum, environment, sourceDir)
-	return hex.EncodeToString(sum.Sum(nil))
-}
-
-func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
-	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
-	writeStableTokenHash(sum, data, err)
+	fingerprint, _ := antigravityAccountIdentityFingerprint(environment, false)
+	return fingerprint
 }
 
 func writeStableTokenHash(sum io.Writer, data []byte, err error) {
@@ -720,10 +680,14 @@ func AntigravitySessionFingerprints(environment map[string]string) (string, stri
 	sum, account := sha256.New(), sha256.New()
 	_, _ = fmt.Fprintf(sum, "source\x00%s\n", sourceDir)
 	both := io.MultiWriter(sum, account)
-	writeAntigravityStableKeychainIdentityHash(both, environment, sourceDir)
+	keychain, _ := writeAntigravityStableKeychainIdentityHash(both, environment, sourceDir, false)
 	writeAntigravityKeyringMarkerHash(both, environment, sourceDir)
 	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
-	writeStableTokenHash(account, data, err)
+	// A wrapper may consume the file, so resident reuse must still track
+	// its grant. An unused file cannot invalidate a Keychain cooldown.
+	if !keychain {
+		writeStableTokenHash(account, data, err)
+	}
 	writeAntigravityResidentTokenIdentityHash(sum, data, err)
 	writeAntigravitySanitizedSettingsHash(sum, environment, sourceDir)
 	return hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(account.Sum(nil))

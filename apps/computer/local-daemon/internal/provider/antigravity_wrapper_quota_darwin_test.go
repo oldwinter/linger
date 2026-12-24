@@ -128,13 +128,14 @@ exec "$TEST_AGY_HELPER" "$@"
 				t.Fatalf("wrapper discovery failed: %v", err)
 			}
 			diag := result.Diagnostics[0]
-			if diag.AccountKeyHash != file.AccountKeyHash || diag.AccountEmail != fileEmail {
+			if diag.AccountKeyHash != file.AccountKeyHash || diag.AccountEmail != fileEmail || diag.AntigravityLoginSource != ws.AntigravityStorageFileStore {
 				t.Error("discovery reported the wrong wrapper account")
 			}
 			spec := OperationSpec{
 				Provider: "antigravity", OperationKind: "run.start", Model: "gemini-pro", Environment: env,
 				ExecutablePath: diag.ExecutablePath, ExecutableOverride: diag.ExecutableOverride, ExecutableOverrideSource: diag.ExecutableOverrideSource,
-				AccountIdentityKnown: diag.AccountIdentityKnown, AccountKeyHash: diag.AccountKeyHash, AccountEmail: diag.AccountEmail,
+				AntigravityLoginSource: diag.AntigravityLoginSource,
+				AccountIdentityKnown:   diag.AccountIdentityKnown, AccountKeyHash: diag.AccountKeyHash, AccountEmail: diag.AccountEmail,
 				TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "scope", TaskID: "task", WorkingDirectory: t.TempDir(),
 			}
 			calls := 0
@@ -216,6 +217,7 @@ func TestAntigravityPathWrapperRelogin(t *testing.T) {
 		{"path", legacy, false},
 		{"configured-same-path", legacy, true},
 		{"path-unified", unified, false},
+		{"same-keychain-account", legacy, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin, work := t.TempDir(), t.TempDir()
@@ -262,22 +264,33 @@ exec "$TEST_ACP" "$@"
 			if err != nil {
 				t.Fatal(err)
 			}
-			const email = "file@example.com"
+			email := "file@example.com"
+			if tc.name == "same-keychain-account" {
+				email = "host@example.com"
+			}
 			for _, stage := range []string{"initial", "relogin", "fresh-tracker"} {
 				if stage == "fresh-tracker" {
 					executor.QuotaCooldown = NewQuotaCooldownTracker(time.Now)
 				}
 				grant := testAntigravityOAuthPayload(t, email, "test", stage)
+				if tc.name == "same-keychain-account" {
+					grant = `{"email":"host@example.com","sub":"host","refresh_token":"` + stage + `"}`
+				}
 				writeAntigravityTestFile(t, source, grant)
 				discovery, err := Discover(t.Context(), opts)
 				if err != nil || len(discovery.Diagnostics) != 1 {
 					t.Fatalf("%s discovery: %v", stage, err)
 				}
 				d := discovery.Diagnostics[0]
-				if d.Status != "ready" || !d.AccountIdentityKnown || d.AccountEmail != email || d.ExecutablePath != canonical || d.ExecutableOverride != "" {
+				if d.Status != "ready" || !d.AccountIdentityKnown || d.AccountEmail != email || d.AntigravityLoginSource != ws.AntigravityStorageFileStore || d.ExecutablePath != canonical || d.ExecutableOverride != "" {
 					t.Fatalf("%s: unexpected wrapper diagnostic %s", stage, d.Status)
 				}
 				spec.ExecutablePath = d.ExecutablePath
+				spec.AntigravityLoginSource = d.AntigravityLoginSource
+				if stage == "fresh-tracker" {
+					// Also exercise callers with only the public account fields.
+					spec.AntigravityLoginSource = ""
+				}
 				spec.AccountKeyHash, spec.AccountEmail, spec.AccountIdentityKnown = d.AccountKeyHash, d.AccountEmail, d.AccountIdentityKnown
 				op, err := executor.Start(t.Context(), spec, func(context.Context, protocol.Event) error { return nil })
 				if err != nil {

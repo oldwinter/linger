@@ -35,7 +35,7 @@ func wrapAntigravityProbePrepareError(err error) error {
 
 // AntigravityProbe reports authentication, model availability, and the
 // non-secret active account email plus local-only effective account key hash
-// when observable from the effective token file. An explicit login requirement
+// and login source when observable. An explicit login requirement
 // remains authoritative even when process cleanup fails.
 type AntigravityProbe struct {
 	// Stage identifies the last probe step for local failure diagnostics.
@@ -43,9 +43,10 @@ type AntigravityProbe struct {
 	AuthenticationRequired      bool
 	Models                      ModelList
 	AccountEmail                string
-	AccountIdentityKnown        bool   `json:"-"`
-	AccountIdentityInconclusive bool   `json:"-"`
-	AccountKeyHash              string `json:"-"`
+	AccountIdentityKnown        bool                                            `json:"-"`
+	AccountIdentityInconclusive bool                                            `json:"-"`
+	AccountKeyHash              string                                          `json:"-"`
+	LoginSource                 localworkspace.AntigravityCredentialStorageMode `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -135,22 +136,38 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return result, err
 	}
 	env := invocationEnvironment(inv)
-	if localworkspace.AntigravityUserAppDataDir(env) == "" {
+	sourceDir := localworkspace.AntigravityUserAppDataDir(env)
+	if sourceDir == "" {
 		return result, errors.New("Antigravity probe requires HOME")
 	}
+	// A script can simply forward to agy. First ask for an empty session
+	// without exposing a stale file login to a Keychain-capable process.
+	identity, state, keychain := localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	probe := func(useKeychain bool) (AntigravityProbe, error) {
+		return probeAntigravityLogin(ctx, inv, opts, env, identity, state, useKeychain)
+	}
+	result, err := probe(keychain)
+	if err != nil || !keychain || !opts.CustomWrapper || !result.AuthenticationRequired || result.Stage != "session_new" || ctx.Err() != nil {
+		return result, err
+	}
+	// Only an explicit ACP authentication challenge warrants a second
+	// empty session in a fresh file-backed home. Never retry a prompt.
+	if !localworkspace.ReadAntigravityAppDataTokenState(sourceDir).Exists {
+		return result, nil
+	}
+	return probe(false)
+}
+
+func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
+	identity localworkspace.AntigravityPublicIdentity, lookupState localworkspace.AntigravityIdentityLookupState, useKeychain bool,
+) (AntigravityProbe, error) {
+	result := AntigravityProbe{Stage: "prepare"}
 	probeArgs, workDir, appDataDir, release, err := prepareAntigravityProbeWithAppData(opts.TempBase)
 	if err != nil {
 		return result, err
 	}
 	defer release()
-	// Pin the native store before seeding the probe. Reuse that lookup for
-	// attribution unless the child supplies its own identity.
-	var identity localworkspace.AntigravityPublicIdentity
-	var lookupState localworkspace.AntigravityIdentityLookupState
-	var homeOptions localworkspace.AntigravityRuntimeHomeOptions
-	if !opts.CustomWrapper {
-		identity, lookupState, homeOptions.UseHostKeychain = localworkspace.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
-	}
+	homeOptions := localworkspace.AntigravityRuntimeHomeOptions{UseHostKeychain: useKeychain}
 	if err := localworkspace.SeedAntigravityAppDataDirWithOptions(appDataDir, env, homeOptions); err != nil {
 		return result, wrapAntigravityProbePrepareError(err)
 	}
@@ -248,7 +265,11 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
-			CustomWrapper:             opts.CustomWrapper,
+			CustomWrapper:             opts.CustomWrapper && !useKeychain,
+		}
+		result.LoginSource = localworkspace.AntigravityStorageFileStore
+		if useKeychain && !signal.TokenModified && !signal.KeyringUnavailableCreated {
+			result.LoginSource = localworkspace.AntigravityStorageKeychain
 		}
 		if signal.CustomWrapper || signal.TokenModified || signal.KeyringUnavailableCreated {
 			identity, lookupState = localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)

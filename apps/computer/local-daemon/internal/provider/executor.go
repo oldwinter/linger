@@ -70,8 +70,9 @@ type OperationSpec struct {
 	Provider                                string
 	ExecutablePath                          string
 	AccountEmail                            string
-	AccountKeyHash                          string `json:"-"`
-	AccountIdentityKnown                    bool   `json:"-"`
+	AccountKeyHash                          string                                          `json:"-"`
+	AccountIdentityKnown                    bool                                            `json:"-"`
+	AntigravityLoginSource                  localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string

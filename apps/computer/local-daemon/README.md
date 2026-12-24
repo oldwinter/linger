@@ -1069,8 +1069,11 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
 
 - Discovery runs `agy --version`, then an ACP `initialize`, then an empty
   `session/new` in an isolated temporary directory. The probe uses the same
-  login source as execution. A script with a shebang is treated as a wrapper
-  even if it is named `agy` and found on `PATH`. The resident Daemon (and the
+  login source as execution. With an active macOS Keychain, the first probe
+  omits file logins, including for scripts on `PATH`. Only a script that
+  receives an ACP authentication challenge on the first empty session can
+  retry with a file login in a fresh directory. No prompt is retried.
+  The resident Daemon (and the
   control CLI when a validated private state directory exists) allocates each
   probe directory under `<state>/operation-tmp` (falling back to the OS
   temporary directory when no private temp base is configured), and reports
@@ -1104,14 +1107,16 @@ sign-in is absent and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is present).
   `runner-diagnostics.log`. When the native CLI uses macOS Keychain,
   preparation keeps sanitized settings and removes old isolated OAuth files
   after retiring the home's parked process. The user's files are untouched.
-  File-based runs and custom wrappers can still use the user's
+  A forwarding script uses the same Keychain account and model group
+  cooldown as the native CLI. Changing an unused file login preserves that
+  cooldown. File-based runs can still use the user's
   OAuth token files (`antigravity-oauth-token`,
   `antigravity-oauth-token-unified`, and `antigravity-oauth-token-unified-session`)
   and `settings.json` from `~/.gemini/antigravity-cli`. Preparation keeps
   in-home access token refreshes when the grant is unchanged. Signing in
   again with the same account replaces a copy of the previous host grant
   after retiring that home's parked process. A wrapper can keep an
-  independent grant for its adopted account across host login changes.
+  separate legacy grant for its adopted account across host login changes.
   Replacing the script with a native CLI using Keychain at the same path
   ends that file-based selection.
 - Turn outcomes report `Outcome.CompactionCount` by counting newly appended

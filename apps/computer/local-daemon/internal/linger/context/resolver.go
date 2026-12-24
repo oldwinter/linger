@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
@@ -27,8 +28,9 @@ type ProviderInstallation struct {
 	ExecutablePath           string
 	EntryPath                string
 	AccountEmail             string
-	AccountKeyHash           string `json:"-"`
-	AccountIdentityKnown     bool   `json:"-"`
+	AccountKeyHash           string                                          `json:"-"`
+	AccountIdentityKnown     bool                                            `json:"-"`
+	AntigravityLoginSource   localworkspace.AntigravityCredentialStorageMode `json:"-"`
 	ExecutableOverride       string
 	ExecutableOverrideSource string
 	Environment              map[string]string
@@ -436,6 +438,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		AccountEmail:             installation.AccountEmail,
 		AccountKeyHash:           installation.AccountKeyHash,
 		AccountIdentityKnown:     installation.AccountIdentityKnown,
+		AntigravityLoginSource:   installation.AntigravityLoginSource,
 		ExecutableOverride:       installation.ExecutableOverride,
 		ExecutableOverrideSource: installation.ExecutableOverrideSource,
 		WorkingDirectory:         workingDirectory,

@@ -1293,7 +1293,7 @@ func TestAntigravityOrcaStaleGenerationCannotReturnOldAccountOrOverwriteFallback
 
 	// Explicitly attempt a stale-generation segment write and verify fallback stays B.
 	sourceDir := AntigravityUserAppDataDir(env)
-	storeAntigravityConfirmedKeychainSegment(sourceDir, 0, "stale-segment-a\n")
+	storeAntigravityConfirmedKeychainSegment(sourceDir, 0, "stale-segment-a\n", true)
 	InvalidateAntigravityOrcaIdentityCache()
 	// Next Orca call times out (inconclusive): fallback segment MUST still produce fpB!
 	fpFallback := AntigravityAccountIdentityFingerprint(env)
