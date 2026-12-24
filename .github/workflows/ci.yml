@@ -1162,6 +1162,7 @@ jobs:
           # restrict NTFS workspace linking to root lint tooling + service-kit +
           # teamhub-cli instead of linking all 1,500+ monorepo packages.
           save-pnpm-verified: ${{ github.event_name == 'push' }}
+          cache-node-modules: false
           pnpm-filters: ". @linger/service-kit... @linger/teamhub-cli..."
       # Restore read-only from the Windows Go module and build caches that
       # computer_go_windows saves on main.

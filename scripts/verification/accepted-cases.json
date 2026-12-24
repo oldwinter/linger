@@ -32,7 +32,8 @@
     "scripts/verification/verification.test.ts › requires every Web, smoke and real identity including the separate login setup",
     "scripts/verification/verification.test.ts › requires one successful first attempt for each accepted Playwright identity",
     "scripts/verification/verification.test.ts › reviews assertion-only edits to planned tests, discovery and governance on either side of a move",
-    "scripts/verification/verification.test.ts › reviews both ends of moves, edits, deletions and discovery changes"
+    "scripts/verification/verification.test.ts › reviews both ends of moves, edits, deletions and discovery changes",
+    "scripts/verification/verification.test.ts › uses a bounded default static batch without overriding callers"
   ],
   "unit": [
     "apps/web/src/app/route-error-surfaces.test.tsx › FullPageRouteErrorSurface auto-recovery and v2 states › cancels pending timers and aborts in-flight probes on unmount",
@@ -68,8 +69,9 @@
     "apps/web/src/app/route-error-surfaces.test.tsx › FullPageRouteErrorSurface chunk-load failure fallback › retries loading the v2 chunk on online instead of poisoning the lazy loader",
     "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › deduplicates same-frame double clicks on bulk delete and bulk move (#1768)",
     "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › does not offer a move for a document without a personal placement",
-    "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › keeps the failed documents selected and names them",
-    "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › moves every selected document through its placement and rereads once",
+    "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › keeps the entire selection and dialog on an atomic move failure",
+    "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › moves every selected document atomically and rereads once",
+    "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › allows exactly 500 files and blocks oversized submissions without truncating",
     "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › starts a newly opened folder or view with an empty selection",
     "apps/web/src/features/library/use-library-bulk-actions.test.tsx › useLibraryBulkActions › trashes selected documents and reports the count"
   ],
