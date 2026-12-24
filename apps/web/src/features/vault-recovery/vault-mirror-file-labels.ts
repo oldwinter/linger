@@ -4,8 +4,8 @@ import type { Translate } from "@/i18n/language";
 import { vaultRecoveryMessages as m } from "./vault-recovery.messages";
 
 // Reserve literal names too: a helper may already be called "Atlas (1)".
-function numberDuplicates(labels: Map<string, string>, reserved?: string) {
-  const used = new Set(reserved ? [reserved] : []);
+function numberDuplicates(labels: Map<string, string>, ...reserved: string[]) {
+  const used = new Set(reserved);
   const next = new Map<string, number>();
   for (const label of labels.values()) {
     if (used.has(label)) next.set(label, 1);
@@ -44,19 +44,23 @@ function containsActor(value: string, actors: Iterable<string>) {
   return false;
 }
 
-// Only skill packages use scoped directories and versioned Markdown files.
-// Keep account-like segments out of labels even when nested inside a skill.
+// Display names may contain handles or slash commands. A mailbox needs a
+// local part and a dotted domain. A slash alone does not make a path.
+const mailbox = /[^\s/@]+@(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}/u;
+const localPath = /\\|(?:^|\s)(?:[A-Za-z]:|~)\/|(?:^|\s)\/[^\s/]*\/|^\/\S+$/u;
+
 function hasAccount(path: string, kind: VaultMirrorTreeEntry["asset_kind"]) {
   if (!path.includes("@")) return false;
-  if (kind !== "agent_skill_file" || !/^skills\/[^/@]+\//u.test(path))
-    return true;
-  const parts = path.split("/");
-  return parts.some((part, index) => {
-    if (!part.includes("@")) return false;
-    return index < parts.length - 1
-      ? !/^@[\w.-]+$/u.test(part)
-      : !/^[^@\s]+@v\d+(?:\.\d+)*\.md$/iu.test(part);
-  });
+  const skill = kind === "agent_skill_file" && /^skills\/[^/@]+\//u.test(path);
+  // Inside a package, a numeric version or scale before the file extension
+  // can look like a domain. Other address-shaped segments remain private.
+  return path
+    .split("/")
+    .some(
+      (part) =>
+        mailbox.test(part) &&
+        !(skill && /^[^@]+@v?\d+(?:\.\d+)*x?(?:\.[\w-]+)?$/iu.test(part)),
+    );
 }
 
 function displayLabel(
@@ -133,11 +137,13 @@ export function mirrorFileRows(
       directory || entry.asset_kind?.startsWith("agent_")
         ? actor || (directory ? "dir:" + directory : "name:" + name)
         : "";
-    if (!key) owners.set(key, t(m.mirrorGroupProfile));
-    else if (
+    if (
+      key &&
       name &&
+      !(directory?.includes("--") && name.includes(directory)) &&
       !containsActor(name, privateIds) &&
-      !/(?:^|\s)(?:[A-Za-z]:|~)?\/\S|\\|\S@|@\S/u.test(name)
+      !localPath.test(name) &&
+      !mailbox.test(name)
     ) {
       const prior = owners.get(key);
       if (!prior || name < prior) owners.set(key, name);
@@ -150,13 +156,14 @@ export function mirrorFileRows(
   });
 
   // Assign ordinals on the complete tree, before filtering or hiding advanced files.
-  const headings = new Map(owners);
+  const profile = t(m.mirrorGroupProfile);
   const fallback = t(m.mirrorGroupAgents);
   for (const [key, labels] of files) {
-    if (!owners.has(key)) owners.set(key, fallback);
+    if (key && !owners.has(key)) owners.set(key, fallback);
     numberDuplicates(labels);
   }
-  numberDuplicates(owners, fallback);
+  numberDuplicates(owners, fallback, profile);
+  owners.set("", profile);
   // Either part may itself contain the separator, including localized journals.
   const names = new Map<string, string>();
   for (const { entry, key } of rows) {
@@ -168,7 +175,7 @@ export function mirrorFileRows(
     entry,
     key,
     label,
-    heading: headings.get(key) ?? owners.get(key)!,
+    heading: owners.get(key)!,
     accessibleName: names.get(entry.relative_path)!,
   }));
 }

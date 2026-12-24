@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -238,32 +239,35 @@ function renderPage(options?: {
     defaultOptions: { queries: { retry: false } },
   });
   const client = options?.client ?? makeFakeClient();
+  const page = (isExpertOverride?: boolean) => (
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter
+        initialEntries={[
+          options?.initialEntry ?? "/t/ten_demo/settings/recovery",
+        ]}
+      >
+        <Routes>
+          <Route
+            element={
+              <VaultRecoveryPage
+                client={client}
+                desktopBridge={options?.desktopBridge}
+                isExpertOverride={isExpertOverride}
+                tenantId="ten_demo"
+              />
+            }
+            path="/t/:tenantId/settings/recovery"
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+  const view = render(page(options?.isExpertOverride));
   return {
     client,
     queryClient,
-    ...render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter
-          initialEntries={[
-            options?.initialEntry ?? "/t/ten_demo/settings/recovery",
-          ]}
-        >
-          <Routes>
-            <Route
-              element={
-                <VaultRecoveryPage
-                  client={client}
-                  desktopBridge={options?.desktopBridge}
-                  isExpertOverride={options?.isExpertOverride}
-                  tenantId="ten_demo"
-                />
-              }
-              path="/t/:tenantId/settings/recovery"
-            />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    ),
+    ...view,
+    setExpert: (expert: boolean) => view.rerender(page(expert)),
   };
 }
 
@@ -445,10 +449,29 @@ describe("VaultRecoveryPage", () => {
           undefined,
           "agent_skill_file",
         );
-      const [version, scoped, ...privateRows] = mirrorFileRows(
+      const examples = [
+        ["docs/guide@v2.md", "Ops @ Tokyo"],
+        ["packages/@scope/README.md", "A: Support"],
+        ["scripts/tool@v2.ts", "Ops@Work"],
+        ["assets/icon@2x.svg", "@Writer"],
+        ["docs/guide@2.0.md", "Writer@v2"],
+        ["docs/@index.md", "/plan Helper"],
+        ["packages/react@19/README.md", "UI /UX"],
+      ] as const;
+      const rows = mirrorFileRows(
+        examples.map(([path, name], i) => skill(String(i), path, name)),
+        expert,
+        translate,
+      );
+      for (const [i, [path, name]] of examples.entries()) {
+        expect(rows[i]!.label).toBe("skills/ui-kit/" + path);
+        expect(rows[i]!.heading).toBe(name);
+        expect(rows[i]!.accessibleName).toBe(`skills/ui-kit/${path} · ${name}`);
+      }
+      const privateRows = mirrorFileRows(
         [
-          skill("a", "docs/guide@v2.md", "Ops @ Tokyo"),
-          skill("b", "packages/@scope/README.md", "A: Support"),
+          skill("a", "docs/private@example.invalid", "private@example.invalid"),
+          skill("b", "docs/file.md", "C:\\Users\\private"),
           skill(
             "c",
             "docs/private@example.invalid.md",
@@ -464,17 +487,34 @@ describe("VaultRecoveryPage", () => {
         expert,
         translate,
       );
-      expect(version!.accessibleName).toBe(
-        "skills/ui-kit/docs/guide@v2.md · Ops @ Tokyo",
-      );
-      expect(scoped!.accessibleName).toBe(
-        "skills/ui-kit/packages/@scope/README.md · A: Support",
-      );
       for (const row of privateRows) {
         expect(row.accessibleName).not.toMatch(/private|@|Users|act_secret/u);
       }
     },
   );
+
+  it("reserves the global heading and matches each numbered heading to its button", () => {
+    const global = translate(m.mirrorGroupProfile);
+    const files = [
+      mirrorEntry("profile/RULES.md", undefined, undefined, "rules"),
+      mirrorEntry("agents/first/SOUL.md", "Atlas", "act_z"),
+      mirrorEntry("agents/last/SOUL.md", "Atlas", "act_a"),
+      mirrorEntry("agents/other/SOUL.md", global, "act_c"),
+    ];
+    const rows = mirrorFileRows(files, true, translate);
+    expect(rows.map((row) => row.heading)).toEqual([
+      global,
+      "Atlas (2)",
+      "Atlas (1)",
+      `${global} (1)`,
+    ]);
+    for (const row of rows) {
+      expect(row.accessibleName).toBe(`${row.label} · ${row.heading}`);
+    }
+    expect(mirrorFileRows(files.reverse(), true, translate)).toEqual(
+      rows.reverse(),
+    );
+  });
 
   it.each([
     ["en", true],
@@ -521,7 +561,10 @@ describe("VaultRecoveryPage", () => {
         added_lines: 0,
         removed_lines: 0,
       }));
-      const { queryClient } = renderPage({ client, isExpertOverride: expert });
+      const { queryClient, setExpert } = renderPage({
+        client,
+        isExpertOverride: expert,
+      });
       const label = expert ? "MEMORY.md" : translate(m.simpleLabelMemory);
       const rules = expert ? "profile/RULES.md" : translate(m.simpleLabelRules);
       const button = (name: string) => screen.getByRole("button", { name });
@@ -529,6 +572,9 @@ describe("VaultRecoveryPage", () => {
         name: `${label} · Atlas (2)`,
       });
       expect(summer.textContent).toBe(label);
+      expect(screen.getByText("Atlas (2)").parentElement).toContainElement(
+        summer,
+      );
       expect(within(summer).getByTitle(label)).toHaveTextContent(label);
       expect(summer).not.toHaveAccessibleDescription();
       expect(button(`${label} (1) · Atlas (1)`)).toBeVisible();
@@ -585,6 +631,18 @@ describe("VaultRecoveryPage", () => {
       expect(
         screen.getByTestId("vault-mirror-detail-header"),
       ).toHaveTextContent(target);
+      setExpert(!expert);
+      await act(() => setLanguage(language === "en" ? "zh-CN" : "en"));
+      const nextLabel = expert ? translate(m.simpleLabelMemory) : "MEMORY.md";
+      const current = button(`${nextLabel} · Atlas (2)`);
+      expect(current).toHaveAttribute("aria-current", "true");
+      expect(screen.getByText("Atlas (2)").parentElement).toContainElement(
+        current,
+      );
+      expect(screen.getByTestId("vault-mirror-detail-meta")).toHaveTextContent(
+        translate(m.readOnlyBadge),
+      );
+      expect(screen.getByText("Summer notes")).toBeVisible();
       expect(client.applyEdits).not.toHaveBeenCalled();
       expect(client.discardEdits).not.toHaveBeenCalled();
     },
