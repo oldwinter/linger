@@ -10,6 +10,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createBrowserRoomMessageOutbox,
   createMemoryRoomMessageOutbox,
+  roomMessageReceipt,
+  StaleRoomMessageIntent,
   type PersistedRoomMessageIntent,
 } from "./room-message-outbox";
 
@@ -35,6 +37,41 @@ describe("Browser Room Message Outbox recovery", () => {
     });
     return { outbox: createBrowserRoomMessageOutbox(), connections, openSpy };
   }
+
+  it("rejects late writes after a receipt, deletion or account clearing", async () => {
+    const { outbox } = setup();
+    const other = createBrowserRoomMessageOutbox();
+    const intent = failedIntent();
+    const receipt = roomMessageReceipt(intent, "confirmed");
+    await outbox.put({ ...intent, status: "sending" });
+    await other.put(receipt, "update");
+    await expect(outbox.put(intent, "sending")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    expect(await other.list(intent.scope)).toMatchObject([
+      { body: "", attachmentInputs: [], confirmedMessageId: "confirmed" },
+    ]);
+    await other.remove(intent.scope, intent.clientId);
+    await expect(outbox.put(intent, "sending")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    await outbox.put({ ...intent, status: "unknown" });
+    await expect(outbox.put(intent, "failed")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    await expect(
+      outbox.remove(intent.scope, intent.clientId, "failed"),
+    ).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+    await outbox.put(intent);
+    await other.clearAccount(intent.scope.accountId);
+    await expect(outbox.put(intent, "update")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    await expect(outbox.put(receipt, "update")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    expect(await other.list(intent.scope)).toEqual([]);
+  });
 
   it.each(["close", "forced", "versionchange"])(
     "restores the same intent after %s without reloading",

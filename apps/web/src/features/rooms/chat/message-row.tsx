@@ -198,6 +198,9 @@ export interface PendingRoomMessage {
   }>;
   body: string;
   contextMessages: TeamHubMessage[];
+  contextDocumentVersionIds?: readonly string[];
+  documentReferences?: readonly unknown[];
+  skillReferences?: readonly unknown[];
   clientId: string;
   // Epoch milliseconds of the first send; retries keep it.
   createdAt: number;
@@ -1905,6 +1908,22 @@ export function PendingMessageRow({
   const mentions = Array.isArray(message.mentions)
     ? message.mentions.filter(Boolean)
     : EMPTY_MESSAGE_MENTIONS;
+  const canRestore =
+    message.status === "failed" &&
+    !attachments.length &&
+    !message.contextDocumentVersionIds?.length &&
+    !message.documentReferences?.length &&
+    !message.skillReferences?.length &&
+    contextMessages.length <= 1;
+  const uncertain = t(composerMessages.deliveryUnconfirmed);
+  const actionHint =
+    message.failure?.reason === "attachment_unavailable" && attachments[0]
+      ? t(composerMessages.retryUpload, { name: attachments[0].filename })
+      : message.failure?.reason === "outbox_cancel_failed" ||
+          message.failure?.reason === "local_storage_full" ||
+          message.failure?.reason === "draft_restore_failed"
+        ? message.error
+        : undefined;
   const botBubble = useOwnBotBubblePresentation(
     resolveTargetBotForMessage({
       directAgentPeer,
@@ -1926,6 +1945,7 @@ export function PendingMessageRow({
           <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
         }
         role="alert"
+        title={message.error}
         tone="warning"
       >
         {t(composerMessages.outboxCleanupFailed)}
@@ -2033,7 +2053,11 @@ export function PendingMessageRow({
           <div
             className="mt-1 flex items-center justify-end gap-1 text-xs"
             role="alert"
-            title={message.error}
+            title={
+              message.failure?.reason === "delivery_interrupted"
+                ? uncertain
+                : message.error
+            }
           >
             <span
               aria-hidden="true"
@@ -2044,13 +2068,18 @@ export function PendingMessageRow({
                   : "bg-app-danger",
               )}
             />
-            <span className="text-app-muted">
-              {message.status === "unknown"
-                ? t(composerMessages.deliveryUnconfirmed)
-                : t(chatMessages.notSent)}
+            <span className="min-w-0 text-right text-app-muted">
+              <span className="block">
+                {message.status === "unknown"
+                  ? uncertain
+                  : t(chatMessages.notSent)}
+              </span>
+              {actionHint ? (
+                <span className="block break-words">{actionHint}</span>
+              ) : null}
             </span>
             <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
-            {message.status === "failed" &&
+            {canRestore &&
             onRestoreToDraft &&
             (body.trim().length > 0 || contextMessages.length > 0) ? (
               <Button

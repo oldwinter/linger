@@ -21,6 +21,8 @@ import {
 import {
   browserRoomMessageOutbox,
   roomMessageReceipt,
+  sameScope,
+  StaleRoomMessageIntent,
   type PersistedRoomMessageIntent,
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
@@ -101,15 +103,25 @@ export function useRoomMessageDelivery({
   const outboxAccountId = outboxScope.accountId;
   const outboxRoomId = outboxScope.roomId;
   const outboxTenantId = outboxScope.tenantId;
+  const activeScope = useRef(outboxScope);
+  const removing = useRef(new Set<string>());
+  const unsaved = useRef(new Set<string>());
 
   const clearReceipt = useCallback(
     async (receipt: OutgoingMessage) => {
       try {
         await outbox.remove(receipt.scope, receipt.clientId);
-      } catch {
+      } catch (error) {
+        if (!sameScope(activeScope.current, receipt.scope)) return;
         setOutgoing((items) => [
           ...items.filter((item) => item.clientId !== receipt.clientId),
-          { ...receipt, ...clientFailure("outbox_cleanup_failed") },
+          {
+            ...receipt,
+            failure: {
+              reason: "outbox_cleanup_failed",
+              storageFull: isStorageFull(error),
+            },
+          },
         ]);
       }
     },
@@ -117,12 +129,14 @@ export function useRoomMessageDelivery({
   );
 
   useEffect(() => {
-    if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
     const scope = {
       accountId: outboxAccountId,
       roomId: outboxRoomId,
       tenantId: outboxTenantId,
     };
+    if (!sameScope(activeScope.current, scope)) setOutgoing([]);
+    activeScope.current = scope;
+    if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
     let canceled = false;
     setOutboxFailure(undefined);
     async function restore() {
@@ -131,36 +145,52 @@ export function useRoomMessageDelivery({
         // Such a draft belongs to the paused queue, never to automatic retry.
         const saved = await outbox.list(scope);
         if (canceled) return;
-        const restored = saved.filter((intent) => {
-          if ("awaitingQueueCheck" in intent) return false;
-          if (!intent.confirmedMessageId) return true;
-          void clearReceipt(intent);
-          return false;
-        });
-        const normalized = restored.map(normalizeRestoredIntent);
-        setOutgoing((current) => {
-          const currentIds = new Set(current.map((item) => item.clientId));
-          return [
-            ...current,
-            ...normalized.filter((item) => !currentIds.has(item.clientId)),
-          ];
-        });
-        const normalizationWrites = normalized.flatMap((intent, index) =>
-          intent === restored[index] ? [] : [outbox.put(intent)],
+        // Publish the room's initial snapshot even for an empty Outbox.
+        // Records awaiting another tab's lock can arrive independently.
+        setOutgoing((items) =>
+          items.filter((item) => sameScope(item.scope, scope)),
         );
-        const results = await Promise.allSettled(normalizationWrites);
-        if (canceled) return;
-        if (results.every((result) => result.status === "fulfilled")) {
-          return;
-        }
-        const failure = results.find(
-          (result): result is PromiseRejectedResult =>
-            result.status === "rejected",
+        await Promise.all(
+          saved.map((snapshot) =>
+            withDeliveryLock(snapshot, async () => {
+              if (canceled || "awaitingQueueCheck" in snapshot) return;
+              // The owner may have finished (or logged out) since the initial list.
+              const intent = outbox.get
+                ? await outbox.get(scope, snapshot.clientId)
+                : snapshot;
+              if (
+                canceled ||
+                !intent ||
+                "awaitingQueueCheck" in intent ||
+                abortControllersRef.current.has(intent.clientId)
+              )
+                return;
+              if (intent.confirmedMessageId) {
+                await clearReceipt(intent);
+                return;
+              }
+              const normalized = normalizeRestoredIntent(intent);
+              if (intent !== normalized) {
+                try {
+                  await outbox.put(normalized, "sending");
+                } catch (error) {
+                  if (canceled || error instanceof StaleRoomMessageIntent)
+                    return;
+                  setOutboxFailure({
+                    reason: "normalization_failed",
+                    detail: storageFailureDetail(error),
+                  });
+                }
+              }
+              if (!canceled)
+                setOutgoing((items) =>
+                  items.some((item) => item.clientId === intent.clientId)
+                    ? items
+                    : [...items, normalized],
+                );
+            }),
+          ),
         );
-        setOutboxFailure({
-          detail: storageFailureDetail(failure?.reason),
-          reason: "normalization_failed",
-        });
       } catch (error) {
         if (canceled) return;
         setOutboxFailure({
@@ -170,8 +200,36 @@ export function useRoomMessageDelivery({
       }
     }
     void restore();
+    const unsubscribe = outbox.onRemoval?.(() => {
+      const pending = outgoingRef.current.filter(
+        (item) =>
+          sameScope(item.scope, scope) &&
+          item.status !== "sending" &&
+          !unsaved.current.has(item.clientId),
+      );
+      if (!pending.length) return;
+      void outbox
+        .list(scope)
+        .then((saved) => {
+          if (canceled) return;
+          const missing = pending.filter(
+            (item) =>
+              !saved.some(
+                (row) =>
+                  row.clientId === item.clientId &&
+                  (!row.confirmedMessageId || !!item.confirmedMessageId),
+              ),
+          );
+          if (missing.length)
+            setOutgoing((items) =>
+              items.filter((item) => !missing.includes(item)),
+            );
+        })
+        .catch(() => undefined);
+    });
     return () => {
       canceled = true;
+      unsubscribe?.();
     };
   }, [clearReceipt, outbox, outboxAccountId, outboxRoomId, outboxTenantId]);
 
@@ -212,13 +270,38 @@ export function useRoomMessageDelivery({
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
 
-  async function commitOutgoing(
+  function commitOutgoing(
     current: OutgoingMessage,
     onAccepted?: () => void,
     onCommitted?: (messageId: string, createdAt?: string) => void,
     validateQueuedSend?: () => boolean,
+  ) {
+    if (
+      abortControllersRef.current.has(current.clientId) ||
+      removing.current.has(current.clientId)
+    )
+      return Promise.resolve(false);
+    const controller = new AbortController();
+    abortControllersRef.current.set(current.clientId, controller);
+    return withDeliveryLock(current, () =>
+      deliver(current, controller, onAccepted, onCommitted, validateQueuedSend),
+    ).finally(() => {
+      if (abortControllersRef.current.get(current.clientId) === controller)
+        abortControllersRef.current.delete(current.clientId);
+    });
+  }
+
+  async function deliver(
+    current: OutgoingMessage,
+    controller: AbortController,
+    onAccepted?: () => void,
+    onCommitted?: (messageId: string, createdAt?: string) => void,
+    validateQueuedSend?: () => boolean,
   ): Promise<boolean> {
-    if (abortControllersRef.current.has(current.clientId)) {
+    if (
+      controller.signal.aborted ||
+      !sameScope(current.scope, activeScope.current)
+    ) {
       return false;
     }
 
@@ -227,9 +310,7 @@ export function useRoomMessageDelivery({
     deliveryTailRef.current = new Promise<void>((resolve) => {
       releaseDelivery = resolve;
     });
-    const controller = new AbortController();
-    abortControllersRef.current.set(current.clientId, controller);
-    const sending = sendingIntent(current);
+    let sending = sendingIntent(current);
     replaceOutgoing(sending);
     let retryStarted = false;
     let didCommit = false;
@@ -255,18 +336,28 @@ export function useRoomMessageDelivery({
               heldByPerson: true as const,
             }
           : sending;
-        const durableWrite = outbox.put(durable);
+        const durableWrite = outbox.put(
+          durable,
+          current.status === "sending" || unsaved.current.has(current.clientId)
+            ? undefined
+            : current.status === "failed"
+              ? "failed"
+              : "update",
+        );
         durableWritesRef.current.set(current.clientId, durableWrite);
         await durableWrite;
+        unsaved.current.delete(current.clientId);
         durableWritesRef.current.delete(current.clientId);
       } catch (error) {
+        if (error instanceof StaleRoomMessageIntent) throw error;
         if (validateQueuedSend) {
           setOutgoing((items) =>
             items.filter((item) => item.clientId !== sending.clientId),
           );
           throw new RoomMessageOutboxPersistenceError(error);
         }
-        const failed = outboxPersistenceFailedIntent(sending, error);
+        if (current.status === "sending") unsaved.current.add(current.clientId);
+        const failed = outboxPersistenceFailedIntent(current, error);
         replaceOutgoing(failed);
         throw new RoomMessageOutboxPersistenceError(error);
       }
@@ -298,13 +389,27 @@ export function useRoomMessageDelivery({
       if (!validateQueuedSend) networkStartedRef.current.add(current.clientId);
       const result = await composition.createMessage({
         attachments: sending.attachmentInputs,
+        uploadAttempts: sending.uploadAttempts,
+        saveUploadAttempts: async (attempts) => {
+          sending = { ...sending, uploadAttempts: attempts };
+          const updated = validateQueuedSend
+            ? {
+                ...sending,
+                awaitingQueueCheck: true,
+                heldByPerson: true as const,
+              }
+            : sending;
+          await outbox.put(updated, "update");
+        },
         beforePost,
         onPostStarted: validateQueuedSend
           ? () => {
               networkStartedRef.current.add(current.clientId);
               // Once posted, navigation must recover the normal unknown intent.
               // A failed promotion leaves the safer paused copy in the queue.
-              attemptedWrite = outbox.put(sending).catch(() => undefined);
+              attemptedWrite = outbox
+                .put(sending, "update")
+                .catch(() => undefined);
             }
           : undefined,
         body: sending.wireBody,
@@ -385,12 +490,18 @@ export function useRoomMessageDelivery({
       const receipt = roomMessageReceipt(sending, result.message.id);
       // Even if storage is full, deletion may still succeed. A local failure
       // cannot change the server's acceptance into a failed send.
-      await outbox.put(receipt).catch(() => undefined);
+      await outbox.put(receipt, "update").catch(() => undefined);
       await clearReceipt(receipt);
       return true;
       // The response is authoritative and already appended. Realtime gap and
       // reconnect recovery still refresh history when it is actually missing.
     } catch (error) {
+      if (error instanceof StaleRoomMessageIntent) {
+        setOutgoing((items) =>
+          items.filter((item) => item.clientId !== current.clientId),
+        );
+        return false;
+      }
       if (withdrawn) {
         setOutgoing((items) =>
           items.filter((item) => item.clientId !== sending.clientId),
@@ -403,11 +514,21 @@ export function useRoomMessageDelivery({
       }
       if (!controller.signal.aborted) {
         if (attemptedWrite) await attemptedWrite;
-        const failed = failedIntent(sending, error);
+        const failed = failedIntent(
+          sending,
+          error,
+          current.status === "unknown",
+        );
         replaceOutgoing(failed);
         try {
-          await outbox.put(failed);
+          await outbox.put(failed, "update");
         } catch (persistenceError) {
+          if (persistenceError instanceof StaleRoomMessageIntent) {
+            setOutgoing((items) =>
+              items.filter((item) => item.clientId !== current.clientId),
+            );
+            return false;
+          }
           replaceOutgoing(
             outboxPersistenceFailedIntent(failed, persistenceError),
           );
@@ -425,9 +546,6 @@ export function useRoomMessageDelivery({
       }
       await previousDelivery;
       releaseDelivery();
-      if (abortControllersRef.current.get(current.clientId) === controller) {
-        abortControllersRef.current.delete(current.clientId);
-      }
       durableWritesRef.current.delete(current.clientId);
       networkStartedRef.current.delete(current.clientId);
       cancelWritesRef.current.delete(current.clientId);
@@ -490,6 +608,7 @@ export function useRoomMessageDelivery({
         status: attachmentsWereStaged ? "ready" : "staging",
       })),
       body: value.body,
+      deliveryLock: globalThis.crypto?.randomUUID?.(),
       clientId:
         value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId(),
       contextDocumentVersionIds:
@@ -556,30 +675,79 @@ export function useRoomMessageDelivery({
       void clearReceipt(current);
       return;
     }
-    void commitOutgoing(current).catch(() => undefined);
+    // Only a person's retry after TeamHub explicitly rejects an unavailable
+    // upload may refresh the file. The message key never changes.
+    const retry =
+      current.failure?.reason === "attachment_unavailable"
+        ? {
+            ...current,
+            uploadAttempts: current.attachmentInputs.map(
+              (_, i) => (current.uploadAttempts?.[i] ?? 0) + 1,
+            ),
+          }
+        : current;
+    void commitOutgoing(retry).catch(() => undefined);
   }
 
-  async function cancelMessage(clientId: string) {
+  async function cancelMessage(clientId: string, restore?: () => void) {
     const current = outgoing.find((item) => item.clientId === clientId);
-    if (!current) return;
+    if (!current || removing.current.has(clientId)) return;
+    if (
+      restore &&
+      (current.status !== "failed" || abortControllersRef.current.has(clientId))
+    )
+      return;
     abortControllersRef.current.get(clientId)?.abort();
     if (networkStartedRef.current.has(clientId)) {
       const unknown = canceledAfterNetworkStartedIntent(current);
       replaceOutgoing(unknown);
-      const cancelWrite = outbox.put(unknown).catch((error) => {
+      const cancelWrite = outbox.put(unknown, "update").catch((error) => {
+        if (error instanceof StaleRoomMessageIntent) {
+          setOutgoing((items) =>
+            items.filter((item) => item.clientId !== clientId),
+          );
+          return;
+        }
         replaceOutgoing(outboxPersistenceFailedIntent(unknown, error));
       });
       cancelWritesRef.current.set(clientId, cancelWrite);
       await cancelWrite;
       return;
     }
+    removing.current.add(clientId);
     try {
-      await durableWritesRef.current.get(clientId);
-      await outbox.remove(current.scope, clientId);
+      if (!unsaved.current.has(clientId)) {
+        await durableWritesRef.current.get(clientId);
+        if (current.status === "sending")
+          await outbox.remove(current.scope, clientId);
+        else await outbox.remove(current.scope, clientId, current.status);
+      }
     } catch (error) {
-      replaceOutgoing(outboxCancelFailedIntent(current, error));
+      if (error instanceof StaleRoomMessageIntent) {
+        setOutgoing((items) =>
+          items.filter((item) => item.clientId !== clientId),
+        );
+        return;
+      }
+      const failed = restore
+        ? {
+            ...current,
+            ...clientFailure(
+              isStorageFull(error)
+                ? "local_storage_full"
+                : "draft_restore_failed",
+            ),
+          }
+        : outboxCancelFailedIntent(current);
+      replaceOutgoing(failed);
+      if (current.status === "unknown")
+        await outbox.put(failed, "update").catch(() => undefined);
       return;
+    } finally {
+      removing.current.delete(clientId);
     }
+    unsaved.current.delete(clientId);
+    if (sameScope(activeScope.current, current.scope)) restore?.();
     setOutgoing((items) => items.filter((item) => item.clientId !== clientId));
     // Nothing shows a canceled Message's images again.
     for (const { file } of current.attachmentInputs ?? []) {
@@ -681,14 +849,12 @@ function canceledAfterNetworkStartedIntent(
   };
 }
 
-function outboxCancelFailedIntent(
-  intent: OutgoingMessage,
-  error: unknown,
-): OutgoingMessage {
+function outboxCancelFailedIntent(intent: OutgoingMessage): OutgoingMessage {
   return {
     ...intent,
-    ...clientFailure("outbox_cancel_failed", storageFailureDetail(error)),
-    status: "failed",
+    ...clientFailure("outbox_cancel_failed"),
+    heldByPerson: true,
+    status: intent.status === "unknown" ? "unknown" : "failed",
   };
 }
 
@@ -710,10 +876,21 @@ function sendingIntent(intent: OutgoingMessage): OutgoingMessage {
 function failedIntent(
   intent: OutgoingMessage,
   error: unknown,
+  uncertain: boolean,
 ): OutgoingMessage {
-  // TeamHub's refusal is final and says why in its own words; anything else
-  // leaves the outcome open, which is a reason this client words itself.
-  const refused = error instanceof TeamHubError;
+  // A gateway timeout can follow a commit. A later rejection only describes
+  // that retry, not what happened to the earlier request.
+  const refused =
+    !uncertain &&
+    error instanceof TeamHubError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.code !== "IDEMPOTENCY_KEY_REUSED";
+  const unavailable =
+    error instanceof TeamHubError &&
+    error.code === "ATTACHMENT_UPLOAD_UNAVAILABLE" &&
+    intent.attachmentInputs.length > 0;
   const message = refused ? error.message : undefined;
   return {
     ...intent,
@@ -722,9 +899,14 @@ function failedIntent(
       error: message,
       status: "failed",
     })),
-    ...(refused
-      ? { error: message, failure: undefined }
-      : clientFailure("delivery_unconfirmed")),
+    ...(unavailable
+      ? {
+          ...clientFailure("attachment_unavailable"),
+          heldByPerson: true as const,
+        }
+      : refused
+        ? { error: message, failure: undefined }
+        : clientFailure("delivery_unconfirmed")),
     status: refused ? "failed" : "unknown",
   };
 }
@@ -740,11 +922,23 @@ function outboxPersistenceFailedIntent(
       error: undefined,
       status: "failed",
     })),
-    ...(error instanceof DOMException && error.name === "QuotaExceededError"
+    ...(isStorageFull(error)
       ? clientFailure("local_storage_full")
-      : clientFailure("local_save_failed", storageFailureDetail(error))),
-    status: "failed",
+      : clientFailure("local_save_failed")),
+    status: intent.status === "unknown" ? "unknown" : "failed",
   };
+}
+
+function isStorageFull(error: unknown) {
+  return error instanceof DOMException && error.name === "QuotaExceededError";
+}
+
+function withDeliveryLock<T>(
+  intent: OutgoingMessage,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!intent.deliveryLock || !globalThis.navigator?.locks) return run();
+  return navigator.locks.request(`linger-outbox-${intent.deliveryLock}`, run);
 }
 
 function normalizeRestoredIntent(intent: PersistedRoomMessageIntent) {

@@ -11,6 +11,48 @@ import {
 import { roomMessageSender } from "./room-message-sender";
 
 describe("roomMessageSender", () => {
+  it("replays the successful upload attempt after reload without storing its credential", async () => {
+    const upload = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("upload failed"))
+      .mockResolvedValue({ id: "secret upload token" });
+    const first = senderClient(upload);
+    const second = senderClient(upload);
+    const failed = vi.fn<TestRouteHandler>(() => {
+      throw new Error("reply lost");
+    });
+    first.server.on("POST", "/v0/rooms/{roomId}/messages", failed);
+    const sent = vi.fn<TestRouteHandler>(() => committedLiveMessage());
+    second.server.on("POST", "/v0/rooms/{roomId}/messages", sent);
+    const save = vi.fn(async (_attempts: number[]) => {});
+    const input = {
+      attachments: [{ clientId: "file", file: new File(["a"], "a.txt") }],
+      body: "one",
+      idempotencyKey: "message-test-reload-1",
+      mentions: [],
+      roomId: "room-1",
+      saveUploadAttempts: save,
+    };
+    const sender = roomMessageSender(first.client);
+    await expect(sender.createMessage(input)).rejects.toThrow();
+    await expect(sender.createMessage(input)).rejects.toThrow();
+    expect(save).toHaveBeenCalledWith([1]);
+    expect(save.mock.invocationCallOrder[0]).toBeLessThan(
+      failed.mock.invocationCallOrder[0]!,
+    );
+    await roomMessageSender(second.client).createMessage({
+      ...input,
+      uploadAttempts: save.mock.calls[0]![0],
+    });
+    expect(upload.mock.calls.map((call) => call[2])).toEqual([
+      "message-test-reload-1:attachment:file",
+      "message-test-reload-1:attachment:file:retry:1",
+      "message-test-reload-1:attachment:file:retry:1",
+    ]);
+    expect(sent.mock.calls[0]?.[0].body).toEqual(
+      failed.mock.calls[0]?.[0].body,
+    );
+  });
   it("checks queue withdrawal after the text-only await and before POST", async () => {
     const { client, server } = senderClient(vi.fn());
     const create = vi.fn<TestRouteHandler>(() => committedLiveMessage());

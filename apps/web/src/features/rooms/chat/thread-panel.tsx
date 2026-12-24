@@ -556,12 +556,13 @@ function ThreadPanelContent({
         (item) => item.clientId === clientId,
       );
       if (!pending || !composerRef.current) return;
-      composerRef.current.restoreDraft({
-        body: pending.body,
-        mentions: pending.mentions,
-        mentionTokens: pending.mentionTokens,
+      await conversation.delivery.cancelMessage(clientId, () => {
+        composerRef.current?.restoreDraft({
+          body: pending.body,
+          mentions: pending.mentions,
+          mentionTokens: pending.mentionTokens,
+        });
       });
-      await conversation.delivery.cancelMessage(clientId);
     },
     [conversation.delivery, conversation.pendingMessages],
   );
@@ -798,7 +799,11 @@ function ThreadPanelContent({
                       message={message}
                       onCancel={conversation.delivery.cancelMessage}
                       onOpenProfile={onOpenProfile}
-                      onRestoreToDraft={handleRestorePendingReply}
+                      onRestoreToDraft={
+                        message.contextMessages.length
+                          ? undefined
+                          : handleRestorePendingReply
+                      }
                       onRetry={conversation.delivery.retryMessage}
                       startsGroup={
                         hasLeadingNotice ||

@@ -597,6 +597,9 @@ describe("Room Chat", () => {
       "title",
       "Fixture staging failed.",
     );
+    expect(
+      screen.queryByRole("button", { name: "Restore to draft" }),
+    ).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
     expect(screen.queryByLabelText("Selected reply context")).toBeNull();
     expect(screen.getByLabelText("Message Room")).toHaveValue("");
