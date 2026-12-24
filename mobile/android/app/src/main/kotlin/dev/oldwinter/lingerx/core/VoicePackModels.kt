@@ -260,6 +260,7 @@ fun isVoicePackTimestampFresh(
 data class PendingVoiceResume(
     val roomId: String,
     val createdAtEpochMs: Long,
+    val owner: String? = null,
 ) {
     fun isFresh(nowEpochMs: Long, ttlMs: Long = VOICE_PACK_RESUME_TTL_MS): Boolean =
         roomId.isNotBlank() && isVoicePackTimestampFresh(createdAtEpochMs, nowEpochMs, ttlMs)

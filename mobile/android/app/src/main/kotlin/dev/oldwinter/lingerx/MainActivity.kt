@@ -3,7 +3,6 @@ package dev.oldwinter.lingerx
 import dev.oldwinter.lingerx.ui.components.LocalReviewEdits
 import androidx.compose.runtime.key
 import dev.oldwinter.lingerx.ui.screens.ChatRoutineEditor
-import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.core.canStartRoutine
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
@@ -15,6 +14,7 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import androidx.core.view.WindowCompat
 import android.provider.Settings
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.core.content.ContextCompat
@@ -53,12 +53,21 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import dev.oldwinter.lingerx.ui.screens.LocalBotOperations
+import dev.oldwinter.lingerx.ui.screens.rememberBotOperations
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +83,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
@@ -81,6 +91,16 @@ import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.botWorkspace
+import dev.oldwinter.lingerx.core.canWriteRoom
+import dev.oldwinter.lingerx.core.restricted
+import dev.oldwinter.lingerx.ui.screens.AccountCheck
+import dev.oldwinter.lingerx.core.roomForAccess
+import dev.oldwinter.lingerx.core.identityKey
+import dev.oldwinter.lingerx.ui.screens.BotHome
+import dev.oldwinter.lingerx.ui.screens.BotChatHeader
+import dev.oldwinter.lingerx.ui.screens.LocalClosedTabs
+import dev.oldwinter.lingerx.ui.screens.LocalBotWorkspace
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.VoicePackInstallReceiver
 import dev.oldwinter.lingerx.core.WorkIdentityScopeKey
@@ -115,6 +135,7 @@ import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
+import dev.oldwinter.lingerx.ui.screens.rememberRunStop
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
@@ -154,7 +175,7 @@ private sealed interface TopLevelDestination {
     data class Helpers(val route: AppRoute) : TopLevelDestination
 }
 
-private data class ActiveToastPayload(
+internal data class ActiveToastPayload(
     val message: String,
     val isError: Boolean,
     val actionLabel: String?,
@@ -195,7 +216,7 @@ class MainActivity : FragmentActivity() {
             val state by viewModel.uiState.collectAsState()
             val voiceState by viewModel.voiceController.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
-            val isConnectCamera = state.route is AppRoute.Connect
+            val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
 
             LaunchedEffect(osDark) {
                 // Never fall into demo on cold start (#620): an unpaired device
@@ -221,12 +242,12 @@ class MainActivity : FragmentActivity() {
             }
 
             val interceptBack = when (val currentRoute = state.route) {
-                is AppRoute.Main -> currentRoute.tab != RootTab.ROOMS
-                is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
+                is AppRoute.Main -> currentRoute.tab != RootTab.FEED
+                is AppRoute.Connect -> state.connectBackDestination() != null
                 else -> true
             }
-            BackHandler(enabled = interceptBack) {
-                viewModel.navigateBack()
+            BackHandler(enabled = (interceptBack || state.restricted) && !state.core.biometricLocked) {
+                if (state.restricted) viewModel.returnToOriginalAccount(state) else viewModel.navigateBack()
             }
 
             LocalizedContextProvider(languagePref = state.core.prefs.language) {
@@ -237,19 +258,75 @@ class MainActivity : FragmentActivity() {
                     adaptive = adaptive,
                 ) {
                     val colors = TownTheme.colors
+                    // A Compose sheet owns a separate window. Remove the entire workspace
+                    // while locked so no sheet, navigation target or toast survives above it.
+                    val locked = state.core.biometricLocked
+                    val lockTitle = stringResource(R.string.settings_lock_title)
+                    val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
+                    LaunchedEffect(locked, biometricAvailable) {
+                        if (!locked) {
+                            biometricError = null
+                        } else if (biometricAvailable) {
+                            promptUnlock(lockTitle, lockSubtitle)
+                        }
+                    }
+                    if (locked) {
+                        // Android keeps a dismissed dialog surface for its exit animation.
+                        // Put an opaque, non-animated lock above those surfaces, with
+                        // no workspace or interactive controls in the activity beneath.
+                        Box(Modifier.fillMaxSize().background(colors.canvas))
+                        Dialog(
+                            onDismissRequest = { onBackPressedDispatcher.onBackPressed() },
+                            properties = DialogProperties(
+                                usePlatformDefaultWidth = false,
+                                decorFitsSystemWindows = false,
+                                dismissOnClickOutside = false,
+                            ),
+                        ) {
+                            val view = LocalView.current
+                            val cover = (view.parent as? DialogWindowProvider)?.window
+                            SideEffect {
+                                if (cover != null) {
+                                    cover.setWindowAnimations(0)
+                                    cover.setDimAmount(0f)
+                                    WindowCompat.getInsetsController(cover, view).apply {
+                                        isAppearanceLightStatusBars = !isDark
+                                        isAppearanceLightNavigationBars = !isDark
+                                    }
+                                }
+                            }
+                            BiometricLockScreen(
+                                onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
+                                biometricAvailable = biometricAvailable,
+                                errorMessage = biometricError,
+                                onDismissError = { biometricError = null },
+                                onOpenSecuritySettings = { openSecuritySettings() },
+                                onDisableLockAndUnlock = {
+                                    biometricError = null
+                                    viewModel.settings.setBiometricLock(false)
+                                    viewModel.settings.reportBiometricLocked(false)
+                                },
+                            )
+                        }
+                        return@TownTheme
+                    }
+                    if (state.restricted) {
+                        AccountCheck(state) { viewModel.returnToOriginalAccount(state) }
+                        return@TownTheme
+                    }
                     val showNavRail = adaptive.useNavRail &&
                         state.route !is AppRoute.Connect &&
                         state.route !is AppRoute.Voice &&
                         !((state.route as? AppRoute.LocalChat)?.returnRoute is AppRoute.Connect) &&
                         !((state.route as? AppRoute.OnDeviceSettings)?.returnRoute is AppRoute.Connect)
                     val showMinimizedVoice = state.minimizedVoice != null && state.route !is AppRoute.Voice
-                    var lastMinimizedVoice by remember { mutableStateOf(state.minimizedVoice) }
+                    var lastMinimizedVoice by remember(state.identityKey()) { mutableStateOf(state.minimizedVoice) }
                     if (state.minimizedVoice != null) {
                         lastMinimizedVoice = state.minimizedVoice
                     }
 
                     val activeToast = rememberActiveToast(state = state, viewModel = viewModel)
-                    var lastToast by remember { mutableStateOf(activeToast) }
+                    var lastToast by remember(state.identityKey()) { mutableStateOf(activeToast) }
                     if (activeToast != null) {
                         lastToast = activeToast
                     }
@@ -267,6 +344,7 @@ class MainActivity : FragmentActivity() {
                     )
 
                     val showSessionExpiredBanner = !state.core.demoMode &&
+                        state.core.activeHost != null &&
                         state.core.phase == "expired" &&
                         state.route !is AppRoute.Connect &&
                         state.route !is AppRoute.Voice
@@ -309,7 +387,7 @@ class MainActivity : FragmentActivity() {
                                             title = minVoice.agentName,
                                             elapsedSeconds = voiceState.elapsedSeconds,
                                             onResume = { viewModel.resumeVoice() },
-                                            onEndCall = { viewModel.endVoice() },
+                                            onEndCall = { viewModel.endVoice(state) },
                                             agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
                                                 ?: state.libraryScope.actorAvatars[minVoice.agentId],
                                             agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
@@ -394,40 +472,14 @@ class MainActivity : FragmentActivity() {
                             onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
                         )
 
-                        // App Lock cover: the Go core sets biometric_locked on cold start
-                        // and on suspend while prefs.biometric_lock is on.
-                        val locked = state.core.biometricLocked && state.core.prefs.biometricLock
                         val pendingPair = state.pendingPairConfirmation
-                        if (!locked && !state.core.biometricLocked && pendingPair != null) {
+                        if (pendingPair != null) {
                             DeepLinkPairConfirmSheet(
                                 pending = pendingPair,
-                                activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
+                                activeHost = state.core.activeHost,
                                 busy = state.busy,
                                 onConfirm = { viewModel.confirmPendingPair() },
                                 onDismiss = { viewModel.cancelPendingPair() },
-                            )
-                        }
-                        val lockTitle = stringResource(R.string.settings_lock_title)
-                        val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
-                        LaunchedEffect(locked, biometricAvailable) {
-                            if (!locked) {
-                                biometricError = null
-                            } else if (biometricAvailable) {
-                                promptUnlock(lockTitle, lockSubtitle)
-                            }
-                        }
-                        if (locked) {
-                            BiometricLockScreen(
-                                onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
-                                biometricAvailable = biometricAvailable,
-                                errorMessage = biometricError,
-                                onDismissError = { biometricError = null },
-                                onOpenSecuritySettings = { openSecuritySettings() },
-                                onDisableLockAndUnlock = {
-                                    biometricError = null
-                                    viewModel.settings.setBiometricLock(false)
-                                    viewModel.settings.reportBiometricLocked(false)
-                                },
                             )
                         }
                     }
@@ -445,8 +497,8 @@ class MainActivity : FragmentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
-        tap.pushPayloadJson?.let(viewModel::notifyPushOpened)
-        tap.deepLinkUri?.let(viewModel::handleDeepLink)
+        if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
+        else tap.deepLinkUri?.let(viewModel::handleDeepLink)
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
@@ -496,8 +548,14 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
+        viewModel.setVoiceForeground(true)
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
+    }
+
+    override fun onPause() {
+        viewModel.setVoiceForeground(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -565,7 +623,7 @@ private fun LocalizedContextProvider(
 }
 
 @Composable
-private fun rememberActiveToast(
+internal fun rememberActiveToast(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
 ): ActiveToastPayload? {
@@ -657,12 +715,23 @@ private fun LingerRootRouter(
     biometricAvailable: Boolean,
     onRequestCameraPermission: () -> Unit,
 ) {
-    val holder = rememberSaveableStateHolder()
+    val holder = androidx.compose.runtime.key(state.identityKey()) { rememberSaveableStateHolder() }
+    val operations = rememberBotOperations(state, viewModel)
+    val catalog by operations.state.collectAsState()
+    val workspace = remember(state.identityKey(), state.core, state.roomsScope, state.liveScope, state.libraryScope.agents,
+        state.libraryScope.actorAvatars, catalog.agents, catalog.agentAvailability, catalog.actorAvatars) {
+        state.botWorkspace(catalog)
+    }
     CompositionLocalProvider(
+        LocalBotOperations provides operations,
+        LocalClosedTabs provides remember(state.identityKey()) { androidx.compose.runtime.mutableStateMapOf<String, Set<String>>() },
+        LocalBotWorkspace provides workspace,
         LocalTabStates provides holder,
         LocalReviewEdits provides viewModel.reviewEdits.session(state),
     ) {
-        WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+        androidx.compose.runtime.key(state.identityKey()) {
+            WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+        }
     }
 }
 
@@ -680,7 +749,7 @@ private fun WorkspaceRouter(
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
-    var lastMainTab by remember { mutableStateOf(RootTab.ROOMS) }
+    var lastMainTab by remember { mutableStateOf(RootTab.FEED) }
     val currentMainTab = (state.route as? AppRoute.Main)?.tab
     if (currentMainTab != null) {
         lastMainTab = currentMainTab
@@ -978,12 +1047,15 @@ private fun WorkspaceRouter(
                         )
                     }
 
-                    TownBottomBar(
-                        activeTab = activeMainTab,
-                        unreadRooms = state.core.unreadRoomTotal,
-                        needsYouCount = state.pendingCount(),
-                        onSelect = { viewModel.selectTab(it) },
-                    )
+                    if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) {
+                        TownBottomBar(
+                            activeTab = activeMainTab,
+                            unreadRooms = LocalBotWorkspace.current.unread,
+                            needsYouCount = LocalBotWorkspace.current.needsYou,
+                            waitingBots = LocalBotWorkspace.current.waitingBots,
+                            onSelect = { viewModel.selectTab(it) },
+                        )
+                    }
                 }
             }
         }
@@ -1040,8 +1112,9 @@ private fun FoldableWorkspaceRouter(
     Row(modifier = Modifier.fillMaxSize()) {
         TownNavigationRail(
             activeTab = railTab,
-            unreadRooms = state.core.unreadRoomTotal,
-            needsYouCount = state.pendingCount(),
+            unreadRooms = LocalBotWorkspace.current.unread,
+            needsYouCount = LocalBotWorkspace.current.needsYou,
+            waitingBots = LocalBotWorkspace.current.waitingBots,
             online = state.core.online,
             isDemo = state.core.demoMode,
             onSelect = { viewModel.selectTab(it) },
@@ -1332,6 +1405,9 @@ private fun RenderMainTabContent(
     biometricAvailable: Boolean,
 ) {
     when (tab) {
+        RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY ->
+            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") { BotHome(tab, state, viewModel) }
+        RootTab.PREFERENCES -> RenderMoreDestination(state, viewModel, biometricAvailable, null, true)
         RootTab.ROOMS -> RenderRoomsDestination(state = state, viewModel = viewModel, selectedRoomId = null)
         RootTab.LIVE -> RenderLiveDestination(state = state, viewModel = viewModel)
         RootTab.WORK -> RenderWorkDestination(state = state, viewModel = viewModel)
@@ -1386,20 +1462,23 @@ private fun RenderRoomChatDestination(
             )
         val identity = state.identityKey()
         var routineSource by remember(identity, roomId) { mutableStateOf<String?>(null) }
-        val room = state.roomsScope.rooms.singleOrNull { it.id == roomId && it.tenantId == identity.tenantId }
+        val room = state.roomForAccess(roomId)
+        val writable = state.canWriteRoom(roomId)
         val source = detail.messages.firstOrNull { it.id == routineSource }
-        if (room != null && source?.canStartRoutine(room, state.core.currentActorId()) == true) {
+        if (writable && room != null && source?.canStartRoutine(room, state.core.currentActorId()) == true) {
             key(identity, room.id, source.id) {
                 ChatRoutineEditor(state, room, viewModel, source.id) { routineSource = null }
             }
         }
         RoomChatScreen(
             detail = detail,
-            onDraftRoutine = if (room != null && state.nativeCoreActive) {
+            onStopRun = if (writable) rememberRunStop(detail, state, viewModel) else null,
+            header = { options -> BotChatHeader(state, viewModel, detail, showBackButton, options) },
+            onDraftRoutine = if (writable && state.nativeCoreActive) {
                 { routineSource = it }
             } else null,
-            scopedDraft = viewModel.roomDraft(roomId),
-            replayCore = state.core.takeIf { state.nativeCoreActive && state.roomsScope.rooms.any { it.id == roomId && !it.isLeft } },
+            scopedDraft = if (writable) viewModel.roomDraft(roomId) else null,
+            replayCore = state.core.takeIf { state.nativeCoreActive && writable },
             onBack = { viewModel.navigateBack() },
             onStartVoice = { viewModel.openVoice(roomId) },
             onDraftChange = { viewModel.setDraft(roomId, it) },
@@ -1411,13 +1490,15 @@ private fun RenderRoomChatDestination(
                 viewModel.submitDecision(roomId, decisionId, submission, origin = state, onDone = onDone)
             },
             currentActorId = state.core.currentActorId(),
+            canWrite = writable,
+            checkingAccount = state.core.isConnected && state.core.online && state.core.identity == null,
             nativeCoreActive = state.nativeCoreActive,
             onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },
             onSetParticipation = { status -> viewModel.setRoomParticipation(roomId, status) },
             onMarkRead = { viewModel.markRoomRead(roomId) },
             onOpenRunWatch = { runId -> viewModel.openRunWatch(roomId, runId) },
             returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
-            chatActions = viewModel.chatActions,
+            chatActions = if (writable) viewModel.chatActions else null,
             onTearOff = { messageId, title, settings ->
                 viewModel.companion.saveCommute(title, settings, messageId = messageId) { ok ->
                     if (ok) viewModel.openPinnedCards()
@@ -1534,7 +1615,7 @@ private fun RenderLiveDestination(
             onReplyTerminal = { term, text -> viewModel.replyBlockedTerminal(term, text) },
             onOpenTerminals = { viewModel.openTerminals(RootTab.LIVE) },
             onOpenTerminalDetail = { addr, compId ->
-                viewModel.openTerminalDetail(address = addr, computerId = compId, returnToLive = true)
+                viewModel.openTerminalDetail(address = addr, computerId = compId, returnTab = RootTab.LIVE)
             },
             onWatchRun = { roomId, runId -> viewModel.openRunWatch(roomId, runId) },
             roomNames = state.roomsScope.rooms.associate { it.id to it.name },
@@ -1617,11 +1698,13 @@ private fun RenderMoreDestination(
     viewModel: LingerAppViewModel,
     biometricAvailable: Boolean,
     selectedDetailSection: SettingsDetailSection?,
+    preferences: Boolean = false,
 ) {
-    LocalTabStates.current.SaveableStateProvider("more") {
+    LocalTabStates.current.SaveableStateProvider(if (preferences) "preferences" else "more") {
         val settingsUi by viewModel.settings.ui.collectAsState()
         val voicePackState by viewModel.voicePack.state.collectAsState()
         MoreScreen(
+            onBackToFeed = if (preferences) ({ viewModel.selectTab(RootTab.FEED) }) else null,
             core = state.core, library = state.libraryScope, settings = state.settingsScope, settingsUi = settingsUi,
             controller = viewModel.settings, nativeCoreActive = state.nativeCoreActive,
             biometricAvailable = biometricAvailable,
@@ -1752,7 +1835,7 @@ private fun RenderTerminalsDestination(
         controller = viewModel.terminals,
         onBack = { viewModel.navigateBack() },
         onOpenDetail = { address, computerId ->
-            viewModel.openTerminalDetail(address = address, computerId = computerId, returnToLive = false)
+            viewModel.openTerminalDetail(address = address, computerId = computerId)
         },
         onOpenConnect = { viewModel.openConnect() },
         selectedAddress = selectedAddress,

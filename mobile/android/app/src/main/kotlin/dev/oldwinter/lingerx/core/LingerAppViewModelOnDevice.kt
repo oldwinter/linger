@@ -38,7 +38,7 @@ internal fun LingerAppViewModel.navigateBackFromOnDeviceRoute(route: AppRoute): 
             uiState.value.core.activeHost != null ||
             uiState.value.settingsScope.hosts.isNotEmpty()
         ) {
-            AppRoute.Main(RootTab.ROOMS)
+            AppRoute.Main(RootTab.FEED)
         } else {
             AppRoute.Connect
         }

@@ -89,7 +89,6 @@ import dev.oldwinter.lingerx.core.stripMarkdownPreview
 import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.LocalModes
-import dev.oldwinter.lingerx.ui.components.ModeInvitation
 import dev.oldwinter.lingerx.ui.components.SimpleActivityRow
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
@@ -262,7 +261,6 @@ fun RoomsScreen(
     val pinnedMsg = stringResource(R.string.rooms_pinned_toast)
     val unpinnedMsg = stringResource(R.string.rooms_unpinned_toast)
     val leftToastFmt = stringResource(R.string.participation_left_toast)
-    val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
 
     fun toggleUnreadWithToast(latestRoom: RoomListItemDto) {
         val prevUnread = latestRoom.unreadMessageCount
@@ -286,7 +284,6 @@ fun RoomsScreen(
     fun requestParticipationChange(latestRoom: RoomListItemDto) {
         if (latestRoom.isLeft) {
             onSetParticipation(latestRoom.id, RoomParticipation.JOINED)
-            onShowToast(rejoinedToastFmt.format(latestRoom.name), null, null)
         } else {
             leaveTarget = latestRoom
         }
@@ -474,11 +471,6 @@ fun RoomsScreen(
                 }
             }
 
-            ModeInvitation(
-                !roomList.isScrollInProgress && !searchOpen && !showCreateSheet && actionsTarget == null && leaveTarget == null &&
-                    !showOrganizeSheet && moveSectionTarget == null && sectionActionsTarget == null &&
-                    deleteSectionTarget == null && sectionEditorState == null,
-            )
             if (!searchOpen) topBanner?.invoke()
             if (simple && topPending == null && !searchOpen) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
             if (!simple && (searchOpen || filter != RoomsFilter.ALL)) {

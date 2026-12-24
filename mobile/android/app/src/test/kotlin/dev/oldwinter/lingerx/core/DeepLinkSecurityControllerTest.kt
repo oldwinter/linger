@@ -36,10 +36,102 @@ class DeepLinkSecurityControllerTest {
         primaryUrl = "https://192.168.1.10:48210",
     )
 
+    private val connected = CoreScopeDto(phase = "connected", tenantId = "t",
+        activeHost = existingHost.copy(accountId = "a", tenantId = "t"),
+        identity = CurrentIdentityDto(listOf(ActorDto("me", "t", "human")), AccountRefDto("a")))
+
     private fun expectedGroupedSha256(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val hex = digest.take(8).joinToString("") { b -> "%02X".format(b.toInt() and 0xFF) }
         return "${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}"
+    }
+
+    @Test fun coldOrUnlockRouteMustWaitForTheSelectedAccountAndOnlyRunOnce() {
+        val target = "lingerx://room/second_page"
+        val host = existingHost.copy(accountId = "a", tenantId = "t")
+        val h = Harness(LingerUiState(settingsScope = SettingsScopeDto(hosts = listOf(host), activeHost = host)))
+        h.controller.handleDeepLink(target)
+        h.state = h.state.copy(nativeCoreActive = true)
+        h.controller.flushPendingIfReady()
+        assertEquals(target, h.controller.pendingDeepLink)
+        h.state = h.state.copy(core = CoreScopeDto(activeHost = host, phase = "connected", sseState = "connected"))
+        h.controller.flushPendingIfReady()
+        assertTrue(h.dispatched.isEmpty())
+        h.state = h.state.copy(core = h.state.core.copy(identity = CurrentIdentityDto(
+            listOf(ActorDto("me", "t", "human")), AccountRefDto("a")), tenantId = "t"))
+        repeat(2) { h.controller.flushPendingIfReady() }
+        assertEquals(listOf(target), h.routedLinks)
+        assertNull(h.controller.pendingDeepLink)
+    }
+
+    @Test fun quarantineNeverDispatchesOrReplaysARoomLink() {
+        val h = Harness(LingerUiState(nativeCoreActive = true, workspaceBlocked = true))
+        h.controller.handleDeepLink("lingerx://room/secret")
+        h.state = h.state.copy(workspaceBlocked = false)
+        h.controller.flushPendingIfReady()
+        assertTrue(h.dispatched.isEmpty())
+        assertNull(h.controller.pendingDeepLink)
+    }
+
+    @Test fun savedHostHydrationCannotDismissAPairPreviewOrCarryItAcrossAccounts() {
+        val boot = LingerUiState(settingsScope = SettingsScopeDto(activeHost = connected.activeHost))
+        for (locked in listOf(false, true)) {
+            val h = Harness(boot.copy(nativeCoreActive = locked, core = CoreScopeDto(biometricLocked = locked)))
+            val uri = if (locked) relayPairUri() else lanPairUri()
+            h.controller.handleDeepLink(uri)
+            h.state = boot.copy(nativeCoreActive = true)
+            assertTrue(h.controller.holdsStartup(h.state))
+            h.controller.flushPendingIfReady()
+            assertTrue(h.controller.holdsStartup(h.state))
+            assertEquals(boot.route, h.state.route)
+            val preview = checkNotNull(h.state.pendingPairConfirmation)
+            assertEquals(uri, preview.rawUri)
+            assertEquals(preview, h.state.withWorkspaceCore(connected).pendingPairConfirmation)
+            assertNull(h.state.withWorkspaceCore(connected.copy(activeHost =
+                connected.activeHost!!.copy(accountId = "other"))).pendingPairConfirmation)
+            h.controller.cancelPendingPair()
+            assertFalse(h.controller.holdsStartup(h.state))
+            assertNull(h.state.withWorkspaceCore(connected).pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+        }
+    }
+
+    @Test fun waitingRoomLinkNeverCrossesProfilesOrSurvivesRevocation() {
+        val target = "lingerx://room/shared"
+        val boot = LingerUiState(nativeCoreActive = true, settingsScope = SettingsScopeDto(activeHost = connected.activeHost))
+        for (cancel in listOf(false, true)) {
+            val h = Harness(boot)
+            h.controller.handleDeepLink(target)
+            assertEquals(target, h.controller.pendingDeepLink)
+            if (cancel) h.controller.revoke()
+            h.state = boot.copy(core = if (cancel) connected else connected.copy(
+                activeHost = connected.activeHost!!.copy(id = "different")))
+            h.controller.flushPendingIfReady()
+            assertNull(h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+        }
+    }
+
+    @Test fun unlockWaitsForNativeAcknowledgmentAndANewerLockAlwaysWins() {
+        for (mode in listOf("ok", "failed", "relocked")) {
+            var screen = LingerUiState(nativeCoreActive = true, core = connected.copy(biometricLocked = true))
+            var generation = 1L
+            var resumed = false
+            val settings = SettingsController(scope = CoroutineScope(Dispatchers.Unconfined),
+                currentState = { screen }, updateState = { screen = it(screen) },
+                refresh = {}, showMessage = { _, _ -> }, strings = { "" }, onHostSwitched = {}, onSignedOut = {},
+                onBiometricUnlocked = { resumed = true }, hostGeneration = { generation },
+                dispatch = { type, _ ->
+                    assertEquals("lifecycle.setBiometricLocked", type)
+                    assertTrue(screen.core.biometricLocked && !resumed)
+                    if (mode == "relocked") generation++
+                    ActionResponseDto(ok = mode != "failed")
+                }, ioDispatcher = Dispatchers.Unconfined)
+            settings.reportBiometricLocked(false)
+            assertEquals(mode == "ok", resumed)
+            assertEquals(mode != "ok", screen.core.biometricLocked)
+        }
     }
 
     private fun lanPairUri(
@@ -82,7 +174,217 @@ class DeepLinkSecurityControllerTest {
         return "lingerx://pair?d=$encoded"
     }
 
-    private class Harness(initialState: LingerUiState) {
+    @Test fun failedPairReleasesStartupButSuccessfulPreviewAndLockHoldIt() {
+        val idle = LingerUiState(nativeCoreActive = true,
+            settingsScope = SettingsScopeDto(activeHost = existingHost, hosts = listOf(existingHost)))
+        val failure = Harness(idle, failOpen = true)
+        failure.controller.handleDeepLink(lanPairUri())
+        assertTrue(failure.bannerErrors.isNotEmpty())
+        assertEquals(1, failure.idleCallbacks)
+        val preview = Harness(idle)
+        preview.controller.handleDeepLink(lanPairUri())
+        assertTrue(preview.controller.holdsStartup(preview.state))
+        assertEquals(0, preview.idleCallbacks)
+        assertFalse(preview.state.canStartHost(existingHost))
+        preview.controller.cancelPendingPair()
+        assertTrue(preview.state.canStartHost(existingHost))
+        val locked = Harness(idle.copy(core = CoreScopeDto(biometricLocked = true)), failOpen = true)
+        locked.controller.handleDeepLink(lanPairUri())
+        assertEquals(0, locked.idleCallbacks)
+        assertTrue(locked.dispatched.isEmpty())
+        val invalid = Harness(idle.copy(core = CoreScopeDto(pendingPairUri = "lingerx://pair?invalid")))
+        invalid.controller.flushPendingIfReady()
+        assertFalse(invalid.controller.holdsStartup(invalid.state))
+        assertEquals(1, invalid.idleCallbacks)
+        assertTrue(invalid.confirmedPairs.isEmpty())
+        val malformed = Harness(idle.copy(core = CoreScopeDto(pendingPairUri = "invalid")))
+        malformed.controller.flushPendingIfReady()
+        assertFalse(malformed.controller.holdsStartup(malformed.state))
+        assertEquals(1, malformed.idleCallbacks)
+        assertTrue(malformed.confirmedPairs.isEmpty())
+    }
+
+    @Test fun successfulConsumptionWinsOverAConcurrentStopWithoutReplayingAcrossTheLock() {
+        val uri = lanPairUri()
+        for (locked in listOf(false, true)) {
+            val h = Harness(LingerUiState(nativeCoreActive = true, core = CoreScopeDto(pendingPairUri = uri)))
+            h.afterConsume = {
+                h.controller.revoke()
+                h.state = h.state.copy(core = h.state.core.copy(suspended = true, biometricLocked = locked))
+            }
+            h.controller.flushPendingIfReady()
+            assertTrue(h.state.core.pendingPairUri.isBlank())
+            h.state = h.state.copy(core = h.state.core.copy(suspended = false, biometricLocked = false))
+            h.controller.flushPendingIfReady()
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingPairUri" })
+            assertTrue(h.bannerErrors.isEmpty())
+            assertNull(h.state.pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+        }
+    }
+
+    @Test fun emptyNativePairQueueDoesNotReportAnInvalidLinkOrEraseANewerRequest() {
+        val link = lanPairUri()
+        val h = Harness(LingerUiState(nativeCoreActive = true))
+        h.state = h.state.copy(core = h.state.core.copy(pendingPairUri = link))
+        h.afterConsume = {}
+        h.controller.flushPendingIfReady()
+        assertTrue(h.state.core.pendingPairUri.isEmpty())
+        assertTrue(h.bannerErrors.isEmpty())
+        val newer = relayPairUri()
+        val replacement = Harness(LingerUiState(nativeCoreActive = true, core = CoreScopeDto(pendingPairUri = link)))
+        replacement.afterConsume = {
+            replacement.state = replacement.state.copy(core = replacement.state.core.copy(pendingPairUri = newer))
+        }
+        replacement.controller.flushPendingIfReady()
+        assertEquals(newer, replacement.state.core.pendingPairUri)
+        assertNull(replacement.state.pendingPairConfirmation)
+        assertTrue(replacement.bannerErrors.isEmpty())
+    }
+
+    @Test fun aStopAfterOpenRevokesBothNativeQueuesEvenWhenTheSnapshotArrivesLate() {
+        for (link in listOf(lanPairUri(), "lingerx://room/second_page")) {
+            for (locked in listOf(false, true)) for (late in listOf(false, true)) {
+                val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+                h.afterOpen = {
+                    if (!late) h.publishQueue()
+                    h.controller.revoke()
+                    h.state = h.state.copy(core = connected.copy(suspended = !locked, biometricLocked = locked))
+                }
+                h.controller.handleDeepLink(link)
+                assertEquals(1, h.dispatched.size)
+                h.state = h.state.copy(core = connected)
+                if (late) h.controller.flushPendingIfReady()
+                h.publishQueue()
+                repeat(2) { h.controller.flushPendingIfReady() }
+                assertNull(h.state.pendingPairConfirmation)
+                assertTrue(h.routedLinks.isEmpty() && h.confirmedPairs.isEmpty() && h.bannerErrors.isEmpty())
+                assertTrue(h.state.core.pendingPairUri.isEmpty() && h.state.core.pendingDeepLink.isEmpty())
+                h.afterOpen = null
+                h.controller.handleDeepLink(link)
+                if (link == lanPairUri()) {
+                    assertNotNull(h.state.pendingPairConfirmation)
+                    assertTrue(h.confirmedPairs.isEmpty())
+                    h.controller.confirmPendingPair()
+                    assertEquals(1, h.confirmedPairs.size)
+                } else assertEquals(listOf(link), h.routedLinks)
+            }
+        }
+    }
+
+    @Test fun aNewTapWhileTheRevokedOpenIsReturningIsNotLost() {
+        for (newer in listOf(lanPairUri(), relayPairUri(), "lingerx://room/second_page")) {
+            val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+            h.afterOpen = {
+                h.afterOpen = null
+                h.publishQueue()
+                h.controller.revoke()
+                h.state = h.state.copy(core = h.state.core.copy(biometricLocked = true))
+                h.controller.flushPendingIfReady()
+                h.state = h.state.copy(core = h.state.core.copy(biometricLocked = false))
+                h.controller.handleDeepLink(newer)
+            }
+            h.controller.handleDeepLink(lanPairUri())
+            h.publishQueue()
+            h.controller.flushPendingIfReady()
+            assertEquals(2, h.dispatched.count { it.first == "lifecycle.openUrl" })
+            if (newer.startsWith("lingerx://room")) {
+                assertEquals(listOf(newer), h.routedLinks)
+                assertNull(h.state.pendingPairConfirmation)
+            } else assertTrue(h.state.pendingPairConfirmation?.rawUri == newer)
+            assertTrue(h.confirmedPairs.isEmpty())
+            assertTrue(h.bannerErrors.isEmpty())
+        }
+    }
+
+    @Test fun aForegroundPocketOrApprovalOverwriteWinsOnlyInTheSameUnlockedVisit() {
+        val first = "lingerx://room/first"
+        val initial = LingerUiState(nativeCoreActive = true, core = connected)
+        val foreign = Harness(initial)
+        foreign.afterOpen = { foreign.replaceFromNative("lingerx://room/first?host_id=another") }
+        foreign.controller.handleDeepLink(first)
+        assertTrue(foreign.routedLinks.isEmpty())
+        for (replacement in listOf("lingerx://approval/d1?room_id=r", "lingerx://room/r?message=m&host_id=host_existing")) {
+            val h = Harness(initial)
+            h.afterOpen = { h.publishQueue(); h.replaceFromNative(replacement) }
+            h.controller.handleDeepLink(first)
+            h.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), h.routedLinks)
+
+            val onRead = Harness(initial.copy(core = connected.copy(pendingDeepLink = first)))
+            onRead.replaceFromNative(replacement)
+            onRead.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), onRead.routedLinks)
+
+            val other = Harness(initial)
+            other.afterOpen = {
+                other.replaceFromNative(replacement)
+                other.state = initial.copy(core = connected.copy(activeHost = existingHost.copy(id = "other")))
+            }
+            other.controller.handleDeepLink(first)
+            assertTrue(other.routedLinks.isEmpty())
+
+            val locked = Harness(initial)
+            locked.afterOpen = {
+                locked.controller.revoke()
+                locked.state = initial.copy(core = connected.copy(biometricLocked = true))
+                locked.replaceFromNative(first)
+                locked.publishQueue()
+            }
+            locked.controller.handleDeepLink(first)
+            assertEquals(1, locked.dispatched.size)
+            locked.state = initial
+            locked.controller.flushPendingIfReady()
+            assertTrue(locked.routedLinks.isEmpty())
+            locked.replaceFromNative(replacement)
+            locked.publishQueue()
+            locked.controller.flushPendingIfReady()
+            assertEquals(listOf(replacement), locked.routedLinks)
+        }
+    }
+
+    @Test fun aDelayedNativeConnectionEventDoesNotResetTheRouteAfterRevocation() {
+        val idle = LingerUiState(nativeCoreActive = true, route = AppRoute.Main(RootTab.MORE),
+            settingsScope = SettingsScopeDto(hosts = listOf(existingHost)))
+        for (origin in listOf(idle, idle.copy(core = connected), idle.copy(core = CoreScopeDto(demoMode = true)))) {
+            val h = Harness(origin)
+            h.controller.revoke()
+            assertEquals(origin, h.controller.connectionDestination(origin))
+        }
+        val fresh = idle.copy(settingsScope = SettingsScopeDto())
+        assertEquals(AppRoute.Connect, Harness(fresh).controller.connectionDestination(fresh).route)
+    }
+
+    @Test fun aRejectedConsumeCannotPresentOnRetryOrLoop() {
+        val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+        val link = relayPairUri()
+        // Go also accepts an otherwise valid d payload with a fragment.
+        assertNull(PairUriPreviewParser.parse(link + "#extra"))
+        h.deny = true
+        h.afterOpen = { h.publishQueue() }
+        h.controller.handleDeepLink(link)
+        assertEquals(2, h.dispatched.size)
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.controller.holdsStartup(h.state))
+        h.deny = false
+        h.controller.flushPendingIfReady()
+        assertNull(h.state.pendingPairConfirmation)
+        assertFalse(h.controller.holdsStartup(h.state))
+        assertTrue(h.bannerErrors.isEmpty())
+        h.controller.handleDeepLink(link)
+        assertNotNull(h.state.pendingPairConfirmation)
+    }
+
+    private class Harness(initialState: LingerUiState, failOpen: Boolean = false) {
+        var deny = false
+        fun replaceFromNative(link: String) { corePendingDeepLink = link }
+        var afterOpen: (() -> Unit)? = null
+        fun publishQueue() {
+            state = state.copy(core = state.core.copy(
+                pendingPairUri = corePendingPairUri, pendingDeepLink = corePendingDeepLink))
+        }
+        var afterConsume: (() -> Unit)? = null
+        var idleCallbacks = 0
         var state: LingerUiState = initialState
         val dispatched = mutableListOf<Pair<String, JsonElement?>>()
         val routedLinks = mutableListOf<String>()
@@ -93,18 +395,25 @@ class DeepLinkSecurityControllerTest {
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
-        val controller = DeepLinkSecurityController(
+        private fun nativeConnectRoute() {
+            state = controller.connectionDestination(state)
+        }
+
+        val controller: DeepLinkSecurityController = DeepLinkSecurityController(
             scope = scope,
             currentState = { state },
             updateState = { transform -> state = transform(state) },
             dispatch = { type, payload ->
                 dispatched += type to payload
-                when (type) {
+                if (failOpen && type == "lifecycle.openUrl" || deny && type.startsWith("lifecycle.consume"))
+                    ActionResponseDto(ok = false) else when (type) {
                     "lifecycle.openUrl" -> {
                         val url = ((payload as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
                         when (DeepLinkRoutes.resolve(url)) {
                             is DeepLinkDestination.Pair -> {
                                 corePendingPairUri = url
+                                nativeConnectRoute()
+                                afterOpen?.invoke()
                                 ActionResponseDto(
                                     ok = true,
                                     data = buildJsonObject {
@@ -122,6 +431,7 @@ class DeepLinkSecurityControllerTest {
 
                             else -> {
                                 corePendingDeepLink = url
+                                afterOpen?.invoke()
                                 ActionResponseDto(
                                     ok = true,
                                     data = buildJsonObject {
@@ -136,7 +446,7 @@ class DeepLinkSecurityControllerTest {
                     "lifecycle.consumePendingPairUri" -> {
                         val uri = corePendingPairUri
                         corePendingPairUri = ""
-                        state = state.copy(core = state.core.copy(pendingPairUri = ""))
+                        afterConsume?.invoke() ?: run { state = state.copy(core = state.core.copy(pendingPairUri = "")) }
                         ActionResponseDto(ok = true, data = buildJsonObject { put("uri", uri) })
                     }
 
@@ -165,6 +475,7 @@ class DeepLinkSecurityControllerTest {
             },
             ioDispatcher = Dispatchers.Unconfined,
             mainDispatcher = Dispatchers.Unconfined,
+            onPairSettled = { if (state.pendingPairConfirmation == null) idleCallbacks++ },
         )
 
         val settings = SettingsController(
@@ -387,9 +698,7 @@ class DeepLinkSecurityControllerTest {
         val h = Harness(
             LingerUiState(
                 nativeCoreActive = true,
-                core = CoreScopeDto(
-                    phase = "connected",
-                    activeHost = existingHost,
+                core = connected.copy(
                     biometricLocked = true,
                     prefs = AppPreferencesDto(biometricLock = true),
                 ),
@@ -497,7 +806,7 @@ class DeepLinkSecurityControllerTest {
         val h = Harness(
             LingerUiState(
                 nativeCoreActive = true,
-                core = CoreScopeDto(phase = "connected", activeHost = existingHost),
+                core = connected,
             ),
         )
 

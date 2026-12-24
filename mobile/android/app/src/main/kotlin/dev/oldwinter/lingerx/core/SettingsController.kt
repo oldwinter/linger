@@ -49,25 +49,46 @@ class SettingsController(
     private val onSignedOut: () -> Unit,
     private val onHostUnpaired: (hostId: String) -> Unit = {},
     private val onBiometricUnlocked: () -> Unit = {},
+    private val onBiometricLocked: () -> Unit = {},
+    private val changeClient: suspend (() -> Unit) -> Unit = { it() },
     private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
         CoreBridge.dispatch(type, payload)
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val permitsHost: (HostProfileDto) -> Boolean = { true },
+    private val useClient: suspend (() -> Unit) -> Unit = { it() },
+    private val hostGeneration: () -> Long = { 0L },
+    private val serializeSnapshotChange: (() -> Unit) -> Unit = { it() },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
 
     private val nativeActive: Boolean get() = currentState().nativeCoreActive
 
+    internal fun confirmSwitch(host: HostProfileDto) {
+        currentState().switchableHosts(includeOtherAccounts = true)
+            .singleOrNull { host.sameProfile(it) }?.let(::switchHost)
+    }
+
     fun switchHost(host: HostProfileDto) {
+        if (currentState().restricted || currentState().core.biometricLocked || currentState().core.suspended) return
+        val generation = hostGeneration()
         run(
             busy = SettingsBusy.SWITCH_HOST,
+            changingHost = true,
             type = "host.connect",
             payload = buildJsonObject { put("host_id", host.id) },
             scopes = HOST_SCOPES,
-            onOk = {
-                onHostSwitched()
-                showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
+            operation = {
+                HostConnection(dispatch, onHostSwitched, permitsHost) {
+                    currentState().core.biometricLocked || currentState().core.suspended
+                }.connect(host, replace = true) { generation == hostGeneration() }
+            },
+            onOk = {},
+            afterRefresh = { ok ->
+                if (ok && !currentState().workspaceBlocked && host.sameProfile(currentState().core.activeHost)) {
+                    showMessage(strings(R.string.settings_toast_switched).format(host.name.ifBlank { host.id }), false)
+                }
             },
         )
     }
@@ -83,18 +104,41 @@ class SettingsController(
     }
 
     fun unpair(host: HostProfileDto) {
-        val wasActive = currentState().core.activeHost?.id == host.id
+        val source = currentState()
+        if (source.restricted || source.core.biometricLocked || source.core.suspended) return
+        val generation = hostGeneration()
+        val wasActive = source.core.activeHost?.id == host.id || source.settingsScope.activeHost?.id == host.id
         run(
             busy = SettingsBusy.UNPAIR,
+            changingHost = wasActive,
             type = "host.unpair",
             payload = buildJsonObject { put("host_id", host.id) },
-            scopes = HOST_SCOPES,
-            onOk = {
-                onHostUnpaired(host.id)
-                showMessage(strings(R.string.settings_toast_unpaired), false)
+            operation = {
+                var result = ActionResponseDto()
+                fun remove() {
+                    val now = currentState()
+                    if (generation != hostGeneration() || now.core.biometricLocked || now.core.suspended ||
+                        now.restricted || source.identityKey() != now.identityKey() ||
+                        now.settingsScope.hosts.any { it.id == host.id && !it.sameProfile(host) } ||
+                        !wasActive && now.settingsScope.activeHost?.id == host.id) return
+                    try {
+                        result = dispatch("host.unpair", buildJsonObject { put("host_id", host.id) })
+                    } finally {
+                        // Go notifies Disconnect before removing the profile.
+                        // Even a failed removal may have changed the active host.
+                        if (wasActive) onHostSwitched()
+                    }
+                }
+                if (wasActive) serializeSnapshotChange(::remove) else remove()
+                result
             },
+            scopes = HOST_SCOPES,
+            onOk = { onHostUnpaired(host.id) },
             afterRefresh = { ok ->
-                if (ok && wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
+                if (ok) {
+                    if (wasActive && currentState().settingsScope.hosts.isEmpty()) onSignedOut()
+                    showMessage(strings(R.string.settings_toast_unpaired), false)
+                }
             },
         )
     }
@@ -144,17 +188,41 @@ class SettingsController(
     }
 
     fun reportBiometricLocked(locked: Boolean) {
-        updateState { st -> st.copy(core = st.core.copy(biometricLocked = locked)) }
-        runQuiet("lifecycle.setBiometricLocked", buildJsonObject { put("locked", locked) }, emptyList())
-        if (!locked) {
-            onBiometricUnlocked()
+        if (locked) {
+            onBiometricLocked()
+            updateState { st -> st.copy(core = st.core.copy(biometricLocked = true)) }
+        }
+        val generation = hostGeneration()
+        scope.launch(ioDispatcher) {
+            // Close immediately, but only reopen once native lock state and
+            // the next snapshot agree. Never wait on JNI from the main thread.
+            var unlocked = false
+            serializeSnapshotChange {
+                if (generation != hostGeneration()) return@serializeSnapshotChange
+                if (nativeActive && !dispatch("lifecycle.setBiometricLocked",
+                        buildJsonObject { put("locked", locked) }).ok) return@serializeSnapshotChange
+                if (!locked) {
+                    updateState { st ->
+                        if (generation != hostGeneration() || st.core.suspended) st
+                        else st.copy(core = st.core.copy(biometricLocked = false))
+                    }
+                    unlocked = generation == hostGeneration() && !currentState().core.biometricLocked
+                }
+            }
+            if (unlocked && generation == hostGeneration()) onBiometricUnlocked()
         }
     }
 
     fun clearCache() {
+        val source = currentState()
         run(
             busy = SettingsBusy.CLEAR_CACHE,
             type = "cache.clear",
+            operation = {
+                val now = currentState()
+                if (now.core.biometricLocked || now.workspaceBlocked || source.identityKey() != now.identityKey())
+                    ActionResponseDto() else dispatch("cache.clear", null)
+            },
             payload = null,
             scopes = listOf("core", "settings"),
             onOk = { showMessage(strings(R.string.settings_toast_cache_cleared), false) },
@@ -250,6 +318,8 @@ class SettingsController(
         scopes: List<String>,
         onOk: () -> Unit,
         afterRefresh: (ok: Boolean) -> Unit = {},
+        changingHost: Boolean = false,
+        operation: (() -> ActionResponseDto)? = null,
     ) {
         if (!nativeActive) {
             showMessage(strings(R.string.settings_core_unavailable), true)
@@ -259,14 +329,21 @@ class SettingsController(
         _ui.update { it.copy(busy = busy) }
         scope.launch(ioDispatcher) {
             try {
-                val resp = dispatch(type, payload)
-                if (resp.ok) {
-                    onOk()
-                } else {
-                    showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_action_failed), true)
+                fun execute() {
+                    val resp = operation?.invoke() ?: dispatch(type, payload)
+                    if (resp.ok) {
+                        onOk()
+                    } else {
+                        showMessage(resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.settings_action_failed), true)
+                    }
+                    refresh(scopes)
+                    afterRefresh(resp.ok)
                 }
-                refresh(scopes)
-                afterRefresh(resp.ok)
+                when {
+                    changingHost -> changeClient(::execute)
+                    busy == SettingsBusy.UNPAIR || busy == SettingsBusy.CLEAR_CACHE -> useClient(::execute)
+                    else -> execute()
+                }
             } finally {
                 _ui.update { it.copy(busy = null) }
             }
@@ -274,6 +351,6 @@ class SettingsController(
     }
 
     private companion object {
-        val HOST_SCOPES = listOf("core", "hosts", "rooms", "live", "work", "library", "settings")
+        val HOST_SCOPES = workspaceScopes + "hosts"
     }
 }

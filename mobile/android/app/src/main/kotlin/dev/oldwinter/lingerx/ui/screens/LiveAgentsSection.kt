@@ -107,12 +107,6 @@ fun LiveAgentsSection(
 ) {
     val colors = TownTheme.colors
 
-    val createdToastPattern = stringResource(R.string.ops_agents_toast_created)
-    val savedToastPattern = stringResource(R.string.ops_agents_toast_saved)
-    val avatarSavedToastPattern = stringResource(R.string.ops_agents_toast_avatar_saved)
-    val deletedToastPattern = stringResource(R.string.ops_agents_toast_deleted)
-    var avatarEditorOpen by remember { mutableStateOf(false) }
-
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp),
@@ -198,6 +192,21 @@ fun LiveAgentsSection(
             }
         }
     }
+
+    AgentSheets(ui, controller, onOpenDirectAgent)
+}
+
+@Composable
+internal fun AgentSheets(
+    ui: OpsUiState,
+    controller: OpsController,
+    onOpenDirectAgent: (String, String) -> Unit,
+) {
+    val createdToastPattern = stringResource(R.string.ops_agents_toast_created)
+    val savedToastPattern = stringResource(R.string.ops_agents_toast_saved)
+    val avatarSavedToastPattern = stringResource(R.string.ops_agents_toast_avatar_saved)
+    val deletedToastPattern = stringResource(R.string.ops_agents_toast_deleted)
+    var avatarEditorOpen by remember { mutableStateOf(false) }
 
     val selectedAgent = ui.selectedAgent
     if (selectedAgent != null) {

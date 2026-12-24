@@ -142,6 +142,14 @@ object PairUriPreviewParser {
         return true
     }
 
+    internal fun targetsCurrentHost(link: String, host: HostProfileDto?): Boolean {
+        val raw = link.substringAfter('?', "")
+        if (raw.isEmpty()) return true
+        val params = parseStrictQuery(raw) ?: return false
+        val target = params["host_id"] ?: return true
+        return target.isNotBlank() && host?.matchesNotificationHost(target) == true
+    }
+
     private fun parseRelayPayload(rawUri: String, encoded: String): PendingPairConfirmation? {
         if (encoded.isBlank()) return null
         val decodedBytes = decodeBase64Url(encoded) ?: return null
@@ -342,7 +350,7 @@ object PairUriPreviewParser {
         return bytes.takeIf { it.size == 32 }
     }
 
-    private fun decode32ByteKey(raw: String): ByteArray? {
+    internal fun decode32ByteKey(raw: String): ByteArray? {
         if (raw.isEmpty()) return null
         if (HEX_64_RE.matches(raw)) {
             return ByteArray(32) { idx ->
@@ -502,13 +510,61 @@ class DeepLinkSecurityController(
     private val strings: (Int) -> String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val onPairSettled: () -> Unit = {},
 ) {
-    @Volatile
-    private var stashedDeepLink: String? = null
+    private data class Pending(val uri: String, val host: HostProfileDto?)
+    private val pending = java.util.concurrent.atomic.AtomicReference<Pending?>()
+    private val generation = java.util.concurrent.atomic.AtomicLong()
     private val dispatching = AtomicBoolean(false)
 
+    // Go publishes before openUrl returns. Keep a receipt until consume
+    // succeeds, even if the visit ended or a lock prevented acknowledgement.
+    // Only the pair slot is exclusive. Pocket and approvals share the other.
+    private class NativeSlot(val link: String, val pair: Boolean)
+    @Volatile private var outstanding: NativeSlot? = null
+
     internal val pendingDeepLink: String?
-        get() = stashedDeepLink
+        get() = pending.get()?.uri
+
+    // While a saved host is idle, only a pair link can be dispatched.
+    // Do not race its preview (including native consumption) with auto-connect.
+    internal fun holdsStartup(state: LingerUiState): Boolean =
+        state.pendingPairConfirmation != null || state.core.pendingPairUri.isNotBlank() ||
+            pendingDeepLink?.let { DeepLinkRoutes.resolve(it) is DeepLinkDestination.Pair } == true ||
+            dispatching.get() || outstanding != null
+
+    // Go also emits /more/connect on first setup and on every pair link.
+    // A delayed event has no request id. It must not move an existing visit.
+    internal fun connectionDestination(state: LingerUiState): LingerUiState =
+        if (state.core.biometricLocked || state.core.suspended || state.restricted || state.core.demoMode ||
+            state.core.activeHost != null || state.settingsScope.activeHost != null ||
+            state.settingsScope.hosts.isNotEmpty() || holdsStartup(state)) state
+        else state.copy(route = AppRoute.Connect)
+
+    internal fun revoke(clearQueued: Boolean = true) {
+        generation.incrementAndGet()
+        if (clearQueued) pending.set(null)
+        cancelPendingPair()
+    }
+
+    private fun defer(link: String, state: LingerUiState) {
+        if (!state.restricted && PairUriPreviewParser.isAcceptableDeepLink(link)) {
+            pending.set(Pending(link, state.core.activeHost ?: state.settingsScope.activeHost))
+        }
+    }
+
+    private fun available(state: LingerUiState) = state.nativeCoreActive &&
+        !state.restricted && !state.busy && !state.core.biometricLocked && !state.core.suspended
+
+    private fun ready(state: LingerUiState, link: String) = available(state) &&
+        (DeepLinkRoutes.resolve(link) is DeepLinkDestination.Pair || state.canUseBotOperations())
+
+    private fun current(ticket: Long, origin: LingerUiState, link: String): Boolean {
+        val now = currentState()
+        return ticket == generation.get() && ready(now, link) &&
+            (origin.identityKey() == now.identityKey() ||
+                DeepLinkRoutes.resolve(link) is DeepLinkDestination.Pair && origin.sameVisitAfterHydration(now))
+    }
 
     fun isBiometricLockActive(state: LingerUiState = currentState()): Boolean =
         state.core.biometricLocked
@@ -517,10 +573,8 @@ class DeepLinkSecurityController(
         val link = rawUri.trim()
         if (link.isEmpty()) return
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+        if (!ready(state, link)) {
+            defer(link, state)
             return
         }
         offerDeepLink(link)
@@ -532,19 +586,33 @@ class DeepLinkSecurityController(
      */
     fun flushPendingIfReady() {
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) return
-        val queued = stashedDeepLink
-        if (!queued.isNullOrBlank()) {
-            stashedDeepLink = null
-            offerDeepLink(queued)
+        if (state.restricted) {
+            if (state.workspaceBlocked) pending.set(null)
+            return
+        }
+        if (!available(state) || state.pendingPairConfirmation != null || dispatching.get()) return
+        outstanding?.let {
+            dispatchLink(state, it, discard = true)
+            return
+        }
+        val queued = pending.get()
+        if (queued != null) {
+            if (queued.host == null && state.settingsScope.activeHost != null && !ready(state, queued.uri)) {
+                pending.compareAndSet(queued, queued.copy(host = state.settingsScope.activeHost))
+                return
+            }
+            if (!ready(state, queued.uri) || !pending.compareAndSet(queued, null)) return
+            if (queued.host == null || queued.host.hydratesTo(state.core.activeHost ?: state.settingsScope.activeHost)) {
+                offerDeepLink(queued.uri)
+            }
             return
         }
         if (state.core.pendingPairUri.isNotBlank()) {
-            consumeCorePendingPairUri()
+            dispatchLink(state, NativeSlot(state.core.pendingPairUri, true))
             return
         }
-        if (state.core.pendingDeepLink.isNotBlank()) {
-            consumeCorePendingDeepLink()
+        if (state.core.pendingDeepLink.isNotBlank() && ready(state, state.core.pendingDeepLink)) {
+            dispatchLink(state, NativeSlot(state.core.pendingDeepLink, false))
         }
     }
 
@@ -555,10 +623,9 @@ class DeepLinkSecurityController(
         val link = rawUri.trim()
         if (link.isEmpty()) return false
         val state = currentState()
+        if (state.restricted) return false
         if (isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+            defer(link, state)
             return false
         }
         val preview = PairUriPreviewParser.parse(link)
@@ -566,8 +633,15 @@ class DeepLinkSecurityController(
             onBannerError(strings(R.string.connect_pair_link_invalid))
             return false
         }
-        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+        stage(preview)
         return true
+    }
+
+    private fun stage(preview: PendingPairConfirmation) {
+        updateState {
+            val core = if (it.core.pendingPairUri == preview.rawUri) it.core.copy(pendingPairUri = "") else it.core
+            it.copy(pendingPairConfirmation = preview, core = core, bannerError = null)
+        }
     }
 
     /**
@@ -575,7 +649,7 @@ class DeepLinkSecurityController(
      */
     fun confirmPendingPair() {
         val state = currentState()
-        if (isBiometricLockActive(state)) return
+        if (isBiometricLockActive(state) || state.restricted || state.core.suspended) return
         val pending = state.pendingPairConfirmation ?: return
         updateState { it.copy(pendingPairConfirmation = null) }
         onConfirmPairUri(pending.rawUri, pending.isRelayUri)
@@ -590,125 +664,100 @@ class DeepLinkSecurityController(
 
     private fun offerDeepLink(link: String) {
         val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
-            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
-                stashedDeepLink = link
-            }
+        if (!ready(state, link)) {
+            defer(link, state)
             return
         }
-        val resolved = DeepLinkRoutes.resolve(link)
-        val localPairPreview = if (resolved is DeepLinkDestination.Pair) {
-            PairUriPreviewParser.parse(link) ?: run {
-                onBannerError(strings(R.string.connect_pair_link_invalid))
-                return
-            }
-        } else {
-            null
+        val pair = DeepLinkRoutes.resolve(link) is DeepLinkDestination.Pair
+        if (pair && PairUriPreviewParser.parse(link) == null) {
+            onBannerError(strings(R.string.connect_pair_link_invalid))
+            return
+        }
+        if (outstanding != null) {
+            defer(link, state)
+            flushPendingIfReady()
+            return
+        }
+        dispatchLink(state, NativeSlot(link, pair), open = true)
+    }
+
+    private fun dispatchLink(state: LingerUiState, slot: NativeSlot, open: Boolean = false, discard: Boolean = false) {
+        val ticket = generation.get()
+        if (!dispatching.compareAndSet(false, true)) {
+            if (open) defer(slot.link, state)
+            return
         }
         scope.launch(ioDispatcher) {
-            dispatching.set(true)
+            var native = slot
+            var paused = false
             try {
-                val opened = dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
-                if (!opened.ok) {
-                    refreshScopes(listOf("core"))
-                    val msg = sanitizeCoreErrorMessage(opened.message)
-                        ?: strings(R.string.connect_pair_link_invalid)
-                    withContext(mainDispatcher) { onBannerError(msg) }
+                // Another flush may have retired this slot before we took the lane.
+                if (discard && outstanding !== slot) return@launch
+                if (!discard && outstanding != null) {
+                    if (open) defer(slot.link, state)
                     return@launch
                 }
-                val kind = (opened.data as? JsonObject)?.get("kind")
-                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (kind == "pair" || localPairPreview != null) {
-                    dispatch("lifecycle.consumePendingPairUri", null)
-                    val preview = localPairPreview ?: PairUriPreviewParser.parse(link)
-                    withContext(mainDispatcher) {
-                        if (isBiometricLockActive(currentState())) {
-                            if (preview != null) {
-                                stashedDeepLink = link
-                            }
-                            return@withContext
+                if (open) {
+                    if (!current(ticket, state, slot.link)) return@launch
+                    val result = dispatch("lifecycle.openUrl", buildJsonObject { put("url", slot.link) })
+                    if (!result.ok) {
+                        withContext(mainDispatcher) {
+                            if (current(ticket, state, slot.link)) onBannerError(strings(R.string.connect_pair_link_invalid))
                         }
-                        if (preview == null) {
-                            onBannerError(strings(R.string.connect_pair_link_invalid))
-                            return@withContext
-                        }
-                        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+                        return@launch
                     }
+                    val kind = ((result.data as? JsonObject)?.get("kind") as? JsonPrimitive)?.contentOrNull
+                    if (kind == "pair" && !slot.pair) native = NativeSlot(slot.link, true)
+                }
+                outstanding = native
+                val now = currentState()
+                if (!available(now)) {
+                    paused = true
                     return@launch
                 }
-                val consumed = dispatch("lifecycle.consumePendingDeepLink", null)
-                refreshScopes(listOf("core", "rooms", "live"))
-                val uri = (consumed.data as? JsonObject)?.get("uri")
-                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (uri.isNullOrBlank()) return@launch
+                val action = if (native.pair) "lifecycle.consumePendingPairUri" else "lifecycle.consumePendingDeepLink"
+                val consumed = dispatch(action, null)
+                if (!consumed.ok) return@launch
+                val uri = ((consumed.data as? JsonObject)?.get("uri") as? JsonPrimitive)?.contentOrNull ?: return@launch
+                outstanding = null
+                // Native consume is an atomic take, not compare-and-clear.
+                // In this unlocked visit the actual ordinary link wins. A
+                // revoked visit cannot authorize even a same-URI overwrite.
+                if (native.pair && uri.isNotEmpty() && uri != native.link) return@launch
+                updateState {
+                    val core = it.core
+                    when {
+                        native.pair && core.pendingPairUri == native.link -> it.copy(core = core.copy(pendingPairUri = ""))
+                        !native.pair && (core.pendingDeepLink == native.link || core.pendingDeepLink == uri) ->
+                            it.copy(core = core.copy(pendingDeepLink = ""))
+                        else -> it
+                    }
+                }
+                if (discard || uri.isEmpty() || ticket != generation.get()) return@launch
+                if (!native.pair && uri != native.link &&
+                    (!PairUriPreviewParser.targetsCurrentHost(uri, state.core.activeHost) ||
+                        DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair)) return@launch
+                if (!native.pair && current(ticket, state, uri)) refreshScopes(listOf("core", "rooms", "live"))
                 withContext(mainDispatcher) {
-                    if (isBiometricLockActive(currentState())) {
-                        if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
-                            stashedDeepLink = uri
-                        }
-                        return@withContext
-                    }
-                    if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
-                        requestPairConfirmation(uri)
-                    } else {
-                        onRouteDeepLink(uri)
-                    }
-                }
-            } finally {
-                dispatching.set(false)
-            }
-        }
-    }
-
-    private fun consumeCorePendingPairUri() {
-        val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
-            return
-        }
-        scope.launch(ioDispatcher) {
-            try {
-                val consumed = dispatch("lifecycle.consumePendingPairUri", null)
-                val uri = (consumed.data as? JsonObject)?.get("uri")
-                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (!uri.isNullOrBlank()) {
-                    withContext(mainDispatcher) {
-                        requestPairConfirmation(uri)
-                    }
-                }
-            } finally {
-                dispatching.set(false)
-            }
-        }
-    }
-
-    private fun consumeCorePendingDeepLink() {
-        val state = currentState()
-        if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
-            return
-        }
-        scope.launch(ioDispatcher) {
-            try {
-                val consumed = dispatch("lifecycle.consumePendingDeepLink", null)
-                val uri = (consumed.data as? JsonObject)?.get("uri")
-                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (!uri.isNullOrBlank()) {
-                    refreshScopes(listOf("core", "rooms", "live"))
-                    withContext(mainDispatcher) {
-                        if (isBiometricLockActive(currentState())) {
-                            if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
-                                stashedDeepLink = uri
-                            }
-                            return@withContext
-                        }
-                        if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
+                    val latest = currentState()
+                    if (latest.pendingPairConfirmation != null) return@withContext
+                    if (native.pair) {
+                        if (ticket == generation.get() && latest.core.pendingPairUri.isEmpty() &&
+                            available(latest) &&
+                            (state.identityKey() == latest.identityKey() || state.sameVisitAfterHydration(latest))) {
                             requestPairConfirmation(uri)
-                        } else {
-                            onRouteDeepLink(uri)
                         }
+                    } else if (latest.core.pendingDeepLink.isEmpty() && current(ticket, state, uri)) {
+                        if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) requestPairConfirmation(uri)
+                        else onRouteDeepLink(uri)
                     }
                 }
             } finally {
                 dispatching.set(false)
+                // A foreground event may have raced a stop. Do not spin on
+                // a denied consume. The next authorized flush retires it.
+                if (paused || pending.get() != null && (!discard || outstanding == null)) flushPendingIfReady()
+                if (native.pair) onPairSettled()
             }
         }
     }

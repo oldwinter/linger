@@ -6,6 +6,7 @@ import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RouteDiagnosticsDto
+import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.tryLanUpgrade
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
@@ -25,12 +26,14 @@ internal data class CompanionConnectRouteStatus(
     val spkiPinned: Boolean,
 )
 
-internal fun buildCompanionConnectRouteStatus(state: LingerUiState): CompanionConnectRouteStatus =
-    CompanionConnectRouteStatus(
-        activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
+internal fun buildCompanionConnectRouteStatus(state: LingerUiState): CompanionConnectRouteStatus {
+    val connected = state.core.phase == "connected" && state.core.online &&
+        (!state.nativeCoreActive || state.core.activeHost != null)
+    return CompanionConnectRouteStatus(
+        activeHost = state.core.activeHost ?: state.settingsScope.activeHost.takeIf { connected },
         phase = state.core.phase,
         online = state.core.online,
-        routeDiagnostics = state.core.routeDiagnostics ?: state.settingsScope.routeDiagnostics,
+        routeDiagnostics = state.core.routeDiagnostics ?: state.settingsScope.routeDiagnostics.takeIf { connected },
         activeRouteTier = state.core.activeRouteTier,
         activeVia = state.core.activeVia,
         activeEndpoint = state.core.activeEndpoint,
@@ -40,6 +43,7 @@ internal fun buildCompanionConnectRouteStatus(state: LingerUiState): CompanionCo
         staticPublicKeyPinned = state.core.staticPublicKeyPinned,
         spkiPinned = state.core.spkiPinned,
     )
+}
 
 @Composable
 internal fun RenderCompanionConnectDestination(
@@ -58,7 +62,7 @@ internal fun RenderCompanionConnectDestination(
         busy = state.busy,
         errorMessage = state.bannerError,
         relayPendingCode = state.core.relayPendingCode,
-        canNavigateBack = state.connectReturnRoute != null,
+        canNavigateBack = state.connectBackDestination() != null,
         pinProbe = state.pinProbe,
         pinProbeBusy = state.pinProbeBusy,
         cameraPermissionGranted = cameraGranted,

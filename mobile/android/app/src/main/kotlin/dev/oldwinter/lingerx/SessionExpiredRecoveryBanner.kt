@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -84,16 +85,18 @@ internal fun RenderVoiceDestination(
         agentName = agentDisplay,
         agentAvatar = state.roomsScope.actorAvatars[agentId]
             ?: state.libraryScope.actorAvatars[agentId],
+        attempt = (state.route as? AppRoute.Voice)?.attempt ?: 0L,
+        previewMode = state.core.demoMode,
         preparedSession = state.activeVoiceSession,
         mediaController = viewModel.voiceController,
-        onMinimize = { viewModel.minimizeVoice() },
-        onSwitchToKeyboard = { viewModel.openRoom(roomId) },
-        onEndCall = { viewModel.endVoice() },
-        onRetry = { viewModel.openVoice(roomId) },
+        onMinimize = { viewModel.minimizeVoice(state) },
+        onSwitchToKeyboard = { viewModel.minimizeVoice(state) },
+        onEndCall = { viewModel.endVoice(state) },
+        onRetry = { viewModel.retryVoice(state) },
         voicePackState = voicePackState,
         voicePackActions = viewModel.voicePack.toActions(
             pendingRoomId = roomId,
-            onReady = { viewModel.openVoice(roomId) },
+            onReady = { viewModel.handleVoicePackResume(roomId) },
         ),
     )
 }

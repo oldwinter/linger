@@ -55,6 +55,7 @@ import dev.oldwinter.lingerx.core.CompanionDeviceDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.HostProfileDto
+import dev.oldwinter.lingerx.core.sameProfile
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.RoutePreference
 import dev.oldwinter.lingerx.core.RouteTierKind
@@ -98,6 +99,7 @@ private enum class MorePage { HOME, CONNECTION, SETTINGS }
 
 private sealed interface MoreSheet {
     data class HostActions(val host: HostProfileDto) : MoreSheet
+    data class ConfirmSwitch(val host: HostProfileDto) : MoreSheet
     data class RoutePicker(val host: HostProfileDto) : MoreSheet
     data class ConfirmUnpair(val host: HostProfileDto) : MoreSheet
     data object ConfirmRotate : MoreSheet
@@ -117,6 +119,7 @@ private sealed interface MoreSheet {
  */
 @Composable
 fun MoreScreen(
+    onBackToFeed: (() -> Unit)? = null,
     core: CoreScopeDto,
     settings: SettingsScopeDto,
     library: LibraryScopeDto,
@@ -152,13 +155,15 @@ fun MoreScreen(
     val context = LocalContext.current
     val refreshedToast = stringResource(R.string.more_refreshed_toast)
     val shareTitle = stringResource(R.string.settings_diag_share_title)
-    val host = settings.activeHost ?: core.activeHost
-    var sheet by remember { mutableStateOf<MoreSheet?>(null) }
+    val host = core.activeHost
+    var sheet by remember(host?.id, host?.accountId, host?.tenantId, core.suspended, core.biometricLocked) {
+        mutableStateOf<MoreSheet?>(null)
+    }
     val busy = settingsUi.busy
 
     LaunchedEffect(host?.id, core.phase) { controller.refreshDevices() }
 
-    val isActuallyConnected = core.demoMode || (core.online && core.phase == "connected")
+    val isActuallyConnected = core.demoMode || (host != null && core.online && core.phase == "connected")
     val hostSubtitle = when {
         core.demoMode -> stringResource(R.string.more_host_demo_subtitle)
         !core.online -> stringResource(R.string.status_offline)
@@ -194,7 +199,7 @@ fun MoreScreen(
     }
 
     val modes = LocalModes.current
-    var page by rememberSaveable { mutableStateOf(if (selectedDetailSection == null) MorePage.HOME else MorePage.SETTINGS) }
+    var page by rememberSaveable { mutableStateOf(if (selectedDetailSection == null && onBackToFeed == null) MorePage.HOME else MorePage.SETTINGS) }
     var search by rememberSaveable { mutableStateOf("") }
     val query = search.trim()
     val home = rememberScrollState()
@@ -214,7 +219,7 @@ fun MoreScreen(
         else if (page == MorePage.CONNECTION && connectionFromSettings) {
             connectionFromSettings = false
             page = MorePage.SETTINGS
-        } else page = MorePage.HOME
+        } else if (onBackToFeed != null) onBackToFeed() else page = MorePage.HOME
     }
     BackHandler(enabled = page != MorePage.HOME && selectedDetailSection == null && sheet == null) { back() }
     val moreRouteBadge = remember(core, settings.routeDiagnostics, host) {
@@ -232,10 +237,10 @@ fun MoreScreen(
         )
     }
 
-    TownReadableContainer {
+    val background = if (page == MorePage.HOME) colors.canvasFlush else colors.canvas
+    TownReadableContainer(modifier.fillMaxSize().background(background)) {
         Column(
-            modifier.fillMaxSize().background(if (page == MorePage.HOME) colors.canvasFlush else colors.canvas)
-                .statusBarsPadding().imePadding()
+            Modifier.fillMaxSize().statusBarsPadding().imePadding()
                 .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
         ) {
             if (page == MorePage.HOME) {
@@ -278,18 +283,14 @@ fun MoreScreen(
                                 TownHairline(startInset = 37.dp)
                             }
                             if (modes != null) {
-                                if (modes.session.simple) {
-                                    WorkspaceRow(R.drawable.ic_town_live, stringResource(R.string.mode_live),
-                                        { modes.tool(RootTab.LIVE) },
-                                        modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) })
-                                    TownHairline(startInset = 37.dp)
-                                }
+                                WorkspaceRow(R.drawable.ic_town_live, stringResource(R.string.mode_live),
+                                    { modes.tool(RootTab.LIVE) },
+                                    modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) })
+                                TownHairline(startInset = 37.dp)
                                 WorkspaceRow(R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) })
                                 TownHairline(startInset = 37.dp)
-                                if (modes.session.simple) {
-                                    WorkspaceRow(R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) })
-                                    TownHairline(startInset = 37.dp)
-                                }
+                                WorkspaceRow(R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) })
+                                TownHairline(startInset = 37.dp)
                             }
                             WorkspaceRow(R.drawable.ic_town_waveform, stringResource(R.string.companion_entry_quicktalk_title),
                                 onOpenQuickTalk, tint = colors.voiceAction)
@@ -379,17 +380,20 @@ fun MoreScreen(
                                 TownIcon(resId = R.drawable.ic_town_cpu, contentDescription = null, size = 19.dp, tint = colors.ink)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = host?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.connect_nearby_heading),
+                                        text = host?.name?.takeIf { it.isNotBlank() } ?: stringResource(
+                                            if (core.demoMode) R.string.connect_demo_badge else R.string.bot_disconnected),
                                         style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
                                         color = colors.ink,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = hostSubtitle,
+                                        text = if (host == null && !core.demoMode && settings.hosts.isNotEmpty()) {
+                                            stringResource(R.string.bot_choose_saved_device)
+                                        } else hostSubtitle,
                                         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                                         color = colors.inkMuted,
-                                        maxLines = 1,
+                                        maxLines = if (host == null) 2 else 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
@@ -418,7 +422,13 @@ fun MoreScreen(
                                 }
                             }
                             TownHairline()
-                            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            if (host == null && !core.demoMode) {
+                                TownCompactButton(
+                                    label = stringResource(R.string.more_pair_action),
+                                    fillWidth = true,
+                                    onClick = onOpenConnect,
+                                )
+                            } else BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                                 if (maxWidth < 236.dp) {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -527,10 +537,10 @@ fun MoreScreen(
                                     if (index > 0) TownHairline()
                                     HostRow(
                                         host = saved,
-                                        isActive = saved.id == host?.id,
+                                        isActive = saved.sameProfile(host),
                                         switching = busy == SettingsBusy.SWITCH_HOST,
                                         enabled = busy == null,
-                                        onSwitch = { controller.switchHost(saved) },
+                                        onSwitch = { sheet = MoreSheet.ConfirmSwitch(saved) },
                                         onOpenActions = { sheet = MoreSheet.HostActions(saved) },
                                     )
                                 }
@@ -870,10 +880,7 @@ private fun MoreSheets(
                         iconRes = R.drawable.ic_town_refresh,
                         label = stringResource(R.string.settings_host_switch),
                         enabled = busy == null,
-                        onClick = {
-                            dismiss()
-                            controller.switchHost(host)
-                        },
+                        onClick = { onChangeSheet(MoreSheet.ConfirmSwitch(host)) },
                     )
                 }
                 if (host.routeOptions().isNotEmpty()) {
@@ -917,6 +924,17 @@ private fun MoreSheets(
                 }
             }
         }
+
+        is MoreSheet.ConfirmSwitch -> TownConfirmSheet(
+            title = stringResource(R.string.bot_switch, sheet.host.name.ifBlank { sheet.host.id }),
+            body = stringResource(R.string.bot_switch_body),
+            confirmLabel = stringResource(R.string.bot_confirm),
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                controller.confirmSwitch(sheet.host)
+            },
+        )
 
         is MoreSheet.ConfirmUnpair -> TownConfirmSheet(
             title = stringResource(R.string.settings_unpair_title, sheet.host.name.ifBlank { sheet.host.id }),
