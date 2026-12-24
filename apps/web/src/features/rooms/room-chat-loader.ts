@@ -17,14 +17,14 @@ function loadRoomChatModule() {
       },
     );
     roomChatModule = load;
-    const settled = load
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        pendingRoomChatLoads.delete(settled);
-      });
+    // Start the composer alongside the route. Waiting for the timeline to mount
+    // puts it behind background module requests on cold connections.
+    const settled = Promise.allSettled([
+      load,
+      import("./chat/room-chat-composer-section"),
+    ]).then(() => {
+      pendingRoomChatLoads.delete(settled);
+    });
     pendingRoomChatLoads.add(settled);
   }
   return roomChatModule;

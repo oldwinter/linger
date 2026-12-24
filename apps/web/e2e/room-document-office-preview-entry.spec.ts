@@ -149,7 +149,9 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
         // A serial loader cannot start its download while this barrier is held.
         let held: Route | undefined;
         await reader.route(
-          "**" + openPath,
+          (url) =>
+            url.pathname === openPath &&
+            url.search === (entry === "direct" ? "" : "?background=true"),
           (route) => {
             held = route;
           },
