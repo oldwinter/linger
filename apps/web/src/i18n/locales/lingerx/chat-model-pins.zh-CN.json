@@ -1,0 +1,17 @@
+{
+  "chatModelPins": {
+    "favorites": "常用",
+    "otherModels": "其他模型",
+    "filterModels": "筛选模型",
+    "noMatchingModels": "没有匹配的模型",
+    "pinModel": "将 {name} 固定到常用",
+    "unpinModel": "取消固定 {name}",
+    "moveModel": "移动 {name}",
+    "moveHintKeys": "拖动或按 Alt 加上下方向键调整常用模型顺序。",
+    "moveUp": "上移",
+    "moveDown": "下移",
+    "pinPosition": "{name}，常用模型第 {position} 项，共 {count} 项",
+    "unpinnedModel": "已取消固定 {name}",
+    "pinFailure": "无法保存常用模型，请重试。"
+  }
+}

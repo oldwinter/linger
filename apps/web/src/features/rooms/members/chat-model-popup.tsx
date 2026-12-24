@@ -11,6 +11,7 @@ import {
   Fragment,
   type KeyboardEvent,
   type RefObject,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -28,7 +29,8 @@ import { useAnchoredSelectPopup } from "@/components/ui/select-popup";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
-import { agentRuntimeMessages as m } from "./agent-runtime.messages";
+import { agentRuntimeMessages } from "./agent-runtime.messages";
+import { chatModelPinsMessages as m } from "./chat-model-pins.messages";
 import {
   modelPinKey,
   modelPinScope,
@@ -68,7 +70,7 @@ export default function ChatModelPopup({
   const [failed, setFailed] = useState(false);
   const [drop, setDrop] = useState<{ key: string; edge: "before" | "after" }>();
   const drag = useRef<string | null>(null);
-  const suppressClick = useRef(false);
+  const trailingClick = useRef<number | undefined>(undefined);
   const rows = useRef(new Map<string, HTMLButtonElement>());
   const restore = useRef<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -102,10 +104,21 @@ export default function ChatModelPopup({
   const selected = enabled.find((row) => row.value === value);
   const pinSignature = JSON.stringify(pins);
 
-  function cancelDrag() {
+  const clearTrailingClick = useCallback(() => {
+    window.clearTimeout(trailingClick.current);
+    trailingClick.current = undefined;
+  }, []);
+  useEffect(() => clearTrailingClick, [clearTrailingClick]);
+
+  const cancelDrag = useCallback(() => {
+    if (!drag.current) return;
     drag.current = null;
     setDrop(undefined);
-  }
+    // A browser may dispatch a pointer click immediately after drop/dragend.
+    // Expire it even when the browser sends no click or pointerdown at all.
+    clearTrailingClick();
+    trailingClick.current = window.setTimeout(clearTrailingClick, 0);
+  }, [clearTrailingClick]);
   function focus(key: string) {
     const row = rows.current.get(key);
     row?.focus({ preventScroll: true });
@@ -139,7 +152,7 @@ export default function ChatModelPopup({
   useLayoutEffect(() => {
     cancelDrag();
     setMenu(undefined);
-  }, [pinSignature, filter]);
+  }, [cancelDrag, pinSignature, filter]);
   useLayoutEffect(() => {
     if (menu)
       popupRef.current
@@ -176,14 +189,15 @@ export default function ChatModelPopup({
   // A drop is the only drag event that commits. Keep the previous projection
   // until storage accepts the entire order, including currently missing pins.
   function commit(row: Row, next: string[]) {
-    restore.current = row.key;
     setMenu(undefined);
     setAnnouncement(undefined);
     if (!storageKey || !order || !writeModelPins(storageKey, next)) {
+      restore.current = null;
       setFailed(true);
       focus(row.key);
       return;
     }
+    restore.current = row.key;
     setFailed(false);
     setOrder(next);
     setAnnouncement(row.key);
@@ -205,7 +219,7 @@ export default function ChatModelPopup({
   }
   function keyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (isImeComposition(event)) return;
-    suppressClick.current = false;
+    clearTrailingClick();
     const input = event.target === search.current;
     const step =
       event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
@@ -286,7 +300,7 @@ export default function ChatModelPopup({
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("application/x-linger-model-pin", "move");
     drag.current = key;
-    suppressClick.current = true;
+    clearTrailingClick();
     setMenu(undefined);
     setDrop(undefined);
   }
@@ -300,16 +314,22 @@ export default function ChatModelPopup({
       style={style}
       popover={supportsPopover ? "manual" : undefined}
       onKeyDown={keyDown}
-      onPointerDownCapture={() => {
-        suppressClick.current = false;
-      }}
+      onPointerDownCapture={clearTrailingClick}
       onClickCapture={(event) => {
-        if (suppressClick.current) {
+        // Keyboard and assistive activations have zero click count.
+        const trailing =
+          trailingClick.current !== undefined && event.detail > 0;
+        clearTrailingClick();
+        if (drag.current || trailing) {
           event.stopPropagation();
           event.preventDefault();
         }
       }}
-      listProps={{ role: "listbox", id, "aria-label": t(m.modelLabel) }}
+      listProps={{
+        role: "listbox",
+        id,
+        "aria-label": t(agentRuntimeMessages.modelLabel),
+      }}
       header={
         <>
           <label className="flex items-center gap-2 border-b border-border px-2.5 py-2 text-muted-foreground">
@@ -334,7 +354,7 @@ export default function ChatModelPopup({
           {storageKey ? (
             <div
               role="group"
-              aria-label={t(m.modelLabel)}
+              aria-label={t(agentRuntimeMessages.modelLabel)}
               aria-owns={
                 visible
                   .flatMap((row, index) =>
@@ -405,6 +425,13 @@ export default function ChatModelPopup({
               role="presentation"
               data-pinned={isPin || undefined}
               data-drop={drop?.key === row.key ? drop.edge : undefined}
+              onDragLeave={(event) => {
+                if (drop?.key !== row.key) return;
+                const next = event.relatedTarget;
+                if (next instanceof Node && event.currentTarget.contains(next))
+                  return;
+                setDrop(undefined);
+              }}
               onDragOver={(event) => {
                 if (!drag.current) return;
                 if (!canMove) {

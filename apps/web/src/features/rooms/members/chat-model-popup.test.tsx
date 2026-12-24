@@ -1,6 +1,10 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zh from "@/i18n/locales/lingerx/chat-model-pins.zh-CN.json";
+
+import { chatModelPinsMessages } from "./chat-model-pins.messages";
 import { ModelSettingSelect, type ModelChoice } from "./model-setting-select";
 
 const scope = ["account", "tenant", "computer", "grant", "codex"];
@@ -45,12 +49,39 @@ const drag = () => {
 };
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
   vi.restoreAllMocks();
   localStorage.clear();
   change.mockClear();
 });
 
 describe("chat model picker", () => {
+  it("loads translated pin actions and positions from the chat-only catalog", async () => {
+    const messages = zh.chatModelPins;
+    expect(Object.keys(chatModelPinsMessages).sort()).toEqual(
+      Object.keys(messages).sort(),
+    );
+    await setLanguage("zh-CN");
+    render(picker());
+    await open();
+    expect(screen.getByRole("searchbox")).toHaveAccessibleName(
+      messages.filterModels,
+    );
+    for (const name of ["Atlas", "Coral"])
+      fireEvent.click(button(messages.pinModel.replace("{name}", name)));
+    fireEvent.keyDown(row("Coral"), { altKey: true, key: "ArrowUp" });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      messages.pinPosition
+        .replace("{name}", "Coral")
+        .replace("{position}", "1")
+        .replace("{count}", "2"),
+    );
+    expect(
+      button(messages.unpinModel.replace("{name}", "Coral")),
+    ).toBeVisible();
+    expect(change).not.toHaveBeenCalled();
+  });
+
   it("reaches pin, move and restore actions without a pointer", async () => {
     render(picker());
     await open();
@@ -86,7 +117,7 @@ describe("chat model picker", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Coral, favorite 1 of 3",
     );
-    fireEvent.click(row("Coral"));
+    fireEvent.click(row("Coral"), { detail: 1 });
     expect(change).not.toHaveBeenCalled();
     const stale = drag();
     view.unmount();
@@ -113,6 +144,78 @@ describe("chat model picker", () => {
     await open();
     fireEvent.click(row("Coral"));
     expect(change).toHaveBeenCalledExactlyOnceWith("id-3");
+  });
+
+  it("swallows only the trailing pointer click and allows immediate assistive activation", async () => {
+    render(picker());
+    await three();
+    drag()();
+    fireEvent.dragEnd(row("Coral"));
+    fireEvent.click(row("Coral"), { detail: 1 });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(button("Unpin Birch"), { detail: 0 });
+    expect(button("Pin Birch to favorites")).toBeVisible();
+    drag();
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(row("Atlas"), { detail: 0 });
+    expect(change).toHaveBeenCalledExactlyOnceWith("id-1");
+  });
+
+  it("expires an unused drag guard and accepts the next independent pointer action", async () => {
+    render(picker());
+    await three();
+    drag();
+    fireEvent.dragEnd(row("Coral"));
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    fireEvent.click(button("Unpin Birch"), { detail: 1 });
+    expect(button("Pin Birch to favorites")).toBeVisible();
+    drag()();
+    fireEvent.pointerDown(row("Atlas"));
+    fireEvent.click(row("Atlas"), { detail: 1 });
+    expect(change).toHaveBeenCalledExactlyOnceWith("id-1");
+  });
+
+  it("clears the drop marker when leaving a favorite, but keeps it between its children", async () => {
+    render(picker());
+    await three();
+    const before = list();
+    drag();
+    const target = row("Atlas");
+    const marker = target.parentElement;
+    expect(marker).toHaveAttribute("data-drop", "before");
+    fireEvent(
+      target,
+      new MouseEvent("dragleave", {
+        bubbles: true,
+        relatedTarget: button("Unpin Atlas"),
+      }),
+    );
+    expect(marker).toHaveAttribute("data-drop", "before");
+    fireEvent.dragLeave(target);
+    expect(marker).not.toHaveAttribute("data-drop");
+    fireEvent.dragOver(target, { dataTransfer: {} });
+    expect(marker).toHaveAttribute("data-drop", "before");
+    fireEvent.dragOver(row("Current"), { dataTransfer: {} });
+    expect(marker).not.toHaveAttribute("data-drop");
+    fireEvent.drop(row("Current"));
+    expect(list()).toEqual(before);
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it("does not steal search focus after repeated write failures within one alert", async () => {
+    render(picker());
+    await three();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    fireEvent.click(button("Unpin Atlas"));
+    fireEvent.click(button("Unpin Coral"));
+    expect(screen.getByRole("alert")).toBeVisible();
+    const search = screen.getByRole("searchbox");
+    search.focus();
+    fireEvent.change(search, { target: { value: "id" } });
+    expect(search).toHaveFocus();
+    expect(change).not.toHaveBeenCalled();
   });
 
   it("filters in the original order and never reintroduces hidden or disabled entries after catalog refresh", async () => {
