@@ -73,6 +73,61 @@ describe("Browser Room Message Outbox recovery", () => {
     expect(await other.list(intent.scope)).toEqual([]);
   });
 
+  it("keeps local recovery working when the browser refuses a channel", async () => {
+    setup();
+    vi.stubGlobal("window", {
+      BroadcastChannel: class {
+        constructor() {
+          throw new DOMException("Unavailable", "SecurityError");
+        }
+      },
+    });
+    const outbox = createBrowserRoomMessageOutbox();
+    const intent = failedIntent();
+    await outbox.put(intent);
+    expect(await outbox.list(intent.scope)).toHaveLength(1);
+    await outbox.remove(intent.scope, intent.clientId);
+    expect(await outbox.list(intent.scope)).toEqual([]);
+  });
+
+  it("allows one claim and fences a former owner after recovery without Web Locks", async () => {
+    const { outbox } = setup();
+    const other = createBrowserRoomMessageOutbox();
+    const saved = { ...failedIntent(), status: "unknown" as const };
+    await outbox.put(saved);
+    const claim = (owner: string) => ({
+      ...saved,
+      status: "sending" as const,
+      deliveryLease: { owner, until: 10 },
+    });
+    const first = claim("first");
+    const second = claim("second");
+    const results = await Promise.allSettled([
+      outbox.put(first, saved),
+      other.put(second, saved),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([
+      "fulfilled",
+      "rejected",
+    ]);
+    const [active] = await outbox.list(saved.scope);
+    await other.renew!(active!, 20);
+    await expect(
+      outbox.remove(saved.scope, saved.clientId, active),
+    ).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+    const [renewed] = await other.list(saved.scope);
+    expect(renewed!.createdAt).toBe(saved.createdAt);
+    await other.put(saved, renewed);
+    await expect(outbox.put(active!, "update")).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    await expect(outbox.renew!(active!, 30)).rejects.toBeInstanceOf(
+      StaleRoomMessageIntent,
+    );
+    await other.remove(saved.scope, saved.clientId, saved);
+    expect(await outbox.list(saved.scope)).toEqual([]);
+  });
+
   it.each(["close", "forced", "versionchange"])(
     "restores the same intent after %s without reloading",
     async (reason) => {

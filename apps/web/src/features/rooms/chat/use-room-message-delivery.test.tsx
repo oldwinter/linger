@@ -111,6 +111,201 @@ describe("Room Message delivery identity", () => {
     expect(result.current.outgoing).toEqual([]);
   });
 
+  it("uses the saved upload attempt and honors another tab's pause before retry", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const original = {
+      ...persistedIntent(testOutboxScope("room-1"), "one", "Shared"),
+      status: "unknown" as const,
+      attachmentInputs: [{ clientId: "file", file: new File(["a"], "a.txt") }],
+    };
+    await store.put(original);
+    const send = vi
+      .fn<RoomMessageSender["createMessage"]>()
+      .mockRejectedValue(new TypeError());
+    const tab = renderStoredDelivery(store, send);
+    await waitFor(() => expect(tab.result.current.outgoing).toHaveLength(1));
+    const saved = {
+      ...original,
+      uploadAttempts: [1],
+      heldByPerson: true as const,
+    };
+    await store.put(saved);
+    const hidden = vi.spyOn(document, "hidden", "get");
+    await act(async () => {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => tab.result.current.retryMessage("one"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        uploadAttempts: [1],
+        idempotencyKey: original.idempotencyKey,
+      }),
+    );
+    expect(await store.list(original.scope)).toMatchObject([
+      { heldByPerson: true, uploadAttempts: [1], status: "unknown" },
+    ]);
+  });
+
+  it("cancels an interrupted send even if marking it interrupted failed", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const original = persistedIntent(
+      testOutboxScope("room-1"),
+      "one",
+      "Cancel",
+    );
+    await store.put(original);
+    vi.spyOn(store, "put").mockRejectedValueOnce(
+      new DOMException("Storage unavailable"),
+    );
+    const tab = renderStoredDelivery(store, vi.fn());
+    await waitFor(() =>
+      expect(tab.result.current.outgoing[0]?.status).toBe("unknown"),
+    );
+    expect(await store.list(original.scope)).toMatchObject([
+      { status: "sending" },
+    ]);
+    await act(() => tab.result.current.cancelMessage("one"));
+    expect(await store.list(original.scope)).toEqual([]);
+    expect(tab.result.current.outgoing).toEqual([]);
+  });
+
+  it("persists a pause if deletion also fails during recovery", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const saved = persistedIntent(
+      testOutboxScope("room-1"),
+      "one",
+      "Keep this",
+    );
+    await store.put(saved);
+    vi.spyOn(store, "put").mockRejectedValueOnce(
+      new DOMException("/private/path", "QuotaExceededError"),
+    );
+    vi.spyOn(store, "remove").mockRejectedValueOnce(
+      new DOMException("Delete aborted"),
+    );
+    const tab = renderStoredDelivery(store, vi.fn());
+    await waitFor(() =>
+      expect(tab.result.current.outgoing[0]?.status).toBe("unknown"),
+    );
+    expect(tab.result.current.outboxError).not.toContain("/private/path");
+    await act(() => tab.result.current.cancelMessage("one"));
+    const expected = {
+      status: "unknown",
+      heldByPerson: true,
+      failure: { reason: "outbox_cancel_failed" },
+    };
+    expect(tab.result.current.outgoing).toMatchObject([expected]);
+    expect(await store.list(saved.scope)).toMatchObject([expected]);
+    await act(() => tab.result.current.cancelMessage("one"));
+    expect(await store.list(saved.scope)).toEqual([]);
+  });
+
+  it("does not restore an older v2 record while its sender owns the lock", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const legacy = persistedIntent(testOutboxScope("room-1"), "one", "Legacy");
+    await store.put(legacy);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const request = vi.fn(async (_name: string, run: () => Promise<void>) => {
+      await gate;
+      await run();
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+    const tab = renderStoredDelivery(store, vi.fn());
+    await act(async () => {});
+    expect(request).toHaveBeenCalledOnce();
+    expect(tab.result.current.outgoing).toEqual([]);
+    await store.remove(legacy.scope, legacy.clientId);
+    await act(async () => {
+      release();
+      await request.mock.results[0]!.value;
+    });
+    expect(tab.result.current.outgoing).toEqual([]);
+  });
+
+  it("shows a late failure after leaving and returning to the same Room", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    let reject!: (error: Error) => void;
+    const send = vi.fn(
+      () =>
+        new Promise<never>((_, fail) => {
+          reject = fail;
+        }),
+    );
+    const tab = renderStoredDelivery(store, send);
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = tab.result.current.sendMessage({
+        body: "Late",
+        files: [],
+        mentions: [],
+      });
+    });
+    expect(send).toHaveBeenCalledOnce();
+    await act(async () => tab.rerender("room-2"));
+    expect(tab.result.current.outgoing).toEqual([]);
+    await act(async () => tab.rerender("room-1"));
+    await act(async () => {
+      reject(new TypeError());
+      await pending;
+    });
+    expect(tab.result.current.outgoing).toMatchObject([
+      { body: "Late", status: "unknown" },
+    ]);
+  });
+
+  it.each([false, true])(
+    "identifies a failed upload save before POST (previously uncertain: %s)",
+    async (uncertain) => {
+      const store = createMemoryRoomMessageOutbox();
+      const scope = testOutboxScope("room-1");
+      const file = new File(["data"], "doc.txt");
+      if (uncertain)
+        await store.put({
+          ...persistedIntent(scope, "one", "Shared"),
+          attachmentInputs: [{ file, clientId: "file" }],
+          status: "unknown",
+        });
+      const post = vi.fn();
+      const tab = renderStoredDelivery(store, async (input) => {
+        vi.spyOn(store, "put").mockRejectedValueOnce(
+          new DOMException("private path", "QuotaExceededError"),
+        );
+        await input.saveUploadAttempts!([1]);
+        post();
+        throw new TypeError();
+      });
+      if (uncertain) {
+        await waitFor(() =>
+          expect(tab.result.current.outgoing).toHaveLength(1),
+        );
+        await act(async () => tab.result.current.retryMessage("one"));
+      } else {
+        await act(async () => {
+          await tab.result.current.sendMessage({
+            body: "Shared",
+            files: [file],
+            mentions: [],
+          });
+        });
+      }
+      expect(post).not.toHaveBeenCalled();
+      const expected = {
+        status: uncertain ? "unknown" : "failed",
+        failure: { reason: "local_storage_full" },
+        heldByPerson: true,
+      };
+      expect(tab.result.current.outgoing).toMatchObject([expected]);
+      expect(await store.list(scope)).toMatchObject([expected]);
+    },
+  );
+
   it("waits for the other tab and discards a stale snapshot without copying its text back", async () => {
     const outbox = createMemoryRoomMessageOutbox();
     const scope = testOutboxScope("room-1");
@@ -1959,18 +2154,18 @@ function renderStoredDelivery(
   outbox: ReturnType<typeof createMemoryRoomMessageOutbox>,
   create: RoomMessageSender["createMessage"],
 ) {
-  const scope = testOutboxScope("room-1");
   const queryClient = new QueryClient();
   return renderHook(
-    () =>
+    (roomId = "room-1") =>
       useRoomMessageDelivery({
         composition: sender(create),
         messagesQueryKey: ["messages"],
         outbox,
-        outboxScope: scope,
-        roomId: scope.roomId,
+        outboxScope: testOutboxScope(roomId),
+        roomId,
       }),
     {
+      initialProps: "room-1",
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={queryClient}>
           {children}

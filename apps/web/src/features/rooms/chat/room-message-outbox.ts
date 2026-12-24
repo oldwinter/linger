@@ -27,6 +27,8 @@ export interface RoomMessageOutboxScope {
 export type PersistedRoomMessageIntent = PendingRoomMessage & {
   /** Random lock name shared only by tabs handling this intent. */
   deliveryLock?: string;
+  /** Only needed when Web Locks are unavailable. Never changes createdAt. */
+  deliveryLease?: { owner: string; until: number };
   /** Upload key suffixes in attachment order. Never persist upload credentials. */
   uploadAttempts?: number[];
   /** After a successful POST, only local cleanup is allowed. */
@@ -69,6 +71,8 @@ export function roomMessageReceipt(
   };
 }
 
+type Guard = PendingRoomMessage["status"] | PersistedRoomMessageIntent;
+
 export interface RoomMessageOutbox {
   clearAccount(accountId: string): Promise<void>;
   list(scope: RoomMessageOutboxScope): Promise<PersistedRoomMessageIntent[]>;
@@ -78,13 +82,14 @@ export interface RoomMessageOutbox {
   ): Promise<PersistedRoomMessageIntent | undefined>;
   put(
     intent: PersistedRoomMessageIntent,
-    guard?: "update" | "sending" | "failed",
+    guard?: "update" | Guard,
   ): Promise<void>;
   remove(
     scope: RoomMessageOutboxScope,
     clientId: string,
-    expected?: "failed" | "unknown",
+    expected?: Guard,
   ): Promise<void>;
+  renew?(intent: PersistedRoomMessageIntent, until: number): Promise<void>;
   onRemoval?(listener: () => void): () => void;
 }
 
@@ -94,12 +99,22 @@ export class StaleRoomMessageIntent extends Error {}
 
 function checkIntent(
   saved: PersistedRoomMessageIntent | undefined,
-  expected?: PendingRoomMessage["status"],
+  expected?: Guard,
 ) {
   if (
     !saved ||
     saved.confirmedMessageId ||
-    (expected && saved.status !== expected)
+    (typeof expected === "string" && saved.status !== expected) ||
+    (typeof expected === "object" &&
+      (saved.status !== expected.status ||
+        saved.idempotencyKey !== expected.idempotencyKey ||
+        saved.uploadAttempts?.length !== expected.uploadAttempts?.length ||
+        saved.uploadAttempts?.some(
+          (attempt, i) => attempt !== expected.uploadAttempts?.[i],
+        ) ||
+        saved.heldByPerson !== expected.heldByPerson ||
+        saved.deliveryLease?.owner !== expected.deliveryLease?.owner ||
+        saved.deliveryLease?.until !== expected.deliveryLease?.until))
   ) {
     throw new StaleRoomMessageIntent();
   }
@@ -121,6 +136,10 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       return [...intents.values()].flatMap((intent) =>
         sameScope(intent.scope, scope) ? [cloneIntent(intent)] : [],
       );
+    },
+    async get(scope, clientId) {
+      const intent = intents.get(intentKey(scope, clientId));
+      return intent && cloneIntent(intent);
     },
     async put(intent, guard) {
       if (guard)
@@ -147,10 +166,13 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
   }
   const transaction = createOutboxTransactionFactory();
   // Only signal invalidation. Neither message content nor identifiers leave IndexedDB.
-  const changes =
-    typeof window === "undefined" || !window.BroadcastChannel
-      ? undefined
-      : new window.BroadcastChannel("linger-room-outbox");
+  let changes: BroadcastChannel | undefined;
+  try {
+    if (typeof window !== "undefined" && window.BroadcastChannel)
+      changes = new window.BroadcastChannel("linger-room-outbox");
+  } catch {
+    // Restricted browser contexts can deny the channel but allow IndexedDB.
+  }
   return {
     onRemoval(listener) {
       changes?.addEventListener("message", listener);
@@ -191,6 +213,20 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
       delete (intent as Partial<StoredIntent>).key;
       return intent;
     },
+    async renew(intent, until) {
+      const key = intentKey(intent.scope, intent.clientId);
+      await changeExisting(transaction, key, "sending", (store, saved) => {
+        if (
+          !saved.deliveryLease ||
+          saved.deliveryLease.owner !== intent.deliveryLease?.owner
+        )
+          throw new StaleRoomMessageIntent();
+        store.put({
+          ...saved,
+          deliveryLease: { ...saved.deliveryLease, until },
+        });
+      });
+    },
     async put(intent, guard) {
       const key = intentKey(intent.scope, intent.clientId);
       const write = (store: IDBObjectStore) =>
@@ -200,12 +236,20 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
           transaction,
           key,
           guard === "update" ? undefined : guard,
-          write,
+          (store, saved) => {
+            if (
+              guard === "update" &&
+              !intent.confirmedMessageId &&
+              saved.deliveryLease?.owner !== intent.deliveryLease?.owner
+            )
+              throw new StaleRoomMessageIntent();
+            write(store);
+          },
         );
       } else {
         await runRequest(transaction("readwrite"), write);
       }
-      if (intent.confirmedMessageId) changes?.postMessage(null);
+      if (intent.status !== "sending") changes?.postMessage(null);
     },
     async remove(scope, clientId, expected) {
       const key = intentKey(scope, clientId);
@@ -224,8 +268,8 @@ export const browserRoomMessageOutbox = createBrowserRoomMessageOutbox();
 async function changeExisting(
   transaction: OutboxTransactionFactory,
   key: string,
-  expected: PendingRoomMessage["status"] | undefined,
-  change: (store: IDBObjectStore) => void,
+  expected: Guard | undefined,
+  change: (store: IDBObjectStore, saved: StoredIntent) => void,
 ) {
   const tx = await transaction("readwrite");
   await new Promise<void>((resolve, reject) => {
@@ -234,7 +278,7 @@ async function changeExisting(
     read.onsuccess = () => {
       try {
         checkIntent(read.result, expected);
-        change(store);
+        change(store, read.result);
       } catch (error) {
         reject(error);
       }

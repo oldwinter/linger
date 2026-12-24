@@ -153,7 +153,11 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
     );
     if (input.signal?.aborted) {
       await cancelUpload(input.roomId, upload.id);
-      intent.uploads.delete(input.attachment.clientId);
+      intent.uploads.set(input.attachment.clientId, {
+        attempt: attempt + 1,
+        clientId: input.attachment.clientId,
+        status: "cancelled",
+      });
       throw new DOMException("The operation was aborted.", "AbortError");
     }
     intent.uploads.set(input.attachment.clientId, {
@@ -213,6 +217,22 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
           result.status === "rejected",
       );
       if (failedUpload) {
+        // Leaving during staging cancels the finished files. Replaying their
+        // old keys would return the already deleted uploads on the next try.
+        if (
+          input.signal?.aborted &&
+          !intent.createAttempted &&
+          input.saveUploadAttempts
+        ) {
+          const attempts = input.attachments.map(({ clientId }, index) => {
+            const upload = intent.uploads.get(clientId);
+            return upload?.status === "cancelled"
+              ? upload.attempt
+              : (input.uploadAttempts?.[index] ?? 0);
+          });
+          if (attempts.some((n, i) => n !== (input.uploadAttempts?.[i] ?? 0)))
+            await input.saveUploadAttempts(attempts);
+        }
         throw failedUpload.reason;
       }
       input.signal?.throwIfAborted();

@@ -419,6 +419,47 @@ describe("roomMessageSender", () => {
       }),
     );
   });
+
+  it("records the next attempt only for cancelled uploads when leaving mid-send", async () => {
+    const controller = new AbortController();
+    const upload = vi
+      .fn()
+      .mockResolvedValueOnce({ id: "first" })
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            controller.signal.addEventListener("abort", () =>
+              reject(new DOMException("Aborted", "AbortError")),
+            );
+          }),
+      );
+    const { client, server } = senderClient(upload);
+    const remove = vi.fn<TestRouteHandler>(() => undefined);
+    server.on(
+      "DELETE",
+      "/v0/rooms/{roomId}/message-attachment-uploads/{attachmentUploadId}",
+      remove,
+    );
+    const save = vi.fn(async (_attempts: number[]) => {});
+    const pending = roomMessageSender(client).createMessage({
+      attachments: ["a", "b"].map((clientId) => ({
+        clientId,
+        file: new File([clientId], clientId),
+      })),
+      body: "Two files",
+      idempotencyKey: "two-file-retry",
+      mentions: [],
+      roomId: "room-1",
+      saveUploadAttempts: save,
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(remove).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledWith([1, 0]);
+    expect(idempotencyKeys(server)).toEqual([]);
+  });
 });
 
 function senderClient(uploadMessageAttachment: Mock) {

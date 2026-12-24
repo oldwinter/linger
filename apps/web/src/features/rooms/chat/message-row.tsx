@@ -1917,9 +1917,13 @@ export function PendingMessageRow({
     contextMessages.length <= 1;
   const uncertain = t(composerMessages.deliveryUnconfirmed);
   const actionHint =
-    message.failure?.reason === "attachment_unavailable" && attachments[0]
+    message.failure?.reason === "attachment_unavailable" &&
+    attachments.length === 1 &&
+    attachments[0]
       ? t(composerMessages.retryUpload, { name: attachments[0].filename })
       : message.failure?.reason === "outbox_cancel_failed" ||
+          message.failure?.reason === "attachment_unavailable" ||
+          message.failure?.reason === "local_save_failed" ||
           message.failure?.reason === "local_storage_full" ||
           message.failure?.reason === "draft_restore_failed"
         ? message.error
