@@ -394,23 +394,25 @@ export class SessionFactIndex {
         pending.set(owner, list);
       });
     }
-    const batches = [...pending.values()].flatMap((list) =>
+    const batches = [...pending].flatMap(([owner, list]) =>
       Array.from(
         { length: Math.ceil(list.length / FACT_BATCH_WINDOWS) },
-        (_, index) =>
-          list.slice(
+        (_, index) => ({
+          owner,
+          batch: list.slice(
             index * FACT_BATCH_WINDOWS,
             (index + 1) * FACT_BATCH_WINDOWS,
           ),
+        }),
       ),
     );
-    // An offline Computer fails every later batch too; they wait for the
-    // next sync instead.
-    let offline = false;
+    // Defer only this owner's remaining batches. The next sync rechecks the
+    // route, including sign-in and version changes, without losing windows.
+    const deferredOwners = new Set<string>();
     let lastErrorKind = "unknown";
-    const runBatch = async (batch: readonly PendingWindow[]) => {
+    const runBatch = async ({ owner, batch }: (typeof batches)[number]) => {
       if (this.#closed || this.#controller.signal.aborted) return;
-      if (offline) {
+      if (deferredOwners.has(owner)) {
         result.failed += batch.length;
         return;
       }
@@ -424,12 +426,21 @@ export class SessionFactIndex {
       } catch (error) {
         // Not recorded as done, so the next sync retries the windows.
         result.failed += batch.length;
-        offline ||= isComputerOffline(error);
+        const outcome =
+          error instanceof ModelCallError ? error.runtimeOutcome : undefined;
+        if (
+          isComputerOffline(error) ||
+          outcome === "unsupported" ||
+          outcome === "runtime_incompatible" ||
+          outcome === "auth_required"
+        )
+          deferredOwners.add(owner);
         lastErrorKind =
           error instanceof ModelCallError ? error.kind : "unknown";
         memoryLogger().log("error", "memory.session_fact_extraction_failed", {
           error,
           error_kind: lastErrorKind,
+          ...(outcome ? { runtime_outcome: outcome } : {}),
           agent_id: agentId,
           tenant_id: tenantId,
           owner_id: ownerActorId,

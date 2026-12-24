@@ -17,6 +17,7 @@ import type {
   ModelInvoke,
   ModelInvoked,
   ModelInvokeFile,
+  RuntimeDiagnostic,
 } from "@linger/wire-contracts/runner-gateway/types";
 import {
   createModelCallResults,
@@ -441,6 +442,18 @@ export interface RuntimeModelInfo {
   readonly link?: "api" | "subscription";
 }
 
+/** Internal readiness snapshot. Do not propagate diagnostic text or credentials. */
+export type ModelInvokeAvailability =
+  | {
+      readonly status:
+        | RuntimeDiagnostic["status"]
+        | "offline"
+        | "reconciling"
+        | "unsupported"
+        | "unknown";
+    }
+  | { readonly status: "upgrade_required"; readonly minimumVersion: string };
+
 /** The model invocation of the agent role, with its failures already mapped
  * to ModelCallError. */
 export interface RuntimeModelGateway {
@@ -479,6 +492,10 @@ export interface RuntimeModelGateway {
       "type" | "kind" | "command_id" | "runner_id" | "invoke_id"
     >
   >;
+  modelInvokeAvailability?(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): ModelInvokeAvailability;
   supportsModelInvoke(
     computerId: string,
     runtimeType: LocalRuntimeType,
@@ -965,7 +982,7 @@ export function createRuntimeModelCall(
         if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
         throw new ModelCallError("computer_offline", COMPUTER_OFFLINE_MESSAGE);
       }
-      if (resolved.unsupportedRuntime) {
+      if (resolved.invocationBlocked) {
         return undefined;
       }
       const fallback = overridden
@@ -1136,6 +1153,72 @@ function pickHeterogeneousModel(
   return eligible.find(({ isDefault }) => isDefault) ?? eligible[0];
 }
 
+/** Check the final route after authorized standby selection, before taking a
+ * queue slot. A catalog alone cannot distinguish missing support from a
+ * temporary readiness failure. Older adapters provide only a boolean. */
+function assertModelInvokeAvailable(
+  state: ModelCallState,
+  computerId: string,
+  runtimeType: LocalRuntimeType,
+  cacheKey: string | undefined,
+  blocked?: boolean,
+): void {
+  const availability = state.options.gateway.modelInvokeAvailability?.(
+    computerId,
+    runtimeType,
+  ) ?? { status: blocked ? "unknown" : "ready" };
+  const runtime = runtimeType === "pi" ? "Pi" : `Runtime "${runtimeType}"`;
+  const unavailable = (
+    message: string,
+    runtimeOutcome: ModelCallRuntimeOutcome = "runtime_unavailable",
+  ) => new ModelCallError("runtime_unavailable", message, { runtimeOutcome });
+  switch (availability.status) {
+    case "ready":
+      return;
+    case "offline":
+    case "reconciling":
+      if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
+      throw new ModelCallError(
+        "computer_offline",
+        availability.status === "offline"
+          ? COMPUTER_OFFLINE_MESSAGE
+          : "The Local Computer is reconnecting. Retry when it is ready.",
+      );
+    case "upgrade_required":
+      throw unavailable(
+        `Update the Local Computer to ${availability.minimumVersion} or later for background calls on ${runtime}, or select a compatible Runtime.`,
+        "unsupported",
+      );
+    case "unsupported":
+      throw unavailable(
+        `${runtime} does not support background model calls. Select a compatible Runtime.`,
+        "unsupported",
+      );
+    case "authentication_required":
+      throw unavailable(
+        `Sign in to ${runtime} on the Local Computer to enable background calls.`,
+        "auth_required",
+      );
+    case "incompatible":
+      throw unavailable(
+        `Update ${runtime} on the Local Computer or select a compatible Runtime.`,
+        "runtime_incompatible",
+      );
+    case "not_installed":
+      throw unavailable(
+        `Install ${runtime} on the Local Computer or select another Runtime.`,
+      );
+    case "error":
+      throw unavailable(
+        `Check ${runtime} diagnostics on the Local Computer before retrying background calls.`,
+      );
+    case "unknown":
+      throw unavailable(
+        `${runtime} readiness is unknown. Check the Local Computer or select a ready Runtime.`,
+      );
+  }
+}
+
 export interface ResolvedModelTarget {
   readonly runtimeType: ModelInvoke["runtime_type"];
   readonly offline: boolean;
@@ -1145,8 +1228,8 @@ export interface ResolvedModelTarget {
   readonly heterogeneous?: boolean;
   /** True when `localOnly` was requested and no ready local Pi runtime/model exists. */
   readonly localOnlyBlocked?: boolean;
-  /** True when the target runtime does not support `model_invoke` and must not silently fall back to another runtime. */
-  readonly unsupportedRuntime?: boolean;
+  /** The selected route is unavailable and must not silently fall back. */
+  readonly invocationBlocked?: boolean;
 }
 
 export interface ResolveTargetOptions {
@@ -1183,7 +1266,7 @@ export function resolveTarget(
       return {
         runtimeType: placement.runtimeType,
         offline: models === undefined,
-        unsupportedRuntime: models !== undefined,
+        invocationBlocked: models !== undefined,
         ...(strictLocalOnly ? { localOnlyBlocked: true } : {}),
       };
     }
@@ -1542,13 +1625,6 @@ async function invokeAttempt(
       ...(localOnlyConstraint ? { enforceLocalOnlyConstraint: true } : {}),
     },
   );
-  if (resolved.unsupportedRuntime) {
-    throw new ModelCallError(
-      "runtime_unavailable",
-      `Runtime "${resolved.runtimeType}" does not support model invocation`,
-      { runtimeOutcome: "runtime_unavailable" },
-    );
-  }
   if (resolved.localOnlyBlocked && !entry.chain) {
     throw new ModelCallError(
       "runtime_unavailable",
@@ -1646,6 +1722,13 @@ async function invokeAttempt(
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
+    assertModelInvokeAvailable(
+      state,
+      placement.computerId,
+      runtimeType,
+      key,
+      resolved.invocationBlocked,
+    );
     const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
     const modelsFingerprint = buildBackgroundBreakerFingerprint(
       state.options.gateway.localModelsSnapshot?.(placement.computerId),
@@ -2611,13 +2694,6 @@ async function runModelChain<T>(
         ...(chainLocalOnly ? { enforceLocalOnlyConstraint: true } : {}),
       },
     );
-    if (baseResolved.unsupportedRuntime) {
-      throw new ModelCallError(
-        "runtime_unavailable",
-        `Runtime "${baseResolved.runtimeType}" does not support model invocation`,
-        { runtimeOutcome: "runtime_unavailable" },
-      );
-    }
     if (
       chainLocalOnly &&
       !supportsExplicitModelSelection(
@@ -2705,6 +2781,13 @@ async function runModelChain<T>(
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
+    assertModelInvokeAvailable(
+      state,
+      placement.computerId,
+      resolved.runtimeType,
+      placementCacheKey,
+      resolved.invocationBlocked,
+    );
     const effectiveOverridden =
       overridden ||
       Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);

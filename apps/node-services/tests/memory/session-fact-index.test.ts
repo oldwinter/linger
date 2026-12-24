@@ -6,7 +6,10 @@ import {
   memoryLogger,
   setMemoryLogger,
 } from "../../src/memory/run-telemetry.js";
-import type { extractWindowBatch } from "../../src/memory/session-fact-extraction.js";
+import {
+  FACT_BATCH_WINDOWS,
+  type extractWindowBatch,
+} from "../../src/memory/session-fact-extraction.js";
 import {
   factChunk,
   factContext,
@@ -15,7 +18,7 @@ import {
   SessionFactIndex,
 } from "../../src/memory/session-fact-index.js";
 
-function syncHarness() {
+function syncHarness(concurrency?: number) {
   const sql = vi.fn().mockResolvedValue([]);
   Object.assign(sql, {
     begin: (work: (transaction: typeof sql) => Promise<void>) => work(sql),
@@ -28,6 +31,7 @@ function syncHarness() {
   const index = new SessionFactIndex({
     sql: sql as unknown as postgres.Sql,
     extract,
+    ...(concurrency !== undefined ? { concurrency } : {}),
   });
   function sync(agentId: string, contents = ["A private source sentence."]) {
     sql.mockResolvedValueOnce(
@@ -50,6 +54,62 @@ function syncHarness() {
 }
 
 describe("Session fact window queue", () => {
+  it.each(["unsupported", "auth_required", "runtime_incompatible"] as const)(
+    "defers remaining batches on %s and catches up once on recovery",
+    async (runtimeOutcome) => {
+      const { index, extract, sql, sync } = syncHarness(1);
+      const contents = Array.from(
+        { length: FACT_BATCH_WINDOWS + 1 },
+        (_, i) => `Sample ${i}`,
+      );
+      const done: { source_id: string; window_sha256: string }[] = [];
+      sql.mockImplementation(
+        async (query: TemplateStringsArray, ...values: string[]) => {
+          if (query[0]?.includes("SELECT source_id, window_sha256"))
+            return done;
+          if (
+            query[0]?.includes("INSERT INTO memory_index.session_fact_windows")
+          ) {
+            done.push({ source_id: values[3]!, window_sha256: values[4]! });
+          }
+          return [];
+        },
+      );
+      extract.mockRejectedValueOnce(
+        new ModelCallError("runtime_unavailable", "Unavailable", {
+          runtimeOutcome,
+        }),
+      );
+      await expect(sync("agent_a", contents)).resolves.toMatchObject({
+        failed: contents.length,
+        extracted: 0,
+      });
+      expect(extract).toHaveBeenCalledTimes(1);
+      expect(done).toHaveLength(0);
+      await expect(sync("agent_a", contents)).resolves.toMatchObject({
+        failed: 0,
+        extracted: contents.length,
+      });
+      await expect(sync("agent_a", contents)).resolves.toMatchObject({
+        failed: 0,
+        extracted: 0,
+      });
+      expect(done).toHaveLength(contents.length);
+      expect(index.failures().items).toHaveLength(0);
+    },
+  );
+
+  it("continues other batches after a transient timeout", async () => {
+    const { extract, sync } = syncHarness(1);
+    extract.mockRejectedValueOnce(new ModelCallError("timed_out", "Timed out"));
+    await expect(
+      sync(
+        "agent_a",
+        Array.from({ length: FACT_BATCH_WINDOWS + 1 }, (_, i) => `Sample ${i}`),
+      ),
+    ).resolves.toMatchObject({ failed: FACT_BATCH_WINDOWS, extracted: 1 });
+  });
+
   it("extracts and stores a window that repeats within one source once", async () => {
     const { extract, sync } = syncHarness();
     // Each ~2,800 character paragraph is its own window with the same text.

@@ -32,8 +32,12 @@ import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import { readyContextScope } from "../test-support/ready-context-view.js";
 import {
   acceptReadyConnection,
+  acknowledgeEnsuredAgent,
+  authenticatedPrincipal,
+  BlockingWelcomePeer,
   defaultAgentPlacement,
   hello,
+  placeAgent,
   RecordingPeer,
   event,
   settlesWithin,
@@ -143,6 +147,185 @@ const connect = async (
 };
 
 describe("RunnerGateway model invocation", () => {
+  it.each([
+    ["0.66.0", "ready", "unsupported", "0.67.0"],
+    ["0.86.0", "authentication_required", "auth_required", "Sign in"],
+    ["0.86.0", "not_installed", "runtime_unavailable", "Install"],
+    ["0.86.0", "error", "runtime_unavailable", "diagnostics"],
+    ["0.86.0", "unknown", "runtime_unavailable", "readiness is unknown"],
+    ["0.86.0", "incompatible", "runtime_incompatible", "Update"],
+  ] as const)(
+    "checks explicit Antigravity routes before dispatch (%s, %s) and honors recovery",
+    async (version, status, runtimeOutcome, guidance) => {
+      const diagnostics = runtimeDiagnostics({
+        ready: status === "ready" ? ["codex", "antigravity"] : ["codex"],
+        authenticationRequired:
+          status === "authentication_required" ? ["antigravity"] : [],
+      });
+      if (status === "error" || status === "incompatible") {
+        diagnostics[3].status = status;
+        diagnostics[3].error = {
+          code:
+            status === "error"
+              ? "RUNTIME_DIAGNOSTIC_FAILED"
+              : "RUNTIME_INCOMPATIBLE",
+          message: "Private diagnostic detail",
+        };
+      }
+      const { gateway, peer, connection } = await connect(
+        {
+          ...invokingHello(),
+          daemon_version: version,
+          runtimes:
+            status === "ready" || status === "authentication_required"
+              ? ["codex", "antigravity"]
+              : ["codex"],
+          runtime_diagnostics:
+            status === "unknown"
+              ? [diagnostics[0], diagnostics[1], diagnostics[2]]
+              : diagnostics,
+        },
+        defaultAgentPlacement(),
+      );
+      const owner = { tenantId: "tenant-acme", ownerActorId: "human-alice" };
+      const placement = {
+        ...owner,
+        agentId: "agent-another-me",
+        computerId: "runner-local",
+        runtimeType: "codex",
+      } as const;
+      const route = {
+        computerId: placement.computerId,
+        runtimeType: "antigravity",
+      } as const;
+      const acquire = vi.spyOn(gateway, "acquireModelCall");
+      const model = createRuntimeModelCall({
+        gateway: runtimeModelGateway(gateway),
+        placements: async () => [
+          {
+            ...placement,
+            workloadOverrides: {
+              memory: route,
+              agent_memory: route,
+              triage: route,
+            },
+          },
+        ],
+      });
+      const prompt = {
+        input: "Synthetic event",
+        schemaName: "decision",
+        outputSchema: { type: "object" },
+      };
+      const extract = () =>
+        model.chain({ kind: "memory", key: "facts", owner }, (chain) =>
+          chain.call({ ...prompt, step: "extract" }),
+        );
+      try {
+        for (const call of [
+          extract,
+          () =>
+            model.call({
+              ...prompt,
+              kind: "agent_memory",
+              key: "pending",
+              placement,
+              workloadKind: "agent_memory",
+            }),
+          () => model.call({ ...prompt, kind: "triage", key: "event", owner }),
+        ]) {
+          await expect(call()).rejects.toMatchObject({
+            kind: "runtime_unavailable",
+            runtimeOutcome,
+            message: expect.stringContaining(guidance),
+          });
+        }
+        expect(acquire).not.toHaveBeenCalled();
+        expect(sentInvocations(peer)).toEqual([]);
+        if (status !== "ready") {
+          await connection.receive({
+            type: "runner.runtime_diagnostics",
+            protocol_version: "2",
+            runner_id: "runner-local",
+            sent_at: "2026-07-29T00:00:20.000Z",
+            revision: 2,
+            runtime_diagnostics: runtimeDiagnostics({
+              ready: ["codex", "antigravity"],
+            }),
+          });
+          const pending = extract();
+          await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
+          const command = sentInvocations(peer)[0]!;
+          expect(command.runtime_type).toBe("antigravity");
+          await invoked(connection, command);
+          await expect(pending).resolves.toMatchObject({
+            output: { summary: "ok" },
+          });
+        }
+      } finally {
+        model.close();
+        connection.disconnect();
+      }
+    },
+  );
+
+  it("waits for reconciliation before queuing a follow route, then uses its own Runtime", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new BlockingWelcomePeer();
+    placeAgent(gateway, defaultAgentPlacement());
+    const accepting = gateway.acceptConnection(
+      authenticatedPrincipal(),
+      hello(),
+      peer,
+    );
+    await peer.welcomeStarted.promise;
+    const acquire = vi.spyOn(gateway, "acquireModelCall");
+    const model = createRuntimeModelCall({
+      gateway: runtimeModelGateway(gateway),
+      placements: async () => [],
+    });
+    const call = () =>
+      model.chain(
+        {
+          kind: "memory",
+          key: "facts",
+          placement: {
+            tenantId: "tenant-acme",
+            ownerActorId: "human-alice",
+            agentId: "agent-another-me",
+            computerId: "runner-local",
+            runtimeType: "codex",
+          },
+        },
+        (chain) => chain.text({ step: "extract", input: "Synthetic event" }),
+      );
+    try {
+      await expect(call()).rejects.toMatchObject({
+        kind: "computer_offline",
+        message: expect.stringContaining("reconnecting"),
+      });
+      expect(acquire).not.toHaveBeenCalled();
+      peer.releaseWelcome.resolve(undefined);
+      const connection = await accepting;
+      await acknowledgeEnsuredAgent(connection, peer);
+      const pending = call();
+      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
+      const command = sentInvocations(peer)[0]!;
+      expect(command.runtime_type).toBe("codex");
+      await invoked(connection, command);
+      await expect(pending).resolves.toMatchObject({
+        output: '{"summary":"ok"}',
+      });
+      connection.disconnect();
+      await expect(call()).rejects.toMatchObject({ kind: "computer_offline" });
+      expect(acquire).toHaveBeenCalledTimes(1);
+    } finally {
+      model.close();
+      peer.releaseWelcome.resolve(undefined);
+      (await accepting).disconnect();
+    }
+  });
+
   it("runs Memory and Wiki on a Pi-only Computer", async () => {
     const { gateway, peer, connection } = await connect(
       {

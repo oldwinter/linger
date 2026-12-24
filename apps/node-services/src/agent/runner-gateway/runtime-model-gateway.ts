@@ -16,6 +16,12 @@ export function runtimeModelGateway(
   gateway: RuntimeModelGateway,
 ): RuntimeModelGateway {
   return {
+    ...(gateway.modelInvokeAvailability
+      ? {
+          modelInvokeAvailability:
+            gateway.modelInvokeAvailability.bind(gateway),
+        }
+      : {}),
     supportsModelInvoke: (computerId, runtimeType) =>
       gateway.supportsModelInvoke(computerId, runtimeType),
     ...(gateway.supportsModelInvokeModel

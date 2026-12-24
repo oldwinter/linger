@@ -1235,18 +1235,13 @@ export class RunnerGateway
     return connection?.connected ? connection.localModelsSnapshot : undefined;
   }
 
+  modelInvokeAvailability(computerId: string, runtimeType: LocalRuntimeType) {
+    return this.#connections.modelInvokeAvailability(computerId, runtimeType);
+  }
+
   supportsModelInvoke(
     computerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
     return this.#connections.supportsModelInvoke(computerId, runtimeType);
   }
