@@ -77,16 +77,24 @@ public struct LiveShellView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.liveSnoozeTargetDecision != nil },
-                set: { if !$0 { store.liveSnoozeTargetDecision = nil } }
+                get: {
+                    store.liveSnoozeTargetDecision != nil
+                        && store.liveSnoozeTargetWorkspace != nil
+                        && store.liveSnoozeTargetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearLiveSnoozeTarget() } }
             )
         ) {
-            if let decision = store.liveSnoozeTargetDecision {
+            if let decision = store.liveSnoozeTargetDecision,
+               let targetWorkspace = store.liveSnoozeTargetWorkspace,
+               targetWorkspace === store.currentWorkspace
+            {
                 SnoozePresetSheet(
                     onPick: { preset in
-                        Task { await store.snoozeDecision(decision, preset: preset) }
+                        store.clearLiveSnoozeTarget()
+                        Task { await store.snoozeDecision(decision, preset: preset, workspace: targetWorkspace) }
                     },
-                    onDismiss: { store.liveSnoozeTargetDecision = nil }
+                    onDismiss: { store.clearLiveSnoozeTarget() }
                 )
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
@@ -94,11 +102,18 @@ public struct LiveShellView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.liveStopRunTarget != nil },
-                set: { if !$0 { store.liveStopRunTarget = nil } }
+                get: {
+                    store.liveStopRunTarget != nil
+                        && store.liveStopRunTargetWorkspace != nil
+                        && store.liveStopRunTargetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearLiveStopRunTarget() } }
             )
         ) {
-            if let run = store.liveStopRunTarget {
+            if let run = store.liveStopRunTarget,
+               let targetWorkspace = store.liveStopRunTargetWorkspace,
+               targetWorkspace === store.currentWorkspace
+            {
                 TownConfirmSheet(
                     title: TownL10n.string("runwatch_stop_title", language: language),
                     bodyText: TownL10n.format(
@@ -110,9 +125,10 @@ public struct LiveShellView: View {
                     confirmLabel: TownL10n.string("runwatch_stop_now", language: language),
                     destructive: true,
                     loading: store.runWatchBusyByRunId[run.runId] == true,
-                    onCancel: { store.liveStopRunTarget = nil },
+                    onCancel: { store.clearLiveStopRunTarget() },
                     onConfirm: {
-                        Task { await store.cancelRun(roomId: run.roomId, runId: run.runId) }
+                        store.clearLiveStopRunTarget()
+                        Task { await store.cancelRun(roomId: run.roomId, runId: run.runId, workspace: targetWorkspace) }
                     }
                 )
                 .environment(\.townColors, colors)
@@ -121,11 +137,18 @@ public struct LiveShellView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.liveStopTaskTarget != nil },
-                set: { if !$0 { store.liveStopTaskTarget = nil } }
+                get: {
+                    store.liveStopTaskTarget != nil
+                        && store.liveStopTaskTargetWorkspace != nil
+                        && store.liveStopTaskTargetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearLiveStopTaskTarget() } }
             )
         ) {
-            if let task = store.liveStopTaskTarget {
+            if let task = store.liveStopTaskTarget,
+               let targetWorkspace = store.liveStopTaskTargetWorkspace,
+               targetWorkspace === store.currentWorkspace
+            {
                 TownConfirmSheet(
                     title: TownL10n.string("runwatch_live_task_stop_title", language: language),
                     bodyText: TownL10n.format(
@@ -136,9 +159,10 @@ public struct LiveShellView: View {
                     ),
                     confirmLabel: TownL10n.string("runwatch_live_task_stop_confirm", language: language),
                     destructive: true,
-                    onCancel: { store.liveStopTaskTarget = nil },
+                    onCancel: { store.clearLiveStopTaskTarget() },
                     onConfirm: {
-                        Task { await store.cancelBackgroundTask(task) }
+                        store.clearLiveStopTaskTarget()
+                        Task { await store.cancelBackgroundTask(task, workspace: targetWorkspace) }
                     }
                 )
                 .environment(\.townColors, colors)
@@ -147,32 +171,41 @@ public struct LiveShellView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { store.liveDestructiveTerminalTarget != nil },
-                set: { if !$0 { store.liveDestructiveTerminalTarget = nil } }
+                get: {
+                    store.liveDestructiveTerminalTarget != nil
+                        && store.liveDestructiveTerminalTargetWorkspace != nil
+                        && store.liveDestructiveTerminalTargetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearLiveDestructiveTerminalTarget() } }
             )
         ) {
-            if let target = store.liveDestructiveTerminalTarget {
+            if let target = store.liveDestructiveTerminalTarget,
+               let targetWorkspace = store.liveDestructiveTerminalTargetWorkspace,
+               targetWorkspace === store.currentWorkspace
+            {
                 let bodyText = target.terminal.blockReason ?? target.terminal.tail ?? target.terminal.title
                 TownConfirmSheet(
                     title: TownL10n.string("terminals_confirm_enter_title", language: language),
                     bodyText: bodyText,
                     confirmLabel: TownL10n.string("common_confirm", language: language),
                     destructive: true,
-                    onCancel: { store.liveDestructiveTerminalTarget = nil },
+                    onCancel: { store.clearLiveDestructiveTerminalTarget() },
                     onConfirm: {
                         let term = target.terminal
                         let reply = target.replyText
-                        store.liveDestructiveTerminalTarget = nil
-                        Task { await store.sendTerminalReply(terminal: term, text: reply) }
+                        store.clearLiveDestructiveTerminalTarget()
+                        Task { await store.sendTerminalReply(terminal: term, text: reply, workspace: targetWorkspace) }
                     }
                 )
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
             }
         }
-        .task {
-            if !store.opsController.state.agentsLoaded && !store.opsController.state.agentsLoading {
-                await store.opsController.refreshAgents(silent: true)
+        .task(id: store.currentWorkspace?.id) {
+            if let workspace = store.currentWorkspace,
+               !store.opsController.state.agentsLoaded && !store.opsController.state.agentsLoading
+            {
+                await store.opsController.refreshAgents(silent: true, workspace: workspace)
             }
         }
     }

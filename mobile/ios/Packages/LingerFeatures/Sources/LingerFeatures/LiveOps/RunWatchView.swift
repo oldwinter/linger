@@ -3,6 +3,24 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
+struct RunWatchStopConfirmation: Identifiable {
+    let id = UUID()
+    let roomId: String
+    let runId: String
+    let workspace: WorkspaceLease
+
+    @MainActor
+    func isCurrent(in store: LingerAppStore) -> Bool {
+        workspace === store.currentWorkspace
+    }
+
+    @MainActor
+    func confirm(in store: LingerAppStore) async {
+        guard isCurrent(in: store) else { return }
+        await store.cancelRun(roomId: roomId, runId: runId, workspace: workspace)
+    }
+}
+
 /// Live Run Watch detail screen (1:1 parity with Android `RunWatchScreen.kt` + PR #1077 L2 Restart-Resume):
 /// - Real-time elapsed timer, status & recovery callout, Stop Run (with confirmation), L2 Restart-Resume,
 ///   Redeliver unconfirmed inputs, linked pending decision shortcut, and explicit Source Message jump.
@@ -20,7 +38,7 @@ public struct RunWatchView: View {
     @State private var activityFilter: RunActivityFilter = .all
     @State private var expandedActivityIds: Set<String> = []
     @State private var now: Date = Date()
-    @State private var showStopConfirm: Bool = false
+    @State private var stopConfirm: RunWatchStopConfirmation?
 
     public init(store: LingerAppStore, roomId: String, runId: String) {
         self.store = store
@@ -52,11 +70,17 @@ public struct RunWatchView: View {
         store.runWatchSyncingByRunId[runId] == true
     }
 
+    private struct RunRead: Equatable {
+        let runId: String
+        let workspace: UUID?
+    }
+
     private var isBusy: Bool {
         store.runWatchBusyByRunId[runId] == true
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         let currentModel = model
         let visibleActivities = RunPresentationFold.filter(currentModel.activities, by: activityFilter)
         let agentName = (runMeta?.agent.displayName.isEmpty == false)
@@ -109,7 +133,8 @@ public struct RunWatchView: View {
                         icon: .townRefresh,
                         accessibilityLabel: TownL10n.string("runwatch_sync_a11y", language: language)
                     ) {
-                        Task { await store.syncRunPresentation(roomId: roomId, runId: runId) }
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        Task { await store.syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace) }
                     }
                 }
             }
@@ -173,7 +198,12 @@ public struct RunWatchView: View {
                                 label: TownL10n.string("runwatch_stop_run", language: language),
                                 loading: isBusy
                             ) {
-                                showStopConfirm = true
+                                guard let workspace, workspace === store.currentWorkspace else { return }
+                                stopConfirm = RunWatchStopConfirmation(
+                                    roomId: roomId,
+                                    runId: runId,
+                                    workspace: workspace
+                                )
                             }
                         }
 
@@ -188,7 +218,10 @@ public struct RunWatchView: View {
                                 leadingIcon: .townPlay,
                                 loading: isBusy
                             ) {
-                                Task { await store.resumeInterruptedRun(roomId: roomId, runId: runId) }
+                                guard let workspace, workspace === store.currentWorkspace else { return }
+                                Task {
+                                    await store.resumeInterruptedRun(roomId: roomId, runId: runId, workspace: workspace)
+                                }
                             }
                         }
 
@@ -197,7 +230,10 @@ public struct RunWatchView: View {
                                 label: TownL10n.string("runwatch_redeliver", language: language),
                                 loading: isBusy
                             ) {
-                                Task { await store.redeliverRunInputs(roomId: roomId, runId: runId) }
+                                guard let workspace, workspace === store.currentWorkspace else { return }
+                                Task {
+                                    await store.redeliverRunInputs(roomId: roomId, runId: runId, workspace: workspace)
+                                }
                             }
                         }
                     }
@@ -282,24 +318,37 @@ public struct RunWatchView: View {
         }
         .background(colors.canvasFlush.ignoresSafeArea())
         .navigationBarHidden(true)
-        .task(id: runId) {
-            await store.syncRunPresentation(roomId: roomId, runId: runId)
+        .task(id: RunRead(runId: runId, workspace: workspace?.id)) {
+            guard let workspace, workspace === store.currentWorkspace else { return }
+            await store.syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
             while !Task.isCancelled && model.isLive {
                 now = Date()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        .sheet(isPresented: $showStopConfirm) {
+        .onChange(of: workspace?.id) { _, _ in stopConfirm = nil }
+        .sheet(
+            item: Binding(
+                get: {
+                    guard let target = stopConfirm, target.isCurrent(in: store) else { return nil }
+                    return target
+                },
+                set: { stopConfirm = $0 }
+            )
+        ) { target in
             TownConfirmSheet(
                 title: TownL10n.string("runwatch_stop_title", language: language),
                 bodyText: TownL10n.string("runwatch_stop_body", language: language),
                 confirmLabel: TownL10n.string("runwatch_stop_now", language: language),
                 destructive: true,
                 loading: isBusy,
-                onCancel: { showStopConfirm = false },
+                onCancel: { stopConfirm = nil },
                 onConfirm: {
-                    showStopConfirm = false
-                    Task { await store.cancelRun(roomId: roomId, runId: runId) }
+                    stopConfirm = nil
+                    guard target.isCurrent(in: store) else { return }
+                    Task {
+                        await target.confirm(in: store)
+                    }
                 }
             )
             .environment(\.townColors, colors)

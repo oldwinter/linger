@@ -79,7 +79,7 @@ struct BotSettingsView: View {
     @Environment(\.dynamicTypeSize) private var size
     let store: LingerAppStore
     let botID: String
-    @State private var editing = false
+    @State private var editingWorkspace: WorkspaceLease?
 
     var body: some View {
         ScrollView {
@@ -90,7 +90,9 @@ struct BotSettingsView: View {
                     if let helper = bot.helper {
                         group("profile") {
                             if !helper.readOnly {
-                                action("identity", icon: "person.crop.circle", value: bot.name) { editing = true }
+                                action("identity", icon: "person.crop.circle", value: bot.name) {
+                                    editingWorkspace = store.currentWorkspace
+                                }
                                     .disabled(store.isEffectivelyOffline)
                                 Divider()
                             }
@@ -149,15 +151,33 @@ struct BotSettingsView: View {
                     }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 24)
-                .sheet(isPresented: $editing) {
+                .sheet(
+                    item: Binding(
+                        get: {
+                            guard let lease = editingWorkspace, lease === store.currentWorkspace else { return nil }
+                            return lease
+                        },
+                        set: { editingWorkspace = $0 }
+                    )
+                ) { sheetWorkspace in
                     if let helper = bot.helper {
-                        HelperEditorSheet(store: store, editing: helper, onSaved: { _ in editing = false },
-                                          onDismiss: { editing = false })
+                        HelperEditorSheet(
+                            store: store,
+                            editing: helper,
+                            workspace: sheetWorkspace,
+                            onSaved: { _ in editingWorkspace = nil },
+                            onDismiss: { editingWorkspace = nil }
+                        )
                     }
                 }
-                .task(id: bot.id) {
-                    if !store.isSimpleMode && !store.isEffectivelyOffline {
-                        await store.opsController.refreshAgents()
+                .onChange(of: store.currentWorkspace?.id) { _, _ in
+                    editingWorkspace = nil
+                }
+                .task(id: "\(bot.id):\(store.currentWorkspace?.id.uuidString ?? "none")") {
+                    if !store.isSimpleMode && !store.isEffectivelyOffline,
+                       let workspace = store.currentWorkspace
+                    {
+                        await store.opsController.refreshAgents(workspace: workspace)
                     }
                 }
             } else {

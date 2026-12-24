@@ -79,6 +79,7 @@ public struct LiveOverviewView: View {
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         let snapshot = store.liveOverviewSnapshot
         let allCount = store.liveUnfilteredOverviewCount
 
@@ -136,7 +137,7 @@ public struct LiveOverviewView: View {
                                     onOpenOrSource: {
                                         Task { await store.openTaskSourceFromLive(task, scrollAnchorId: anchor) }
                                     },
-                                    onStop: { store.liveStopTaskTarget = task }
+                                    onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                                 )
                                 .id(anchor)
                                 TownHairline(startInset: 62)
@@ -166,9 +167,10 @@ public struct LiveOverviewView: View {
                                     onWatch: {
                                         store.openRunWatchFromLive(roomId: run.roomId, runId: run.runId, scrollAnchorId: anchor)
                                     },
-                                    onStop: { store.liveStopRunTarget = run },
+                                    onStop: { store.stageLiveStopRunTarget(run, workspace: workspace) },
                                     onResume: {
-                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId) }
+                                        guard let workspace, workspace === store.currentWorkspace else { return }
+                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId, workspace: workspace) }
                                     },
                                     onViewSource: run.explicitMessageSource != nil
                                         ? { Task { await store.openRunSourceFromLive(run, scrollAnchorId: anchor) } }
@@ -189,7 +191,7 @@ public struct LiveOverviewView: View {
                                     onOpenOrSource: {
                                         Task { await store.openTaskSourceFromLive(task, scrollAnchorId: anchor) }
                                     },
-                                    onStop: { store.liveStopTaskTarget = task }
+                                    onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                                 )
                                 .id(anchor)
                                 TownHairline(startInset: 62)
@@ -213,9 +215,10 @@ public struct LiveOverviewView: View {
                                     onWatch: {
                                         store.openRunWatchFromLive(roomId: run.roomId, runId: run.runId, scrollAnchorId: anchor)
                                     },
-                                    onStop: { store.liveStopRunTarget = run },
+                                    onStop: { store.stageLiveStopRunTarget(run, workspace: workspace) },
                                     onResume: {
-                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId) }
+                                        guard let workspace, workspace === store.currentWorkspace else { return }
+                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId, workspace: workspace) }
                                     },
                                     onViewSource: run.explicitMessageSource != nil
                                         ? { Task { await store.openRunSourceFromLive(run, scrollAnchorId: anchor) } }
@@ -243,9 +246,10 @@ public struct LiveOverviewView: View {
                                     onWatch: {
                                         store.openRunWatchFromLive(roomId: run.roomId, runId: run.runId, scrollAnchorId: anchor)
                                     },
-                                    onStop: { store.liveStopRunTarget = run },
+                                    onStop: { store.stageLiveStopRunTarget(run, workspace: workspace) },
                                     onResume: {
-                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId) }
+                                        guard let workspace, workspace === store.currentWorkspace else { return }
+                                        Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId, workspace: workspace) }
                                     },
                                     onViewSource: run.explicitMessageSource != nil
                                         ? { Task { await store.openRunSourceFromLive(run, scrollAnchorId: anchor) } }
@@ -590,6 +594,24 @@ public struct LiveOverviewView: View {
 
 // MARK: - Live Needs You Tab (Pending Decision Cards, Blocked Terminals Obsidian Plate, Snoozed Section)
 
+struct LiveNeedsYouDecisionLease {
+    let roomId: String
+    let card: DecisionCardDTO
+    let workspace: WorkspaceLease?
+
+    @MainActor
+    func loadConnections(in store: LingerAppStore) async -> [ExternalConnectionDTO] {
+        guard let workspace, workspace === store.currentWorkspace else { return [] }
+        return await store.fetchExternalConnections(workspace: workspace)
+    }
+
+    @MainActor
+    func submit(_ submission: DecisionSubmission, in store: LingerAppStore) async -> (ok: Bool, error: String?) {
+        guard let workspace, workspace === store.currentWorkspace else { return (false, nil) }
+        return await store.submitDecision(roomId: roomId, card: card, submission: submission, workspace: workspace)
+    }
+}
+
 public struct LiveNeedsYouView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
@@ -602,6 +624,7 @@ public struct LiveNeedsYouView: View {
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         let visible = store.viewerLiveScope
         let pending = visible.pendingDecisions
         let terminals = visible.blockedTerminals
@@ -637,6 +660,7 @@ public struct LiveNeedsYouView: View {
                                 version: item.card.version
                             )
                             let source = MessageSource(roomId: item.roomId, messageId: item.messageId)
+                            let decisionLease = LiveNeedsYouDecisionLease(roomId: item.roomId, card: item.card, workspace: workspace)
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     TownAgentAvatarView(
@@ -685,26 +709,31 @@ public struct LiveNeedsYouView: View {
                                     reviewDraftKey: store.reviewDraftKey(roomId: item.roomId, card: item.card),
                                     scopedDrafts: store.isolation.scopedDrafts,
                                     draftRevision: store.draftRevision,
-                                    loadConnections: { await store.fetchExternalConnections() },
-                                    fetchScreenshot: { decisionId, force in
-                                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                                    loadConnections: {
+                                        await decisionLease.loadConnections(in: store)
+                                    },
+                                    screenshotWorkspace: store.attachmentWorkspace,
+                                    fetchScreenshot: { decisionId, force, workspace in
+                                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force, workspace: workspace)
                                     },
                                     onVerifyDelivery: {
+                                        guard let workspace, workspace === store.currentWorkspace else { return }
                                         store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))
                                     },
                                     onJumpToSource: { msgId in
+                                        guard let workspace, workspace === store.currentWorkspace else { return }
                                         let src = MessageSource(roomId: item.roomId, messageId: msgId)
                                         Task { await store.openSourceFromLive(src, scrollAnchorId: "dec_\(item.card.decisionId)") }
                                     },
                                     onSubmit: { submission in
-                                        await store.submitDecision(roomId: item.roomId, card: item.card, submission: submission)
+                                        await decisionLease.submit(submission, in: store)
                                     }
                                 )
 
                                 HStack {
                                     Spacer()
                                     LiveTextActionButton(label: TownL10n.string("runwatch_snooze", language: language)) {
-                                        store.liveSnoozeTargetDecision = item
+                                        store.stageLiveSnoozeTarget(item, workspace: workspace)
                                     }
                                 }
                             }
@@ -726,10 +755,11 @@ public struct LiveNeedsYouView: View {
                                 terminal: term,
                                 busy: store.liveTerminalBusySessionIds.contains(key),
                                 onSendKey: { keyText in
+                                    guard let workspace, workspace === store.currentWorkspace else { return }
                                     if isDestructiveTerminalBlockKind(term.blockKind) && (keyText == "y\n" || keyText == "\n") {
-                                        store.liveDestructiveTerminalTarget = (term, keyText)
+                                        store.stageLiveDestructiveTerminalTarget(term, replyText: keyText, workspace: workspace)
                                     } else {
-                                        Task { await store.sendTerminalReply(terminal: term, text: keyText) }
+                                        Task { await store.sendTerminalReply(terminal: term, text: keyText, workspace: workspace) }
                                     }
                                 }
                             )
@@ -783,7 +813,8 @@ public struct LiveNeedsYouView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
 
                                         LiveTextActionButton(label: TownL10n.string("runwatch_unsnooze", language: language)) {
-                                            Task { await store.unsnoozeDecision(item) }
+                                            guard let workspace, workspace === store.currentWorkspace else { return }
+                                            Task { await store.unsnoozeDecision(item, workspace: workspace) }
                                         }
                                     }
                                     .padding(.leading, 32)
@@ -926,6 +957,7 @@ public struct LiveRunsListView: View {
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         let runs = LiveRunsOrdering.sorted(store.liveScope.activeRuns)
         let tasks = store.liveScope.runningTasks
 
@@ -955,9 +987,10 @@ public struct LiveRunsListView: View {
                                 onWatch: {
                                     store.openRunWatchFromLive(roomId: run.roomId, runId: run.runId, scrollAnchorId: "run_\(run.runId)")
                                 },
-                                onStop: { store.liveStopRunTarget = run },
+                                onStop: { store.stageLiveStopRunTarget(run, workspace: workspace) },
                                 onResume: {
-                                    Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId) }
+                                    guard let workspace, workspace === store.currentWorkspace else { return }
+                                    Task { await store.resumeInterruptedRun(roomId: run.roomId, runId: run.runId, workspace: workspace) }
                                 },
                                 onViewSource: run.explicitMessageSource != nil
                                     ? { Task { await store.openRunSourceFromLive(run, scrollAnchorId: "run_\(run.runId)") } }
@@ -988,7 +1021,7 @@ public struct LiveRunsListView: View {
                                 onOpenOrSource: {
                                     Task { await store.openTaskSourceFromLive(task, scrollAnchorId: "task_\(task.taskId)") }
                                 },
-                                onStop: { store.liveStopTaskTarget = task }
+                                onStop: { store.stageLiveStopTaskTarget(task, workspace: workspace) }
                             )
                             if idx < tasks.count - 1 {
                                 TownHairline(startInset: 62)
@@ -1239,6 +1272,7 @@ public struct LiveTaskDetailView: View {
     }
 
     public var body: some View {
+        let workspace = store.currentWorkspace
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 TownCompactIconButton(
@@ -1297,7 +1331,7 @@ public struct LiveTaskDetailView: View {
                                 TownDestructiveButton(
                                     label: TownL10n.string("runwatch_live_task_stop_confirm", language: language)
                                 ) {
-                                    store.liveStopTaskTarget = task
+                                    store.stageLiveStopTaskTarget(task, workspace: workspace)
                                 }
                             }
                         }

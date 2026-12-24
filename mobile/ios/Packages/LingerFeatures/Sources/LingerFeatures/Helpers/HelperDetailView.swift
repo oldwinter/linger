@@ -98,10 +98,11 @@ public struct HelperDetailView: View {
             await ctrl.loadDetail(helperId: helperId, refresh: false)
         }
         .sheet(isPresented: $showEditSheet) {
-            if let helper {
+            if let helper, let sheetWorkspace = store.currentWorkspace {
                 HelperEditorSheet(
                     store: store,
                     editing: helper,
+                    workspace: sheetWorkspace,
                     onSaved: { _ in showEditSheet = false },
                     onDismiss: { showEditSheet = false }
                 )
@@ -174,8 +175,8 @@ public struct HelperDetailView: View {
             }
         }
         .sheet(isPresented: $showReuseSheet) {
-            if let helper {
-                ReuseLessonsSheet(store: store, sourceHelper: helper) { created in
+            if let helper, let sheetWorkspace = store.currentWorkspace {
+                ReuseLessonsSheet(store: store, sourceHelper: helper, workspace: sheetWorkspace) { created in
                     showReuseSheet = false
                     if let created { store.openHelperDetail(created.id) }
                 }

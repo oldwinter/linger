@@ -432,9 +432,9 @@ public struct LiveComputeSectionView: View {
                 .environment(\.townLanguage, language)
             }
         }
-        .task {
-            if !ui.computeLoaded && !ui.computeLoading {
-                await controller.refreshCompute()
+        .task(id: store.currentWorkspace?.id) {
+            if let workspace = store.currentWorkspace, !ui.computeLoaded && !ui.computeLoading {
+                await controller.refreshCompute(workspace: workspace)
             }
         }
     }

@@ -355,6 +355,80 @@ extension LingerAppStore {
         }
     }
 
+    // MARK: - Lease-Bound Helper Mutations
+
+    @discardableResult
+    func createHelper(
+        name: String,
+        kind: HelperKind,
+        description: String,
+        initialGoal: String = "",
+        followUpAnswer: String = "",
+        rule: String = "",
+        enableReminder: Bool = false,
+        reminderConfirmed: Bool = false,
+        reminderCadence: String = "daily",
+        reminderHour: Int? = 9,
+        reminderMinute: Int? = 0,
+        reminderWeekdays: [String]? = nil,
+        sourceNoteTitle: String = "",
+        sourceNoteContent: String = "",
+        sourceHelperId: String = "",
+        reusedLessons: [String] = [],
+        idempotencyKey: String? = nil,
+        workspace: WorkspaceLease
+    ) async -> HelperDTO? {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return nil }
+        let created = await helpersController.createHelper(
+            name: name,
+            kind: kind,
+            description: description,
+            initialGoal: initialGoal,
+            followUpAnswer: followUpAnswer,
+            rule: rule,
+            enableReminder: enableReminder,
+            reminderConfirmed: reminderConfirmed,
+            reminderCadence: reminderCadence,
+            reminderHour: reminderHour,
+            reminderMinute: reminderMinute,
+            reminderWeekdays: reminderWeekdays,
+            sourceNoteTitle: sourceNoteTitle,
+            sourceNoteContent: sourceNoteContent,
+            sourceHelperId: sourceHelperId,
+            reusedLessons: reusedLessons,
+            idempotencyKey: idempotencyKey,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                self?.retireWorkspaceIfCurrent(workspace)
+            }
+        )
+        guard workspace === currentWorkspace else { return nil }
+        return created
+    }
+
+    @discardableResult
+    func updateHelper(
+        helperId: String,
+        patch: HelperUpdatePatch,
+        confirmKindChange: Bool = false,
+        workspace: WorkspaceLease
+    ) async -> Bool {
+        guard workspace === currentWorkspace,
+              core.demoMode || workspace.scope == nil || canUseWorkspaceNetwork else { return false }
+        let ok = await helpersController.updateHelper(
+            helperId: helperId,
+            patch: patch,
+            confirmKindChange: confirmKindChange,
+            workspace: workspace,
+            onWorkspaceChanged: { [weak self] in
+                self?.retireWorkspaceIfCurrent(workspace)
+            }
+        )
+        guard workspace === currentWorkspace else { return false }
+        return ok
+    }
+
     // MARK: - Isolation & Dirty Scope Sync
 
     public func clearWave6WorkAndHelpersState() {

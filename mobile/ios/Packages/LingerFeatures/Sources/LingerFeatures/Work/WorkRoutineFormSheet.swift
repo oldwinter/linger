@@ -18,6 +18,7 @@ public struct WorkRoutineFormSheet: View {
 
     public let initialDraft: RoutineFormDraft
     public let fromChat: Bool
+    private let capturedWorkspace: WorkspaceLease?
     public let onSaved: (RoutineRecordDTO) -> Void
     public let onDismiss: () -> Void
 
@@ -34,18 +35,25 @@ public struct WorkRoutineFormSheet: View {
         initialDraft: RoutineFormDraft,
         workingDraft: RoutineFormDraft,
         fromChat: Bool = false,
+        workspace: WorkspaceLease? = nil,
         onSaved: @escaping (RoutineRecordDTO) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
         self.initialDraft = initialDraft
         self.fromChat = fromChat
+        self.capturedWorkspace = workspace ?? (fromChat ? store.currentWorkspace : nil)
         self.onSaved = onSaved
         self.onDismiss = onDismiss
         self._draft = State(initialValue: workingDraft)
         let parsed = RoutineRRuleCodec.parseToVisual(workingDraft.rruleExpression)
         self._rruleVisual = State(initialValue: parsed.visual)
         self._rruleRawMode = State(initialValue: !workingDraft.rruleExpression.isEmpty && !parsed.losslesslyVisualizable)
+    }
+
+    private var isWorkspaceValid: Bool {
+        guard let capturedWorkspace else { return true }
+        return capturedWorkspace === store.currentWorkspace
     }
 
     private var lang: AppLanguagePreference { store.languagePreference }
@@ -134,7 +142,18 @@ public struct WorkRoutineFormSheet: View {
             }
         }
         .task {
+            guard isWorkspaceValid else {
+                onDismiss()
+                return
+            }
             await store.workController.loadNamedWebhooks(force: false)
+        }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if !isWorkspaceValid {
+                showDiscardConfirm = false
+                showChatReviewConfirm = false
+                onDismiss()
+            }
         }
     }
 
@@ -876,6 +895,11 @@ public struct WorkRoutineFormSheet: View {
     }
 
     private func attemptSave() {
+        guard isWorkspaceValid else {
+            showChatReviewConfirm = false
+            onDismiss()
+            return
+        }
         if let err = RoutineCadenceCodec.validateForm(draft) {
             inlineError = TownL10n.string(err.localizationKey, language: lang)
             return
@@ -889,8 +913,20 @@ public struct WorkRoutineFormSheet: View {
     }
 
     private func commitSave() {
+        guard isWorkspaceValid else {
+            showChatReviewConfirm = false
+            onDismiss()
+            return
+        }
         Task {
-            if let saved = await store.workController.saveRoutine(draft: draft) {
+            let saved: RoutineRecordDTO?
+            if let capturedWorkspace {
+                saved = await store.saveRoutineFromChat(draft: draft, workspace: capturedWorkspace)
+            } else {
+                saved = await store.workController.saveRoutine(draft: draft)
+            }
+            guard isWorkspaceValid else { return }
+            if let saved {
                 onSaved(saved)
             }
         }

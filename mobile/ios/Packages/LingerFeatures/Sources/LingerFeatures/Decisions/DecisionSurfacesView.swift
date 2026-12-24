@@ -219,6 +219,9 @@ public struct MailCanvasReviewSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .onChange(of: documentId) { _, _ in
+            sendArmedKey = nil
+        }
     }
 
     private func mailContent(_ mail: MailCanvasStateDTO) -> some View {

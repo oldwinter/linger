@@ -32,16 +32,28 @@ public struct RoomInspectorView: View {
     @Bindable public var store: LingerAppStore
     public let roomId: String
     public let onJumpToMessage: (String) -> Void
+    private let capturedWorkspace: WorkspaceLease?
 
     @State private var selectedTab: InspectorTab = .settings
     @State private var editName: String = ""
     @State private var editDescription: String = ""
     @State private var seeded: Bool = false
 
-    public init(store: LingerAppStore, roomId: String, onJumpToMessage: @escaping (String) -> Void) {
+    public init(
+        store: LingerAppStore,
+        roomId: String,
+        workspace: WorkspaceLease? = nil,
+        onJumpToMessage: @escaping (String) -> Void
+    ) {
         self.store = store
         self.roomId = roomId
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
         self.onJumpToMessage = onJumpToMessage
+    }
+
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
     }
 
     private var inspect: RoomInspectDTO? {
@@ -92,11 +104,24 @@ public struct RoomInspectorView: View {
                 }
             }
             .task {
-                await store.loadRoomInspector(roomId: roomId)
+                guard let workspace = activeWorkspace else {
+                    dismiss()
+                    return
+                }
+                await store.loadRoomInspector(roomId: roomId, workspace: workspace)
+                guard workspace === store.currentWorkspace else {
+                    dismiss()
+                    return
+                }
                 if !seeded, let rm = room {
                     editName = rm.name
                     editDescription = rm.description ?? ""
                     seeded = true
+                }
+            }
+            .onChange(of: store.currentWorkspace?.id) { _, _ in
+                if activeWorkspace == nil {
+                    dismiss()
                 }
             }
         }
@@ -143,7 +168,11 @@ public struct RoomInspectorView: View {
             }
 
             Button {
-                Task { await store.updateRoomMetadata(roomId: roomId, name: editName, description: editDescription) }
+                guard let workspace = activeWorkspace else {
+                    dismiss()
+                    return
+                }
+                Task { await store.updateRoomMetadata(roomId: roomId, name: editName, description: editDescription, workspace: workspace) }
             } label: {
                 Text(TownL10n.string("room_admin_settings_save", language: language))
                     .font(TownTypography.button)
@@ -175,7 +204,11 @@ public struct RoomInspectorView: View {
                         .foregroundStyle(colors.inkMuted)
 
                     Button {
-                        Task { await store.setRoomArchive(rm, archived: !rm.isArchived) }
+                        guard let workspace = activeWorkspace else {
+                            dismiss()
+                            return
+                        }
+                        Task { await store.setRoomArchive(rm, archived: !rm.isArchived, workspace: workspace) }
                     } label: {
                         Text(TownL10n.string(rm.isArchived ? "room_admin_restore_action" : "room_admin_archive_action", language: language))
                             .font(TownTypography.button)
@@ -224,7 +257,11 @@ public struct RoomInspectorView: View {
                                 label: TownL10n.string("ios_w9_room_member_remove", language: language),
                                 destructive: true
                             ) {
-                                Task { await store.removeRoomMember(roomId: roomId, actorId: member.actor.id) }
+                                guard let workspace = activeWorkspace else {
+                                    dismiss()
+                                    return
+                                }
+                                Task { await store.removeRoomMember(roomId: roomId, actorId: member.actor.id, workspace: workspace) }
                             }
                         }
                     }
@@ -249,7 +286,11 @@ public struct RoomInspectorView: View {
                 Menu {
                     ForEach(addableAgents) { agent in
                         Button {
-                            Task { await store.addRoomMember(roomId: roomId, actorId: agent.actor.id) }
+                            guard let workspace = activeWorkspace else {
+                                dismiss()
+                                return
+                            }
+                            Task { await store.addRoomMember(roomId: roomId, actorId: agent.actor.id, workspace: workspace) }
                         } label: {
                             Text(agent.actor.displayName)
                         }
@@ -297,6 +338,10 @@ public struct RoomInspectorView: View {
                                 .foregroundStyle(colors.inkSecondary)
                             Spacer()
                             Button {
+                                guard activeWorkspace != nil else {
+                                    dismiss()
+                                    return
+                                }
                                 onJumpToMessage(pin.id)
                                 dismiss()
                             } label: {
@@ -307,9 +352,14 @@ public struct RoomInspectorView: View {
                             .buttonStyle(.plain)
 
                             Button {
+                                guard let workspace = activeWorkspace else {
+                                    dismiss()
+                                    return
+                                }
                                 Task {
-                                    await store.togglePinMessage(roomId: roomId, messageId: pin.id)
-                                    await store.loadRoomInspector(roomId: roomId)
+                                    await store.togglePinMessage(roomId: roomId, messageId: pin.id, workspace: workspace)
+                                    guard workspace === store.currentWorkspace else { return }
+                                    await store.loadRoomInspector(roomId: roomId, workspace: workspace)
                                 }
                             } label: {
                                 Text(TownL10n.string("room_admin_pins_unpin", language: language))
@@ -400,8 +450,15 @@ public struct RoomInspectorView: View {
                     .foregroundStyle(colors.inkMuted)
                 Spacer()
                 Button {
+                    guard let workspace = activeWorkspace else {
+                        dismiss()
+                        return
+                    }
                     Task {
-                        if let url = await store.createRoomShare(roomId: roomId), !url.isEmpty {
+                        if let url = await store.createRoomShare(roomId: roomId, workspace: workspace),
+                           workspace === store.currentWorkspace,
+                           !url.isEmpty
+                        {
                             UIPasteboard.general.string = url
                         }
                     }
@@ -432,13 +489,21 @@ public struct RoomInspectorView: View {
                         if !share.revoked {
                             if !share.shareUrl.isEmpty {
                                 Button(TownL10n.string("room_admin_shares_copy_link", language: language)) {
+                                    guard activeWorkspace != nil else {
+                                        dismiss()
+                                        return
+                                    }
                                     UIPasteboard.general.string = share.shareUrl
                                     store.showToast(TownL10n.string("common_copied", language: language))
                                 }
                                 .font(TownTypography.badge)
                             }
                             Button(TownL10n.string("room_admin_shares_revoke_btn", language: language)) {
-                                Task { await store.revokeRoomShare(roomId: roomId, shareId: share.id) }
+                                guard let workspace = activeWorkspace else {
+                                    dismiss()
+                                    return
+                                }
+                                Task { await store.revokeRoomShare(roomId: roomId, shareId: share.id, workspace: workspace) }
                             }
                             .font(TownTypography.badge)
                             .foregroundStyle(colors.danger)
