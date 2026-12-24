@@ -253,3 +253,61 @@ func TestPushLiveActivityGrantRealHostRoundTrip(t *testing.T) {
 		t.Fatalf("expected 0 remaining Live Activity grants on FakeServer, got %+v", remaining)
 	}
 }
+
+func TestPushActionsBiometricLockAndDemoCompatibility(t *testing.T) {
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	cfg, _ := json.Marshal(StartConfig{
+		DataDir:  t.TempDir(),
+		CacheDir: t.TempDir(),
+		Platform: "ios",
+	})
+	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{
+		CoalesceWindow: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Stop() })
+
+	// Connect with old-bridge caller (no workspace stamp).
+	loginPayload, _ := json.Marshal(map[string]any{
+		"url":              srv.URL,
+		"email":            "alex@linger.dev",
+		"password":         "linger-pass",
+		"allow_plain_http": true,
+	})
+	loginReq, _ := json.Marshal(ActionRequest{ID: "r_login_bio", Type: "auth.loginDirect", Payload: loginPayload})
+	if rawOut, dErr := rt.Dispatch(loginReq); dErr != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(rawOut))
+	}
+
+	// Lock the workspace via biometric lock.
+	rt.store.SetBiometricLocked(true)
+
+	const rawToken = "apns-la:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	blockedActions := []struct {
+		action  string
+		payload map[string]any
+	}{
+		{"push.configure", map[string]any{"enabled": true, "manual_token": "ExpoPushToken[blocked_when_locked_1234]"}},
+		{"push.syncGrant", nil},
+		{"push.register", nil},
+		{"push.syncLiveActivityGrant", map[string]any{"token_kind": api.LiveActivityTokenKindPushToStart, "token": rawToken}},
+		{"push.clearLiveActivityGrant", map[string]any{}},
+	}
+	for _, tc := range blockedActions {
+		resp, _, _, dErr := dispatchSettingsDepthJSON(t, rt, tc.action, tc.payload)
+		if dErr == nil || resp.OK || resp.Code != "BIOMETRIC_LOCKED" {
+			t.Fatalf("%s while biometric locked: expected BIOMETRIC_LOCKED, got ok=%v code=%q err=%v", tc.action, resp.OK, resp.Code, dErr)
+		}
+	}
+	if tok, _ := rt.cfgStore.LoadDevicePushToken(); tok != "" {
+		t.Fatalf("biometric-locked push.configure unexpectedly persisted manual token %q", tok)
+	}
+}

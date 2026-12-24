@@ -247,6 +247,7 @@ type ClientConfig struct {
 	OnRTTUpdated          func(time.Duration)
 	OnRelayWelcome        func(relaytransport.WelcomePayload)
 	OnRelayApproved       func()
+	OnRelayRevoked        func(error)
 }
 
 // Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,

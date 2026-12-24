@@ -1460,6 +1460,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	// --- Push & Updater ---
 	case "push.register":
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", errors.New("push registration blocked while app is biometric locked")
+		}
 		var p struct {
 			Firebase *pushbridge.FirebaseConfig `json:"firebase,omitempty"`
 		}
@@ -1496,6 +1499,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"accepted": true}, "", nil
 
 	case "push.syncGrant":
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", errors.New("push grant sync blocked while app is biometric locked")
+		}
 		st, err := r.store.SyncPushGrant(ctx)
 		if err != nil {
 			return nil, "", err

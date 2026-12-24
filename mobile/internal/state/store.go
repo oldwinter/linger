@@ -743,6 +743,7 @@ type OutboxSession struct {
 	Online     bool
 	connGen    uint64
 	offlineGen uint64
+	hostID     string
 }
 
 func (s *AppStore) OutboxSession() OutboxSession {
@@ -959,10 +960,12 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 		i18n.SetPreference(prefs.Language)
 	}
 	if langChanged {
-		if ah, ok := s.cfg.ActiveHost(); ok && ah.PushEnabled && s.Client() != nil {
-			go func() {
-				_, _ = s.SyncPushGrant(context.Background())
-			}()
+		if session, ah, ok := s.sessionWithHostFor(context.Background()); ok && ah.PushEnabled && session.Client != nil {
+			go func(sess OutboxSession) {
+				ctx, release := sess.Bind(context.Background())
+				defer release()
+				_, _ = s.SyncPushGrant(ctx)
+			}(session)
 		}
 	}
 	if s.edgeModel != nil {
@@ -1285,7 +1288,10 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(hostID, myGen, w)
+			s.mergeRelayWelcome(hostID, myGen, profile.AddedAt, w)
+		},
+		OnRelayRevoked: func(err error) {
+			s.handleRelayRevoked(hostID, myGen, err)
 		},
 	})
 	if err != nil {
@@ -1321,18 +1327,26 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			_ = client.Close()
 			connCancel()
 			sessCancel()
-			if !isSuperseded() {
-				s.forgetWorkspaceProofForRelayError(hostID, probeErr)
-				s.mu.Lock()
-				if s.connGen == myGen {
-					s.connSessionCtx = nil
-					s.connSessionCancel = nil
-					s.relayPendingCode = ""
-					s.phase = relayPendingErrorPhase(probeErr)
-					s.transientError = api.PresentError(probeErr)
+			s.mu.Lock()
+			if s.connGen == myGen {
+				s.connSessionCtx = nil
+				s.connSessionCancel = nil
+				s.relayPendingCode = ""
+				if relayPendingErrorPhase(probeErr) == PhaseExpired {
+					s.invalidateRefreshLocked()
+					s.expireWorkspaceLocked()
+					if s.identityHostID != hostID {
+						_ = s.cfg.ForgetWorkspaceProof(hostID)
+					}
+					s.sseState = realtime.StateExpired
+				} else {
+					s.phase = PhaseDisconnected
 				}
+				s.transientError = api.PresentError(probeErr)
 				s.mu.Unlock()
 				s.notify()
+			} else {
+				s.mu.Unlock()
 			}
 			return probeErr
 		}
@@ -1406,12 +1420,25 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 					return
 				}
 				if identityDenied(err) {
+					var streamCancel context.CancelFunc
 					s.mu.Lock()
 					if s.connGen == myGen {
-						s.phase = PhaseExpired
-						s.transientError = i18n.T("state.err.session_expired_device")
+						s.invalidateRefreshLocked()
+						s.expireWorkspaceLocked()
+						s.sseState = realtime.StateExpired
+						if relaytransport.IsPhoneRevokedError(err) {
+							s.transientError = api.PresentError(err)
+						} else {
+							s.transientError = i18n.T("state.err.session_expired_device")
+						}
+						streamCancel = s.streamCancel
+						s.streamCancel = nil
+						s.stream = nil
 					}
 					s.mu.Unlock()
+					if streamCancel != nil {
+						streamCancel()
+					}
 					s.notify()
 					return
 				}
@@ -1459,7 +1486,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			}
 			return context.Canceled
 		}
-		if api.IsHostUnreachableError(err) && !errors.Is(err, api.ErrUnauthorized) {
+		if api.IsHostUnreachableError(err) && !identityDenied(err) {
 			s.resumeOffline(connCtx, client, myGen, profile)
 		}
 		if isSuperseded() {
@@ -1470,8 +1497,14 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			connCancel()
 			s.mu.Lock()
 			if s.connGen == myGen {
-				s.phase = PhaseExpired
-				s.transientError = i18n.T("state.err.session_expired_device")
+				s.invalidateRefreshLocked()
+				s.expireWorkspaceLocked()
+				s.sseState = realtime.StateExpired
+				if relaytransport.IsPhoneRevokedError(err) {
+					s.transientError = api.PresentError(err)
+				} else {
+					s.transientError = i18n.T("state.err.session_expired_device")
+				}
 			}
 			s.mu.Unlock()
 			s.notify()
@@ -1584,19 +1617,23 @@ func (s *AppStore) disconnectLocked() {
 
 // RotateActiveToken calls POST /companion/v1/token/rotate and persists the new secret.
 func (s *AppStore) RotateActiveToken(ctx context.Context) error {
-	session := s.SessionFor(ctx)
+	session, ah, ok := s.sessionWithHostFor(ctx)
 	client := session.Client
-	ah, ok := s.cfg.ActiveHost()
 	if client == nil || !ok || ah.Mode != config.HostModeCompanion {
 		return errors.New(i18n.T("state.err.token_rotation_companion"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	resp, err := client.RotateCompanionToken(ctx)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation || s.client != client || ctx.Err() != nil {
+	active, activeOK := s.cfg.ActiveHost()
+	if !s.sameWorkspaceSessionLocked(session) || !activeOK || active.ID != ah.ID || !active.AddedAt.Equal(ah.AddedAt) || ctx.Err() != nil {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -1604,15 +1641,18 @@ func (s *AppStore) RotateActiveToken(ctx context.Context) error {
 	if err == nil {
 		noise, _ := s.cfg.LoadNoisePrivateKey(ah.ID)
 		s.workspaceKey = config.BindCredentials(resp.Token, noise)
-		err = s.cfg.RememberWorkspace(ah, s.workspaceKey)
+		err = s.cfg.RememberWorkspace(active, s.workspaceKey)
 	}
-	s.mu.Unlock()
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.transientError = api.PresentError(err)
+		s.mu.Unlock()
+		s.notify()
 		return err
 	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.T("state.toast.token_rotated"))
+	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.token_rotated")
+	s.mu.Unlock()
+	s.notify()
 	return nil
 }
 

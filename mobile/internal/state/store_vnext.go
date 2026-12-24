@@ -228,18 +228,20 @@ func (s *AppStore) ReconnectActiveHost(ctx context.Context) error {
 // FetchCompanionHealth queries GET /companion/v1/health on the active Companion host.
 func (s *AppStore) FetchCompanionHealth(ctx context.Context) (api.CompanionHealth, error) {
 	session := s.SessionFor(ctx)
-	cl, gen := session.Client, session.Generation
+	cl := session.Client
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return api.CompanionHealth{}, errors.New(i18n.T("state.err.companion_only"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	h, err := cl.GetCompanionHealth(ctx)
 	if err != nil {
 		return api.CompanionHealth{}, err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != gen || s.client != cl {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
-		return h, nil
+		return api.CompanionHealth{}, context.Canceled
 	}
 	cp := h
 	s.companionHealth = &cp
@@ -254,18 +256,20 @@ func (s *AppStore) FetchCompanionHealth(ctx context.Context) (api.CompanionHealt
 // FetchCompanionDevices queries GET /companion/v1/devices on the active Companion host.
 func (s *AppStore) FetchCompanionDevices(ctx context.Context) ([]api.CompanionDevice, error) {
 	session := s.SessionFor(ctx)
-	cl, gen := session.Client, session.Generation
+	cl := session.Client
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return nil, errors.New(i18n.T("state.err.companion_only"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	list, err := cl.ListCompanionDevices(ctx)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != gen || s.client != cl {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
-		return list.Devices, nil
+		return nil, context.Canceled
 	}
 	s.companionDevices = append([]api.CompanionDevice(nil), list.Devices...)
 	s.mu.Unlock()
@@ -277,25 +281,21 @@ func (s *AppStore) FetchCompanionDevices(ctx context.Context) ([]api.CompanionDe
 // and refreshes the paired devices list.
 func (s *AppStore) RevokeCompanionDevice(ctx context.Context, deviceID string) error {
 	session := s.SessionFor(ctx)
-	cl, gen := session.Client, session.Generation
+	cl := session.Client
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return errors.New(i18n.T("state.err.companion_only"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if _, err := cl.RevokeCompanionDevice(ctx, deviceID); err != nil {
-		s.mu.RLock()
-		same := s.workspaceGen == gen && s.client == cl
-		s.mu.RUnlock()
-		if same {
-			s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
 		}
 		return err
 	}
-	s.mu.RLock()
-	same := s.workspaceGen == gen && s.client == cl
-	s.mu.RUnlock()
-	if same {
-		_, _ = s.FetchCompanionDevices(ctx)
-		s.ClearTransientError()
+	if !s.clearTransientErrorForSession(session) {
+		return context.Canceled
 	}
+	_, _ = s.FetchCompanionDevices(ctx)
 	return nil
 }

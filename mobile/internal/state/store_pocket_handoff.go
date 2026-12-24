@@ -112,23 +112,31 @@ func (s *AppStore) SetAndroidProgressNotifier(n pushbridge.AndroidProgressNotifi
 // UpdateLiveHandoff applies a liveactivity push payload through pushbridge's
 // HandoffProgressTracker and mirrors the active state into AppStore snapshots.
 func (s *AppStore) UpdateLiveHandoff(payload pushbridge.LiveActivityPushPayload) *pushbridge.LiveHandoffState {
-	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
-		active := s.pushMgr.HandoffTracker().Apply(payload)
-		s.setLiveHandoffState(active)
-		return active
-	}
-	if payload.Event == pushbridge.LiveActivityEventEnd || (payload.ActiveCount <= 0 && payload.NeedsYouCount <= 0) {
-		s.setLiveHandoffState(nil)
-		return nil
-	}
-	st := &pushbridge.LiveHandoffState{
-		Active:      true,
+	candidate := &pushbridge.LiveHandoffState{
+		Active:      payload.Event != pushbridge.LiveActivityEventEnd && (payload.ActiveCount > 0 || payload.NeedsYouCount > 0),
 		Payload:     payload,
 		DeepLinkURI: payload.DeepLinkURI(),
 		UpdatedAt:   time.Now().UTC(),
 	}
-	s.setLiveHandoffState(st)
-	return st
+	if candidate.Active {
+		s.mu.RLock()
+		allowed := s.liveHandoffAllowedLocked(candidate)
+		s.mu.RUnlock()
+		if !allowed {
+			return nil
+		}
+	}
+	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
+		active := s.pushMgr.HandoffTracker().Apply(payload)
+		s.setLiveHandoffState(active)
+		return s.Snapshot().LiveHandoff
+	}
+	if !candidate.Active {
+		s.setLiveHandoffState(nil)
+		return nil
+	}
+	s.setLiveHandoffState(candidate)
+	return s.Snapshot().LiveHandoff
 }
 
 // ClearLiveHandoff dismisses any active Pocket Handoff live progress banner and
@@ -136,20 +144,73 @@ func (s *AppStore) UpdateLiveHandoff(payload pushbridge.LiveActivityPushPayload)
 func (s *AppStore) ClearLiveHandoff(hostID string) {
 	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
 		s.pushMgr.HandoffTracker().Clear(hostID)
-		s.setLiveHandoffState(s.pushMgr.HandoffTracker().Active())
+		next := s.pushMgr.HandoffTracker().Active()
+		s.mu.Lock()
+		if next == nil || !next.Active || !s.liveHandoffAllowedLocked(next) {
+			s.liveHandoff = nil
+		} else {
+			cp := *next
+			s.liveHandoff = &cp
+		}
+		s.mu.Unlock()
+		s.notify()
 		return
 	}
 	s.setLiveHandoffState(nil)
+}
+
+func (s *AppStore) liveHandoffAllowedLocked(next *pushbridge.LiveHandoffState) bool {
+	if next == nil || !next.Active {
+		return false
+	}
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return false
+	}
+	if s.workspaceGen == 0 && s.identityHostID == "" {
+		return true
+	}
+	session := s.outboxSessionLocked()
+	if session.Scope == "" {
+		return false
+	}
+	if s.cfg == nil {
+		return false
+	}
+	ah, ok := s.cfg.ActiveHost()
+	if !ok {
+		return false
+	}
+	payloadHost := strings.TrimSpace(next.Payload.HostID)
+	if payloadHost == "" {
+		return false
+	}
+	if ah.ID == payloadHost {
+		return true
+	}
+	resolved := pushbridge.ResolveHostID(ah)
+	return resolved != "" && strings.EqualFold(resolved, payloadHost)
 }
 
 func (s *AppStore) setLiveHandoffState(next *pushbridge.LiveHandoffState) {
 	s.mu.Lock()
 	if next == nil || !next.Active {
 		s.liveHandoff = nil
-	} else {
-		cp := *next
-		s.liveHandoff = &cp
+		s.mu.Unlock()
+		s.notify()
+		return
 	}
+	if !s.liveHandoffAllowedLocked(next) {
+		if s.liveHandoff != nil && !s.liveHandoffAllowedLocked(s.liveHandoff) {
+			s.liveHandoff = nil
+			s.mu.Unlock()
+			s.notify()
+			return
+		}
+		s.mu.Unlock()
+		return
+	}
+	cp := *next
+	s.liveHandoff = &cp
 	s.mu.Unlock()
 	s.notify()
 }
@@ -165,8 +226,7 @@ func (s *AppStore) SyncLiveActivityGrant(
 	if s.pushMgr == nil {
 		return api.PushGrantResponse{}, errors.New("state: push bridge is unavailable")
 	}
-	session := s.SessionFor(ctx)
-	ah, ok := s.cfg.ActiveHost()
+	session, ah, ok := s.sessionWithHostFor(ctx)
 	client := session.Client
 	if !ok || client == nil || session.Scope == "" {
 		return api.PushGrantResponse{}, errors.New("state: no active host connected")
@@ -174,10 +234,11 @@ func (s *AppStore) SyncLiveActivityGrant(
 	ctx, release := session.Bind(ctx)
 	defer release()
 	resp, err := s.pushMgr.SyncLiveActivityGrant(ctx, client, ah, i18n.ActiveLocale(), tokenKind, rawToken, activityID, handoffEnabled)
-	if !s.sameWorkspaceSession(session) {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
 		return api.PushGrantResponse{}, context.Canceled
 	}
-	s.mu.Lock()
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()
 	s.notify()
@@ -190,18 +251,19 @@ func (s *AppStore) ClearLiveActivityGrant(ctx context.Context, tokenKind string)
 	if s.pushMgr == nil {
 		return nil
 	}
-	session := s.SessionFor(ctx)
+	session, _, ok := s.sessionWithHostFor(ctx)
 	client := session.Client
-	if client == nil || session.Scope == "" {
+	if !ok || client == nil || session.Scope == "" {
 		return errors.New("state: no active host connected")
 	}
 	ctx, release := session.Bind(ctx)
 	defer release()
 	err := s.pushMgr.ClearLiveActivityGrant(ctx, client, tokenKind)
-	if !s.sameWorkspaceSession(session) {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.mu.Lock()
 	s.pushStatus = s.pushMgr.Status()
 	s.mu.Unlock()
 	s.notify()

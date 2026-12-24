@@ -127,8 +127,9 @@ func (r *Runtime) handleSettingsCompanionStatus(ctx context.Context) (SettingsCo
 		}
 	}
 
-	if r.store.SessionFor(ctx).Client == nil {
-		if snap.CompanionCloudStatus != nil {
+	session := r.store.SessionFor(ctx)
+	if session.Client == nil {
+		if snap.CompanionCloudStatus != nil && snap.WorkspaceGeneration == session.Generation {
 			out.Companion = snap.CompanionCloudStatus
 		}
 		out.UnavailableReason = "NOT_CONNECTED"
@@ -137,7 +138,7 @@ func (r *Runtime) handleSettingsCompanionStatus(ctx context.Context) (SettingsCo
 
 	summary, err := r.store.FetchCompanionCloudStatus(ctx)
 	if err != nil {
-		if snap.CompanionCloudStatus != nil {
+		if !errors.Is(err, context.Canceled) && snap.CompanionCloudStatus != nil && snap.WorkspaceGeneration == r.store.OutboxSession().Generation {
 			out.Companion = snap.CompanionCloudStatus
 		}
 		out.UnavailableReason = classifyCompanionStatusUnavailable(err)

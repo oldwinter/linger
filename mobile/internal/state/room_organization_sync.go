@@ -190,9 +190,10 @@ func (s *AppStore) onRoomOrgPutTimer(syncGen, connGen, targetRev uint64) {
 }
 
 func (s *AppStore) startRoomOrgPutLocked(syncGen, connGen uint64) {
-	client := s.client
+	session := s.outboxSessionLocked()
+	client := session.Client
 	tenantID := s.orgSyncTenantID
-	if client == nil || tenantID == "" || s.orgCloudDisabled || !s.online {
+	if client == nil || tenantID == "" || s.orgCloudDisabled || !session.Online || session.Scope == "" {
 		return
 	}
 	parentCtx := s.connSessionCtx
@@ -229,8 +230,9 @@ func (s *AppStore) runRoomOrgPutWorker(
 
 	for {
 		s.mu.Lock()
-		if s.orgSyncGen != syncGen || s.connGen != connGen || s.client != client ||
-			s.orgCloudDisabled || !s.online || workerCtx.Err() != nil {
+		session := s.outboxSessionLocked()
+		if s.orgSyncGen != syncGen || s.connGen != connGen || session.Client != client ||
+			s.orgCloudDisabled || !session.Online || session.Scope == "" || workerCtx.Err() != nil {
 			s.finishRoomOrgPutLocked(syncGen)
 			s.mu.Unlock()
 			return
@@ -246,7 +248,8 @@ func (s *AppStore) runRoomOrgPutWorker(
 
 		var shouldNotify bool
 		s.mu.Lock()
-		if s.orgSyncGen != syncGen || s.connGen != connGen || s.client != client {
+		postSession := s.outboxSessionLocked()
+		if s.orgSyncGen != syncGen || s.connGen != connGen || postSession.Client != client || postSession.Scope == "" {
 			s.mu.Unlock()
 			return
 		}
@@ -403,7 +406,8 @@ func (s *AppStore) runRoomOrgGetWorker(
 
 	var shouldNotify bool
 	s.mu.Lock()
-	if s.orgSyncGen != syncGen || s.connGen != connGen || s.client != client {
+	postSession := s.outboxSessionLocked()
+	if s.orgSyncGen != syncGen || s.connGen != connGen || postSession.Client != client || postSession.Scope == "" {
 		s.mu.Unlock()
 		return
 	}
@@ -440,7 +444,7 @@ func (s *AppStore) runRoomOrgGetWorker(
 	// Server has no saved organization yet (updated_at == ""):
 	// losslessly upload existing non-default local organization once.
 	localOrg := s.loadRoomOrganizationLocked()
-	if !config.IsDefaultRoomSidebarOrganization(localOrg) && !s.orgCloudDisabled && s.online {
+	if !config.IsDefaultRoomSidebarOrganization(localOrg) && !s.orgCloudDisabled && postSession.Online {
 		s.orgPendingPush = true
 		s.startRoomOrgPutLocked(syncGen, connGen)
 	}

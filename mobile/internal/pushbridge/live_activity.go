@@ -283,6 +283,22 @@ func (t *HandoffProgressTracker) Clear(hostID string) {
 	}
 }
 
+// ResetSilent clears all tracked Live Activity states without invoking onChange
+// so callers holding another mutex (such as AppStore.mu) can wipe stale states
+// safely and cancel any Android ongoing notifications outside locks.
+func (t *HandoffProgressTracker) ResetSilent() ([]string, AndroidProgressNotifier) {
+	t.mu.Lock()
+	notifier := t.notifier
+	var cancelIDs []string
+	for _, st := range t.states {
+		cancelIDs = append(cancelIDs, st.Payload.HostID)
+	}
+	t.states = map[string]LiveHandoffState{}
+	t.activeID = ""
+	t.mu.Unlock()
+	return cancelIDs, notifier
+}
+
 func (t *HandoffProgressTracker) recomputeActiveLocked() {
 	t.activeID = ""
 	var latest time.Time
@@ -580,6 +596,7 @@ func (m *Manager) SyncLiveActivityGrant(
 	if client == nil {
 		return api.PushGrantResponse{}, errors.New("pushbridge: API client is nil")
 	}
+	epoch := m.currentHostEpoch()
 	tokenKind = strings.TrimSpace(tokenKind)
 	if tokenKind != api.LiveActivityTokenKindPushToStart && tokenKind != api.LiveActivityTokenKindActivityUpdate {
 		return api.PushGrantResponse{}, fmt.Errorf("pushbridge: invalid live activity token kind %q", tokenKind)
@@ -635,6 +652,10 @@ func (m *Manager) SyncLiveActivityGrant(
 	}
 
 	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
+		m.mu.Unlock()
+		return api.PushGrantResponse{}, context.Canceled
+	}
 	m.status.LiveActivityGrantActive = true
 	m.mu.Unlock()
 	return grantResp, nil
@@ -646,13 +667,18 @@ func (m *Manager) ClearLiveActivityGrant(ctx context.Context, client *api.Client
 	if client == nil {
 		return errors.New("pushbridge: API client is nil")
 	}
+	epoch := m.currentHostEpoch()
 	if err := client.DeletePhoneLiveActivityGrant(ctx, tokenKind); err != nil {
 		return err
 	}
-	if strings.TrimSpace(tokenKind) == "" {
-		m.mu.Lock()
-		m.status.LiveActivityGrantActive = false
+	m.mu.Lock()
+	if m.hostEpoch != epoch || ctx.Err() != nil {
 		m.mu.Unlock()
+		return context.Canceled
 	}
+	if strings.TrimSpace(tokenKind) == "" {
+		m.status.LiveActivityGrantActive = false
+	}
+	m.mu.Unlock()
 	return nil
 }

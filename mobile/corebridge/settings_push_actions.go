@@ -70,6 +70,10 @@ func (r *Runtime) handlePushConfigure(ctx context.Context, payload json.RawMessa
 		return res, "", nil
 	}
 
+	if r.store.IsBiometricLocked() {
+		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: push configuration blocked while app is biometric locked")
+	}
+
 	hostID := strings.TrimSpace(p.HostID)
 	if hostID == "" {
 		if ah := r.store.Snapshot().ActiveHost; ah != nil {
@@ -128,7 +132,11 @@ func (r *Runtime) handlePushSyncLiveActivityGrant(ctx context.Context, payload j
 		return res, "", nil
 	}
 
-	if r.store.Snapshot().ActiveHost == nil || r.store.SessionFor(ctx).Client == nil {
+	if r.store.IsBiometricLocked() {
+		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: Live Activity grant sync blocked while app is biometric locked")
+	}
+
+	if r.store.SessionFor(ctx).Client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before syncing Live Activity grants")
 	}
 
@@ -173,6 +181,10 @@ func (r *Runtime) handlePushClearLiveActivityGrant(ctx context.Context, payload 
 		res := settingsDepthDemoFor(d).clearLiveActivityGrant(tokenKind)
 		r.coalescer.MarkDirty("core", "hosts", "settings")
 		return res, "", nil
+	}
+
+	if r.store.IsBiometricLocked() {
+		return nil, "BIOMETRIC_LOCKED", errors.New("corebridge: Live Activity grant clear blocked while app is biometric locked")
 	}
 
 	if r.store.SessionFor(ctx).Client == nil {

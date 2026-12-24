@@ -193,7 +193,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	if !older && cs != nil {
 		if cached, err := cs.ListMessages(ctx, roomID, 100); err == nil && len(cached) > 0 {
 			s.mu.Lock()
-			if s.workspaceGen == gen && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) == 0 {
+			if s.sameWorkspaceSessionLocked(session) && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) == 0 {
 				s.roomMessages[roomID] = cached
 				s.rebuildPendingDecisionsLocked()
 			}
@@ -204,7 +204,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 
 	if client == nil {
 		s.mu.Lock()
-		if s.workspaceGen == gen {
+		if s.sameWorkspaceSessionLocked(session) {
 			s.offlineViewingCache = true
 		}
 		s.mu.Unlock()
@@ -212,10 +212,12 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		return errors.New(i18n.T("state.toast.offline_cached_messages"))
 	}
 
+	ctx, release := session.Bind(ctx)
+	defer release()
 	page, err := client.ListMessages(ctx, roomID, 50, cursor)
 	if err != nil {
 		s.mu.Lock()
-		if s.workspaceGen == gen && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) > 0 {
+		if s.sameWorkspaceSessionLocked(session) && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) > 0 {
 			s.offlineViewingCache = true
 		}
 		s.mu.Unlock()
@@ -227,7 +229,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	runs, _ := client.ListRoomRunStatuses(ctx, roomID)
 
 	s.mu.Lock()
-	if s.workspaceGen != gen || s.client != client || (!older && s.roomBodies.current != roomID) {
+	if !s.sameWorkspaceSessionLocked(session) || (!older && s.roomBodies.current != roomID) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -329,20 +331,21 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 		return api.Message{}, errors.New(i18n.T("state.err.not_connected"))
 	}
 
+	ctx, release := session.Bind(ctx)
+	defer release()
 	msg, err := client.CreateMessage(ctx, roomID, req, ikey)
-	if session.Generation != s.OutboxSession().Generation {
-		return api.Message{}, context.Canceled
-	}
 	if err != nil {
 		if isArchived, reason := helpers.ClassifyArchivedRejection(err, false); isArchived {
 			s.quarantineDraft(ctx, session, tenantID, helperID, roomID, ikey, text, reason)
 		}
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Message{}, context.Canceled
+		}
 		return api.Message{}, err
 	}
 
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.Message{}, context.Canceled
 	}
@@ -497,11 +500,13 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if err := client.UpdateRoomPin(ctx, roomID, pinned); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -540,9 +545,13 @@ func (s *AppStore) SetRoomArchive(ctx context.Context, roomID string, archived b
 	if client == nil {
 		return api.Room{}, errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	updated, err := client.SetRoomArchive(ctx, roomID, archived)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Room{}, context.Canceled
+		}
 		return api.Room{}, err
 	}
 	archivedAt := updated.ArchivedAt
@@ -554,7 +563,7 @@ func (s *AppStore) SetRoomArchive(ctx context.Context, roomID string, archived b
 		archivedAt = nil
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.Room{}, context.Canceled
 	}
@@ -613,7 +622,7 @@ func (s *AppStore) MarkRoomRead(ctx context.Context, roomID string) error {
 		return err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -631,6 +640,9 @@ func (s *AppStore) MarkRoomRead(ctx context.Context, roomID string) error {
 
 // MarkAllRoomsRead marks every unread active (non-archived) room as caught up.
 func (s *AppStore) MarkAllRoomsRead(ctx context.Context) error {
+	session := s.SessionFor(ctx)
+	ctx, release := session.Bind(ctx)
+	defer release()
 	snap := s.Snapshot()
 	archivedIDs := make(map[string]bool)
 	for _, r := range snap.Rooms {
@@ -646,7 +658,7 @@ func (s *AppStore) MarkAllRoomsRead(ctx context.Context) error {
 			_ = s.MarkRoomRead(ctx, r.ID)
 		}
 	}
-	s.SetStatusMessage(i18n.T("state.toast.all_caught_up"))
+	s.setStatusMessageForSession(session, i18n.T("state.toast.all_caught_up"))
 	return nil
 }
 
@@ -660,11 +672,13 @@ func (s *AppStore) SetRoomParticipation(ctx context.Context, roomID, status stri
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if _, err := client.SetRoomParticipation(ctx, roomID, status); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -682,15 +696,25 @@ func (s *AppStore) SetRoomParticipation(ctx context.Context, roomID, status stri
 
 // CreateRoom creates a new group Room and prepends it to the room list.
 func (s *AppStore) CreateRoom(ctx context.Context, name, description string, memberIDs []string) (api.Room, error) {
-	client := s.SessionFor(ctx).Client
-	tenantID := s.Snapshot().TenantID
+	session := s.SessionFor(ctx)
+	client, tenantID := session.Client, session.TenantID
 	if client == nil || tenantID == "" {
 		return api.Room{}, errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	rm, err := client.CreateRoom(ctx, tenantID, strings.TrimSpace(name), strings.TrimSpace(description), memberIDs)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Room{}, context.Canceled
+		}
 		return api.Room{}, err
+	}
+	s.mu.RLock()
+	same := s.sameWorkspaceSessionLocked(session)
+	s.mu.RUnlock()
+	if !same {
+		return api.Room{}, context.Canceled
 	}
 	_ = s.RefreshActiveHost(ctx)
 	return rm, nil
@@ -698,15 +722,25 @@ func (s *AppStore) CreateRoom(ctx context.Context, name, description string, mem
 
 // OpenDirectRoom opens or creates a DM with peerActorID.
 func (s *AppStore) OpenDirectRoom(ctx context.Context, peerActorID string) (api.Room, error) {
-	client := s.SessionFor(ctx).Client
-	tenantID := s.Snapshot().TenantID
+	session := s.SessionFor(ctx)
+	client, tenantID := session.Client, session.TenantID
 	if client == nil || tenantID == "" {
 		return api.Room{}, errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	rm, err := client.OpenDirectRoom(ctx, tenantID, peerActorID)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Room{}, context.Canceled
+		}
 		return api.Room{}, err
+	}
+	s.mu.RLock()
+	same := s.sameWorkspaceSessionLocked(session)
+	s.mu.RUnlock()
+	if !same {
+		return api.Room{}, context.Canceled
 	}
 	_ = s.RefreshActiveHost(ctx)
 	return rm, nil
@@ -716,31 +750,35 @@ func (s *AppStore) OpenDirectRoom(ctx context.Context, peerActorID string) (api.
 // and updates both Room Chat and Tab 2's Pending Approvals Inbox immediately.
 func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, req api.DecisionRequest) (api.Message, error) {
 	s.mu.RLock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
 	cachedCard := s.lookupDecisionCardLocked(roomID, decisionID)
 	curActorID := s.currentActorIDForTenantLocked()
 	s.mu.RUnlock()
 
 	sanitizedReq, gateErr := enforceCliActionDecisionGate(cachedCard, curActorID, time.Now(), req)
 	if gateErr != nil {
-		s.SetTransientError(gateErr.Error())
+		s.setTransientErrorForSession(session, gateErr.Error())
 		return api.Message{}, gateErr
 	}
 	req = sanitizedReq
 
-	session := s.SessionFor(ctx)
 	client := session.Client
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
-		s.SetTransientError(err.Error())
+		s.setTransientErrorForSession(session, err.Error())
 		return api.Message{}, err
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	updated, err := client.DecideDecision(ctx, decisionID, req)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Message{}, context.Canceled
+		}
 		return api.Message{}, err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.Message{}, context.Canceled
 	}
@@ -989,16 +1027,15 @@ func enforceCliActionDecisionGate(
 // for the active tenant and updates store state without running room message scans.
 func (s *AppStore) RefreshNeedsYouInbox(ctx context.Context) error {
 	session := s.SessionFor(ctx)
-	client := session.Client
+	client, tenantID := session.Client, session.TenantID
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
-	s.mu.RLock()
-	tenantID := s.tenantID
-	s.mu.RUnlock()
 	if tenantID == "" {
 		return nil
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	ny, err := client.GetNeedsYouInbox(ctx, tenantID, true, 100)
 	if err != nil {
 		return err
@@ -1008,7 +1045,7 @@ func (s *AppStore) RefreshNeedsYouInbox(ctx context.Context) error {
 	activeTerm, snoozedTerm := partitionNeedsYouTerminals(ny.HerdrTerminals)
 
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -1029,23 +1066,27 @@ func (s *AppStore) RefreshNeedsYouInbox(ctx context.Context) error {
 // SnoozeNeedsYouItem defers one Needs You inbox item (decision, work_item, or
 // herdr_terminal) until snoozedUntil and refreshes the inbox snapshot.
 func (s *AppStore) SnoozeNeedsYouItem(ctx context.Context, itemKind, itemID string, snoozedUntil time.Time) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client, tenantID := session.Client, session.TenantID
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
 		s.SetTransientError(err.Error())
 		return err
 	}
-	s.mu.RLock()
-	tenantID := s.tenantID
-	s.mu.RUnlock()
 	if tenantID == "" {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if _, err := client.SnoozeNeedsYouItem(ctx, tenantID, itemKind, itemID, snoozedUntil); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
-	s.ClearTransientError()
+	if !s.clearTransientErrorForSession(session) {
+		return context.Canceled
+	}
 	_ = s.RefreshNeedsYouInbox(ctx)
 	return nil
 }
@@ -1053,23 +1094,27 @@ func (s *AppStore) SnoozeNeedsYouItem(ctx context.Context, itemKind, itemID stri
 // UnsnoozeNeedsYouItem restores one snoozed Needs You inbox item back into active
 // Needs You / Waiting state and refreshes the inbox snapshot.
 func (s *AppStore) UnsnoozeNeedsYouItem(ctx context.Context, itemKind, itemID string) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client, tenantID := session.Client, session.TenantID
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
 		s.SetTransientError(err.Error())
 		return err
 	}
-	s.mu.RLock()
-	tenantID := s.tenantID
-	s.mu.RUnlock()
 	if tenantID == "" {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if _, err := client.UnsnoozeNeedsYouItem(ctx, tenantID, itemKind, itemID); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
-	s.ClearTransientError()
+	if !s.clearTransientErrorForSession(session) {
+		return context.Canceled
+	}
 	_ = s.RefreshNeedsYouInbox(ctx)
 	return nil
 }
@@ -1084,13 +1129,17 @@ func (s *AppStore) ResumeWaitingWorkItem(ctx context.Context, workItemID string,
 		s.SetTransientError(err.Error())
 		return api.WorkItem{}, err
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	updated, err := client.TransitionWorkItemIdempotent(ctx, workItemID, "in_progress", nil, expectedVersion, "")
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.WorkItem{}, context.Canceled
+		}
 		return api.WorkItem{}, err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.WorkItem{}, context.Canceled
 	}
@@ -1137,6 +1186,8 @@ func (s *AppStore) TransitionWorkItemState(ctx context.Context, workItemID, next
 	if targetID == "" || targetState == "" {
 		return api.WorkItem{}, errors.New("state: work_item_id and state are required")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	if expectedVersion <= 0 {
 		s.mu.RLock()
 		for _, wi := range s.workItems {
@@ -1149,11 +1200,13 @@ func (s *AppStore) TransitionWorkItemState(ctx context.Context, workItemID, next
 	}
 	updated, err := client.TransitionWorkItemIdempotent(ctx, targetID, targetState, nil, expectedVersion, "")
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.WorkItem{}, context.Canceled
+		}
 		return api.WorkItem{}, err
 	}
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.WorkItem{}, context.Canceled
 	}
@@ -1180,7 +1233,8 @@ func (s *AppStore) TransitionWorkItemState(ctx context.Context, workItemID, next
 
 // ToggleRoutineEnabled enables or disables a Routine via TeamHub and updates the store snapshot.
 func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, enabled bool) (api.Routine, error) {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
 		s.SetTransientError(err.Error())
@@ -1190,6 +1244,8 @@ func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, e
 	if targetID == "" {
 		return api.Routine{}, errors.New("state: routine_id is required")
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	var expectedRev int64
 	s.mu.RLock()
 	for _, rt := range s.routines {
@@ -1207,30 +1263,28 @@ func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, e
 		Enabled:          &enabled,
 	})
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.Routine{}, context.Canceled
+		}
 		return api.Routine{}, err
 	}
 	s.ApplyRoutineChange(ctx, client, targetID, &updated)
-	s.ClearTransientError()
+	if !s.clearTransientErrorForSession(session) {
+		return api.Routine{}, context.Canceled
+	}
 	return updated, nil
 }
 
 // AppendTodayPocketNote appends a line to today's Pocket Note on TeamHub and updates local state.
 func (s *AppStore) AppendTodayPocketNote(ctx context.Context, text string) (api.PocketNoteRecord, error) {
-	session := s.SessionFor(ctx)
-	client := session.Client
-	if client == nil {
-		err := errors.New(i18n.T("state.err.not_connected"))
-		s.SetTransientError(err.Error())
-		return api.PocketNoteRecord{}, err
-	}
 	entry := strings.TrimSpace(text)
 	if entry == "" {
 		return api.PocketNoteRecord{}, errors.New("state: pocket note text is required")
 	}
 	today := time.Now().Format("2006-01-02")
 	s.mu.RLock()
-	tenantID := s.tenantID
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, tenantID := session.Client, session.TenantID
 	var existingBody string
 	for _, n := range s.pocketNotes {
 		if n.NoteDate == today && strings.TrimSpace(n.Body) != "" {
@@ -1239,18 +1293,22 @@ func (s *AppStore) AppendTodayPocketNote(ctx context.Context, text string) (api.
 		}
 	}
 	s.mu.RUnlock()
-	if tenantID == "" {
+	if client == nil || tenantID == "" {
 		err := errors.New(i18n.T("state.err.not_connected"))
 		s.SetTransientError(err.Error())
 		return api.PocketNoteRecord{}, err
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	nextBody := entry
 	if existingBody != "" {
 		nextBody = existingBody + "\n" + entry
 	}
 	saved, err := client.PutTodayPocketNoteC2(ctx, tenantID, nextBody)
 	if err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return api.PocketNoteRecord{}, context.Canceled
+		}
 		return api.PocketNoteRecord{}, err
 	}
 	noteDate := saved.Date
@@ -1260,7 +1318,7 @@ func (s *AppStore) AppendTodayPocketNote(ctx context.Context, text string) (api.
 	noteItem := saved.ToPocketNote()
 	noteItem.NoteDate = noteDate
 	s.mu.Lock()
-	if s.workspaceGen != session.Generation {
+	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
 		return api.PocketNoteRecord{}, context.Canceled
 	}
@@ -1288,12 +1346,15 @@ func (s *AppStore) AppendTodayPocketNote(ctx context.Context, text string) (api.
 // ReplyBlockedTerminal sends an inline reply to a blocked herdr-core terminal
 // guarded by if="blocked" (and turn number when numeric) and refreshes the inbox.
 func (s *AppStore) ReplyBlockedTerminal(ctx context.Context, item api.NeedsYouInboxHerdrTerminalItem, text string) error {
-	client := s.SessionFor(ctx).Client
+	session := s.SessionFor(ctx)
+	client := session.Client
 	if client == nil {
 		err := errors.New(i18n.T("state.err.not_connected"))
 		s.SetTransientError(err.Error())
 		return err
 	}
+	ctx, release := session.Bind(ctx)
+	defer release()
 	req := herdr.SendRequest{
 		Address: item.Address,
 		Text:    text,
@@ -1304,10 +1365,14 @@ func (s *AppStore) ReplyBlockedTerminal(ctx context.Context, item api.NeedsYouIn
 	}
 	hc := herdr.NewClientFromAPI(client, item.ComputerID)
 	if _, err := hc.Send(ctx, req); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
+			return context.Canceled
+		}
 		return err
 	}
-	s.ClearTransientError()
+	if !s.clearTransientErrorForSession(session) {
+		return context.Canceled
+	}
 	_ = s.RefreshNeedsYouInbox(ctx)
 	return nil
 }
@@ -1506,16 +1571,16 @@ func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID stri
 		return errors.New("room_id and task_id are required")
 	}
 	if err := client.CancelRoomBackgroundTask(ctx, roomID, taskID); err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if !s.sameWorkspaceSession(session) {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.mu.Lock()
 	if len(s.runningTasks) > 0 {
 		next := make([]api.TenantRunningTask, 0, len(s.runningTasks))
 		for _, task := range s.runningTasks {
@@ -1533,8 +1598,9 @@ func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID stri
 		}
 	}
 	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.bg_task_cancel_requested")
 	s.mu.Unlock()
-	s.SetStatusMessage(i18n.T("state.toast.bg_task_cancel_requested"))
+	s.notify()
 	return nil
 }
 
@@ -1548,16 +1614,16 @@ func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if err := client.CancelRoomRun(ctx, roomID, runID); err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if !s.sameWorkspaceSession(session) {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.mu.Lock()
 	for i := range s.activeRuns {
 		if s.activeRuns[i].RunID == runID {
 			s.activeRuns[i].Status = "aborted"
@@ -1565,8 +1631,9 @@ func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
 	}
 	s.rebuildWorkingRoomsLocked()
 	s.transientError = ""
+	s.statusMessage = i18n.T("state.toast.run_cancel_requested")
 	s.mu.Unlock()
-	s.SetStatusMessage(i18n.T("state.toast.run_cancel_requested"))
+	s.notify()
 	return nil
 }
 
@@ -1580,16 +1647,14 @@ func (s *AppStore) RedeliverRunInputs(ctx context.Context, roomID, runID string)
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if err := client.RedeliverRoomRunUnconfirmedInputs(ctx, roomID, runID); err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if !s.sameWorkspaceSession(session) {
+	if !s.setStatusMessageForSession(session, i18n.T("state.toast.inputs_redelivered")) {
 		return context.Canceled
 	}
-	s.SetStatusMessage(i18n.T("state.toast.inputs_redelivered"))
 	return nil
 }
 
@@ -1612,21 +1677,22 @@ func (s *AppStore) ActOnLocalModelWithOptions(ctx context.Context, computerID, m
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if err := client.ActOnLocalComputerModelWithOptions(ctx, tenantID, computerID, modelID, req); err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID); err == nil {
-		if !s.sameWorkspaceSession(session) {
-			return context.Canceled
-		}
-		s.mu.Lock()
+	lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID)
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if err == nil {
 		s.localModels = &lm
 		s.transientError = ""
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 	s.notify()
 	return nil
 }
@@ -1642,22 +1708,24 @@ func (s *AppStore) RecheckLocalModels(ctx context.Context, computerID string) er
 	ctx, release := session.Bind(ctx)
 	defer release()
 	if err := client.RefreshLocalComputerModels(ctx, tenantID, computerID); err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	if lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID); err == nil {
-		if !s.sameWorkspaceSession(session) {
-			return context.Canceled
-		}
-		s.mu.Lock()
+	lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID)
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if err == nil {
 		s.localModels = &lm
 		s.transientError = ""
-		s.mu.Unlock()
 	}
-	s.SetStatusMessage(i18n.T("state.toast.recheck_requested"))
+	s.statusMessage = i18n.T("state.toast.recheck_requested")
+	s.mu.Unlock()
+	s.notify()
 	return nil
 }
 
@@ -1673,20 +1741,21 @@ func (s *AppStore) SwitchModelSource(ctx context.Context, computerID string, req
 	defer release()
 	view, err := client.SwitchLocalComputerModelSource(ctx, tenantID, computerID, req)
 	if err != nil {
-		if !s.sameWorkspaceSession(session) {
+		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
 			return api.ModelSourceView{}, context.Canceled
 		}
-		s.SetTransientError(api.PresentError(err))
 		return api.ModelSourceView{}, err
 	}
-	if !s.sameWorkspaceSession(session) {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
 		return api.ModelSourceView{}, context.Canceled
 	}
-	s.mu.Lock()
 	s.modelSource = &view
 	s.transientError = ""
+	s.statusMessage = i18n.Tf("state.toast.model_source_updated", map[string]any{"source": i18n.ModelSourceLabel(req.Mode)})
 	s.mu.Unlock()
-	s.SetStatusMessage(i18n.Tf("state.toast.model_source_updated", map[string]any{"source": i18n.ModelSourceLabel(req.Mode)}))
+	s.notify()
 	return view, nil
 }
 

@@ -794,7 +794,14 @@ func (s *AppStore) roomOrgScopeKeyLocked() string {
 }
 
 func (s *AppStore) loadRoomOrganizationLocked() config.RoomSidebarOrganization {
-	if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+	if s.biometricLocked || s.phase == PhaseExpired {
+		return config.DefaultRoomSidebarOrganization()
+	}
+	if _, hasHost := s.cfg.ActiveHost(); hasHost {
+		if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+			return config.DefaultRoomSidebarOrganization()
+		}
+	} else if s.identityHostID != "" {
 		return config.DefaultRoomSidebarOrganization()
 	}
 	primary := s.roomOrgScopeKeyLocked()
@@ -816,17 +823,23 @@ func (s *AppStore) RoomOrganization() config.RoomSidebarOrganization {
 
 func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganization) (config.RoomSidebarOrganization, error)) error {
 	s.mu.Lock()
-	if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+	if s.biometricLocked || s.phase == PhaseExpired {
+		s.mu.Unlock()
+		return errors.New("state: room organization requires an unlocked active workspace")
+	}
+	if _, hasHost := s.cfg.ActiveHost(); hasHost {
+		if s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "" {
+			s.mu.Unlock()
+			return errors.New("state: room organization requires a workspace")
+		}
+	} else if s.identityHostID != "" {
 		s.mu.Unlock()
 		return errors.New("state: room organization requires a workspace")
 	}
 	primary := s.roomOrgScopeKeyLocked()
 	if primary == "" {
-		if _, ok := s.cfg.ActiveHost(); ok {
-			s.mu.Unlock()
-			return errors.New("state: room organization requires a verified workspace")
-		}
-		primary = config.RoomOrganizationScopeKey("", "")
+		s.mu.Unlock()
+		return errors.New("state: room organization requires a verified workspace")
 	}
 	cur := s.loadRoomOrganizationLocked()
 	next, err := fn(cur)

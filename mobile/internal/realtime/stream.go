@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const (
@@ -423,9 +424,9 @@ func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool
 	}
 	resp, err := m.client.OpenSSE(ctx, m.BuildStreamPath())
 	if err != nil {
-		if errors.Is(err, api.ErrUnauthorized) {
+		if isSessionRevokedError(err) {
 			if m.callbacks.OnSessionExpired != nil {
-				m.callbacks.OnSessionExpired("SESSION_EXPIRED", err.Error())
+				m.callbacks.OnSessionExpired(sessionExpiredCode(err), err.Error())
 			}
 			return false, true, err
 		}
@@ -498,8 +499,25 @@ func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool
 	if sessionExpiredErr != nil {
 		return false, true, sessionExpiredErr
 	}
+	if isSessionRevokedError(readErr) {
+		if m.callbacks.OnSessionExpired != nil {
+			m.callbacks.OnSessionExpired(sessionExpiredCode(readErr), readErr.Error())
+		}
+		return false, true, readErr
+	}
 	wasHealthy := receivedFrame || time.Since(connectedAt) >= m.healthyResetAfter
 	return wasHealthy, false, readErr
+}
+
+func isSessionRevokedError(err error) bool {
+	return errors.Is(err, api.ErrUnauthorized) || relaytransport.IsPhoneRevokedError(err)
+}
+
+func sessionExpiredCode(err error) string {
+	if code := relaytransport.PhoneRevokedCode(err); code != "" {
+		return code
+	}
+	return "SESSION_EXPIRED"
 }
 
 func parseStructuredSessionExpired(raw string) (code, message string, ok bool) {

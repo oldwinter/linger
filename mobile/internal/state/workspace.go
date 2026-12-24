@@ -10,7 +10,9 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 // The generation also changes when a single client is rebound by a refresh.
@@ -42,6 +44,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.memQuickAsks = nil
 	s.memHandoffs = nil
 	s.liveHandoff = nil
+	if s.pushMgr != nil {
+		s.pushStatus = s.pushMgr.ResetWorkspaceState()
+	} else {
+		s.pushStatus = pushbridge.Status{}
+	}
 	s.allHelperAgents = nil
 	s.pendingQuickAsks = 0
 	s.pendingHandoffs = 0
@@ -99,12 +106,17 @@ func (s *AppStore) outboxSessionLocked() OutboxSession {
 			return v
 		}
 		v.Scope = s.workspaceScope
+		v.hostID = h.ID
 		if (s.recheckIdentity || s.identity == nil) && s.client != nil {
 			v.MediaBase = s.client.BaseURL()
 		}
 		v.Verified = !s.recheckIdentity && s.identity != nil && s.identity.Account.ID == h.AccountID && s.tenantID == h.TenantID
 	} else if s.workspaceGen != 0 || s.identityHostID != "" {
 		return v
+	} else if s.cfg != nil {
+		if h, ok := s.cfg.ActiveHost(); ok {
+			v.hostID = h.ID
+		}
 	}
 	v.Cache, v.TenantID = s.cacheStore, s.tenantID
 	if v.Verified || s.workspaceGen == 0 {
@@ -324,14 +336,76 @@ func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {
 	return sessionFor(ctx, s.OutboxSession())
 }
 
-func (s *AppStore) sameWorkspaceSession(expected OutboxSession) bool {
-	current := s.OutboxSession()
+// sessionWithHostFor captures the active workspace session and its matching
+// active host profile atomically under a single read lock, preventing split
+// ActiveHost/SessionFor reads across concurrent host switches.
+func (s *AppStore) sessionWithHostFor(ctx context.Context) (OutboxSession, config.HostProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	if s.cfg == nil {
+		return session, config.HostProfile{}, false
+	}
+	h, ok := s.cfg.ActiveHost()
+	if !ok {
+		return session, config.HostProfile{}, false
+	}
+	if s.identityHostID != "" && h.ID != s.identityHostID {
+		return session, config.HostProfile{}, false
+	}
+	if !s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt) {
+		return session, config.HostProfile{}, false
+	}
+	return session, h, true
+}
+
+// sameWorkspaceSessionLocked reports whether expected still matches the live
+// workspace session. Caller must hold s.mu (read or write).
+func (s *AppStore) sameWorkspaceSessionLocked(expected OutboxSession) bool {
+	current := s.outboxSessionLocked()
 	return current.Generation == expected.Generation &&
 		current.connGen == expected.connGen &&
 		current.Scope == expected.Scope &&
 		current.TenantID == expected.TenantID &&
 		current.Client == expected.Client &&
-		current.Cache == expected.Cache
+		current.Cache == expected.Cache &&
+		current.hostID == expected.hostID
+}
+
+func (s *AppStore) setTransientErrorForSession(session OutboxSession, msg string) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.transientError = strings.TrimSpace(msg)
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+func (s *AppStore) clearTransientErrorForSession(session OutboxSession) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+func (s *AppStore) setStatusMessageForSession(session OutboxSession, msg string) bool {
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return false
+	}
+	s.statusMessage = strings.TrimSpace(msg)
+	s.mu.Unlock()
+	s.notify()
+	return true
 }
 
 func sessionFor(ctx context.Context, current OutboxSession) OutboxSession {
@@ -361,20 +435,31 @@ func (s *AppStore) expireWorkspaceLocked() {
 }
 
 // A stale response, including a permanent error, must not consume a
-// pending item. An authentication failure revokes replay for the whole batch.
+// pending item. An authentication or phone revocation failure revokes replay
+// for the whole batch and clears workspace proof immediately.
 func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 	s.mu.Lock()
 	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
 		s.mu.Unlock()
 		return false
 	}
-	if !errors.Is(err, api.ErrUnauthorized) {
+	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
 		s.mu.Unlock()
 		return true
 	}
 	s.invalidateRefreshLocked()
 	s.expireWorkspaceLocked()
+	if relaytransport.IsPhoneRevokedError(err) {
+		s.sseState = realtime.StateExpired
+		s.transientError = api.PresentError(err)
+	}
+	streamCancel := s.streamCancel
+	s.streamCancel = nil
+	s.stream = nil
 	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
 	s.notify()
 	return false
 }

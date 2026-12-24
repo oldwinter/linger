@@ -1468,8 +1468,9 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 // --- Shared Helpers ---
 
 func (r *Runtime) requireOpsClient(ctx context.Context) (*api.Client, string, error) {
-	client := r.store.SessionFor(ctx).Client
-	tenantID := strings.TrimSpace(r.store.Snapshot().TenantID)
+	session := r.store.SessionFor(ctx)
+	client := session.Client
+	tenantID := strings.TrimSpace(session.TenantID)
 	if client == nil || tenantID == "" {
 		return nil, "", errors.New("corebridge: connect to a host before performing operations")
 	}

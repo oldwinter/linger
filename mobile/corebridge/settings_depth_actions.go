@@ -346,9 +346,9 @@ func (r *Runtime) dispatchSettingsDepthAction(
 }
 
 func (r *Runtime) requireConnectedTenant(ctx context.Context, action string) (*api.Client, string, string, error) {
-	client := r.store.SessionFor(ctx).Client
-	snap := r.store.Snapshot()
-	tid := strings.TrimSpace(snap.TenantID)
+	session := r.store.SessionFor(ctx)
+	client := session.Client
+	tid := strings.TrimSpace(session.TenantID)
 	if client == nil || tid == "" {
 		return nil, "", "NOT_CONNECTED", fmt.Errorf("corebridge: connect to a host before %s", action)
 	}
