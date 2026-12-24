@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -333,7 +334,11 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 				s.streamCancel = nil
 				s.stream = nil
 			} else {
-				s.phase = PhaseDisconnected
+				// A local approval timeout can leave the Noise transport open.
+				s.transientError = api.PresentError(err)
+				s.statusMessage = ""
+				s.disconnectLocked()
+				return
 			}
 			s.transientError = api.PresentError(err)
 			s.statusMessage = ""
@@ -462,7 +467,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client {
+	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		return
 	}
@@ -518,13 +523,9 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 			s.notify()
 			return
 		}
-		s.mu.RLock()
-		stale := s.connGen != myGen || s.client != client
-		s.mu.RUnlock()
-		if stale || bgCtx.Err() != nil {
+		if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
 			return
 		}
-		_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
 		s.drainOutboxes(bgCtx)
 		if prof.PushEnabled {
 			_, _ = s.SyncPushGrant(bgCtx)
@@ -561,24 +562,25 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	}
 	s.startRealtime(client, myGen)
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 	s.mu.Lock()
-	if s.connGen == myGen {
-		s.phase = PhaseConnected
-		s.offlineViewingCache = false
-		s.relayPendingCode = ""
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.routeDiag = client.RouteDiagnostics()
-		if !s.rttPinned {
-			s.rttMs = profile.LastRTTMs
-		}
-		s.transientError = ""
-		s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
+		s.mu.Unlock()
+		return context.Canceled
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+	s.phase = PhaseConnected
+	s.offlineViewingCache = false
+	s.relayPendingCode = ""
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = client.RouteDiagnostics()
+	if !s.rttPinned {
+		s.rttMs = profile.LastRTTMs
+	}
+	s.transientError = ""
+	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.mu.Unlock()
 	go s.drainOutboxes(sessCtx)
 	if profile.PushEnabled {
@@ -784,16 +786,18 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	s.transientError = ""
 	s.statusMessage = i18n.T("state.toast.host_updated")
 	h, active := s.cfg.ActiveHost()
-	// PairWithRelayURI installs the active profile before desktop approval
-	// supplies identityHostID. Its connection still owns this profile version.
-	pending := s.phase == PhaseConnecting && s.identityHostID == ""
+	// A pending pairing can expire before identityHostID is set. Its
+	// connection still belongs to this version of the active profile.
+	pending := s.identityHostID == "" && (s.client != nil || s.connectCancel != nil)
 	if !active || h.ID != hostID || !s.profileAddedAt.Equal(before.AddedAt) || (!pending && s.identityHostID != hostID) {
 		s.mu.Unlock()
 		s.notify()
 		return nil
 	}
 	client, gen := s.client, s.connGen
-	routingChanged := before.ManualRelayURL != h.ManualRelayURL || before.EffectivePreferredRoute() != h.EffectivePreferredRoute()
+	routingChanged := before.ManualRelayURL != h.ManualRelayURL ||
+		!slices.Equal(before.EffectiveRelayURLs(), h.EffectiveRelayURLs()) ||
+		before.EffectivePreferredRoute() != h.EffectivePreferredRoute()
 	if before.HostPublicKey != h.HostPublicKey || (client == nil && routingChanged) {
 		// Never let an old client verify a different computer, or a pending
 		// probe install a client for a withdrawn route.

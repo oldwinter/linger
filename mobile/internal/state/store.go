@@ -1432,14 +1432,13 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 
 	if asyncAfterPair {
 		profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 		s.mu.Lock()
-		if s.connGen != myGen {
+		if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
 			s.mu.Unlock()
 			connCancel()
 			return context.Canceled
 		}
+		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 		s.phase = PhaseConnected
 		s.offlineViewingCache = false
 		if !s.rttPinned {
@@ -1490,10 +1489,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.notify()
 				return
 			}
-			if isSuperseded() || bgCtx.Err() != nil {
+			if !s.recordRefreshedConnection(bgCtx, myGen, prof, client) {
 				return
 			}
-			_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
 			s.drainOutboxes(bgCtx)
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
@@ -1568,14 +1566,13 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
-
 	s.mu.Lock()
-	if s.connGen != myGen {
+	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		connCancel()
 		return context.Canceled
 	}
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 	s.phase = PhaseConnected
 	s.offlineViewingCache = false
 	if !s.rttPinned {
@@ -1604,6 +1601,19 @@ func (s *AppStore) Disconnect() {
 	s.mu.Lock()
 	s.selection++
 	s.disconnectLocked()
+}
+
+// recordRefreshedConnection serializes both asynchronous activation paths with
+// profile edits. A late refresh must not record success for a replacement key.
+func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, profile config.HostProfile, client *api.Client) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || s.connGen != gen || s.client != client || s.phase == PhaseExpired ||
+		s.identityHostID != profile.ID || !s.profileAddedAt.Equal(profile.AddedAt) {
+		return false
+	}
+	_ = s.cfg.RecordHostConnection(profile.ID, int(client.LastRTT().Milliseconds()))
+	return true
 }
 
 // disconnectLocked consumes the lock and closes detached resources outside it.

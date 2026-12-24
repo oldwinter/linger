@@ -500,6 +500,11 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
 	}
+	ctx := store.ConnectionContext()
+	h, ok := cfgStore.ActiveHost()
+	if !ok {
+		t.Fatal("missing pending profile")
+	}
 	gw.rejectLive("PAIRING_EXPIRED")
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -513,6 +518,13 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 	cur := store.Snapshot()
 	if cur.Phase != PhaseDisconnected || cur.RelayPendingCode != "" || cur.TransientError == "" {
 		t.Fatalf("expected clean failure after expiry, got phase=%q code=%q err=%q", cur.Phase, cur.RelayPendingCode, cur.TransientError)
+	}
+	empty := ""
+	if err := store.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := store.Snapshot(); ctx.Err() == nil || snap.ActiveEndpoint != "" || snap.RelayEncrypted || snap.RouteDiagnostics.ActiveTier != "" {
+		t.Fatal("expired pairing retained the old connection after clearing its key")
 	}
 }
 
@@ -1015,7 +1027,7 @@ func TestRelayLiveKeyEditRetiresOldClient(t *testing.T) {
 }
 
 func TestRelayPendingPairingEdits(t *testing.T) {
-	for _, edit := range []string{"route", "replace", "clear"} {
+	for _, edit := range []string{"route", "replace", "clear", "revoked"} {
 		t.Run(edit, func(t *testing.T) {
 			key, err := relaytransport.GenerateKeyPair()
 			if err != nil {
@@ -1069,6 +1081,12 @@ func TestRelayPendingPairingEdits(t *testing.T) {
 				}
 				return
 			}
+			if edit == "revoked" {
+				s.handleRelayRevoked(h.ID, gen, &relaytransport.RefusedError{Code: "PHONE_REMOVED"})
+				if s.Snapshot().Phase != PhaseExpired {
+					t.Fatal("expected an expired pairing")
+				}
+			}
 			publicKey := ""
 			if edit == "replace" {
 				next, err := relaytransport.GenerateKeyPair()
@@ -1092,5 +1110,59 @@ func TestRelayPendingPairingEdits(t *testing.T) {
 				t.Fatal("late approval activated the retired computer")
 			}
 		})
+	}
+}
+
+func TestRelayEditWithdrawsLegacyProbe(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	h := config.HostProfile{ID: "legacy", Mode: config.HostModeCompanion, PrimaryURL: "https://legacy.invalid", AddedAt: time.Unix(1, 0), RelayURL: "wss://legacy.invalid"}
+	if err := cfg.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(h.ID); err != nil {
+		t.Fatal(err)
+	}
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	t.Cleanup(s.Close)
+	probe, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.phase, s.identityHostID, s.profileAddedAt, s.connectCancel = PhaseConnecting, h.ID, h.AddedAt, cancel
+	s.connGen = 7
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &h.RelayURL}); err != nil || probe.Err() != nil {
+		t.Fatalf("unchanged legacy URL interrupted probe: %v", err)
+	}
+	empty := ""
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{RelayURL: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	if after, ok := cfg.ActiveHost(); !ok || len(after.EffectiveRelayURLs()) != 0 || probe.Err() == nil || s.connGen == 7 {
+		t.Fatal("withdrawn legacy relay can still be installed by an in-flight probe")
+	}
+}
+
+func TestRelayLateRefreshCannotRecordReplacement(t *testing.T) {
+	s, client, h := openEditableRelay(t)
+	gen := s.connGen
+	if !s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Fatal("current connection rejected")
+	}
+	before, _ := s.cfg.Host(h.ID)
+	if before.LastConnectedAt.IsZero() {
+		t.Fatal("current connection was not recorded")
+	}
+	key, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := relaytransport.EncodeKey(key.Public)
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &next}); err != nil {
+		t.Fatal(err)
+	}
+	if s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Fatal("late refresh accepted after key replacement")
+	}
+	after, _ := s.cfg.Host(h.ID)
+	if after.HostPublicKey != next || !before.LastConnectedAt.Equal(after.LastConnectedAt) {
+		t.Fatal("retired connection recorded on the replacement profile")
 	}
 }
