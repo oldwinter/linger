@@ -834,6 +834,7 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			diagnostics[index].AccountKeyHash = previous.AccountKeyHash
 			diagnostics[index].AccountIdentityKnown = previous.AccountIdentityKnown
 			diagnostics[index].AntigravityLoginSource = previous.AntigravityLoginSource
+			diagnostics[index].AntigravityFileRetry = previous.AntigravityFileRetry
 		}
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
@@ -1398,11 +1399,13 @@ func refreshRuntimeAuthenticationScheduled(
 					diagnostic.AccountIdentityInconclusive = false
 					diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = email, keyHash, known
 					diagnostic.AntigravityLoginSource = outcome.antigravityLoginSource
+					diagnostic.AntigravityFileRetry = outcome.antigravityFileRetry
 				}
 			}
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
 			diagnostic.AntigravityLoginSource = ""
+			diagnostic.AntigravityFileRetry = false
 			diagnostic.AccountIdentityInconclusive = false
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 		}

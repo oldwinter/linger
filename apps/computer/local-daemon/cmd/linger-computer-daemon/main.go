@@ -2227,6 +2227,7 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
 			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
 			AntigravityLoginSource: diagnostic.AntigravityLoginSource,
+			AntigravityFileRetry:   diagnostic.AntigravityFileRetry,
 			ExecutableOverride:     diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,

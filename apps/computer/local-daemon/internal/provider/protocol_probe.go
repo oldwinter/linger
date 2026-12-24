@@ -66,6 +66,7 @@ type runtimeProbeOutcome struct {
 	// or logged).
 	accountKeyHash         string
 	antigravityLoginSource localworkspace.AntigravityCredentialStorageMode
+	antigravityFileRetry   bool
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList

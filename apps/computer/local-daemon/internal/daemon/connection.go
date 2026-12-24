@@ -811,7 +811,7 @@ func (d *Daemon) updateRuntimeInventory(
 // credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
-		tracker.ClearRuntime("antigravity")
+		tracker.InvalidateAntigravityOAuth()
 	})
 }
 

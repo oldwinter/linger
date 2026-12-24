@@ -73,6 +73,7 @@ type OperationSpec struct {
 	AccountKeyHash                          string                                          `json:"-"`
 	AccountIdentityKnown                    bool                                            `json:"-"`
 	AntigravityLoginSource                  localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	AntigravityFileRetry                    bool                                            `json:"-"`
 	ExecutableOverride                      string
 	ExecutableOverrideSource                string
 	WorkingDirectory, CLIWorkspaceDirectory string
@@ -604,9 +605,13 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.OnAntigravityCredentialPinned != nil {
 		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
 	}
-	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
-		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, spec, pinned.credFingerprint, pinned.accountKeyHash); cooling {
-			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
+	// With a fallback key, either login could be active. Only the session
+	// handshake can resolve that ambiguity without sending a model prompt.
+	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) &&
+		(spec.Provider != "antigravity" || native.AntigravityAPIKeyScope(spec.Environment) == "") {
+		login := pinned.connectionLogin(spec, false)
+		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+			return buildQuotaCooldownBlockedExecution(e, login, scopeKey, active), nil
 		}
 	}
 	exec, err := e.startSingle(ctx, spec, emit, pinned)
@@ -1337,18 +1342,16 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			ClaudePolicy:          claudePolicy,
 			Readiness:             readiness,
 		}
-		// A grant can expire between discovery and session/new. Recheck the
-		// fallback's own bucket before sending a prompt on that connection.
-		var blockedByKey *Result
+		var blockedByLogin *Result
 		if spec.Provider == "antigravity" && spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil {
-			runSpec.AntigravityAPIKeyBlocked = func() bool {
-				keySpec := spec
-				keySpec.AntigravityLoginSource = localworkspace.AntigravityStorageAPIKey
-				if scope, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, keySpec, "", ""); cooling {
-					blocked := quotaCooldownBlockedResult(e, keySpec, scope, active)
-					blockedByKey = &blocked
+			runSpec.AntigravityKeyExpected = spec.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey
+			runSpec.AntigravityQuotaBlocked = func(apiKey bool) bool {
+				login := pinned.connectionLogin(spec, apiKey)
+				if scope, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, login, pinned.credFingerprint, pinned.accountKeyHash); cooling {
+					blocked := quotaCooldownBlockedResult(e, login, scope, active)
+					blockedByLogin = &blocked
 				}
-				return blockedByKey != nil
+				return blockedByLogin != nil
 			}
 		}
 		prompt := spec.Prompt
@@ -1695,15 +1698,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			TurnID:               providerResult.TurnID,
 			PreparedParked:       spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
-		if blockedByKey != nil {
-			blockedByKey.CleanupConfirmed, blockedByKey.CleanupUnconfirmed = cleanupConfirmed, providerResult.ExitUnconfirmed
-			finish(*blockedByKey)
+		if blockedByLogin != nil {
+			blockedByLogin.CleanupConfirmed, blockedByLogin.CleanupUnconfirmed = cleanupConfirmed, providerResult.ExitUnconfirmed
+			finish(*blockedByLogin)
 			return
 		}
-		resultSpec := spec
-		if providerResult.AntigravityAPIKey {
-			resultSpec.AntigravityLoginSource = localworkspace.AntigravityStorageAPIKey
-		}
+		resultSpec := pinned.connectionLogin(spec, providerResult.AntigravityAPIKey)
 		applyCompletedOperationIdentityAndCooldown(e, resultSpec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
 		finish(result)

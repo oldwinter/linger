@@ -14,6 +14,14 @@ import (
 
 const quotaCooldownLogThrottle = 1 * time.Minute
 
+// Limits on identified logins are independent of the current OAuth revision.
+// A catalog refresh retires observations, not the login's outstanding 429.
+const antigravityLoginScope = "antigravity:login"
+
+func antigravityLoginQuota(key string) bool {
+	return strings.HasPrefix(key, antigravityLoginScope+":")
+}
+
 // QuotaCooldown holds the active rate-limit / quota cooldown window for a
 // single-account subscription runtime scope (and model bucket for Antigravity).
 type QuotaCooldown struct {
@@ -60,15 +68,17 @@ type quotaCooldownEntry struct {
 
 // QuotaCooldownTracker tracks in-memory account-level quota cooldowns for
 // subscription runtimes. Once a runtime exhausts quota, subsequent
-// run.start operations sharing the same credential scope fail fast without
-// spawning provider subprocesses until ResetsAt elapses or Clear is called.
+// run.start operations sharing the same credential scope stop before sending
+// a prompt until ResetsAt elapses or Clear is called. A fallback credential
+// can require an ACP handshake to identify the scope.
 type QuotaCooldownTracker struct {
-	mu                 sync.Mutex
-	now                func() time.Time
-	entries            map[string]*quotaCooldownEntry
-	generations        map[string]uint64
-	observedIdentities map[string]observedAccountIdentity
-	switchLineages     map[string]credentialSwitchLineage
+	mu                   sync.Mutex
+	now                  func() time.Time
+	entries              map[string]*quotaCooldownEntry
+	generations          map[string]uint64
+	observedIdentities   map[string]observedAccountIdentity
+	switchLineages       map[string]credentialSwitchLineage
+	lastAntigravityClear uint64
 }
 
 // NewQuotaCooldownTracker creates an empty tracker using optional clock `now`.
@@ -144,8 +154,8 @@ func (t *QuotaCooldownTracker) Record(scopeKey string, event QuotaLimitEvent) (e
 	return entered, active
 }
 
-// RecordIfGeneration enters or extends a cooldown window for `scopeKey` only if
-// `expectedRuntime`'s generation still matches `expectedGeneration`.
+// RecordIfGeneration accepts a matching generation or a login that survived
+// the intervening credential changes. Explicit runtime clears fence both.
 func (t *QuotaCooldownTracker) RecordIfGeneration(scopeKey string, event QuotaLimitEvent, expectedRuntime string, expectedGeneration uint64) (entered bool, active QuotaCooldown, applied bool) {
 	return t.recordWithGenerationCheck(scopeKey, event, expectedRuntime, expectedGeneration, true)
 }
@@ -164,7 +174,8 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
-		if !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) &&
+		identified := expectedTarget == "antigravity" && antigravityLoginQuota(key) && expectedGeneration >= t.lastAntigravityClear
+		if !identified && !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) &&
 			!t.matchesSwitchLineageKeyLocked(expectedTarget, key, expectedGeneration) {
 			return false, QuotaCooldown{}, false
 		}
@@ -295,6 +306,15 @@ func (t *QuotaCooldownTracker) clearWithGenerationCheck(scopeKey string, expecte
 // runtime's generation so stale in-flight completions are ignored, and returns
 // how many entries were cleared.
 func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
+	return t.clearRuntime(runtime, false)
+}
+
+// InvalidateAntigravityOAuth retires login observations on an account refresh.
+func (t *QuotaCooldownTracker) InvalidateAntigravityOAuth() {
+	t.clearRuntime("antigravity", true)
+}
+
+func (t *QuotaCooldownTracker) clearRuntime(runtime string, preserveLogins bool) int {
 	if t == nil {
 		return 0
 	}
@@ -308,9 +328,12 @@ func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
 		t.generations = make(map[string]uint64)
 	}
 	t.generations[target]++
+	if !preserveLogins && target == "antigravity" {
+		t.lastAntigravityClear = t.generations[target]
+	}
 	delete(t.observedIdentities, target)
 	delete(t.switchLineages, target)
-	return t.clearRuntimeEntriesLocked(target)
+	return t.clearRuntimeEntriesLocked(target, preserveLogins)
 }
 
 func antigravityAuthTag(credFingerprint string) string {
@@ -407,9 +430,8 @@ func (t *QuotaCooldownTracker) ClearRuntimeForCredentialSwitch(runtime, previous
 	return removed
 }
 
-// ClearRuntimeExceptAccount evicts active cooldown entries for `runtime` that
-// do not belong to `currentAccountKeyHash`, preserving any cooldowns and
-// in-flight completions already attributed to the newly active account.
+// ClearRuntimeExceptAccount retires legacy scopes for other accounts while
+// preserving independent login limits and in-flight work for the new account.
 func (t *QuotaCooldownTracker) ClearRuntimeExceptAccount(runtime, currentAccountKeyHash string) int {
 	if t == nil {
 		return 0
@@ -421,7 +443,7 @@ func (t *QuotaCooldownTracker) ClearRuntimeExceptAccount(runtime, currentAccount
 	nextAcct := strings.TrimSpace(currentAccountKeyHash)
 	nextAcctTag := antigravityAcctTag(nextAcct)
 	if nextAcctTag == "" {
-		return t.ClearRuntime(runtime)
+		return t.clearRuntime(runtime, true)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -458,7 +480,7 @@ func (t *QuotaCooldownTracker) ClearRuntimeExceptAccount(runtime, currentAccount
 	removed := 0
 	for key, entry := range t.entries {
 		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
-			if scopeKeyHasSegment(key, nextAcctTag) {
+			if scopeKeyHasSegment(key, nextAcctTag) || antigravityLoginQuota(key) {
 				continue
 			}
 			delete(t.entries, key)
@@ -513,10 +535,13 @@ func (t *QuotaCooldownTracker) AdoptedAccountKeyHashForExecutable(runtime, execu
 	return obs.accountKeyHash
 }
 
-func (t *QuotaCooldownTracker) clearRuntimeEntriesLocked(target string) int {
+func (t *QuotaCooldownTracker) clearRuntimeEntriesLocked(target string, preserveLogins bool) int {
 	prefix := target + ":"
 	removed := 0
 	for key, entry := range t.entries {
+		if preserveLogins && antigravityLoginQuota(key) {
+			continue
+		}
 		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
 			delete(t.entries, key)
 			removed++
@@ -663,7 +688,7 @@ func (t *QuotaCooldownTracker) adoptObservedIdentityForExecutableWithWrapperIfGe
 	}
 	nextGen := currGen + 1
 	t.generations[target] = nextGen
-	t.clearRuntimeEntriesLocked(target)
+	t.clearRuntimeEntriesLocked(target, true)
 	t.setObservedIdentityLocked(target, baseScope, executablePath, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, wrapper, expectedGeneration, nextGen)
 	return true
 }
@@ -716,7 +741,7 @@ func (t *QuotaCooldownTracker) adoptObservedAndRecordForExecutableWithWrapperIfG
 	}
 	nextGen := currGen + 1
 	t.generations[target] = nextGen
-	t.clearRuntimeEntriesLocked(target)
+	t.clearRuntimeEntriesLocked(target, true)
 	t.setObservedIdentityLocked(target, scope, execPath, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, wrapper, expectedGeneration, nextGen)
 	entered, active = t.recordEntryLocked(key, event, now)
 	return entered, active, true
@@ -921,7 +946,7 @@ func quotaCooldownScopeKeyWithIdentity(
 		return ""
 	}
 	if runtime == "antigravity" && spec.AntigravityLoginSource == localworkspace.AntigravityStorageAPIKey {
-		return runtime + ":api-key:" + native.AntigravityAPIKeyScope(spec.Environment) + ":bucket:" + normalizeQuotaBucket(runtime, bucket)
+		return antigravityLoginScope + ":api-key:" + native.AntigravityAPIKeyScope(spec.Environment) + ":bucket:" + normalizeQuotaBucket(runtime, bucket)
 	}
 	base := quotaCooldownBaseScopeKey(spec, credFingerprint)
 	if runtime != "antigravity" {
@@ -929,6 +954,9 @@ func quotaCooldownScopeKeyWithIdentity(
 	}
 	normBucket := normalizeQuotaBucket(runtime, bucket)
 	if acctHash := strings.TrimSpace(accountKeyHash); acctHash != "" {
+		if spec.AntigravityLoginSource != "" {
+			base = antigravityLoginScope
+		}
 		return quotaCooldownIdentityScopePrefix(base, acctHash) + normBucket
 	}
 	return base + ":bucket:" + normBucket

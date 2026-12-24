@@ -47,6 +47,7 @@ type AntigravityProbe struct {
 	AccountIdentityInconclusive bool                                            `json:"-"`
 	AccountKeyHash              string                                          `json:"-"`
 	LoginSource                 localworkspace.AntigravityCredentialStorageMode `json:"-"`
+	FileRetry                   bool                                            `json:"-"`
 }
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
@@ -149,12 +150,15 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return tryFile
 	}
 	result, err := probeAntigravityLogin(ctx, inv, opts, env, identity, state, keychain, preferFile)
-	if err != nil || !tryFile || ctx.Err() != nil {
-		return result, err
+	if err == nil && tryFile && ctx.Err() == nil {
+		// Only an explicit ACP authentication challenge warrants a second
+		// empty session in a fresh file-backed home. Never retry a prompt.
+		result, err = probeAntigravityLogin(ctx, inv, opts, env, identity, state, false, nil)
 	}
-	// Only an explicit ACP authentication challenge warrants a second
-	// empty session in a fresh file-backed home. Never retry a prompt.
-	return probeAntigravityLogin(ctx, inv, opts, env, identity, state, false, nil)
+	// A key by itself cannot distinguish a file-only wrapper from a forwarder
+	// probed while the host was signed out. Remember which store was rejected.
+	result.FileRetry = keychain && opts.CustomWrapper && result.LoginSource == localworkspace.AntigravityStorageAPIKey
+	return result, err
 }
 
 func probeAntigravityLogin(ctx context.Context, inv Invocation, opts AntigravityProbeOptions, env map[string]string,
@@ -186,19 +190,13 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			return err
 		}
 		openSession := func() (acpSession, bool, error) {
-			open := func() (json.RawMessage, error) {
+			var deferKey func() bool
+			if result.Stage == "session_new" {
+				deferKey = preferFile
+			}
+			raw, err := acpOpenSession(ctx, conn, env, deferKey, func() (json.RawMessage, error) {
 				return conn.call(ctx, "session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-			}
-			raw, err := open()
-			if acpNeedsAuth(err) {
-				// Inspect the original challenge before a backup key can mask it.
-				if result.Stage == "session_new" && preferFile != nil && preferFile() {
-					return acpSession{}, true, nil
-				}
-				if conn.selectAntigravityAPIKey(ctx, env) {
-					raw, err = open()
-				}
-			}
+			})
 			if acpNeedsAuth(err) {
 				return acpSession{}, true, nil
 			}
@@ -659,7 +657,7 @@ func (p *antigravityWindowProber) openFreshSession(ctx context.Context) (session
 	if ctx.Err() != nil {
 		return "", 0, false
 	}
-	raw, err := acpOpenSession(ctx, p.conn, p.env, func() (json.RawMessage, error) {
+	raw, err := acpOpenSession(ctx, p.conn, p.env, nil, func() (json.RawMessage, error) {
 		return p.conn.call(ctx, "session/new", map[string]any{"cwd": p.workDir, "mcpServers": []any{}})
 	})
 	if err != nil {

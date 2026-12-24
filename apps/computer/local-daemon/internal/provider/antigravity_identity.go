@@ -225,7 +225,8 @@ func (p pinnedOperationIdentity) usesFileWrapper(spec OperationSpec) bool {
 		return true
 	}
 	if spec.AntigravityLoginSource != "" {
-		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore
+		return spec.AntigravityLoginSource == ws.AntigravityStorageFileStore ||
+			(spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey && spec.AntigravityFileRetry)
 	}
 	// Direct callers without a store can still pin the discovered file
 	// account, including a grant with the same subject as the Keychain.
@@ -247,6 +248,11 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
 		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
 		pinned.fileWrapper = pinned.usesFileWrapper(spec)
+		if pinned.fileWrapper && pinned.hasHostIdentity && !pinned.adoptedIdentity && spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
+			pinned.accountKeyHash = pinned.hostIdentity.AccountKeyHash
+			pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostIdentity.Email)
+			pinned.adoptedIdentityKnown = true
+		}
 		// A confirmed native Keychain login takes precedence over a script
 		// previously observed at this path, even before discovery catches up.
 		if pinned.hasHostActiveIdentity && !pinned.fileWrapper && (pinned.hostKeychainActive || !pinned.adoptedIdentity) {
@@ -294,6 +300,20 @@ func runtimeHomeIdentityMatchesUntouchedHostSeed(
 	return ws.AntigravitySameAccount(isolated, pinned.hostIdentity)
 }
 
+// Discovery describes a previous connection. Pin the OAuth candidate even if
+// that connection fell back to a key, then use ACP's selection for this turn.
+func (p pinnedOperationIdentity) connectionLogin(spec OperationSpec, apiKey bool) OperationSpec {
+	if apiKey {
+		spec.AntigravityLoginSource = ws.AntigravityStorageAPIKey
+	} else if spec.AntigravityLoginSource == ws.AntigravityStorageAPIKey {
+		spec.AntigravityLoginSource = ws.AntigravityStorageFileStore
+		if p.hostKeychainActive && !p.fileWrapper {
+			spec.AntigravityLoginSource = ws.AntigravityStorageKeychain
+		}
+	}
+	return spec
+}
+
 func pinOperationRuntimeHomeIdentity(
 	pinned *pinnedOperationIdentity,
 	spec OperationSpec,
@@ -311,7 +331,7 @@ func pinOperationRuntimeHomeIdentity(
 		}
 	}
 	pinned.accountEmail, pinned.accountIdentityKnown, pinned.overridePath, pinned.overrideSource =
-		resolveOperationFailureIdentity(spec, effectiveHomePath, pinned.adoptedEmail, pinned.adoptedIdentityKnown, environment)
+		resolveOperationFailureIdentity(pinned.connectionLogin(spec, false), effectiveHomePath, pinned.adoptedEmail, pinned.adoptedIdentityKnown, environment)
 }
 
 func resolveCompletedOperationFailureIdentity(
@@ -511,6 +531,7 @@ func sameRuntimeDiagnosticIdentity(left, right RuntimeDiagnostic) bool {
 		left.AccountKeyHash == right.AccountKeyHash &&
 		left.AccountIdentityKnown == right.AccountIdentityKnown &&
 		left.AntigravityLoginSource == right.AntigravityLoginSource &&
+		left.AntigravityFileRetry == right.AntigravityFileRetry &&
 		left.ExecutableOverride == right.ExecutableOverride &&
 		left.ExecutableOverrideSource == right.ExecutableOverrideSource
 }

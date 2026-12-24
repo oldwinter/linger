@@ -10,6 +10,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 type fakeFailoverRuntime struct {
@@ -18,6 +19,28 @@ type fakeFailoverRuntime struct {
 
 func (f fakeFailoverRuntime) Start(ctx context.Context, prompt string, spec native.RunSpec) (*native.Run, error) {
 	return f.onStart(ctx, prompt, spec)
+}
+
+func TestAntigravityLoginQuotaAcrossRefresh(t *testing.T) {
+	now := time.Now()
+	q := NewQuotaCooldownTracker(func() time.Time { return now })
+	event := QuotaLimitEvent{Runtime: "antigravity", ModelBucket: "gemini", ResetsAt: now.Add(time.Hour)}
+	spec := OperationSpec{Provider: event.Runtime, AntigravityLoginSource: ws.AntigravityStorageAPIKey, Environment: map[string]string{"GOOGLE_API_KEY": "fixture"}}
+	key := quotaCooldownScopeKeyWithIdentity(spec, "", "", event.ModelBucket)
+	generation := q.Generation(event.Runtime)
+	q.InvalidateAntigravityOAuth()
+	if _, _, applied := q.RecordIfGeneration(key, event, event.Runtime, generation); !applied {
+		t.Fatal("catalog refresh discarded an in-flight key limit")
+	}
+	q.ClearRuntimeExceptAccount(event.Runtime, "other")
+	q.ClearRuntimeForCredentialSwitch(event.Runtime, "old", "new")
+	if _, active := q.Active(key); !active {
+		t.Fatal("an unrelated OAuth switch discarded the key limit")
+	}
+	q.ClearRuntime(event.Runtime)
+	if _, _, applied := q.RecordIfGeneration(key, event, event.Runtime, generation); applied {
+		t.Fatal("a stale completion undid an explicit runtime clear")
+	}
 }
 
 func TestQuotaCooldownTrackerLifecycleAndAutoRecovery(t *testing.T) {

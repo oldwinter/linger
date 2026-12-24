@@ -401,11 +401,11 @@ var antigravityAPIKeyEnv = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
 // acpOpenSession runs open; when Antigravity reports that it needs
 // authentication and the environment carries a Gemini API key, it selects
-// the API-key method once and runs open again. A Google sign-in is used
-// as is, so a key in the environment never replaces it.
-func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
+// the API-key method once and runs open again. deferKey can retain the
+// original challenge for a file probe or a cooling key.
+func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, deferKey func() bool, open func() (json.RawMessage, error)) (json.RawMessage, error) {
 	raw, err := open()
-	if acpNeedsAuth(err) && conn.selectAntigravityAPIKey(ctx, env) {
+	if acpNeedsAuth(err) && (deferKey == nil || !deferKey()) && conn.selectAntigravityAPIKey(ctx, env) {
 		return open()
 	}
 	return raw, err
@@ -810,7 +810,11 @@ func antigravityAPIKey(env map[string]string) string {
 // AntigravityAPIKeyScope is an opaque in-memory cooldown key. Never publish
 // it as a Google account identifier or include it in diagnostics.
 func AntigravityAPIKeyScope(env map[string]string) string {
-	sum := sha256.Sum256([]byte(antigravityAPIKey(env)))
+	key := antigravityAPIKey(env)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
 }
 
