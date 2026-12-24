@@ -1,0 +1,440 @@
+before 1280-zh-CN phones
+- list "已配对的手机":
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 上次在线：3天前
+    - button "Pixel 9 的操作"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 上次在线：3天前
+    - button "Pixel 9 的操作"
+
+after 1280-zh-CN phones
+- list "已配对的手机":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 上次在线：3天前
+    - button "移除 Pixel 9 · 配对记录 2497-62A9"
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 上次在线：3天前
+    - button "移除 Pixel 9 · 配对记录 DF14-48C0"
+
+before 1280-zh-CN companion
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+
+after 1280-zh-CN companion
+- list "已配对移动设备":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 2497-62A9": 撤销
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 DF14-48C0": 撤销
+
+before 1280-zh-CN dialog
+- dialog "移除 Pixel 9？":
+  - banner:
+    - heading "移除 Pixel 9？" [level=2]
+    - button "关闭"
+    - paragraph: 它会立即断开连接，之后需要重新配对。
+  - contentinfo:
+    - button "取消"
+    - button "移除"
+
+after 1280-zh-CN dialog
+- dialog "移除 Pixel 9 · 配对记录 DF14-48C0？":
+  - banner:
+    - heading "移除 Pixel 9 · 配对记录 DF14-48C0？" [level=2]
+    - button "关闭"
+    - paragraph: 它会立即断开连接，之后需要重新配对。
+  - contentinfo:
+    - button "取消移除 Pixel 9 · 配对记录 DF14-48C0": 取消
+    - button "移除 Pixel 9 · 配对记录 DF14-48C0": 移除
+
+before 1280-zh-CN confirm
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "取消"
+    - button "确认撤销"
+
+after 1280-zh-CN confirm
+- list "已配对移动设备":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 2497-62A9": 撤销
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 已配对 · 离线
+    - button "取消撤销 Pixel 9 · 配对记录 DF14-48C0": 取消
+    - button "确认撤销 Pixel 9 · 配对记录 DF14-48C0": 确认撤销
+
+before 1280-zh-CN long
+- list "已配对的手机":
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: 上次在线：刚刚
+    - button "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 的操作"
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: 上次在线：刚刚
+    - button "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 的操作"
+
+after 1280-zh-CN long
+- list "已配对的手机":
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 配对记录 DF14-48C0
+    - paragraph: 上次在线时间未知
+    - button "移除 Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 DF14-48C0"
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 配对记录 2497-62A9
+    - paragraph: 上次在线时间未知
+    - button "移除 Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 2497-62A9"
+
+before 375-en phones
+- list "Paired phones":
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Last seen 3 days ago
+    - button "Actions for Pixel 9"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Last seen 3 days ago
+    - button "Actions for Pixel 9"
+
+after 375-en phones
+- list "Paired phones":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Last seen 3 days ago
+    - button "Remove Pixel 9 · Pairing 2497-62A9"
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Last seen 3 days ago
+    - button "Remove Pixel 9 · Pairing DF14-48C0"
+
+before 375-en companion
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+
+after 375-en companion
+- list "Paired mobile devices":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing 2497-62A9": Revoke
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing DF14-48C0": Revoke
+
+before 375-en dialog
+- dialog "Remove Pixel 9?":
+  - banner:
+    - heading "Remove Pixel 9?" [level=2]
+    - button "Close"
+    - paragraph: It disconnects at once and must be paired again.
+  - contentinfo:
+    - button "Cancel"
+    - button "Remove"
+
+after 375-en dialog
+- dialog "Remove Pixel 9 · Pairing DF14-48C0?":
+  - banner:
+    - heading "Remove Pixel 9 · Pairing DF14-48C0?" [level=2]
+    - button "Close"
+    - paragraph: It disconnects at once and must be paired again.
+  - contentinfo:
+    - button "Cancel removal of Pixel 9 · Pairing DF14-48C0": Cancel
+    - button "Remove Pixel 9 · Pairing DF14-48C0": Remove
+
+before 375-en confirm
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Cancel"
+    - button "Confirm revoke"
+
+after 375-en confirm
+- list "Paired mobile devices":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing 2497-62A9": Revoke
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Paired · offline
+    - button "Cancel revocation of Pixel 9 · Pairing DF14-48C0": Cancel
+    - button "Confirm revoke for Pixel 9 · Pairing DF14-48C0": Confirm revoke
+
+before 375-en long
+- list "Paired phones":
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: Last seen just now
+    - button "Actions for Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName"
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: Last seen just now
+    - button "Actions for Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName"
+
+after 375-en long
+- list "Paired phones":
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing DF14-48C0":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName Pairing DF14-48C0
+    - paragraph: Last seen unavailable
+    - button "Remove Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing DF14-48C0"
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing 2497-62A9":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName Pairing 2497-62A9
+    - paragraph: Last seen unavailable
+    - button "Remove Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing 2497-62A9"
+
+before 1280-en phones
+- list "Paired phones":
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Last seen 3 days ago
+    - button "Actions for Pixel 9"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Last seen 3 days ago
+    - button "Actions for Pixel 9"
+
+after 1280-en phones
+- list "Paired phones":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Last seen 3 days ago
+    - button "Remove Pixel 9 · Pairing 2497-62A9"
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Last seen 3 days ago
+    - button "Remove Pixel 9 · Pairing DF14-48C0"
+
+before 1280-en companion
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+
+after 1280-en companion
+- list "Paired mobile devices":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing 2497-62A9": Revoke
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing DF14-48C0": Revoke
+
+before 1280-en dialog
+- dialog "Remove Pixel 9?":
+  - banner:
+    - heading "Remove Pixel 9?" [level=2]
+    - button "Close"
+    - paragraph: It disconnects at once and must be paired again.
+  - contentinfo:
+    - button "Cancel"
+    - button "Remove"
+
+after 1280-en dialog
+- dialog "Remove Pixel 9 · Pairing DF14-48C0?":
+  - banner:
+    - heading "Remove Pixel 9 · Pairing DF14-48C0?" [level=2]
+    - button "Close"
+    - paragraph: It disconnects at once and must be paired again.
+  - contentinfo:
+    - button "Cancel removal of Pixel 9 · Pairing DF14-48C0": Cancel
+    - button "Remove Pixel 9 · Pairing DF14-48C0": Remove
+
+before 1280-en confirm
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Revoke"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: Paired · offline
+    - button "Cancel"
+    - button "Confirm revoke"
+
+after 1280-en confirm
+- list "Paired mobile devices":
+  - listitem "Pixel 9 · Pairing 2497-62A9":
+    - paragraph: Pixel 9 Pairing 2497-62A9
+    - paragraph: Paired · offline
+    - button "Revoke Pixel 9 · Pairing 2497-62A9": Revoke
+  - listitem "Pixel 9 · Pairing DF14-48C0":
+    - paragraph: Pixel 9 Pairing DF14-48C0
+    - paragraph: Paired · offline
+    - button "Cancel revocation of Pixel 9 · Pairing DF14-48C0": Cancel
+    - button "Confirm revoke for Pixel 9 · Pairing DF14-48C0": Confirm revoke
+
+before 1280-en long
+- list "Paired phones":
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: Last seen just now
+    - button "Actions for Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName"
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: Last seen just now
+    - button "Actions for Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName"
+
+after 1280-en long
+- list "Paired phones":
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing DF14-48C0":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName Pairing DF14-48C0
+    - paragraph: Last seen unavailable
+    - button "Remove Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing DF14-48C0"
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing 2497-62A9":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName Pairing 2497-62A9
+    - paragraph: Last seen unavailable
+    - button "Remove Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · Pairing 2497-62A9"
+
+before 375-zh-CN phones
+- list "已配对的手机":
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 上次在线：3天前
+    - button "Pixel 9 的操作"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 上次在线：3天前
+    - button "Pixel 9 的操作"
+
+after 375-zh-CN phones
+- list "已配对的手机":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 上次在线：3天前
+    - button "移除 Pixel 9 · 配对记录 2497-62A9"
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 上次在线：3天前
+    - button "移除 Pixel 9 · 配对记录 DF14-48C0"
+
+before 375-zh-CN companion
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+
+after 375-zh-CN companion
+- list "已配对移动设备":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 2497-62A9": 撤销
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 DF14-48C0": 撤销
+
+before 375-zh-CN dialog
+- dialog "移除 Pixel 9？":
+  - banner:
+    - heading "移除 Pixel 9？" [level=2]
+    - button "关闭"
+    - paragraph: 它会立即断开连接，之后需要重新配对。
+  - contentinfo:
+    - button "取消"
+    - button "移除"
+
+after 375-zh-CN dialog
+- dialog "移除 Pixel 9 · 配对记录 DF14-48C0？":
+  - banner:
+    - heading "移除 Pixel 9 · 配对记录 DF14-48C0？" [level=2]
+    - button "关闭"
+    - paragraph: 它会立即断开连接，之后需要重新配对。
+  - contentinfo:
+    - button "取消移除 Pixel 9 · 配对记录 DF14-48C0": 取消
+    - button "移除 Pixel 9 · 配对记录 DF14-48C0": 移除
+
+before 375-zh-CN confirm
+- list:
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "撤销"
+  - listitem:
+    - paragraph: Pixel 9
+    - paragraph: 已配对 · 离线
+    - button "取消"
+    - button "确认撤销"
+
+after 375-zh-CN confirm
+- list "已配对移动设备":
+  - listitem "Pixel 9 · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 配对记录 2497-62A9
+    - paragraph: 已配对 · 离线
+    - button "撤销 Pixel 9 · 配对记录 2497-62A9": 撤销
+  - listitem "Pixel 9 · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 配对记录 DF14-48C0
+    - paragraph: 已配对 · 离线
+    - button "取消撤销 Pixel 9 · 配对记录 DF14-48C0": 取消
+    - button "确认撤销 Pixel 9 · 配对记录 DF14-48C0": 确认撤销
+
+before 375-zh-CN long
+- list "已配对的手机":
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: 上次在线：刚刚
+    - button "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 的操作"
+  - listitem:
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName
+    - paragraph: 上次在线：刚刚
+    - button "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 的操作"
+
+after 375-zh-CN long
+- list "已配对的手机":
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 DF14-48C0":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 配对记录 DF14-48C0
+    - paragraph: 上次在线时间未知
+    - button "移除 Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 DF14-48C0"
+  - listitem "Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 2497-62A9":
+    - paragraph: Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName 配对记录 2497-62A9
+    - paragraph: 上次在线时间未知
+    - button "移除 Pixel 9 — LongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceNameLongDeviceName · 配对记录 2497-62A9"
+
