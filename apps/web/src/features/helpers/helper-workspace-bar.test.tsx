@@ -251,10 +251,14 @@ describe("HelperWorkspaceBar and HelperArchivedDialog", () => {
     expect(screen.queryByText("Spring Cleaning")).toBeNull();
     expect(screen.getByText("Tax Prep")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Restore helper" }));
-    expect(onRequestRestore).toHaveBeenCalledOnce();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore helper Tax Prep" }),
+    );
+    expect(onRequestRestore).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ actorId: "actor-b", roomId: "room-b" }),
+    );
 
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: "View Tax Prep" }));
     expect(onClose).toHaveBeenCalledOnce();
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/t-1/rooms/room-b/chat",
