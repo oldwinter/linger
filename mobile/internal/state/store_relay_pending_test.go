@@ -1166,3 +1166,46 @@ func TestRelayLateRefreshCannotRecordReplacement(t *testing.T) {
 		t.Fatal("retired connection recorded on the replacement profile")
 	}
 }
+
+func TestRelayRePairFencesActivationBeforeReconnect(t *testing.T) {
+	s, client, h := openEditableRelay(t)
+	gen := s.connGen
+	// Stop between saving a fresh pairing and starting connectHost. Both
+	// references held by the old connection still agree with each other.
+	replacement := h
+	replacement.AddedAt = h.AddedAt.Add(time.Second)
+	replacement.PhoneID = "replacement"
+	if err := s.cfg.SavePairing(replacement, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if s.recordRefreshedConnection(t.Context(), gen, h, client) {
+		t.Error("old refresh stamped a newly paired profile")
+	}
+	s.mu.Lock()
+	s.phase = PhaseConnecting
+	s.mu.Unlock()
+	// A late approval may have re-read the new profile by host ID.
+	s.activateApprovedRelayHost(t.Context(), gen, replacement, client)
+	s.mu.RLock()
+	phase, stream := s.phase, s.stream
+	s.mu.RUnlock()
+	active, ok := s.cfg.ActiveHost()
+	if !ok || active.PhoneID != replacement.PhoneID || !active.LastConnectedAt.IsZero() ||
+		phase != PhaseConnecting || stream != nil {
+		t.Fatal("old approval activated a newly paired host")
+	}
+}
+
+func TestRelayRevokedBeforeRealtimeInstall(t *testing.T) {
+	s, client, _ := openEditableRelay(t)
+	gen := s.connGen
+	s.mu.Lock()
+	s.phase = PhaseExpired
+	s.mu.Unlock()
+	s.startRealtime(client, gen)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.stream != nil || s.streamCancel != nil {
+		t.Fatal("installed a stream after pairing revocation")
+	}
+}

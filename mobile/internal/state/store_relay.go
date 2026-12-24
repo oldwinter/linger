@@ -467,7 +467,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		return
 	}
@@ -537,7 +537,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 
 func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) error {
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -560,10 +560,9 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		s.notify()
 		return err
 	}
-	s.startRealtime(client, myGen)
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -582,6 +581,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.transientError = ""
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.mu.Unlock()
+	s.startRealtime(client, myGen)
 	go s.drainOutboxes(sessCtx)
 	if profile.PushEnabled {
 		go func() {

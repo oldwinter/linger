@@ -334,7 +334,14 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 		}
 		return s.cfg.SaveSecret(profile.ID, secret)
 	})
-	s.mu.Unlock()
+	// Retire the old session before publishing a new pairing for its ID.
+	// SavePairing can replace the profile even if the credential write fails.
+	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
+		s.disconnectLocked() // consumes s.mu
+	} else {
+		s.mu.Unlock()
+	}
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err

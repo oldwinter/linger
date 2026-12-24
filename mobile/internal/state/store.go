@@ -1433,7 +1433,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if asyncAfterPair {
 		profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 		s.mu.Lock()
-		if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
+		if !s.currentConnectionLocked(myGen, profile, client) {
 			s.mu.Unlock()
 			connCancel()
 			return context.Canceled
@@ -1567,7 +1567,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 	s.mu.Lock()
-	if s.connGen != myGen || s.client != client || s.phase == PhaseExpired {
+	if !s.currentConnectionLocked(myGen, profile, client) {
 		s.mu.Unlock()
 		connCancel()
 		return context.Canceled
@@ -1603,13 +1603,23 @@ func (s *AppStore) Disconnect() {
 	s.disconnectLocked()
 }
 
+// A new pairing may already be saved under the same host ID while an
+// activation still holds the old profile, or has just re-read the new one.
+func (s *AppStore) currentConnectionLocked(gen uint64, profile config.HostProfile, client *api.Client) bool {
+	if s.connGen != gen || s.client != client || s.phase == PhaseExpired {
+		return false
+	}
+	active, ok := s.cfg.ActiveHost()
+	return ok && active.ID == profile.ID && active.AddedAt.Equal(profile.AddedAt) &&
+		s.profileAddedAt.Equal(active.AddedAt)
+}
+
 // recordRefreshedConnection serializes both asynchronous activation paths with
 // profile edits. A late refresh must not record success for a replacement key.
 func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, profile config.HostProfile, client *api.Client) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx.Err() != nil || s.connGen != gen || s.client != client || s.phase == PhaseExpired ||
-		s.identityHostID != profile.ID || !s.profileAddedAt.Equal(profile.AddedAt) {
+	if ctx.Err() != nil || s.identityHostID != profile.ID || !s.currentConnectionLocked(gen, profile, client) {
 		return false
 	}
 	_ = s.cfg.RecordHostConnection(profile.ID, int(client.LastRTT().Milliseconds()))
@@ -1904,7 +1914,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	}, realtime.StreamOptions{})
 
 	s.mu.Lock()
-	if s.connGen != gen {
+	if s.connGen != gen || s.client != client || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		cancel()
 		return
