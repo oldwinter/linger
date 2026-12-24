@@ -1,0 +1,225 @@
+{
+  "repository": "oldwinter/linger",
+  "pullRequest": 2134,
+  "startedUtc": "2026-12-24T19:22:54.909Z",
+  "browser": "Offline Playwright Chromium 149.0.7827.55",
+  "scene": "Room sidebar, three file switches, first Markdown preview open, in-memory synthetic uploads, simulated darwin Desktop platform",
+  "viewportCSS": [
+    1080,
+    460
+  ],
+  "deviceScaleFactor": 1.5,
+  "productCssSha256": "455e4fa2d7c132921f6347662aaa08bf03bf7a61f8d85fc6de12b7d2367bb44b",
+  "inputs": {
+    "before": {
+      "commit": "93a58dc5ee31514879e1047bc8034155f5b759c9",
+      "bundleSha256": "8c696b8cb523403d0233ece68d5c1352282a401310adb6923b6845cdb3e932a1",
+      "trackedGitBlobs": {
+        "panel-tab-strip.tsx": "cd53687d34683e09b40bb336e98f83a1dd3284a9",
+        "task-sidebar.tsx": "fed6aeb674cb8a9d43cf5abe487641985985c08e",
+        "voice-ui-bridge.ts": "d16647f662a6d92995446a306dff05e0a91faf4e"
+      }
+    },
+    "after": {
+      "commit": "6b412672c4c7c9cd972164332aab8cade09f3962",
+      "bundleSha256": "b7659e34b7a707bde43734a844515dca8aad73688fc24f600ce9db8b690f6398",
+      "trackedGitBlobs": {
+        "panel-tab-strip.tsx": "39234347d63b66d7583c6481319d9bd795bb72de",
+        "task-sidebar.tsx": "58a3c51a746d1182df9d1aa7e04013bca7be9820",
+        "voice-ui-bridge.ts": "862ccb972b73df5d2ee05ab4bbe8ed407529e34d"
+      }
+    }
+  },
+  "images": [
+    {
+      "file": "full-light-before.png",
+      "capturedUtc": "2026-12-24T19:22:56.630Z",
+      "source": "before",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 58000,
+      "sha256": "c11ae2320bb3e5c10b5d4f7aa303c4dee7708a459b01925ff13f709f475fb465",
+      "observed": {
+        "role": "tablist",
+        "controls": 3,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "full-light-after.png",
+      "capturedUtc": "2026-12-24T19:22:58.330Z",
+      "source": "after",
+      "layout": "full",
+      "theme": "light",
+      "width": 855,
+      "height": 690,
+      "bytes": 58000,
+      "sha256": "c11ae2320bb3e5c10b5d4f7aa303c4dee7708a459b01925ff13f709f475fb465",
+      "observed": {
+        "role": "group",
+        "controls": 3,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "full-dark-before.png",
+      "capturedUtc": "2026-12-24T19:22:59.730Z",
+      "source": "before",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 61242,
+      "sha256": "8c111092dd69e5b2a050adcc2cf920b02197066db8a95a98e3b69b7736873867",
+      "observed": {
+        "role": "tablist",
+        "controls": 3,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "full-dark-after.png",
+      "capturedUtc": "2026-12-24T19:23:01.111Z",
+      "source": "after",
+      "layout": "full",
+      "theme": "dark",
+      "width": 855,
+      "height": 690,
+      "bytes": 61242,
+      "sha256": "8c111092dd69e5b2a050adcc2cf920b02197066db8a95a98e3b69b7736873867",
+      "observed": {
+        "role": "group",
+        "controls": 3,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "icon-light-before.png",
+      "capturedUtc": "2026-12-24T19:23:02.068Z",
+      "source": "before",
+      "layout": "icon",
+      "theme": "light",
+      "width": 408,
+      "height": 690,
+      "bytes": 41129,
+      "sha256": "c201c5059e335e5a718cde8fb23bf57edd21af4c1cdd97aa740bec5b49d77c8a",
+      "observed": {
+        "role": "tablist",
+        "controls": 3,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "icon-light-after.png",
+      "capturedUtc": "2026-12-24T19:23:03.425Z",
+      "source": "after",
+      "layout": "icon",
+      "theme": "light",
+      "width": 408,
+      "height": 690,
+      "bytes": 41129,
+      "sha256": "c201c5059e335e5a718cde8fb23bf57edd21af4c1cdd97aa740bec5b49d77c8a",
+      "observed": {
+        "role": "group",
+        "controls": 3,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "icon-dark-before.png",
+      "capturedUtc": "2026-12-24T19:23:04.339Z",
+      "source": "before",
+      "layout": "icon",
+      "theme": "dark",
+      "width": 408,
+      "height": 690,
+      "bytes": 43973,
+      "sha256": "ecbf0ea75d38611a043ecf981bbdf231767c2a3d266a67507f6c649e7461497a",
+      "observed": {
+        "role": "tablist",
+        "controls": 3,
+        "ariaSelected": "true",
+        "ariaCurrent": null,
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    },
+    {
+      "file": "icon-dark-after.png",
+      "capturedUtc": "2026-12-24T19:23:05.712Z",
+      "source": "after",
+      "layout": "icon",
+      "theme": "dark",
+      "width": 408,
+      "height": 690,
+      "bytes": 43973,
+      "sha256": "ecbf0ea75d38611a043ecf981bbdf231767c2a3d266a67507f6c649e7461497a",
+      "observed": {
+        "role": "group",
+        "controls": 3,
+        "ariaSelected": null,
+        "ariaCurrent": "page",
+        "uniqueActive": true,
+        "visibleNamedRegionLinkedToFirstDocument": true,
+        "visibleFirstHeadingVerified": true
+      }
+    }
+  ],
+  "finishedUtc": "2026-12-24T19:23:05.737Z",
+  "video": {
+    "source": "after",
+    "startedUtc": "2026-12-24T19:23:17Z",
+    "finishedUtc": "2026-12-24T19:23:29Z",
+    "scene": "Light, full width. From Files open A, return to Files, open B, switch to A, switch to B. Pointer overlay. Each switch checked against the selected control, linked visible region and expected content.",
+    "deviceScaleFactor": 1,
+    "artifacts": [
+      {
+        "file": "switch.mp4",
+        "bytes": 158215,
+        "sha256": "99e7c6bcc74140706757aa2fd3d59fb6714bcdf23f65be919f7320d1d01cf526",
+        "codec_name": "h264",
+        "width": 570,
+        "height": 460,
+        "duration": "9.760000",
+        "nb_frames": "244"
+      },
+      {
+        "file": "switch.gif",
+        "bytes": 488696,
+        "sha256": "32373884951d45c2bb22e6542cebf3068c62870ce6b72966e4e35d2fef73c36d",
+        "codec_name": "gif",
+        "width": 514,
+        "height": 415,
+        "duration": "9.780000",
+        "nb_frames": "88"
+      }
+    ]
+  }
+}
