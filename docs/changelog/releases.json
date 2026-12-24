@@ -3,17 +3,17 @@
   "releases": [
     {
       "version": "0.14.0",
-      "publishedAt": "2026-12-24",
+      "publishedAt": "2026-12-25",
       "zh": {
         "headline": "手机先看待办，长对话随时回看，本地模型轻松换盘",
-        "summary": "打开手机就能看到哪些请求在等你确认。在电脑上，想回看前面的问题或换个模型接着聊，都可以留在当前对话里。",
+        "summary": "打开手机就能看到哪些请求在等你确认。在电脑上可以回看问题、切换模型，也能查看支持的本地模型回复等了多久才显示第一个字。",
         "highlights": [
           {
             "icon": "shield",
             "module": "settings",
             "actionPath": "settings/phones",
             "title": "在手机上找到需要你确认的事",
-            "summary": "从待处理请求找到对应的助手和会话。切换电脑或账号后，手机会先核对工作区，再取出缓存或发送待发消息。附件和截图也按工作区分开。"
+            "summary": "从待处理请求回到助手和会话。换电脑或账号后，手机先核对工作区，再读取缓存或发送排队消息。附件和截图也按工作区分开。Android 断网或换连接时，旧连接停止发送下一条消息，未发消息保留排队位置和剩余重试次数。"
           },
           {
             "icon": "message",
@@ -31,29 +31,31 @@
           }
         ],
         "fixes": [
-          "对话：常用模型可在本机置顶和排序。遇到部分模型错误时，可以只换模型，也可以换模型并重发原问题。排队的追问会先暂停，撤回后旧标签页也不会再发。",
-          "对话：读长回复时可以停在问题开头，也可以跟着新内容往下看。支持的私聊能调整思考强度。拖动输入框可调整高度，双击边缘恢复自动高度。公式离线也能排版。",
-          "对话：Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
-          "手机端：Android 断网或切换连接时，旧连接会停止发送下一条消息。还没发出的消息保留在队列里，不消耗重试次数。",
-          "本地模型：模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
-          "隐私：本地模型日志会遮住常见的邮箱地址和个人文件夹路径。操作回执会区分收到的数据和对外发送的数据。",
-          "自动化：即使没有通知，也能在实时中心查到完成记录。等待额度恢复时，列表会标出正在等待的任务。",
-          "工作区：全屏终端不再被侧边栏裁切。世界电台按电台所在地的夏令时显示时间。"
+          "常用模型可在本机置顶和排序。遇到部分模型错误时，可换模型并选择是否重发。排队的追问会先暂停，撤回后旧标签页也不会再发。",
+          "回答问题后，提问卡会折叠成回执，点开就能回看。邮件草稿保存前，发送按钮不可用。",
+          "在电脑上批量删除资料库文件前，可以逐项核对文件名。选择或权限变了，需要重新确认。删除共享文件会影响原件。",
+          "在设置里查看本地模型的平均生成速度。支持的回复还可单独查看首字响应时间。本地模型日志会遮住常见的邮箱地址和个人文件夹路径。",
+          "本地模型意外退出时，默认 10 分钟内最多尝试重新加载 3 次。手动卸载、内存不足或缺少文件时不会重试。中断的回复需要重新提问。",
+          "Codex 更新后，LingerX 会重新查找它的启动位置。原会话使用的服务暂时不可用时，会保留会话，方便稍后重试。",
+          "macOS 桌面端的「数据与迁移」和「手机」设置改用按钮切换视图，减少辅助工具误改页签状态的风险。",
+          "macOS 上的 Codex 只读巡检使用独立的临时存储，降低巡检在启动时退出的风险。"
         ],
         "knownIssues": [
-          "以下两种情况曾在 macOS 版 v0.13.0 上出现，仍在核实。使用辅助功能切换「数据与迁移」页签时，应用可能退出。后台巡检改用 Codex 时，任务可能在启动时停止。"
+          "在 macOS 上，辅助工具强制设置「数据与迁移」页签的值曾导致应用退出。仍需在正式安装包中复验。",
+          "macOS 后台巡检切换到 Codex 后曾在启动时退出。仍需用正式安装包和真实账号复验。",
+          "升级后能否继续原会话仍在验证中。"
         ]
       },
       "en": {
         "headline": "Review requests on your phone, revisit questions and move local models",
-        "summary": "See what needs your approval when you open the Mobile App. On your computer, jump back to an earlier question or switch models without leaving the conversation.",
+        "summary": "See which requests need your approval on your phone. On your computer, revisit questions, switch models or check how long a supported local reply took to start.",
         "highlights": [
           {
             "icon": "shield",
             "module": "settings",
             "actionPath": "settings/phones",
             "title": "Find requests that need your attention",
-            "summary": "Follow a pending request to its bot and conversation. After you switch computers or accounts, the Mobile App checks the workspace before using cached data or sending queued messages. Attachments and screenshots stay with their workspace."
+            "summary": "Follow a request to its bot and conversation. After you switch computers or accounts, the Mobile App checks the workspace before reading the cache or sending queued messages. Attachments and screenshots stay with their workspace. On Android, the old connection stops sending when you switch networks or go offline. Unsent messages keep their place and remaining retries."
           },
           {
             "icon": "message",
@@ -71,17 +73,19 @@
           }
         ],
         "fixes": [
-          "Chat: Pin and reorder favorite models on this device. For some model errors, you can switch models with or without resending your question. Queued follow-ups pause, and an older tab will no longer send a withdrawn message.",
-          "Chat: Stay at your question or follow a long reply as it arrives. Adjust thinking effort in supported direct chats, resize the message box by dragging or double-click its edge to reset it. Equations render offline.",
-          "Chat: LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
-          "Mobile App: On Android, going offline or switching connections stops the old connection before it sends another message. Unsent messages keep their place and remaining retries.",
-          "Local models: After a crash, LingerX can try to reload a model up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
-          "Privacy: Local model logs mask common email addresses and home folder paths. Action receipts distinguish incoming from outgoing data.",
-          "Automations: Live Center shows completed runs even when they sent no notification. The list identifies tasks waiting for a quota reset.",
-          "Workspace: The sidebar no longer clips the full-screen terminal. World Radio accounts for daylight saving time at the station."
+          "Pin and reorder models on this device. After some model errors, switch models with or without resending your question. Queued follow-ups pause, and older tabs no longer send withdrawn messages.",
+          "Answered questions collapse into receipts you can reopen. Send stays disabled until your email draft is saved.",
+          "On your computer, review file names before deleting multiple Library files. Confirm again if your selection or permissions change. Deleting a shared file affects the original.",
+          "See average generation speed for local models in Settings and time to first token on supported replies. Local model logs mask common email addresses and home folder paths.",
+          "If a local model crashes, LingerX can try to reload it up to three times in ten minutes by default. It skips retries after a manual unload, when memory runs out or when files are missing. Ask again to restart an interrupted reply.",
+          "LingerX looks for Codex again after an update. If the original service is unavailable, LingerX keeps the session so you can retry later.",
+          "In the macOS desktop app, Data & Migration and Phones use buttons to switch views, reducing the risk of accessibility tools changing tab values by mistake.",
+          "On macOS, read-only Codex checks use isolated temporary storage to reduce the risk of exiting at startup."
         ],
         "knownIssues": [
-          "Two reports from v0.13.0 on macOS are still under investigation. Switching Data & Migration tabs with accessibility tools may close the app. A background check that falls back to Codex may stop during startup."
+          "On macOS, forcing a tab value through accessibility tools in Data & Migration once closed the app. We still need to retest this in a packaged build.",
+          "Background checks on macOS have stopped at startup after falling back to Codex. Verification with a packaged build and a live account is still pending.",
+          "We are still verifying whether existing conversations resume after an upgrade."
         ]
       }
     },

@@ -7,6 +7,7 @@ import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features"
 import { SETTINGS_TOOL_IDS } from "@/features/settings/tools-lingerx/tools-registry";
 
 import { buildSpineTicks } from "./evolution-genesis-strip";
+import { EVOLUTION_ATLAS_EDITION } from "./evolution-atlas-storage";
 import {
   EVOLUTION_ATLAS_SCHEMA_VERSION,
   EVOLUTION_EPOCHS,
@@ -120,9 +121,12 @@ describe("evolution-atlas manifest invariants", () => {
   it("keeps schema version, v0.14.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
     expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.14.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-24");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-25");
+    expect(EVOLUTION_ATLAS_EDITION).toBe(
+      `${GENESIS_TELEMETRY.latestReleaseTag.slice(1)}.${GENESIS_TELEMETRY.latestReleaseDate.replaceAll("-", "")}`,
+    );
     expect(GENESIS_TELEMETRY.formalReleases).toBe(34);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(42);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(43);
     expect(resolveCurrentVersionTag(undefined)).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.14.0")).toBe("v0.14.0");
@@ -227,6 +231,7 @@ describe("evolution-atlas manifest invariants", () => {
     expect(current.map((node) => node.id)).toEqual([
       "model-storage-v014",
       "model-recovery-v014",
+      "local-model-metrics-v014",
       "chat-controls-v014",
       "offline-math-v014",
       "codex-follow-up-v014",
@@ -238,6 +243,12 @@ describe("evolution-atlas manifest invariants", () => {
       "mobile-workspace-v014",
       "mobile-outbox-v014",
     ]);
+    expect(NODE_BY_ID["local-model-metrics-v014"]).toMatchObject({
+      platforms: ["web", "desktop"],
+      prs: [2050],
+      commits: ["4c78c0ff"],
+      action: { kind: "route", pathSuffix: "/settings/models" },
+    });
     expect(NODE_BY_ID["model-storage-v014"]?.platforms).toEqual(["desktop"]);
     expect(NODE_BY_ID["mobile-outbox-v014"]?.platforms).toEqual(["android"]);
     expect(NODE_BY_ID["mobile-requests-v014"]).toMatchObject({
@@ -254,7 +265,7 @@ describe("evolution-atlas manifest invariants", () => {
       expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
     const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
-    expect(recent).toHaveLength(17);
+    expect(recent).toHaveLength(18);
     expect(recent).toEqual(
       EVOLUTION_NODES.filter((node) => /^v0\.(?:13|14)\./u.test(node.version)),
     );
