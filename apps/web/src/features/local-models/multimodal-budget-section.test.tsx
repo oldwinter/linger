@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import actionZh from "@/i18n/locales/lingerx/multimodal-actions.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { containsSimpleModeJargon } from "./locmodel-ux-lingerx/simple-mode-copy";
@@ -10,6 +11,7 @@ import { containsSimpleModeJargon } from "./locmodel-ux-lingerx/simple-mode-copy
 import type {
   LocalModelsView,
   LocalMultimodalActionRequest,
+  LocalMultimodalModelView,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import {
@@ -79,9 +81,282 @@ function mac24GbView(loadedModel?: {
   };
 }
 
+function downloadCatalog(): LocalMultimodalStatusView {
+  const model = (
+    engine: LocalMultimodalModelView["engine"],
+    modality: LocalMultimodalModelView["modality"],
+    id: string,
+    name: string,
+    size: number,
+  ): LocalMultimodalModelView => ({
+    can_download: true,
+    can_remove: false,
+    disk_bytes: 0,
+    engine,
+    estimated_disk_bytes: size,
+    estimated_peak_bytes: gb(10),
+    id,
+    installed: false,
+    license: "Apache-2.0",
+    modality,
+    name,
+    origin: "none",
+    quantization: "4-bit MLX",
+    repo_id: id,
+    requires_exclusive_lease: modality === "video",
+    resident: modality === "retrieval",
+    role: modality,
+    state: "absent",
+    supports_edit: false,
+  });
+  return {
+    available: true,
+    computer_id: "computer-m6-24gb",
+    management_available: true,
+    online: true,
+    engines: (["omlx", "mflux", "mlx-video"] as const).map((id) => ({
+      can_install: false,
+      can_uninstall: id !== "omlx",
+      id,
+      installed: true,
+      modality:
+        id === "omlx" ? "retrieval" : id === "mflux" ? "image" : "video",
+      name: id === "omlx" ? "oMLX" : id,
+      origin: id === "omlx" ? "external" : "managed",
+      running: false,
+      state: "installed",
+      supports_service_control: false,
+    })),
+    models: [
+      model(
+        "omlx",
+        "retrieval",
+        "qwen3-embedding-0.6b",
+        "Qwen3-Embedding-0.6B",
+        680_000_000,
+      ),
+      model(
+        "omlx",
+        "retrieval",
+        "qwen3-reranker-0.6b",
+        "Qwen3-Reranker-0.6B",
+        420_000_000,
+      ),
+      model(
+        "mflux",
+        "image",
+        "flux2-klein-4b",
+        "FLUX.2 Klein 4B",
+        4_617_089_843,
+      ),
+      model("mflux", "image", "z-image-turbo", "Z-Image-Turbo", 5_905_580_032),
+      model(
+        "mlx-video",
+        "video",
+        "wan2.1-t2v-1.3b",
+        "Wan2.1-T2V-1.3B",
+        5_153_960_755,
+      ),
+    ],
+  };
+}
+
 describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
   afterEach(() => {
     resetLanguageForTest();
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "names every action and describes only at-risk downloads in %s",
+    async (language) => {
+      await setLanguage(language);
+      const copy =
+        language === "en"
+          ? {
+              multimodalActionDownloadModel: "Download",
+              multimodalActionUninstallEngine: "Uninstall engine",
+              multimodalActionRetry: "Retry",
+            }
+          : zhCN.localModels;
+      const view = mac24GbView();
+      view.computer.host!.disk_free_bytes = gb(2);
+      const liveStatus = downloadCatalog();
+      const onManageAction = vi.fn();
+      const props = { view, liveStatus, onManageAction };
+      const { rerender } = render(<MultimodalBudgetSection {...props} />);
+      expect(screen.getAllByRole("button")).toHaveLength(7);
+      for (const engine of ["mflux", "mlx-video"]) {
+        const button = screen.getByRole("button", {
+          name: `${copy.multimodalActionUninstallEngine} ${engine}`,
+        });
+        expect(button).toHaveAttribute("data-voice-risk", "confirm");
+        expect(button).not.toHaveAccessibleDescription();
+        fireEvent.click(button);
+        expect(onManageAction).toHaveBeenLastCalledWith({
+          action: "uninstall",
+          target_type: "engine",
+          target_id: engine,
+        });
+      }
+      for (const model of liveStatus.models!) {
+        const button = screen.getByRole("button", {
+          name: `${copy.multimodalActionDownloadModel} ${model.name}`,
+        });
+        expect(button).toBeEnabled();
+        if (model.modality === "retrieval") {
+          expect(button).not.toHaveAccessibleDescription();
+        } else {
+          const size = {
+            "flux2-klein-4b": "4.3 GB",
+            "z-image-turbo": "5.5 GB",
+            "wan2.1-t2v-1.3b": "4.8 GB",
+          }[model.id]!;
+          const hint =
+            language === "en"
+              ? `The full model needs about ${size}. Only 2 GB free.`
+              : actionZh.multimodalActions.checkSpace
+                  .replace("{size}", size)
+                  .replace("{free}", "2 GB");
+          expect(screen.getByText(hint)).toBeVisible();
+          expect(button).toHaveAccessibleDescription(hint);
+        }
+        fireEvent.click(button);
+        expect(onManageAction).toHaveBeenLastCalledWith({
+          action: "download",
+          target_type: "model",
+          target_id: model.id,
+        });
+      }
+      const first = liveStatus.models![0]!;
+      const focused = screen.getByRole("button", {
+        name: `${copy.multimodalActionDownloadModel} ${first.name}`,
+      });
+      focused.focus();
+      const models = [...liveStatus.models!].reverse();
+      models[models.indexOf(first)] = { ...first, state: "failed" };
+      rerender(
+        <MultimodalBudgetSection
+          {...props}
+          liveStatus={{ ...liveStatus, models }}
+        />,
+      );
+      expect(focused).toHaveFocus();
+      expect(focused).toHaveAccessibleName(
+        `${copy.multimodalActionRetry} ${first.name}`,
+      );
+      fireEvent.click(focused);
+      expect(onManageAction).toHaveBeenLastCalledWith({
+        action: "download",
+        target_type: "model",
+        target_id: first.id,
+      });
+    },
+  );
+
+  it("compares unrounded byte counts and updates a focused row when space is freed", () => {
+    const liveStatus = downloadCatalog();
+    const onManageAction = vi.fn();
+    const section = (free: number) => {
+      const view = mac24GbView();
+      view.computer.host!.disk_free_bytes = free;
+      return (
+        <MultimodalBudgetSection
+          view={view}
+          liveStatus={liveStatus}
+          onManageAction={onManageAction}
+        />
+      );
+    };
+    const size = 420_000_000;
+    const { rerender } = render(section(size - 1));
+    const button = screen.getByRole("button", {
+      name: "Download Qwen3-Reranker-0.6B",
+    });
+    button.focus();
+    expect(button).toHaveAccessibleDescription(/full model needs about/);
+    for (const free of [size, size + 1, gb(24)]) {
+      rerender(section(free));
+      expect(button).not.toHaveAccessibleDescription();
+      expect(button).toHaveFocus();
+      expect(button).toBeEnabled();
+    }
+    for (const free of [NaN, -1, Infinity, 0.5]) {
+      rerender(section(free));
+      expect(button).toHaveAccessibleDescription(/Free disk space is unknown/);
+      expect(button).toBeEnabled();
+    }
+    rerender(section(0));
+    expect(button).toHaveAccessibleDescription(/0 GB free/);
+    const view = mac24GbView();
+    rerender(
+      <MultimodalBudgetSection
+        view={view}
+        liveStatus={{ ...liveStatus, computer_id: "another-computer" }}
+        onManageAction={onManageAction}
+      />,
+    );
+    expect(button).toHaveAccessibleDescription(/Free disk space is unknown/);
+    expect(button).toBeEnabled();
+    expect(onManageAction).not.toHaveBeenCalled();
+  });
+
+  it("does not credit stale progress as reusable cache or override download permissions", () => {
+    const liveStatus = downloadCatalog();
+    const view = mac24GbView();
+    view.computer.host!.disk_free_bytes = gb(2);
+    const onManageAction = vi.fn();
+    const model = liveStatus.models![2]!;
+    const section = (
+      fields: Partial<LocalMultimodalModelView>,
+      pendingTargetKey?: string,
+    ) => (
+      <MultimodalBudgetSection
+        view={view}
+        liveStatus={{ ...liveStatus, models: [{ ...model, ...fields }] }}
+        onManageAction={onManageAction}
+        pendingTargetKey={pendingTargetKey}
+      />
+    );
+    const { rerender } = render(
+      section({
+        state: "failed",
+        disk_bytes: gb(3),
+        job: {
+          action: "download",
+          id: "old",
+          phase: "download",
+          status: "failed",
+          total_bytes: gb(4),
+          done_bytes: gb(3),
+        },
+      }),
+    );
+    const retry = screen.getByRole("button", { name: "Retry FLUX.2 Klein 4B" });
+    expect(retry).toHaveAccessibleDescription(/full model.*4\.3 GB.*2 GB/);
+    expect(retry).toBeEnabled();
+    rerender(section({ estimated_disk_bytes: 0 }));
+    expect(
+      screen.getByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+    ).toHaveAccessibleDescription(/Model size is unknown/);
+    rerender(section({}, `model:${model.id}`));
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    rerender(section({ can_download: false }));
+    expect(
+      screen.queryByRole("button", { name: "Download FLUX.2 Klein 4B" }),
+    ).toBeNull();
+    expect(screen.queryByText(/full model needs about/)).toBeNull();
+    rerender(
+      section({
+        state: "installed",
+        installed: true,
+        origin: "external",
+        disk_bytes: gb(4),
+        can_download: false,
+      }),
+    );
+    expect(screen.queryByText(/full model needs about/)).toBeNull();
+    expect(onManageAction).not.toHaveBeenCalled();
   });
 
   it("returns null on discrete-GPU computers without a unified pool or oMLX/MLX runtime", () => {
@@ -456,9 +731,11 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     )!;
     expect(within(omlxBox).getByText("Detected on host")).toBeVisible();
     expect(
-      within(omlxBox).queryByRole("button", { name: "Uninstall engine" }),
+      within(omlxBox).queryByRole("button", { name: /^Uninstall engine/ }),
     ).toBeNull();
-    fireEvent.click(within(omlxBox).getByRole("button", { name: "Start" }));
+    fireEvent.click(
+      within(omlxBox).getByRole("button", { name: "Start oMLX" }),
+    );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "start",
       target_id: "omlx",
@@ -470,7 +747,7 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       '[data-multimodal-engine="mflux"]',
     )!;
     fireEvent.click(
-      within(mfluxBox).getByRole("button", { name: "Install engine" }),
+      within(mfluxBox).getByRole("button", { name: "Install engine mflux" }),
     );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "install",
@@ -482,7 +759,9 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     const fluxRow = container.querySelector<HTMLElement>(
       '[data-multimodal-model="flux2-klein-4b"]',
     )!;
-    fireEvent.click(within(fluxRow).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(
+      within(fluxRow).getByRole("button", { name: "Cancel FLUX.2 Klein 4B" }),
+    );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "cancel",
       target_id: "flux2-klein-4b",
@@ -493,7 +772,11 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     const embedRow = container.querySelector<HTMLElement>(
       '[data-multimodal-model="qwen3-embedding-0.6b"]',
     )!;
-    fireEvent.click(within(embedRow).getByRole("button", { name: "Download" }));
+    fireEvent.click(
+      within(embedRow).getByRole("button", {
+        name: "Download Qwen3-Embedding-0.6B",
+      }),
+    );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "download",
       target_id: "qwen3-embedding-0.6b",
@@ -504,7 +787,9 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     const wanRow = container.querySelector<HTMLElement>(
       '[data-multimodal-model="wan2.1-t2v-1.3b"]',
     )!;
-    fireEvent.click(within(wanRow).getByRole("button", { name: "Uninstall" }));
+    fireEvent.click(
+      within(wanRow).getByRole("button", { name: "Uninstall Wan2.1-T2V-1.3B" }),
+    );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "remove",
       target_id: "wan2.1-t2v-1.3b",
@@ -515,7 +800,9 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       '[data-multimodal-engine="mlx-video"]',
     )!;
     fireEvent.click(
-      within(videoEngineBox).getByRole("button", { name: "Uninstall engine" }),
+      within(videoEngineBox).getByRole("button", {
+        name: "Uninstall engine mlx-video",
+      }),
     );
     expect(onManageAction).toHaveBeenCalledWith({
       action: "uninstall",

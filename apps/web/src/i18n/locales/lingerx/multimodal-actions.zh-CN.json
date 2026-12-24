@@ -1,0 +1,8 @@
+{
+  "multimodalActions": {
+    "checkSpace": "磁盘空间可能不足。完整模型约需 {size}，可用 {free}。",
+    "freeUnknown": "可用磁盘空间未知，请在下载前检查。",
+    "sizeUnknown": "模型大小未知，请在下载前检查磁盘空间。",
+    "target": "{action} {target}"
+  }
+}
