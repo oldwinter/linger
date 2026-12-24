@@ -1,6 +1,7 @@
 import {
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -27,7 +28,7 @@ import { panelCreateItems } from "./panel-create-items";
 import { PanelTabContextMenu } from "./panel-tab-context-menu";
 import { PanelTabGlyph } from "./panel-tab-icon";
 import { resolvePanelCreateIcon } from "./panel-tab-icons";
-import { panelTabText } from "./panel-tab-label";
+import { documentTabHints, panelTabText } from "./panel-tab-label";
 import {
   computeDragTargetIndex,
   computeDragTranslateOffsets,
@@ -44,6 +45,10 @@ export type { PanelCreateChoice };
 export type PanelTabStatus = "running" | "awaitingConfirm" | "failed";
 
 type TabPresentation = "active" | "full" | "icon";
+
+const standardLayouts = ["full", "active"] as const;
+const documentLayouts = ["full", "documents", "short", "active"] as const;
+type TabLayout = (typeof documentLayouts)[number] | "icon";
 
 interface TabTooltipState {
   anchor: HTMLElement;
@@ -88,39 +93,36 @@ function formatTabTitleWithStatus(
 function usePanelTabLayout(
   stripRef: RefObject<HTMLDivElement | null>,
   launcherOpen: boolean,
+  multipleDocuments: boolean,
 ) {
-  const fullRow = useRef<HTMLDivElement>(null);
-  const activeRow = useRef<HTMLDivElement>(null);
-  const [layout, setLayout] = useState<TabPresentation>("active");
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const layouts = multipleDocuments ? documentLayouts : standardLayouts;
+  const [layout, setLayout] = useState<TabLayout>("active");
 
-  // Both intrinsic rows stay independent of the current layout. Font changes,
+  // Intrinsic rows stay independent of the current layout. Font changes,
   // translations, status dots and the active close button all affect the fit.
   useLayoutEffect(() => {
     const strip = stripRef.current;
-    const full = fullRow.current;
-    const active = activeRow.current;
-    if (!strip || !full || !active) return;
+    const rows = rowsRef.current?.children;
+    if (!strip || !rows) return;
     const measure = () => {
       const available = strip.getBoundingClientRect().width;
       if (!available) return;
       setLayout(
-        full.getBoundingClientRect().width <= available
-          ? "full"
-          : active.getBoundingClientRect().width <= available
-            ? "active"
-            : "icon",
+        layouts.find(
+          (_, index) => rows[index]!.getBoundingClientRect().width <= available,
+        ) ?? "icon",
       );
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(strip);
-    observer.observe(full);
-    observer.observe(active);
+    for (const row of rows) observer.observe(row);
     return () => observer.disconnect();
-  }, [launcherOpen, stripRef]);
+  }, [launcherOpen, layouts, stripRef]);
 
-  return { fullRow, activeRow, layout };
+  return { rowsRef, layouts, layout };
 }
 
 export function PanelTabStrip({
@@ -163,17 +165,35 @@ export function PanelTabStrip({
   const pointerDownTabRef = useRef<string | null>(null);
   const { scrollRef, preview, clearDrag, onDragOver, onDrop, onDragStart } =
     usePanelTabDrag({ onReorder, tabs });
-  const { fullRow, activeRow, layout } = usePanelTabLayout(
+  const hints = useMemo(() => documentTabHints(tabs), [tabs]);
+  const multipleInactiveDocuments =
+    tabs.filter((tab) => tab.id !== activeTabId && hints.has(tab.id)).length >=
+    2;
+  const { rowsRef, layouts, layout } = usePanelTabLayout(
     scrollRef,
     launcherOpen,
+    multipleInactiveDocuments,
   );
 
-  const entries = tabs.map((tab) => ({
-    tab,
-    selected: tab.id === activeTabId,
-    status: statusByTabId[tab.id] ?? undefined,
-    ...panelTabText(tab, t),
-  }));
+  const entries = tabs.map((tab) => {
+    const { label, name } = panelTabText(tab, t);
+    const selected = tab.id === activeTabId;
+    const hint = hints.get(tab.id);
+    const text = (mode: TabLayout) => {
+      if (mode === "full") return label;
+      if (mode === "icon") return;
+      if (selected) return name;
+      if (mode === "documents" && hint) return label;
+      if (mode === "short") return hint?.short;
+    };
+    return {
+      tab,
+      selected,
+      label,
+      text,
+      status: statusByTabId[tab.id] ?? undefined,
+    };
+  });
 
   const visibleTooltip =
     tooltip &&
@@ -273,11 +293,12 @@ export function PanelTabStrip({
         <div
           aria-hidden="true"
           className="pointer-events-none invisible absolute size-0 overflow-clip"
+          ref={rowsRef}
         >
-          {[fullRow, activeRow].map((row, index) => (
-            <div key={index} ref={row} className="flex w-max gap-1">
-              {entries.map(({ tab, selected, status, label, name }) =>
-                row === activeRow && !selected ? (
+          {layouts.map((row) => (
+            <div key={row} className="flex w-max gap-1">
+              {entries.map(({ tab, selected, status, text }) =>
+                text(row) === undefined ? (
                   <span key={tab.id} className="w-8" />
                 ) : (
                   <span className="flex" key={tab.id}>
@@ -285,7 +306,7 @@ export function PanelTabStrip({
                       <span className="w-[16px]" />
                       {status && <span className="size-1.5" />}
                       <span
-                        data-label={row === fullRow ? label : name}
+                        data-label={text(row)}
                         className="before:content-[attr(data-label)]"
                       />
                     </span>
@@ -306,16 +327,22 @@ export function PanelTabStrip({
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
-          {entries.map(({ tab, selected, label, name, status }, index) => {
+          {entries.map(({ tab, selected, label, text, status }, index) => {
+            const visibleLabel = text(layout);
             const presentation =
-              selected && layout !== "icon"
-                ? "active"
-                : layout === "full"
-                  ? "full"
-                  : "icon";
+              visibleLabel === undefined
+                ? "icon"
+                : selected
+                  ? "active"
+                  : "full";
             return (
               <PanelTabStripItem
                 canReorder={Boolean(onReorder)}
+                documentMark={
+                  layout === "icon" || multipleInactiveDocuments
+                    ? hints.get(tab.id)?.mark
+                    : undefined
+                }
                 index={index}
                 isGhost={preview?.source === index}
                 key={tab.id}
@@ -348,7 +375,7 @@ export function PanelTabStrip({
                 tab={tab}
                 tabs={tabs}
                 tooltipId={tooltipId}
-                visibleLabel={layout === "full" ? label : name}
+                visibleLabel={visibleLabel}
               />
             );
           })}
@@ -415,6 +442,7 @@ const tabContentClass =
 
 function PanelTabStripItem({
   canReorder,
+  documentMark,
   index,
   isGhost,
   label,
@@ -439,6 +467,7 @@ function PanelTabStripItem({
   visibleLabel,
 }: {
   canReorder: boolean;
+  documentMark?: string;
   index: number;
   isGhost: boolean;
   label: string;
@@ -464,7 +493,7 @@ function PanelTabStripItem({
   tab: PanelTab;
   tabs: PanelTab[];
   tooltipId: string;
-  visibleLabel: string;
+  visibleLabel: string | undefined;
 }) {
   const t = useT();
   const titleText = formatTabTitleWithStatus(label, status, t);
@@ -621,6 +650,14 @@ function PanelTabStripItem({
         type="button"
       >
         <PanelTabGlyph size={16} tab={tab} />
+        {presentation === "icon" && documentMark ? (
+          <span
+            aria-hidden="true"
+            className="absolute bottom-0 right-0 flex size-3.5 items-center justify-center rounded-full bg-muted text-[10px] font-semibold leading-none text-foreground"
+          >
+            {documentMark}
+          </span>
+        ) : null}
         {status && presentation === "icon" ? (
           <span
             aria-hidden="true"

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
-import { panelTabText } from "./panel-tab-label";
+import { documentTabHints, panelTabText } from "./panel-tab-label";
 import {
   PANEL_COLLECTION_TAB_IDS,
   PANEL_COLLECTION_TAB_TITLES,
@@ -17,6 +17,39 @@ function tab(input: Partial<PanelTab> & Pick<PanelTab, "kind">): PanelTab {
 
 afterEach(() => {
   resetLanguageForTest();
+});
+
+describe("document tab hints", () => {
+  const doc = (id: string, title: string) =>
+    tab({ id, title, kind: "file", documentId: id });
+
+  it("does not count the Files collection as a second document", () => {
+    const library = tab({ kind: "file", title: "Files" });
+    expect(documentTabHints([library, doc("a", "report.md")]).size).toBe(0);
+  });
+
+  it("distinguishes same-extension files after a long shared prefix", () => {
+    const hints = documentTabHints([
+      doc("a", "archive-2026-June.md"),
+      doc("b", "archive-2026-July.md"),
+    ]);
+    expect(hints.get("a")).toEqual({ mark: "n", short: "…June.md" });
+    expect(hints.get("b")).toEqual({ mark: "l", short: "…July.md" });
+  });
+
+  it("falls back to distinct numbers if even the compact labels match", () => {
+    const hints = documentTabHints([
+      doc("a", "notes.md"),
+      doc("b", "notes.md"),
+      doc("c", "other.md"),
+    ]);
+    expect([...hints.values()].map((hint) => hint.mark)).toEqual([
+      "1",
+      "2",
+      "3",
+    ]);
+    expect(new Set([...hints.values()].map((hint) => hint.short)).size).toBe(3);
+  });
 });
 
 describe("panel tab text", () => {
