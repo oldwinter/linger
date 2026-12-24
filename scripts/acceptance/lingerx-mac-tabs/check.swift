@@ -86,7 +86,6 @@ struct Probe {
 
     func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
-        let emptyChildrenDeadline = ProcessInfo.processInfo.systemUptime + 0.3
         while true {
             try validate(element)
             var value: CFTypeRef?
@@ -102,10 +101,6 @@ struct Probe {
             let transient =
                 result == .cannotComplete || result == .invalidUIElement || result == .noValue
             if result == .noValue && key == "AXChildren" {
-                if ProcessInfo.processInfo.systemUptime < emptyChildrenDeadline {
-                    Thread.sleep(forTimeInterval: 0.04)
-                    continue
-                }
                 return nil
             }
             if retryableAttributes.contains(key) && transient {
@@ -220,8 +215,11 @@ struct Probe {
                         interrupted == 0
                     else { throw Stop.unverified("interrupted or disabled AX target") }
                     let action = AXUIElementPerformAction(target, kAXPressAction as CFString)
+                    try ensureChildRunning("\(step) AXPress")
+                    if action == .apiDisabled {
+                        throw Stop.unverified("Accessibility became unavailable during AXPress")
+                    }
                     guard action == .success else {
-                        try ensureChildRunning("\(step) AXPress")
                         throw Stop.failed("\(step) AXPress")
                     }
                 }
@@ -252,15 +250,60 @@ func classifyStoppedChild(
     _ context: String, reason: Process.TerminationReason, status: Int32
 ) throws {
     guard reason == .exit else {
+        if reason == .uncaughtSignal {
+            throw Stop.failed("\(context) child terminated by signal \(status)")
+        }
         throw Stop.failed("\(context) child terminated by \(String(describing: reason))")
     }
     guard status == 2 else { throw Stop.failed("\(context) child exited \(status)") }
     throw Stop.unverified("\(context) child exited normally with status 2")
 }
 
+func waitForCommand(_ process: Process, _ context: String) throws {
+    while process.isRunning {
+        guard interrupted == 0 else {
+            process.terminate()
+            process.waitUntilExit()
+            throw Stop.unverified("interrupted during \(context)")
+        }
+        Thread.sleep(forTimeInterval: 0.025)
+    }
+    guard interrupted == 0 else { throw Stop.unverified("interrupted during \(context)") }
+    guard process.terminationReason == .exit else {
+        if process.terminationReason == .uncaughtSignal {
+            throw Stop.failed("\(context) terminated by signal \(process.terminationStatus)")
+        }
+        throw Stop.failed(
+            "\(context) terminated by \(String(describing: process.terminationReason))"
+        )
+    }
+    guard process.terminationStatus == 0 else {
+        throw Stop.failed("\(context) exited \(process.terminationStatus)")
+    }
+}
+
+func requireCleanShutdown(_ process: Process) throws {
+    guard !process.isRunning else { throw Stop.failed("unclean Electron shutdown") }
+    guard process.terminationReason == .exit else {
+        if process.terminationReason == .uncaughtSignal {
+            throw Stop.failed("Electron shutdown terminated by signal \(process.terminationStatus)")
+        }
+        throw Stop.failed(
+            "Electron shutdown terminated by \(String(describing: process.terminationReason))"
+        )
+    }
+    if process.terminationStatus == 2 {
+        throw Stop.unverified("Electron shutdown exited normally with status 2")
+    }
+    guard process.terminationStatus == 0 else {
+        throw Stop.failed("Electron shutdown exited \(process.terminationStatus)")
+    }
+}
+
 let files = FileManager.default
 let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let apps = source.appendingPathComponent("../../../apps").standardizedFileURL
+var cleanupFailure: String?
 
 func processGroupMembers(_ group: pid_t) -> [pid_t]? {
     let query = Process()
@@ -275,6 +318,7 @@ func processGroupMembers(_ group: pid_t) -> [pid_t]? {
     } catch {
         return nil
     }
+    guard query.terminationReason == .exit else { return nil }
     guard query.terminationStatus == 0 || query.terminationStatus == 1 else { return nil }
     guard let text = String(
         data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8
@@ -336,13 +380,11 @@ func run() throws {
     build.executableURL = builder
     let root = URL(fileURLWithPath: "/private/tmp/lingerx-tabs-\(UUID().uuidString)")
     guard mkdir(root.path, 0o700) == 0 else { throw Stop.unverified("private directory unavailable") }
-    var cleanupFailed = false
     defer {
         do { try files.removeItem(at: root) } catch {
             print("FAIL  temporary cleanup")
-            cleanupFailed = true
+            cleanupFailure = cleanupFailure ?? "temporary cleanup"
         }
-        if cleanupFailed { exit(1) }
     }
     let profile = root.appendingPathComponent("profile")
     try files.createDirectory(at: profile, withIntermediateDirectories: false)
@@ -363,15 +405,16 @@ func run() throws {
     ]
     build.standardError = FileHandle.nullDevice
     try build.run()
-    build.waitUntilExit()
-    guard build.terminationStatus == 0 else { throw Stop.failed("fixture bundle") }
+    try waitForCommand(build, "fixture bundle")
 
     let child = Process()
     child.executableURL = launcher
     child.currentDirectoryURL = root
     child.environment = ["HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path]
     child.arguments = [
-        "-MPOSIX", "-e", "POSIX::setsid() or die $!; exec @ARGV or die $!;", binary.path,
+        "-MPOSIX", "-e",
+        "my $session = POSIX::setsid(); if ($session == -1) { my $group = POSIX::setpgid(0, 0); die $! if $group == -1; } exec @ARGV or die $!;",
+        binary.path,
         "--user-data-dir=\(profile.path)", "--enable-sandbox",
         "--force-renderer-accessibility=complete", "--disable-background-networking",
         source.appendingPathComponent("electron.mjs").path,
@@ -384,7 +427,7 @@ func run() throws {
     let processGroupOwned = getpgid(child.processIdentifier) == child.processIdentifier
     defer {
         if !terminateProcessGroup(child, owned: processGroupOwned) {
-            cleanupFailed = true
+            cleanupFailure = cleanupFailure ?? "owned process-group cleanup"
             print("FAIL  owned process-group cleanup")
         }
     }
@@ -402,9 +445,13 @@ func run() throws {
     try probe.check("AXPress-Import", selected: 1, focused: 1)
     try probe.check("click-Export", selected: 0, focused: 0)
     try probe.check("click-Import", selected: 1, focused: 1)
-    for _ in 0..<100 where child.isRunning { Thread.sleep(forTimeInterval: 0.05) }
-    guard !child.isRunning, child.terminationReason == .exit, child.terminationStatus == 0
-    else { throw Stop.failed("unclean Electron shutdown") }
+    for _ in 0..<100 {
+        guard interrupted == 0 else { throw Stop.unverified("interrupted during shutdown") }
+        if !child.isRunning { break }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    guard interrupted == 0 else { throw Stop.unverified("interrupted during shutdown") }
+    try requireCleanShutdown(child)
 }
 
 do {
@@ -437,6 +484,7 @@ do {
     } else {
         guard CommandLine.arguments.count == 1 else { throw Stop.unverified("unexpected arguments") }
         try run()
+        if let cleanupFailure { throw Stop.failed(cleanupFailure) }
         print("PASS  isolated Electron exited cleanly")
     }
 } catch Stop.unverified(let reason) {

@@ -16,7 +16,8 @@ The first command only tests rejection of missing trust, missing GUI and
 wrong or dead processes. The second briefly focuses its own Electron window.
 Leave it focused. Exit 0 requires every native and DOM check and clean
 shutdown. Exit 1 reports a failed check. Exit 2 means **unverified**, including
-when ownership, sandbox or window identity cannot be confirmed.
+when ownership, sandbox, focus, interruption or window identity cannot be
+confirmed. A child signal is reported as a failure with its signal number.
 
 This mounts the real English Data & Migration page and both views without
 product CSS, using an in-memory router and seven synthetic Agents. It checks

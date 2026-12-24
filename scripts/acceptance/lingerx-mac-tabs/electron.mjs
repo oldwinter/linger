@@ -10,6 +10,7 @@ const profile = join(root, "profile");
 const marker = (name) => join(root, name);
 let exiting = false;
 let intentionalClose = false;
+let windowClosed = false;
 const fail = () => {
   if (!exiting) {
     exiting = true;
@@ -29,6 +30,18 @@ app.on("render-process-gone", (_event, _webContents, details) => {
 });
 app.on("child-process-gone", (_event, details) => {
   if (!(intentionalClose && details?.reason === "clean-exit")) fail();
+});
+app.on("before-quit", (event) => {
+  if (!intentionalClose) {
+    event.preventDefault();
+    unverified();
+  }
+});
+app.on("window-all-closed", (event) => {
+  if (!intentionalClose) {
+    event.preventDefault();
+    unverified();
+  }
 });
 setTimeout(unverified, 35000).unref();
 
@@ -61,6 +74,10 @@ async function run() {
     },
   });
   const web = win.webContents;
+  win.on("closed", () => {
+    windowClosed = true;
+    if (!intentionalClose) unverified();
+  });
   const allowed = ["index.html", "fixture.js"].map(
     (file) => pathToFileURL(marker(file)).href,
   );
@@ -77,7 +94,7 @@ async function run() {
   await win.loadFile(marker("index.html"));
   const renderer = web.getOSProcessId();
   function destroyed() {
-    return win.isDestroyed() || web.isDestroyed();
+    return windowClosed || win.isDestroyed() || web.isDestroyed();
   }
   function isolated() {
     if (destroyed()) return false;
@@ -101,7 +118,11 @@ async function run() {
     }
   }
   function focusedIsolation() {
-    return !destroyed() && isolated() && win.isFocused();
+    try {
+      return !destroyed() && isolated() && win.isFocused();
+    } catch {
+      return false;
+    }
   }
   win.show();
   win.focus();
@@ -144,8 +165,8 @@ async function run() {
       if (!focusedIsolation()) return unverified();
       await pause(25);
     }
-    if (!existsSync(marker(step + ".ack"))) return fail();
     if (!focusedIsolation()) return unverified();
+    if (!existsSync(marker(step + ".ack"))) return fail();
   }
 
   // Input is delivered solely to this WebContents. Never post OS-wide keys.
@@ -181,9 +202,14 @@ async function run() {
       throw error;
     }
     if (!point) throw new Error("Tab not hit-testable");
-    for (const type of ["mouseDown", "mouseUp"]) {
-      if (!focusedIsolation()) return unverified();
-      web.sendInputEvent({ type, ...point, button: "left", clickCount: 1 });
+    try {
+      for (const type of ["mouseDown", "mouseUp"]) {
+        if (!focusedIsolation()) return unverified();
+        web.sendInputEvent({ type, ...point, button: "left", clickCount: 1 });
+      }
+    } catch (error) {
+      if (destroyed()) return unverified();
+      throw error;
     }
   }
   await verify("initial", "export", "", 0);
@@ -198,15 +224,18 @@ async function run() {
   key("Space");
   await verify("Space", "export", "export");
 
+  if (!focusedIsolation()) return unverified();
   try {
     await web.executeJavaScript(
       'document.querySelector("[data-testid=export-agent-search]").focus()',
     );
+    if (!focusedIsolation()) return unverified();
     await web.insertText("zz-no-match");
   } catch (error) {
     if (destroyed()) return unverified();
     throw error;
   }
+  if (!focusedIsolation()) return unverified();
   await verify("filtered", "export", "search", 1, true);
   key("Escape");
   await verify("restored", "export", "search");
