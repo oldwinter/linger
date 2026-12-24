@@ -70,6 +70,12 @@ import {
   RoutinesTabCalmSkeleton,
 } from "./clarity-lingerx/routines-calm-skeleton";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
+import {
+  actionTargets,
+  routineTargetName,
+  safeTargetName,
+} from "./automation-targets";
+import { automationTargetMessages } from "./automation-targets.messages";
 import { BrowserSelectionWatchPanel } from "./browser-selection-watch-panel";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
@@ -315,6 +321,44 @@ export function RoutinesPage() {
   }, [agents]);
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+  const targets = useMemo(
+    () =>
+      actionTargets(
+        routines.map((routine) => {
+          const { room, wakeTargetName } = resolveRoutineRoomContext(
+            routine,
+            roomsById,
+            agentsByActorId,
+          );
+          const roomName = safeTargetName(
+            roomLabelFor(room, ""),
+            routine.room_id,
+            room?.direct_peer?.id,
+          );
+          const agentName = safeTargetName(
+            wakeTargetName,
+            routine.mention_actor_id,
+          );
+          return {
+            id: routine.id,
+            name: routineTargetName(
+              routine,
+              quotaTasks.get(routine.id) ?? null,
+              t,
+            ),
+            context:
+              roomName && agentName && roomName !== agentName
+                ? t(automationTargetMessages.contextual, {
+                    name: roomName,
+                    context: agentName,
+                  })
+                : roomName || agentName,
+          };
+        }),
+        t,
+      ),
+    [agentsByActorId, quotaTasks, roomsById, routines, t],
+  );
 
   function openSelectionWatchAutomation(prefill: RoutineDialogPrefill) {
     const room = creationRooms[0];
@@ -626,6 +670,7 @@ export function RoutinesPage() {
     );
     return (
       <RoutineListRow
+        actionTarget={targets.get(routine.id)}
         client={client}
         context={context}
         deleting={deletingIds.has(routine.id)}

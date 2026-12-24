@@ -473,12 +473,16 @@ describe("RoutineListRow Simple vs Expert mode, voice risk markers, and Routines
       expect(screen.getByText("Quiet")).toBeVisible();
 
       // Exact data-voice-risk semantics.
-      const runNowBtn = screen.getByRole("button", { name: "Run now" });
+      const runNowBtn = screen.getByRole("button", {
+        name: "Run now Daily PR Patrol",
+      });
       const toggleSwitch = screen.getByRole("switch");
       const deleteBtn = screen.getByRole("button", {
-        name: "Delete automation",
+        name: "Delete automation Daily PR Patrol",
       });
-      const inspectBtn = screen.getByRole("button", { name: "Show details" });
+      const inspectBtn = screen.getByRole("button", {
+        name: "Show details Daily PR Patrol",
+      });
       const historyBtn = screen.getByTestId(
         `global-routine-history-${routine.id}`,
       );
@@ -491,7 +495,9 @@ describe("RoutineListRow Simple vs Expert mode, voice risk markers, and Routines
 
       // Inline delete cancel carries data-voice-close="" and omits data-voice-risk.
       fireEvent.click(deleteBtn);
-      const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+      const cancelBtn = screen.getByRole("button", {
+        name: "Cancel Daily PR Patrol",
+      });
       expect(cancelBtn).toHaveAttribute("data-voice-close", "");
       expect(cancelBtn).not.toHaveAttribute("data-voice-risk");
 

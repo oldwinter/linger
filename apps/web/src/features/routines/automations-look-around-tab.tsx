@@ -28,6 +28,8 @@ import type {
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { actionTargets, safeTargetName } from "./automation-targets";
+import { automationTargetMessages as am } from "./automation-targets.messages";
 import { routinesHubMessages as m } from "./routines-page.messages";
 import { RoutineSwitchTrack } from "./routines-shared";
 
@@ -75,6 +77,18 @@ export default function AutomationsLookAroundTab({
   const activeAgents = agents.filter(
     (agent) => agent.actor?.id && !resolveHelperProfile({ agent }).archived,
   );
+  const targets = actionTargets(
+    activeAgents.map(({ actor, created_by }) => {
+      const creator = safeTargetName(created_by?.display_name, created_by?.id);
+      return {
+        id: actor.id,
+        name:
+          safeTargetName(actor.display_name, actor.id) || t(am.unnamedHelper),
+        context: creator ? t(am.creator, { name: creator }) : "",
+      };
+    }),
+    t,
+  );
 
   const directRoomByAgentId = new Map<string, TeamHubRoomListItem>();
   for (const room of rooms) {
@@ -111,6 +125,7 @@ export default function AutomationsLookAroundTab({
             return (
               <AgentLookAroundFocusCard
                 accountId={accountId}
+                actionTarget={targets.get(agent.actor.id)!}
                 agent={agent}
                 canEdit={canEdit}
                 directRoomId={directRoomByAgentId.get(agent.actor.id)?.id}
@@ -127,12 +142,14 @@ export default function AutomationsLookAroundTab({
 
 function AgentLookAroundFocusCard({
   accountId,
+  actionTarget,
   agent,
   canEdit,
   directRoomId,
   tenantId,
 }: {
   readonly accountId?: string;
+  readonly actionTarget: string;
   readonly agent: TeamHubTenantAgent;
   readonly canEdit: boolean;
   readonly directRoomId?: string;
@@ -162,6 +179,9 @@ function AgentLookAroundFocusCard({
   });
 
   const config: LookAroundConfig | undefined = configQuery.data;
+  const actionLabel = (action: string) =>
+    t(am.action, { action, target: actionTarget });
+  const toggleAction = t(config?.enabled ? am.pauseSweeps : lm.toggleLabel);
   const currentFocus = focusDraft ?? config?.focus_prompt ?? "";
   const savedFocus = config?.focus_prompt ?? "";
   const trimmedFocus = currentFocus.trim();
@@ -295,7 +315,7 @@ function AgentLookAroundFocusCard({
           {canEdit && config ? (
             <button
               aria-checked={config.enabled}
-              aria-label={t(lm.toggleLabel)}
+              aria-label={actionLabel(toggleAction)}
               className="group relative inline-flex h-7 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               data-testid={`automations-look-around-toggle-${agentId}`}
               disabled={updateMutation.isPending}
@@ -314,7 +334,7 @@ function AgentLookAroundFocusCard({
                 });
               }}
               role="switch"
-              title={t(lm.toggleLabel)}
+              title={toggleAction}
               type="button"
             >
               <RoutineSwitchTrack enabled={config.enabled} />
@@ -322,6 +342,7 @@ function AgentLookAroundFocusCard({
           ) : null}
           {canEdit ? (
             <Button
+              aria-label={actionLabel(t(lm.runNow))}
               disabled={
                 configQuery.isLoading ||
                 runNowMutation.isPending ||
@@ -349,6 +370,7 @@ function AgentLookAroundFocusCard({
           ) : null}
           {agentHref ? (
             <Link
+              aria-label={actionLabel(t(m.lookAroundOpenAgentSettings))}
               className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => {
                 if (!accountId || !directRoomId) return;
@@ -408,6 +430,7 @@ function AgentLookAroundFocusCard({
             <textarea
               aria-describedby={isFocusTooLong ? focusErrorId : undefined}
               aria-invalid={isFocusTooLong ? true : undefined}
+              aria-label={actionLabel(t(m.lookAroundFocusLabel))}
               className={`min-h-16 w-full rounded-md border bg-background px-2.5 py-1.5 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${
                 isFocusTooLong
                   ? "border-destructive focus:border-destructive"
@@ -436,6 +459,7 @@ function AgentLookAroundFocusCard({
           {canEdit ? (
             <div className="flex justify-end">
               <Button
+                aria-label={actionLabel(t(m.lookAroundSaveFocus))}
                 disabled={
                   !isDirty || isFocusTooLong || updateMutation.isPending
                 }
