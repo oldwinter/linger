@@ -138,7 +138,7 @@ public struct HelpersListView: View {
                     leadingIcon: .townPlus,
                     primary: true
                 ) {
-                    store.helpersShowCreateSheet = true
+                    store.stageHelpersCreateSheet(workspace: store.currentWorkspace)
                 }
             }
             .padding(.horizontal, 14)
@@ -188,7 +188,7 @@ public struct HelpersListView: View {
                                 language: lang
                             ),
                             actionLabel: searching ? nil : TownL10n.string("helpers_new_button", language: lang),
-                            onAction: searching ? nil : { store.helpersShowCreateSheet = true }
+                            onAction: searching ? nil : { store.stageHelpersCreateSheet(workspace: store.currentWorkspace) }
                         )
                     } else {
                         if !grouped.goal.isEmpty {
@@ -268,22 +268,37 @@ public struct HelpersListView: View {
         .onChange(of: store.languagePreference) { _, _ in
             ctrl.refreshDemoLocalizationIfNeeded()
         }
-        .sheet(isPresented: $store.helpersShowCreateSheet) {
-            HelperEditorSheet(
-                store: store,
-                editing: nil,
-                onSaved: { created in
-                    store.helpersShowCreateSheet = false
-                    if let created {
-                        store.openHelperDetail(created.id)
-                    }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.helpersShowCreateSheet
+                        && store.helpersCreateSheetWorkspace != nil
+                        && store.helpersCreateSheetWorkspace === store.currentWorkspace
                 },
-                onDismiss: {
-                    store.helpersShowCreateSheet = false
-                }
+                set: { if !$0 { store.clearHelpersCreateSheet() } }
             )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+        ) {
+            if let sheetWorkspace = store.helpersCreateSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                HelperEditorSheet(
+                    store: store,
+                    editing: nil,
+                    workspace: sheetWorkspace,
+                    onSaved: { created in
+                        store.clearHelpersCreateSheet()
+                        guard sheetWorkspace === store.currentWorkspace else { return }
+                        if let created {
+                            store.openHelperDetail(created.id)
+                        }
+                    },
+                    onDismiss: {
+                        store.clearHelpersCreateSheet()
+                    }
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            }
         }
     }
 

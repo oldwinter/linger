@@ -35,7 +35,7 @@ public struct HelperEditorSheet: View {
     ) {
         self.store = store
         self.editing = editing
-        self.capturedWorkspace = workspace
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
         self.onSaved = onSaved
         self.onDismiss = onDismiss
         if let editing {
@@ -46,9 +46,13 @@ public struct HelperEditorSheet: View {
         }
     }
 
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
+    }
+
     private var isWorkspaceValid: Bool {
-        guard let capturedWorkspace else { return true }
-        return capturedWorkspace === store.currentWorkspace
+        activeWorkspace != nil
     }
 
     private var ctrl: HelpersController { store.helpersController }
@@ -71,8 +75,11 @@ public struct HelperEditorSheet: View {
                             autocapitalization: .sentences
                         )
                         .onChange(of: oneSentence) { _, next in
+                            guard let workspace = activeWorkspace else { return }
                             Task {
+                                guard workspace === store.currentWorkspace else { return }
                                 await ctrl.recommend(prompt: next, manualKind: manualKindSelected ? selectedKind : nil)
+                                guard workspace === store.currentWorkspace else { return }
                                 if let rec = ctrl.recommendation {
                                     if !manualKindSelected {
                                         selectedKind = rec.parsedKind
@@ -266,49 +273,90 @@ public struct HelperEditorSheet: View {
         return true
     }
 
+    @discardableResult
+    static func submitEditor(
+        store: LingerAppStore,
+        editing: HelperDTO?,
+        workspace: WorkspaceLease?,
+        oneSentence: String,
+        name: String,
+        descriptionText: String,
+        ruleText: String,
+        selectedKind: HelperKind,
+        followUpAnswer: String,
+        enableReminder: Bool,
+        reminderConfirmed: Bool,
+        confirmKindChangePause: Bool,
+        idempotencyKey: String
+    ) async -> (succeeded: Bool, created: HelperDTO?) {
+        guard let workspace, workspace === store.currentWorkspace else {
+            return (false, nil)
+        }
+        if let editing {
+            let patch = HelpersOrganizer.buildHelperUpdatePatch(
+                editing: editing,
+                name: name,
+                description: descriptionText,
+                rule: ruleText,
+                kind: selectedKind
+            )
+            let ok = await store.updateHelper(
+                helperId: editing.id,
+                patch: patch,
+                confirmKindChange: confirmKindChangePause,
+                workspace: workspace
+            )
+            guard workspace === store.currentWorkspace else { return (false, nil) }
+            return (ok, nil)
+        } else {
+            let desc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? oneSentence : descriptionText
+            let created = await store.createHelper(
+                name: name,
+                kind: selectedKind,
+                description: desc,
+                initialGoal: selectedKind == .goal ? oneSentence : "",
+                followUpAnswer: followUpAnswer,
+                rule: ruleText,
+                enableReminder: enableReminder,
+                reminderConfirmed: reminderConfirmed,
+                sourceNoteTitle: selectedKind == .reference && !followUpAnswer.isEmpty ? name : "",
+                sourceNoteContent: selectedKind == .reference ? followUpAnswer : "",
+                idempotencyKey: idempotencyKey,
+                workspace: workspace
+            )
+            guard workspace === store.currentWorkspace else { return (false, nil) }
+            return (created != nil, created)
+        }
+    }
+
     private func submit() {
-        guard isWorkspaceValid else {
+        guard let workspace = activeWorkspace else {
             ctrl.clearRecommendation()
             onDismiss()
             return
         }
         Task {
-            guard isWorkspaceValid else { return }
-            if let editing {
-                let patch = HelpersOrganizer.buildHelperUpdatePatch(
-                    editing: editing,
-                    name: name,
-                    description: descriptionText,
-                    rule: ruleText,
-                    kind: selectedKind
-                )
-                let ok = await ctrl.updateHelper(
-                    helperId: editing.id,
-                    patch: patch,
-                    confirmKindChange: confirmKindChangePause
-                )
-                guard isWorkspaceValid else { return }
-                if ok { onSaved(nil) }
-            } else {
-                let desc = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? oneSentence : descriptionText
-                let created = await ctrl.createHelper(
-                    name: name,
-                    kind: selectedKind,
-                    description: desc,
-                    initialGoal: selectedKind == .goal ? oneSentence : "",
-                    followUpAnswer: followUpAnswer,
-                    rule: ruleText,
-                    enableReminder: enableReminder,
-                    reminderConfirmed: reminderConfirmed,
-                    sourceNoteTitle: selectedKind == .reference && !followUpAnswer.isEmpty ? name : "",
-                    sourceNoteContent: selectedKind == .reference ? followUpAnswer : "",
-                    idempotencyKey: idempotencyKey
-                )
-                guard isWorkspaceValid else { return }
-                if let created {
+            let result = await Self.submitEditor(
+                store: store,
+                editing: editing,
+                workspace: workspace,
+                oneSentence: oneSentence,
+                name: name,
+                descriptionText: descriptionText,
+                ruleText: ruleText,
+                selectedKind: selectedKind,
+                followUpAnswer: followUpAnswer,
+                enableReminder: enableReminder,
+                reminderConfirmed: reminderConfirmed,
+                confirmKindChangePause: confirmKindChangePause,
+                idempotencyKey: idempotencyKey
+            )
+            guard workspace === store.currentWorkspace else { return }
+            if result.succeeded {
+                if editing == nil {
                     ctrl.clearRecommendation()
-                    onSaved(created)
                 }
+                onSaved(result.created)
             }
         }
     }
@@ -1010,13 +1058,30 @@ public struct ReuseLessonsSheet: View {
     @Environment(\.townColors) private var colors
     @Bindable public var store: LingerAppStore
     public let sourceHelper: HelperDTO
+    private let capturedWorkspace: WorkspaceLease?
     public let onCreated: (HelperDTO?) -> Void
 
     @State private var newGoalName: String = ""
     @State private var selectedLessons: Set<String> = []
     @State private var customLesson: String = ""
 
+    public init(
+        store: LingerAppStore,
+        sourceHelper: HelperDTO,
+        workspace: WorkspaceLease? = nil,
+        onCreated: @escaping (HelperDTO?) -> Void
+    ) {
+        self.store = store
+        self.sourceHelper = sourceHelper
+        self.capturedWorkspace = workspace ?? store.currentWorkspace
+        self.onCreated = onCreated
+    }
+
     private var lang: AppLanguagePreference { store.languagePreference }
+    private var activeWorkspace: WorkspaceLease? {
+        guard let capturedWorkspace, capturedWorkspace === store.currentWorkspace else { return nil }
+        return capturedWorkspace
+    }
 
     public var body: some View {
         NavigationStack {
@@ -1072,18 +1137,24 @@ public struct ReuseLessonsSheet: View {
                         loading: store.helpersController.busyAction == "create",
                         enabled: !newGoalName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ) {
+                        guard let workspace = activeWorkspace else {
+                            onCreated(nil)
+                            return
+                        }
                         var lessons = Array(selectedLessons)
                         let extra = customLesson.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !extra.isEmpty { lessons.append(extra) }
                         Task {
-                            let created = await store.helpersController.createHelper(
+                            let created = await store.createHelper(
                                 name: newGoalName,
                                 kind: .goal,
                                 description: newGoalName,
                                 initialGoal: newGoalName,
                                 sourceHelperId: sourceHelper.id,
-                                reusedLessons: lessons
+                                reusedLessons: lessons,
+                                workspace: workspace
                             )
+                            guard workspace === store.currentWorkspace else { return }
                             onCreated(created)
                         }
                     }
@@ -1097,6 +1168,11 @@ public struct ReuseLessonsSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(TownL10n.string("helpers_editor_cancel", language: lang)) { onCreated(nil) }
                 }
+            }
+        }
+        .onChange(of: store.currentWorkspace?.id) { _, _ in
+            if activeWorkspace == nil {
+                onCreated(nil)
             }
         }
     }

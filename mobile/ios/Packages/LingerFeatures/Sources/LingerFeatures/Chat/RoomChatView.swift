@@ -467,9 +467,7 @@ public struct RoomChatView: View {
                     store.openCommuteCreatorFromMessage(roomId: roomId, message: msg, workspace: sheetWorkspace)
                 },
                 onCopyFull: {
-                    guard sheetWorkspace === store.currentWorkspace else { return }
-                    UIPasteboard.general.string = msg.displayText
-                    store.showToast(TownL10n.string("common_copied", language: language))
+                    Self.copyMessageTextIfCurrent(msg.displayText, workspace: sheetWorkspace, in: store, language: language)
                 },
                 onCopyExcerpt: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
@@ -1579,11 +1577,24 @@ public struct RoomChatView: View {
         }
     }
 
+    @discardableResult
+    static func copyMessageTextIfCurrent(
+        _ text: String,
+        workspace: WorkspaceLease?,
+        in store: LingerAppStore,
+        language: AppLanguagePreference,
+        writePasteboard: (String) -> Void = { UIPasteboard.general.string = $0 }
+    ) -> Bool {
+        guard let workspace, workspace === store.currentWorkspace else { return false }
+        writePasteboard(text)
+        store.showToast(TownL10n.string("common_copied", language: language))
+        return true
+    }
+
     @ViewBuilder
     private func messageContextMenuItems(for message: MessageDTO, isOwn: Bool, workspace: WorkspaceLease?) -> some View {
         Button {
-            UIPasteboard.general.string = message.displayText
-            store.showToast(TownL10n.string("common_copied", language: language))
+            Self.copyMessageTextIfCurrent(message.displayText, workspace: workspace, in: store, language: language)
         } label: {
             Label(TownL10n.string("chat_actions_copy_text", language: language), systemImage: "doc.on.doc")
         }

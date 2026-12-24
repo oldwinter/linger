@@ -1065,9 +1065,7 @@ extension LingerAppStore {
             draft: draft,
             workspace: workspace,
             onWorkspaceChanged: { [weak self] in
-                if workspace === self?.currentWorkspace {
-                    self?.retireWorkspaceContent()
-                }
+                self?.retireWorkspaceIfCurrent(workspace)
             }
         )
         guard workspace === currentWorkspace else { return nil }
@@ -1100,9 +1098,7 @@ extension LingerAppStore {
             originMessageId: originMessageId,
             workspace: workspace,
             onWorkspaceChanged: { [weak self] in
-                if workspace === self?.currentWorkspace {
-                    self?.retireWorkspaceContent()
-                }
+                self?.retireWorkspaceIfCurrent(workspace)
             }
         )
         guard workspace === currentWorkspace else { return false }

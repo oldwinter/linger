@@ -8,6 +8,11 @@ struct ScopeRefreshOwnership {
     let workspace: WorkspaceLease
 }
 
+struct ScopeRefreshResult {
+    let ownership: ScopeRefreshOwnership?
+    let completed: Bool
+}
+
 struct ScopedWorkspaceTarget<Value>: Identifiable {
     let id = UUID()
     let value: Value
@@ -260,6 +265,12 @@ extension LingerAppStore {
             }
         }
         return snap
+    }
+
+    func retireWorkspaceIfCurrent(_ workspace: WorkspaceLease) {
+        if workspace === workspaceLease || workspace === currentWorkspace {
+            retireWorkspaceContent()
+        }
     }
 
     func retireWorkspaceContent() {

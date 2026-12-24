@@ -1103,8 +1103,8 @@ public final class WorkController {
             resp = await bridge.dispatch(type: action, payload: payload, workspace: workspace)
             if resp.code == "WORKSPACE_CHANGED" {
                 if gen == scopeGeneration { routineSaveBusy = false }
-                workspace.invalidate()
                 onWorkspaceChanged?()
+                workspace.invalidate()
                 return nil
             }
             guard gen == scopeGeneration, workspace.isCurrent else {

@@ -18,7 +18,9 @@ private actor AttachmentBridge: CoreBridgeClient {
     var pauseControlSnapshot = false
     var rejectSnapshot = false
     var failSnapshot = false
+    var failControlSnapshot = false
     var rejectDispatch = false
+    var rejectDispatchType: String?
     private(set) var snapshots: [SnapshotRequestDTO] = []
     var held: [CheckedContinuation<Void, Never>] = []
     private(set) var requests: [ActionRequestDTO] = []
@@ -44,7 +46,9 @@ private actor AttachmentBridge: CoreBridgeClient {
     func holdControlSnapshot() { pauseControlSnapshot = true }
     func rejectNextSnapshot() { rejectSnapshot = true }
     func failNextSnapshot() { failSnapshot = true }
+    func failNextControlSnapshot() { failControlSnapshot = true }
     func rejectNextDispatch() { rejectDispatch = true }
+    func rejectNextDispatch(ofType type: String) { rejectDispatchType = type }
     func resume() {
         let pending = held
         held.removeAll()
@@ -74,6 +78,10 @@ private actor AttachmentBridge: CoreBridgeClient {
 
     func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
         snapshots.append(SnapshotRequestDTO(scopes: scopes, roomId: roomId))
+        if failControlSnapshot {
+            failControlSnapshot = false
+            return SnapshotResponseDTO(ok: false, code: "INTERNAL_ERROR")
+        }
         let snap = response(for: scopes)
         if pauseControlSnapshot {
             pauseControlSnapshot = false
@@ -125,22 +133,8 @@ private actor AttachmentBridge: CoreBridgeClient {
         return snap
     }
 
-    func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
-        requests.append(ActionRequestDTO(id: id, type: type, payload: payload))
-        return ActionResponseDTO(ok: true)
-    }
-
-    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
-        requests.append(ActionRequestDTO(type: type, payload: payload, workspace: workspace))
-        if rejectDispatch {
-            rejectDispatch = false
-            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
-        }
-        let result = MediaFetchResultDTO(path: file.path, cached: cached)
-        if paused {
-            paused = false
-            await withCheckedContinuation { held.append($0) }
-        }
+    private func dispatchSuccessResponse(type: String, payload: JSONValue?) -> ActionResponseDTO {
+        let label = "\(core.workspaceScope ?? "legacy")/\(core.workspaceGeneration ?? 0)\(labelSuffix)"
         if type == "rooms.uploadAttachment" {
             let upload = MessageAttachmentUploadDTO(id: "remote", roomId: "r")
             return ActionResponseDTO(ok: true, data: try? .from(UploadAttachmentResponseDTO(upload: upload)))
@@ -166,7 +160,74 @@ private actor AttachmentBridge: CoreBridgeClient {
             let run = ReplayRunDTO(source: "corebridge", version: "1", executed: 1, counts: [1])
             return ActionResponseDTO(ok: true, data: try? .from(run))
         }
+        if type == "helpers.create" {
+            let name = payload?.objectValue?["name"]?.stringValue ?? "Helper"
+            let kind = payload?.objectValue?["kind"]?.stringValue ?? "goal"
+            let helper = HelperDTO(id: "hlp_\(label)", tenantId: core.tenantId ?? "t", name: name, kind: kind)
+            return ActionResponseDTO(ok: true, data: .object(["helper": (try? .from(helper)) ?? .null]))
+        }
+        if type == "work.routine.create" || type == "work.routine.update" {
+            let name = payload?.objectValue?["name"]?.stringValue ?? "Routine"
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? "r"
+            let routine = RoutineRecordDTO(id: "rt_\(label)", roomId: roomId, name: name, instruction: "Check status")
+            return ActionResponseDTO(ok: true, data: try? .from(WorkRoutineMutationResultDTO(routine: routine)))
+        }
+        if type == "pinned.create" {
+            let title = payload?.objectValue?["title"]?.stringValue ?? "Pinned"
+            let card = PinnedWidgetDTO(id: "pw_\(label)", title: title)
+            let list = PinnedWidgetListResponseDTO(items: [card])
+            return ActionResponseDTO(ok: true, data: try? .from(PinnedWidgetMutationResponseDTO(widget: card, list: list)))
+        }
+        if type == "ops.agents.list" {
+            let agent = OpsAgentDTO(
+                actor: ActorRefDTO(id: "ag_\(label)", tenantId: core.tenantId ?? "t", kind: "agent", displayName: "Agent \(label)"),
+                agentManagementId: "am_\(label)"
+            )
+            return ActionResponseDTO(ok: true, data: try? .from(OpsAgentsListDTO(agents: [agent])))
+        }
+        if type == "ops.compute.refresh" {
+            let compId = "comp_\(label)"
+            let comp = LocalComputerDTO(computerId: compId, displayName: "Computer \(label)", status: "online")
+            let models = LocalModelsViewDTO(
+                computer: LocalModelsComputerDTO(computerId: compId, displayName: "Computer \(label)", status: "online")
+            )
+            return ActionResponseDTO(
+                ok: true,
+                data: try? .from(OpsComputeSnapshotDTO(computers: [comp], selectedComputerId: compId, localModels: models))
+            )
+        }
+        if type == "settings.integrations.get" {
+            let conn = ExternalConnectionDTO(id: "conn_\(label)", provider: "gmail", status: "connected", identityLabel: label)
+            return ActionResponseDTO(ok: true, data: try? .from(SettingsIntegrationsResponseDTO(connections: [conn])))
+        }
+        let result = MediaFetchResultDTO(path: file.path, cached: cached)
         return ActionResponseDTO(ok: true, data: try? .from(result))
+    }
+
+    func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        requests.append(ActionRequestDTO(id: id, type: type, payload: payload))
+        if paused {
+            paused = false
+            await withCheckedContinuation { held.append($0) }
+        }
+        return dispatchSuccessResponse(type: type, payload: payload)
+    }
+
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        requests.append(ActionRequestDTO(type: type, payload: payload, workspace: workspace))
+        if rejectDispatch {
+            rejectDispatch = false
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        if rejectDispatchType == type {
+            rejectDispatchType = nil
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        if paused {
+            paused = false
+            await withCheckedContinuation { held.append($0) }
+        }
+        return dispatchSuccessResponse(type: type, payload: payload)
     }
 }
 
@@ -1207,5 +1268,440 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         }
         XCTAssertEqual(legacyReqs.count, 5)
         XCTAssertTrue(legacyReqs.allSatisfy { $0.workspaceScope == nil && $0.workspaceGeneration == nil })
+    }
+
+    func testControllerWorkspaceChangedRetiresCurrentWorkspaceContent() async throws {
+        let store = makeStore()
+        let msg = MessageDTO(id: "m1", tenantId: "t", roomId: "r", rawMessage: "Important summary")
+        var routineDraft = RoutineCadenceCodec.defaultDraft(roomId: "r", deviceTz: "UTC")
+        routineDraft.name = "Daily Digest"
+        routineDraft.instruction = "Summarize open tasks"
+
+        // 1. HelpersController saveSnippetFromConversation WORKSPACE_CHANGED on plan retires content.
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let lease1 = try XCTUnwrap(store.currentWorkspace)
+        XCTAssertFalse(store.roomsScope.rooms.isEmpty)
+        await bridge.rejectNextDispatch(ofType: "helpers.fromConversation.plan")
+        let planOk = await store.saveSnippetFromConversation(
+            mode: "new",
+            targetHelperId: nil,
+            newHelperName: "Release Helper",
+            newHelperKind: .reference,
+            title: "Notes",
+            content: "Snippet",
+            citation: "Room",
+            originRoomId: "r",
+            originMessageId: "m1",
+            workspace: lease1
+        )
+        XCTAssertFalse(planOk)
+        XCTAssertFalse(lease1.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertNil(store.helpersController.busyAction)
+
+        // 2. HelpersController saveSnippetFromConversation WORKSPACE_CHANGED on commit retires content.
+        await activate(snapshot("one", generation: 2, account: "a"), in: store)
+        let lease2 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "helpers.fromConversation.commit")
+        let commitOk = await store.saveSnippetFromConversation(
+            mode: "new",
+            targetHelperId: nil,
+            newHelperName: "Release Helper",
+            newHelperKind: .reference,
+            title: "Notes",
+            content: "Snippet",
+            citation: "Room",
+            originRoomId: "r",
+            originMessageId: "m1",
+            workspace: lease2
+        )
+        XCTAssertFalse(commitOk)
+        XCTAssertFalse(lease2.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertNil(store.helpersController.busyAction)
+
+        // 3. WorkController saveRoutine (saveRoutineFromChat) WORKSPACE_CHANGED retires content.
+        await activate(snapshot("one", generation: 3, account: "a"), in: store)
+        let lease3 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "work.routine.create")
+        let savedRoutine = await store.saveRoutineFromChat(draft: routineDraft, workspace: lease3)
+        XCTAssertNil(savedRoutine)
+        XCTAssertFalse(lease3.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertFalse(store.workController.routineSaveBusy)
+
+        // 4. CompanionSurfacesController createPinnedCard (pinMessageAsCard) WORKSPACE_CHANGED retires content.
+        await activate(snapshot("one", generation: 4, account: "a"), in: store)
+        let lease4 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "pinned.create")
+        await store.pinMessageAsCard(roomId: "r", message: msg, workspace: lease4)
+        XCTAssertFalse(lease4.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+        XCTAssertTrue(store.liveScope.activeRuns.isEmpty)
+        XCTAssertFalse(store.companionSurfacesController.pinnedMutating)
+
+        // 5. HelpersController createHelper & updateHelper WORKSPACE_CHANGED retire content.
+        await activate(snapshot("one", generation: 5, account: "a"), in: store)
+        let lease5 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "helpers.create")
+        let created = await store.createHelper(name: "Ops Bot", kind: .goal, description: "Track ops", workspace: lease5)
+        XCTAssertNil(created)
+        XCTAssertFalse(lease5.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+
+        await activate(snapshot("one", generation: 6, account: "a"), in: store)
+        let lease6 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "helpers.update")
+        let updated = await store.updateHelper(
+            helperId: "hlp_1",
+            patch: HelperUpdatePatch(name: "Renamed"),
+            workspace: lease6
+        )
+        XCTAssertFalse(updated)
+        XCTAssertFalse(lease6.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+    }
+
+    func testHelperEditorSheetAndOpsControllerLeaseAndNetworkEnforcement() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let existingHelper = HelperDTO(id: "hlp_existing", tenantId: "t", name: "Old Name", kind: "goal")
+
+        // 1. Active stamped workspace passes captured lease to helpers.create & helpers.update via HelperEditorSheet.
+        let countBeforeHelper = await bridge.requests.count
+        let createRes = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: nil,
+            workspace: first,
+            oneSentence: "Track releases",
+            name: "Release Tracker",
+            descriptionText: "Tracks release status",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_test1"
+        )
+        XCTAssertTrue(createRes.succeeded)
+        XCTAssertNotNil(createRes.created)
+
+        let updateRes = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: existingHelper,
+            workspace: first,
+            oneSentence: "",
+            name: "New Name",
+            descriptionText: "Updated",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_test2"
+        )
+        XCTAssertTrue(updateRes.succeeded)
+        let helperReqs = await bridge.requests.dropFirst(countBeforeHelper).filter {
+            $0.type == "helpers.create" || $0.type == "helpers.update"
+        }
+        XCTAssertEqual(helperReqs.count, 2)
+        XCTAssertTrue(helperReqs.allSatisfy { $0.workspaceScope == "one" && $0.workspaceGeneration == 1 })
+
+        // 2. Active stamped workspace binds ops.agents.list and ops.compute.refresh to lease.
+        let countBeforeOps = await bridge.requests.count
+        await store.opsController.refreshAgents(workspace: first)
+        await store.opsController.refreshCompute(workspace: first)
+        XCTAssertEqual(store.opsController.state.agents.first?.id, "ag_one/1")
+        XCTAssertEqual(store.opsController.state.computers.first?.computerId, "comp_one/1")
+        let opsReqs = await bridge.requests.dropFirst(countBeforeOps).filter {
+            $0.type == "ops.agents.list" || $0.type == "ops.compute.refresh"
+        }
+        XCTAssertEqual(opsReqs.count, 2)
+        XCTAssertTrue(opsReqs.allSatisfy { $0.workspaceScope == "one" && $0.workspaceGeneration == 1 })
+
+        // 3. In-flight ops.agents.list and ops.compute.refresh paused across workspace switch cannot write stale state.
+        await bridge.pause()
+        let staleAgents = Task { await store.opsController.refreshAgents(workspace: first) }
+        try await bridge.waitForRequest(count: 1)
+
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        let second = try XCTUnwrap(store.currentWorkspace)
+        XCTAssertTrue(store.opsController.state.agents.isEmpty)
+        await bridge.resume()
+        await staleAgents.value
+        XCTAssertTrue(store.opsController.state.agents.isEmpty)
+
+        // 4. Stale lease `first` is rejected before dispatch for HelperEditorSheet and OpsController.
+        let countBeforeStale = await bridge.requests.count
+        let staleCreate = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: nil,
+            workspace: first,
+            oneSentence: "Stale",
+            name: "Stale Helper",
+            descriptionText: "Should not send",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_stale"
+        )
+        XCTAssertFalse(staleCreate.succeeded)
+        let staleUpdate = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: existingHelper,
+            workspace: first,
+            oneSentence: "",
+            name: "Stale Rename",
+            descriptionText: "",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_stale2"
+        )
+        XCTAssertFalse(staleUpdate.succeeded)
+        await store.opsController.refreshAgents(workspace: first)
+        await store.opsController.refreshCompute(workspace: first)
+        let countAfterStale = await bridge.requests.count
+        XCTAssertEqual(countBeforeStale, countAfterStale)
+
+        // 5. Unconfirmed workspace blocks network helpers.create/update and ops reads.
+        var unconfirmed = snapshot("two", generation: 3, account: "b", verified: false)
+        unconfirmed.online = true
+        await activate(unconfirmed, in: store)
+        let unconfirmedLease = try XCTUnwrap(store.currentWorkspace)
+        let countBeforeUnconfirmed = await bridge.requests.count
+        _ = await store.createHelper(name: "Blocked", kind: .goal, description: "Blocked", workspace: unconfirmedLease)
+        _ = await store.updateHelper(helperId: "hlp_existing", patch: HelperUpdatePatch(name: "Blocked"), workspace: unconfirmedLease)
+        await store.opsController.refreshAgents(workspace: unconfirmedLease)
+        await store.opsController.refreshCompute(workspace: unconfirmedLease)
+        let countAfterUnconfirmed = await bridge.requests.count
+        XCTAssertEqual(countBeforeUnconfirmed, countAfterUnconfirmed)
+
+        // 6. WORKSPACE_CHANGED from ops.agents.list and ops.compute.refresh retires current workspace.
+        await activate(snapshot("two", generation: 4, account: "b"), in: store)
+        let opsLease1 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "ops.agents.list")
+        await store.opsController.refreshAgents(workspace: opsLease1)
+        XCTAssertFalse(opsLease1.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+
+        await activate(snapshot("two", generation: 5, account: "b"), in: store)
+        let opsLease2 = try XCTUnwrap(store.currentWorkspace)
+        await bridge.rejectNextDispatch(ofType: "ops.compute.refresh")
+        await store.opsController.refreshCompute(workspace: opsLease2)
+        XCTAssertFalse(opsLease2.isCurrent)
+        XCTAssertNil(store.currentWorkspace)
+        XCTAssertTrue(store.roomsScope.rooms.isEmpty)
+
+        // 7. Legacy bridge keeps compatibility for helpers.create/update and ops.agents.list/ops.compute.refresh.
+        await activate(snapshot(nil, generation: nil, verified: nil), in: store)
+        let legacy = try XCTUnwrap(store.currentWorkspace)
+        let countBeforeLegacy = await bridge.requests.count
+        let legacyCreate = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: nil,
+            workspace: legacy,
+            oneSentence: "Legacy",
+            name: "Legacy Helper",
+            descriptionText: "Legacy desc",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_legacy"
+        )
+        XCTAssertTrue(legacyCreate.succeeded)
+        let legacyUpdate = await HelperEditorSheet.submitEditor(
+            store: store,
+            editing: existingHelper,
+            workspace: legacy,
+            oneSentence: "",
+            name: "Legacy Updated",
+            descriptionText: "Legacy desc",
+            ruleText: "",
+            selectedKind: .goal,
+            followUpAnswer: "",
+            enableReminder: false,
+            reminderConfirmed: false,
+            confirmKindChangePause: false,
+            idempotencyKey: "mob_hlp_legacy2"
+        )
+        XCTAssertTrue(legacyUpdate.succeeded)
+        await store.opsController.refreshAgents(workspace: legacy)
+        await store.opsController.refreshCompute(workspace: legacy)
+        XCTAssertEqual(store.opsController.state.agents.first?.id, "ag_legacy/0")
+        XCTAssertEqual(store.opsController.state.computers.first?.computerId, "comp_legacy/0")
+        let legacyReqs = await bridge.requests.dropFirst(countBeforeLegacy).filter {
+            ["helpers.create", "helpers.update", "ops.agents.list", "ops.compute.refresh"].contains($0.type)
+        }
+        XCTAssertEqual(legacyReqs.count, 4)
+        XCTAssertTrue(legacyReqs.allSatisfy { $0.workspaceScope == nil && $0.workspaceGeneration == nil })
+        _ = second
+    }
+
+    func testLiveNeedsYouDecisionCardLeaseBinding() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        let card = DecisionCardDTO(decisionId: "dec_live_1", kind: "runtime_permission", status: "pending", title: "Approve deploy", version: 1)
+        let submission = DecisionSubmission(decision: DecisionVerb.approve, expectedVersion: 1)
+        let firstBinding = LiveNeedsYouDecisionLease(roomId: "r", card: card, workspace: first)
+
+        // 1. Active stamped workspace binds both loadConnections and submit to captured lease.
+        let countBeforeActive = await bridge.requests.count
+        let conns = await firstBinding.loadConnections(in: store)
+        XCTAssertEqual(conns.first?.id, "conn_one/1")
+        let submitRes = await firstBinding.submit(submission, in: store)
+        XCTAssertTrue(submitRes.ok)
+        let stampedReqs = await bridge.requests.dropFirst(countBeforeActive).filter {
+            $0.type == "settings.integrations.get" || $0.type == "rooms.decideCard"
+        }
+        XCTAssertEqual(stampedReqs.count, 2)
+        XCTAssertTrue(stampedReqs.allSatisfy { $0.workspaceScope == "one" && $0.workspaceGeneration == 1 })
+
+        // 2. Switching workspace invalidates captured LiveNeedsYouDecisionLease before any request.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        let countBeforeStale = await bridge.requests.count
+        let staleConns = await firstBinding.loadConnections(in: store)
+        let staleSubmit = await firstBinding.submit(submission, in: store)
+        XCTAssertTrue(staleConns.isEmpty)
+        XCTAssertFalse(staleSubmit.ok)
+        let nilBinding = LiveNeedsYouDecisionLease(roomId: "r", card: card, workspace: nil)
+        let nilConns = await nilBinding.loadConnections(in: store)
+        let nilSubmit = await nilBinding.submit(submission, in: store)
+        XCTAssertTrue(nilConns.isEmpty)
+        XCTAssertFalse(nilSubmit.ok)
+        let countAfterStale = await bridge.requests.count
+        XCTAssertEqual(countBeforeStale, countAfterStale)
+
+        // 3. Legacy bridge keeps compatibility without workspace stamps.
+        await activate(snapshot(nil, generation: nil, verified: nil), in: store)
+        let legacy = try XCTUnwrap(store.currentWorkspace)
+        let legacyBinding = LiveNeedsYouDecisionLease(roomId: "r", card: card, workspace: legacy)
+        let countBeforeLegacy = await bridge.requests.count
+        let legacyConns = await legacyBinding.loadConnections(in: store)
+        XCTAssertEqual(legacyConns.first?.id, "conn_legacy/0")
+        let legacySubmit = await legacyBinding.submit(submission, in: store)
+        XCTAssertTrue(legacySubmit.ok)
+        let legacyReqs = await bridge.requests.dropFirst(countBeforeLegacy).filter {
+            $0.type == "settings.integrations.get" || $0.type == "rooms.decideCard"
+        }
+        XCTAssertEqual(legacyReqs.count, 2)
+        XCTAssertTrue(legacyReqs.allSatisfy { $0.workspaceScope == nil && $0.workspaceGeneration == nil })
+    }
+
+    func testRefreshLiveCenterFailedRecoveryClearsIsRefreshing() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+
+        // 1. Retired workspace re-leases in control snapshot, then scoped content read fails -> isRefreshing must clear.
+        store.retireWorkspaceContent()
+        XCTAssertNil(store.currentWorkspace)
+        await bridge.failNextSnapshot()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing, "Failed content read after re-lease must clear isRefreshing")
+        XCTAssertEqual(store.currentWorkspace?.scope, "one")
+
+        // 2. Active workspace hits WORKSPACE_CHANGED in inbox.refresh, re-leases in control snapshot,
+        // then scoped content read fails -> isRefreshing must clear.
+        await bridge.rejectNextDispatch(ofType: "inbox.refresh")
+        await bridge.failNextSnapshot()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing, "Failed recovery after inbox.refresh WORKSPACE_CHANGED must clear isRefreshing")
+        XCTAssertEqual(store.currentWorkspace?.scope, "one")
+
+        // 3. Retired workspace fails to re-lease (unverified core) -> isRefreshing must clear.
+        await bridge.select(snapshot(nil, generation: nil, verified: false))
+        store.retireWorkspaceContent()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing, "Failed re-lease on unverified core must clear isRefreshing")
+        XCTAssertNil(store.currentWorkspace)
+
+        // 4. Control snapshot failure during refreshLiveCenter -> isRefreshing must clear.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        await bridge.failNextControlSnapshot()
+        await store.refreshLiveCenter()
+        XCTAssertFalse(store.isRefreshing, "Control snapshot failure must clear isRefreshing")
+    }
+
+    func testRoomChatViewContextMenuCopyWorkspaceLeaseGuard() async throws {
+        let store = makeStore()
+        await activate(snapshot("one", generation: 1, account: "a"), in: store)
+        let first = try XCTUnwrap(store.currentWorkspace)
+        var copiedTexts: [String] = []
+
+        // 1. Nil workspace is blocked.
+        store.dismissToast()
+        let nilCopied = RoomChatView.copyMessageTextIfCurrent(
+            "secret-nil",
+            workspace: nil,
+            in: store,
+            language: .en,
+            writePasteboard: { copiedTexts.append($0) }
+        )
+        XCTAssertFalse(nilCopied)
+        XCTAssertTrue(copiedTexts.isEmpty)
+        XCTAssertNil(store.toastMessage)
+
+        // 2. Active workspace succeeds.
+        let activeCopied = RoomChatView.copyMessageTextIfCurrent(
+            "hello-one",
+            workspace: first,
+            in: store,
+            language: .en,
+            writePasteboard: { copiedTexts.append($0) }
+        )
+        XCTAssertTrue(activeCopied)
+        XCTAssertEqual(copiedTexts, ["hello-one"])
+        XCTAssertNotNil(store.toastMessage)
+
+        // 3. Stale lease after workspace switch is blocked.
+        await activate(snapshot("two", generation: 2, account: "b"), in: store)
+        let second = try XCTUnwrap(store.currentWorkspace)
+        store.dismissToast()
+        let staleCopied = RoomChatView.copyMessageTextIfCurrent(
+            "secret-one",
+            workspace: first,
+            in: store,
+            language: .en,
+            writePasteboard: { copiedTexts.append($0) }
+        )
+        XCTAssertFalse(staleCopied)
+        XCTAssertEqual(copiedTexts, ["hello-one"])
+        XCTAssertNil(store.toastMessage)
+
+        // 4. Locked workspace blocks previously captured lease.
+        await store.triggerLockNow()
+        let lockedCopied = RoomChatView.copyMessageTextIfCurrent(
+            "secret-two",
+            workspace: second,
+            in: store,
+            language: .en,
+            writePasteboard: { copiedTexts.append($0) }
+        )
+        XCTAssertFalse(lockedCopied)
+        XCTAssertEqual(copiedTexts, ["hello-one"])
+        XCTAssertNil(store.toastMessage)
     }
 }

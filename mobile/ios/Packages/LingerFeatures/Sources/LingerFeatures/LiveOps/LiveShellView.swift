@@ -201,9 +201,11 @@ public struct LiveShellView: View {
                 .environment(\.townLanguage, language)
             }
         }
-        .task {
-            if !store.opsController.state.agentsLoaded && !store.opsController.state.agentsLoading {
-                await store.opsController.refreshAgents(silent: true)
+        .task(id: store.currentWorkspace?.id) {
+            if let workspace = store.currentWorkspace,
+               !store.opsController.state.agentsLoaded && !store.opsController.state.agentsLoading
+            {
+                await store.opsController.refreshAgents(silent: true, workspace: workspace)
             }
         }
     }

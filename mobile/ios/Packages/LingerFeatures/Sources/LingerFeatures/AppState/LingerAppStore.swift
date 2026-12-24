@@ -495,6 +495,12 @@ public final class LingerAppStore {
         self.simulatedOfflineOverride = launchConfig.simulateOffline
         self.opsController = OpsController(
             gateway: CoreBridgeOpsGateway(bridge: bridge),
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            generationProvider: { [weak self] in self?.hubGeneration ?? 0 },
+            canUseWorkspaceNetwork: { [weak self] in self?.canUseWorkspaceNetwork ?? false },
+            onWorkspaceChanged: { [weak self] lease in
+                self?.retireWorkspaceIfCurrent(lease)
+            },
             onToast: { [weak self] message, isError in
                 self?.showToast(message, isError: isError)
             }
@@ -524,6 +530,7 @@ public final class LingerAppStore {
                 guard let self, self.hubLoadGeneration != nil else { return false }
                 return !refresh || self.core.demoMode || (self.core.isConnected && self.effectiveOnline)
             },
+            canUseWorkspaceNetwork: { [weak self] in self?.canUseWorkspaceNetwork ?? false },
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
             isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
@@ -1097,8 +1104,8 @@ public final class LingerAppStore {
     func performRefreshAllScopes(
         scopes: [String] = ["core", "hosts", "discovered", "rooms", "live", "library", "settings"],
         willLoadHelpers: Bool = false
-    ) async -> ScopeRefreshOwnership? {
-        guard !connectingHost else { return nil }
+    ) async -> ScopeRefreshResult {
+        guard !connectingHost else { return ScopeRefreshResult(ownership: nil, completed: false) }
         let generation = hubGeneration
         let epoch = workspaceEpoch
         let initialWorkspace = currentWorkspace
@@ -1115,12 +1122,12 @@ public final class LingerAppStore {
                   !Task.isCancelled,
                   resp.ok,
                   resp.unchanged != true,
-                  resp.rev >= lastSnapshotRev else { return nil }
+                  resp.rev >= lastSnapshotRev else { return ScopeRefreshResult(ownership: nil, completed: false) }
             lastSnapshotRev = resp.rev
             if control.contains("core") {
                 guard let decodedCore = resp.decodeScope(CoreScopeDTO.self, forKey: "core") else {
                     retireWorkspaceContent()
-                    return nil
+                    return ScopeRefreshResult(ownership: nil, completed: false)
                 }
                 let prevDemo = core.demoMode
                 let prevRelayPending = core.relayPendingCode
@@ -1232,6 +1239,17 @@ public final class LingerAppStore {
         let postControlGeneration = hubGeneration
         let postControlEpoch = workspaceEpoch
         let postControlWorkspace = currentWorkspace
+        func currentPostControlOwnership() -> ScopeRefreshOwnership? {
+            guard postControlGeneration == hubGeneration,
+                  postControlEpoch == workspaceEpoch,
+                  let activeWorkspace = postControlWorkspace,
+                  activeWorkspace === currentWorkspace else { return nil }
+            return ScopeRefreshOwnership(
+                generation: postControlGeneration,
+                epoch: postControlEpoch,
+                workspace: activeWorkspace
+            )
+        }
         var contentApplied = content.isEmpty
         if !content.isEmpty, simulatedActiveHostOverride == nil,
            let workspace = postControlWorkspace, workspace === currentWorkspace
@@ -1262,31 +1280,36 @@ public final class LingerAppStore {
         guard !Task.isCancelled,
               postControlGeneration == hubGeneration,
               postControlEpoch == workspaceEpoch,
-              postControlWorkspace === currentWorkspace else { return nil }
+              postControlWorkspace === currentWorkspace
+        else {
+            return ScopeRefreshResult(ownership: currentPostControlOwnership(), completed: false)
+        }
         if reloadHelpers, generation == hubLoadGeneration {
             await helpersController.loadHelpers()
             guard !Task.isCancelled,
                   postControlGeneration == hubGeneration,
                   postControlEpoch == workspaceEpoch,
-                  postControlWorkspace === currentWorkspace else { return nil }
+                  postControlWorkspace === currentWorkspace
+            else {
+                return ScopeRefreshResult(ownership: currentPostControlOwnership(), completed: false)
+            }
         }
         let nextDiagnostics = await bridge.diagnostics()
         guard !Task.isCancelled,
               postControlGeneration == hubGeneration,
               postControlEpoch == workspaceEpoch,
-              postControlWorkspace === currentWorkspace else { return nil }
+              postControlWorkspace === currentWorkspace
+        else {
+            return ScopeRefreshResult(ownership: currentPostControlOwnership(), completed: false)
+        }
         diagnostics = nextDiagnostics
-        guard contentApplied,
-              !connectingHost,
-              !core.biometricLocked,
-              !lockController.isLocked,
-              let activeWorkspace = postControlWorkspace,
-              activeWorkspace === currentWorkspace else { return nil }
-        return ScopeRefreshOwnership(
-            generation: postControlGeneration,
-            epoch: postControlEpoch,
-            workspace: activeWorkspace
-        )
+        let ownership = currentPostControlOwnership()
+        let completed = contentApplied
+            && !connectingHost
+            && !core.biometricLocked
+            && !lockController.isLocked
+            && ownership != nil
+        return ScopeRefreshResult(ownership: ownership, completed: completed)
     }
 
     // MARK: - Bonjour LAN Discovery

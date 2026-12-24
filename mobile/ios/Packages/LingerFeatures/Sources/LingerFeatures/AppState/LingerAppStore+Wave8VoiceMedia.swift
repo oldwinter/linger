@@ -211,9 +211,7 @@ extension LingerAppStore {
             metrics: [],
             workspace: workspace,
             onWorkspaceChanged: { [weak self] in
-                if workspace === self?.currentWorkspace {
-                    self?.retireWorkspaceContent()
-                }
+                self?.retireWorkspaceIfCurrent(workspace)
             }
         )
         guard generation == hubGeneration, workspace === currentWorkspace else { return }

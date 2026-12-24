@@ -36,6 +36,7 @@ public final class HelpersController {
     // Dependencies
     private let bridge: any CoreBridgeClient
     private let canLoadList: (Bool) -> Bool
+    private let canUseWorkspaceNetwork: () -> Bool
     private let isDemoMode: () -> Bool
     private let isOffline: () -> Bool
     private let languageProvider: () -> AppLanguagePreference
@@ -51,6 +52,7 @@ public final class HelpersController {
     public init(
         bridge: any CoreBridgeClient,
         canLoadList: @escaping (Bool) -> Bool = { _ in true },
+        canUseWorkspaceNetwork: @escaping () -> Bool = { true },
         isDemoMode: @escaping () -> Bool,
         isOffline: @escaping () -> Bool,
         languageProvider: @escaping () -> AppLanguagePreference,
@@ -60,6 +62,7 @@ public final class HelpersController {
     ) {
         self.bridge = bridge
         self.canLoadList = canLoadList
+        self.canUseWorkspaceNetwork = canUseWorkspaceNetwork
         self.isDemoMode = isDemoMode
         self.isOffline = isOffline
         self.languageProvider = languageProvider
@@ -333,8 +336,11 @@ public final class HelpersController {
         sourceNoteContent: String = "",
         sourceHelperId: String = "",
         reusedLessons: [String] = [],
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> HelperDTO? {
+        if let workspace, !workspace.isCurrent { return nil }
         let gen = scopeGeneration
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return nil }
@@ -417,6 +423,9 @@ public final class HelpersController {
             return created
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return nil }
+        }
         busyAction = "create"
         error = nil
         var obj: [String: JSONValue] = [
@@ -461,8 +470,27 @@ public final class HelpersController {
             obj["reused_lessons"] = .array(reusedLessons.map { .string($0) })
         }
 
-        let resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj))
-        guard gen == scopeGeneration else { return nil }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return nil
+            }
+            resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj), workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return nil
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return nil
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.create", payload: .object(obj))
+            guard gen == scopeGeneration else { return nil }
+        }
         busyAction = nil
 
         if resp.ok, let data = resp.data,
@@ -470,6 +498,7 @@ public final class HelpersController {
            let created = try? helperObj.decode(HelperDTO.self)
         {
             await onRefreshScopes(["helpers", "rooms", "work", "library"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return nil }
             await loadHelpers(refresh: false)
             return created
         } else {
@@ -488,8 +517,11 @@ public final class HelpersController {
     public func updateHelper(
         helperId: String,
         patch: HelperUpdatePatch,
-        confirmKindChange: Bool = false
+        confirmKindChange: Bool = false,
+        workspace: WorkspaceLease? = nil,
+        onWorkspaceChanged: (@MainActor () -> Void)? = nil
     ) async -> Bool {
+        if let workspace, !workspace.isCurrent { return false }
         let gen = scopeGeneration
         if patch.isEmpty { return true }
 
@@ -514,6 +546,9 @@ public final class HelpersController {
             return true
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return false }
+        }
         busyAction = "update"
         error = nil
         var obj: [String: JSONValue] = ["helper_id": .string(helperId)]
@@ -523,12 +558,33 @@ public final class HelpersController {
         if let kind = patch.kind { obj["kind"] = .string(kind.wireValue) }
         if confirmKindChange { obj["confirm_kind_change"] = .bool(true) }
 
-        let resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj))
-        guard gen == scopeGeneration else { return false }
+        let resp: ActionResponseDTO
+        if let workspace {
+            guard workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+            resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj), workspace: workspace)
+            if resp.code == "WORKSPACE_CHANGED" {
+                if gen == scopeGeneration { busyAction = nil }
+                onWorkspaceChanged?()
+                workspace.invalidate()
+                return false
+            }
+            guard gen == scopeGeneration, workspace.isCurrent else {
+                if gen == scopeGeneration { busyAction = nil }
+                return false
+            }
+        } else {
+            resp = await bridge.dispatch(type: "helpers.update", payload: .object(obj))
+            guard gen == scopeGeneration else { return false }
+        }
         busyAction = nil
         if resp.ok {
             await onRefreshScopes(["helpers", "library", "rooms"])
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadDetail(helperId: helperId, refresh: false)
+            guard gen == scopeGeneration, workspace?.isCurrent ?? true else { return false }
             await loadHelpers(refresh: false)
             return true
         } else {
@@ -1026,7 +1082,9 @@ public final class HelpersController {
                     kind: newHelperKind,
                     description: title,
                     sourceNoteTitle: title,
-                    sourceNoteContent: content
+                    sourceNoteContent: content,
+                    workspace: workspace,
+                    onWorkspaceChanged: onWorkspaceChanged
                 )
                 guard workspace?.isCurrent ?? true else { return false }
                 if created != nil {
@@ -1038,6 +1096,9 @@ public final class HelpersController {
             return false
         }
 
+        if let workspace {
+            guard workspace.isCurrent, workspace.scope == nil || canUseWorkspaceNetwork() else { return false }
+        }
         busyAction = "from_conversation"
         let isReuse = mode == "existing"
         var obj: [String: JSONValue] = [
@@ -1075,9 +1136,9 @@ public final class HelpersController {
                 workspace: workspace
             )
             if planResp.code == "WORKSPACE_CHANGED" {
-                busyAction = nil
-                workspace.invalidate()
+                if gen == scopeGeneration { busyAction = nil }
                 onWorkspaceChanged?()
+                workspace.invalidate()
                 return false
             }
             guard gen == scopeGeneration, workspace.isCurrent else {
@@ -1106,8 +1167,8 @@ public final class HelpersController {
             )
             if resp.code == "WORKSPACE_CHANGED" {
                 if gen == scopeGeneration { busyAction = nil }
-                workspace.invalidate()
                 onWorkspaceChanged?()
+                workspace.invalidate()
                 return false
             }
             guard gen == scopeGeneration, workspace.isCurrent else {

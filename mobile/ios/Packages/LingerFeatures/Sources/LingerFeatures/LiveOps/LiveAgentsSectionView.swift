@@ -209,9 +209,9 @@ public struct LiveAgentsSectionView: View {
                 .environment(\.townLanguage, language)
             }
         }
-        .task {
-            if !ui.agentsLoaded && !ui.agentsLoading {
-                await controller.refreshAgents()
+        .task(id: store.currentWorkspace?.id) {
+            if let workspace = store.currentWorkspace, !ui.agentsLoaded && !ui.agentsLoading {
+                await controller.refreshAgents(workspace: workspace)
             }
         }
     }

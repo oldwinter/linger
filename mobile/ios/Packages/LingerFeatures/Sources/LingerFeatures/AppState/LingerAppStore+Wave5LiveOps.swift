@@ -112,10 +112,11 @@ extension LingerAppStore {
     public func selectLiveSubTab(_ tab: LiveTabKey) {
         liveSubTab = tab
         liveFilterState.activeTab = tab
+        guard let workspace = currentWorkspace else { return }
         if tab == .agents && !opsController.state.agentsLoaded && !opsController.state.agentsLoading {
-            Task { await opsController.refreshAgents() }
+            Task { await opsController.refreshAgents(workspace: workspace) }
         } else if tab == .compute && !opsController.state.computeLoaded && !opsController.state.computeLoading {
-            Task { await opsController.refreshCompute() }
+            Task { await opsController.refreshCompute(workspace: workspace) }
         }
     }
 
@@ -342,8 +343,20 @@ extension LingerAppStore {
                 return
             }
         }
-        guard let refreshed = await performRefreshAllScopes(scopes: ["core", "rooms", "live", "library"]) else { return }
-        guard liveRefreshSequence == sequence,
+        let result = await performRefreshAllScopes(scopes: ["core", "rooms", "live", "library"])
+        if let ownership = result.ownership,
+           liveRefreshSequence == sequence,
+           ownership.generation == hubGeneration,
+           ownership.epoch == workspaceEpoch,
+           ownership.workspace === currentWorkspace
+        {
+            ownedGeneration = ownership.generation
+            ownedEpoch = ownership.epoch
+            ownedWorkspace = ownership.workspace
+        }
+        guard result.completed,
+              let refreshed = result.ownership,
+              liveRefreshSequence == sequence,
               !Task.isCancelled,
               !connectingHost,
               !core.biometricLocked,
@@ -351,17 +364,14 @@ extension LingerAppStore {
               refreshed.generation == hubGeneration,
               refreshed.epoch == workspaceEpoch,
               refreshed.workspace === currentWorkspace else { return }
-        ownedGeneration = refreshed.generation
-        ownedEpoch = refreshed.epoch
-        ownedWorkspace = refreshed.workspace
         guard canUseWorkspaceNetwork else { return }
         if liveSubTab == .agents {
             isRefreshing = true
-            await opsController.refreshAgents()
+            await opsController.refreshAgents(workspace: refreshed.workspace)
         } else if liveSubTab == .compute {
             isRefreshing = true
             let cid = opsController.state.selectedComputerId
-            await opsController.refreshCompute(computerId: cid.isEmpty ? nil : cid)
+            await opsController.refreshCompute(computerId: cid.isEmpty ? nil : cid, workspace: refreshed.workspace)
         }
         guard liveRefreshSequence == sequence,
               hubGeneration == ownedGeneration,
@@ -885,11 +895,13 @@ extension LingerAppStore {
     }
 
     internal func handleWave5DirtyScopes(_ dirty: [String]) async {
-        await opsController.onDirty(dirty: dirty, activeTab: liveSubTab)
+        guard let workspace = currentWorkspace else { return }
+        await opsController.onDirty(dirty: dirty, activeTab: liveSubTab, workspace: workspace)
+        guard workspace === currentWorkspace else { return }
         if case .runWatch(let roomId, let runId) = liveNavigationPath.last,
            RunPresentationFold.shouldReload(dirty: dirty, runId: runId)
         {
-            await syncRunPresentation(roomId: roomId, runId: runId)
+            await syncRunPresentation(roomId: roomId, runId: runId, workspace: workspace)
         }
     }
 

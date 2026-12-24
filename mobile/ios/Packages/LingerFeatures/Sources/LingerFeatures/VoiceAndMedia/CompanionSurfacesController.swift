@@ -1151,8 +1151,8 @@ public final class CompanionSurfacesController {
             resp = await bridge.dispatch(type: "pinned.create", payload: .object(payload), workspace: workspace)
             if resp.code == "WORKSPACE_CHANGED" {
                 if hostEpoch == epoch { pinnedMutating = false }
-                workspace.invalidate()
                 onWorkspaceChanged?()
+                workspace.invalidate()
                 return false
             }
             guard hostEpoch == epoch, workspace.isCurrent else {
