@@ -45,6 +45,7 @@ import { PanelResizeHandle } from "./panel-resize-handle";
 import { RoomSettingsPanel } from "../room-settings-panel";
 import { RoomInfoPanel } from "./room-info-panel";
 import type { PanelTask } from "./panel-task";
+import { panelTabText } from "./panel-tab-label";
 import { PanelTabStrip, type PanelCreateChoice } from "./panel-tab-strip";
 import type { PanelAgentInfoSubTab } from "./panel-tab-types";
 import { isPanelCollectionTab, type PanelTab } from "./panel-tab-types";
@@ -261,8 +262,8 @@ export function TaskSidebar({
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
-  // In macOS Electron inactive document tabs expose a writable AXValue (#2069).
-  // Keep the whole strip consistent while Files or any document is open.
+  // The macOS Electron Files and document switcher exposed settable inactive
+  // tabs. Keep the group consistent even when another view is selected.
   const asButtons =
     desktopPlatform() === "darwin" && tabs.some((tab) => tab.kind === "file");
   const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
@@ -550,6 +551,8 @@ export function TaskSidebar({
             const hidden = tabId !== activeTabId;
             return (
               <div
+                // Voice commands read the referenced button's text, which can be a single icon mark.
+                aria-label={asButtons ? panelTabText(tab, t).label : undefined}
                 aria-labelledby={`panel-tab-${tabId}`}
                 className={hidden ? "hidden" : "flex h-full min-h-0 flex-col"}
                 hidden={hidden || undefined}
