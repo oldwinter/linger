@@ -611,7 +611,9 @@ describe("ActionCenterDrawer", () => {
       within(waitingRegion).getByRole("link", { name: /PR #402/ }),
     ).toHaveAttribute("href", "https://github.com/oldwinter/linger/pull/402");
     fireEvent.click(
-      within(waitingRegion).getByRole("button", { name: "Resume" }),
+      within(waitingRegion).getByRole("button", {
+        name: "Resume #42 · Wait for PR #402 CI",
+      }),
     );
     await waitFor(() =>
       expect(resumeCalls).toEqual([
@@ -1107,7 +1109,9 @@ describe("ActionCenterDrawer", () => {
       ),
     ).toBeVisible();
     expect(
-      within(waitingRegion).getByRole("button", { name: "Resume" }),
+      within(waitingRegion).getByRole("button", {
+        name: "Resume #42 · Wait for PR #402 CI",
+      }),
     ).toBeInTheDocument();
 
     // Verify zh-CN localization as well.

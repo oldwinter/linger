@@ -1931,10 +1931,10 @@ describe("Activity Popover regressions (Codex Round 1)", () => {
     // P2-3: Hover Done & Close buttons are disabled on running managed task
     const actions = screen.getByTestId("live-center-work-item-actions-wi-p23");
     const doneBtn = within(actions).getByRole("button", {
-      name: "Mark completed",
+      name: "Mark completed #99 · Running Managed Task",
     });
     const closeBtn = within(actions).getByRole("button", {
-      name: "Close as not planned",
+      name: "Close as not planned #99 · Running Managed Task",
     });
     expect(doneBtn).toBeDisabled();
     expect(closeBtn).toBeDisabled();
@@ -3485,7 +3485,7 @@ describe("Activity Popover regressions (Codex Round 2)", () => {
 
     // Wait for both routine and Up Next suggestion rows to load
     const routineBtn = await screen.findByRole("button", {
-      name: /Morning Deploy Check/i,
+      name: /^Morning Deploy Check\b/,
     });
     expect(await screen.findByText(/Review nightly alert/i)).toBeVisible();
 

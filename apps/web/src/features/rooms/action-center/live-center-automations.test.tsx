@@ -158,6 +158,21 @@ describe("LiveCenterAutomationsSection", () => {
     );
 
     expect(await screen.findByText("Check staging health")).toBeVisible();
+    const unnamed = screen.getAllByRole("button", {
+      name: /^Run now Untitled automation · Codex/,
+    });
+    expect(unnamed).toHaveLength(2);
+    expect(unnamed[0]).toHaveAccessibleName(
+      /^Run now Untitled automation · Codex · .+ \(2\/2\)$/,
+    );
+    expect(unnamed[1]).toHaveAccessibleName(
+      /^Run now Untitled automation · Codex · .+ \(1\/2\)$/,
+    );
+    for (const button of unnamed) {
+      expect(button).not.toHaveAccessibleName(
+        /rt-|room-a|Check staging|Second line/,
+      );
+    }
     expect(screen.getByText("Untitled automation")).toBeVisible();
     expect(screen.queryByText("Ignored null cadence")).toBeNull();
     expect(screen.queryByText("Ignored empty cadence kind")).toBeNull();
@@ -182,6 +197,86 @@ describe("LiveCenterAutomationsSection", () => {
       screen.getByText(zhCN.actionCenter.untitledAutomation),
     ).toBeVisible();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "targets same-name automations by room across filtering and reordering (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const { routinePause, routineRunNow } =
+        language === "en"
+          ? { routinePause: "Pause", routineRunNow: "Run now" }
+          : zhCN.agentTaskSidebar;
+      const runtime = createTestTeamHubRuntime();
+      const tenantId = runtime.seed.tenant.id;
+      const owner = runtime.seed.identity.actors[0]!;
+      const rooms = ["Atlas", "Nova"].map((name, index) =>
+        makeRoom(tenantId, owner, `room-${index}`, name, `agent-${index}`),
+      );
+      const items = rooms.map((room, index) =>
+        makeRoutine(tenantId, owner.id, {
+          id: `private-${index}`,
+          name: "Digest",
+          room_id: room.id,
+        }),
+      );
+      const calls = vi.fn();
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+          items,
+          page: { has_more: false },
+        }))
+        .on("POST", "/v0/routines/{routineId}/run", ({ params }) => {
+          calls("run", params.routineId);
+          return items.find((item) => item.id === params.routineId);
+        })
+        .on("PATCH", "/v0/routines/{routineId}", ({ params, body }) => {
+          calls("toggle", params.routineId, body);
+          return items.find((item) => item.id === params.routineId);
+        });
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const section = (query: string) => (
+        <QueryClientProvider client={client}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveCenterAutomationsSection
+              agentActorId={null}
+              compact
+              nowMs={0}
+              onJumpToRoom={vi.fn()}
+              query={query}
+              rooms={rooms}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+      const view = render(section(""));
+      const run = `${routineRunNow} Digest · Nova`;
+      fireEvent.click(await screen.findByRole("button", { name: run }));
+      await waitFor(() =>
+        expect(calls).toHaveBeenCalledWith("run", "private-1"),
+      );
+      view.rerender(section("Atlas"));
+      expect(screen.queryByRole("button", { name: run })).toBeNull();
+      items.reverse();
+      await client.invalidateQueries();
+      view.rerender(section(""));
+      expect(screen.getAllByRole("listitem")[0]).toHaveAttribute(
+        "data-testid",
+        "live-center-routine-private-1",
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: `${routinePause} Digest · Atlas` }),
+      );
+      await waitFor(() =>
+        expect(calls.mock.calls).toEqual([
+          ["run", "private-1"],
+          ["toggle", "private-0", { enabled: false, expected_revision: 3 }],
+        ]),
+      );
+    },
+  );
 
   it("isolates per-routine locks so toggling Routine B while Routine A is in flight never unlocks Routine A or emits duplicate PATCH/POST", async () => {
     const runtime = createTestTeamHubRuntime();
@@ -281,9 +376,15 @@ describe("LiveCenterAutomationsSection", () => {
 
     const rowA = await screen.findByTestId("live-center-routine-rt-a");
     const rowB = screen.getByTestId("live-center-routine-rt-b");
-    const pauseA = within(rowA).getByRole("button", { name: "Pause" });
-    const pauseB = within(rowB).getByRole("button", { name: "Pause" });
-    const runA = within(rowA).getByRole("button", { name: "Run now" });
+    const pauseA = within(rowA).getByRole("button", {
+      name: "Pause Morning digest · Codex",
+    });
+    const pauseB = within(rowB).getByRole("button", {
+      name: "Pause Evening digest · Codex",
+    });
+    const runA = within(rowA).getByRole("button", {
+      name: "Run now Morning digest · Codex",
+    });
 
     // Start toggling Routine A -> Routine A locks, Routine B remains interactive.
     fireEvent.click(pauseA);
@@ -309,7 +410,9 @@ describe("LiveCenterAutomationsSection", () => {
     patchResolvers.get("rt-b")?.();
     await waitFor(() =>
       expect(
-        within(rowB).getByRole("button", { name: "Resume" }),
+        within(rowB).getByRole("button", {
+          name: "Resume Evening digest · Codex",
+        }),
       ).not.toBeDisabled(),
     );
     expect(pauseA).toBeDisabled();
@@ -318,7 +421,9 @@ describe("LiveCenterAutomationsSection", () => {
     patchResolvers.get("rt-a")?.();
     await waitFor(() =>
       expect(
-        within(rowA).getByRole("button", { name: "Resume" }),
+        within(rowA).getByRole("button", {
+          name: "Resume Morning digest · Codex",
+        }),
       ).not.toBeDisabled(),
     );
     expect(patchCalls.filter((call) => call.routineId === "rt-a")).toHaveLength(
@@ -326,11 +431,15 @@ describe("LiveCenterAutomationsSection", () => {
     );
 
     // Re-enable Routine B and test Run now synchronous double-click guard.
-    const resumeB = within(rowB).getByRole("button", { name: "Resume" });
+    const resumeB = within(rowB).getByRole("button", {
+      name: "Resume Evening digest · Codex",
+    });
     fireEvent.click(resumeB);
     await waitFor(() => expect(patchResolvers.has("rt-b")).toBe(true));
     patchResolvers.get("rt-b")?.();
-    const runB = await within(rowB).findByRole("button", { name: "Run now" });
+    const runB = await within(rowB).findByRole("button", {
+      name: "Run now Evening digest · Codex",
+    });
     fireEvent.click(runB);
     fireEvent.click(runB);
     await waitFor(() => expect(runB).toBeDisabled());
@@ -403,8 +512,12 @@ describe("LiveCenterAutomationsSection", () => {
     );
 
     const row = await screen.findByTestId("live-center-routine-rt-err");
-    const pauseBtn = within(row).getByRole("button", { name: "Pause" });
-    const runBtn = within(row).getByRole("button", { name: "Run now" });
+    const pauseBtn = within(row).getByRole("button", {
+      name: "Pause Health check · Codex",
+    });
+    const runBtn = within(row).getByRole("button", {
+      name: "Run now Health check · Codex",
+    });
     const initialFetches = fetchCount;
 
     // HTTP 500 on PATCH surfaces a danger toast and triggers cache refresh.
@@ -663,10 +776,12 @@ describe("LiveCenterAutomationsSection", () => {
     expect(within(listenerRow).getByText("Listening")).toBeVisible();
     // Listener supports Pause/Resume but not Run now.
     expect(
-      within(listenerRow).queryByRole("button", { name: "Run now" }),
+      within(listenerRow).queryByRole("button", { name: /^Run now/ }),
     ).toBeNull();
     expect(
-      within(listenerRow).getByRole("button", { name: "Pause" }),
+      within(listenerRow).getByRole("button", {
+        name: "Pause Inbox triage · Agent 15",
+      }),
     ).toBeVisible();
   });
 

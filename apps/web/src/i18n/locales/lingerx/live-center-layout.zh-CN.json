@@ -2,6 +2,7 @@
   "liveCenterLayoutLingerx": {
     "awaitingApprovalByAgentTooltip": "{agent} 正在等待审批",
     "delegatedExecutionTooltip": "发起：{owner} · 执行 Agent：{executor}",
+    "rowAction": "{action} {target}",
     "runningByAgentDurationTooltip": "{agent} 正在运行 · {duration}",
     "runningByAgentTooltip": "{agent} 正在运行",
     "subtitleActiveAgents": {

@@ -2,6 +2,8 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type { TenantRunningTask } from "../use-room-activity";
 import { LiveCenterWorkItemRow } from "./live-center-rows";
@@ -353,16 +355,79 @@ it("renders an opaque hover quick-action tray without translucent --app-hover bl
   expect(within(actions).getAllByRole("button")).toHaveLength(4);
 
   fireEvent.click(
-    within(actions).getByRole("button", { name: "Mark completed" }),
+    within(actions).getByRole("button", {
+      name: `Mark completed #637 · ${entry.item.title}`,
+    }),
   );
   fireEvent.click(
-    within(actions).getByRole("button", { name: "Close as not planned" }),
+    within(actions).getByRole("button", {
+      name: `Close as not planned #637 · ${entry.item.title}`,
+    }),
   );
   fireEvent.click(within(actions).getByRole("button", { name: /Open chat/i }));
   expect(onDoneItem).toHaveBeenCalledTimes(1);
   expect(onCloseItem).toHaveBeenCalledTimes(1);
   expect(onJumpToRoom).toHaveBeenCalledWith("room-perf", undefined);
 });
+
+it.each(["en", "zh-CN"] as const)(
+  "targets same-title actions by visible number after filtering and reordering (%s)",
+  async (language) => {
+    const actions =
+      language === "en"
+        ? {
+            rowActionDone: "Mark completed",
+            rowActionSnooze: "Snooze",
+            rowActionClose: "Close as not planned",
+            snoozeTomorrow: "Tomorrow",
+          }
+        : zhCN.agentTaskSidebar;
+    const calls = vi.fn();
+    const rows = (numbers: number[]) => (
+      <>
+        {numbers.map((number) => (
+          <LiveCenterWorkItemRow
+            entry={
+              createTestWorkItemEntry({ id: `internal-${number}`, number })
+                .entry
+            }
+            key={number}
+            locale={language}
+            nowMs={0}
+            onCloseItem={() => calls(number, "close")}
+            onDoneItem={() => calls(number, "done")}
+            onOpen={() => calls(number, "open")}
+            onSnooze={(preset) => calls(number, preset)}
+            tenantId="tenant"
+          />
+        ))}
+      </>
+    );
+    try {
+      await setLanguage(language);
+      const view = render(rows([12, 13]));
+      expect(screen.getByRole("button", { name: /#13 Review/ })).toBeEnabled();
+      const button = (action: string, number: number) =>
+        screen.getByRole("button", { name: `${action} #${number} · Review` });
+      fireEvent.click(button(actions.rowActionDone, 13));
+      view.rerender(rows([12]));
+      fireEvent.click(button(actions.rowActionClose, 12));
+      view.rerender(rows([]));
+      view.rerender(rows([13, 12]));
+      fireEvent.click(button(actions.rowActionSnooze, 13));
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: actions.snoozeTomorrow }),
+      );
+      expect(calls.mock.calls).toEqual([
+        [13, "done"],
+        [12, "close"],
+        [13, "tomorrow"],
+      ]);
+    } finally {
+      await setLanguage("en");
+    }
+  },
+);
 
 it("omits the hover action overlay and keeps the timestamp visible when a closed row has no actions", () => {
   const { entry } = createTestWorkItemEntry({

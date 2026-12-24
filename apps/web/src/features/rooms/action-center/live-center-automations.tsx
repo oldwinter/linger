@@ -52,6 +52,7 @@ import { routinesMessages as rm } from "../task-sidebar/routines.messages";
 import { roomDisplayName } from "./action-center-room-avatar";
 import { isRoomArchivedOrInactiveDirectPeer } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterLayoutMessages as lm } from "./live-center-layout.messages";
 import {
   LIVE_CENTER_HOVER_ACTION_FADE,
   LIVE_CENTER_HOVER_ACTION_TRAY,
@@ -213,6 +214,66 @@ function parseTimestampOrInfinity(value: unknown): number {
   if (typeof value !== "string" || !value) return Infinity;
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? Infinity : parsed;
+}
+
+// Never borrow the rendered title or subtitle here. They can contain the
+// instruction preview or an external delivery target.
+function automationActionTargets(
+  entries: readonly AggregatedRoutineEntry[],
+  untitled: string,
+  nowMs: number,
+  locale: string,
+) {
+  const rows = entries.map((entry) => {
+    const { routine, room, roomId, roomName } = entry;
+    const routineName = safeTrim(routine.name);
+    const name =
+      (routineName !== routine.id && routineName) ||
+      (isListenerRoutine(routine) &&
+        connectedAppDisplayName(routine.listener?.app)) ||
+      untitled;
+    const context = safeTrim(roomName);
+    const target =
+      context &&
+      context !== name &&
+      context !== roomId &&
+      context !== room?.direct_peer?.id
+        ? `${name} · ${context}`
+        : name;
+    return {
+      entry,
+      target: target.replace(/\s+/g, " "),
+      needsLabel: name !== routineName,
+    };
+  });
+
+  const collisions = () => {
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const group = groups.get(row.target);
+      if (group) group.push(row);
+      else groups.set(row.target, [row]);
+    }
+    return [...groups.values()].filter((group) => group.length > 1);
+  };
+  for (const group of collisions()) {
+    for (const row of group) {
+      const { enabled, next_run_at: next } = row.entry.routine;
+      if (enabled && next && Number.isFinite(parseTimestampOrInfinity(next))) {
+        row.target += ` · ${formatCompactFutureTime(next, nowMs, locale)}`;
+      }
+    }
+  }
+  // An identical schedule (or two paused rows) has no further public detail.
+  // Keep the tie-break stable across list reorders without reading out IDs.
+  for (const group of collisions()) {
+    group.sort((a, b) => a.entry.routine.id.localeCompare(b.entry.routine.id));
+    group.forEach((row, index) => {
+      row.target += ` (${index + 1}/${group.length})`;
+      row.needsLabel = true;
+    });
+  }
+  return rows;
 }
 
 function isRoomArchivedOrInactive(
@@ -416,7 +477,12 @@ function LiveCenterAutomationsSectionConnected({
         </p>
       ) : (
         <div className="flex flex-col gap-0.5" role="list">
-          {visibleEntries.map((entry) => {
+          {automationActionTargets(
+            visibleEntries,
+            t(m.untitledAutomation),
+            nowMs,
+            locale,
+          ).map(({ entry, target, needsLabel }) => {
             const { room, roomId, roomName, routine } = entry;
             const scheduled = isScheduled(routine);
             const listener = isListenerRoutine(routine);
@@ -441,6 +507,9 @@ function LiveCenterAutomationsSectionConnected({
               safeTrim(routine.name) ||
               (listener ? listenerApp : instructionLine) ||
               t(m.untitledAutomation);
+            const toggleLabel = t(
+              routine.enabled ? tm.routinePause : tm.routineResume,
+            );
             const nextLabel = !routine.enabled
               ? t(tm.routinePaused)
               : listener || isEventListener
@@ -500,6 +569,7 @@ function LiveCenterAutomationsSectionConnected({
                 role="listitem"
               >
                 <button
+                  aria-label={needsLabel ? target : undefined}
                   className={cn(
                     "flex min-w-0 flex-1 items-center gap-2 text-left",
                     "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -525,7 +595,13 @@ function LiveCenterAutomationsSectionConnected({
                       setEditingEntry({ room, roomId, routine });
                     }
                   }}
-                  title={roomName ? `${title} · ${roomName}` : title}
+                  title={
+                    needsLabel
+                      ? target
+                      : roomName
+                        ? `${title} · ${roomName}`
+                        : title
+                  }
                   type="button"
                 >
                   <span className="flex size-4 shrink-0 items-center justify-center text-app-muted">
@@ -584,7 +660,10 @@ function LiveCenterAutomationsSectionConnected({
                   <span className={LIVE_CENTER_HOVER_ACTION_TRAY}>
                     {scheduled && routine.enabled && runtime ? (
                       <button
-                        aria-label={t(tm.routineRunNow)}
+                        aria-label={t(lm.rowAction, {
+                          action: t(tm.routineRunNow),
+                          target,
+                        })}
                         className={LIVE_CENTER_HOVER_ICON_BTN}
                         disabled={isBusy}
                         onClick={() => handleRunRoutineNow(entry)}
@@ -596,15 +675,14 @@ function LiveCenterAutomationsSectionConnected({
                     ) : null}
                     {runtime ? (
                       <button
-                        aria-label={t(
-                          routine.enabled ? tm.routinePause : tm.routineResume,
-                        )}
+                        aria-label={t(lm.rowAction, {
+                          action: toggleLabel,
+                          target,
+                        })}
                         className={LIVE_CENTER_HOVER_ICON_BTN}
                         disabled={isBusy}
                         onClick={() => handleToggleRoutine(entry)}
-                        title={t(
-                          routine.enabled ? tm.routinePause : tm.routineResume,
-                        )}
+                        title={toggleLabel}
                         type="button"
                       >
                         <Icon
@@ -614,7 +692,10 @@ function LiveCenterAutomationsSectionConnected({
                       </button>
                     ) : null}
                     <button
-                      aria-label={t(m.openRoomAria, { name: roomName })}
+                      aria-label={t(lm.rowAction, {
+                        action: t(m.openInRoom),
+                        target,
+                      })}
                       className={LIVE_CENTER_HOVER_ICON_BTN}
                       onClick={() => onJumpToRoom(roomId)}
                       title={t(m.openRoomAria, { name: roomName })}
