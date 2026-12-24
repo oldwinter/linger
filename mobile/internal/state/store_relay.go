@@ -459,11 +459,10 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 			if stale || bgCtx.Err() != nil {
 				return
 			}
-			if errors.Is(err, api.ErrUnauthorized) {
+			if identityDenied(err) {
 				s.mu.Lock()
 				if s.connGen == myGen {
-					s.phase = PhaseExpired
-					s.transientError = i18n.T("state.err.session_expired_device")
+					s.setRelayRefreshFailureLocked(err)
 				}
 				s.mu.Unlock()
 				s.notify()
@@ -506,8 +505,7 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	if err := s.RefreshActiveHost(reqCtx); err != nil {
 		s.mu.Lock()
 		if s.connGen == myGen {
-			s.phase = PhaseReconnecting
-			s.transientError = api.PresentError(err)
+			s.setRelayRefreshFailureLocked(err)
 		}
 		s.mu.Unlock()
 		s.startRealtime(client, myGen)
@@ -543,6 +541,17 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	}
 	s.notify()
 	return nil
+}
+
+// setRelayRefreshFailureLocked preserves the access error while selecting a
+// terminal phase for identity denial. Callers hold s.mu.
+func (s *AppStore) setRelayRefreshFailureLocked(err error) {
+	if identityDenied(err) {
+		s.phase = PhaseExpired
+	} else {
+		s.phase = PhaseReconnecting
+	}
+	s.transientError = api.PresentError(err)
 }
 
 func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {

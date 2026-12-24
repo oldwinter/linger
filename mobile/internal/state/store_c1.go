@@ -1472,6 +1472,10 @@ func (s *AppStore) RunningTasksForRoom(roomID string) []api.TenantRunningTask {
 		return nil
 	}
 	s.mu.RLock()
+	if s.biometricLocked || s.phase == PhaseExpired || (s.workspaceGen != 0 && s.outboxSessionLocked().Scope == "") {
+		s.mu.RUnlock()
+		return nil
+	}
 	list := s.runningTasksByRoom[roomID]
 	var out []api.TenantRunningTask
 	if len(list) > 0 {

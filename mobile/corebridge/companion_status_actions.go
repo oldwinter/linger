@@ -127,7 +127,7 @@ func (r *Runtime) handleSettingsCompanionStatus(ctx context.Context) (SettingsCo
 		}
 	}
 
-	if r.store.Client() == nil {
+	if r.store.SessionFor(ctx).Client == nil {
 		if snap.CompanionCloudStatus != nil {
 			out.Companion = snap.CompanionCloudStatus
 		}

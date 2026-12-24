@@ -110,19 +110,20 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		// Loss of tenant access is an authoritative directory update for
 		// a previously verified session. It is not proof of a tenantless
 		// workspace. Hide its data and leave the original database intact.
+		accessErr := tenantErr
 		s.mu.Lock()
 		if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq {
 			s.mu.Unlock()
 			return context.Canceled
 		}
 		if !errors.Is(tenantErr, api.ErrUnauthorized) && s.workspaceScope != "" {
-			_, tenantErr = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
+			_, _ = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
 		}
 		s.appliedRefreshSeq = myRefreshSeq
 		s.expireWorkspaceLocked()
 		s.mu.Unlock()
 		s.notify()
-		return tenantErr
+		return accessErr
 	}
 	tenantID := ""
 	if len(tenants) > 0 {

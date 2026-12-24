@@ -345,8 +345,8 @@ func (r *Runtime) dispatchSettingsDepthAction(
 	}
 }
 
-func (r *Runtime) requireConnectedTenant(action string) (*api.Client, string, string, error) {
-	client := r.store.Client()
+func (r *Runtime) requireConnectedTenant(ctx context.Context, action string) (*api.Client, string, string, error) {
+	client := r.store.SessionFor(ctx).Client
 	snap := r.store.Snapshot()
 	tid := strings.TrimSpace(snap.TenantID)
 	if client == nil || tid == "" {
@@ -355,8 +355,8 @@ func (r *Runtime) requireConnectedTenant(action string) (*api.Client, string, st
 	return client, tid, "", nil
 }
 
-func (r *Runtime) requireConnectedClient(action string) (*api.Client, string, error) {
-	client := r.store.Client()
+func (r *Runtime) requireConnectedClient(ctx context.Context, action string) (*api.Client, string, error) {
+	client := r.store.SessionFor(ctx).Client
 	if client == nil {
 		return nil, "NOT_CONNECTED", fmt.Errorf("corebridge: connect to a host before %s", action)
 	}
@@ -378,7 +378,7 @@ func (r *Runtime) handleSettingsRulesList(ctx context.Context) (any, string, err
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).listRules(), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("listing rules")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "listing rules")
 	if err != nil {
 		return nil, code, err
 	}
@@ -407,7 +407,7 @@ func (r *Runtime) handleSettingsRulesPromote(ctx context.Context, payload json.R
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("promoting a rule")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "promoting a rule")
 	if err != nil {
 		return nil, code, err
 	}
@@ -437,7 +437,7 @@ func (r *Runtime) handleSettingsRulesPin(ctx context.Context, payload json.RawMe
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("pinning a rule")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "pinning a rule")
 	if err != nil {
 		return nil, code, err
 	}
@@ -468,7 +468,7 @@ func (r *Runtime) handleSettingsRulesEdit(ctx context.Context, payload json.RawM
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("editing a rule")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "editing a rule")
 	if err != nil {
 		return nil, code, err
 	}
@@ -504,7 +504,7 @@ func (r *Runtime) handleSettingsRulesMandate(ctx context.Context, payload json.R
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("updating rule mandate")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "updating rule mandate")
 	if err != nil {
 		return nil, code, err
 	}
@@ -533,7 +533,7 @@ func (r *Runtime) handleSettingsRulesDelete(ctx context.Context, payload json.Ra
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("deleting a rule")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "deleting a rule")
 	if err != nil {
 		return nil, code, err
 	}
@@ -550,7 +550,7 @@ func (r *Runtime) handleSettingsProfileGet(ctx context.Context) (any, string, er
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).getProfile(), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("loading profile")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "loading profile")
 	if err != nil {
 		return nil, code, err
 	}
@@ -648,7 +648,7 @@ func (r *Runtime) handleSettingsProfileSaveAccount(ctx context.Context, payload 
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).saveAccount(patch), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("saving account profile")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "saving account profile")
 	if err != nil {
 		return nil, code, err
 	}
@@ -675,7 +675,7 @@ func (r *Runtime) handleSettingsProfileSavePersonal(ctx context.Context, payload
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).savePersonal(baseRevID, md), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("saving personal profile")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "saving personal profile")
 	if err != nil {
 		return nil, code, err
 	}
@@ -712,7 +712,7 @@ func (r *Runtime) handleSettingsProfileDeleteInsight(ctx context.Context, payloa
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("deleting insight")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "deleting insight")
 	if err != nil {
 		return nil, code, err
 	}
@@ -731,7 +731,7 @@ func (r *Runtime) handleSettingsIntegrationsGet(ctx context.Context) (any, strin
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).getIntegrations(), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("loading integrations")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "loading integrations")
 	if err != nil {
 		return nil, code, err
 	}
@@ -837,7 +837,7 @@ func (r *Runtime) handleSettingsIntegrationsCheckConnection(ctx context.Context,
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("checking connection status")
+	client, code, err := r.requireConnectedClient(ctx, "checking connection status")
 	if err != nil {
 		return nil, code, err
 	}
@@ -867,7 +867,7 @@ func (r *Runtime) handleSettingsIntegrationsToggleAutoReminders(ctx context.Cont
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("updating auto reminders")
+	client, code, err := r.requireConnectedClient(ctx, "updating auto reminders")
 	if err != nil {
 		return nil, code, err
 	}
@@ -897,7 +897,7 @@ func (r *Runtime) handleSettingsIntegrationsDisconnectConnection(ctx context.Con
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("disconnecting external connection")
+	client, code, err := r.requireConnectedClient(ctx, "disconnecting external connection")
 	if err != nil {
 		return nil, code, err
 	}
@@ -926,7 +926,7 @@ func (r *Runtime) handleSettingsIntegrationsGrantsList(ctx context.Context, payl
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("listing connection agent grants")
+	client, code, err := r.requireConnectedClient(ctx, "listing connection agent grants")
 	if err != nil {
 		return nil, code, err
 	}
@@ -968,7 +968,7 @@ func (r *Runtime) handleSettingsIntegrationsGrantsSet(ctx context.Context, paylo
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("updating connection agent grant")
+	client, code, err := r.requireConnectedClient(ctx, "updating connection agent grant")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1002,7 +1002,7 @@ func (r *Runtime) handleSettingsIntegrationsSearchSaveKey(ctx context.Context, p
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("saving web search key")
+	client, code, err := r.requireConnectedClient(ctx, "saving web search key")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1039,7 +1039,7 @@ func (r *Runtime) handleSettingsIntegrationsSearchDeleteKey(ctx context.Context,
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("removing web search key")
+	client, code, err := r.requireConnectedClient(ctx, "removing web search key")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1075,7 +1075,7 @@ func (r *Runtime) handleSettingsIntegrationsSearchSetDefault(ctx context.Context
 		}
 		return res, "", nil
 	}
-	client, code, err := r.requireConnectedClient("updating default web search backend")
+	client, code, err := r.requireConnectedClient(ctx, "updating default web search backend")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1116,7 +1116,7 @@ func (r *Runtime) handleSettingsIntegrationsVoiceSaveKey(ctx context.Context, pa
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).saveVoiceKey(provider), "", nil
 	}
-	client, code, err := r.requireConnectedClient("saving voice provider key")
+	client, code, err := r.requireConnectedClient(ctx, "saving voice provider key")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1365,7 +1365,7 @@ func (r *Runtime) handleSettingsPrivacyOverview(ctx context.Context, payload jso
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).getPrivacyOverview(strings.TrimSpace(p.ComputerID)), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("loading privacy router")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "loading privacy router")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1434,7 +1434,7 @@ func (r *Runtime) handleSettingsPrivacyUpdatePolicy(ctx context.Context, payload
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).updatePrivacyPolicy(compID, patch), "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("updating privacy policy")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "updating privacy policy")
 	if err != nil {
 		return nil, code, err
 	}
@@ -1476,7 +1476,7 @@ func (r *Runtime) handleSettingsPrivacyDecide(ctx context.Context, payload json.
 		}
 		return res, "", nil
 	}
-	client, tid, code, err := r.requireConnectedTenant("submitting privacy decision")
+	client, tid, code, err := r.requireConnectedTenant(ctx, "submitting privacy decision")
 	if err != nil {
 		return nil, code, err
 	}

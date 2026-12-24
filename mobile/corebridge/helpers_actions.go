@@ -121,8 +121,8 @@ func helperHasGoal(h helpers.Helper, goalID string) bool {
 	return false
 }
 
-func (r *Runtime) isSameHelperHostTenant(snap state.Snapshot, client *api.Client, hostKey, tenantID string) bool {
-	if client == nil || r.store.Client() != client {
+func (r *Runtime) isSameHelperHostTenant(ctx context.Context, snap state.Snapshot, client *api.Client, hostKey, tenantID string) bool {
+	if client == nil || r.store.SessionFor(ctx).Client != client {
 		return false
 	}
 	if helperCreateHostKey(snap, client) != hostKey {
@@ -162,7 +162,7 @@ func (r *Runtime) reconcileCreatedHelperMutation(ctx context.Context, rec helper
 
 	readCandidate := func() (helpers.Helper, bool, state.Snapshot, bool) {
 		snap := r.store.Snapshot()
-		same := r.isSameHelperHostTenant(snap, rec.client, rec.hostKey, rec.tenantID)
+		same := r.isSameHelperHostTenant(ctx, snap, rec.client, rec.hostKey, rec.tenantID)
 		if !same {
 			return helpers.Helper{}, false, snap, false
 		}
@@ -414,7 +414,7 @@ func (r *Runtime) handleHelpersList(ctx context.Context, payload json.RawMessage
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
-	if p.Refresh && r.store.Client() != nil && !r.hasDemo() {
+	if p.Refresh && r.store.SessionFor(ctx).Client != nil && !r.hasDemo() {
 		if err := r.store.RefreshActiveHost(ctx); err != nil {
 			snap := r.store.Snapshot()
 			if len(snap.Helpers) == 0 {
@@ -448,7 +448,7 @@ func (r *Runtime) handleHelpersDetail(ctx context.Context, payload json.RawMessa
 	if hid == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: helper_id is required")
 	}
-	if p.Refresh && r.store.Client() != nil && !r.hasDemo() {
+	if p.Refresh && r.store.SessionFor(ctx).Client != nil && !r.hasDemo() {
 		_ = r.store.RefreshActiveHost(ctx)
 	}
 	snap := r.store.Snapshot()
@@ -467,7 +467,7 @@ func (r *Runtime) handleHelpersDetail(ctx context.Context, payload json.RawMessa
 
 	var msgs []api.Message
 	if h.RoomID != "" {
-		if client := r.store.Client(); client != nil && !r.hasDemo() {
+		if client := r.store.SessionFor(ctx).Client; client != nil && !r.hasDemo() {
 			_ = r.store.LoadRoomMessages(ctx, h.RoomID, false)
 			if len(h.Sources) == 0 {
 				if page, err := client.ListRoomDocuments(ctx, h.RoomID, docsRoomLimit, ""); err == nil && len(page.Items) > 0 {

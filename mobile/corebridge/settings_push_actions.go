@@ -128,7 +128,7 @@ func (r *Runtime) handlePushSyncLiveActivityGrant(ctx context.Context, payload j
 		return res, "", nil
 	}
 
-	if r.store.Snapshot().ActiveHost == nil || r.store.Client() == nil {
+	if r.store.Snapshot().ActiveHost == nil || r.store.SessionFor(ctx).Client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before syncing Live Activity grants")
 	}
 
@@ -175,7 +175,7 @@ func (r *Runtime) handlePushClearLiveActivityGrant(ctx context.Context, payload 
 		return res, "", nil
 	}
 
-	if r.store.Client() == nil {
+	if r.store.SessionFor(ctx).Client == nil {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before clearing Live Activity grants")
 	}
 

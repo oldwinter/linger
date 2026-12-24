@@ -831,7 +831,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.UnpairHost(ctx, p.HostID); err != nil {
 			return nil, "", err
 		}
-		if r.store.Client() == nil {
+		if r.store.SessionFor(ctx).Client == nil {
 			r.mu.Lock()
 			r.httpClient = nil
 			r.mu.Unlock()
@@ -1281,7 +1281,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 				Demo:           true,
 			}, "", nil
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		snap := r.store.Snapshot()
 		if client == nil || snap.TenantID == "" {
 			return nil, "NOT_CONNECTED", errors.New("corebridge: connect to a host before starting voice")
@@ -1335,7 +1335,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		snap := r.store.Snapshot()
 		if client == nil {
 			return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
@@ -1359,7 +1359,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.hasDemo() {
 			return map[string]any{"closed": true, "demo": true}, "", nil
 		}
-		client := r.store.Client()
+		client := r.store.SessionFor(ctx).Client
 		if client == nil {
 			return map[string]any{"closed": true}, "", nil
 		}
@@ -1856,9 +1856,9 @@ func (r *Runtime) buildLiveScope(snap state.Snapshot, demo *demoState) LiveScope
 // connected over Noise_XK Relay or LAN Noise WS, snap.ActiveEndpoint is wss://
 // or ws:// while api.Client tunnels HTTP requests over the E2EE transport using
 // its synthetic https:// base URL.
-func (r *Runtime) mediaBaseEndpoint(activeEndpoint string) string {
+func (r *Runtime) mediaBaseEndpoint(ctx context.Context, activeEndpoint string) string {
 	base := ""
-	if client := r.store.Client(); client != nil {
+	if client := r.store.SessionFor(ctx).Client; client != nil {
 		base = client.BaseURL()
 	}
 	return mediaEndpoint(activeEndpoint, base)

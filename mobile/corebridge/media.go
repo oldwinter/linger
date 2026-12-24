@@ -356,7 +356,7 @@ func mediaExtension(contentType, rawURL string) string {
 // necessarily change sessions.
 func workspaceAction(action string) bool {
 	switch strings.SplitN(action, ".", 2)[0] {
-	case "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater", "push", "settings", "diagnostics":
+	case "host", "lifecycle", "pair", "auth", "prefs", "discovery", "qr", "demo", "updater", "push", "diagnostics":
 		return false
 	}
 	return true

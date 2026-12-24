@@ -457,3 +457,58 @@ func TestWorkspacePauseAdvancesOnce(t *testing.T) {
 		t.Fatalf("duplicate loss advanced generation to %d, want %d", got, after)
 	}
 }
+
+func TestRunningTasksForRoomRequiresWorkspaceAccess(t *testing.T) {
+	store := NewAppStore(Options{
+		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+		DataDir:     t.TempDir(),
+	})
+	defer store.Close()
+
+	store.runningTasksByRoom = map[string][]api.TenantRunningTask{
+		"room_1": {{TaskID: "task_1"}},
+	}
+	if got := store.RunningTasksForRoom("room_1"); len(got) != 1 || got[0].TaskID != "task_1" {
+		t.Fatalf("unscoped tasks = %+v, want task_1", got)
+	}
+
+	store.biometricLocked = true
+	if got := store.RunningTasksForRoom("room_1"); len(got) != 0 {
+		t.Fatalf("biometric-locked tasks = %+v, want none", got)
+	}
+	store.biometricLocked = false
+	store.workspaceGen = 1
+	store.workspaceScope = ""
+	if got := store.RunningTasksForRoom("room_1"); len(got) != 0 {
+		t.Fatalf("unbound workspace tasks = %+v, want none", got)
+	}
+}
+
+func TestRelayRefreshAccessDeniedExpiresWithoutDroppingError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "401", err: api.ErrUnauthorized},
+		{name: "403", err: &api.APIError{StatusCode: 403, Code: "TENANT_ACCESS_DENIED", Message: "synthetic denial"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewAppStore(Options{
+				ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+				DataDir:     t.TempDir(),
+			})
+			defer store.Close()
+			store.mu.Lock()
+			store.setRelayRefreshFailureLocked(tc.err)
+			phase, message := store.phase, store.transientError
+			store.mu.Unlock()
+			if phase != PhaseExpired {
+				t.Fatalf("phase = %v, want %v", phase, PhaseExpired)
+			}
+			if strings.TrimSpace(message) == "" {
+				t.Fatal("transient error was cleared")
+			}
+		})
+	}
+}
