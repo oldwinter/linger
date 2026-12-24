@@ -523,6 +523,233 @@ func (r *recordingAndroidProgressNotifier) counts() (shown, cancels int) {
 	return len(r.shown), len(r.cancels)
 }
 
+func (r *recordingAndroidProgressNotifier) cancelIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.cancels...)
+}
+
+func TestSetSuspendedBiometricLockResetsLiveActivityAndBlocksStaleBeforeReverify(t *testing.T) {
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+	srv.HostID = "host_la_suspend"
+	srv.HostName = "Host LA Suspend"
+	srv.SeedAllFixtures()
+
+	var blockMe atomic.Bool
+	meEntered := make(chan struct{})
+	releaseMe := make(chan struct{})
+	var meOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseMe) })
+	}
+	defer release()
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if blockMe.Load() && r.URL.Path == "/v0/me" {
+			meOnce.Do(func() { close(meEntered) })
+			<-releaseMe
+		}
+		return false
+	})
+
+	const relayHostID = "cccccccccccccccccccccccccccccccc"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_la_suspend",
+		Name:           "Host LA Suspend",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     srv.URL,
+		TLS:            true,
+		TLSFingerprint: srv.Fingerprint,
+		RelayHostID:    relayHostID,
+		AddedAt:        time.Unix(100, 0).UTC(),
+	}
+	_ = cfgStore.UpsertHost(host)
+	_ = cfgStore.SaveSecret(host.ID, srv.ValidToken)
+
+	prov := &fakePushProvider{}
+	notifier := &recordingAndroidProgressNotifier{}
+	store := state.NewAppStore(state.Options{
+		ConfigStore:             cfgStore,
+		DataDir:                 t.TempDir(),
+		PushProvider:            prov,
+		AndroidProgressNotifier: notifier,
+	})
+	defer store.Close()
+	store.StartPushBridge()
+
+	emitLiveActivity := func(ts int64, label string) {
+		raw, _ := json.Marshal(map[string]any{
+			"kind":                pushbridge.KindLiveActivity,
+			"event":               pushbridge.LiveActivityEventStart,
+			"timestamp":           ts,
+			"host_id":             relayHostID,
+			"room_id":             "room_ops",
+			"active_count":        1,
+			"primary_agent_label": label,
+			"state":               "working",
+			"risk_tier":           "low",
+		})
+		prov.emitMessage(raw)
+	}
+
+	waitCancels := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			_, c := notifier.counts()
+			if c >= want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d AndroidProgressNotifier cancels, got %d", want, c)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	if err := store.SetBiometricPreference(true); err != nil {
+		t.Fatalf("SetBiometricPreference(true): %v", err)
+	}
+
+	emitLiveActivity(1001, "Pre-Suspend Agent")
+	if shown, cancels := notifier.counts(); shown != 1 || cancels != 0 {
+		t.Fatalf("expected 1 ShowOrUpdate and 0 cancels before suspend, got shown=%d cancels=%d", shown, cancels)
+	}
+	if lh := store.Snapshot().LiveHandoff; lh == nil || lh.Payload.PrimaryAgentLabel != "Pre-Suspend Agent" {
+		t.Fatalf("expected active LiveHandoff before suspend, got %+v", lh)
+	}
+	genBeforeSuspend := store.Snapshot().WorkspaceGeneration
+
+	// 1. OS suspend with BiometricLock enabled enters biometric lock, bumps workspaceGen once,
+	// clears LiveHandoff, and cancels AndroidProgressNotifier state exactly once.
+	store.SetSuspended(true)
+	waitCancels(1)
+
+	if !store.IsBiometricLocked() {
+		t.Fatal("expected SetSuspended(true) with BiometricLock=true to lock store")
+	}
+	genLocked := store.Snapshot().WorkspaceGeneration
+	if genLocked != genBeforeSuspend+1 {
+		t.Fatalf("expected WorkspaceGeneration to advance by 1 on suspend lock (%d -> %d), got %d", genBeforeSuspend, genBeforeSuspend+1, genLocked)
+	}
+	if lh := store.Snapshot().LiveHandoff; lh != nil {
+		t.Fatalf("expected nil LiveHandoff after SetSuspended(true), got %+v", lh)
+	}
+	if ids := notifier.cancelIDs(); len(ids) != 1 || ids[0] != relayHostID {
+		t.Fatalf("expected single AndroidProgressNotifier cancel for %q, got %v", relayHostID, ids)
+	}
+
+	// Repeated SetSuspended(true) or SetBiometricLocked(true) while already locked must be idempotent.
+	store.SetSuspended(true)
+	store.SetBiometricLocked(true)
+	if got := store.Snapshot().WorkspaceGeneration; got != genLocked {
+		t.Fatalf("expected WorkspaceGeneration %d unchanged on redundant lock calls, got %d", genLocked, got)
+	}
+	emitLiveActivity(1002, "Locked While Suspended")
+	if shown, cancels := notifier.counts(); shown != 1 || cancels != 1 {
+		t.Fatalf("locked suspend push leaked or triggered extra cancel: shown=%d cancels=%d", shown, cancels)
+	}
+
+	// 2. Resuming from OS suspend while still biometric locked keeps LiveHandoff cleared and gated.
+	store.SetSuspended(false)
+	if !store.IsBiometricLocked() || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("expected store to remain locked with nil LiveHandoff on foreground before unlock, locked=%v lh=%+v", store.IsBiometricLocked(), store.Snapshot().LiveHandoff)
+	}
+	emitLiveActivity(1003, "Foreground Still Locked")
+	if shown, _ := notifier.counts(); shown != 1 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("locked foreground push leaked: shown=%d lh=%+v", shown, store.Snapshot().LiveHandoff)
+	}
+
+	// 3. Unlocking biometrics before /v0/me re-verification completes must advance workspaceGen,
+	// keep stale LiveHandoff cleared, and reject incoming Live Activity payloads until verified.
+	blockMe.Store(true)
+	store.SetBiometricLocked(false)
+	select {
+	case <-meEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unlock re-verification /v0/me request")
+	}
+
+	if store.IsBiometricLocked() {
+		t.Fatal("expected store unlocked after SetBiometricLocked(false)")
+	}
+	if got := store.Snapshot().WorkspaceGeneration; got != genLocked+1 {
+		t.Fatalf("expected WorkspaceGeneration to advance by 1 on unlock (%d -> %d), got %d", genLocked, genLocked+1, got)
+	}
+	if store.OutboxSession().Verified {
+		t.Fatal("expected OutboxSession().Verified=false before /v0/me completes")
+	}
+	if lh := store.Snapshot().LiveHandoff; lh != nil {
+		t.Fatalf("stale LiveHandoff returned on unlock before re-verification: %+v", lh)
+	}
+
+	emitLiveActivity(1004, "Unverified Post-Unlock")
+	if got := store.UpdateLiveHandoff(pushbridge.LiveActivityPushPayload{
+		Kind:              pushbridge.KindLiveActivity,
+		Event:             pushbridge.LiveActivityEventStart,
+		Timestamp:         1005,
+		HostID:            relayHostID,
+		RoomID:            "room_ops",
+		ActiveCount:       1,
+		PrimaryAgentLabel: "Direct Unverified Post-Unlock",
+		State:             "working",
+		RiskTier:          "low",
+	}); got != nil {
+		t.Fatalf("UpdateLiveHandoff unexpectedly succeeded before re-verification: %+v", got)
+	}
+	if shown, cancels := notifier.counts(); shown != 1 || cancels != 1 || store.Snapshot().LiveHandoff != nil {
+		t.Fatalf("pre-reverify Live Activity leaked: shown=%d cancels=%d lh=%+v", shown, cancels, store.Snapshot().LiveHandoff)
+	}
+
+	// 4. Completing /v0/me re-verification keeps stale pre-suspend state cleared and accepts fresh payloads
+	// (including one with a lower timestamp than pre-suspend, proving HandoffProgressTracker was reset).
+	blockMe.Store(false)
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for !store.OutboxSession().Verified {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for OutboxSession().Verified after /v0/me release")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lh := store.Snapshot().LiveHandoff; lh != nil {
+		t.Fatalf("stale LiveHandoff resurfaced after re-verification: %+v", lh)
+	}
+
+	emitLiveActivity(1000, "Fresh Post-Reverify Agent")
+	if shown, cancels := notifier.counts(); shown != 2 || cancels != 1 {
+		t.Fatalf("expected 2nd ShowOrUpdate after re-verification, got shown=%d cancels=%d", shown, cancels)
+	}
+	if lh := store.Snapshot().LiveHandoff; lh == nil || lh.Payload.PrimaryAgentLabel != "Fresh Post-Reverify Agent" {
+		t.Fatalf("expected fresh LiveHandoff after re-verification, got %+v", lh)
+	}
+
+	// 5. With BiometricLock disabled, SetSuspended(true) must not lock or clear LiveHandoff.
+	if err := store.SetBiometricPreference(false); err != nil {
+		t.Fatalf("SetBiometricPreference(false): %v", err)
+	}
+	store.SetSuspended(true)
+	if store.IsBiometricLocked() {
+		t.Fatal("expected SetSuspended(true) not to lock when BiometricLock preference is disabled")
+	}
+	if lh := store.Snapshot().LiveHandoff; lh == nil || lh.Payload.PrimaryAgentLabel != "Fresh Post-Reverify Agent" {
+		t.Fatalf("expected LiveHandoff preserved on suspend with BiometricLock disabled, got %+v", lh)
+	}
+	if _, cancels := notifier.counts(); cancels != 1 {
+		t.Fatalf("expected no extra AndroidProgressNotifier cancel with BiometricLock disabled, got %d", cancels)
+	}
+}
+
 func TestAndroidProgressNotifierLiveActivityGatesStaleLockedAndRevoked(t *testing.T) {
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {

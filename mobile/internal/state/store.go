@@ -896,22 +896,27 @@ func (s *AppStore) IsBiometricLocked() bool {
 	return locked
 }
 
+func (s *AppStore) setBiometricLockedLocked(locked bool) {
+	if s.biometricLocked == locked {
+		return
+	}
+	s.biometricLocked = locked
+	if locked {
+		s.pauseRoomOrgLocked()
+		s.recheckIdentity = s.workspaceScope != ""
+		s.liveHandoff = nil
+		if s.pushMgr != nil {
+			s.pushMgr.ResetLiveActivityState()
+		}
+	}
+	s.invalidateRefreshLocked()
+	s.advanceWorkspaceLocked()
+}
+
 // SetBiometricLocked locks or unlocks the app overlay.
 func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.mu.Lock()
-	if s.biometricLocked != locked {
-		s.biometricLocked = locked
-		if locked {
-			s.pauseRoomOrgLocked()
-			s.recheckIdentity = s.workspaceScope != ""
-			s.liveHandoff = nil
-			if s.pushMgr != nil {
-				s.pushMgr.ResetLiveActivityState()
-			}
-		}
-		s.invalidateRefreshLocked()
-		s.advanceWorkspaceLocked()
-	}
+	s.setBiometricLockedLocked(locked)
 	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
 	ctx := s.connSessionCtx
 	s.mu.Unlock()
@@ -1095,12 +1100,8 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	stream := s.stream
 	client := s.client
 	sessCtx := s.connSessionCtx
-	if suspended && s.cfg.Preferences().BiometricLock && !s.biometricLocked {
-		s.biometricLocked = true
-		s.pauseRoomOrgLocked()
-		s.recheckIdentity = s.workspaceScope != ""
-		s.invalidateRefreshLocked()
-		s.advanceWorkspaceLocked()
+	if suspended && s.cfg.Preferences().BiometricLock {
+		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
 	if stream != nil {
