@@ -1,22 +1,30 @@
 import {
   type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import type { SetURLSearchParams } from "react-router";
+import {
+  type SetURLSearchParams,
+  useLocation,
+  useNavigationType,
+} from "react-router";
 
 import type { OpenPanelTabInput } from "./room-connectivity";
+import { RoomPanelHistoryContext } from "./room-panel-history";
 import {
   consumePendingExternalPanelOpen,
   openPanelTab as persistOpenPanelTab,
   peekPendingExternalPanelOpen,
   type PendingExternalPanelOpen,
+  readPanelTabState,
   subscribeExternalPanelOpen,
 } from "./task-sidebar/panel-tab-store";
 import { panelTabTitle } from "./task-sidebar/panel-tab-title";
+import { PANEL_SIDEBAR_OVERLAY_BREAKPOINT } from "./task-sidebar/panel-width";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import {
   PANEL_COLLECTION_TAB_TITLES,
@@ -40,9 +48,35 @@ export function useRoomPanelSidebar({
   setSearchParams: SetURLSearchParams;
   sourceJumpNonce?: number | null;
 }) {
-  const [expertOpen, setExpertOpen] = useState(false);
+  const history = useContext(RoomPanelHistoryContext);
+  const navigation = useNavigationType();
+  const { key } = useLocation();
+  const entry = JSON.stringify([
+    scope.accountId,
+    scope.tenantId,
+    scope.roomId,
+    key,
+  ]);
+  const [restoredDocumentOpen] = useState(() => {
+    if (layout !== "expert" || navigation !== "POP" || profileOpen) return;
+    const open = history?.get(entry);
+    if (open === undefined) return;
+    // The existing tab store owns selection. Only restore a document that is
+    // still active, and never cover chat with an overlay on a narrow return.
+    const { activeTabId, tabs } = readPanelTabState(scope);
+    const tab = activeTabId ? tabs[activeTabId] : undefined;
+    if (tab?.kind !== "file" || !tab.documentId) return;
+    return open && window.innerWidth >= PANEL_SIDEBAR_OVERLAY_BREAKPOINT;
+  });
+  const [expertOpen, setExpertOpen] = useState(restoredDocumentOpen ?? false);
   const [temporaryOpen, setTemporaryOpen] = useState(false);
   const temporary = layout !== "expert";
+  useLayoutEffect(() => {
+    if (!history || temporary || profileOpen) return;
+    history.delete(entry);
+    history.set(entry, expertOpen);
+    if (history.size > 100) history.delete(history.keys().next().value!);
+  }, [entry, expertOpen, history, profileOpen, temporary]);
   const panelOpen = temporary ? temporaryOpen : expertOpen;
   const setPanelOpen = temporary ? setTemporaryOpen : setExpertOpen;
   const lastLayout = useRef(layout);
@@ -116,8 +150,9 @@ export function useRoomPanelSidebar({
       searchParamsRef.current.has("profile") ||
       searchParamsRef.current.has("thread") ||
       searchParamsRef.current.has("panel") ||
+      restoredDocumentOpen !== undefined ||
       externalOpenScopeRef.current === targetScopeKey,
-    [],
+    [restoredDocumentOpen],
   );
 
   useEffect(() => {

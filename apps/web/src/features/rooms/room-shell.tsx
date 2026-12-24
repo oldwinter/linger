@@ -78,6 +78,7 @@ import {
   OpenMobileNavigationContext,
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
+import { RoomPanelHistory } from "./room-panel-history";
 import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
@@ -1476,7 +1477,9 @@ function RoomShellContent({
           tenantId={tenantId}
         >
           <DeveloperModeProvider>
-            <TeachTaskProvider>{shell}</TeachTaskProvider>
+            <TeachTaskProvider>
+              <RoomPanelHistory>{shell}</RoomPanelHistory>
+            </TeachTaskProvider>
             <DeveloperDebugPanelHost />
           </DeveloperModeProvider>
           <RoomShellBridges
